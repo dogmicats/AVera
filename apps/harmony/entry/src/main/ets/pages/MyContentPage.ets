@@ -247,6 +247,10 @@ struct MyContentPage {
                 this.MenuRow($r('sys.symbol.heart'), '我的喜爱', '刷一刷里点过心的片段', '', () => {
                   router.pushUrl({ url: 'pages/MyLikedShortsPage' });
                 })
+                SettingsRowDivider()
+                this.MenuRow($r('sys.symbol.bookmark'), '我的观影记录', '搜清单、评价或批注', '', () => {
+                  router.pushUrl({ url: 'pages/MyMemoriesPage' });
+                })
               }
               .width('100%')
               .backgroundColor(Theme.CARD)

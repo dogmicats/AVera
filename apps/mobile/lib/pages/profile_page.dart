@@ -11,6 +11,7 @@ import 'account_workbench_page.dart';
 import 'collections_tier_stats_pages.dart';
 import 'connection_page.dart';
 import 'detail_page.dart';
+import 'my_memories_page.dart';
 import 'tools_settings_pages.dart';
 
 /// Top-Level Tab #6: Profile, Assets & Autonomous Caretaker Digest (1:1 from amane-hap ProfileTab.ets).
@@ -364,6 +365,12 @@ class _ProfilePageState extends State<ProfilePage> {
                   '六类收藏',
                   '影片 / 剧照 / 演员 / 导演 / 标签 / 系列',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FavoritesPage())),
+                ),
+                _row(
+                  Icons.bookmark_border_rounded,
+                  '我的观影记录',
+                  '搜清单、评价或批注',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MyMemoriesPage())),
                 ),
                 _row(
                   Icons.auto_awesome_mosaic_outlined,

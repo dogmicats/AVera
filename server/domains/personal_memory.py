@@ -106,7 +106,7 @@ def browse(ctx, uid: int, allowed, query: str, offset: int):
         details = _record_rows(ctx.db, uid, page=page)
         items = _assemble(ctx, allowed, subset, details, compact=True)
         for item in items:
-            match = hits.get(item.pop("_key"), "")
+            match = hits.get(item["canonical_key"], "")
             if match:
                 start = max(0, match.casefold().find(needle) - 24)
                 item["match"] = ("…" if start else "") + match[start:start + 100]
@@ -157,13 +157,11 @@ def _assemble(ctx, allowed, works, records, *, compact):
             continue
         iid = work["id"]
         item = {
-            "item_id": iid, "number": work["number"] or "", "title": work["title"] or work["number"] or ck,
+            "item_id": iid, "canonical_key": ck, "number": work["number"] or "", "title": work["title"] or work["number"] or ck,
             "poster": ctx.sign_media_urls(iid).get("thumb_md", "") if work["poster_path"] else "",
             "favorite": False, "score": 0, "collections": [], "comments": [], "moments": [],
             "moment_count": 0, "comment_count": 0, "updated_at": related[0]["at"],
         }
-        if compact:
-            item["_key"] = ck
         for r in related:
             kind = r["kind"]
             if kind == "favorite":

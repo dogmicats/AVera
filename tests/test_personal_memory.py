@@ -97,11 +97,13 @@ def test_read_your_own_notes_folders_ratings_and_not_the_catalog_reviews(api, tm
     notes.add_comment(ck, "逆光")
     info = item(c, iid)
     assert info["score"] == 4 and info["favorite"]
+    assert info["canonical_key"] == ck
     assert {r["name"] for r in info["collections"]} == {"周末", "雨天"}
     assert {r["body"] for r in info["comments"]} == {"片尾曲那段", "逆光"}
     for term in ("雨天", "片尾曲", "wave-288"):
         result, = c.post(MEM + "/search", json={"q": term}).json()["items"]
         assert result["item_id"] == iid and result["comment_count"] == 2
+        assert result["canonical_key"] == ck
     assert not c.post(MEM + "/search", json={"q": "external"}).json()["items"]
     ctx.discovery.set_item_collections(ck, lists[:1])
     assert [r["name"] for r in item(c, iid)["collections"]] == ["周末"]
