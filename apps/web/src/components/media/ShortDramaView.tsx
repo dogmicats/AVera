@@ -1115,7 +1115,7 @@ export const ShortDramaView: React.FC<ShortDramaViewProps> = ({ isAdmin = false 
 
                           {savedCount > 0 ? (
                             <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums">
-                              {savedCount} 集在订阅池
+                              {savedCount} 条已留在订阅池
                             </span>
                           ) : null}
                         </div>

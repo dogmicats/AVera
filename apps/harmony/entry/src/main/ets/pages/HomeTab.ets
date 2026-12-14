@@ -1568,6 +1568,67 @@ export struct HomeTab {
     }
   }
 
+  private hasBannerSection(): boolean {
+    for (let i: number = 0; i < this.sections.length; i++) {
+      if (this.sections[i].kind === 'banner') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 发现舱/每日推荐下方紧凑导航条（同排预留空间供后续扩展，不造空入口）。 */
+  @Builder
+  ShortDramaNavStrip() {
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+      Row({ space: 6 }) {
+        Column()
+          .width(6)
+          .height(6)
+          .borderRadius(3)
+          .backgroundColor(Theme.ACCENT_INK)
+        Text('热门短剧 ›')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+      }
+      .height(32)
+      .padding({ left: 12, right: 12 })
+      .margin({ right: 8, bottom: 4 })
+      .backgroundColor(Theme.CARD)
+      .border({ width: 0.75, color: Theme.STROKE })
+      .borderRadius(Theme.R_PILL)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/ShortDramaPage' });
+      })
+
+      Row({ space: 6 }) {
+        Column()
+          .width(6)
+          .height(6)
+          .borderRadius(3)
+          .backgroundColor(Theme.ACCENT_INK)
+        Text('创作者 ›')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+      }
+      .height(32)
+      .padding({ left: 12, right: 12 })
+      .margin({ bottom: 4 })
+      .backgroundColor(Theme.CARD)
+      .border({ width: 0.75, color: Theme.STROKE })
+      .borderRadius(Theme.R_PILL)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/CreatorsPage' });
+      })
+    }
+    .width('100%')
+    .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 4, bottom: 6 })
+  }
+
   /** #5 每日推荐沉浸卡片入口：带上每部片的推荐理由一起送进卡片栈。 */
   private openDailySwipe(s: HomeSection): void {
     if (s.items.length === 0) {
@@ -1714,6 +1775,12 @@ export struct HomeTab {
 
           // 2.6.1.61：原来那行「刷一刷」入口删了 —— 挪到负一屏（首页左滑进入），
           // 首页只保留最左侧那条会闪几次的光晕做提示（见 build() 里 GlowHint）。
+
+          if (!this.hasBannerSection()) {
+            ListItem() {
+              this.ShortDramaNavStrip()
+            }
+          }
 
           // 行的顺序与显隐来自「设置 → 首页内容」（2.5.2）：这里按 sections 铺，
           // 每行内部版式与原来完全一致，只是改由数据驱动。顶部大图固定在最上面。
@@ -1975,6 +2042,8 @@ export struct HomeTab {
                   .opacity(this.deckAlpha)
                   .translate({ x: this.deckOffsetX, y: 0 })
                   .scale({ x: this.deckScale, y: this.deckScale })
+
+                  this.ShortDramaNavStrip()
                 }
                 .width('100%')
               } else {

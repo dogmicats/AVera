@@ -13,7 +13,9 @@ import '../widgets/glass_kit.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/poster_card.dart';
 import 'advanced_filter_page.dart';
+import 'creators_page.dart';
 import 'detail_page.dart';
+import 'short_drama_page.dart';
 
 /// Core Page #1: Home Tab (pixel-for-pixel 1:1 from amane-hap HomeTab.ets + HeroBanner.ets + BannerRow.ets + MediaRow.ets).
 class HomePage extends StatefulWidget {
@@ -1659,11 +1661,131 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           (_dailyFilms.isNotEmpty || _dailyScenes.isNotEmpty)) {
         dailyAdded = true;
         out.add(SliverToBoxAdapter(child: _buildDailyBannerRow(context, app, pal)));
+        out.add(SliverToBoxAdapter(child: _buildShortDramaNavStrip(context, pal)));
       } else if (mod == 'libraries' && app.libraries.isNotEmpty) {
         out.add(SliverToBoxAdapter(child: _buildLibrariesRow(context, app, pal)));
       }
     }
+    if (!dailyAdded) {
+      out.insert(1, SliverToBoxAdapter(child: _buildShortDramaNavStrip(context, pal)));
+    }
     return out;
+  }
+
+  /// 1:1 from amane-hap HomeTab.ets `ShortDramaNavStrip()`: compact entry below daily/discovery,
+  /// leaving horizontal space on the same row for future sibling entries without placeholders.
+  Widget _buildShortDramaNavStrip(BuildContext context, AveraPalette pal) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 0, AveraTokens.pagePad, 14),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (mounted && !_routeCovered) {
+                  setState(() => _routeCovered = true);
+                  _cancelHeroTimer();
+                }
+                Navigator.of(context)
+                    .push(
+                      MaterialPageRoute(builder: (_) => const ShortDramaPage()),
+                    )
+                    .then((_) {
+                  if (mounted && _routeCovered) {
+                    setState(() => _routeCovered = false);
+                  }
+                });
+              },
+              child: Container(
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: pal.card,
+                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: pal.ink,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '热门短剧 ›',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (mounted && !_routeCovered) {
+                  setState(() => _routeCovered = true);
+                  _cancelHeroTimer();
+                }
+                Navigator.of(context)
+                    .push(
+                      MaterialPageRoute(builder: (_) => const CreatorsPage()),
+                    )
+                    .then((_) {
+                  if (mounted && _routeCovered) {
+                    setState(() => _routeCovered = false);
+                  }
+                });
+              },
+              child: Container(
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: pal.card,
+                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: pal.ink,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '创作者 ›',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// 1:1 from amane-hap HomeTab.ets `CastEntry()` (lines 1112-1174).

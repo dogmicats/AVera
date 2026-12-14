@@ -61,6 +61,8 @@
     "pages/PrefixPage",
     "pages/CaretakerPage",
     "pages/SubscriptionPoolPage",
+    "pages/ShortDramaPage",
+    "pages/CreatorsPage",
     "pages/TriageInboxPage",
     "pages/AccountProfilePage",
     "pages/UserAdminPage",

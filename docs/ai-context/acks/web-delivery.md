@@ -223,3 +223,9 @@
 - 05 · 标签计数联动　追加私签变动计数通知，不带标签名字，原待下载变动处理保持不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`。
 
 - 05 · 仅由用户打开短剧来源　网页线索只给用户点按打开，与 Web 对齐，系统浏览器隔离，禁止自动打开或把站外页面当订阅资源。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/pubspec.yaml`、`apps/mobile/pubspec.lock`。
+
+- 05 · 创作者双端回归　核实多图补位、片库与站外不混、榜单来源角标、窄屏放大、普通账号不出现管理动作。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/creator_cards_test.dart`。
+
+- 05 · 桥段、章节与版本对齐　沿用 Neon 主导的详情、版本选择与片段页面补齐进入条件。未能证明时间线唯一时，明确当前时间点和版本，再由用户单次选择，保留已选默认和退出习惯。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/pages/PlotTagPage.ets`、`apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/pages/SearchPage.ets`、`apps/harmony/entry/src/main/ets/pages/StoryModePage.ets`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/widgets/plot_wall.dart`、`apps/mobile/test/chapter_target_test.dart`。
+
+- 05 · 片段素材与准确时间　替代图只放可点开的提示，台词和标题仅在一处，保留桥段毫秒级原始位置。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`、`apps/harmony/entry/src/main/ets/view/PlotChaptersBlock.ets`。
