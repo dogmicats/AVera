@@ -17,15 +17,16 @@ from server.ingest import copy_files as files
 from server.ingest.copy_files import CopyIssue, stamp
 from server.media.cloud_guard import configured_cloud_mount, is_path_on_cloud_mount
 from server.media.fingerprint import compute_oshash
-from server.providers.base import canonical_source_path, upsert_catalog_source
+from server.domains.source_parts import part_fields
+from server.providers.base import canonical_source_path, source_filename, upsert_catalog_source
 from server.providers.fs_probe import is_mount_read_only
 from server.providers.strm import read_reference
 from server.scraper.organizer import SUBTITLE_EXTS
 
 log = logging.getLogger(__name__)
-ACTIVE = ("queued", "copying", "checking", "indexing")
+ACTIVE = ("queued", "copying", "checking", "indexing", "planned")
 LABELS = {
-    "queued": "等待保存", "copying": "正在复制", "checking": "检查完整文件", "indexing": "确认入库",
+    "planned": "分批等待保存", "queued": "等待保存", "copying": "正在复制", "checking": "检查完整文件", "indexing": "确认入库",
     "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停",
 }
 ISSUES = {
@@ -42,14 +43,18 @@ ISSUES = {
     "invalid": "没有收到能独立播放的完整视频。请检查来源后重试。",
     "incomplete": "文件长度或内容核对失败。原件保留，请检查连接后重新保存。",
     "sidecar": "伴随的字幕或资料未能完整复制。请检查对应文件后重试。",
-    "interrupted": "上次复制中断。原件未动，重试时会先检查已落位的完整副本。",
+    "interrupted": "上次保存因服务中断而暂停，原件未动。",
+    "paused": "已暂停，原件未动。",
+    "expired": "暂存内容已清理，本次需要从头复制。",
     "index": "文件已落位，关联尚未完成。重试将重新核对本地文件，不会重新搬运。",
     "missing": "本地副本暂时不可用。请检查目标磁盘后重试确认。",
     "busy": "已有相同保存任务或队列暂满。请稍后回到这里查看。",
 }
 MAX_TRANSFER_BYTES = 256 * 1024**3
 MAX_PENDING = 64
+MAX_PLANNED = 1024
 MAX_FAILED = 160
+MAX_PREFIXES = 8
 TEMP_MAX_AGE = 24 * 3600
 
 
@@ -107,6 +112,7 @@ class LocalCopyService:
         self.db = ctx.db
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._pausing: set[str] = set()
         self._thread: threading.Thread | None = None
 
     def start(self):
@@ -115,7 +121,7 @@ class LocalCopyService:
         with self.db.user_db() as conn:
             conn.execute(
                 "UPDATE local_copy_jobs SET state='paused',failure='interrupted',generation=generation+1,"
-                "updated_at=? WHERE state IN ('queued','copying','checking','indexing')", (utc_now_iso(),),
+                "updated_at=? WHERE state IN ('queued','copying','checking','indexing','planned')", (utc_now_iso(),),
             )
 
     def close(self):
@@ -193,11 +199,18 @@ class LocalCopyService:
                       if choices else "", target_keys=choices, same_cut_ids=[])
         return result, provider
 
-    def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None) -> dict:
+    def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None, bucket="recent", offset=0, q="") -> dict:
         libs = self._libraries()
         targets = self._targets(libs) if admin else {}
         sources = self._sources(item_id, allowed) if item_id else []
         entries = {s["id"]: self._entry(s, libs, targets, admin)[0] for s in sources}
+        if admin:
+            parts = part_fields(sources)
+            for src in sources:
+                entries[src["id"]].update(
+                    filename=source_filename(src["file_path"])[:240] if src["file_path"] else "",
+                    **parts.get(src["id"], {}),
+                )
         revisions = {s["id"]: _revision(s) for s in sources}
         for src in sources:
             origin = entries.get(src["origin_source_id"])
@@ -214,29 +227,76 @@ class LocalCopyService:
                     origin["reason"] = ("本地库已有从此来源保存的副本。" if available else ISSUES["missing"])
 
         jobs = []
+        counts = {"all": 0, "active": 0, "attention": 0, "ready": 0}
+        more = False
         if admin:
             with self.db.user_db() as conn:
-                sql = "SELECT * FROM local_copy_jobs WHERE user_id=?"
-                args = [user_id]
-                if item_id:
-                    sql += " AND item_id=?"
-                    args.append(item_id)
-                sql += " ORDER BY state IN ('queued','copying','checking','indexing') DESC,updated_at DESC,rowid DESC"
+                # Reconcile local availability *before* counts and pagination. Keep a single
+                # read snapshot, and only fetch full manifests for this user's current page.
+                conn.execute("BEGIN")
+                scope = "user_id=?" + (" AND item_id=?" if item_id else "")
+                scope_args = [user_id, item_id] if item_id else [user_id]
+                needle = "" if item_id else q.strip().lower()
+                checks = conn.execute(
+                    "SELECT item_id,local_source_id FROM local_copy_jobs WHERE " + scope
+                    + ("" if needle else " AND state='ready'"), scope_args,
+                ).fetchall()
+                confirmed = {}
+                hits = []
+                if checks:
+                    with self.db.catalog_db() as cat:
+                        confirmed = dict(cat.execute(
+                            "SELECT s.id,s.item_id FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
+                            "WHERE s.id IN (SELECT value FROM json_each(?)) AND s.is_online=1 AND s.file_size=p.bytes",
+                            (json.dumps([r[1] for r in checks if r[1]]),),
+                        ))
+                        if needle:
+                            hits = [r[0] for r in cat.execute(
+                                "SELECT id FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) "
+                                "AND (instr(lower(number),?) OR instr(lower(title),?))",
+                                (json.dumps(sorted({r[0] for r in checks})), needle, needle),
+                            )]
+                present = [sid for iid, sid in checks if sid and confirmed.get(sid) == iid]
+                sql = (
+                    "WITH visible AS (SELECT rowid AS seq,*,CASE WHEN state='ready' AND "
+                    "(local_source_id IS NULL OR local_source_id NOT IN (SELECT value FROM json_each(?))) "
+                    "THEN 'missing' ELSE state END AS observed FROM local_copy_jobs WHERE " + scope
+                )
+                args = [json.dumps(present), *scope_args]
+                if needle:
+                    sql += (" AND (instr(lower(title),?) OR instr(lower(label),?) OR instr(lower(target_name),?)"
+                            " OR item_id IN (SELECT value FROM json_each(?)))")
+                    args.extend([needle] * 3 + [json.dumps(hits)])
+                sql += ") "
                 if not item_id:
-                    sql += " LIMIT 100"
+                    for state, n in conn.execute(sql + "SELECT observed,count(*) FROM visible GROUP BY observed", args):
+                        counts["all"] += n
+                        counts["active" if state in ACTIVE else "ready" if state == "ready" else "attention"] += n
+                sql += "SELECT * FROM visible"
+                if not item_id:
+                    sql += {
+                        "active": " WHERE observed IN ('queued','planned','copying','checking','indexing')",
+                        "attention": " WHERE observed IN ('failed','paused','missing')",
+                        "ready": " WHERE observed='ready'",
+                    }.get(bucket, "")
+                sql += " ORDER BY observed IN ('copying','checking','indexing') DESC,observed IN ('queued','planned') DESC,"
+                sql += "updated_at DESC,seq DESC"
+                if not item_id:
+                    sql += " LIMIT 101 OFFSET ?"
+                    args.append(offset)
                 rows = [dict(r) for r in conn.execute(sql, args)]
-            confirmed = set()
-            if rows:
-                with self.db.catalog_db() as conn:
-                    confirmed = {(r[0], r[1]) for r in conn.execute(
-                        "SELECT s.id,s.item_id FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
-                        "WHERE s.id IN (SELECT value FROM json_each(?)) AND s.is_online=1 AND s.file_size=p.bytes",
-                        (json.dumps([r["local_source_id"] for r in rows]),))}
+                if not item_id and len(rows) > 100:
+                    more = True
+                    rows.pop()
             for r in rows:
-                if r["state"] == "ready" and (r["local_source_id"], r["item_id"]) not in confirmed:
+                if r["observed"] == "missing":
                     r.update(state="paused", failure="missing")
-                jobs.append(self._public(r, targets, entries if item_id else None))
+                public = self._public(r, targets, entries if item_id else None)
+                if r["job_id"] in self._pausing and r["state"] == "copying":
+                    public.update(pausing=True, can_pause=False, message="正在等当前一小段写完。")
+                jobs.append(public)
         return {"item_id": item_id, "sources": list(entries.values()), "can_manage": admin,
+                "counts": counts, "has_more": more,
                 "targets": [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()], "jobs": jobs}
 
     def candidates(self, query: str) -> list[dict]:
@@ -281,14 +341,38 @@ class LocalCopyService:
         state = job["state"]
         out = {k: job[k] for k in ("job_id", "item_id", "source_id", "label", "title", "target_name",
                                    "state", "bytes_done", "bytes_total")}
+        if state == "planned":
+            out["state"] = "queued"
         retry = state in ("failed", "paused")
-        if targets is not None and job["target_key"] not in targets:
+        valid_target = targets is None or (
+            job["target_key"] in targets and job["identity"] == stamp(
+                job["item_id"], job["source_id"], _target_stamp(targets[job["target_key"]])
+            )
+        )
+        if not valid_target:
             retry = False
         if entries is not None and not _json(job["manifest_json"]).get("verified"):
             source = entries.get(job["source_id"]) or {}
             if not source.get("can_save") or job["choice"] != source.get("choice"):
                 retry = False
-        return {**out, "status_text": LABELS[state], "message": ISSUES.get(job["failure"], ""),
+        manifest = _json(job["manifest_json"])
+        verified = bool(manifest.get("verified"))
+        prefix = manifest.get("prefix") or {}
+        offset = int(prefix.get("bytes", 0)) if state in ("paused", "failed") else 0
+        issue = ISSUES.get(job["failure"], "")
+        if state in ("paused", "failed") and verified and job["failure"] not in ("missing", "index"):
+            issue += " 继续只核对已经保存的文件。"
+        if state in ("paused", "failed") and not verified:
+            out["bytes_done"] = offset
+            if offset:
+                issue += " 继续前会核对来源和断点。超过 24 小时或暂存已满时可能需从头复制。"
+            elif state == "paused" and job["failure"] == "interrupted":
+                issue += " 没有可用断点，本次需从头复制。"
+        return {**out, "status_text": LABELS[state], "message": issue, "updated_at": job["updated_at"],
+                "can_pause": state in ("copying", "queued", "planned"), "resume_bytes": offset,
+                "verify_only": verified and state in ("paused", "failed"),
+                "can_discard": bool(valid_target and state in ("paused", "failed") and not verified and not job["local_source_id"]
+                                    and job["identity"] != job["job_id"]),
                 "can_retry": retry, "local_source_id": job["local_source_id"] if state == "ready" else None}
 
     def _authorise(self, owner: int) -> None:
@@ -319,45 +403,109 @@ class LocalCopyService:
         return src, libs[src["library_key"]], target, provider, identity
 
     def submit(self, owner: int, item_id: int, source_id: int, target_key: str, choice: str) -> dict:
-        now = utc_now_iso()
         job = dict(job_id=uuid.uuid4().hex, user_id=owner, item_id=item_id, source_id=source_id,
                    target_key=target_key, choice=choice)
         src, _, target, _, identity = self._resolve(job)
         with self.db.user_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM local_copy_jobs WHERE identity=?", (identity,)).fetchone()
-            if row:
-                if row["user_id"] != owner:
-                    raise CopyIssue("busy")
-                # Only retry explicitly. An unrecorded publish cannot be replaced by a new source.
-                if row["state"] == "ready":
-                    with self.db.catalog_db() as catalog:
-                        exists = catalog.execute(
-                            "SELECT 1 FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
-                            "WHERE s.id=? AND s.item_id=? AND s.is_online=1 AND s.file_size=p.bytes",
-                            (row["local_source_id"], item_id),
-                        ).fetchone()
-                    if not exists:
-                        raise CopyIssue("missing")
-                if row["state"] not in ("paused", "failed") or row["choice"] == choice:
-                    return self._public(dict(row))
-                if _json(row["manifest_json"]).get("verified"):
-                    raise CopyIssue("index")
-                # A changed origin needs fresh consent and a fresh job, not a replay.
-                conn.execute("UPDATE local_copy_jobs SET identity=job_id WHERE job_id=?", (row["job_id"],))
-            if conn.execute("SELECT count(*) FROM local_copy_jobs WHERE state IN "
-                            "('queued','copying','checking','indexing')").fetchone()[0] >= MAX_PENDING:
-                raise CopyIssue("busy")
-            job.update(identity=identity, title=_display(src["title"]) or _display(src["number"]),
-                       label=_source_label(src), target_name=_display(target["name"]),
-                       state="queued", bytes_done=0, bytes_total=0 if src["is_strm"] else src["file_size"],
-                       failure="", manifest_json="{}", created_at=now, updated_at=now)
-            conn.execute("INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,choice,"
-                         "label,title,target_name,state,bytes_total,created_at,updated_at) VALUES"
-                         "(:job_id,:identity,:user_id,:item_id,:source_id,:target_key,:choice,:label,:title,"
-                         ":target_name,:state,:bytes_total,:created_at,:updated_at)", job)
+            result = self._enqueue(conn, job, src, target, identity)
         self._wake()
+        return result
+
+    def _enqueue(self, conn, job, src, target, identity, *, batch=False):
+        now = utc_now_iso()
+        owner, item_id, choice = job["user_id"], job["item_id"], job["choice"]
+        row = conn.execute("SELECT * FROM local_copy_jobs WHERE identity=?", (identity,)).fetchone()
+        if row:
+            if row["user_id"] != owner:
+                raise CopyIssue("busy")
+            # Only retry explicitly. An unrecorded publish cannot be replaced by a new source.
+            if row["state"] == "ready":
+                with self.db.catalog_db() as catalog:
+                    exists = catalog.execute(
+                        "SELECT 1 FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
+                        "WHERE s.id=? AND s.item_id=? AND s.is_online=1 AND s.file_size=p.bytes",
+                        (row["local_source_id"], item_id),
+                    ).fetchone()
+                if not exists:
+                    raise CopyIssue("missing")
+            if row["state"] not in ("paused", "failed") or row["choice"] == choice:
+                return self._public(dict(row))
+            if _json(row["manifest_json"]).get("verified"):
+                raise CopyIssue("index")
+            # A changed origin needs fresh consent and a fresh job, not a replay.
+            conn.execute("UPDATE local_copy_jobs SET identity=job_id WHERE job_id=?", (row["job_id"],))
+        queue = self._queue_slot(conn, batch)
+        number, title = _display(src["number"]), _display(src["title"])
+        if number and number.lower() not in title.lower():
+            title = " · ".join(filter(None, [number, title]))
+        job.update(identity=identity, title=title,
+                   label=_source_label(src), target_name=_display(target["name"]),
+                   state=queue, bytes_done=0, bytes_total=0 if src["is_strm"] else src["file_size"],
+                   failure="", manifest_json="{}", created_at=now, updated_at=now)
+        conn.execute("INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,choice,"
+                     "label,title,target_name,state,bytes_total,created_at,updated_at) VALUES"
+                     "(:job_id,:identity,:user_id,:item_id,:source_id,:target_key,:choice,:label,:title,"
+                     ":target_name,:state,:bytes_total,:created_at,:updated_at)", job)
         return self._public(job)
+
+    @staticmethod
+    def _queue_slot(conn, batch: bool) -> str:
+        n, buffered = conn.execute(
+            "SELECT count(*),count(CASE WHEN state='planned' THEN 1 END) FROM local_copy_jobs "
+            "WHERE state IN ('queued','copying','checking','indexing','planned')"
+        ).fetchone()
+        if n - buffered < MAX_PENDING:
+            return "queued"
+        if batch and buffered < MAX_PLANNED:
+            return "planned"
+        raise CopyIssue("busy")
+
+    def pause(self, owner: int, job_id: str) -> dict:
+        """A running writer owns the checkpoint and acknowledges at a block boundary."""
+        self._authorise(owner)
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner)).fetchone()
+            if not row:
+                raise CopyIssue("permission")
+            job = dict(row)
+            if job["state"] in ("queued", "planned"):
+                conn.execute("UPDATE local_copy_jobs SET state='paused',failure='paused',updated_at=?,"
+                             "generation=generation+1 WHERE job_id=?", (utc_now_iso(), job_id))
+                job.update(state="paused", failure="paused")
+            elif job["state"] == "copying":
+                self._pausing.add(job_id)
+                return {**self._public(job), "pausing": True, "message": "正在等当前一小段写完。"}
+            return self._public(job)
+
+    def discard(self, owner: int, job_id: str) -> dict:
+        """Discard only a job's unfinished scratch copy. Published files are never eligible."""
+        self._authorise(owner)
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner)).fetchone()
+            if not row:
+                raise CopyIssue("permission")
+            job = dict(row)
+            if (job["state"] not in ("paused", "failed") or job["local_source_id"]
+                    or _json(job["manifest_json"]).get("verified")):
+                raise CopyIssue("busy")
+            target = self._targets(self._libraries()).get(job["target_key"])
+            if not target:
+                raise CopyIssue("target")
+            if job["identity"] != stamp(job["item_id"], job["source_id"], _target_stamp(target)):
+                raise CopyIssue("changed")
+            try:
+                stage, final = _paths(self._root(target), job)
+                if final.exists() or final.is_symlink():
+                    raise CopyIssue("conflict")
+                if stage.exists():
+                    self._clear_partial(stage, job)
+            except (OSError, ValueError):
+                raise CopyIssue("target") from None
+            conn.execute("DELETE FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner))
+        return {"ok": True}
 
     def retry(self, owner: int, job_id: str) -> dict:
         with self.db.user_db() as conn:
@@ -378,10 +526,13 @@ class LocalCopyService:
                                 (job["local_source_id"],)).fetchone():
                     return self._public(job)
         with self.db.user_db() as conn:
-            conn.execute("UPDATE local_copy_jobs SET state='queued',failure='',generation=generation+1,"
+            conn.execute("BEGIN IMMEDIATE")
+            slot = self._queue_slot(conn, True)
+            conn.execute("UPDATE local_copy_jobs SET state=?,failure='',generation=generation+1,"
                          "bytes_done=CASE WHEN ? THEN bytes_done ELSE 0 END,updated_at=? "
                          "WHERE job_id=? AND user_id=? AND generation=? AND state=?",
-                         (local_only, utc_now_iso(), job_id, owner, job["generation"], job["state"]))
+                         (slot, local_only or bool(_json(job["manifest_json"]).get("prefix")), utc_now_iso(),
+                           job_id, owner, job["generation"], job["state"]))
             new = dict(conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=?", (job_id,)).fetchone())
         self._wake()
         return self._public(new)
@@ -397,6 +548,13 @@ class LocalCopyService:
         while not self._stop.is_set():
             with self._lock:
                 with self.db.user_db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "UPDATE local_copy_jobs SET state='queued' WHERE job_id=("
+                        " SELECT job_id FROM local_copy_jobs WHERE state='planned' ORDER BY rowid LIMIT 1"
+                        ") AND (SELECT count(*) FROM local_copy_jobs WHERE state IN "
+                        "('queued','copying','checking','indexing')) < ?", (MAX_PENDING,),
+                    )
                     row = conn.execute(
                         "UPDATE local_copy_jobs SET state='copying',updated_at=? WHERE job_id=("
                         "SELECT job_id FROM local_copy_jobs WHERE state='queued' ORDER BY rowid LIMIT 1) "
@@ -419,8 +577,16 @@ class LocalCopyService:
                     code = "index" if job["state"] == "indexing" else "source"
                 if code not in ISSUES:
                     code = "source"
-                self._update(job, state="paused" if code == "interrupted" else "failed", failure=code)
+                self._update(job, state="paused" if code in ("interrupted", "paused") else "failed", failure=code)
                 log.info("Local save stopped: %s", code)
+                if _json(job["manifest_json"]).get("prefix"):
+                    try:
+                        self.maintain()
+                    except Exception:
+                        log.warning("Scratch cleanup deferred to daily maintenance.")
+            finally:
+                with self._lock:
+                    self._pausing.discard(job["job_id"])
 
     def _update(self, job: dict, **changes):
         changes["updated_at"] = utc_now_iso()
@@ -457,6 +623,9 @@ class LocalCopyService:
             nonlocal last_check
             if self._stop.is_set():
                 raise CopyIssue("interrupted")
+            with self._lock:
+                if job["job_id"] in self._pausing:
+                    raise CopyIssue("paused")
             if force or time.monotonic() - last_check > 1:
                 current, _, dest, plugin, _ = self._resolve(job, local_only=verified)
                 if self._root(dest) != root or current["item_id"] != src["item_id"]:
@@ -491,11 +660,26 @@ class LocalCopyService:
             origin_root = base.resolve(strict=True)
             if root.is_relative_to(origin_root) or origin_root.is_relative_to(root):
                 raise CopyIssue("target")
-            if stage.exists():
-                self._clear_partial(stage, job)
-            stage.mkdir(mode=0o700)
+            resume = record.get("prefix") if not src["is_strm"] else None
+            if resume:
+                if not stage.exists():
+                    # A scratch file can have expired or been removed independently.
+                    self._update(job, manifest_json="{}", bytes_done=0)
+                    raise CopyIssue("expired")
+                self._clear_partial(stage, job, preserve=resume)
+            else:
+                if stage.exists():
+                    self._clear_partial(stage, job)
+                stage.mkdir(mode=0o700)
+            preserve = False
             try:
-                (stage / ".avera-awaiting-index").write_text(job["job_id"], encoding="ascii")
+                if not resume:
+                    (stage / ".avera-awaiting-index").write_text(job["job_id"], encoding="ascii")
+
+                def checkpoint(prefix):
+                    self._update(job, manifest_json=json.dumps({"prefix": prefix}),
+                                 bytes_done=prefix["bytes"], bytes_total=prefix["size"])
+
                 if src["is_strm"]:
                     if (not provider or source.suffix.lower() != ".strm"
                             or read_reference(source) != src["stream_ref"]):
@@ -515,7 +699,12 @@ class LocalCopyService:
                         if not previous:
                             export["same_cut"] = False
                     clip = source.stem if "://" not in source.stem else src["canonical_key"]
-                    record = files.receive(stage, clip, export, check, progress, MAX_TRANSFER_BYTES)
+                    record = files.receive(
+                        stage, clip, export, check, progress, MAX_TRANSFER_BYTES,
+                        source=source if not src["is_strm"] else None,
+                        resume=resume, checkpoint=checkpoint if not src["is_strm"] else None,
+                    )
+                check(True)
                 files.copy_companions(source, stage, record, check)
                 self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"])
                 movie = files.verify_folder(stage, record, check)
@@ -528,9 +717,18 @@ class LocalCopyService:
                 record.update(origin_revision=_revision(src), verified=True)
                 self._update(job, state="indexing", manifest_json=json.dumps(record))
                 stage.rename(final)
+            except (OSError, CopyIssue) as exc:
+                # Unfinished mount transfers can resume only from a durable prefix.
+                # A provider stream has no implicit seek or resume contract.
+                prefix = _json(job["manifest_json"]).get("prefix")
+                if prefix and (isinstance(exc, OSError) or str(exc) in ("interrupted", "paused", "space")):
+                    preserve = True
+                    self._update(job, bytes_done=prefix["bytes"])
+                raise
             finally:
-                if stage.exists() and not _json(job["manifest_json"]).get("verified"):
+                if not preserve and stage.exists() and not _json(job["manifest_json"]).get("verified"):
                     self._clear_partial(stage, job)
+                    self._update(job, manifest_json="{}", bytes_done=0)
 
         check(True)
         sid = self._index(src, target, final, record, job)
@@ -613,23 +811,37 @@ class LocalCopyService:
         return sid
 
     @staticmethod
-    def _clear_partial(stage: Path, job: dict) -> None:
+    def _clear_partial(stage: Path, job: dict, *, preserve: dict | None = None) -> None:
         """Remove only files this job recorded as its own in the hidden scratch directory."""
         marker, journal = stage / ".avera-awaiting-index", stage / ".avera-staged"
         if (stage.name != ".avera-incoming-" + job["job_id"] or not files.regular(stage, directory=True)
                 or not files.regular(marker) or marker.stat().st_size != 32
                 or marker.read_bytes() != job["job_id"].encode("ascii")):
             raise CopyIssue("conflict")
+        names = []
         if files.regular(journal):
-            if journal.stat().st_size > 128 * 1024:
+            if journal.stat().st_size > 128 * 1024 or journal.stat().st_nlink != 1:
                 raise CopyIssue("conflict")
             for line in journal.read_text("utf-8").splitlines():
                 name = json.loads(line)
-                if not name or Path(name).name != name or name in (".", ".."):
+                if (not isinstance(name, str) or not name or Path(name).name != name or name in (".", "..")
+                        or name.startswith(".avera-") or ":" in name or name in names):
                     raise CopyIssue("conflict")
-                f = stage / name
-                if files.regular(f):
-                    f.unlink()
+                names.append(name)
+        if preserve and (not names or preserve["name"] != names[0]):
+            raise CopyIssue("conflict")
+        extra = {f for f in stage.iterdir() if f not in (marker, journal)}
+        if not extra.issubset({stage / name for name in names}) or not all(files.regular(f) for f in extra):
+            raise CopyIssue("conflict")
+        for name in names[1 if preserve else 0:]:
+            f = stage / name
+            if f in extra:
+                f.unlink()
+        if preserve:
+            if len(names) > 1:
+                journal.write_text(json.dumps(names[0]) + "\n", encoding="utf-8")
+            return
+        if files.regular(journal):
             journal.unlink()
         if any(f != marker for f in stage.iterdir()):
             raise CopyIssue("conflict")
@@ -641,15 +853,27 @@ class LocalCopyService:
         targets = self._targets(self._libraries())
         with self.db.user_db() as conn:
             jobs = [dict(r) for r in conn.execute(
-                "SELECT * FROM local_copy_jobs WHERE state IN ('failed','paused') AND "
-                "unixepoch(updated_at) < unixepoch('now')-? ORDER BY updated_at", (TEMP_MAX_AGE,),
+                "SELECT *, (unixepoch(updated_at) < unixepoch('now')-?) AS expired "
+                "FROM local_copy_jobs WHERE state IN ('failed','paused') ORDER BY updated_at DESC, rowid DESC",
+                (TEMP_MAX_AGE,),
             )]
-        removed = 0
-        for n, job in enumerate(reversed(jobs)):
+        removed = kept = retained_bytes = 0
+        for n, job in enumerate(jobs):
+            manifest = _json(job["manifest_json"])
+            prefix = manifest.get("prefix")
+            if not job["expired"]:
+                if not prefix:
+                    continue
+                size = int(prefix["bytes"])
+                if kept < MAX_PREFIXES and retained_bytes + size <= MAX_TRANSFER_BYTES:
+                    kept += 1
+                    retained_bytes += size
+                    continue
             target = targets.get(job["target_key"])
-            if not target:
+            if not target or (job["identity"] != job["job_id"] and job["identity"] != stamp(
+                    job["item_id"], job["source_id"], _target_stamp(target))):
                 continue
-            verified = bool(_json(job["manifest_json"]).get("verified"))
+            verified = bool(manifest.get("verified"))
             try:
                 stage, final = _paths(self._root(target), job)
                 if verified and (final.exists() or not stage.exists()):
@@ -661,11 +885,11 @@ class LocalCopyService:
                         continue
                     if stage.exists():
                         self._clear_partial(stage, job)
-                        if verified:
-                            conn.execute("UPDATE local_copy_jobs SET manifest_json='{}',failure='interrupted',"
-                                         "bytes_done=0 WHERE job_id=?", (job["job_id"],))
                         removed += 1
-                    if n >= MAX_FAILED:
+                    if verified or _json(job["manifest_json"]).get("prefix"):
+                        conn.execute("UPDATE local_copy_jobs SET manifest_json='{}',failure='expired',"
+                                     "bytes_done=0 WHERE job_id=?", (job["job_id"],))
+                    if n >= MAX_FAILED and job["expired"] and job["state"] == "failed" and not verified:
                         conn.execute("DELETE FROM local_copy_jobs WHERE job_id=?", (job["job_id"],))
             except (OSError, ValueError, CopyIssue):
                 continue

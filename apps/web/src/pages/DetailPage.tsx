@@ -60,7 +60,9 @@ import {
   uploadCustomCover,
 } from '@/api/averaV1';
 import {
+  discardLocalCopy,
   fetchLocalCopies,
+  pauseLocalCopy,
   requestLocalCopy,
   retryLocalCopy,
   type CopySource,
@@ -470,9 +472,13 @@ export const DetailPage: React.FC = () => {
   const [copyConfirmSourceId, setCopyConfirmSourceId] = useState<number | null>(null);
   const [copySubmitError, setCopySubmitError] = useState('');
   const [copySubmittingSourceId, setCopySubmittingSourceId] = useState<number | null>(null);
+  const [pausingCopyJobs, setPausingCopyJobs] = useState<Record<string, boolean>>({});
   const [retryingCopyJobs, setRetryingCopyJobs] = useState<Record<string, boolean>>({});
+  const [discardingCopyJobs, setDiscardingCopyJobs] = useState<Record<string, boolean>>({});
   const copySubmittingRef = useRef<Set<number>>(new Set());
+  const copyPausingRef = useRef<Set<string>>(new Set());
   const copyRetryingRef = useRef<Set<string>>(new Set());
+  const copyDiscardingRef = useRef<Set<string>>(new Set());
   const prevCopyUserScopeRef = useRef(localCopiesUserScope);
   const refreshedReadyCopyJobsRef = useRef<Set<string>>(new Set());
   const hadActiveCopyJobRef = useRef(false);
@@ -585,7 +591,7 @@ export const DetailPage: React.FC = () => {
     refetchInterval: (q) => {
       if (!pageVisible) return false;
       const jobs = q.state.data?.jobs ?? [];
-      return jobs.some((j) => isActiveLocalCopyState(j.state)) ? 3500 : false;
+      return jobs.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)) ? 3500 : false;
     },
   });
 
@@ -1393,7 +1399,7 @@ export const DetailPage: React.FC = () => {
       pushToast('已加入手动入库队列', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
       ]);
     } catch (e) {
       setCopySubmitError(formatLocalCopyError(e, '提交手动入库失败，请稍后重试'));
@@ -1403,22 +1409,85 @@ export const DetailPage: React.FC = () => {
     }
   };
 
+  const handlePauseLocalCopy = async (job: LocalCopyJob) => {
+    if (!canManageLocalCopies || !job.can_pause || job.pausing || copyPausingRef.current.has(job.job_id)) return;
+    copyPausingRef.current.add(job.job_id);
+    setPausingCopyJobs((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      const updated = await pauseLocalCopy(job.job_id);
+      pushToast(
+        updated?.pausing
+          ? '已请求暂停，正在保存当前断点'
+          : updated?.state === 'paused'
+            ? '任务已暂停'
+            : '已更新任务状态',
+        'accent',
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+      ]);
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '暂停任务失败，请稍后重试'), 'danger');
+    } finally {
+      copyPausingRef.current.delete(job.job_id);
+      setPausingCopyJobs((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
   const handleRetryLocalCopy = async (job: LocalCopyJob) => {
     if (!canManageLocalCopies || !job.can_retry || copyRetryingRef.current.has(job.job_id)) return;
     copyRetryingRef.current.add(job.job_id);
     setRetryingCopyJobs((prev) => ({ ...prev, [job.job_id]: true }));
     try {
       await retryLocalCopy(job.job_id);
-      pushToast('已重新提交该项入库任务', 'accent');
+      const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
+      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
       ]);
     } catch (e) {
-      pushToast(formatLocalCopyError(e, '重试失败，请稍后重试'), 'danger');
+      pushToast(formatLocalCopyError(e, '继续复制失败，请稍后重试'), 'danger');
     } finally {
       copyRetryingRef.current.delete(job.job_id);
       setRetryingCopyJobs((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const handleDiscardLocalCopy = async (job: LocalCopyJob): Promise<boolean> => {
+    if (
+      !canManageLocalCopies ||
+      !job.can_discard ||
+      job.state === 'ready' ||
+      copyDiscardingRef.current.has(job.job_id)
+    ) {
+      return false;
+    }
+    copyDiscardingRef.current.add(job.job_id);
+    setDiscardingCopyJobs((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      await discardLocalCopy(job.job_id);
+      pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+      ]);
+      return true;
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '清理暂存失败，请稍后重试'), 'danger');
+      return false;
+    } finally {
+      copyDiscardingRef.current.delete(job.job_id);
+      setDiscardingCopyJobs((prev) => {
         const next = { ...prev };
         delete next[job.job_id];
         return next;
@@ -2633,6 +2702,13 @@ export const DetailPage: React.FC = () => {
             title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
             badge={`${streams.length || detail.files?.length || 0} ${hasSegmentedParts ? '份' : '个'}`}
             subtitle={filesSectionSubtitle}
+            action={
+              canManageLocalCopies && !transport.isDemoMode() ? (
+                <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=copies')}>
+                  <HardDrive className="w-3 h-3 text-[var(--ink)]" /> 本地保存管理 →
+                </GlassCapsule>
+              ) : undefined
+            }
           />
           <SourceFinder item={detail} />
           {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
@@ -2834,8 +2910,12 @@ export const DetailPage: React.FC = () => {
                       job={sourceJob}
                       compact
                       canManage={canManageLocalCopies}
+                      pausingAction={Boolean(pausingCopyJobs[sourceJob.job_id])}
                       retrying={Boolean(retryingCopyJobs[sourceJob.job_id])}
+                      discarding={Boolean(discardingCopyJobs[sourceJob.job_id])}
+                      onPause={(j) => void handlePauseLocalCopy(j)}
                       onRetry={(j) => void handleRetryLocalCopy(j)}
+                      onDiscard={(j) => handleDiscardLocalCopy(j)}
                       onPlayReady={(j) => {
                         if (j.local_source_id == null) return;
                         const readyStream = playableStreams.find((s) => s.file_id === j.local_source_id);
@@ -2857,8 +2937,12 @@ export const DetailPage: React.FC = () => {
                   job={job}
                   compact
                   canManage={canManageLocalCopies}
+                  pausingAction={Boolean(pausingCopyJobs[job.job_id])}
                   retrying={Boolean(retryingCopyJobs[job.job_id])}
+                  discarding={Boolean(discardingCopyJobs[job.job_id])}
+                  onPause={(j) => void handlePauseLocalCopy(j)}
                   onRetry={(j) => void handleRetryLocalCopy(j)}
+                  onDiscard={(j) => handleDiscardLocalCopy(j)}
                   onPlayReady={(j) => {
                     if (j.local_source_id == null) return;
                     const readyStream = playableStreams.find((s) => s.file_id === j.local_source_id);

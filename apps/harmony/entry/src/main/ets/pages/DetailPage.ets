@@ -72,6 +72,7 @@ import {
 
 /** `/api/user/stream-choice` 的回包（2.6.1.14）。 */
 import { PendingDecide, PickRow, StillParams, StreamChoiceResult, WARM_AT, emptyDetail } from './detail/DetailTypes';
+import { LocalCopyItemSheet } from './LocalCopies';
 
 interface BookmarkVersionOption {
   sourceId: number;
@@ -212,6 +213,13 @@ export struct DetailPage {
   @State bookmarkRetrySourceId: number = 0;
   @State bookmarkOptions: BookmarkVersionOption[] = [];
   @State bookmarkLoadingOptions: boolean = false;
+  @StorageProp('averaUserName') @Watch('syncLocalCopyIdentity') localCopyUserName: string = '';
+  @StorageProp('averaIsAdmin') @Watch('syncLocalCopyIdentity') localCopyAdminRole: boolean = false;
+  @State localCopyAdminNow: boolean = false;
+  @State showLocalCopySheet: boolean = false;
+  @State localCopySourceId: number = 0;
+  @State localCopyPageVisible: boolean = true;
+  private localCopySession: AccountSession = Store.I.captureSession();
   private detailActive: boolean = false;
   private bookmarkSeq: number = 0;
   private streamsLoadFailed: boolean = false;
@@ -292,6 +300,8 @@ export struct DetailPage {
 
   aboutToAppear(): void {
     this.detailActive = true;
+    this.localCopyPageVisible = true;
+    this.syncLocalCopyIdentity();
     // 播放器点「画中画」时由它发起交接，落地在这里（停内嵌 + 开浮窗）
     this.myHandoff = () => {
       this.handoffToFloat();
@@ -439,8 +449,40 @@ export struct DetailPage {
     this.expCap = cap;
   }
 
+  private syncLocalCopyIdentity(): void {
+    const admin: boolean = Store.I.me !== undefined && Store.I.isAdmin();
+    if (!Store.I.isSessionCurrent(this.localCopySession) || !admin) {
+      this.localCopySession = Store.I.captureSession();
+      this.showLocalCopySheet = false;
+      this.localCopySourceId = 0;
+    }
+    this.localCopyAdminNow = admin;
+  }
+
+  private openLocalCopy(sourceId: number): void {
+    this.syncLocalCopyIdentity();
+    if (!this.localCopyAdminNow || this.metaId <= 0) {
+      return;
+    }
+    this.showVersions = false;
+    this.startAt = -1;
+    this.versionHint = '';
+    this.localCopySourceId = sourceId > 0 ? sourceId : 0;
+    this.showLocalCopySheet = true;
+  }
+
+  private streamSourceId(s: StreamItem): number {
+    if (s.file_id > 0) {
+      return s.file_id;
+    }
+    return parseSourceId(s.key);
+  }
+
   aboutToDisappear(): void {
     this.detailActive = false;
+    this.localCopyPageVisible = false;
+    this.showLocalCopySheet = false;
+    this.localCopySourceId = 0;
     this.cancelBookmarkFlow();
     this.clearDetailFocus();
     this.focusKey = '';
@@ -1119,6 +1161,19 @@ export struct DetailPage {
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
+      if (this.localCopyAdminNow) {
+        Text('存到片库')
+          .fontSize(10)
+          .fontColor(Theme.ACCENT_INK)
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .backgroundColor(Theme.ACCENT_SOFT)
+          .border({ width: 0.5, color: Theme.inkAlpha(0.35) })
+          .borderRadius(Theme.R_PILL)
+          .onClick(() => {
+            this.openLocalCopy(file.id);
+          })
+      }
+
       SymbolGlyph($r('sys.symbol.play_fill'))
         .fontSize(10)
         .fontColor([Theme.ACCENT])
@@ -1358,6 +1413,7 @@ export struct DetailPage {
    */
   onPageHide(): void {
     this.detailActive = false;
+    this.localCopyPageVisible = false;
     this.cancelBookmarkFlow();
     this.clearDetailFocus();
   }
@@ -1368,6 +1424,8 @@ export struct DetailPage {
    */
   onPageShow(): void {
     this.detailActive = true;
+    this.localCopyPageVisible = true;
+    this.syncLocalCopyIdentity();
     if (!this.embedded) {
       setPageFullScreen(getContext(this), true);
     }
@@ -1416,6 +1474,11 @@ export struct DetailPage {
    * 下面露出来的就是详情，正好符合「退出全屏就该看到详情」。
    */
   onBackPress(): boolean {
+    if (this.showLocalCopySheet) {
+      this.showLocalCopySheet = false;
+      this.localCopySourceId = 0;
+      return true;
+    }
     if (this.showBookmarkSheet) {
       this.cancelBookmarkFlow();
       return true;
@@ -2956,6 +3019,22 @@ export struct DetailPage {
             .fontColor(Theme.TEXT_FAINT)
             .width('100%')
         }
+        if (this.localCopyAdminNow) {
+          Row() {
+            Text('存到片库（服务器）')
+              .fontSize(9.5)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .backgroundColor(Theme.ACCENT_SOFT)
+              .border({ width: 0.5, color: Theme.inkAlpha(0.35) })
+              .borderRadius(Theme.R_PILL)
+              .onClick(() => {
+                this.openLocalCopy(this.streamSourceId(s));
+              })
+          }
+          .width('100%')
+          .padding({ top: 2 })
+        }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -3030,6 +3109,12 @@ export struct DetailPage {
               Text(this.sheetNotice())
                 .fontSize(10)
                 .fontColor(Theme.TEXT_DIM)
+                .maxLines(2)
+            }
+            if (this.localCopyAdminNow) {
+              Text('「下载」存到此设备（离线）；「存到片库」存到电脑或 NAS 的片库')
+                .fontSize(9.5)
+                .fontColor(Theme.TEXT_FAINT)
                 .maxLines(2)
             }
           }
@@ -3108,7 +3193,7 @@ export struct DetailPage {
               // 版本：不同画质 / 来源
               ForEach(this.versionStreams(), (s: StreamItem) => {
                 this.VersionRow(s)
-              }, (s: StreamItem) => `ver-${s.key}`)
+              }, (s: StreamItem) => `ver-${s.key}-${this.localCopyAdminNow ? 1 : 0}`)
 
               // 分段：由服务端标记并已按在线优先与集号排好 —— 与版本分开列，不猜文件名或总集数
               if (this.partStreams().length > 0) {
@@ -3122,7 +3207,7 @@ export struct DetailPage {
 
                 ForEach(this.partStreams(), (s: StreamItem) => {
                   this.VersionRow(s)
-                }, (s: StreamItem) => `part-${s.key}`)
+                }, (s: StreamItem) => `part-${s.key}-${this.localCopyAdminNow ? 1 : 0}`)
               }
             }
             .width('100%')
@@ -4684,6 +4769,18 @@ export struct DetailPage {
                     Row({ space: 8 }) {
                       SectionHead({ title: this.filesTitle() })
                       Blank()
+                      if (this.localCopyAdminNow) {
+                        Text('本地保存')
+                          .fontSize(10.5)
+                          .fontColor(Theme.ACCENT_INK)
+                          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                          .backgroundColor(Theme.ACCENT_SOFT)
+                          .border({ width: 0.5, color: Theme.inkAlpha(0.35) })
+                          .borderRadius(Theme.R_PILL)
+                          .onClick(() => {
+                            this.openLocalCopy(0);
+                          })
+                      }
                       if (AppConfig.ENABLE_LOCAL_DELETE) {
                         Text('右滑删除')
                           .fontSize(10)
@@ -4694,7 +4791,7 @@ export struct DetailPage {
 
                     ForEach(this.versionFiles(), (file: MediaFile) => {
                       this.FileEntry(file)
-                    }, (file: MediaFile) => `ver-${file.id}`)
+                    }, (file: MediaFile) => `ver-${file.id}-${this.localCopyAdminNow ? 1 : 0}`)
 
                     if (this.partFiles().length > 0) {
                       Row() {
@@ -4707,7 +4804,7 @@ export struct DetailPage {
 
                       ForEach(this.partFiles(), (file: MediaFile) => {
                         this.FileEntry(file)
-                      }, (file: MediaFile) => `part-${file.id}`)
+                      }, (file: MediaFile) => `part-${file.id}-${this.localCopyAdminNow ? 1 : 0}`)
                     }
                   }
                   .alignItems(HorizontalAlign.Start)
@@ -5114,6 +5211,20 @@ export struct DetailPage {
 
         if (this.showBookmarkSheet) {
           this.BookmarkSheet()
+        }
+
+        if (this.showLocalCopySheet && this.localCopyAdminNow && this.metaId > 0) {
+          LocalCopyItemSheet({
+            itemId: this.metaId,
+            itemNumber: this.detail.number,
+            itemTitle: this.detail.title,
+            initialSourceId: this.localCopySourceId,
+            pageVisible: this.localCopyPageVisible,
+            onClose: () => {
+              this.showLocalCopySheet = false;
+              this.localCopySourceId = 0;
+            }
+          })
         }
 
         if (this.showCollections) {

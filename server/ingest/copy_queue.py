@@ -1,0 +1,143 @@
+"""Admin-only preview and explicit multi-edition saves. Browsing never opens the source."""
+from __future__ import annotations
+
+import json
+import uuid
+from collections import defaultdict
+
+from server.domains.source_parts import part_fields
+from server.ingest import copy_files as files
+from server.ingest.copy_files import CopyIssue
+from server.ingest.local_copies import MAX_PLANNED, ISSUES, _display, _target_stamp
+from server.providers.base import source_filename
+
+
+def _rows(service, *, q="", actor_id=0, requested=None):
+    """One read snapshot for every version of the selected works."""
+    args = []
+    if requested:
+        where = "i.id IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(sorted(requested)))
+    elif actor_id:
+        where = "i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?)"
+        args.append(actor_id)
+    else:
+        where = "(instr(lower(i.number),?) OR instr(lower(i.title),?))"
+        args.extend((q.lower(), q.lower()))
+    by_item = defaultdict(list)
+    with service.db.catalog_db() as db:
+        for r in db.execute(
+            "SELECT s.*, i.title,i.number,i.canonical_key,l.name AS library_name,p.origin_source_id "
+            "FROM catalog_items i JOIN catalog_sources s ON s.item_id=i.id "
+            "LEFT JOIN libraries l ON l.library_key=s.library_key "
+            "LEFT JOIN local_copy_proofs p ON p.local_source_id=s.id WHERE " + where +
+            " ORDER BY i.id DESC,s.id", args,
+        ):
+            by_item[r["item_id"]].append(dict(r))
+    return by_item
+
+
+def _proposed(service, rows, libraries, targets, target_key):
+    preferred = targets.get(target_key) if target_key else None
+    if target_key and not preferred:
+        raise CopyIssue("target")
+    for iid, sources in rows.items():
+        parts = part_fields(sources)
+        saved = {(s["origin_source_id"], s["library_key"]) for s in sources if s["origin_source_id"]}
+        entries = []
+        has_local = False
+        for src in sources:
+            entry = service._entry(src, libraries, targets, True)[0]
+            if entry["kind"] == "local" and entry["available"]:
+                has_local = True
+            allowed = [k for k in entry["target_keys"] if (not target_key or target_key == k)
+                       and (src["id"], k) not in saved]
+            if allowed:
+                # A segment title, the actual filename and the original edition
+                # label are all useful when the same work has different cuts.
+                entries.append(dict(entry, target_keys=allowed,
+                                    filename=source_filename(src["file_path"])[:240],
+                                    **parts.get(src["id"], {})))
+        if entries:
+            yield {"item_id": iid, "number": _display(sources[0]["number"]), "title": _display(sources[0]["title"]),
+                   "has_local": has_local, "sources": entries}
+
+
+def preview(service, owner, *, q="", actor_id=0, target_key="", offset=0):
+    service._authorise(owner)
+    q = q.strip()
+    actors = []
+    actor = None
+    with service.db.catalog_db() as db:
+        if actor_id:
+            actor = db.execute("SELECT id,canonical_name AS name FROM actors WHERE id=?", (actor_id,)).fetchone()
+            if not actor:
+                raise CopyIssue("changed")
+        elif q:
+            actors = [dict(r) for r in db.execute(
+                "SELECT a.id,a.canonical_name AS name, count(ia.item_id) AS works FROM actors a "
+                "JOIN item_actors ia ON ia.actor_id=a.id "
+                "WHERE instr(lower(a.canonical_name),?) OR instr(lower(a.aliases_json),?) "
+                "GROUP BY a.id ORDER BY lower(a.canonical_name)=? DESC,works DESC,a.id LIMIT 30",
+                (q.lower(), q.lower(), q.lower()),
+            )]
+    libraries = service._libraries()
+    targets = service._targets(libraries)
+    dests = [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()]
+    rows = _rows(service, actor_id=actor_id, q=q) if targets and (actor or q) else {}
+    works = list(_proposed(service, rows, libraries, targets, target_key))
+    selected = works[offset:offset+MAX_PLANNED]
+    return {"can_manage": True, "actor": dict(actor) if actor else None, "actors": actors, "targets": dests, "items": selected,
+            "total": len(works), "matched": len(rows), "has_more": offset+len(selected) < len(works),
+            "max_choices": MAX_PLANNED}
+
+
+def submit_batch(service, owner, selections):
+    service._authorise(owner)
+    if not 1 <= len(selections) <= MAX_PLANNED:
+        raise CopyIssue("busy")
+    if len({s.source_id for s in selections}) != len(selections):
+        raise CopyIssue("changed")
+    targets_requested = {s.target_library_key for s in selections}
+    if len(targets_requested) != 1:
+        raise CopyIssue("target")
+    key, = targets_requested
+    libraries = service._libraries()
+    targets = service._targets(libraries)
+    target = targets.get(key)
+    if not target:
+        raise CopyIssue("target")
+    rows = _rows(service, requested={s.item_id for s in selections})
+    sources = {s["id"]: s for items in rows.values() for s in items}
+    choices = {s["source_id"]: s for item in _proposed(service, rows, libraries, targets, key)
+               for s in item["sources"]}
+    size = 0
+    skipped, invalid, jobs = 0, [], []
+    dest = service._root(target)
+    with service.db.user_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for item in selections:
+            entry = choices.get(item.source_id)
+            src = sources.get(item.source_id)
+            if (not entry or not src or src["item_id"] != item.item_id or item.choice != entry["choice"]):
+                invalid.append({"source_id": item.source_id, "message": ISSUES["changed"]})
+                continue
+            identity = files.stamp(item.item_id, item.source_id, _target_stamp(target))
+            job = dict(job_id=uuid.uuid4().hex, user_id=owner, item_id=item.item_id,
+                       source_id=item.source_id, target_key=key, choice=item.choice)
+            result = service._enqueue(conn, job, src, target, identity, batch=True)
+            if result["job_id"] != job["job_id"]:
+                skipped += 1
+                continue
+            size += entry["size_bytes"]
+            jobs.append(result)
+        # Reserve headroom for already scheduled work on this same target.
+        if jobs:
+            reserved = conn.execute(
+                "SELECT coalesce(sum(max(0,bytes_total-bytes_done)),0) FROM local_copy_jobs "
+                "WHERE target_key=? AND state IN ('planned','queued','copying','checking','indexing')", (key,)
+            ).fetchone()[0]
+            files.verify_space(dest, max(size, reserved))
+    if jobs:
+        service._wake()
+    return {"submitted": len(jobs), "existing": skipped, "rejected": invalid, "jobs": jobs}

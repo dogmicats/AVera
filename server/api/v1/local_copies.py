@@ -1,5 +1,7 @@
 """Manual saving is a stronger permission than watching a title or downloading to one device."""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -17,6 +19,15 @@ class SaveChoice(BaseModel):
     choice: str = Field(min_length=1, max_length=128)
 
 
+class SaveBatch(BaseModel):
+    items: list[SaveChoice] = Field(min_length=1, max_length=1024)
+
+
+class QueueAction(BaseModel):
+    action: Literal["pause", "retry"]
+    job_ids: list[str] = Field(min_length=1, max_length=1024)
+
+
 def _failure(exc: CopyIssue):
     code = str(exc)
     raise HTTPException(status_code=403 if code == "permission" else 409,
@@ -28,13 +39,52 @@ def build_local_copies_router():
 
     @router.get("")
     def list_copies(item_id: int = Query(0, ge=0), user: AuthPrincipal = Depends(require_user),
+                    bucket: Literal["recent", "active", "attention", "ready"] = "recent",
+                    offset: int = Query(0, ge=0, le=1_000_000), q: str = Query("", max_length=160),
                     ctx: AppContext = Depends(get_ctx)):
         if not item_id and not user.is_admin:
             raise HTTPException(403, "请在有权限的影片详情中查看片源。")
         if item_id:
             assert_item_allowed(ctx, user, item_id=item_id)
         return ctx.local_copies.list(user.user_id, item_id, admin=user.is_admin,
-                                     allowed=resolve_allowed_library_keys(ctx, user))
+                                     allowed=resolve_allowed_library_keys(ctx, user), bucket=bucket,
+                                     offset=offset, q=q)
+
+    @router.get("/batch")
+    def plan(q: str = Query("", max_length=160), actor_id: int = Query(0, ge=0),
+             target_library_key: str = Query("", max_length=256), offset: int = Query(0, ge=0, le=1_000_000),
+             user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.copy_queue import preview
+        try:
+            return preview(ctx.local_copies, user.user_id, q=q, actor_id=actor_id,
+                           target_key=target_library_key, offset=offset)
+        except CopyIssue as exc:
+            _failure(exc)
+
+    @router.post("/batch")
+    def batch(payload: SaveBatch, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.copy_queue import submit_batch
+        try:
+            return submit_batch(ctx.local_copies, user.user_id, payload.items)
+        except CopyIssue as exc:
+            _failure(exc)
+        except OSError:
+            _failure(CopyIssue("target"))
+
+    @router.post("/control")
+    def control(payload: QueueAction, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        op = ctx.local_copies.pause if payload.action == "pause" else ctx.local_copies.retry
+        done, rejected = [], []
+        for job_id in dict.fromkeys(payload.job_ids):
+            try:
+                info = op(user.user_id, job_id)
+                if info["state"] in (("paused",) if payload.action == "pause" else ("queued", "copying")) or info.get("pausing"):
+                    done.append(job_id)
+                else:
+                    rejected.append({"job_id": job_id, "message": "任务状态已变化，请刷新查看。"})
+            except CopyIssue as exc:
+                rejected.append({"job_id": job_id, "message": ISSUES.get(str(exc), ISSUES["source"])})
+        return {"accepted": done, "rejected": rejected}
 
     @router.get("/candidates")
     def candidates(q: str = Query("", max_length=160), user: AuthPrincipal = Depends(require_admin),
@@ -48,6 +98,20 @@ def build_local_copies_router():
         try:
             return ctx.local_copies.submit(user.user_id, payload.item_id, payload.source_id,
                                            payload.target_library_key, payload.choice)
+        except CopyIssue as exc:
+            _failure(exc)
+
+    @router.post("/{job_id}/pause")
+    def pause(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        try:
+            return ctx.local_copies.pause(user.user_id, job_id)
+        except CopyIssue as exc:
+            _failure(exc)
+
+    @router.post("/{job_id}/discard")
+    def discard(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        try:
+            return ctx.local_copies.discard(user.user_id, job_id)
         except CopyIssue as exc:
             _failure(exc)
 

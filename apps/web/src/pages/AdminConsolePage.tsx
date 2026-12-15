@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Cpu,
+  Download,
   Eye,
   EyeOff,
   FolderOpen,
@@ -84,8 +85,9 @@ import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPane
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import { WarmupPanel } from '@/components/admin/WarmupPanel';
+import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
 
-type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system';
+type AdminTab = 'overview' | 'sources' | 'copies' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -94,6 +96,7 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   sources: 'sources',
   library: 'sources',
   libraries: 'sources',
+  copies: 'copies',
   cleanup: 'cleanup',
   quality: 'cleanup',
   scraper: 'scraper',
@@ -115,6 +118,7 @@ const TAB_ALIASES: Record<string, AdminTab> = {
 const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: '总览', icon: Activity },
   { key: 'sources', label: '片源', icon: FolderOpen },
+  { key: 'copies', label: '本地保存', icon: Download },
   { key: 'cleanup', label: '洗版清理', icon: HardDrive },
   { key: 'scraper', label: '刮削', icon: Sparkles },
   { key: 'logs', label: '任务日志', icon: ScrollText },
@@ -195,6 +199,9 @@ export const AdminConsolePage: React.FC = () => {
       ) : null}
       {tab === 'sources' || tab === 'cleanup' ? (
         <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
+      ) : null}
+      {tab === 'copies' ? (
+        <LocalCopyManager onGoSources={() => switchTab('sources')} />
       ) : null}
       {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
       {tab === 'logs' ? <TaskLogsPanel /> : null}

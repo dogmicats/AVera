@@ -78,11 +78,13 @@ def files_for(ctx, target_id, allowed, search, offset):
 
 
 def assign(ctx, user_id, allowed, target_id, *, source_id, version, target, undo=False):
+    from server.ingest.local_copies import ACTIVE
+
     stale = "文件或归属已变化，请刷新后重新核对。"
     with ctx.db.user_db() as user:
         if user.execute(
             "SELECT 1 FROM local_copy_jobs WHERE (source_id=? OR local_source_id=?) "
-            "AND state IN ('queued','copying','checking','indexing')", (source_id, source_id),
+            "AND state IN (SELECT value FROM json_each(?))", (source_id, source_id, json.dumps(ACTIVE)),
         ).fetchone():
             raise ValueError("此文件正在保存到本地库，等完成后再修改归属。")
     with ctx.db.catalog_db() as conn:

@@ -3,21 +3,27 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   HardDrive,
   Loader2,
+  PauseCircle,
   Play,
+  PlayCircle,
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
 import { transport, TransportError } from '@/adapters/transport';
 import {
+  discardLocalCopy,
   fetchLocalCopies,
   listCopyCandidates,
+  pauseLocalCopy,
   requestLocalCopy,
   retryLocalCopy,
   type Copies,
@@ -51,7 +57,7 @@ const UNSAFE_URL_RE = /\b(?:https?|rtsp|rtmp|ftp|ftps|smb|file|wss?):\/\/|\bmagn
 const UNSAFE_SECRET_RE =
   /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth(?:orization)?|bearer\s+\S+|secret|password|passwd|cookie|session[_-]?id|x-avera-csrf|sk-[a-z0-9]{8,}|token=[a-z0-9._-]+)/i;
 const UNSAFE_RAW_ERROR_RE =
-  /(?:traceback\b|stack\s*trace|exception:|errno\b|eacces|enoent|enospc|etimedout|econnrefused|econnreset|sqlite|http\s*[45]\d\d|status\s*code\s*[45]\d\d|typeerror|valueerror|runtimeerror|referenceerror|syntaxerror|json\.parse|unexpected\s+token|failed\s+to\s+fetch|networkerror|aborterror|[a-z]:\\[^\s]+|\/(?:usr|var|etc|app|opt|root|home|mnt|volume\d*)\/[^\s]+)/i;
+  /(?:traceback\b|stack\s*trace|exception:|errno\b|eacces|enoent|enospc|etimedout|econnrefused|econnreset|oserror|ioerror|permissionerror|filenotfounderror|sqlite|sqlstate|database\s+is\s+locked|http\s*[45]\d\d|status\s*code\s*[45]\d\d|typeerror|valueerror|runtimeerror|referenceerror|syntaxerror|json\.parse|unexpected\s+token|failed\s+to\s+fetch|networkerror|aborterror|[a-z]:\\[^\s]+|\\\\[^\s]+|\/(?:usr|var|etc|app|opt|root|home|mnt|media|data|storage|srv|tmp|users|volumes|volume\d*)\/[^\s]+)/i;
 
 export function isActiveLocalCopyState(state: LocalCopyJob['state']): boolean {
   return ACTIVE_STATES.has(state);
@@ -65,6 +71,32 @@ export function sanitizeCopyMessage(raw: unknown, fallback = ''): string {
     return fallback;
   }
   return cleaned.length > 140 ? `${cleaned.slice(0, 139)}…` : cleaned;
+}
+
+export function formatSafeFileName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!trimmed || UNSAFE_URL_RE.test(trimmed) || UNSAFE_SECRET_RE.test(trimmed)) return '';
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  const base = parts.length > 0 ? parts[parts.length - 1] : '';
+  return sanitizeCopyMessage(base, '');
+}
+
+export function formatCopyUpdatedAt(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const dt = new Date(trimmed);
+  if (Number.isNaN(dt.getTime())) return '';
+  const now = new Date();
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mi = String(dt.getMinutes()).padStart(2, '0');
+  if (dt.getFullYear() !== now.getFullYear()) {
+    return `${dt.getFullYear()}-${mm}-${dd} ${hh}:${mi}`;
+  }
+  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 export function formatLocalCopyError(err: unknown, fallback = '操作未能完成，请稍后重试'): string {
@@ -219,7 +251,7 @@ export const LocalCopyConfirmPanel: React.FC<{
       </div>
 
       <div className="space-y-1.5">
-        <div className="text-[11px] text-[var(--text-dim)]">保存目标（运行服务的电脑 / NAS 本地库）</div>
+        <div className="text-[11px] text-[var(--text-dim)]">保存目标（存到 AVera 所在的电脑或 NAS）</div>
         {targets.length === 1 ? (
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] text-[11px] text-[var(--ink)] font-medium">
             <HardDrive className="w-3 h-3 shrink-0" />
@@ -281,93 +313,173 @@ export const LocalCopyJobCard: React.FC<{
   job: LocalCopyJob;
   showTitle?: boolean;
   canManage: boolean;
+  pausingAction?: boolean;
   retrying?: boolean;
+  discarding?: boolean;
+  onPause?: (job: LocalCopyJob) => void;
   onRetry?: (job: LocalCopyJob) => void;
+  onDiscard?: (job: LocalCopyJob) => Promise<boolean> | void;
   onPlayReady?: (job: LocalCopyJob) => void;
   onOpenItem?: (itemId: number) => void;
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (job: LocalCopyJob) => void;
   compact?: boolean;
 }> = ({
   job,
   showTitle = false,
   canManage,
+  pausingAction = false,
   retrying = false,
+  discarding = false,
+  onPause,
   onRetry,
+  onDiscard,
   onPlayReady,
   onOpenItem,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
   compact = false,
 }) => {
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  useEffect(() => {
+    setConfirmDiscard(false);
+  }, [job.job_id, job.can_discard, job.state, canManage]);
+
   const active = isActiveLocalCopyState(job.state);
-  const stateLabel = LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中';
+  const isPausing = Boolean(job.pausing);
+  const stateLabel = isPausing ? '正在暂停' : (LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中');
   const statusText = sanitizeCopyMessage(job.status_text, stateLabel);
+  const safeTitle = sanitizeCopyMessage(job.title, job.item_id > 0 ? `影片 #${job.item_id}` : '本地保存任务');
+  const safeLabel = sanitizeCopyMessage(job.label, '');
+  const safeTargetName = sanitizeCopyMessage(job.target_name, '');
+  const updatedAtText = formatCopyUpdatedAt(job.updated_at);
+  const resumeBytes =
+    typeof job.resume_bytes === 'number' && Number.isFinite(job.resume_bytes) && job.resume_bytes > 0
+      ? job.resume_bytes
+      : 0;
   const failureNote =
     job.state === 'failed'
       ? sanitizeCopyMessage(job.message, '保存未完成，请检查源片连接和目标目录空间后重试')
       : sanitizeCopyMessage(job.message, '');
   const hasProgress = job.bytes_total > 0;
   const pct = hasProgress ? Math.max(0, Math.min(100, Math.round((job.bytes_done / job.bytes_total) * 100))) : null;
+  const canPauseNow = canManage && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
+  const canRetryNow = canManage && Boolean(job.can_retry) && Boolean(onRetry);
+  const canDiscardNow = canManage && Boolean(job.can_discard) && job.state !== 'ready' && Boolean(onDiscard);
+  const anyBusy = pausingAction || retrying || discarding;
+  const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : '重新复制';
 
   return (
     <div
       className={[
-        'rounded-xl border text-xs space-y-1.5',
-        compact ? 'px-3 py-2 bg-black/30 border-[var(--stroke)]' : 'p-3 bg-white/[0.04] border-[var(--stroke)]',
+        'rounded-xl border text-xs space-y-2',
+        compact ? 'px-3 py-2.5 bg-black/30 border-[var(--stroke)]' : 'p-3.5 bg-white/[0.04] border-[var(--stroke)]',
+        selected ? 'border-[var(--accent)] bg-[var(--soft)]' : '',
       ].join(' ')}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          {showTitle ? (
-            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              {onOpenItem && job.item_id > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => onOpenItem(job.item_id)}
-                  className="text-xs font-semibold text-white hover:text-[var(--ink)] truncate text-left cursor-pointer"
-                >
-                  {job.title || `影片 #${job.item_id}`}
-                </button>
-              ) : (
-                <span className="text-xs font-semibold text-white truncate">
-                  {job.title || `影片 #${job.item_id}`}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          {selectable && onToggleSelect ? (
+            <label className="pt-0.5 shrink-0 cursor-pointer">
+              <input
+                type="checkbox"
+                aria-label={`选择任务 ${safeTitle}`}
+                checked={selected}
+                disabled={anyBusy}
+                onChange={() => onToggleSelect(job)}
+                className="w-3.5 h-3.5 accent-[var(--accent)] cursor-pointer"
+              />
+            </label>
+          ) : null}
+          <div className="min-w-0 flex-1 space-y-1">
+            {showTitle ? (
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                {onOpenItem && job.item_id > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenItem(job.item_id)}
+                    className="text-xs font-semibold text-white hover:text-[var(--ink)] break-words text-left cursor-pointer"
+                  >
+                    {safeTitle}
+                  </button>
+                ) : (
+                  <span className="text-xs font-semibold text-white break-words">{safeTitle}</span>
+                )}
+                {safeLabel ? (
+                  <span className="text-[11px] text-[var(--text-dim)] break-words">· {safeLabel}</span>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
+              <span
+                className={[
+                  'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0',
+                  job.state === 'ready'
+                    ? 'bg-[var(--soft)] text-[var(--ink)]'
+                    : job.state === 'failed'
+                      ? 'bg-white/[0.08] text-[var(--danger)]'
+                      : isPausing || job.state === 'paused'
+                        ? 'bg-white/[0.08] text-[var(--gold)]'
+                        : active
+                          ? 'bg-[var(--soft)] text-[var(--ink)]'
+                          : 'bg-white/[0.08] text-[var(--text-dim)]',
+                ].join(' ')}
+              >
+                {active || isPausing ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : null}
+                {job.state === 'ready' ? <CheckCircle2 className="w-2.5 h-2.5" /> : null}
+                {stateLabel}
+              </span>
+              {safeTargetName ? <span>目标：{safeTargetName}</span> : null}
+              {statusText && statusText !== stateLabel ? <span className="break-words">· {statusText}</span> : null}
+              {hasProgress && (active || job.state === 'paused') ? (
+                <span className="tabular-nums text-[var(--ink)]">
+                  · {formatBytes(job.bytes_done)} / {formatBytes(job.bytes_total)}
+                  {pct !== null ? ` (${pct}%)` : ''}
                 </span>
-              )}
-              {job.label ? (
-                <span className="text-[11px] text-[var(--text-dim)] truncate">· {job.label}</span>
+              ) : null}
+              {updatedAtText ? (
+                <span className="text-[10px] text-[var(--text-faint)] tabular-nums">· {updatedAtText}</span>
               ) : null}
             </div>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
-            <span
-              className={[
-                'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold',
-                job.state === 'ready'
-                  ? 'bg-[var(--soft)] text-[var(--ink)]'
-                  : job.state === 'failed'
-                    ? 'bg-white/[0.08] text-[var(--danger)]'
-                    : active
-                      ? 'bg-[var(--soft)] text-[var(--ink)]'
-                      : 'bg-white/[0.08] text-[var(--text-dim)]',
-              ].join(' ')}
-            >
-              {active ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : null}
-              {job.state === 'ready' ? <CheckCircle2 className="w-2.5 h-2.5" /> : null}
-              {stateLabel}
-            </span>
-            {job.target_name ? <span>目标：{job.target_name}</span> : null}
-            {statusText && statusText !== stateLabel ? <span className="truncate">· {statusText}</span> : null}
-            {hasProgress && (active || job.state === 'paused') ? (
-              <span className="tabular-nums text-[var(--ink)]">
-                · {formatBytes(job.bytes_done)} / {formatBytes(job.bytes_total)}
-                {pct !== null ? ` (${pct}%)` : ''}
-              </span>
-            ) : null}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {job.state === 'failed' && canManage && job.can_retry && onRetry ? (
-            <GlassCapsule size="sm" disabled={retrying} onClick={() => onRetry(job)}>
-              <RotateCcw className={`w-3 h-3 ${retrying ? 'animate-spin' : ''}`} />
-              {retrying ? '重试中…' : '重试'}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {canPauseNow ? (
+            <GlassCapsule size="sm" disabled={anyBusy} onClick={() => onPause?.(job)}>
+              {pausingAction ? <Loader2 className="w-3 h-3 animate-spin" /> : <PauseCircle className="w-3 h-3" />}
+              {pausingAction ? '暂停中…' : '暂停'}
+            </GlassCapsule>
+          ) : null}
+          {canRetryNow ? (
+            <GlassCapsule size="sm" disabled={anyBusy} onClick={() => onRetry?.(job)}>
+              {retrying ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : resumeBytes > 0 ? (
+                <PlayCircle className="w-3 h-3 text-[var(--ink)]" />
+              ) : (
+                <RotateCcw className="w-3 h-3" />
+              )}
+              {retryButtonLabel}
+            </GlassCapsule>
+          ) : null}
+          {canDiscardNow ? (
+            <GlassCapsule
+              size="sm"
+              active={confirmDiscard}
+              disabled={anyBusy}
+              onClick={() => setConfirmDiscard((v) => !v)}
+            >
+              <Trash2 className="w-3 h-3" />
+              清理暂存
+            </GlassCapsule>
+          ) : null}
+          {showTitle && !compact && onOpenItem && job.item_id > 0 ? (
+            <GlassCapsule size="sm" onClick={() => onOpenItem(job.item_id)}>
+              查看文件
             </GlassCapsule>
           ) : null}
           {job.state === 'ready' && job.local_source_id != null && onPlayReady ? (
@@ -378,19 +490,54 @@ export const LocalCopyJobCard: React.FC<{
         </div>
       </div>
 
-      {hasProgress && active ? (
+      {hasProgress && (active || job.state === 'paused') ? (
         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
           <div
-            className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+            className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-300 ${job.state === 'paused' ? 'opacity-55' : ''}`}
             style={{ width: `${pct ?? 0}%` }}
           />
         </div>
       ) : null}
 
+      {resumeBytes > 0 && (
+        <div className="text-xs text-[var(--ink)]">可接着复制 · 已保留 {formatBytes(resumeBytes)}</div>
+      )}
+
       {job.state === 'failed' && failureNote ? (
-        <div className="text-[11px] text-[var(--danger)] leading-relaxed">{failureNote}</div>
+        <div className="text-[11px] text-[var(--danger)] leading-relaxed break-words">{failureNote}</div>
       ) : job.state !== 'ready' && failureNote && failureNote !== statusText ? (
-        <div className="text-[11px] text-[var(--text-faint)] leading-relaxed">{failureNote}</div>
+        <div className="text-[11px] text-[var(--text-faint)] leading-relaxed break-words">{failureNote}</div>
+      ) : null}
+
+      {confirmDiscard && canDiscardNow ? (
+        <div
+          role="region"
+          aria-label="确认永久清除暂存"
+          className="p-3 rounded-xl bg-black/40 border border-[var(--danger)] space-y-2"
+        >
+          <div className="text-xs font-semibold text-white">确认永久清除此未完成任务与暂存文件？</div>
+          <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+            只删除这条未完成记录和已复制的部分，无法恢复。原文件和收藏保持不变。
+          </p>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <GlassCapsule size="sm" disabled={discarding} onClick={() => setConfirmDiscard(false)}>
+              取消
+            </GlassCapsule>
+            <button
+              type="button"
+              disabled={discarding}
+              onClick={async () => {
+                if (!onDiscard || discarding) return;
+                const ok = await onDiscard(job);
+                if (ok !== false) setConfirmDiscard(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border border-[var(--danger)] bg-black/35 text-[var(--danger)] hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {discarding ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+              {discarding ? '清除中…' : '确认永久清除'}
+            </button>
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -452,11 +599,15 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   const [confirmSourceId, setConfirmSourceId] = useState<number | null>(null);
   const [submitError, setSubmitError] = useState('');
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
+  const [pausingMap, setPausingMap] = useState<Record<string, boolean>>({});
   const [retryingMap, setRetryingMap] = useState<Record<string, boolean>>({});
+  const [discardingMap, setDiscardingMap] = useState<Record<string, boolean>>({});
 
   const searchSeqRef = useRef(0);
   const submittingRef = useRef<Set<string>>(new Set());
+  const pausingRef = useRef<Set<string>>(new Set());
   const retryingRef = useRef<Set<string>>(new Set());
+  const discardingRef = useRef<Set<string>>(new Set());
   const prevScopeRef = useRef(userScope);
   const seenReadyRef = useRef<Set<string>>(new Set());
   const hadActiveRef = useRef(false);
@@ -485,7 +636,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     enabled: isAdmin && !transport.isDemoMode(),
     retry: false,
     refetchInterval: (q) =>
-      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state)))
+      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
         ? 3500
         : false,
   });
@@ -512,7 +663,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     enabled: open && canManage && Boolean(selectedCandidate && selectedCandidate.item_id > 0),
     retry: false,
     refetchInterval: (q) =>
-      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state)))
+      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
         ? 3500
         : false,
   });
@@ -618,7 +769,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
       setConfirmSourceId(null);
       pushToast('已加入手动入库队列', 'accent');
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
         qc.invalidateQueries({ queryKey: ['local-copies', 'item', itemId, userScope] }),
       ]);
     } catch (e) {
@@ -629,24 +780,86 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     }
   };
 
+  const handlePauseJob = async (job: LocalCopyJob) => {
+    if (!canManage || !job.can_pause || job.pausing || pausingRef.current.has(job.job_id)) return;
+    pausingRef.current.add(job.job_id);
+    setPausingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      const updated = await pauseLocalCopy(job.job_id);
+      pushToast(
+        updated?.pausing
+          ? '已请求暂停，正在保存当前断点'
+          : updated?.state === 'paused'
+            ? '任务已暂停'
+            : '已更新任务状态',
+        'accent',
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '暂停任务失败，请稍后重试'), 'danger');
+    } finally {
+      pausingRef.current.delete(job.job_id);
+      setPausingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
   const handleRetryJob = async (job: LocalCopyJob) => {
     if (!canManage || !job.can_retry || retryingRef.current.has(job.job_id)) return;
     retryingRef.current.add(job.job_id);
     setRetryingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
       await retryLocalCopy(job.job_id);
-      pushToast('已重新提交该项入库任务', 'accent');
+      const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
+      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
         job.item_id > 0
           ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
           : Promise.resolve(),
       ]);
     } catch (e) {
-      pushToast(formatLocalCopyError(e, '重试失败，请稍后重试'), 'danger');
+      pushToast(formatLocalCopyError(e, '继续复制失败，请稍后重试'), 'danger');
     } finally {
       retryingRef.current.delete(job.job_id);
       setRetryingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const handleDiscardJob = async (job: LocalCopyJob): Promise<boolean> => {
+    if (!canManage || !job.can_discard || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
+      return false;
+    }
+    discardingRef.current.add(job.job_id);
+    setDiscardingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      await discardLocalCopy(job.job_id);
+      pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+      return true;
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '清理暂存失败，请稍后重试'), 'danger');
+      return false;
+    } finally {
+      discardingRef.current.delete(job.job_id);
+      setDiscardingMap((prev) => {
         const next = { ...prev };
         delete next[job.job_id];
         return next;
@@ -693,7 +906,12 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
               <SectionHeader
                 title="选择作品与版本"
                 badge={`${targets.length} 个可用目标`}
-                subtitle="仅将你明确确认的版本复制到运行服务的本地库目录"
+                subtitle="仅将你明确确认的版本另存到 AVera 所在的电脑或 NAS"
+                action={
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=copies')}>
+                    本地保存管理 <ArrowRight className="w-3 h-3" />
+                  </GlassCapsule>
+                }
               />
 
               <form
@@ -874,8 +1092,12 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                                 job={job}
                                 compact
                                 canManage={canManage}
+                                pausingAction={Boolean(pausingMap[job.job_id])}
                                 retrying={Boolean(retryingMap[job.job_id])}
+                                discarding={Boolean(discardingMap[job.job_id])}
+                                onPause={(j) => void handlePauseJob(j)}
                                 onRetry={(j) => void handleRetryJob(j)}
+                                onDiscard={(j) => handleDiscardJob(j)}
                                 onPlayReady={(j) => {
                                   if (j.local_source_id != null) {
                                     navigate(`/play/${selectedCandidate.item_id}?key=${encodeURIComponent(`f${j.local_source_id}`)}`);
@@ -892,8 +1114,11 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
               ) : null}
             </div>
           ) : (
-            <div className="text-[11px] text-[var(--text-dim)]">
-              当前没有开启「接收手动保存的副本」的本地库目录，以下仅展示历史手动入库记录。
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+              <span>当前没有开启「接收手动保存的副本」的本地库目录，以下仅展示历史手动入库记录。</span>
+              <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=copies')}>
+                本地保存管理 <ArrowRight className="w-3 h-3" />
+              </GlassCapsule>
             </div>
           )}
 
@@ -903,9 +1128,14 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
               title="最近任务"
               badge={recentJobs.length > 0 ? `${recentJobs.length} 项` : '暂无'}
               action={
-                <GlassCapsule size="sm" disabled={manageQuery.isFetching} onClick={() => void manageQuery.refetch()}>
-                  <RefreshCw className={`w-3.5 h-3.5 ${manageQuery.isFetching ? 'animate-spin' : ''}`} /> 刷新
-                </GlassCapsule>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=copies')}>
+                    批量与全部任务 <ArrowRight className="w-3 h-3" />
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" disabled={manageQuery.isFetching} onClick={() => void manageQuery.refetch()}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${manageQuery.isFetching ? 'animate-spin' : ''}`} /> 刷新
+                  </GlassCapsule>
+                </div>
               }
             />
             {recentJobs.length === 0 ? (
@@ -920,8 +1150,12 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                     job={job}
                     showTitle
                     canManage={canManage}
+                    pausingAction={Boolean(pausingMap[job.job_id])}
                     retrying={Boolean(retryingMap[job.job_id])}
+                    discarding={Boolean(discardingMap[job.job_id])}
+                    onPause={(j) => void handlePauseJob(j)}
                     onRetry={(j) => void handleRetryJob(j)}
+                    onDiscard={(j) => handleDiscardJob(j)}
                     onOpenItem={(iid) => navigate(`/item/${iid}?tab=files`)}
                     onPlayReady={(j) => {
                       if (j.item_id > 0 && j.local_source_id != null) {

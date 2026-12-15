@@ -139,8 +139,67 @@ def _record_ownership(path: Path):
         log.write(json.dumps(path.name) + "\n")
 
 
+
+# A crash can leave extra unwritten/unconfirmed blocks after the last durable
+# checkpoint. Only reuse the authenticated prefix of a file owned by this job.
+CHECKPOINT = 16 * BLOCK
+SAMPLE = 64 * 1024
+
+
+def _extent(path: Path) -> str:
+    """An in-place edit, replaced mount or changed file must invalidate the prefix."""
+    st = path.stat()
+    return stamp(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _local_id(handle) -> str:
+    st = os.fstat(handle.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise CopyIssue("conflict")
+    return stamp(st.st_dev, st.st_ino)
+
+
+def _resume_prefix(path: Path, source: Path, record: dict, size: int, check: Callable):
+    """Rehash the actual local bytes, then compare small remote boundary samples."""
+    at = int(record.get("bytes") or 0)
+    if record.get("extent") != _extent(source) or not 0 < at <= size:
+        raise CopyIssue("changed")
+    if (not regular(path) or path.stat().st_size < at or record.get("name") != path.name
+            or path.stat().st_nlink != 1):
+        raise CopyIssue("conflict")
+    digest = hashlib.sha256()
+    with path.open("rb") as previous, source.open("rb") as origin:
+        if record.get("file") != _local_id(previous):
+            raise CopyIssue("conflict")
+        while previous.tell() < at:
+            check()
+            piece = previous.read(min(BLOCK, at - previous.tell()))
+            if not piece:
+                raise CopyIssue("incomplete")
+            digest.update(piece)
+        if digest.hexdigest() != record.get("sha256"):
+            raise CopyIssue("incomplete")
+        n = min(SAMPLE, at)
+        for pos in sorted({0, (at - n) // 2, at - n}):
+            check()
+            previous.seek(pos)
+            origin.seek(pos)
+            data = previous.read(n)
+            if len(data) != n or origin.read(n) != data:
+                raise CopyIssue("changed")
+    return at, digest
+
+
+def _remainder(path: Path, offset: int) -> Iterator[bytes]:
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        while data := handle.read(BLOCK):
+            yield data
+
+
 def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
-            progress: Callable, limit: int) -> dict[str, Any]:
+            progress: Callable, limit: int, *, source: Path | None = None, resume: dict | None = None,
+            checkpoint: Callable | None = None) -> dict[str, Any]:
     """Write exclusively to an owned stage. Unknown sizes need independent hash evidence."""
     suffix = str(stream.get("suffix") or "").lower()
     size = int(stream.get("size_bytes") or 0)
@@ -151,32 +210,67 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
         raise CopyIssue("invalid")
     if size > limit:
         raise CopyIssue("capacity")
-    verify_space(stage, size)
     name = sanitize_segment(base, max_bytes=128, fallback="AVera") + suffix
     dst = stage / name
     count = 0
     digest = hashlib.sha256()
-    progress(0, size)
-    with dst.open("xb") as out:
-        _record_ownership(dst)
-        for data in stream["chunks"]:
-            check()
-            if not isinstance(data, (bytes, bytearray, memoryview)):
-                raise CopyIssue("invalid")
-            if not data:
-                continue
-            if count + len(data) > limit:
-                raise CopyIssue("capacity")
-            if size and count + len(data) > size:
-                raise CopyIssue("incomplete")
-            if count // (16 * BLOCK) != (count + len(data)) // (16 * BLOCK) or not count:
-                verify_space(stage, len(data))
-            out.write(data)
-            digest.update(data)
-            count += len(data)
-            progress(count, size)
-        out.flush()
-        os.fsync(out.fileno())
+    chunks = stream["chunks"]
+    extent = _extent(source) if source is not None else ""
+    if resume:
+        if not extent:
+            raise CopyIssue("changed")
+        count, digest = _resume_prefix(dst, source, resume, size, check)
+        chunks = _remainder(source, count)
+    verify_space(stage, size - count)
+    progress(count, size)
+    saved = count
+    with dst.open("r+b" if resume else "xb") as out:
+        if resume:
+            if _local_id(out) != resume["file"]:
+                raise CopyIssue("conflict")
+            out.seek(count)
+            out.truncate()
+        else:
+            _record_ownership(dst)
+
+        def commit_prefix():
+            nonlocal saved
+            if not (checkpoint and extent and count >= BLOCK and count > saved):
+                return
+            out.flush()
+            os.fsync(out.fileno())
+            checkpoint({"name": name, "extent": extent, "bytes": count, "size": size,
+                        "sha256": digest.hexdigest(), "file": _local_id(out)})
+            saved = count
+
+        try:
+            for data in chunks:
+                check()
+                if not isinstance(data, (bytes, bytearray, memoryview)):
+                    raise CopyIssue("invalid")
+                if not data:
+                    continue
+                if count + len(data) > limit:
+                    raise CopyIssue("capacity")
+                if size and count + len(data) > size:
+                    raise CopyIssue("incomplete")
+                if count // CHECKPOINT != (count + len(data)) // CHECKPOINT or not count:
+                    verify_space(stage, len(data))
+                if out.write(data) != len(data):
+                    raise CopyIssue("incomplete")
+                digest.update(data)
+                count += len(data)
+                if count - saved >= CHECKPOINT:
+                    commit_prefix()
+                progress(count, size)
+            commit_prefix()
+            out.flush()
+            os.fsync(out.fileno())
+        except (CopyIssue, OSError):
+            commit_prefix()
+            raise
+    if extent and _extent(source) != extent:
+        raise CopyIssue("changed")
     sha = digest.hexdigest()
     if not count or (size and count != size) or (expected and sha != expected) or dst.stat().st_size != count:
         raise CopyIssue("incomplete")

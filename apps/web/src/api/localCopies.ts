@@ -16,6 +16,11 @@ export interface CopySource {
   target_keys: string[];
   // Only byte-confirmed pairs, not a guess from similar titles or durations.
   same_cut_ids: number[];
+  filename?: string;
+  source_title?: string;
+  part_group?: number;
+  part_number?: number;
+  part_count?: number;
 }
 export interface LocalCopyJob {
   job_id: string;
@@ -30,17 +35,113 @@ export interface LocalCopyJob {
   bytes_done: number;
   bytes_total: number;
   can_retry: boolean;
+  can_pause?: boolean;
+  pausing?: boolean;
+  resume_bytes?: number;
+  can_discard?: boolean;
+  verify_only?: boolean;
+  updated_at?: string;
   local_source_id: number | null;
 }
+export type LocalCopyBucket = 'recent' | 'active' | 'attention' | 'ready';
+
+export interface LocalCopyCounts {
+  all: number;
+  active: number;
+  attention: number;
+  ready: number;
+}
+
+export interface LocalCopyTarget {
+  library_key: string;
+  name: string;
+}
+
 export interface Copies {
   item_id: number;
   sources: CopySource[];
-  targets: Array<{library_key: string; name: string}>;
+  targets: LocalCopyTarget[];
   jobs: LocalCopyJob[];
   can_manage: boolean;
+  counts?: LocalCopyCounts;
+  has_more?: boolean;
 }
+
+export interface LocalCopyListParams {
+  bucket?: LocalCopyBucket;
+  offset?: number;
+  q?: string;
+}
+
+export interface LocalCopyControlResult {
+  accepted: string[];
+  rejected: Array<{ job_id: string; message: string }>;
+}
+
+export interface BatchCopyActor {
+  id: number;
+  name: string;
+  works: number;
+}
+
+export interface BatchCopySource extends CopySource {
+  filename: string;
+}
+
+export interface BatchCopyItem {
+  item_id: number;
+  number: string;
+  title: string;
+  has_local: boolean;
+  sources: BatchCopySource[];
+}
+
+export interface BatchCopyPreview {
+  actors: BatchCopyActor[];
+  actor: { id: number; name: string } | null;
+  targets: LocalCopyTarget[];
+  items: BatchCopyItem[];
+  matched: number;
+  total: number;
+  has_more: boolean;
+  max_choices: number;
+}
+
+export interface BatchCopyPreviewParams {
+  q?: string;
+  actorId?: number;
+  targetLibraryKey?: string;
+  offset?: number;
+}
+
+export interface BatchCopySubmitItem {
+  item_id: number;
+  source_id: number;
+  target_library_key: string;
+  choice: string;
+}
+
+export interface BatchCopySubmitResult {
+  submitted: number;
+  existing: number;
+  rejected: Array<{ source_id: number; message: string }>;
+  jobs: LocalCopyJob[];
+}
+
 export const fetchLocalCopies = (itemId?: number) =>
   transport.request<Copies>('/api/v1/local-copies' + (itemId ? '?item_id=' + itemId : ''));
+
+export const fetchLocalCopyList = (params: LocalCopyListParams = {}, signal?: AbortSignal) => {
+  const qs = new URLSearchParams();
+  if (params.bucket) qs.set('bucket', params.bucket);
+  if (typeof params.offset === 'number' && Number.isFinite(params.offset) && params.offset > 0) {
+    qs.set('offset', String(Math.floor(params.offset)));
+  }
+  const trimmed = typeof params.q === 'string' ? params.q.trim() : '';
+  if (trimmed) qs.set('q', trimmed);
+  const suffix = qs.toString();
+  return transport.request<Copies>('/api/v1/local-copies' + (suffix ? '?' + suffix : ''), signal ? { signal } : undefined);
+};
 
 export const listCopyCandidates = (q: string) =>
   transport.request<{items: Array<{item_id: number; title: string; number: string}>}>(
@@ -53,8 +154,52 @@ export const requestLocalCopy = (item: number, from: CopySource, to: string) =>
     body: JSON.stringify({item_id: item, source_id: from.source_id, target_library_key: to, choice: from.choice}),
   });
 
+export const pauseLocalCopy = (job: string) =>
+  transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job) + '/pause', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+
 export const retryLocalCopy = (job: string) =>
   transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job) + '/retry', {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+
+export const discardLocalCopy = (job: string) =>
+  transport.request<{ ok: boolean }>('/api/v1/local-copies/' + encodeURIComponent(job) + '/discard', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+
+export const controlLocalCopies = (action: 'pause' | 'retry', jobIds: string[]) =>
+  transport.request<LocalCopyControlResult>('/api/v1/local-copies/control', {
+    method: 'POST',
+    body: JSON.stringify({ action, job_ids: jobIds }),
+  });
+
+export const fetchBatchCopyPreview = (params: BatchCopyPreviewParams, signal?: AbortSignal) => {
+  const qs = new URLSearchParams();
+  if (typeof params.actorId === 'number' && Number.isSafeInteger(params.actorId) && params.actorId > 0) {
+    qs.set('actor_id', String(params.actorId));
+  } else if (typeof params.q === 'string' && params.q.trim()) {
+    qs.set('q', params.q.trim());
+  }
+  if (typeof params.targetLibraryKey === 'string' && params.targetLibraryKey.trim()) {
+    qs.set('target_library_key', params.targetLibraryKey.trim());
+  }
+  if (typeof params.offset === 'number' && Number.isFinite(params.offset) && params.offset > 0) {
+    qs.set('offset', String(Math.floor(params.offset)));
+  }
+  const suffix = qs.toString();
+  return transport.request<BatchCopyPreview>(
+    '/api/v1/local-copies/batch' + (suffix ? '?' + suffix : ''),
+    signal ? { signal } : undefined,
+  );
+};
+
+export const submitBatchLocalCopies = (items: BatchCopySubmitItem[]) =>
+  transport.request<BatchCopySubmitResult>('/api/v1/local-copies/batch', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
   });

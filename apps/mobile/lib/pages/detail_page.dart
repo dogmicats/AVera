@@ -13,6 +13,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/local_copies.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/personal_tags.dart';
 import '../widgets/poster_card.dart';
@@ -834,6 +835,60 @@ class _DetailPageState extends State<DetailPage> {
     _playSource(src);
   }
 
+  int? _preferredLocalCopySourceId(MediaDetail d, PlaybackPlan? playPlan) {
+    if (_defaultFileKey.isNotEmpty) {
+      final chosen = d.sourceByKey(_defaultFileKey);
+      if (chosen != null) {
+        final sid = verifiedSourceIdFor(chosen);
+        if (sid != null) return sid;
+      }
+    }
+    final direct = playPlan?.directSource;
+    if (direct != null) {
+      final sid = verifiedSourceIdFor(direct);
+      if (sid != null) return sid;
+    }
+    if (d.sources.length == 1) {
+      return verifiedSourceIdFor(d.sources.first);
+    }
+    return null;
+  }
+
+  Future<void> _openLocalCopySheet(
+    MediaDetail d, {
+    int? initialSourceId,
+  }) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isAdmin ||
+        !app.isLoggedIn ||
+        d.item.id <= 0 ||
+        _loadedScopeKey != _scopeKey(app) ||
+        !identical(d, _detail)) {
+      return;
+    }
+    final scope = _scopeKey(app);
+    final key = widget.canonicalKey;
+    final changed = await showLocalCopyItemSheet(
+      context: context,
+      itemId: d.item.id,
+      workTitle: d.item.title,
+      workNumber: d.item.number,
+      initialSourceId: initialSourceId,
+    );
+    if (!changed || !mounted) return;
+    final cur = AveraAppScope.of(context);
+    if (!cur.isLoggedIn ||
+        _scopeKey(cur) != scope ||
+        widget.canonicalKey != key) {
+      return;
+    }
+    await _refreshDetailProgressSilently(
+      app: cur,
+      expectedScope: scope,
+      expectedCanonicalKey: key,
+    );
+  }
+
   void _showVersionSheet({String? notice, double? chapterStart, int focusSourceId = 0}) {
     _jumpRequest++;
     final d = _detail;
@@ -873,6 +928,13 @@ class _DetailPageState extends State<DetailPage> {
                         : '选择播放版本（共 ${d.sources.length} 个文件）',
                     style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
                   ),
+                  if (app.isAdmin && app.isLoggedIn && d.item.id > 0) ...[
+                    const SizedBox(height: 4),
+                    const Text(
+                      '下载到这台设备可离线观看，保存到片库后所有设备都能看。',
+                      style: TextStyle(fontSize: 11, color: AveraTokens.textFaint),
+                    ),
+                  ],
                   if (sheetNotice.isNotEmpty) ...[
                     const SizedBox(height: 8),
                     Container(
@@ -933,6 +995,10 @@ class _DetailPageState extends State<DetailPage> {
                                 children: [
                                   IconButton(
                                     icon: const Icon(Icons.download_rounded, size: 18, color: AveraTokens.textDim),
+                                    tooltip: '下载到此设备（离线）',
+                                    constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                                    padding: EdgeInsets.zero,
+                                    visualDensity: VisualDensity.compact,
                                     onPressed: () async {
                                       final msg = await app.enqueueOfflineDownload(
                                         canonicalKey: d.item.canonicalKey,
@@ -947,6 +1013,36 @@ class _DetailPageState extends State<DetailPage> {
                                       }
                                     },
                                   ),
+                                  if (app.isAdmin &&
+                                      app.isLoggedIn &&
+                                      d.item.id > 0 &&
+                                      verifiedSourceIdFor(src) != null)
+                                    IconButton(
+                                      icon: const Icon(Icons.storage_rounded, size: 18, color: AveraTokens.textDim),
+                                      tooltip: '本地保存到片库',
+                                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                                      padding: EdgeInsets.zero,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () {
+                                        final sid = verifiedSourceIdFor(src);
+                                        if (sid == null) return;
+                                        Navigator.of(ctx).pop();
+                                        if (!mounted ||
+                                            !app.isLoggedIn ||
+                                            !app.isAdmin ||
+                                            openedScope != _scopeKey(app) ||
+                                            !identical(d, _detail)) {
+                                          return;
+                                        }
+                                        unawaited(
+                                          _openLocalCopySheet(
+                                            d,
+                                            initialSourceId: sid,
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  const SizedBox(width: 2),
                                   Icon(
                                     Icons.play_circle_fill_rounded,
                                     color: playable ? pal.accent : AveraTokens.textFaint,
@@ -1228,6 +1324,12 @@ class _DetailPageState extends State<DetailPage> {
     final showStoryEntry = _canShowStoryEntry(d);
     final showTrailers = app.capabilities.trailersEnabled &&
         (d?.trailers.isNotEmpty ?? false);
+    final showLocalCopyEntry =
+        app.isAdmin &&
+        app.isLoggedIn &&
+        d != null &&
+        d.item.id > 0 &&
+        d.sources.isNotEmpty;
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -1609,9 +1711,11 @@ class _DetailPageState extends State<DetailPage> {
                                   ],
                                 ),
 
-                                if (showStoryEntry || showTrailers) ...[
+                                if (showStoryEntry || showTrailers || showLocalCopyEntry) ...[
                                   const SizedBox(height: 10),
-                                  Row(
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
                                     children: [
                                       if (showStoryEntry)
                                         GlassCapsule(
@@ -1620,8 +1724,7 @@ class _DetailPageState extends State<DetailPage> {
                                           fontSize: 11.5,
                                           onTap: _openStoryMode,
                                         ),
-                                      if (showTrailers) ...[
-                                        if (showStoryEntry) const SizedBox(width: 8),
+                                      if (showTrailers)
                                         GlassCapsule(
                                           label: '预告片 (${d!.trailers.length})',
                                           icon: Icons.movie_creation_outlined,
@@ -1638,7 +1741,20 @@ class _DetailPageState extends State<DetailPage> {
                                             ),
                                           ),
                                         ),
-                                      ],
+                                      if (showLocalCopyEntry)
+                                        GlassCapsule(
+                                          label: '本地保存',
+                                          icon: Icons.storage_rounded,
+                                          fontSize: 11.5,
+                                          onTap: () => _openLocalCopySheet(
+                                            d,
+                                            initialSourceId:
+                                                _preferredLocalCopySourceId(
+                                                  d,
+                                                  playPlan,
+                                                ),
+                                          ),
+                                        ),
                                     ],
                                   ),
                                 ],
@@ -1689,11 +1805,51 @@ class _DetailPageState extends State<DetailPage> {
                                                   color: AveraTokens.textDim,
                                                 ),
                                               ),
-                                              trailing: Icon(
-                                                Icons.play_circle_fill_rounded,
-                                                color: playable ? pal.accent : AveraTokens.textFaint,
-                                                size: 26,
-                                              ),
+                                              trailing:
+                                                  app.isAdmin &&
+                                                          app.isLoggedIn &&
+                                                          d.item.id > 0 &&
+                                                          verifiedSourceIdFor(src) != null
+                                                      ? Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          IconButton(
+                                                            icon: const Icon(
+                                                              Icons.storage_rounded,
+                                                              size: 18,
+                                                              color: AveraTokens.textDim,
+                                                            ),
+                                                            tooltip: '本地保存到片库',
+                                                            constraints: const BoxConstraints(
+                                                              minWidth: 34,
+                                                              minHeight: 34,
+                                                            ),
+                                                            padding: EdgeInsets.zero,
+                                                            visualDensity: VisualDensity.compact,
+                                                            onPressed: () {
+                                                              final sid = verifiedSourceIdFor(src);
+                                                              if (sid == null) return;
+                                                              unawaited(
+                                                                _openLocalCopySheet(
+                                                                  d,
+                                                                  initialSourceId: sid,
+                                                                ),
+                                                              );
+                                                            },
+                                                          ),
+                                                          const SizedBox(width: 2),
+                                                          Icon(
+                                                            Icons.play_circle_fill_rounded,
+                                                            color: playable ? pal.accent : AveraTokens.textFaint,
+                                                            size: 26,
+                                                          ),
+                                                        ],
+                                                      )
+                                                      : Icon(
+                                                        Icons.play_circle_fill_rounded,
+                                                        color: playable ? pal.accent : AveraTokens.textFaint,
+                                                        size: 26,
+                                                      ),
                                               onTap: () => _selectSourceFromDetail(app, d, src),
                                             ),
                                           ),

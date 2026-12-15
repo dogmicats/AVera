@@ -3,6 +3,7 @@ import { setPageFullScreen } from '../common/PageFullscreen';
 import { httpGet, httpPost } from '../common/Http';
 import { Store } from '../common/Store';
 import { MediaWarmup } from './MediaWarmup';
+import { LocalCopiesManageCard } from './LocalCopies';
 import { Theme } from '../common/Theme';
 import { DetailParams } from '../common/Types';
 import { GlassBack, PageTitle } from '../view/GlassKit';
@@ -99,6 +100,7 @@ struct SettingsAiPage {
   @State toast: string = '';
 
   @State apiConfigured: boolean = false;
+  @State copyHostVisible: boolean = false;
   @State activeModel: string = '';
   @State activeProfileName: string = '';
   @State dailyFilms: string = '20';
@@ -192,7 +194,12 @@ struct SettingsAiPage {
     this.loadSubAutoWarm();
   }
 
+  onPageHide(): void {
+    this.copyHostVisible = false;
+  }
+
   onPageShow(): void {
+    this.copyHostVisible = true;
     setPageFullScreen(getContext(this), true);
     if (!this.loading) {
       this.refreshApiSummary();
@@ -1258,6 +1265,7 @@ struct SettingsAiPage {
               if (this.focusVision) {
                 this.VisionEngineCard()
                 MediaWarmup()
+                LocalCopiesManageCard({ hostVisible: this.copyHostVisible })
               }
 
               // 紧急暂停与预算总览卡
@@ -1785,6 +1793,7 @@ struct SettingsAiPage {
               if (!this.focusVision) {
                 this.VisionEngineCard()
                 MediaWarmup()
+                LocalCopiesManageCard({ hostVisible: this.copyHostVisible })
               }
 
               // 3. 高级可选端点（ASR / 雷达代理）

@@ -6,6 +6,7 @@ import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
+import '../widgets/local_copies.dart';
 import '../widgets/media_warmup.dart';
 import '../widgets/vision_engine.dart';
 import '../widgets/glass_kit.dart';
@@ -626,6 +627,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     const VisionEngineCard(),
                     const SizedBox(height: 12),
                     const MediaWarmupCard(),
+                    const SizedBox(height: 12),
+                    const LocalCopiesEntryCard(),
                   ],
 
                   // 6. Dual-Track User Changelog

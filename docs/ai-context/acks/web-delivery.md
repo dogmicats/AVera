@@ -783,3 +783,24 @@ Neon 已交回两处新增面板。共同采用单次自动、本地、网盘三
 同片分段、目录位置、缓存与播放重试已在 NAS 生效并备份。实际影片只查分段，播放恢复和目录操作在隔离副本验证。下一批继续本地保存、暂停和按演员选择。
 
 Neon 高额度单账号交付 parts-web、parts-flutter、parts-harmony、buffer-web 与 sources-web，另有 strm-ux01、sources-ux01。整合保留旧端分段回退并修正重试时的进度提交，未更换播放器。
+
+### 05R4-R · 追更、到片前资料与原文件关联候选
+
+- 05R4-O 在独立验收。下一批按反馈 02.01 余项与体验复审 P03/P04，保留候选、清单、原有影片卡和追更的授权范围。追更从未检、已有部分结果和完全失败需区分，检查作用范围如实呈现，先公开已保存状态。查清外部别名同步耗时，再决定如何分离。无片源的意向资料独立展示，优先沿用现有刮削、嗅探和人工定位文件路径，不增加未同意的外部自动发送、下载或文件移动。
+- 独立前端候选 `apps/web/src/pages/RadarPage.tsx`，限 P03/P04 提示、更新状态和复访。后端入口候选 `server/ai/search_and_curate.py`、`server/api/v1/m3_router.py`，后续沿实际授权与旧路径追踪再登记。
+
+### 05R4-O · 分批提交与手工文件归属
+
+- 在独立候选 o1 完成双端实测和回退演练后，复核发现 `server/domains/source_assignment.py` 的原保护只涵盖已进入执行队列的保存，没覆盖新增的分批等候。补入同一保护并用 `tests/test_copy_queue.py` 做真实接口冲突测试。o1 不在 8780 生效，经新候选再次验证后再交付。
+- P03/P04、02.01 的后端补充 `tests/test_radar_delivery_aliases.py`。独立复现延迟 2.4 秒的别名服务让保存等了 2.59 秒，独立改后同条件 0.14 秒，本地名先到，约 2.59 秒后补齐。
+
+### 05R4-R · 手持端追更同步和挑片复审
+
+- `apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/test/radar_presentation_test.dart`、`apps/harmony/entry/src/main/ets/pages/RadarPage.ets`、`server/compat/m35_compat.py`、`tests/test_radar_delivery_aliases.py`。移动端发现里因为把名字数组当成对象数组会看不到关注。先核对真实响应，保留原订阅池和处理入口，复用服务端订阅列表。主线回归。
+- C01/C02 在交付候选上 30 选四，后台、两次详情和刷新后 4/4，窄版无横向溢出。定位器自动滚动与固定顶栏的冲突并未在鼠标逐次命中和页面移动后再次发生。交 Neon 复审，避免为单一自动化问题多加一条栏。
+
+### 05R4-O · 2026-12-16 04:41:31 · 批量本地保存与断点核验
+
+本地保存现可按人批量选择、暂停和核验续传。独立 Windows、NAS 试映并退回，8780 与公网核实，旧任务仍暂停。未连接私人云服务、未装手机。
+
+当前高额度单账号 Neon 处理 copies-ux01、copies-web、copies-flutter 和 copies-harmony；采用单项和批量共存、可验证暂停、清除需确认。Codex 核对实际字段、同组连续分段、大队列及写入边界。C01/C02 再测 390px 纯触摸，选四后刷新仍在，手动留到稍后再看后清空不牵连它，正片画面就地查看。choose-ux01 提及遮挡，实际鼠标与触摸都可命中，保留原布局。

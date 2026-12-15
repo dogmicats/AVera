@@ -1,0 +1,1793 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Search,
+  Users,
+  X,
+} from 'lucide-react';
+import { formatBytes } from '@/adapters/player';
+import { transport } from '@/adapters/transport';
+import {
+  controlLocalCopies,
+  discardLocalCopy,
+  fetchBatchCopyPreview,
+  fetchLocalCopyList,
+  pauseLocalCopy,
+  retryLocalCopy,
+  submitBatchLocalCopies,
+  type BatchCopyItem,
+  type BatchCopyPreview,
+  type BatchCopySource,
+  type LocalCopyBucket,
+  type LocalCopyJob,
+} from '@/api/localCopies';
+import {
+  COPY_SOURCE_KIND_LABEL,
+  formatLocalCopyError,
+  formatSafeFileName,
+  getLocalCopiesUserScope,
+  isActiveLocalCopyState,
+  LocalCopyJobCard,
+  sanitizeCopyMessage,
+  usePageVisible,
+} from '@/components/LocalCopies';
+import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import { useApp } from '@/state/appStore';
+
+const LIST_PAGE_SIZE = 100;
+const DEFAULT_MAX_CHOICES = 1024;
+
+const BUCKET_TABS: Array<{ key: LocalCopyBucket; label: string; countKey: 'all' | 'active' | 'attention' | 'ready' }> = [
+  { key: 'recent', label: '全部任务', countKey: 'all' },
+  { key: 'active', label: '进行中', countKey: 'active' },
+  { key: 'attention', label: '中断/待处理', countKey: 'attention' },
+  { key: 'ready', label: '已就绪', countKey: 'ready' },
+];
+
+type BatchItemClassification =
+  | { kind: 'unambiguous_single'; sources: BatchCopySource[] }
+  | { kind: 'unambiguous_parts'; sources: BatchCopySource[]; groupLabel: string }
+  | { kind: 'has_local'; sources: [] }
+  | { kind: 'multi_group_parts'; sources: [] }
+  | { kind: 'multi_cut'; sources: [] }
+  | { kind: 'none'; sources: [] };
+
+interface SelectedBatchEntry {
+  key: string;
+  item_id: number;
+  number: string;
+  title: string;
+  has_local: boolean;
+  source_id: number;
+  choice: string;
+  label: string;
+  size_bytes: number;
+  target_library_key: string;
+}
+
+interface ControlReceiptState {
+  action: 'pause' | 'retry';
+  acceptedCount: number;
+  rejected: Array<{ job_id: string; title: string; message: string }>;
+}
+
+interface BatchSubmitReceiptState {
+  targetName: string;
+  submitted: number;
+  existing: number;
+  rejected: Array<{ source_id: number; label: string; message: string }>;
+}
+
+function isBatchSourceEligible(src: BatchCopySource, targetKey: string): boolean {
+  if (!targetKey || !src.can_save || !src.choice) return false;
+  return Array.isArray(src.target_keys) && src.target_keys.includes(targetKey);
+}
+
+function hasPartMetadata(src: BatchCopySource): boolean {
+  return (
+    (typeof src.part_number === 'number' && Number.isInteger(src.part_number) && src.part_number > 0) ||
+    (typeof src.part_count === 'number' && Number.isInteger(src.part_count) && src.part_count > 1) ||
+    typeof src.part_group === 'number'
+  );
+}
+
+function classifyBatchItem(item: BatchCopyItem, targetKey: string): BatchItemClassification {
+  const eligible = (Array.isArray(item.sources) ? item.sources : []).filter((s) => isBatchSourceEligible(s, targetKey));
+  if (eligible.length === 0) return { kind: 'none', sources: [] };
+  if (item.has_local) return { kind: 'has_local', sources: [] };
+
+  const segmented = eligible.filter(hasPartMetadata);
+  if (segmented.length === 0) {
+    if (eligible.length === 1) {
+      return { kind: 'unambiguous_single', sources: eligible };
+    }
+    return { kind: 'multi_cut', sources: [] };
+  }
+
+  // Do not mix segmented parts with unsegmented full cuts automatically.
+  if (segmented.length !== eligible.length) {
+    return { kind: 'multi_cut', sources: [] };
+  }
+
+  // Check whether all segmented sources belong to one single group and have distinct part numbers.
+  const groupKeys = new Set<string>();
+  const seenParts = new Set<number>();
+  for (const src of segmented) {
+    const partNum = typeof src.part_number === 'number' && Number.isInteger(src.part_number) && src.part_number > 0
+      ? src.part_number
+      : null;
+    if (partNum === null) {
+      return { kind: 'multi_cut', sources: [] };
+    }
+    const gKey = typeof src.part_group === 'number' ? `g:${src.part_group}` : 'g:none';
+    groupKeys.add(gKey);
+    if (seenParts.has(partNum)) {
+      return { kind: 'multi_cut', sources: [] };
+    }
+    seenParts.add(partNum);
+  }
+
+  if (groupKeys.size > 1) {
+    return { kind: 'multi_group_parts', sources: [] };
+  }
+
+  const ordered = [...segmented].sort((a, b) => (a.part_number ?? 0) - (b.part_number ?? 0));
+  if (ordered.length < 2 || ordered.some((s, i) =>
+    s.part_count !== ordered.length || s.part_number !== i + 1 || !s.part_group)) {
+    return { kind: 'multi_cut', sources: [] };
+  }
+  const declaredCount = ordered[0]?.part_count;
+  const groupLabel =
+    typeof declaredCount === 'number' && declaredCount > 1
+      ? `同组分段（${ordered.length}/${declaredCount} 段）`
+      : `同组分段（${ordered.length} 段）`;
+  return { kind: 'unambiguous_parts', sources: ordered, groupLabel };
+}
+
+function groupItemSources(sources: BatchCopySource[]): Array<{ groupId: number | null; list: BatchCopySource[] }> {
+  const groups = new Map<string, { groupId: number | null; list: BatchCopySource[] }>();
+  for (const src of sources) {
+    const gid = typeof src.part_group === 'number' ? src.part_group : null;
+    const key = gid === null ? 'ungrouped' : `group:${gid}`;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.list.push(src);
+    } else {
+      groups.set(key, { groupId: gid, list: [src] });
+    }
+  }
+  return Array.from(groups.values());
+}
+
+function selectionKey(itemId: number, sourceId: number): string {
+  return `${itemId}:${sourceId}`;
+}
+
+export const LocalCopyManager: React.FC<{ onGoSources: () => void }> = ({ onGoSources }) => {
+  const { authUser, capabilities } = useApp();
+  const scope = getLocalCopiesUserScope(authUser, capabilities);
+  return <AccountCopyQueue key={scope} onGoSources={onGoSources} />;
+};
+
+const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }) => {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { pushToast, authUser, capabilities } = useApp();
+  const pageVisible = usePageVisible();
+
+  const isAdmin =
+    (!authUser || authUser.role === 'admin') &&
+    (!capabilities || capabilities.role === 'admin');
+  const userScope = getLocalCopiesUserScope(authUser, capabilities);
+
+  // Task list query controls
+  const [bucket, setBucket] = useState<LocalCopyBucket>('recent');
+  const [listSearchInput, setListSearchInput] = useState('');
+  const [appliedListQuery, setAppliedListQuery] = useState('');
+  const [listOffset, setListOffset] = useState(0);
+  const [selectedJobIds, setSelectedJobIds] = useState<Set<string>>(() => new Set());
+  const [pausingMap, setPausingMap] = useState<Record<string, boolean>>({});
+  const [retryingMap, setRetryingMap] = useState<Record<string, boolean>>({});
+  const [discardingMap, setDiscardingMap] = useState<Record<string, boolean>>({});
+  const [batchControlling, setBatchControlling] = useState<'pause' | 'retry' | null>(null);
+  const [controlReceipt, setControlReceipt] = useState<ControlReceiptState | null>(null);
+
+  // Batch save workspace state
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [selectedTargetKey, setSelectedTargetKey] = useState('');
+  const [batchQueryInput, setBatchQueryInput] = useState('');
+  const [appliedBatchQuery, setAppliedBatchQuery] = useState('');
+  const [selectedActor, setSelectedActor] = useState<{ id: number; name: string } | null>(null);
+  const [batchPreview, setBatchPreview] = useState<BatchCopyPreview | null>(null);
+  const [batchItems, setBatchItems] = useState<BatchCopyItem[]>([]);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchLoadingMore, setBatchLoadingMore] = useState(false);
+  const [batchError, setBatchError] = useState('');
+  const [batchNotice, setBatchNotice] = useState('');
+  const [batchSelected, setBatchSelected] = useState<Record<string, SelectedBatchEntry>>({});
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [batchReceipt, setBatchReceipt] = useState<BatchSubmitReceiptState | null>(null);
+
+  const pausingRef = useRef<Set<string>>(new Set());
+  const retryingRef = useRef<Set<string>>(new Set());
+  const discardingRef = useRef<Set<string>>(new Set());
+  const batchControlLockRef = useRef(false);
+  const batchSubmitLockRef = useRef(false);
+  const batchReqSeqRef = useRef(0);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const seenReadyRef = useRef<Set<string>>(new Set());
+  const hadActiveRef = useRef(false);
+
+  const abortBatchRequest = () => {
+    batchReqSeqRef.current += 1;
+    batchAbortRef.current?.abort();
+    batchAbortRef.current = null;
+  };
+
+  useEffect(() => {
+    return () => {
+      abortBatchRequest();
+    };
+  }, []);
+
+  // Debounce task list keyword search
+  useEffect(() => {
+    const trimmed = listSearchInput.trim();
+    if (trimmed === appliedListQuery) return;
+    const timer = window.setTimeout(() => {
+      setAppliedListQuery(trimmed);
+      setListOffset(0);
+      setSelectedJobIds(new Set());
+      setControlReceipt(null);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [listSearchInput, appliedListQuery]);
+
+  const listQuery = useQuery({
+    queryKey: ['local-copies', 'manage', userScope, bucket, appliedListQuery, listOffset],
+    queryFn: ({ signal }) =>
+      fetchLocalCopyList({ bucket, q: appliedListQuery || undefined, offset: listOffset }, signal),
+    enabled: isAdmin && !transport.isDemoMode(),
+    // Filtering the queue should not clear the independent, unsubmitted choices.
+    placeholderData: (previous) => previous ? { ...previous, jobs: [], has_more: false } : undefined,
+    retry: false,
+    refetchInterval: (q) => {
+      if (!pageVisible) return false;
+      const data = q.state.data;
+      if (!data?.can_manage) return false;
+      const activeByCount = (data.counts?.active ?? 0) > 0;
+      const activeByJobs = Boolean(
+        data.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)),
+      );
+      return activeByCount || activeByJobs ? 4000 : false;
+    },
+  });
+
+  const listData = listQuery.data;
+  const canManage = isAdmin && Boolean(listData?.can_manage);
+  const targets = useMemo(() => {
+    const raw = listData?.targets ?? [];
+    return Array.isArray(raw) ? raw : [];
+  }, [listData?.targets]);
+  const jobs = useMemo(() => (Array.isArray(listData?.jobs) ? listData.jobs : []), [listData?.jobs]);
+  const counts = listData?.counts;
+  const hasMoreList = Boolean(listData?.has_more);
+
+  // Auto-select target ONLY when there is exactly one configured target; invalidate if current target disappears
+  useEffect(() => {
+    if (targets.length === 0) {
+      if (selectedTargetKey) {
+        abortBatchRequest();
+        setSelectedTargetKey('');
+        setBatchPreview(null);
+        setBatchItems([]);
+        setBatchSelected({});
+        setBatchConfirmOpen(false);
+      }
+      return;
+    }
+    if (targets.length === 1 && !selectedTargetKey) {
+      setSelectedTargetKey(targets[0].library_key);
+      return;
+    }
+    if (selectedTargetKey && !targets.some((t) => t.library_key === selectedTargetKey)) {
+      abortBatchRequest();
+      setSelectedTargetKey(targets.length === 1 ? targets[0].library_key : '');
+      setBatchPreview(null);
+      setBatchItems([]);
+      setBatchSelected({});
+      setBatchConfirmOpen(false);
+    }
+  }, [targets, selectedTargetKey]);
+
+  // Prune task selection when current page jobs change so stale or non-controllable jobs are never sent
+  useEffect(() => {
+    setSelectedJobIds((prev) => {
+      if (prev.size === 0) return prev;
+      const controllable = new Set<string>();
+      for (const j of jobs) {
+        if ((j.can_pause && !j.pausing) || j.can_retry) {
+          controllable.add(j.job_id);
+        }
+      }
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (controllable.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
+
+  // Step back one page if current page became empty (e.g. after discarding the last job on page 2)
+  useEffect(() => {
+    if (listOffset > 0 && !listQuery.isFetching && !listQuery.isError && jobs.length === 0) {
+      setListOffset((cur) => Math.max(0, cur - LIST_PAGE_SIZE));
+      setSelectedJobIds(new Set());
+    }
+  }, [listOffset, listQuery.isFetching, listQuery.isError, jobs.length]);
+
+  // Invalidate film queries once when an active copy job finishes
+  useEffect(() => {
+    const newlyReadyItemIds = new Set<number>();
+    for (const job of jobs) {
+      if (isActiveLocalCopyState(job.state)) {
+        hadActiveRef.current = true;
+      }
+      if (job.state === 'ready' && !seenReadyRef.current.has(job.job_id)) {
+        seenReadyRef.current.add(job.job_id);
+        if (hadActiveRef.current && job.item_id > 0) {
+          newlyReadyItemIds.add(job.item_id);
+        }
+      }
+    }
+    if (newlyReadyItemIds.size > 0) {
+      for (const iid of newlyReadyItemIds) {
+        void qc.invalidateQueries({ queryKey: ['item', iid] });
+        void qc.invalidateQueries({ queryKey: ['streams', iid] });
+      }
+      void qc.invalidateQueries({ queryKey: ['v1-libs'] });
+    }
+  }, [jobs, qc]);
+
+  const pausableOnPage = useMemo(
+    () => jobs.filter((j) => Boolean(j.can_pause && !j.pausing)),
+    [jobs],
+  );
+  const retryableOnPage = useMemo(
+    () => jobs.filter((j) => Boolean(j.can_retry)),
+    [jobs],
+  );
+  const selectedPausableIds = useMemo(
+    () => pausableOnPage.filter((j) => selectedJobIds.has(j.job_id)).map((j) => j.job_id),
+    [pausableOnPage, selectedJobIds],
+  );
+  const selectedRetryableIds = useMemo(
+    () => retryableOnPage.filter((j) => selectedJobIds.has(j.job_id)).map((j) => j.job_id),
+    [retryableOnPage, selectedJobIds],
+  );
+
+  // Batch preview loader with strict request-sequence + abort guard
+  const runBatchPreview = async (opts: {
+    targetKey: string;
+    q?: string;
+    actorId?: number;
+    offset?: number;
+    append?: boolean;
+    preserveReceipt?: boolean;
+  }) => {
+    const { targetKey, q, actorId, offset = 0, append = false, preserveReceipt = false } = opts;
+    if (!canManage || !targetKey) return;
+    const trimmedQ = typeof q === 'string' ? q.trim() : '';
+    const hasActor = typeof actorId === 'number' && Number.isSafeInteger(actorId) && actorId > 0;
+    if (!hasActor && !trimmedQ) {
+      abortBatchRequest();
+      setBatchPreview(null);
+      setBatchItems([]);
+      setBatchSelected({});
+      setBatchConfirmOpen(false);
+      setBatchError('');
+      setBatchNotice('');
+      if (!preserveReceipt) setBatchReceipt(null);
+      return;
+    }
+
+    abortBatchRequest();
+    const seq = batchReqSeqRef.current;
+    const ctrl = new AbortController();
+    batchAbortRef.current = ctrl;
+
+    if (append) {
+      setBatchLoadingMore(true);
+    } else {
+      setBatchLoading(true);
+      setBatchSelected({});
+      setBatchConfirmOpen(false);
+      setBatchNotice('');
+      if (!preserveReceipt) setBatchReceipt(null);
+    }
+    setBatchError('');
+
+    try {
+      const res = await fetchBatchCopyPreview(
+        {
+          targetLibraryKey: targetKey,
+          actorId: hasActor ? actorId : undefined,
+          q: hasActor ? undefined : trimmedQ,
+          offset,
+        },
+        ctrl.signal,
+      );
+      if (seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
+      const nextItems = Array.isArray(res?.items) ? res.items : [];
+      setBatchPreview(res);
+      if (append) {
+        setBatchItems((prev) => {
+          const seen = new Set(prev.map((it) => it.item_id));
+          const merged = [...prev];
+          for (const it of nextItems) {
+            if (!seen.has(it.item_id)) {
+              seen.add(it.item_id);
+              merged.push(it);
+            }
+          }
+          return merged;
+        });
+      } else {
+        setBatchItems(nextItems);
+      }
+      if (res?.actor && hasActor) {
+        setSelectedActor({ id: res.actor.id, name: res.actor.name });
+      }
+    } catch (e) {
+      if (seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
+      setBatchError(formatLocalCopyError(e, '加载批量保存候选失败，请稍后重试'));
+      if (!append) {
+        setBatchPreview(null);
+        setBatchItems([]);
+        setBatchSelected({});
+        setBatchConfirmOpen(false);
+      }
+    } finally {
+      if (seq === batchReqSeqRef.current) {
+        setBatchLoading(false);
+        setBatchLoadingMore(false);
+        if (batchAbortRef.current === ctrl) batchAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleSelectBatchTarget = (nextKey: string) => {
+    if (nextKey === selectedTargetKey) return;
+    abortBatchRequest();
+    setSelectedTargetKey(nextKey);
+    setBatchSelected({});
+    setBatchConfirmOpen(false);
+    setBatchReceipt(null);
+    setBatchNotice('');
+    setBatchError('');
+    if (selectedActor) {
+      void runBatchPreview({ targetKey: nextKey, actorId: selectedActor.id, offset: 0 });
+    } else if (appliedBatchQuery) {
+      void runBatchPreview({ targetKey: nextKey, q: appliedBatchQuery, offset: 0 });
+    } else {
+      setBatchPreview(null);
+      setBatchItems([]);
+    }
+  };
+
+  const handleBatchSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = batchQueryInput.trim();
+    if (!selectedTargetKey) {
+      setBatchError('请先选择一个保存目标，再搜索演员或作品');
+      return;
+    }
+    if (!q) {
+      abortBatchRequest();
+      setAppliedBatchQuery('');
+      setSelectedActor(null);
+      setBatchPreview(null);
+      setBatchItems([]);
+      setBatchSelected({});
+      setBatchConfirmOpen(false);
+      setBatchError('');
+      setBatchNotice('');
+      setBatchReceipt(null);
+      return;
+    }
+    setSelectedActor(null);
+    setAppliedBatchQuery(q);
+    void runBatchPreview({ targetKey: selectedTargetKey, q, offset: 0 });
+  };
+
+  const handleSelectActor = (actor: { id: number; name: string }) => {
+    if (!selectedTargetKey) return;
+    setSelectedActor(actor);
+    setBatchSelected({});
+    setBatchConfirmOpen(false);
+    setBatchReceipt(null);
+    setBatchNotice('');
+    void runBatchPreview({ targetKey: selectedTargetKey, actorId: actor.id, offset: 0 });
+  };
+
+  const handleClearActorFilter = () => {
+    setSelectedActor(null);
+    setBatchSelected({});
+    setBatchConfirmOpen(false);
+    setBatchReceipt(null);
+    setBatchNotice('');
+    if (selectedTargetKey && appliedBatchQuery) {
+      void runBatchPreview({ targetKey: selectedTargetKey, q: appliedBatchQuery, offset: 0 });
+    } else {
+      abortBatchRequest();
+      setBatchPreview(null);
+      setBatchItems([]);
+    }
+  };
+
+  // Strict single-target selection list
+  const maxChoices =
+    typeof batchPreview?.max_choices === 'number' && batchPreview.max_choices > 0
+      ? Math.floor(batchPreview.max_choices)
+      : DEFAULT_MAX_CHOICES;
+
+  const activeSelectedEntries = useMemo(
+    () => Object.values(batchSelected).filter((entry) => entry.target_library_key === selectedTargetKey),
+    [batchSelected, selectedTargetKey],
+  );
+
+  const selectedCount = activeSelectedEntries.length;
+  const selectedFilmCount = useMemo(
+    () => new Set(activeSelectedEntries.map((e) => e.item_id)).size,
+    [activeSelectedEntries],
+  );
+  const selectedHasLocalFilmCount = useMemo(
+    () => new Set(activeSelectedEntries.filter((e) => e.has_local).map((e) => e.item_id)).size,
+    [activeSelectedEntries],
+  );
+  const selectedKnownBytes = useMemo(
+    () => activeSelectedEntries.reduce((acc, e) => acc + (e.size_bytes > 0 ? e.size_bytes : 0), 0),
+    [activeSelectedEntries],
+  );
+  const selectedUnknownSizeCount = useMemo(
+    () => activeSelectedEntries.filter((e) => !(e.size_bytes > 0)).length,
+    [activeSelectedEntries],
+  );
+
+  const itemClassifications = useMemo(() => {
+    const map = new Map<number, BatchItemClassification>();
+    for (const item of batchItems) {
+      map.set(item.item_id, classifyBatchItem(item, selectedTargetKey));
+    }
+    return map;
+  }, [batchItems, selectedTargetKey]);
+
+  const unambiguousSummary = useMemo(() => {
+    let itemCount = 0;
+    let fileCount = 0;
+    for (const item of batchItems) {
+      const cls = itemClassifications.get(item.item_id);
+      if (cls && (cls.kind === 'unambiguous_single' || cls.kind === 'unambiguous_parts')) {
+        itemCount += 1;
+        fileCount += cls.sources.length;
+      }
+    }
+    return { itemCount, fileCount };
+  }, [batchItems, itemClassifications]);
+
+  const handleToggleBatchSource = (item: BatchCopyItem, src: BatchCopySource) => {
+    if (!selectedTargetKey || !isBatchSourceEligible(src, selectedTargetKey) || batchSubmitting) return;
+    const key = selectionKey(item.item_id, src.source_id);
+    setBatchConfirmOpen(false);
+    setBatchNotice('');
+
+    if (batchSelected[key]) {
+      setBatchSelected((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      return;
+    }
+
+    if (selectedCount >= maxChoices) {
+      setBatchNotice(`单次最多选择 ${maxChoices} 份文件，请先取消部分已选项再添加。`);
+      return;
+    }
+
+    const safeLabel = sanitizeCopyMessage(src.label, `版本 #${src.source_id}`);
+    const entry: SelectedBatchEntry = {
+      key,
+      item_id: item.item_id,
+      number: item.number || '',
+      title: sanitizeCopyMessage(item.title, `影片 #${item.item_id}`),
+      has_local: Boolean(item.has_local),
+      source_id: src.source_id,
+      choice: src.choice,
+      label: safeLabel,
+      size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
+      target_library_key: selectedTargetKey,
+    };
+
+    setBatchSelected((prev) => {
+      if (prev[key]) return prev;
+      const currentCount = Object.values(prev).filter((e) => e.target_library_key === selectedTargetKey).length;
+      if (currentCount >= maxChoices) return prev;
+      return { ...prev, [key]: entry };
+    });
+  };
+
+  const handleSelectAllUnambiguous = () => {
+    if (!selectedTargetKey || batchSubmitting) return;
+    setBatchConfirmOpen(false);
+    const next: Record<string, SelectedBatchEntry> = {};
+    for (const [k, entry] of Object.entries(batchSelected)) {
+      if (entry.target_library_key === selectedTargetKey) {
+        next[k] = entry;
+      }
+    }
+
+    let currentCount = Object.keys(next).length;
+    let addedFiles = 0;
+    let capped = false;
+
+    for (const item of batchItems) {
+      const cls = itemClassifications.get(item.item_id);
+      if (!cls || (cls.kind !== 'unambiguous_single' && cls.kind !== 'unambiguous_parts')) continue;
+      const missingForItem = cls.sources.filter((src) => !next[selectionKey(item.item_id, src.source_id)]);
+      if (missingForItem.length === 0) continue;
+      // Keep same-group segmented parts atomic: do not add partial segments if quota cannot fit all
+      if (currentCount + missingForItem.length > maxChoices) {
+        capped = true;
+        continue;
+      }
+      for (const src of missingForItem) {
+        const key = selectionKey(item.item_id, src.source_id);
+        next[key] = {
+          key,
+          item_id: item.item_id,
+          number: item.number || '',
+          title: sanitizeCopyMessage(item.title, `影片 #${item.item_id}`),
+          has_local: Boolean(item.has_local),
+          source_id: src.source_id,
+          choice: src.choice,
+          label: sanitizeCopyMessage(src.label, `版本 #${src.source_id}`),
+          size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
+          target_library_key: selectedTargetKey,
+        };
+        currentCount += 1;
+        addedFiles += 1;
+      }
+    }
+
+    setBatchSelected(next);
+    if (capped) {
+      setBatchNotice(`已勾选单版本作品（已达单次最多 ${maxChoices} 份文件上限）。`);
+    } else if (addedFiles > 0) {
+      setBatchNotice(`已为你勾选 ${addedFiles} 份文件。`);
+    } else {
+      setBatchNotice('本页的单版本作品已选。');
+    }
+  };
+
+  const handleBatchSubmit = async () => {
+    if (!canManage || !selectedTargetKey || batchSubmitLockRef.current) return;
+    const entries = activeSelectedEntries.slice(0, maxChoices);
+    if (entries.length === 0) return;
+
+    const targetObj = targets.find((t) => t.library_key === selectedTargetKey);
+    const targetName = sanitizeCopyMessage(targetObj?.name, '已选本地库');
+    const labelBySourceId = new Map<number, string>();
+    for (const entry of entries) {
+      const display = entry.number ? `${entry.number} · ${entry.label}` : `${entry.title} · ${entry.label}`;
+      labelBySourceId.set(entry.source_id, display);
+    }
+
+    batchSubmitLockRef.current = true;
+    setBatchSubmitting(true);
+    setBatchError('');
+    try {
+      const res = await submitBatchLocalCopies(
+        entries.map((entry) => ({
+          item_id: entry.item_id,
+          source_id: entry.source_id,
+          target_library_key: selectedTargetKey,
+          choice: entry.choice,
+        })),
+      );
+      const submitted = typeof res?.submitted === 'number' ? res.submitted : 0;
+      const existing = typeof res?.existing === 'number' ? res.existing : 0;
+      const rawRejected = Array.isArray(res?.rejected) ? res.rejected : [];
+      const rejected = rawRejected.map((r) => ({
+        source_id: r.source_id,
+        label: labelBySourceId.get(r.source_id) ?? `版本 #${r.source_id}`,
+        message: sanitizeCopyMessage(r.message, '未满足当前保存条件'),
+      }));
+
+      setBatchReceipt({
+        targetName,
+        submitted,
+        existing,
+        rejected,
+      });
+      setBatchSelected({});
+      setBatchConfirmOpen(false);
+      setBatchNotice('');
+
+      if (submitted > 0 && rejected.length === 0) {
+        pushToast(`已提交 ${submitted} 份进入后台保存队列`, 'accent');
+      } else if (submitted > 0 && rejected.length > 0) {
+        pushToast(`已提交 ${submitted} 份，另有 ${rejected.length} 份未受理`, 'info');
+      } else if (existing > 0 && rejected.length === 0) {
+        pushToast(`${existing} 份已有任务或已存在，未重复创建`, 'info');
+      } else {
+        pushToast('未能开始保存，请看下方原因', 'danger');
+      }
+
+      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] });
+      if (selectedActor) {
+        void runBatchPreview({
+          targetKey: selectedTargetKey,
+          actorId: selectedActor.id,
+          offset: 0,
+          preserveReceipt: true,
+        });
+      } else if (appliedBatchQuery) {
+        void runBatchPreview({
+          targetKey: selectedTargetKey,
+          q: appliedBatchQuery,
+          offset: 0,
+          preserveReceipt: true,
+        });
+      }
+    } catch (e) {
+      setBatchError(formatLocalCopyError(e, '批量提交保存失败，请稍后重试'));
+    } finally {
+      batchSubmitLockRef.current = false;
+      setBatchSubmitting(false);
+    }
+  };
+
+  // Single-job handlers
+  const handlePauseJob = async (job: LocalCopyJob) => {
+    if (!canManage || !job.can_pause || job.pausing || pausingRef.current.has(job.job_id)) return;
+    pausingRef.current.add(job.job_id);
+    setPausingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      const updated = await pauseLocalCopy(job.job_id);
+      pushToast(
+        updated?.pausing
+          ? '已请求暂停，正在保存当前断点'
+          : updated?.state === 'paused'
+            ? '任务已暂停'
+            : '已更新任务状态',
+        'accent',
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '暂停任务失败，请稍后重试'), 'danger');
+    } finally {
+      pausingRef.current.delete(job.job_id);
+      setPausingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const handleRetryJob = async (job: LocalCopyJob) => {
+    if (!canManage || !job.can_retry || retryingRef.current.has(job.job_id)) return;
+    retryingRef.current.add(job.job_id);
+    setRetryingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      await retryLocalCopy(job.job_id);
+      const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
+      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '继续复制失败，请稍后重试'), 'danger');
+    } finally {
+      retryingRef.current.delete(job.job_id);
+      setRetryingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const handleDiscardJob = async (job: LocalCopyJob): Promise<boolean> => {
+    if (!canManage || !job.can_discard || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
+      return false;
+    }
+    discardingRef.current.add(job.job_id);
+    setDiscardingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      await discardLocalCopy(job.job_id);
+      setSelectedJobIds((prev) => {
+        if (!prev.has(job.job_id)) return prev;
+        const next = new Set(prev);
+        next.delete(job.job_id);
+        return next;
+      });
+      pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+      return true;
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '清理暂存失败，请稍后重试'), 'danger');
+      return false;
+    } finally {
+      discardingRef.current.delete(job.job_id);
+      setDiscardingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  // Batch pause / retry strictly on checked jobs
+  const handleBatchControl = async (action: 'pause' | 'retry') => {
+    if (!canManage || batchControlLockRef.current) return;
+    const targetIds = action === 'pause' ? selectedPausableIds : selectedRetryableIds;
+    if (targetIds.length === 0) return;
+
+    const jobTitleById = new Map<string, string>();
+    for (const j of jobs) {
+      const title = sanitizeCopyMessage(j.title, j.item_id > 0 ? `影片 #${j.item_id}` : '本地保存任务');
+      const label = sanitizeCopyMessage(j.label, '');
+      jobTitleById.set(j.job_id, label ? `${title} · ${label}` : title);
+    }
+
+    batchControlLockRef.current = true;
+    setBatchControlling(action);
+    setControlReceipt(null);
+    try {
+      const res = await controlLocalCopies(action, targetIds);
+      const accepted = Array.isArray(res?.accepted) ? res.accepted : [];
+      const rawRejected = Array.isArray(res?.rejected) ? res.rejected : [];
+      const acceptedSet = new Set(accepted);
+      setSelectedJobIds((prev) => {
+        const next = new Set(prev);
+        for (const id of acceptedSet) next.delete(id);
+        return next;
+      });
+      setControlReceipt({
+        action,
+        acceptedCount: accepted.length,
+        rejected: rawRejected.map((r) => ({
+          job_id: r.job_id,
+          title: jobTitleById.get(r.job_id) ?? '所选任务',
+          message: sanitizeCopyMessage(r.message, '当前状态不可执行该操作'),
+        })),
+      });
+      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] });
+    } catch (e) {
+      pushToast(
+        formatLocalCopyError(e, action === 'pause' ? '批量暂停失败，请稍后重试' : '批量继续失败，请稍后重试'),
+        'danger',
+      );
+    } finally {
+      batchControlLockRef.current = false;
+      setBatchControlling(null);
+    }
+  };
+
+  const toggleJobSelected = (job: LocalCopyJob) => {
+    setSelectedJobIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(job.job_id)) next.delete(job.job_id);
+      else next.add(job.job_id);
+      return next;
+    });
+  };
+
+  if (transport.isDemoMode()) {
+    return (
+      <EmptyGlassState
+        title="演示模式暂不支持本地保存管理"
+        desc="连接真实 AVera 服务并使用管理员账号登录后，可管理本地保存任务与批量保存。"
+      />
+    );
+  }
+
+  if (!isAdmin || (!listQuery.isLoading && !listQuery.isError && listData && !listData.can_manage)) {
+    return (
+      <EmptyGlassState
+        title="本地保存管理仅限管理员访问"
+        desc="当前账号无权管理本地保存任务或向本地库写入副本。"
+      />
+    );
+  }
+
+  const selectedTargetObj = targets.find((t) => t.library_key === selectedTargetKey) ?? null;
+  const matchedFilms = typeof batchPreview?.matched === 'number' ? batchPreview.matched : 0;
+  const savableFilms = typeof batchPreview?.total === 'number' ? batchPreview.total : 0;
+  const skippedFilms = Math.max(0, matchedFilms - savableFilms);
+  const currentPageNum = Math.floor(listOffset / LIST_PAGE_SIZE) + 1;
+  const controllableOnPageCount = jobs.filter((j) => Boolean((j.can_pause && !j.pausing) || j.can_retry)).length;
+
+  return (
+    <div className="space-y-5 text-xs">
+      {/* 顶部概览与「批量保存」入口 */}
+      <section className="glass-card p-4 sm:p-5 space-y-3 border-[var(--stroke-hi)]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-white">本地保存</h2>
+              {counts ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--text-dim)] tabular-nums">
+                  共 {counts.all} 项 · 进行中 {counts.active} · 待处理 {counts.attention}
+                </span>
+              ) : null}
+            </div>
+            <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+              保存到运行 AVera 的电脑或 NAS。原件和收藏保持不变。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <PrimaryCta
+              size="sm"
+              disabled={!canManage || targets.length === 0}
+              onClick={() => setBatchOpen((v) => !v)}
+            >
+              <Download className="w-3.5 h-3.5" />
+              {batchOpen ? '收起批量保存' : '批量保存'}
+            </PrimaryCta>
+            <GlassCapsule
+              size="sm"
+              disabled={listQuery.isFetching}
+              onClick={() => void listQuery.refetch()}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${listQuery.isFetching ? 'animate-spin' : ''}`} />
+              刷新
+            </GlassCapsule>
+          </div>
+        </div>
+
+        {/* 未配置接收目录时明确引导，绝不自动授权，下方任务列表仍可查看 */}
+        {canManage && !listQuery.isLoading && targets.length === 0 ? (
+          <div className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold text-white">
+                <AlertTriangle className="w-3.5 h-3.5 text-[var(--gold)] shrink-0" />
+                尚未开启可接收副本的本地库目录
+              </div>
+              <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                为保证安全，系统不会自动授权任何目录。请前往「片源」管理，为明确的本地片库开启「接收手动保存的副本」（存到 AVera 所在的电脑或 NAS）。开启前仍可在下方查看与处理已有任务。
+              </p>
+            </div>
+            <GlassCapsule size="sm" active onClick={onGoSources}>
+              <FolderOpen className="w-3.5 h-3.5" />
+              前往片源管理开启
+              <ArrowRight className="w-3 h-3" />
+            </GlassCapsule>
+          </div>
+        ) : null}
+      </section>
+
+      {/* 批量保存工作区 */}
+      {batchOpen && canManage && targets.length > 0 ? (
+        <section className="glass-card p-4 sm:p-5 space-y-4 border-[var(--stroke-hi)]">
+          <SectionHeader
+            title="选择要保存的作品"
+            badge={selectedTargetObj ? `存到 · ${selectedTargetObj.name}` : '待选目标'}
+          />
+          {targets.length > 1 && (
+          <div className="space-y-2">
+                      <div role="group" aria-label="批量保存目标本地库" className="flex flex-wrap gap-1.5">
+              {targets.map((t) => {
+                const active = selectedTargetKey === t.library_key;
+                return (
+                  <GlassCapsule
+                    key={t.library_key}
+                    size="sm"
+                    active={active}
+                    disabled={batchSubmitting}
+                    onClick={() => handleSelectBatchTarget(t.library_key)}
+                  >
+                    <HardDrive className="w-3 h-3" />
+                    {t.name}
+                  </GlassCapsule>
+                );
+              })}
+            </div>
+            {!selectedTargetKey ? (
+              <div className="text-[11px] text-[var(--gold)]">
+                先选一个接收目录，再搜索作品。
+              </div>
+            ) : null}
+          </div>
+
+          )}
+          <div className="space-y-2">
+            <form onSubmit={handleBatchSearchSubmit} className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  aria-label="按演员、作品名或番号搜索批量保存候选"
+                  value={batchQueryInput}
+                  disabled={!selectedTargetKey || batchSubmitting}
+                  onChange={(e) => setBatchQueryInput(e.target.value)}
+                  placeholder={selectedTargetKey ? '输入演员名、作品名或番号…' : '请先选择上方保存目标…'}
+                  className="w-full pl-8 pr-8 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
+                />
+                {batchQueryInput ? (
+                  <button
+                    type="button"
+                    aria-label="清空批量搜索词"
+                    disabled={batchSubmitting}
+                    onClick={() => {
+                      setBatchQueryInput('');
+                      setAppliedBatchQuery('');
+                      if (!selectedActor) {
+                        abortBatchRequest();
+                        setBatchPreview(null);
+                        setBatchItems([]);
+                        setBatchSelected({});
+                        setBatchConfirmOpen(false);
+                        setBatchError('');
+                        setBatchNotice('');
+                      }
+                    }}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                ) : null}
+              </div>
+              <GlassCapsule
+                size="sm"
+                type="submit"
+                disabled={!selectedTargetKey || !batchQueryInput.trim() || batchLoading || batchSubmitting}
+              >
+                {batchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                {batchLoading ? '查找中…' : '查找作品'}
+              </GlassCapsule>
+            </form>
+          </div>
+
+          {/* 批量提交回执（按接口真实数量展示，不假装同步成功） */}
+          {batchReceipt ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] space-y-2"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="font-semibold text-white flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                    存到 · {batchReceipt.targetName}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+                    <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--ink)] font-semibold">
+                      新加入 {batchReceipt.submitted} 份
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--text-dim)]">
+                      已在列表 {batchReceipt.existing} 份
+                    </span>
+                    <span
+                      className={[
+                        'px-2 py-0.5 rounded-full bg-white/[0.08]',
+                        batchReceipt.rejected.length > 0 ? 'text-[var(--danger)] font-semibold' : 'text-[var(--text-dim)]',
+                      ].join(' ')}
+                    >
+                      未受理：{batchReceipt.rejected.length} 份
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                    进度见下方的保存任务。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭提交回执"
+                  onClick={() => setBatchReceipt(null)}
+                  className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {batchReceipt.rejected.length > 0 ? (
+                <div className="pt-2 border-t border-[var(--stroke)] space-y-1 max-h-36 overflow-y-auto">
+                  {batchReceipt.rejected.map((r, idx) => (
+                    <div key={`${r.source_id}-${idx}`} className="text-[11px] text-[var(--danger)] break-words">
+                      · {r.label}：{r.message}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {batchError ? (
+            <div role="alert" className="p-3 rounded-xl bg-black/35 border border-[var(--danger)] text-[11px] text-[var(--danger)]">
+              {batchError}
+            </div>
+          ) : null}
+
+          {/* 演员复核区 */}
+          {batchPreview && ((Array.isArray(batchPreview.actors) && batchPreview.actors.length > 0) || batchPreview.actor) ? (
+            <div className="p-3 rounded-2xl bg-black/25 border border-[var(--stroke)] space-y-2">
+              {batchPreview.actor ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Users className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                    演员 · {sanitizeCopyMessage(batchPreview.actor.name, '指定演员')}
+                  </div>
+                  {appliedBatchQuery ? (
+                    <GlassCapsule size="sm" disabled={batchLoading || batchSubmitting} onClick={handleClearActorFilter}>
+                      返回搜索结果
+                    </GlassCapsule>
+                  ) : null}
+                </div>
+              ) : null}
+              {Array.isArray(batchPreview.actors) && batchPreview.actors.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-[var(--text-dim)]">
+                    选演员查看全部作品，切换时会清空当前勾选。
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {batchPreview.actors.map((actor) => {
+                      const active = (selectedActor?.id ?? batchPreview.actor?.id) === actor.id;
+                      const actorName = sanitizeCopyMessage(actor.name, `演员 #${actor.id}`);
+                      return (
+                        <GlassCapsule
+                          key={actor.id}
+                          size="sm"
+                          active={active}
+                          disabled={batchLoading || batchSubmitting}
+                          onClick={() => handleSelectActor({ id: actor.id, name: actorName })}
+                        >
+                          <Users className="w-3 h-3" />
+                          {actorName}
+                          <span className="opacity-75 tabular-nums">({actor.works} 部)</span>
+                        </GlassCapsule>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* 本次选择范围 */}
+          {batchPreview ? (
+            <div className="space-y-3">
+              <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+                  <span className="text-white font-semibold">找到 {matchedFilms} 部</span>
+                  <span className="text-[var(--ink)] font-semibold">可保存 {savableFilms} 部</span>
+                  <span className="text-[var(--text-dim)]">
+                    跳过：{skippedFilms} 部
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <GlassCapsule
+                    size="sm"
+                    disabled={unambiguousSummary.fileCount === 0 || batchSubmitting}
+                    onClick={handleSelectAllUnambiguous}
+                  >
+                    <Check className="w-3 h-3 text-[var(--ink)]" />
+                    勾选单版本作品（{unambiguousSummary.itemCount} 部 / {unambiguousSummary.fileCount} 份）
+                  </GlassCapsule>
+                  {selectedCount > 0 ? (
+                    <GlassCapsule
+                      size="sm"
+                      disabled={batchSubmitting}
+                      onClick={() => {
+                        setBatchSelected({});
+                        setBatchConfirmOpen(false);
+                        setBatchNotice('');
+                      }}
+                    >
+                      清空已选
+                    </GlassCapsule>
+                  ) : null}
+                </div>
+              </div>
+
+              <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
+                同一版的分段会一起勾选。已有本地版、有多种剪辑或分段不齐的，请自己选。
+              </p>
+
+              {batchNotice ? (
+                <div role="status" className="text-[11px] text-[var(--ink)] leading-relaxed">
+                  {batchNotice}
+                </div>
+              ) : null}
+
+              {/* 候选作品与真实版本列表 */}
+              {batchItems.length === 0 ? (
+                <div className="p-4 rounded-2xl bg-black/25 border border-[var(--stroke)] text-[11px] text-[var(--text-dim)]">
+                  {matchedFilms > 0
+                    ? `命中的 ${matchedFilms} 部作品均已在所选目标存好，或暂无可保存到该目标的候选版本。`
+                    : '未找到可保存到当前目标的作品，请尝试更换演员名、作品名或番号。'}
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[52vh] overflow-y-auto pr-0.5">
+                  {batchItems.map((item) => {
+                    const cls = itemClassifications.get(item.item_id) ?? { kind: 'none', sources: [] };
+                    const eligibleSources = (Array.isArray(item.sources) ? item.sources : []).filter((s) =>
+                      isBatchSourceEligible(s, selectedTargetKey),
+                    );
+                    const grouped = groupItemSources(eligibleSources);
+                    const hasMultipleGroups = grouped.filter((g) => g.groupId !== null).length > 1;
+                    const safeItemTitle = sanitizeCopyMessage(item.title, `影片 #${item.item_id}`);
+
+                    return (
+                      <div
+                        key={item.item_id}
+                        className="p-3 rounded-2xl bg-black/25 border border-[var(--stroke)] space-y-2"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {item.number ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--soft)] text-[var(--ink)] shrink-0 tabular-nums">
+                                  {item.number}
+                                </span>
+                              ) : null}
+                              <button
+                                type="button"
+                                onClick={() => navigate(`/item/${item.item_id}?tab=files`)}
+                                className="text-xs font-semibold text-white hover:text-[var(--ink)] text-left break-words cursor-pointer"
+                              >
+                                {safeItemTitle}
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              {item.has_local ? (
+                                <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--gold)] border border-[var(--stroke)]">
+                                  已有其他本地版 · 请手动决定
+                                </span>
+                              ) : null}
+                              {cls.kind === 'unambiguous_single' ? (
+                                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)]">
+                                  唯一可存版本
+                                </span>
+                              ) : cls.kind === 'unambiguous_parts' ? (
+                                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)]">
+                                  {cls.groupLabel}
+                                </span>
+                              ) : cls.kind === 'multi_group_parts' ? (
+                                <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--gold)]">
+                                  多组分段 · 不自动混合，请按组手动选择
+                                </span>
+                              ) : cls.kind === 'multi_cut' ? (
+                                <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--gold)]">
+                                  包含多个版本/剪辑 · 请手动勾选
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                          <GlassCapsule
+                            size="sm"
+                            onClick={() => navigate(`/item/${item.item_id}?tab=files`)}
+                          >
+                            查看文件
+                          </GlassCapsule>
+                        </div>
+
+                        <div className="space-y-2">
+                          {grouped.map((group, gIdx) => (
+                            <div
+                              key={`${item.item_id}-${group.groupId ?? 'u'}-${gIdx}`}
+                              className={hasMultipleGroups ? 'p-2 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-1.5' : 'space-y-1.5'}
+                            >
+                              {hasMultipleGroups && group.groupId !== null ? (
+                                <div className="text-[10px] font-semibold text-[var(--text-dim)]">
+                                  第 {group.groupId} 组（{group.list.length} 份）
+                                </div>
+                              ) : null}
+                              {group.list.map((src) => {
+                                const key = selectionKey(item.item_id, src.source_id);
+                                const checked = Boolean(batchSelected[key] && batchSelected[key].target_library_key === selectedTargetKey);
+                                const atLimit = !checked && selectedCount >= maxChoices;
+                                const safeLabel = sanitizeCopyMessage(src.label, `版本 #${src.source_id}`);
+                                const safeLibraryName = sanitizeCopyMessage(src.library_name, '');
+                                const safeSourceTitle = sanitizeCopyMessage(src.source_title, '');
+                                const safeFilename = formatSafeFileName(src.filename);
+                                const safeStatus = sanitizeCopyMessage(src.status_text, '');
+                                const kindLabel = COPY_SOURCE_KIND_LABEL[src.kind] ?? '片源';
+                                const partBadge =
+                                  typeof src.part_number === 'number' && src.part_number > 0
+                                    ? typeof src.part_count === 'number' && src.part_count > 1
+                                      ? `第 ${src.part_number}/${src.part_count} 段`
+                                      : `第 ${src.part_number} 段`
+                                    : '';
+
+                                return (
+                                  <label
+                                    key={src.source_id}
+                                    className={[
+                                      'flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors',
+                                      checked
+                                        ? 'bg-[var(--soft)] border-[var(--accent)]'
+                                        : 'bg-white/[0.04] border-[var(--stroke)] hover:border-[var(--stroke-hi)]',
+                                      atLimit || batchSubmitting ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer',
+                                    ].join(' ')}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      disabled={atLimit || batchSubmitting}
+                                      onChange={() => handleToggleBatchSource(item, src)}
+                                      className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
+                                    />
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                          <span className="font-medium text-white break-words">{safeLabel}</span>
+                                          {partBadge ? (
+                                            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--ink)] shrink-0 tabular-nums">
+                                              {partBadge}
+                                            </span>
+                                          ) : null}
+                                          <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-dim)] shrink-0">
+                                            {kindLabel}
+                                          </span>
+                                        </div>
+                                        <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
+                                          {src.size_bytes > 0 ? formatBytes(src.size_bytes) : '大小未知'}
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-dim)]">
+                                        {src.definition ? <span>{src.definition}</span> : null}
+                                        {safeLibraryName ? <span>{safeLibraryName}</span> : null}
+                                        {safeSourceTitle && safeSourceTitle !== safeLabel ? (
+                                          <span className="break-words">· {safeSourceTitle}</span>
+                                        ) : null}
+                                        {safeFilename && safeFilename !== safeLabel && safeFilename !== safeSourceTitle ? (
+                                          <span className="break-all text-[var(--text-faint)]">· {safeFilename}</span>
+                                        ) : null}
+                                        {safeStatus ? (
+                                          <span className="text-[var(--text-faint)]">· {safeStatus}</span>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {batchPreview.has_more ? (
+                    <div className="pt-1 flex justify-center">
+                      <GlassCapsule
+                        size="sm"
+                        disabled={batchLoadingMore || batchSubmitting}
+                        onClick={() => {
+                          if (!selectedTargetKey) return;
+                          void runBatchPreview({
+                            targetKey: selectedTargetKey,
+                            actorId: selectedActor?.id,
+                            q: selectedActor ? undefined : appliedBatchQuery,
+                            offset: batchItems.length,
+                            append: true,
+                          });
+                        }}
+                      >
+                        {batchLoadingMore ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                        {batchLoadingMore ? '加载更多中…' : `加载更多候选作品（当前已显示 ${batchItems.length} 部）`}
+                      </GlassCapsule>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              {/* 合计份数/大小与一步明确确认 */}
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="space-y-0.5 text-[11px]">
+                    <div className="text-white font-semibold tabular-nums">
+                      已勾选 {selectedFilmCount} 部作品 · {selectedCount} 份文件
+                    </div>
+                    <div className="text-[var(--text-dim)] tabular-nums">
+                      合计大小：{formatBytes(selectedKnownBytes)}
+                      {selectedUnknownSizeCount > 0 ? `（另有 ${selectedUnknownSizeCount} 份大小未知）` : ''}
+                      {selectedTargetObj ? ` · 目标：${selectedTargetObj.name}` : ''}
+                    </div>
+                  </div>
+                  {!batchConfirmOpen ? (
+                    <PrimaryCta
+                      size="sm"
+                      disabled={selectedCount === 0 || !selectedTargetKey || batchSubmitting}
+                      onClick={() => setBatchConfirmOpen(true)}
+                    >
+                      <HardDrive className="w-3.5 h-3.5" />
+                      确认保存范围（{selectedCount} 份）
+                    </PrimaryCta>
+                  ) : null}
+                </div>
+
+                {batchConfirmOpen && selectedCount > 0 && selectedTargetObj ? (
+                  <div
+                    role="region"
+                    aria-label="确认批量保存目标与范围"
+                    className="p-3.5 rounded-2xl bg-black/40 border border-[var(--stroke-hi)] space-y-2.5"
+                  >
+                    <div className="text-xs font-bold text-white">确认保存到本地库</div>
+                    <div className="space-y-1 text-[11px] text-[var(--text-dim)] leading-relaxed">
+                      <div>
+                        保存目标：<span className="text-[var(--ink)] font-semibold">{selectedTargetObj.name}</span>（存到 AVera 所在的电脑或 NAS）
+                      </div>
+                      <div className="tabular-nums">
+                        保存范围：<span className="text-white font-semibold">{selectedCount} 份文件</span>，涉及 {selectedFilmCount} 部作品；合计已知大小 {formatBytes(selectedKnownBytes)}
+                        {selectedUnknownSizeCount > 0 ? `（另有 ${selectedUnknownSizeCount} 份大小未知）` : ''}
+                      </div>
+                      {selectedHasLocalFilmCount > 0 ? (
+                        <div className="text-[var(--gold)]">
+                          提示：其中 {selectedHasLocalFilmCount} 部作品已有其他本地版，已按你的明确勾选纳入本次副本保存。
+                        </div>
+                      ) : null}
+                      <div className="text-[var(--text-faint)]">
+                        确认后开始按顺序复制。原文件和收藏保持不变。
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-white/[0.06]">
+                      <GlassCapsule size="sm" disabled={batchSubmitting} onClick={() => setBatchConfirmOpen(false)}>
+                        返回调整
+                      </GlassCapsule>
+                      <PrimaryCta
+                        size="sm"
+                        disabled={batchSubmitting}
+                        onClick={() => void handleBatchSubmit()}
+                      >
+                        {batchSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                        {batchSubmitting ? '提交中…' : `开始保存（${selectedCount} 份）`}
+                      </PrimaryCta>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* 任务管理列表 */}
+      <section className="glass-card p-4 sm:p-5 space-y-4">
+        <SectionHeader
+          title="保存任务"
+          badge={
+            appliedListQuery
+              ? `${jobs.length} 项`
+              : counts
+                ? `${counts[BUCKET_TABS.find((t) => t.key === bucket)?.countKey ?? 'all']} 项`
+                : `${jobs.length} 项`
+          }
+          subtitle="中断后可用的断点最多保留 24 小时"
+        />
+
+        {/* 状态筛选与关键词搜索 */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {BUCKET_TABS.map((t) => {
+              const count = counts ? counts[t.countKey] : undefined;
+              return (
+                <GlassCapsule
+                  key={t.key}
+                  size="sm"
+                  active={bucket === t.key}
+                  onClick={() => {
+                    if (bucket === t.key) return;
+                    setBucket(t.key);
+                    setListOffset(0);
+                    setSelectedJobIds(new Set());
+                    setControlReceipt(null);
+                  }}
+                >
+                  {t.label}
+                  {typeof count === 'number' ? (
+                    <span className="opacity-80 tabular-nums">({count})</span>
+                  ) : null}
+                </GlassCapsule>
+              );
+            })}
+          </div>
+
+          <form
+            className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:min-w-[260px]"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const nextQ = listSearchInput.trim();
+              if (nextQ !== appliedListQuery) {
+                setAppliedListQuery(nextQ);
+                setListOffset(0);
+                setSelectedJobIds(new Set());
+                setControlReceipt(null);
+              } else {
+                void listQuery.refetch();
+              }
+            }}
+          >
+            <div className="relative flex-1 min-w-[160px]">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                aria-label="按关键词筛选本地保存任务"
+                value={listSearchInput}
+                onChange={(e) => setListSearchInput(e.target.value)}
+                placeholder="筛选作品名、番号或目标…"
+                className="w-full pl-8 pr-8 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
+              {listSearchInput ? (
+                <button
+                  type="button"
+                  aria-label="清空筛选词"
+                  onClick={() => {
+                    setListSearchInput('');
+                    setAppliedListQuery('');
+                    setListOffset(0);
+                    setSelectedJobIds(new Set());
+                    setControlReceipt(null);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : null}
+            </div>
+            <GlassCapsule size="sm" type="submit" disabled={listQuery.isFetching}>
+              筛选
+            </GlassCapsule>
+          </form>
+        </div>
+
+        {/* 勾选批量暂停 / 继续控制栏（仅作用于当前明确勾选项，绝不包含批量丢弃） */}
+        {controllableOnPageCount > 0 || selectedJobIds.size > 0 ? (
+          <div className="p-3 rounded-2xl bg-black/25 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pausableOnPage.length > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={Boolean(batchControlling)}
+                  onClick={() => {
+                    setSelectedJobIds(new Set(pausableOnPage.map((j) => j.job_id)));
+                    setControlReceipt(null);
+                  }}
+                >
+                  勾选本页可暂停 ({pausableOnPage.length})
+                </GlassCapsule>
+              ) : null}
+              {retryableOnPage.length > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={Boolean(batchControlling)}
+                  onClick={() => {
+                    setSelectedJobIds(new Set(retryableOnPage.map((j) => j.job_id)));
+                    setControlReceipt(null);
+                  }}
+                >
+                  勾选本页可继续 ({retryableOnPage.length})
+                </GlassCapsule>
+              ) : null}
+              {selectedJobIds.size > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={Boolean(batchControlling)}
+                  onClick={() => setSelectedJobIds(new Set())}
+                >
+                  清空勾选 ({selectedJobIds.size})
+                </GlassCapsule>
+              ) : null}
+            </div>
+
+            {selectedJobIds.size > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <GlassCapsule
+                  size="sm"
+                  disabled={selectedPausableIds.length === 0 || Boolean(batchControlling)}
+                  onClick={() => void handleBatchControl('pause')}
+                >
+                  {batchControlling === 'pause' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <PauseCircle className="w-3 h-3" />
+                  )}
+                  批量暂停 ({selectedPausableIds.length})
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  active={selectedRetryableIds.length > 0}
+                  disabled={selectedRetryableIds.length === 0 || Boolean(batchControlling)}
+                  onClick={() => void handleBatchControl('retry')}
+                >
+                  {batchControlling === 'retry' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <PlayCircle className="w-3 h-3" />
+                  )}
+                  批量继续 ({selectedRetryableIds.length})
+                </GlassCapsule>
+              </div>
+            ) : (
+              <span className="text-[11px] text-[var(--text-faint)]">
+                可批量暂停和继续，清理暂存需要逐项确认。
+              </span>
+            )}
+          </div>
+        ) : null}
+
+        {/* 批量控制回执 */}
+        {controlReceipt ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="p-3 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] space-y-1.5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="text-[11px] text-white">
+                {controlReceipt.action === 'pause' ? '批量暂停' : '批量继续'} · 已受理{' '}
+                <span className="text-[var(--ink)] font-semibold tabular-nums">{controlReceipt.acceptedCount}</span> 项
+                {controlReceipt.rejected.length > 0 ? (
+                  <>
+                    ，未受理{' '}
+                    <span className="text-[var(--danger)] font-semibold tabular-nums">
+                      {controlReceipt.rejected.length}
+                    </span>{' '}
+                    项
+                  </>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭批量操作回执"
+                onClick={() => setControlReceipt(null)}
+                className="p-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {controlReceipt.rejected.length > 0 ? (
+              <div className="space-y-0.5 text-[11px] text-[var(--danger)]">
+                {controlReceipt.rejected.map((r) => (
+                  <div key={r.job_id} className="break-words">
+                    · {r.title}：{r.message}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* 列表正文 */}
+        {listQuery.isLoading ? (
+          <div className="py-8 flex items-center justify-center gap-2 text-[var(--text-dim)]">
+            <Loader2 className="w-4 h-4 animate-spin" /> 正在加载本地保存任务…
+          </div>
+        ) : listQuery.isError ? (
+          <div role="alert" className="p-4 rounded-2xl bg-black/35 border border-[var(--danger)] flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--danger)]">
+              {formatLocalCopyError(listQuery.error, '读取本地保存任务失败，请稍后重试')}
+            </span>
+            <GlassCapsule size="sm" onClick={() => void listQuery.refetch()}>
+              重试
+            </GlassCapsule>
+          </div>
+        ) : jobs.length === 0 ? (
+          <div className="p-6 rounded-2xl bg-black/20 border border-[var(--stroke)] text-center space-y-2">
+            <div className="text-sm font-semibold text-white">
+              {appliedListQuery
+                ? '没有匹配的本地保存任务'
+                : bucket === 'active'
+                  ? '当前没有进行中的本地保存任务'
+                  : bucket === 'attention'
+                    ? '当前没有中断或失败的任务'
+                    : bucket === 'ready'
+                      ? '暂无已就绪的本地保存任务'
+                      : '还没有本地保存记录'}
+            </div>
+            <p className="text-[11px] text-[var(--text-dim)]">
+              {targets.length > 0
+                ? '可点击上方「批量保存」按演员或作品筛选保存，或在任意影片的「文件」页选择单个版本另存。'
+                : '请先在「片源」管理开启接收目录，开启后即可从作品文件页或此处批量保存。'}
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {jobs.map((job) => {
+              const controllable = Boolean((job.can_pause && !job.pausing) || job.can_retry);
+              return (
+                <LocalCopyJobCard
+                  key={job.job_id}
+                  job={job}
+                  showTitle
+                  canManage={canManage}
+                  selectable={controllable}
+                  selected={selectedJobIds.has(job.job_id)}
+                  onToggleSelect={toggleJobSelected}
+                  pausingAction={Boolean(pausingMap[job.job_id])}
+                  retrying={Boolean(retryingMap[job.job_id])}
+                  discarding={Boolean(discardingMap[job.job_id])}
+                  onPause={(j) => void handlePauseJob(j)}
+                  onRetry={(j) => void handleRetryJob(j)}
+                  onDiscard={(j) => handleDiscardJob(j)}
+                  onOpenItem={(iid) => navigate(`/item/${iid}?tab=files`)}
+                  onPlayReady={(j) => {
+                    if (j.item_id > 0 && j.local_source_id != null) {
+                      navigate(`/play/${j.item_id}?key=${encodeURIComponent(`f${j.local_source_id}`)}`);
+                    }
+                  }}
+                />
+              );
+            })}
+          </div>
+        )}
+
+        {/* 分页控制（切换分页时自动清空勾选，避免跨页串选） */}
+        {listOffset > 0 || hasMoreList ? (
+          <div className="pt-2 border-t border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-[var(--text-dim)] tabular-nums">
+              第 {currentPageNum} 页 · 本页 {jobs.length} 项
+            </span>
+            <div className="flex items-center gap-1.5">
+              <GlassCapsule
+                size="sm"
+                disabled={listOffset === 0 || listQuery.isFetching}
+                onClick={() => {
+                  setListOffset((cur) => Math.max(0, cur - LIST_PAGE_SIZE));
+                  setSelectedJobIds(new Set());
+                  setControlReceipt(null);
+                }}
+              >
+                上一页
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                disabled={!hasMoreList || listQuery.isFetching}
+                onClick={() => {
+                  setListOffset((cur) => cur + LIST_PAGE_SIZE);
+                  setSelectedJobIds(new Set());
+                  setControlReceipt(null);
+                }}
+              >
+                下一页
+              </GlassCapsule>
+            </div>
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+};
