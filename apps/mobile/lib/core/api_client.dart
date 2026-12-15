@@ -473,15 +473,49 @@ class AveraApiClient {
     int itemId, {
     String style = 'ultimate',
     bool auto = true,
-  }) =>
-      getJson(
-        '/api/user/story/$itemId',
+    bool readOnly = false,
+    bool previous = false,
+    bool regenerate = false,
+    String revision = '',
+    void Function(int written, int total)? onProgress,
+    bool Function()? stillReading,
+  }) async {
+    final path = '/api/user/story/$itemId';
+    var response = await getJson(
+        path,
         query: {
           if (auto) 'auto': '1',
           if (style.isNotEmpty) 'style': style,
+          'alongside': '1',
+          if (readOnly) 'read_only': '1',
+          if (previous) 'previous': '1',
+          'deferred': '1',
+          if (regenerate) 'regen': '1',
+          if (revision.isNotEmpty) 'revision': revision,
         },
         timeout: const Duration(seconds: 45),
       );
+    while (response['pending'] == true) {
+      final ticket = response['job_id'];
+      if (ticket is! String || ticket.isEmpty) {
+        throw const FormatException('未取得写作进度');
+      }
+      onProgress?.call(response['written'] as int? ?? 0, response['total'] as int? ?? 0);
+      await Future<void>.delayed(const Duration(milliseconds: 2400));
+      if (stillReading != null && !stillReading()) return {};
+      response = await getJson(path, query: {'read_only': '1', 'wait_for': ticket, 'alongside': '1'});
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> swapStoryDrafts(
+    int itemId, String style, String current, String previous,
+  ) =>
+      postJson('/api/user/story/$itemId/swap', body: {
+        'style': style,
+        'active_revision': current,
+        'previous_revision': previous,
+      });
 
   Future<List<ShortClip>> getShortsFeed({
     int limit = 12,

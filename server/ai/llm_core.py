@@ -34,7 +34,8 @@ LLM_TASK_SLOTS = {
     "search": "语义搜片与意图理解",
     "translate": "标题简介补译与字幕精译",
     "plot_split": "剧情章节拆解与桥段打标",
-    "story": "视觉轻小说写文",
+    "story": "视觉小说 · 正文",
+    "story_plan": "视觉小说 · 人物与大纲",
     "creator_norm": "创作者别名归一与噪声清洗",
     "vision": "剧照视觉理解（预留 · 当前走本机视觉模型）",
 }
@@ -95,6 +96,16 @@ def _valid_profile(p: dict[str, Any]) -> bool:
 
 def resolve_profile_for_task(cfg: LLMConfig, task_type: str) -> dict[str, Any]:
     slot = normalize_task_slot(task_type)
+    if slot == "story_plan":
+        # In particular, a user's choice of a local writer must not leak an
+        # outline to a different global default. Fail closed on a broken override.
+        target = cfg.task_routes.get(slot)
+        if not target:
+            return resolve_profile_for_task(cfg, "story")
+        for item in cfg.profiles:
+            if item.get("id") == target and _valid_profile(_profile(item)):
+                return _profile(item)
+        return {"base_url": "", "model": ""}
     for pid in (cfg.task_routes.get(slot) if slot else None, cfg.default_profile_id):
         if pid:
             for data in cfg.profiles:
@@ -623,6 +634,8 @@ class LLMCore:
         if self._circuit_tripped:
             raise LLMFuseTrippedError(f"LLM 熔断器已触发停机：{self._trip_reason}")
         profile = resolve_profile_for_task(self.cfg, task_type)
+        if task_type == "story_plan" and not profile["base_url"]:
+            raise LLMFuseTrippedError("大纲模型不可用，请在模型设置中检查方案，或让大纲跟随正文。")
         if not profile["base_url"].strip():
             raise LLMFuseTrippedError("尚未配置 LLM 接口地址（base_url）。")
         if not profile["model"].strip():

@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
+from server.ai import story_shelf
 from server.auth import AuthPrincipal
 from server.config import VERSION
 from server.context import AppContext
@@ -516,21 +517,40 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         style: str = "ultimate",
         regen: int = 0,
         auto: int = 0,
+        previous: bool = False,
+        alongside: bool = False,
+        read_only: bool = False,
+        revision: str = "",
+        deferred: bool = False,
+        wait_for: str = "",
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         eff_style = style.strip() or "ultimate"
-        if regen or not ctx.subtitles.has_cached_story(ck, style=eff_style, auto_prefer_cached=bool(auto)):
-            assert_can_use_ai(ctx, principal)
-        res = ctx.subtitles.get_or_generate_story(
-            ck,
-            style=eff_style,
-            regenerate=bool(regen),
-            auto_prefer_cached=bool(auto),
-            user_id=principal.user_id,
-        )
+        if (previous or read_only) and regen:
+            raise HTTPException(status_code=400, detail="阅读旧稿时不能发起重写。")
+        if wait_for:
+            if regen or previous:
+                raise HTTPException(status_code=400, detail="查询写作进度不能同时重写或切换稿件。")
+            res = ctx.subtitles.story_jobs.poll(wait_for, ck, principal.user_id)
+            if res.get("reopen"):
+                saved = ctx.subtitles.read_story(ck, style=res["reopen"], alongside=alongside)
+                res = {**saved, "cached": res["cached"], "warning": res["warning"],
+                       "rewrite_failed": res["rewrite_failed"]}
+        else:
+            res = ctx.subtitles.read_story(
+                ck, style=eff_style, auto_prefer_cached=bool(auto), previous=previous, alongside=alongside
+            )
+            if regen or (not res.get("ok") and not (read_only or previous)):
+                assert_can_use_ai(ctx, principal)
+                res = ctx.subtitles.get_or_generate_story(
+                    ck, style=eff_style, regenerate=bool(regen), auto_prefer_cached=bool(auto),
+                    user_id=principal.user_id, alongside=alongside, revision=revision, deferred=deferred,
+                )
+        if res.get("pending"):
+            return {**res, "metadata_id": cid}
         if not res.get("ok"):
             return {
                 "ok": False,
@@ -586,11 +606,32 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "novelized": bool(res.get("novelized", True)),
             **({"warning": res["warning"]} if res.get("warning") else {}),
             "available_styles": list(res.get("available_styles") or []),
+            "reading": res.get("reading") or "",
+            "active_revision": res.get("active_revision") or "",
+            "previous_revision": res.get("previous_revision") or "",
+            "previous": bool(res.get("previous")),
+            "can_swap": bool(principal.effective_can_edit_meta),
+            "rewrite_failed": bool(res.get("rewrite_failed")),
             "cached": bool(res.get("cached", False)),
             "pages": norm_pages,
             "updated_at": str(res.get("updated_at") or ""),
             "llm_configured": ctx.llm.is_configured("story"),
         }
+
+    @router.post("/story/{item_id}/swap")
+    def compat_story_swap(
+        item_id: int, body: dict[str, str], principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        assert_can_edit_meta(principal)
+        with ctx.db.user_db() as conn:
+            swapped = story_shelf.swap(conn, ck, body.get("style", ""), body.get("active_revision", ""),
+                                       body.get("previous_revision", ""))
+        if not swapped:
+            raise HTTPException(status_code=409, detail="两稿已经变动，请重新打开对照。")
+        return {"ok": True}
 
     @router.get("/story/{item_id}/export")
     def compat_export_story(
@@ -598,6 +639,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         style: str = "ultimate",
         format: str = "html",
         plot_only: int = 0,
+        previous: bool = False,
+        revision: str = "",
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
@@ -609,6 +652,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 style=style.strip() or "ultimate",
                 fmt=format,
                 plot_only=bool(plot_only),
+                previous=previous,
+                revision=revision,
                 user_id=principal.user_id,
             )
         except ValueError as exc:

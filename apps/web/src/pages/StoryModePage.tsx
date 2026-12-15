@@ -14,23 +14,15 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
-import { exportStoryText, fetchItemDetail, fetchStoryScript } from '@/api/client';
-import { useExperienceCapabilities } from '@/api/firstRun';
+import { exportStoryText, fetchItemDetail, fetchStoryScript, swapStoryDrafts } from '@/api/client';
+import { getArtworkAccountScope } from '@/components/media/CardArtwork';
+import { STORY_STYLE_OPTIONS, StoryReadings } from '@/components/StoryReadings';
+import { invalidateExperienceCapabilities, useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
 import type { StoryPage } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
-
-/** 1:1 对齐旧版鸿蒙 StoryModePage.ets 的 6 种官方文风 */
-const STORY_STYLE_OPTIONS: Array<{ id: string; label: string; shortLabel: string; desc: string }> = [
-  { id: 'ultimate', label: '完整小说', shortLabel: '完整小说', desc: '全局策划 · 章节视角流转 · 长文官能融合' },
-  { id: 'light_novel', label: '轻小说', shortLabel: '轻小说', desc: '第三人称心理拉扯与留白' },
-  { id: 'diary_female', label: '第一人称·女主', shortLabel: '女主视角', desc: '女主「我」视角私密独白' },
-  { id: 'diary_male', label: '第一人称·男主', shortLabel: '男主视角', desc: '男主「我」视角沉浸直叙' },
-  { id: 'noir', label: '速览', shortLabel: '速览', desc: '极简短句与暗涌悬疑' },
-  { id: 'erotica', label: '官能', shortLabel: '官能', desc: '贴身感官描写与炽热张力' },
-];
 
 function cleanQuote(raw?: string): string {
   let s = (raw || '').trim();
@@ -110,6 +102,7 @@ function povBadge(pov?: string): { text: string; cls: string } | null {
   if (pov === 'male') {
     return { text: '男主视角', cls: 'text-[#A6D4FF] bg-[#48A8FF]/16' };
   }
+  if (pov === 'third') return { text: '第三人称', cls: 'text-[var(--text-dim)] bg-[var(--card-hi)]' };
   return null;
 }
 
@@ -117,7 +110,14 @@ export const StoryModePage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
   const navigate = useNavigate();
-  const { openLightbox, pushToast } = useApp();
+  const { openLightbox, pushToast, authUser } = useApp();
+  const account = getArtworkAccountScope(authUser);
+  const [previous, setPrevious] = useState(false);
+  const [confirmSwap, setConfirmSwap] = useState(false);
+  const [progress, setProgress] = useState('');
+  const onProgress = (written: number, total: number) =>
+    setProgress(!total ? '准备素材…' : !written ? `正在安排 ${total} 章的讲述者和情节…`
+      : written < total ? `已写 ${written} / ${total} 章，正在接着写…` : '正在保存全书…');
 
   const [style, setStyle] = useState<string>(() => {
     try {
@@ -152,7 +152,7 @@ export const StoryModePage: React.FC = () => {
       : (rawCachedStyles[0] || style);
   const canFetchStory = metaId > 0 && capReady && (canGenerateStory || hasCachedForRead);
 
-  const isBookMode = effectiveStyle === 'ultimate';
+  const scope = ['story', account, metaId] as const;
   const isFirstPerson = effectiveStyle === 'diary_female' || effectiveStyle === 'diary_male';
 
   const { data: detail } = useQuery({
@@ -167,23 +167,57 @@ export const StoryModePage: React.FC = () => {
     }
   }, [canGenerateStory, capReady, rawCachedStyles, style]);
 
-  const storyKey = ['story', metaId, effectiveStyle, autoPreferCached];
-  const { data: story, isLoading, isFetching: loadingStory } = useQuery({
+  const storyKey = [...scope, effectiveStyle, autoPreferCached, previous];
+  const { data: story, isLoading, isError, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
-    queryFn: () => fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached),
+    queryFn: ({ signal }) => fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached, {
+      previous, readOnly: !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
+      signal, onProgress,
+    }).finally(() => setProgress('')),
     enabled: canFetchStory,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
+  const isBookMode = story?.reading === 'book' || effectiveStyle === 'ultimate';
   useEffect(() => {
     if (autoPreferCached && story?.style && STORY_STYLE_OPTIONS.some((o) => o.id === story.style) && story.style !== style) {
       setStyle(story.style);
     }
-  }, [autoPreferCached, story?.style, style]);
+    if (story?.novelized && !story.cached) invalidateExperienceCapabilities(queryClient);
+  }, [autoPreferCached, story, style, queryClient]);
+
+  const swap = useMutation({
+    mutationFn: () => swapStoryDrafts(metaId, story!),
+    onSuccess: () => {
+      setPrevious(false);
+      setConfirmSwap(false);
+      queryClient.removeQueries({ queryKey: scope, type: 'inactive' });
+      void queryClient.invalidateQueries({ queryKey: scope });
+      pushToast('已换回这一稿，另一稿也保留着', 'accent');
+    },
+    onError: () => {
+      setConfirmSwap(false);
+      pushToast('这两稿可能已有变化，请重新打开对照', 'danger');
+    },
+  });
+
   const regenerate = useMutation({
-    mutationFn: ({ id, style: st }: { id: number; style: string }) => fetchStoryScript(id, st, true, false),
+    mutationFn: ({ id, style: st }: { id: number; style: string }) =>
+      fetchStoryScript(id, st, true, false, { revision: story?.active_revision, onProgress }),
+    retry: false,
+    onSettled: () => setProgress(''),
     onSuccess: (data, args) => {
+      if (!data.ok) {
+        pushToast(data.error || '没有写完，旧稿仍可阅读', 'danger');
+        return;
+      }
+      if (metaId !== args.id || effectiveStyle !== args.style) return;
       setAutoPreferCached(false);
-      queryClient.setQueryData(['story', args.id, args.style, false], data);
-      queryClient.setQueryData(['story', args.id, args.style, true], data);
+      queryClient.removeQueries({ queryKey: scope, type: 'inactive' });
+      queryClient.setQueryData([...scope, args.style, false, false], data);
+      queryClient.setQueryData([...scope, args.style, true, false], data);
+      if (!data.rewrite_failed && data.novelized) pushToast('新稿已保存，可以对照上一稿', 'accent');
     },
     onError: () =>
       pushToast(
@@ -191,9 +225,9 @@ export const StoryModePage: React.FC = () => {
         'danger',
       ),
   });
-  const isFetching = loadingStory || regenerate.isPending;
+  const isFetching = loadingStory || regenerate.isPending || swap.isPending;
   const cacheBadge = story?.cached === true && story.novelized !== false ? (
-    <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已永久缓存 · 零额度秒开</span>
+    <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已保存</span>
   ) : null;
 
   const allPages = story?.pages ?? [];
@@ -203,7 +237,7 @@ export const StoryModePage: React.FC = () => {
     return filtered.length > 0 ? filtered : allPages;
   }, [allPages, plotOnly]);
 
-  // 完整小说模式：滚动时实时追踪当前章节进度
+  // 逐章连续阅读时，跟随当前可见正文。
   useEffect(() => {
     if (!isBookMode || pages.length <= 1) return;
     const els = pages.map((_, idx) => document.getElementById(`story-ch-${idx}`)).filter((el): el is HTMLElement => Boolean(el));
@@ -241,7 +275,9 @@ export const StoryModePage: React.FC = () => {
   // 切文风或筛选重置到第一幕
   useEffect(() => {
     setCurIdx(0);
-  }, [style, plotOnly, metaId]);
+    setConfirmRegen(false);
+    setConfirmSwap(false);
+  }, [style, plotOnly, metaId, previous]);
 
   // 分幕模式下支持键盘 ← / → 翻幕
   useEffect(() => {
@@ -283,7 +319,12 @@ export const StoryModePage: React.FC = () => {
   }, [canGenerateStory, cachedStyles]);
 
   const pickStyle = (next: string) => {
-    if (!canGenerateStory && !cachedStyles.includes(next)) return;
+    if ((!canGenerateStory && !cachedStyles.includes(next)) || isFetching) return;
+    if (next !== effectiveStyle) {
+      queryClient.removeQueries({ queryKey: [...scope, next], type: 'inactive' });
+    }
+    setPrevious(false);
+    setPlotOnly(false);
     setAutoPreferCached(false);
     setStyle(next);
     setStyleMenuOpen(false);
@@ -295,16 +336,17 @@ export const StoryModePage: React.FC = () => {
   };
 
   const handleRegenClick = () => {
-    if (!canGenerateStory || isFetching) return;
+    if (!canGenerateStory || isFetching || previous) return;
     if (!confirmRegen) {
       setConfirmRegen(true);
+      pushToast(story?.previous_revision ? '重写会使用模型额度，成功后只保留新稿和当前稿' : '重写会使用模型额度，当前稿会保留', 'accent');
       if (regenTimerRef.current) window.clearTimeout(regenTimerRef.current);
-      regenTimerRef.current = window.setTimeout(() => setConfirmRegen(false), 3500);
+      regenTimerRef.current = window.setTimeout(() => setConfirmRegen(false), 6500);
       return;
     }
     setConfirmRegen(false);
     regenerate.mutate({ id: metaId, style: effectiveStyle });
-    pushToast('正在按当前文风重新编排…', 'accent');
+    pushToast('正在写新稿，可以继续读这一版', 'accent');
   };
 
   const displayTitle = useMemo(() => {
@@ -361,24 +403,26 @@ export const StoryModePage: React.FC = () => {
           : 'text/html;charset=utf-8';
     let content = '';
     try {
-      content = await exportStoryText(metaId, effectiveStyle, fmt, plotOnly);
+      content = await exportStoryText(metaId, story.style, fmt, plotOnly, previous,
+        previous ? story.previous_revision : story.active_revision);
     } catch {
       // Escaped local fallback
     }
     if (!content) {
+      const heading = (p: StoryPage) => p.title + (povBadge(p.pov) ? ` · ${povBadge(p.pov)?.text}` : '');
       if (fmt === 'md') {
         content = `# ${displayTitle}\n\n${story.epigraph ? `> ${story.epigraph}\n\n` : ''}${pages
-          .map((p, i) => `## 第 ${fmtSceneNum(i + 1)} 章 · ${p.title}\n\n${p.narration || ''}${cleanQuote(p.quote) ? `\n\n> 「${cleanQuote(p.quote)}」` : ''}`)
+          .map((p, i) => `## 第 ${fmtSceneNum(i + 1)} 章 · ${heading(p)}\n\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n\n> 「${cleanQuote(p.quote)}」` : ''}`)
           .join('\n\n')}`;
       } else if (fmt === 'txt') {
         content = `${displayTitle}\n\n${story.epigraph ? `题记：${story.epigraph}\n\n` : ''}${pages
-          .map((p, i) => `【第 ${fmtSceneNum(i + 1)} 章】${p.title}\n${p.narration || ''}${cleanQuote(p.quote) ? `\n「${cleanQuote(p.quote)}」` : ''}`)
+          .map((p, i) => `【第 ${fmtSceneNum(i + 1)} 章】${heading(p)}\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n「${cleanQuote(p.quote)}」` : ''}`)
           .join('\n\n')}`;
       } else {
         content = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtmlText(displayTitle)}</title><style>body{background:#0B0B0F;color:#ECE7DF;font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 24px;line-height:1.95}h1{color:#FAF6EE}h2{color:#FF9EBF;margin-top:36px}blockquote{border-left:3px solid #D95382;padding-left:14px;color:#F5EFE6;font-style:italic;margin:16px 0}</style></head><body><h1>${escapeHtmlText(displayTitle)}</h1>${story.epigraph ? `<p><em>${escapeHtmlText(story.epigraph)}</em></p>` : ''}${pages
           .map(
             (p, i) =>
-              `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${escapeHtmlText(p.title)}</h2>${narrationLines(p.narration).map((l) => `<p>${escapeHtmlText(l)}</p>`).join('')}${cleanQuote(p.quote) ? `<blockquote>「${escapeHtmlText(cleanQuote(p.quote))}」</blockquote>` : ''}</section>`,
+              `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${escapeHtmlText(heading(p))}</h2>${narrationLines(p.narration).map((l) => `<p>${escapeHtmlText(l)}</p>`).join('')}${!p.inline_dialogue && cleanQuote(p.quote) ? `<blockquote>「${escapeHtmlText(cleanQuote(p.quote))}」</blockquote>` : ''}</section>`,
           )
           .join('')}</body></html>`;
       }
@@ -387,7 +431,7 @@ export const StoryModePage: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${detail?.number || metaId}-${effectiveStyle}.${ext}`;
+    a.download = `${detail?.number || metaId}-${story.style}${previous ? '-上一稿' : ''}.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
     pushToast(`已导出 ${fmt.toUpperCase()} 文件`, 'accent');
@@ -399,14 +443,14 @@ export const StoryModePage: React.FC = () => {
     STORY_STYLE_OPTIONS[0];
   const activePage = pages[Math.min(curIdx, Math.max(0, pages.length - 1))];
   const fallbackImg = detail?.fanart || detail?.poster || '';
-  const showStoryActions = canGenerateStory || pages.length > 0;
+  const showStoryActions = canGenerateStory || hasCachedForRead || pages.length > 0;
 
   return (
     <div className="min-h-screen relative pb-20">
       <AmbientBackdrop dominant={detail?.palette?.dominant} secondary={detail?.palette?.secondary} />
 
       {/* 顶部进度条 + 标题 + 文风菜单（1:1 对齐 StoryModePage.ets） */}
-      <header className="sticky top-0 z-30 glass-bar border-b border-[var(--stroke)]">
+      <header className="sticky top-0 z-30 glass-bar bg-[var(--bg-root)]/95 backdrop-blur-xl border-b border-[var(--stroke)]">
         {pages.length > 0 ? (
           <div className="flex gap-1 px-4 pt-2">
             {pages.map((pg, i) => (
@@ -453,7 +497,7 @@ export const StoryModePage: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             {/* 文风选择器（无生成能力时仅限已缓存风格，避免误触发生成） */}
             {showStoryActions && visibleStyleOptions.length > 0 ? (
               visibleStyleOptions.length > 1 ? (
@@ -462,7 +506,7 @@ export const StoryModePage: React.FC = () => {
                     {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
                   </GlassCapsule>
                   {styleMenuOpen ? (
-                    <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1">
+                    <div className="fixed lg:absolute inset-x-3 lg:inset-x-auto lg:right-0 mt-2 lg:w-80 rounded-2xl bg-[var(--bg-root)] backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 max-h-[65dvh] overflow-y-auto">
                       {visibleStyleOptions.map((opt) => {
                         const active = opt.id === effectiveStyle;
                         const cached = cachedStyles.includes(opt.id);
@@ -479,13 +523,19 @@ export const StoryModePage: React.FC = () => {
                             <div className="min-w-0">
                               <div className="text-xs font-semibold text-white flex items-center gap-1.5">
                                 {opt.label}
-                                {cached ? <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="已缓存" /> : null}
+                                {cached ? <span className="text-[10px] text-emerald-300">已保存</span> : null}
                               </div>
                               <div className="text-[10px] text-[var(--text-dim)] mt-0.5">{opt.desc}</div>
                             </div>
+                            {!cached && !active && <span className="shrink-0 text-xs text-[var(--ink)]">写这一版</span>}
                           </button>
                         );
                       })}
+                      {canGenerateStory && visibleStyleOptions.some((opt) => !cachedStyles.includes(opt.id)) && (
+                        <p className="text-xs text-[var(--text-dim)] px-3 py-2 leading-5">
+                          写新版本会使用模型额度。长篇分段续写，用量较多。速览更快。已有版本继续保留。
+                        </p>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -508,7 +558,17 @@ export const StoryModePage: React.FC = () => {
               )
             ) : null}
 
-            {canGenerateStory ? (
+            {(story?.previous_revision || previous) && (
+              <GlassCapsule size="sm" disabled={isFetching} active={previous} onClick={() => {
+                setAutoPreferCached(false);
+                setPrevious((value) => !value);
+                setPlotOnly(false);
+              }}>
+                {previous ? '回到当前稿' : '读上一稿'}
+              </GlassCapsule>
+            )}
+
+            {canGenerateStory && !previous ? (
               <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
                 <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
                 {confirmRegen ? '再点确认重写' : '重写'}
@@ -544,6 +604,25 @@ export const StoryModePage: React.FC = () => {
         </div>
       </header>
 
+      {regenerate.isPending && (
+        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5 text-sm text-[var(--text-dim)]">
+          {progress || '正在写新稿…'} 可以先读当前稿，也可以稍后回来。
+        </div>
+      )}
+
+      {previous && story?.previous && (
+        <div className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
+          <div className="rounded-2xl bg-[var(--card-hi)] p-4 flex flex-wrap gap-3 items-center justify-between text-sm">
+            <span>{confirmSwap ? '片库会优先打开这一稿。另一稿仍可阅读。' : '正在读上一稿，当前稿仍然保留。'}</span>
+            {story.can_swap && (
+              <GlassCapsule size="sm" active={confirmSwap} disabled={swap.isPending}
+                onClick={() => confirmSwap ? swap.mutate() : setConfirmSwap(true)}>
+                {confirmSwap ? '确认换回' : '换回这一稿'}
+              </GlassCapsule>
+            )}
+          </div>
+        </div>
+      )}
       {story && (story.novelized === false || story.warning) && (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-5">
           <aside role="alert" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-200 p-4 space-y-3 text-sm">
@@ -556,7 +635,7 @@ export const StoryModePage: React.FC = () => {
             {(expCap.can_configure || canGenerateStory) ? (
               <div className="flex flex-wrap gap-2">
                 {expCap.can_configure ? (
-                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>切换视觉小说模型</GlassCapsule>
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>查看模型设置</GlassCapsule>
                 ) : null}
                 {canGenerateStory ? (
                   <GlassCapsule size="sm" active={confirmRegen} disabled={isFetching} onClick={handleRegenClick}>
@@ -616,10 +695,12 @@ export const StoryModePage: React.FC = () => {
           <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
             <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
             <span>
-              {!canGenerateStory
+              {progress ? `${progress} 可以稍后回来。` : !canGenerateStory
                 ? '正在加载已缓存的视觉小说…'
-                : isBookMode
-                  ? '正在策划并撰写完整插画小说… 先构建人物与伏笔蓝图，再分段精写，完成后永久缓存秒开'
+                : cachedStyles.includes(effectiveStyle)
+                  ? '正在打开已保存的小说…'
+                  : effectiveStyle !== 'noir'
+                  ? '正在安排人物视角，按章节写作…'
                   : '正在加载视觉轻小说章节…'}
             </span>
           </div>
@@ -631,9 +712,11 @@ export const StoryModePage: React.FC = () => {
           <EmptyGlassState
             title="暂无可用的视觉小说章节"
             desc={
-              canGenerateStory
-                ? '请先在影片详情页完成剧情章节拆解'
-                : '当前影片暂无可阅读的视觉小说，可返回原影片继续观看。'
+              story?.error || (isError
+                ? '这次没能打开故事。请确认连接后再试，已保存的稿件会保留。'
+                : canGenerateStory
+                  ? '请先在影片详情页完成剧情章节拆解'
+                  : '当前影片暂无可阅读的视觉小说，可返回原影片继续观看。')
             }
             action={
               metaId > 0 ? (
@@ -650,7 +733,7 @@ export const StoryModePage: React.FC = () => {
           />
         </div>
       ) : isBookMode ? (
-        /* === 模式 A：「完整小说」沉浸式连载插画阅读器（1:1 对齐 StoryModePage.ets isBookMode） === */
+        /* 按连续章节阅读交织叙事和新写的单一视角。 */
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-8 space-y-10">
           {/* 卷首扉页 */}
           <section className="space-y-4 pb-6 border-b border-white/12">
@@ -663,7 +746,7 @@ export const StoryModePage: React.FC = () => {
                 />
                 <div className="absolute bottom-3.5 left-4 flex items-center gap-2">
                   <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold tracking-wider text-[var(--ink)] bg-[#101018]/70 border border-[rgba(var(--ink-rgb),0.45)]">
-                    {story?.novelized === false ? '原始章节' : '完整插画小说'}
+                    {story?.novelized === false ? '原始章节' : activeStyleMeta.label}
                   </span>
                   {detail?.number ? <span className="text-[11px] text-white/80 tabular-nums">{detail.number}</span> : null}
                 </div>
@@ -691,7 +774,7 @@ export const StoryModePage: React.FC = () => {
           {pages.map((pg, idx) => {
             const frames = pageFrames(pg);
             const pov = povBadge(pg.pov);
-            const quote = cleanQuote(pg.quote);
+            const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
             return (
               <article id={`story-ch-${idx}`} key={pg.idx} className="space-y-4 scroll-mt-24">
                 <div className="flex items-center gap-2 text-[11px]">
@@ -702,7 +785,7 @@ export const StoryModePage: React.FC = () => {
                   {pov ? (
                     <span className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${pov.cls}`}>{pov.text}</span>
                   ) : null}
-                  {pg.kind === 'nsfw' ? (
+                  {pg.kind === 'nsfw' && !pg.inline_dialogue ? (
                     <span className="px-1.5 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/20">高潮</span>
                   ) : null}
                 </div>
@@ -780,6 +863,7 @@ export const StoryModePage: React.FC = () => {
                   </div>
                 ) : null}
 
+                <StoryReadings page={pg} style={story?.style || effectiveStyle} previous={previous} />
                 {idx < pages.length - 1 ? (
                   <div className="text-center text-white/35 tracking-[0.6em] text-sm pt-4">···</div>
                 ) : null}
@@ -900,6 +984,8 @@ export const StoryModePage: React.FC = () => {
                   </div>
                 ) : null}
 
+                <StoryReadings key={activePage.idx} page={activePage} style={story?.style || effectiveStyle} previous={previous} />
+
                 {/* 底部翻幕控制或末幕进入正片 */}
                 <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
                   <GlassCapsule size="sm" disabled={curIdx === 0} onClick={() => setCurIdx((i) => Math.max(0, i - 1))}>
@@ -954,6 +1040,7 @@ export const StoryModePage: React.FC = () => {
                     <span className="text-[var(--ink)] font-mono mr-2">{fmtSceneNum(idx + 1)}</span>
                     {pg.title}
                   </span>
+                  {povBadge(pg.pov) && <span className="text-xs text-[var(--text-dim)] ml-auto shrink-0">{povBadge(pg.pov)?.text}</span>}
                   <span className="text-[10px] text-[var(--text-faint)] tabular-nums shrink-0">{formatMs(pg.start_ms)}</span>
                 </button>
               ))}

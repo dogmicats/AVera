@@ -842,9 +842,14 @@ export function LlmProfilePool({
                 <label key={slot.key} className="min-w-0">{slot.label}
                   <select className={profileField} value={routes[slot.key] || ''}
                     onChange={(e) => setRouteEdits({ ...routeEdits, [slot.key]: e.target.value })}>
-                    <option value="">跟随全局默认</option>
+                    <option value="">{slot.key === 'story_plan' ? '跟随小说正文' : '跟随全局默认'}</option>
                     {profiles.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
                   </select>
+                  {slot.key === 'story_plan' && (
+                    <span className="block mt-1 text-[var(--text-dim)]">
+                      一套模型就能写完整本。单独指定后，会将影片资料、分场梗概与部分对白交给该模型拟大纲，调用次数不变。
+                    </span>
+                  )}
                   {slot.hint && <span className="block mt-1 text-[var(--text-dim)]">{slot.hint}</span>}
                 </label>
               ))}

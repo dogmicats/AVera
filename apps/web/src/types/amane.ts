@@ -425,7 +425,23 @@ export interface PlotTagMediaResp {
   page_size?: number;
 }
 
+export interface StoryReading {
+  style: string;
+  previous: boolean;
+  passages: Array<{
+    number: number;
+    title: string;
+    pov?: string;
+    narration: string;
+    quote?: string;
+    start_ms: number;
+    end_ms: number;
+  }>;
+}
+
 export interface StoryPage {
+  readings?: StoryReading[];
+  inline_dialogue?: boolean;
   idx: number;
   start_ms: number;
   end_ms?: number;
@@ -445,7 +461,18 @@ export interface StoryPage {
 export type StoryScriptResp = StoryResponse;
 
 export interface StoryResponse {
+  pending?: boolean;
+  job_id?: string;
+  total?: number;
+  written?: number;
   warning?: string;
+  error?: string;
+  reading?: 'book' | 'slides' | '';
+  previous?: boolean;
+  active_revision?: string;
+  previous_revision?: string;
+  rewrite_failed?: boolean;
+  can_swap?: boolean;
   ok: boolean;
   metadata_id: number;
   style: string;

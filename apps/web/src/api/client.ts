@@ -674,10 +674,37 @@ export async function fetchStoryScript(
   style = 'ultimate',
   regen = false,
   autoPreferCached = false,
+  opts: {
+    previous?: boolean; readOnly?: boolean; revision?: string;
+    onProgress?: (written: number, total: number) => void; signal?: AbortSignal;
+  } = {},
 ): Promise<StoryScriptResp> {
   if (demo()) return getDemoStory(id, style);
-  const qs = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=${autoPreferCached ? 1 : 0}`;
-  return transport.request<StoryScriptResp>(`/api/user/story/${id}${qs}`, { timeoutMs: 90000 });
+  const qs = new URLSearchParams({
+    style, regen: regen ? '1' : '0', auto: autoPreferCached ? '1' : '0',
+    alongside: '1', previous: opts.previous ? '1' : '0', read_only: opts.readOnly ? '1' : '0',
+    revision: opts.revision || '', deferred: '1',
+  });
+  const read = (query: URLSearchParams) =>
+    transport.request<StoryScriptResp>(`/api/user/story/${id}?${query}`, { timeoutMs: 90000, cache: 'no-store' });
+  let response = await read(qs);
+  while (response.pending) {
+    if (!response.job_id) throw new Error('未取得写作进度');
+    opts.onProgress?.(response.written || 0, response.total || 0);
+    await new Promise((resolve) => window.setTimeout(resolve, 2400));
+    if (opts.signal?.aborted) throw new DOMException('已离开阅读页', 'AbortError');
+    response = await read(new URLSearchParams({ wait_for: response.job_id, read_only: '1', alongside: '1' }));
+  }
+  return response;
+}
+
+export async function swapStoryDrafts(id: number, story: StoryScriptResp): Promise<void> {
+  await transport.request(`/api/user/story/${id}/swap`, {
+    method: 'POST',
+    body: JSON.stringify({
+      style: story.style, active_revision: story.active_revision, previous_revision: story.previous_revision,
+    }),
+  });
 }
 
 export async function exportStoryText(
@@ -685,9 +712,11 @@ export async function exportStoryText(
   style = 'ultimate',
   format: 'html' | 'md' | 'txt' = 'html',
   plotOnly = false,
+  previous = false,
+  revision = '',
 ): Promise<string> {
   if (demo()) return '';
-  const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}`;
+  const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
   const res = await transport.request<string>(`/api/user/story/${id}/export${qs}`, { timeoutMs: 30000 });
   return typeof res === 'string' ? res : '';
 }

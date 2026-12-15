@@ -437,3 +437,45 @@
 ### 05R4-A · 2026-12-15 18:03:52 · 首屏、片库、今晚候选、动态和评分
 
 首屏与片库等第一批已更新 NAS，独立成品 05R4-A。实测见对应开发台账。剩余包括订阅提前补资料、创作者与短剧、待审与下载、演员与收藏、分集及本地保存，新增小说改进。按用户安排由 Codex 暂代前端，高额度 Neon 恢复后独立复核。
+
+### 05R4 · N 视觉小说与同幕对读
+
+- 用户追加多视角与单一视角的文笔落差，提供同一作品新旧两份导出。以本机只读文本及备份摘要核实，二者同在原有长篇路径，不能把退步归为换模型。正文与文件不得入仓。已对照旧 self 版小说的成章、全书规划、分段执笔、台词与缓存源码。长篇共用逐章规划，区分全书与逐章视角，保留短速览、旧图文、插画、定位、只读旧稿及导出。用户未要求调用真实付费模型，内部回归仅走本机受控材料。
+- 开发主线按用户安排代前端。只改故事相关代码，不接管字幕作业或改动播放参数。
+
+- `server/ai/subtitles.py`、`server/ai/novel.py`、`server/ai/story_shelf.py`、`server/compat/m35_compat.py`。
+- `apps/web/src/api/client.ts`、`apps/web/src/api/demoData.ts`、`apps/web/src/pages/StoryModePage.tsx`、`apps/web/src/components/StoryReadings.tsx`、`apps/web/src/types/amane.ts`。
+- `apps/harmony/entry/src/main/ets/common/ChaptersApi.ets`、`apps/harmony/entry/src/main/ets/pages/StoryModePage.ets`。
+- `apps/mobile/lib/core/api_client.dart`、`apps/mobile/lib/pages/detail_page.dart`。
+- `tests/test_novel_craft.py`、`tests/test_story_editions.py`。
+
+### 05R4 · N 连续写作与弱网保护
+
+- 三端新增非阻塞等稿，用户主动生成才能申请任务，去重不重试，读稿、切回和导出不调用模型；局部并发与失效验收。
+
+- `server/ai/story_jobs.py`。
+- `tests/test_story_jobs.py`。
+
+### 05R4 · N 备选大纲模型与实证对照
+
+- 默认完全跟随小说写文方案。仅在管理端既有高级设置按需指定另一方案；跟随既有预算、服务商与隐私规则，不自动切换，不新增模型请求。
+
+- `server/ai/llm_core.py`。
+- `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`。
+- `tests/test_wave123_backend.py`。
+
+### 05R4 · B 待审来源、等待语义与接收工具
+
+- N 已独立封装并在隔离副本对读。B 核对旧脚本、分池与接收边界。可确认的旧来源和大批历史记录分开显示，既有决策不迁移、不重放。等本地条件解释清楚，复制优先，接收动作只供用户明确选择，不替用户连接真实外部工具。
+
+- `server/ingest/pool.py`、`server/ingest/pool_sources.py`、`server/ingest/source_clues.py`。
+- `server/api/v1/m3_router.py`。
+- `server/plugins/manager.py`、`server/plugins/available/download_bridge/manifest.json`、`server/plugins/available/download_bridge/plugin.py`。
+- `apps/web/src/api/averaV1.ts`、`apps/web/src/pages/RadarPage.tsx`、`apps/web/src/components/PoolHandoff.tsx`、`apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`。
+- `apps/harmony/entry/src/main/ets/common/ApiClient.ets`、`apps/harmony/entry/src/main/ets/pages/SubscriptionPoolPage.ets`。
+- `apps/mobile/lib/core/api_client.dart`、`apps/mobile/lib/core/models.dart`、`apps/mobile/lib/pages/discover_page.dart`。
+- `tests/test_pool_sources.py`、`tests/test_download_bridge.py`。
+
+### 05R4-N · 2026-12-15 19:19:59 · 交织叙事、正文衔接与可回读的两份稿件
+
+视觉小说各写法共用连贯长篇和保稿路径，交织叙事、同幕对读、可选规划模型已在 NAS 生效并留存可退版本。指定历史稿 10 章对应，原三份未动。隔离接收端验证分工，真实小模型仍会输出缺字段的大纲，未用真实用户素材重写，未认定文笔达标。用户授权 Codex 暂代前端，Neon 待复核。

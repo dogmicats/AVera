@@ -1727,6 +1727,121 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   String _errorTitle = '';
   String _errorSubtitle = '';
   _StoryDocument? _doc;
+  bool _canWrite = false;
+  bool _canSwap = false;
+  bool _previous = false;
+  String _style = '';
+  String _currentId = '';
+  String _priorId = '';
+  List<String> _available = const [];
+  static const _styleLabels = {
+    'ultimate': '交织叙事',
+    'light_novel': '轻小说',
+    'diary_female': '女主视角',
+    'diary_male': '男主视角',
+    'erotica': '官能',
+    'noir': '速览',
+  };
+
+  String _name(String key) => _styleLabels[key] ?? '已存版本';
+
+  Future<void> _choices(_StoryPageItem page, AveraPalette pal) async {
+    final options = page.readings;
+    if (options.isEmpty) return;
+    int selected = 0;
+    final scope = _loadedScopeKey;
+    await showModalBottomSheet<void>(
+      context: context, backgroundColor: pal.bgRaised, isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, update) {
+        if (!mounted || scope != _scopeKey(AveraAppScope.of(ctx))) {
+          return const SizedBox.shrink();
+        }
+        final parts = options[selected]['passages'];
+        return SafeArea(child: SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * .78,
+          child: Padding(padding: const EdgeInsets.fromLTRB(20, 12, 20, 16), child: Column(children: [
+            Row(children: [
+              const Expanded(child: Text('同幕对读', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold))),
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('回到原段')),
+            ]),
+            Wrap(spacing: 8, runSpacing: 6, children: [
+              for (int i = 0; i < options.length; i++)
+                ChoiceChip(label: Text(options[i]['previous'] == true ? '上一稿'
+                  : options[i]['style'] == _style ? '当前稿' : _name(_cleanText(options[i]['style']))),
+                  selected: selected == i, onSelected: (_) => update(() => selected = i)),
+            ]),
+            const SizedBox(height: 10),
+            Expanded(child: ListView(key: ValueKey(selected), children: [
+              if (parts is List)
+                for (final raw in parts.whereType<Map>()) ...[
+                  Text(_cleanText(raw['title']), style: TextStyle(color: pal.ink, fontSize: 16, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 8),
+                  Text(_cleanText(raw['narration']), style: const TextStyle(height: 1.9, fontSize: 16)),
+                  const SizedBox(height: 22),
+                ],
+            ])),
+          ])),
+        ));
+      }),
+    );
+  }
+
+  Future<bool> _confirm(String title, String note, String action) async {
+    final scope = _loadedScopeKey;
+    final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: Text(title), content: Text(note), actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+        TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text(action)),
+      ],
+    ));
+    return ok == true && mounted && _loadedScopeKey == scope;
+  }
+
+  Future<void> _replace() async {
+    if (!await _confirm('换回上一稿？', '片库会优先打开这一稿。两稿都会保留。', '换回')) return;
+    if (!mounted) return;
+    final scope = _loadedScopeKey;
+    final app = AveraAppScope.of(context);
+    try {
+      await app.api.swapStoryDrafts(widget.itemId, _style, _currentId, _priorId);
+      if (mounted && scope == _loadedScopeKey) await _load(style: _style);
+    } catch (_) {
+      if (mounted && scope == _loadedScopeKey) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('稿件可能已经变化，请重新打开对照')));
+      }
+    }
+  }
+
+  String _progress = '';
+
+  Future<void> _write(String style, {bool rewrite = false}) async {
+    final saved = _available.contains(style) && !rewrite;
+    if (!saved && !await _confirm('${rewrite ? "重写" : "新写"}${_name(style)}？',
+      '长篇分段写作会使用较多模型额度。${rewrite ? "完成后保留新稿和当前稿。" : "已有的其他版本会保留。"}', '开始')) {
+      return;
+    }
+    if (mounted) await _load(style: style, rewrite: rewrite);
+  }
+
+  Widget _storyTools() => Wrap(spacing: 8, runSpacing: 6, children: [
+    PopupMenuButton<String>(
+      onSelected: (value) => _write(value),
+      itemBuilder: (_) => [
+        for (final entry in _styleLabels.entries)
+          if (_canWrite || _available.contains(entry.key))
+            PopupMenuItem(value: entry.key, child: Text('${entry.value}  ·  ${_available.contains(entry.key) ? "已保存" : "写这一版"}')),
+      ],
+      child: Chip(label: Text('${_name(_style)} ▾')),
+    ),
+    if (_priorId.isNotEmpty || _previous)
+      ActionChip(label: Text(_previous ? '回到当前稿' : '读上一稿'),
+        onPressed: () => _load(style: _style, previous: !_previous)),
+    if (_previous && _canSwap)
+      ActionChip(label: const Text('换回这一稿'), onPressed: _replace),
+    if (_canWrite && !_previous)
+      ActionChip(label: const Text('重写'), onPressed: () => _write(_style, rewrite: true)),
+  ]);
   int _loadSeq = 0;
   String _loadedScopeKey = '';
 
@@ -1751,6 +1866,12 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
+      _canWrite = false;
+      _available = const [];
+      _previous = false;
+      _style = '';
+      _currentId = '';
+      _priorId = '';
       _doc = null;
       _errorTitle = '';
       _errorSubtitle = '';
@@ -1787,7 +1908,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       final rawEnd = (m['end_ms'] as num?)?.toInt() ?? 0;
       final endMs = rawEnd < 0 ? 0 : rawEnd;
       final narration = _cleanText(m['narration']);
-      final quote = _cleanText(m['quote']);
+      final quote = m['inline_dialogue'] == true ? '' : _cleanText(m['quote']);
       final contextText = _cleanText(m['context']);
 
       if (narration.isEmpty && quote.isEmpty && contextText.isEmpty) {
@@ -1817,6 +1938,10 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         narration: narration,
         quote: quote,
         contextText: contextText,
+        pov: _cleanText(m['pov']),
+        readings: m['readings'] is List
+            ? (m['readings'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+            : [],
         images: images,
       ));
     }
@@ -1831,7 +1956,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     );
   }
 
-  Future<void> _load() async {
+  Future<void> _load({String? style, bool previous = false, bool rewrite = false}) async {
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKey(app);
     _loadedScopeKey = reqScope;
@@ -1849,15 +1974,31 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     final seq = ++_loadSeq;
     setState(() {
       _loading = true;
+      _progress = '';
       _errorTitle = '';
       _errorSubtitle = '';
     });
 
     try {
+      final caps = await app.api.getExperienceCapabilities(widget.itemId);
+      if (!mounted || _loadedScopeKey != reqScope || seq != _loadSeq) return;
+      final saved = caps['cached_story_styles'];
+      final hasSaved = saved is List && saved.isNotEmpty;
+      final cached = saved is List && saved.contains(style);
       final res = await app.api.getUserStory(
         widget.itemId,
-        style: widget.style,
-        auto: true,
+        style: style ?? widget.style,
+        auto: style == null,
+        readOnly: previous || (!rewrite && (caps['story'] != true || cached || (style == null && hasSaved))),
+        previous: previous,
+        regenerate: rewrite,
+        revision: rewrite ? _currentId : '',
+        stillReading: () => mounted && seq == _loadSeq && _loadedScopeKey == reqScope,
+        onProgress: (done, total) {
+          if (!mounted || seq != _loadSeq || _loadedScopeKey != reqScope) return;
+          setState(() => _progress = total == 0 ? '正在准备素材…' :
+            done == 0 ? '正在安排 $total 章的讲述者和情节…' : '已写 $done / $total 章，可以稍后回来');
+        },
       );
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
@@ -1867,6 +2008,12 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         return;
       }
       final doc = _parseStoryResponse(res, widget.fallbackTitle);
+      final message = _cleanText(res['warning'] ?? res['error']);
+      if (message.isNotEmpty) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      if (doc == null && _doc != null) {
+        setState(() => _loading = false);
+        return;
+      }
       if (doc == null) {
         setState(() {
           _doc = null;
@@ -1878,6 +2025,14 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       }
       setState(() {
         _doc = doc;
+        _canWrite = caps['story'] == true;
+        _previous = res['previous'] == true;
+        _style = _cleanText(res['style']);
+        _currentId = _cleanText(res['active_revision']);
+        _priorId = _cleanText(res['previous_revision']);
+        _canSwap = res['can_swap'] == true;
+        final ids = res['available_styles'];
+        _available = ids is List ? ids.whereType<String>().toList() : [_style];
         _loading = false;
       });
     } on ApiException catch (e) {
@@ -1933,9 +2088,9 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                         children: [
                           CircularProgressIndicator(color: pal.accent),
                           const SizedBox(height: 12),
-                          const Text(
-                            '正在准备故事章节…',
-                            style: TextStyle(
+                          Text(
+                            _progress.isEmpty ? '正在准备故事章节…' : _progress,
+                            style: const TextStyle(
                               fontSize: 12.5,
                               color: AveraTokens.textDim,
                             ),
@@ -1958,7 +2113,11 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                       : ListView(
                           padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
                           children: [
-                            if (doc.epigraph.isNotEmpty) ...[
+                            _storyTools(),
+                      if (_style == 'ultimate')
+                        const Text('每章一个视角，文风随情绪变化', style: TextStyle(color: AveraTokens.textDim)),
+                      const SizedBox(height: 12),
+                      if (doc.epigraph.isNotEmpty) ...[
                               Container(
                                 padding: const EdgeInsets.all(14),
                                 decoration: BoxDecoration(
@@ -2042,13 +2201,16 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                     ),
                   ],
                 ),
+                if (page.pov.isNotEmpty)
+                  Text(page.pov == 'female' ? '女主视角' : (page.pov == 'male' ? '男主视角' : '第三人称'),
+                    style: TextStyle(fontSize: 12, color: pal.ink)),
                 if (page.narration.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
                     page.narration,
                     style: const TextStyle(
-                      fontSize: 13,
-                      height: 1.55,
+                      fontSize: 15.5,
+                      height: 1.85,
                       color: AveraTokens.textPrimary,
                     ),
                   ),
@@ -2084,7 +2246,10 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                     ),
                   ),
                 ],
-                if (page.contextText.isNotEmpty) ...[
+                if (page.readings.isNotEmpty)
+                  TextButton.icon(onPressed: () => _choices(page, pal),
+                    icon: const Icon(Icons.chrome_reader_mode_outlined), label: const Text('同幕对读')),
+                if (page.contextText.isNotEmpty && page.pov.isEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
                     page.contextText,
@@ -2191,6 +2356,8 @@ class _StoryPageItem {
     required this.narration,
     required this.quote,
     required this.contextText,
+    required this.pov,
+    required this.readings,
     required this.images,
   });
 
@@ -2201,5 +2368,7 @@ class _StoryPageItem {
   final String narration;
   final String quote;
   final String contextText;
+  final String pov;
+  final List<Map<String, dynamic>> readings;
   final List<String> images;
 }

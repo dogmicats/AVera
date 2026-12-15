@@ -1,5 +1,5 @@
 import { httpDelete, httpGet, httpGetBytes, httpPost, httpPut } from './Http';
-import { Store } from './Store';
+import { AccountSession, Store } from './Store';
 import { MediaItem, MediaPalette } from './Types';
 import { safeItems } from './Safe';
 
@@ -293,8 +293,23 @@ export interface PlotTagPageParams {
   tagName?: string;
 }
 
+export interface StoryPassage {
+  number: number;
+  title: string;
+  narration: string;
+  start_ms: number;
+}
+
+export interface StoryReading {
+  style: string;
+  previous: boolean;
+  passages: StoryPassage[];
+}
+
 export interface StoryPage {
   idx: number;
+  inline_dialogue?: boolean;
+  readings?: StoryReading[];
   start_ms: number;
   end_ms?: number;
   kind?: string;
@@ -311,6 +326,10 @@ export interface StoryPage {
 }
 
 export interface StoryScriptResp {
+  pending?: boolean;
+  job_id?: string;
+  total?: number;
+  written?: number;
   ok: boolean;
   metadata_id: number;
   style: string;
@@ -320,47 +339,70 @@ export interface StoryScriptResp {
   cached: boolean;
   novelized: boolean;
   available_styles?: string[];
+  reading?: string;
+  previous?: boolean;
+  active_revision?: string;
+  previous_revision?: string;
+  can_swap?: boolean;
+  warning?: string;
+  error?: string;
   pages: StoryPage[];
 }
 
-const _STORY_MEM_CACHE: Map<string, StoryScriptResp> = new Map<string, StoryScriptResp>();
-
+// Comparison depends on which editions the current account can open. Read from
+// the server's saved books rather than a cross-account in-memory copy.
 export async function fetchStoryScript(
   mid: number,
   style: string = 'ultimate',
   regen: boolean = false,
-  autoPreferCached: boolean = false
+  autoPreferCached: boolean = false,
+  previous: boolean = false,
+  revision: string = '',
+  readOnly: boolean = false,
+  progress?: (done: number, total: number) => void
 ): Promise<StoryScriptResp> {
-  const exactKey: string = `${mid}:${style}`;
-  if (!regen && !autoPreferCached) {
-    const hit: StoryScriptResp | undefined = _STORY_MEM_CACHE.get(exactKey);
-    if (hit !== undefined && hit.novelized && hit.pages.length > 0) {
-      return hit;
+  const qs: string = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=${autoPreferCached ? 1 : 0}`
+    + `&alongside=1&previous=${previous ? 1 : 0}&read_only=${readOnly ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
+  const session: AccountSession = Store.I.captureSession();
+  const url: string = `${Store.I.user}/api/user/story/${mid}`;
+  const raw: string = await httpGet(`${url}${qs}&deferred=1`, Store.I.token, 90000);
+  let data = JSON.parse(raw) as StoryScriptResp;
+  while (data.pending === true) {
+    const ticket: string = data.job_id || '';
+    if (!ticket) {
+      throw new Error('未取得写作进度');
     }
+    if (progress) {
+      progress(data.written || 0, data.total || 0);
+    }
+    await new Promise<void>((resolve) => { setTimeout(() => resolve(), 2400); });
+    if (!Store.I.isSessionCurrent(session)) {
+      throw new Error('登录状态已变化');
+    }
+    const status: string = await httpGet(`${url}?wait_for=${encodeURIComponent(ticket)}&read_only=1&alongside=1`, Store.I.token);
+    data = JSON.parse(status) as StoryScriptResp;
   }
-  const qs: string = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=${autoPreferCached ? 1 : 0}`;
-  // 首次完整小说双阶段并行生成留足 90s 读超时，杜绝假超时导致反复重编
-  const raw: string = await httpGet(`${Store.I.user}/api/user/story/${mid}${qs}`, Store.I.token, 90000);
-  const data = JSON.parse(raw) as StoryScriptResp;
   if (!Array.isArray(data.pages)) {
     data.pages = [];
   }
-  if (data.ok && data.novelized && data.pages.length > 0) {
-    if (_STORY_MEM_CACHE.size > 40) {
-      _STORY_MEM_CACHE.clear();
-    }
-    _STORY_MEM_CACHE.set(`${mid}:${data.style}`, data);
-  }
   return data;
+}
+
+export async function swapStoryDrafts(mid: number, style: string, current: string, previous: string): Promise<void> {
+  await httpPost(`${Store.I.user}/api/user/story/${mid}/swap`, Store.I.token, JSON.stringify({
+    style: style, active_revision: current, previous_revision: previous
+  }));
 }
 
 export async function exportStoryFile(
   mid: number,
   style: string = 'light_novel',
   format: string = 'html',
-  plotOnly: boolean = false
+  plotOnly: boolean = false,
+  previous: boolean = false,
+  revision: string = ''
 ): Promise<ArrayBuffer> {
-  const qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}`;
+  const qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
   return await httpGetBytes(`${Store.I.user}/api/user/story/${mid}/export${qs}`, Store.I.token);
 }
 

@@ -263,7 +263,7 @@ def test_profiles_routes_masking_and_admin_ping(client, monkeypatch):
     assert response.status_code == 200 and "dummy-key" not in response.text
     cfg = client.get(compat + "/config", headers=admin).json()["config"]
     assert cfg["default_profile_id"] == "ds" and cfg["task_routes"] == payload["task_routes"]
-    assert {t["key"] for t in cfg["task_slots"]} == {"search", "translate", "plot_split", "story", "creator_norm", "vision"}
+    assert {t["key"] for t in cfg["task_slots"]} == {"search", "translate", "plot_split", "story", "story_plan", "creator_norm", "vision"}
     assert all("api_key" not in p and p["has_api_key"] and p["api_key_masked"] for p in cfg["profiles"])
     cfg["profiles"].reverse()
     for mask in ("", "***", "..."):

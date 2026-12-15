@@ -513,7 +513,7 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
  * AI 模型
  * ========================================================================= */
 const taskNames: Record<string, string> = {
-  metadata_translate: '补译', translate_meta: '补译', plot_split: '剧情拆解', story_novel: '视觉小说',
+  metadata_translate: '补译', translate_meta: '补译', plot_split: '剧情拆解', story_novel: '小说正文', story_plan: '小说大纲',
   smart_search: '智能搜索', translate_subtitle: '字幕翻译', creator_norm: '创作者归一',
 };
 

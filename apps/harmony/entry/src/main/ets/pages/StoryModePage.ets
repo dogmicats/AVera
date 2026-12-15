@@ -11,7 +11,8 @@ import { DetailParams, MediaPalette } from '../common/Types';
 import { GlassBack } from '../view/GlassKit';
 import { GlowOrb } from '../view/Fx';
 import {
-  StoryModeParams, StoryPage, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs
+  StoryModeParams, StoryPage, StoryPassage, StoryReading, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs,
+  swapStoryDrafts
 } from '../common/ChaptersApi';
 import {
   ExperienceCapabilities, canShowStoryEntry, emptyExperienceCapabilities,
@@ -27,10 +28,10 @@ interface StoryStyleOption {
 const PREF_STORY_STYLE: string = 'story_preferred_style';
 
 const STORY_STYLE_OPTIONS: StoryStyleOption[] = [
-  { id: 'ultimate', label: '完整小说', desc: '全局策划 · 章节视角流转 · 长文官能融合' },
-  { id: 'light_novel', label: '轻小说', desc: '第三人称心理拉扯与留白' },
-  { id: 'diary_female', label: '第一人称·女主', desc: '女主「我」视角私密独白' },
-  { id: 'diary_male', label: '第一人称·男主', desc: '男主「我」视角沉浸直叙' },
+  { id: 'ultimate', label: '交织叙事', desc: '多视角，每章一人讲，文风随情绪变化' },
+  { id: 'light_novel', label: '轻小说', desc: '第三人称，跟着一个人读完全篇' },
+  { id: 'diary_female', label: '第一人称·女主', desc: '全篇由她讲，听见没说出口的念头' },
+  { id: 'diary_male', label: '第一人称·男主', desc: '全篇由他讲，看他错过了什么' },
   { id: 'noir', label: '速览', desc: '极简短句与暗涌悬疑' },
   { id: 'erotica', label: '官能', desc: '贴身感官描写与炽热张力' },
 ];
@@ -66,11 +67,20 @@ struct StoryModePage {
   @State showTocMenu: boolean = false;
   @State exporting: boolean = false;
   @State novelized: boolean = false;
+  @State readingBook: boolean = false;
+  @State previous: boolean = false;
+  @State activeRevision: string = '';
+  @State priorRevision: string = '';
+  @State canSwap: boolean = false;
+  @State confirmSwap: boolean = false;
+  @State compareOptions: StoryReading[] = [];
+  @State compareIndex: number = 0;
   @State allPages: StoryPage[] = [];
   @State pages: StoryPage[] = [];
   @State plotOnly: boolean = false;
   @State curIdx: number = 0;
   @State loading: boolean = true;
+  @State writingProgress: string = '';
   @State confirmRegen: boolean = false;
   @State expCap: ExperienceCapabilities = emptyExperienceCapabilities();
   @State blockedHint: string = '';
@@ -118,6 +128,10 @@ struct StoryModePage {
   }
 
   onBackPress(): boolean {
+    if (this.compareOptions.length > 0) {
+      this.compareOptions = [];
+      return true;
+    }
     if (this.lightboxOpen) {
       this.closeLightbox();
       return true;
@@ -356,7 +370,7 @@ struct StoryModePage {
 
   private shortStyleLabelOf(id: string): string {
     if (id === 'ultimate') {
-      return '完整小说';
+      return '交织叙事';
     }
     if (id === 'diary_female' || id === 'diary') {
       return '女主视角';
@@ -378,10 +392,13 @@ struct StoryModePage {
   }
 
   private isBookMode(): boolean {
-    return this.style === 'ultimate';
+    return this.readingBook || this.style === 'ultimate';
   }
 
   private povLabelOf(pov?: string): string {
+    if (pov === 'third') {
+      return '第三人称';
+    }
     if (pov === 'female') {
       return '女主视角';
     }
@@ -433,7 +450,8 @@ struct StoryModePage {
     this.exporting = true;
     this.showExportMenu = false;
     try {
-      const buf: ArrayBuffer = await exportStoryFile(this.metaId, this.style, fmt, this.plotOnly);
+      const buf: ArrayBuffer = await exportStoryFile(this.metaId, this.style, fmt, this.plotOnly,
+        this.previous, this.previous ? this.priorRevision : this.activeRevision);
       const fileName: string = this.buildExportFileName(fmt);
       const ctx = getContext(this) as common.UIAbilityContext;
       if (mode === 'share') {
@@ -548,11 +566,37 @@ struct StoryModePage {
     const reqSess: AccountSession = Store.I.captureSession();
     const reqSeq: number = ++this.loadSeq;
     this.loading = true;
+    this.writingProgress = '';
     try {
-      const res: StoryScriptResp = await fetchStoryScript(reqMid, this.style, regen, autoPreferCached);
+      const res: StoryScriptResp = await fetchStoryScript(reqMid, this.style, regen, autoPreferCached,
+        this.previous, regen ? this.activeRevision : '', !this.canGenerateStory() || this.previous,
+        (done: number, total: number) => {
+          if (this.metaId === reqMid && reqSeq === this.loadSeq && Store.I.isSessionCurrent(reqSess)) {
+            this.writingProgress = !total ? '正在准备素材…' : (!done ? `正在安排 ${total} 章的讲述者和情节…` :
+              `已写 ${done} / ${total} 章，可以稍后回来`);
+          }
+        });
       if (this.metaId !== reqMid || reqSeq !== this.loadSeq || !Store.I.isSessionCurrent(reqSess)) {
         return;
       }
+      if (!res.ok) {
+        this.blockedHint = res.error || '这一版暂时无法打开，可切回已有版本。';
+        promptAction.showToast({ message: this.blockedHint });
+        this.loading = false;
+        if (!regen) {
+          this.pages = [];
+        }
+        return;
+      }
+      if (res.warning) {
+        promptAction.showToast({ message: res.warning, duration: 3200 });
+      }
+      this.readingBook = res.reading === 'book';
+      this.activeRevision = res.active_revision || '';
+      this.priorRevision = res.previous_revision || '';
+      this.canSwap = res.can_swap === true;
+      this.previous = res.previous === true;
+      this.confirmSwap = false;
       if (res.style && res.style.length > 0) {
         this.style = res.style;
       }
@@ -575,10 +619,13 @@ struct StoryModePage {
       if (this.metaId !== reqMid || reqSeq !== this.loadSeq || !Store.I.isSessionCurrent(reqSess)) {
         return;
       }
-      this.allPages = [];
-      this.pages = [];
-      this.epigraph = '';
-      this.wordCount = 0;
+      if (!regen) {
+        this.allPages = [];
+        this.pages = [];
+        this.epigraph = '';
+        this.wordCount = 0;
+      }
+      promptAction.showToast({ message: '没有收到完整故事，可稍后重新打开' });
     }
     this.loading = false;
   }
@@ -611,6 +658,10 @@ struct StoryModePage {
     if (!this.canGenerateStory() && !this.isStyleReadable(nextStyle)) {
       return;
     }
+    this.previous = false;
+    this.confirmRegen = false;
+    this.confirmSwap = false;
+    this.plotOnly = false;
     this.style = nextStyle;
     Store.I.prefSetString(PREF_STORY_STYLE, nextStyle);
     this.load(false, false);
@@ -682,6 +733,81 @@ struct StoryModePage {
     return out.length > 0 ? out : [nar];
   }
 
+  private async usePreviousDraft(): Promise<void> {
+    if (!this.confirmSwap) {
+      this.confirmSwap = true;
+      return;
+    }
+    const session: AccountSession = Store.I.captureSession();
+    const seq: number = ++this.loadSeq;
+    this.confirmSwap = false;
+    this.showMoreMenu = false;
+    this.loading = true;
+    try {
+      await swapStoryDrafts(this.metaId, this.style, this.activeRevision, this.priorRevision);
+      if (!Store.I.isSessionCurrent(session) || seq !== this.loadSeq) {
+        return;
+      }
+      this.previous = false;
+      await this.load(false);
+    } catch (e) {
+      if (Store.I.isSessionCurrent(session) && seq === this.loadSeq) {
+        this.loading = false;
+        promptAction.showToast({ message: '稿件可能已经变化，请重新打开对照' });
+      }
+    }
+  }
+
+  private openReadings(pg: StoryPage): void {
+    this.compareOptions = pg.readings || [];
+    this.compareIndex = 0;
+  }
+
+  @Builder
+  readingButton(pg: StoryPage) {
+    if (pg.readings && pg.readings.length > 0) {
+      Button('同幕对读')
+        .fontSize(13)
+        .fontColor(this.glow)
+        .backgroundColor(Theme.alphaOf(this.dom, 0.16))
+        .onClick(() => { this.openReadings(pg); })
+    }
+  }
+
+  @Builder
+  readingPanel() {
+    Column({ space: 16 }) {
+      Row() {
+        Text('同幕对读').fontWeight(FontWeight.Bold).fontSize(17).fontColor(Theme.TEXT).layoutWeight(1)
+        Button('回到原段').fontSize(14).backgroundColor(Theme.alphaOf(this.dom, 0.22)).fontColor(this.glow)
+          .onClick(() => { this.compareOptions = []; })
+      }.width('100%')
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(this.compareOptions, (reading: StoryReading, i: number) => {
+            Button(reading.previous ? '上一稿' : (reading.style === this.style ? '当前稿' : this.shortStyleLabelOf(reading.style)))
+              .fontSize(13)
+              .fontColor(i === this.compareIndex ? this.glow : Theme.TEXT)
+              .backgroundColor(Theme.alphaOf(this.dom, i === this.compareIndex ? 0.3 : 0.1))
+              .onClick(() => { this.compareIndex = i; })
+          }, (r: StoryReading) => r.style)
+        }
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+      Scroll() {
+        Column({ space: 16 }) {
+          ForEach(this.compareOptions[this.compareIndex].passages, (part: StoryPassage) => {
+            Text(`${part.title} · ${formatMs(part.start_ms)}`).fontSize(15).fontColor(this.glow).width('100%')
+            Text(part.narration).fontSize(16).lineHeight(29).fontColor(Theme.TEXT).width('100%')
+          }, (p: StoryPassage) => `${this.compareIndex}-${p.number}`)
+        }.width('100%')
+      }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 20, right: 20, top: this.topInset + 16, bottom: 32 })
+    .backgroundColor(Theme.BG)
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column()
@@ -700,11 +826,11 @@ struct StoryModePage {
       if (this.loading) {
         Column({ space: 10 }) {
           LoadingProgress().width(32).height(32).color(this.dom)
-          Text(!this.expCap.loaded
+          Text(this.writingProgress || (!this.expCap.loaded
             ? '正在加载视觉小说…'
             : (!this.canGenerateStory()
               ? `正在打开已缓存的${this.styleLabelOf(this.style)}…`
-              : (this.isBookMode() ? '正在策划并撰写完整插画小说…' : `正在准备${this.styleLabelOf(this.style)}版视觉小说…`)))
+              : (this.isBookMode() ? '正在安排视角，按章写作…' : `正在准备${this.styleLabelOf(this.style)}版视觉小说…`))))
             .fontSize(12.5)
             .fontWeight(FontWeight.Medium)
             .fontColor('#D9FFFFFF')
@@ -713,8 +839,8 @@ struct StoryModePage {
             : (!this.canGenerateStory()
               ? '当前仅开放已缓存故事阅读'
               : (this.isBookMode()
-                ? '先构建人物与伏笔蓝图，再多段并行成章，完成后永久缓存秒开'
-                : '首次编排采用多段并行提速，完成后永久缓存秒开')))
+                ? '各章接续写作，写好后可直接阅读'
+                : '写好后可直接阅读')))
             .fontSize(10.5)
             .fontColor('#7AFFFFFF')
         }
@@ -742,7 +868,7 @@ struct StoryModePage {
         .height('100%')
         .justifyContent(FlexAlign.Center)
       } else if (this.isBookMode()) {
-        // 第一性原理「完整小说」沉浸式连载插画阅读器（上下连读，告别局促 5 行字幕框与机械标签）
+        // 多视角和新写单一视角的沉浸式连载插画阅读器（上下连读，告别局促 5 行字幕框与机械标签）
         List({ scroller: this.bookScroller }) {
           // 卷首扉页
           ListItem() {
@@ -767,7 +893,7 @@ struct StoryModePage {
                         colors: [['#000B0B10', 0.0], ['#CC0B0B10', 1.0]]
                       })
                     Row({ space: 8 }) {
-                      Text('完整插画小说')
+                      Text(this.shortStyleLabelOf(this.style))
                         .fontSize(10)
                         .fontWeight(FontWeight.Bold)
                         .letterSpacing(1.2)
@@ -982,7 +1108,7 @@ struct StoryModePage {
                   .width('100%')
                 }
 
-                // 完整小说自然段落排版（暖象牙字色 + 舒展行距 + 零机械前缀）
+                // 小说自然段落排版（暖象牙字色 + 舒展行距 + 零机械前缀）
                 Column({ space: 14 }) {
                   ForEach(this.narrationLines(pg.narration), (para: string, pi: number) => {
                     Text(para)
@@ -997,7 +1123,7 @@ struct StoryModePage {
                 .margin({ top: 2 })
 
                 // 章末点睛原声台词
-                if (this.cleanQuote(pg.quote).length > 0) {
+                if (!pg.inline_dialogue && this.cleanQuote(pg.quote).length > 0) {
                   Row({ space: 10 }) {
                     Column()
                       .width(2.5)
@@ -1017,6 +1143,8 @@ struct StoryModePage {
                   .borderRadius(10)
                 }
 
+                this.readingButton(pg)
+
                 // 章节留白分隔符
                 if (index < this.pages.length - 1) {
                   Text('·   ·   ·')
@@ -1030,7 +1158,7 @@ struct StoryModePage {
               .width('100%')
               .padding({ left: 20, right: 20, top: 16, bottom: 18 })
             }
-          }, (pg: StoryPage) => `bk-${this.metaId}-${pg.idx}-${pg.title}`)
+          }, (pg: StoryPage) => `bk-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.idx}-${pg.title}`)
 
           // 书末收束 + 进入正片
           ListItem() {
@@ -1218,7 +1346,7 @@ struct StoryModePage {
                 .scrollBar(BarState.Off)
 
                 // 段 2：点睛原声台词（严格剥离嵌套引号，绝不出现双重引号）
-                if (this.cleanQuote(pg.quote).length > 0) {
+                if (!pg.inline_dialogue && this.cleanQuote(pg.quote).length > 0) {
                   Row({ space: 10 }) {
                     Column()
                       .width(3)
@@ -1241,6 +1369,8 @@ struct StoryModePage {
                   .backgroundColor(this.style === 'erotica' ? '#24FF4F8B' : Theme.alphaOf(this.dom, 0.12))
                   .borderRadius(10)
                 }
+
+                this.readingButton(pg)
 
                 if (index === this.pages.length - 1) {
                   Column({ space: 10 }) {
@@ -1287,7 +1417,7 @@ struct StoryModePage {
             .width('100%')
             .height('100%')
             .clip(true)
-          }, (pg: StoryPage) => `sm-${this.metaId}-${this.style}-${pg.idx}-${(pg.frames && pg.frames.length > 0) ? pg.frames[0] : ''}`)
+          }, (pg: StoryPage) => `sm-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.idx}-${(pg.frames && pg.frames.length > 0) ? pg.frames[0] : ''}`)
         }
         .width('100%')
         .height('100%')
@@ -1592,7 +1722,23 @@ struct StoryModePage {
             }
           })
 
-          if (this.canGenerateStory()) {
+          if (this.priorRevision.length > 0 || this.previous) {
+            Button(this.previous ? '回到当前稿' : '读上一稿').fontSize(14).width('100%')
+              .fontColor(this.glow).backgroundColor(Theme.alphaOf(this.dom, 0.18))
+              .onClick(() => {
+                this.showMoreMenu = false;
+                this.previous = !this.previous;
+                this.confirmRegen = false;
+                this.plotOnly = false;
+                this.load(false);
+              })
+          }
+          if (this.previous && this.canSwap) {
+            Button(this.confirmSwap ? '确认换回，保留两稿' : '换回这一稿').fontSize(14).width('100%')
+              .fontColor(this.glow).backgroundColor(Theme.alphaOf(this.dom, 0.18))
+              .onClick(() => { this.usePreviousDraft(); })
+          }
+          if (this.canGenerateStory() && !this.previous) {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.arrow_clockwise'))
                 .fontSize(14)
@@ -1602,7 +1748,7 @@ struct StoryModePage {
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.confirmRegen ? Theme.GOLD : '#F5FFFFFF')
-                Text('按当前文风重新改写全部章节')
+                Text('使用模型额度，成功后保留新稿和当前稿')
                   .fontSize(10.5)
                   .fontColor('#99FFFFFF')
               }
@@ -2035,6 +2181,9 @@ struct StoryModePage {
         }
         .width('100%')
         .height('100%')
+      }
+      if (this.compareOptions.length > 0 && this.compareIndex < this.compareOptions.length) {
+        this.readingPanel()
       }
     }
     .width('100%')

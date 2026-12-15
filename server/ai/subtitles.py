@@ -28,6 +28,8 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
+from server.ai import novel, story_shelf
+from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.ai.subtitle_providers import (
     META_ONLY_REASON,
@@ -53,47 +55,31 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v4_novel"
+ULTIMATE_STORY_PROMPT_VER = "v5_chapter_voice"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
 # 1:1 inherited from legacy amane-user `extensions/public/plot_chapters/server_ext.py`
 _STORY_STYLES: dict[str, dict[str, str]] = {
     "ultimate": {
-        "label": "完整小说",
-        "desc": "全局策划 · 章节视角流转 · 长文官能融合",
-        "prompt": (
-            "【完整中短篇小说（第一性原理融合体）】不是机械拼贴三种文风，而是以「整部完整小说」为本位，将轻小说电影感氛围、章节级男女双视角流转与渐进式官能沉浸有机融为一体：\n"
-            "1. 全局统一人物称谓、关系张力与贯穿伏笔意象，章节首尾自然衔接，形成完整起承转合；\n"
-            "2. 视角只在章节自然转换（第三人称近距叙事 / 女主「我」/ 男主「我」），严禁在正文段落里出现【她】【他】或任何剧本标签；\n"
-            "3. 将实录对白自然织入散文段落，剧情章重氛围铺陈与心理博弈，高潮章随关系破防自然升华细腻炽热的成人官能描写，终章回扣开篇意象收束余韵。"
-        ),
+        "label": "交织叙事",
+        "desc": "每章一个视角，文风随情绪变化",
+        "prompt": novel.VOICE_BRIEF["ultimate"],
     },
     "light_novel": {
         "label": "轻小说",
         "desc": "第三人称心理拉扯与留白",
-        "prompt": (
-            "【细腻物语体（第三人称文学叙事）】完整流畅的第三人称散文段落：聚焦人物细微情绪变化、眼神试探、呼吸停顿、心理挣扎与关系反差，"
-            "文字柔和克制而富有文学氛围与留白；严禁出现【场景】、镜头术语或剧本格式"
-        ),
+        "prompt": novel.VOICE_BRIEF["light_novel"],
     },
     "diary_female": {
         "label": "第一人称·女主",
         "desc": "女主「我」视角私密独白",
-        "prompt": (
-            "【第一人称·女性主角视角私密独白体】全程严格以女性主角「我」的第一人称贴身视角或事后深夜回望口吻书写（称呼男性对手戏角色为「他」或具体称谓），"
-            "细腻刻画女主「我」的羞耻、警惕、心理动摇、呼吸失序与情绪拉扯（如「那一刻我明明可以退后一步，却没有…」「他的视线落下来时，我连指尖都绷紧了…」），"
-            "私密沉浸感极强；严禁切换到男主视角、严禁使用第三人称或剧本格式"
-        ),
+        "prompt": novel.VOICE_BRIEF["diary_female"],
     },
     "diary_male": {
         "label": "第一人称·男主",
         "desc": "男主「我」视角沉浸直叙",
-        "prompt": (
-            "【第一人称·男性主角视角沉浸直叙体】全程严格以男性主角「我」的第一人称视角书写（称呼女性主角为「她」或片中身份/名字），"
-            "聚焦男主「我」眼中的神情变化、试探推进、近距离观察、掌控与博弈张力以及内心波澜（如「她嘴上说着不要，目光却没有移开…」「我往前逼近半步，听见她的呼吸突然乱了…」），"
-            "代入感强且行文自然；严禁切换到女主第一人称、严禁使用第三人称或剧本格式"
-        ),
+        "prompt": novel.VOICE_BRIEF["diary_male"],
     },
     "noir": {
         "label": "速览",
@@ -106,10 +92,7 @@ _STORY_STYLES: dict[str, dict[str, str]] = {
     "erotica": {
         "label": "官能",
         "desc": "贴身感官描写与炽热张力",
-        "prompt": (
-            "【成人官能小说体】高浓度感官与情欲文学笔触：紧密贴合本幕对白与亲密进展，放大呼吸热度、肌肤触感、衣料摩擦、声息颤抖、失控与沉沦的身体细节，"
-            "写出强烈直接的 NSFW 官能张力与情欲氛围，同时保持流畅的中文小说文采（禁止流水账或剧本格式）"
-        ),
+        "prompt": novel.VOICE_BRIEF["erotica"],
     },
 }
 
@@ -131,28 +114,19 @@ def novel_styles_by_key(conn, keys: list[str]) -> dict[str, list[str]]:
         f"SELECT canonical_key, style, pages_json FROM story_scripts WHERE canonical_key IN ({ph}) "
         "ORDER BY updated_at DESC", tuple(keys)
     ):
-        if style not in _STORY_STYLES:
+        style = story_shelf.OLD_NAMES.get(style, style)
+        if style not in story_shelf.STYLES or not story_shelf.decode(raw):
             continue
-        try:
-            pages = json.loads(raw or "[]")
-        except (ValueError, TypeError):
-            continue
-        if (isinstance(pages, list) and pages and all(isinstance(page, dict) for page in pages)
-                and pages[0].get("_novelized") is not False and not pages[0].get("_offline_fallback")
-                and any(str(page.get("narration") or "").strip() for page in pages)):
-            result.setdefault(key, []).append(style)
+        styles = result.setdefault(key, [])
+        if style not in styles:
+            styles.append(style)
     return result
 
 
 def _normalize_story_style(raw: str) -> tuple[str, str]:
     """Return (storage_style, prompt_style_key). Preserves legacy 'cinematic' cache compatibility."""
     st = (raw or "ultimate").strip().lower()
-    if st == "cinematic":
-        return "cinematic", "light_novel"
-    if st == "cinema":
-        return "noir", "noir"
-    if st == "diary":
-        return "diary_female", "diary_female"
+    st = story_shelf.OLD_NAMES.get(st, st)
     if st not in _STORY_STYLES:
         return "ultimate", "ultimate"
     return st, st
@@ -754,6 +728,7 @@ class SubtitlePlotService:
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
         self._estimate_cache = TTLCache(60, 32)
         self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
+        self.story_jobs = StoryJobs()
         self._plot_tags_lock = threading.Lock()
         self._batch_lock = threading.Lock()
         self._batch_stop = threading.Event()
@@ -1760,9 +1735,13 @@ class SubtitlePlotService:
                     now,
                 ),
             )
-            # Invalidate stale story scripts when chapters are re-analyzed so novel chapters stay aligned
+            # A completed book carries its original timeline. Only discard temporary
+            # chapter-only fallbacks; re-analysis alone must never erase a saved draft.
             if force:
-                uconn.execute("DELETE FROM story_scripts WHERE canonical_key = ?", (canonical_key,))
+                uconn.execute(
+                    "DELETE FROM story_scripts WHERE canonical_key=? AND CASE WHEN json_valid(pages_json) "
+                    "THEN json_extract(pages_json, '$[0]._offline_fallback')=1 ELSE 0 END", (canonical_key,)
+                )
         # Persist controlled plot tags via alias normalization & auto-promote at >= 2 films (with zero-AI backfill)
         self._record_plot_tags(
             list(parsed_data.get("ai_tags") or []) + list(parsed_data.get("candidate_tags") or []),
@@ -1814,17 +1793,39 @@ class SubtitlePlotService:
         with self.db.user_db() as conn:
             return novel_styles_by_key(conn, [canonical_key]).get(canonical_key, [])
 
+    def _stored_stories(self, canonical_key: str) -> dict[str, story_shelf.Edition]:
+        with self.db.user_db() as conn:
+            return story_shelf.editions(conn, canonical_key)
+
     def _list_cached_story_styles(self, canonical_key: str) -> list[str]:
-        out: list[str] = []
-        with self.db.user_db() as uconn:
-            for r in uconn.execute(
-                "SELECT style, pages_json FROM story_scripts WHERE canonical_key = ? AND LENGTH(COALESCE(pages_json,'')) > 4 ORDER BY updated_at DESC",
-                (canonical_key,),
-            ).fetchall():
-                st = str(r["style"] or "").strip()
-                if st in _STORY_STYLES and st not in out:
-                    out.append(st)
-        return out
+        return [s for s in self._stored_stories(canonical_key) if s in story_shelf.STYLES]
+
+    def read_story(
+        self, canonical_key: str, *, style: str = "ultimate", auto_prefer_cached: bool = False,
+        previous: bool = False, alongside: bool = False, shelf: dict[str, story_shelf.Edition] | None = None,
+    ) -> dict:
+        """A miss is a miss. Comparison, export and offline reading never invoke a model."""
+        requested, _ = _normalize_story_style(style)
+        entries = shelf if shelf is not None else self._stored_stories(canonical_key)
+        available = [s for s in entries if s in story_shelf.STYLES]
+        if auto_prefer_cached and not previous and requested not in available and available:
+            requested = available[0]
+        slot = (story_shelf.PRIOR if previous else "") + requested
+        edition = entries.get(slot)
+        if not edition:
+            return {"ok": False, "detail": "这一稿尚未保存。可返回阅读已有版本。"}
+        pages = edition.pages
+        title = str(pages[0].get("_story_title") or "")
+        if not title:
+            title = _fallback_story_title(self._full_item_meta(canonical_key), "", pages)
+        result = {
+            "ok": True, "canonical_key": canonical_key, "style": requested, "story_title": title,
+            "epigraph": str(pages[0].get("_epigraph") or pages[0].get("epigraph") or ""),
+            "word_count": _story_word_count(pages), "cached": True, "novelized": True,
+            "available_styles": available, "pages": pages, "updated_at": edition.updated_at,
+        }
+        story_shelf.decorate(result, entries, previous=previous, alongside=alongside)
+        return result
 
     def _call_story_llm_json(
         self,
@@ -1834,11 +1835,12 @@ class SubtitlePlotService:
         canonical_key: str,
         max_tokens: int,
         user_id: int = 1,
+        planning: bool = False,
     ) -> dict[str, Any] | None:
         res = self.llm.chat_complete(
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
-            task_type="story_novel",
+            task_type="story_plan" if planning else "story_novel",
             pool="light",
             max_tokens=max_tokens,
             ignore_window=True,
@@ -1856,16 +1858,29 @@ class SubtitlePlotService:
         local_cues: list[SubtitleCue],
         *,
         user_id: int = 1,
+        style: str = "ultimate",
+        progress: Progress | None = None,
     ) -> tuple[str, str, list[dict[str, Any]], bool]:
-        """1:1 inherited from legacy `_generate_ultimate_novel` (`v4_novel`):
-        Stage A — Global Novel Bible (characters, motifs, per-chapter POV & tone & beat_plan)
-        Stage B — Multi-chunk parallel literary prose writer (360-560 chars/chapter, natural paragraphs, anchored frames).
-        """
+        """Preserve the original source chapter keys for frames, not for the writing plan."""
         film_number = str(meta_info.get("number") or canonical_key).strip()
         groups = _group_novel_chapters(ch_rows, target_max=10)
+        fixed_pov = novel.LONG_STYLES[style]
+        if progress:
+            progress(0, len(groups))
+        timeline, last_day = novel.chronology(groups)
+        anchors = [
+            novel.clock_marks("。".join(str(beat.get(k) or "") for beat in group for k in ("title", "detail")))
+            for group in groups
+        ]
+
+        def displaced(text: str, position: int) -> bool:
+            return novel.premature(text, position, last_day) or novel.time_conflict(text, position, anchors)
+
+        voice = novel.VOICE_BRIEF[style] + (" 每一章的 pov 都必须是 " + fixed_pov + "。" if fixed_pov else "")
         cue_by_i = {int(c.line_no): c for c in local_cues}
         pages: list[dict[str, Any]] = []
         ch_bounds_map: dict[int, tuple[int, int]] = {}
+        quotes_by_id: dict[int, list[tuple[str, int]]] = {}
         plan_briefs: list[str] = []
         write_briefs: list[str] = []
 
@@ -1907,26 +1922,30 @@ class SubtitlePlotService:
             })
 
             in_ch = [c for c in local_cues if s_ms <= int(c.start_ms) <= e_ms and len(c.text) >= 3]
-            kind_lbl = "亲密高潮" if kind == "nsfw" else "剧情推进"
+            quotes_by_id[idx] = [
+                (_clean_story_quote(str(b["quote_text"])), int(b.get("quote_ms") or b.get("start_ms") or s_ms))
+                for b in grp if b.get("quote_text")
+            ] + [(_clean_story_quote(c.text), int(c.start_ms)) for c in in_ch]
+            quotes_by_id[idx] = [(line, ms) for line, ms in quotes_by_id[idx] if line and s_ms <= ms <= e_ms]
+            kind_lbl = "亲密场面" if kind == "nsfw" else "剧情推进"
             p_dial = ""
             if in_ch:
-                step_p = max(1, len(in_ch) // 4)
-                picked_p = [in_ch[k] for k in range(0, len(in_ch), step_p)][:4]
+                picked_p = novel.sample_dialogue(in_ch, 4)
                 p_dial = " | 关键对白：" + " / ".join(c.text[:20] for c in picked_p)
             plan_briefs.append(
-                f"第{gi + 1}章(idx={idx}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
-                f"节点={'→'.join(beat_titles[:3])} | 概要={'；'.join(d[:65] for d in beat_details[:3])}{p_dial}"
+                f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
+                f"节点={'→'.join(beat_titles)} | 概要={'；'.join(d[:100] for d in beat_details)}{p_dial}"
             )
             w_dial = ""
             if in_ch:
-                step_w = max(1, len(in_ch) // 10)
-                picked_w = [in_ch[k] for k in range(0, len(in_ch), step_w)][:10]
-                w_dial = "\n    实录对白：" + " | ".join(
-                    f"#{c.line_no}[{_fmt_ms_clock(int(c.start_ms))}]{c.text[:26]}" for c in picked_w
+                clusters = novel.dialogue_clusters(in_ch)
+                w_dial = "\n    相邻字幕（省略处以 … 隔开，不能假设是同一人说）：" + " … ".join(
+                    " | ".join(f"#{c.line_no}[{_fmt_ms_clock(int(c.start_ms))}]{c.text[:46]}" for c in cluster)
+                    for cluster in clusters
                 )
             write_briefs.append(
-                f"第{gi + 1}章(idx={idx}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
-                f"原事件={'；'.join(beat_details[:3]) or fallback_title} | 备选金句=「{fallback_qt}」{w_dial}"
+                f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
+                f"原事件（按发生顺序，保留因果）={'；'.join(d[:220] for d in beat_details) or fallback_title} | 原话={' / '.join(raw_quotes)}{w_dial}"
             )
 
         head_parts = []
@@ -1946,190 +1965,166 @@ class SubtitlePlotService:
         epigraph = ""
         n_ch = len(pages)
 
-        # Stage A: Global Novel Bible
+        # The model sees ONE numbering system. The original idx may skip many values
+        # after grouping; it is retained separately for playback and old bookmarks.
         sys_plan = (
-            "你是华语畅销情感与成人官能小说主编。你要把一部影片改编成【一部真正完整的长篇感中短篇小说】，而不是零散的章节解说。\n"
-            "请先阅读全片信息与各章原始事件，输出全局《小说架构圣经》JSON：\n"
-            "{\n"
-            '  "story_title": "6-16字富有文学质感与情感钩子的中文小说书名（不含书名号、不含番号）",\n'
-            '  "epigraph": "22-56字卷首题记/扉页引语，点破这段关系的宿命张力",\n'
-            '  "characters": {"female": "女主在本书中的固定称谓/名字及性格防线（全书统一）", "male": "男主固定称谓/名字及关系位置与欲望动机", "dynamic": "两人核心关系张力与禁忌感"},\n'
-            '  "motifs": ["贯穿全书的具体意象/物件/环境细节1（来自影片真实内容）", "意象2"],\n'
-            '  "chapters": [\n'
-            '    {"idx": 1, "chapter_title": "4-11字文学章名（不含第X章）", "pov": "third|female|male", "tone": "atmosphere|tension|escalation|climax|afterglow", "beat_plan": "35-60字：本章情感转折、如何承接上章、埋入或呼应哪个意象、交给下章什么余波"}\n'
-            "  ]\n"
-            "}\n"
-            "核心策划原则：\n"
-            f"- chapters 必须完整对应给定的全部 {n_ch} 个 idx，顺序一致；\n"
-            "- **有机章节视角流转（绝不机械轮换）**：\n"
-            "  · 开篇与收尾常用 `third`（轻小说式电影感近距第三人称）稳住氛围与余韵；\n"
-            "  · 当某章的情感重心压在女主的羞耻动摇/防线崩塌时用 `female`（女主第一人称「我」）；\n"
-            "  · 当某章的戏剧重心在于男主的试探观察/逼近掌控时用 `male`（男主第一人称「我」）；\n"
-            "  · 全书应自然包含至少两种视角，但切换只服务于剧情重心，严禁生硬交替；\n"
-            "- **官能张力渐进**：`剧情推进`章选 atmosphere/tension/escalation，`亲密高潮`章选 escalation/climax，终章选 afterglow 并呼应开篇意象。"
+            "你是中文小说编辑。把给定的影片改编成有起承转合的一部小说，先交一份可供作者落笔的全书方案。\n"
+            + novel.PLAN_RULES + "\n" + voice + "\n"
+            + f"仅输出一个 JSON 对象，chapters 的 idx 按 1 到 {n_ch} 连续排列，每章一项。只写已提供的内容。\n"
+            '{"story_title":"简短而有辨识度的书名，不含番号","epigraph":"一句有余地的题记",'
+            '"characters":{"female":"称谓、注意力和口吻","male":"称谓、注意力和口吻","dynamic":"关系与各自知道的事"},'
+            '"motifs":["真实细节和它在故事中发生的变化"],'
+            '"chapters":[{"idx":1,"chapter_title":"简练、不泄露结果的章名","pov":"'
+            + (fixed_pov or "third")
+            + '","tone":"atmosphere",'
+            '"pace":"scene","beat_plan":"约六十字，承接的后果、本章的欲望与阻力、实际选择与回应。仅限本章发生的事"}]}\n'
+            "pov 从 third（第三人称）、female（女主自述）、male（男主自述）中按指定版本选择。"
+            "tone 从 atmosphere、tension、escalation、climax、afterglow 中选一个，pace 从 bridge、scene、linger 中选一个。"
+            "情绪随故事发展，不按机械比例分配。每章的叙述重心只能有一个，第三人称也要跟住这个人。"
+            "全书最后一章不再写下章安排。收在给定的最后一个事实，不为人物另作决定、离开、相聚或分离。"
         )
-        usr_plan = f"{head_txt}\n\n--- 全书 {n_ch} 章原始事件 ---\n" + "\n".join(plan_briefs)
-        plan_res = self._call_story_llm_json(sys_plan, usr_plan, canonical_key=canonical_key, max_tokens=1600, user_id=user_id)
-
+        usr_plan = f"{head_txt}\n{timeline}\n--- 全书 {n_ch} 章原始事件 ---\n" + "\n".join(plan_briefs)
+        usr_plan += f"\n逐项填入 chapters，必须给全 {n_ch} 章，最后一项是 idx={n_ch}。不能合并、删减或添加事件。"
+        plan_res = self._call_story_llm_json(
+            sys_plan, usr_plan, canonical_key=canonical_key, max_tokens=min(4096, 1900 + n_ch * 166),
+            user_id=user_id, planning=True,
+        )
+        if not isinstance(plan_res, dict):
+            raise novel.IncompleteDraft("全书大纲没有写完，已停在写正文前。")
+        # Some older single-scene providers emit a page-shaped outline.
+        entries = plan_res.get("chapters") or (plan_res.get("pages") if n_ch == 1 else None)
+        outline = novel.indexed(entries, 1, n_ch, plan=True)
         bible_chars = ""
         bible_motifs = ""
         plan_by_idx: dict[int, dict[str, Any]] = {}
-        if isinstance(plan_res, dict):
-            gt = _clean_story_title(str(plan_res.get("story_title") or ""), film_number)
-            if gt:
-                story_title = gt
-            ep = _clean_story_quote(str(plan_res.get("epigraph") or ""))
-            if not ep:
-                ep = str(plan_res.get("epigraph") or "").strip()[:70]
-            epigraph = ep[:72]
-            chars_obj = plan_res.get("characters")
-            if isinstance(chars_obj, dict):
-                bible_chars = (
-                    f"女主设定：{chars_obj.get('female', '')}\n"
-                    f"男主设定：{chars_obj.get('male', '')}\n"
-                    f"核心关系：{chars_obj.get('dynamic', '')}"
-                ).strip()
-            motifs_obj = plan_res.get("motifs")
-            if isinstance(motifs_obj, list) and motifs_obj:
-                bible_motifs = "、".join(str(x).strip() for x in motifs_obj[:3] if str(x).strip())
-            for ch_p in (plan_res.get("chapters") or []):
-                if isinstance(ch_p, dict) and ch_p.get("idx") is not None:
-                    try:
-                        c_idx = int(ch_p["idx"])
-                    except (TypeError, ValueError):
-                        continue
-                    pov_v = str(ch_p.get("pov") or "third").strip().lower()
-                    if pov_v not in ("third", "female", "male"):
-                        pov_v = "third"
-                    tone_v = str(ch_p.get("tone") or "atmosphere").strip().lower()
-                    if tone_v not in ("atmosphere", "tension", "escalation", "climax", "afterglow"):
-                        tone_v = "atmosphere"
-                    plan_by_idx[c_idx] = {
-                        "chapter_title": _clean_story_title(str(ch_p.get("chapter_title") or ""), film_number)[:18],
-                        "pov": pov_v,
-                        "tone": tone_v,
-                        "beat_plan": str(ch_p.get("beat_plan") or "").strip()[:120],
-                    }
+        gt = _clean_story_title(str(plan_res.get("story_title") or ""), film_number)
+        if gt:
+            story_title = gt
+        ep = _clean_story_quote(str(plan_res.get("epigraph") or ""))
+        if not ep:
+            ep = str(plan_res.get("epigraph") or "").strip()[:70]
+        epigraph = ep[:72]
+        chars_obj = plan_res.get("characters")
+        if isinstance(chars_obj, dict):
+            bible_chars = (
+                f"女主设定：{chars_obj.get('female', '')}\n"
+                f"男主设定：{chars_obj.get('male', '')}\n"
+                f"核心关系：{chars_obj.get('dynamic', '')}"
+            ).strip()
+        motifs_obj = plan_res.get("motifs")
+        if isinstance(motifs_obj, list) and motifs_obj:
+            bible_motifs = "、".join(str(x).strip() for x in motifs_obj[:3] if str(x).strip())
+        for c_idx, ch_p in outline.items():
+            pov_v = fixed_pov or str(ch_p.get("pov") or ("third" if n_ch == 1 else "")).strip().lower()
+            tone_v = str(ch_p.get("tone") or "atmosphere").strip().lower()
+            if pov_v not in novel.VOICES:
+                raise novel.IncompleteDraft(f"第 {c_idx} 章没有选定讲述者，已停在写正文前。")
+            title = _clean_story_title(str(ch_p.get("chapter_title") or ""), film_number)[:18]
+            beat = novel.plan_focus(ch_p.get("beat_plan"), pages[c_idx - 1]["narration"])
+            if n_ch > 1 and not beat:
+                raise novel.IncompleteDraft(f"第 {c_idx} 章缺少情节安排，已停在写正文前。")
+            if displaced(title, c_idx):
+                title = ""
+            if displaced(beat, c_idx):
+                beat = str(pages[c_idx - 1]["narration"])[:155]
+            plan_by_idx[c_idx] = {
+                "chapter_title": title,
+                "pov": pov_v,
+                "tone": tone_v if tone_v in novel.TONES else "atmosphere",
+                "beat_plan": beat,
+                "pace": str(ch_p.get("pace") or "scene"),
+            }
 
+        if not fixed_pov and n_ch > 1 and len({p["pov"] for p in plan_by_idx.values()}) == 1:
+            raise novel.IncompleteDraft("大纲只用了一个讲述者，未能形成交织叙事。")
         outline_lines: list[str] = []
-        pov_cn = {"third": "近距第三人称", "female": "女主第一人称「我」", "male": "男主第一人称「我」"}
-        tone_cn = {
-            "atmosphere": "氛围铺陈与暗涌",
-            "tension": "心理试探与博弈",
-            "escalation": "防线动摇与失守",
-            "climax": "官能炽热与沉沦",
-            "afterglow": "余韵收束与意象回扣",
-        }
-        for gi, p in enumerate(pages):
-            pidx = int(p["idx"])
-            pl = plan_by_idx.get(pidx)
-            if pl:
-                if pl["chapter_title"]:
-                    p["title"] = pl["chapter_title"]
-                    p["context"] = f"{_fmt_ms_clock(int(p['start_ms']))} · {pl['chapter_title']}"
-                p["pov"] = pl["pov"]
-                p["tone"] = pl["tone"]
-            else:
-                if gi == 0 or gi == n_ch - 1:
-                    p["pov"] = "third"
-                elif gi % 3 == 1:
-                    p["pov"] = "female"
-                elif gi % 3 == 2:
-                    p["pov"] = "male"
-                else:
-                    p["pov"] = "third"
-                p["tone"] = (
-                    "afterglow" if gi == n_ch - 1
-                    else ("climax" if p["kind"] == "nsfw" else ("escalation" if gi >= n_ch // 2 else "atmosphere"))
-                )
-            bp = (pl.get("beat_plan") if pl else "") or str(p["narration"])[:55]
-            outline_lines.append(f"第{gi + 1}章(idx={pidx})《{p['title']}》[{pov_cn[p['pov']]} · {tone_cn[p['tone']]}]：{bp}")
+        for num, p in enumerate(pages, 1):
+            pl = plan_by_idx[num]
+            if pl["chapter_title"]:
+                p["title"] = pl["chapter_title"]
+                p["context"] = f"{_fmt_ms_clock(int(p['start_ms']))} · {pl['chapter_title']}"
+            p["pov"] = pl["pov"]
+            p["tone"] = pl["tone"]
+            bp = pl["beat_plan"] or str(p["narration"])[:155]
+            facts = " → ".join(str(b.get("detail") or b.get("title") or "")[:78] for b in groups[num-1])
+            note = f" 写作重点（仅供参考）：{bp}" if bp != facts else ""
+            outline_lines.append(
+                f"第{num}章《{p['title']}》[{novel.VOICES[p['pov']]} · {novel.TONES[p['tone']]}] 原片：{facts}{note}"
+            )
 
         bible_block = (
             f"《{story_title}》\n"
             + (f"卷首题记：{epigraph}\n" if epigraph else "")
             + (f"{bible_chars}\n" if bible_chars else "")
             + (f"贯穿意象：{bible_motifs}\n" if bible_motifs else "")
-            + "全书章节大纲（所有章节必须严格共享统一称谓、因果连贯与意象呼应）：\n"
+            + "全书章节大纲（统一称谓，尊重原片时序。写作重点不能更改原事件，不能挪用其他章的动作和对白）：\n"
             + "\n".join(outline_lines)
         )
 
-        # Stage B: Parallel literary prose chunks
-        if n_ch <= 4:
-            chunks = [(0, n_ch)]
-        elif n_ch <= 7:
-            m = (n_ch + 1) // 2
-            chunks = [(0, m), (m, n_ch)]
-        else:
-            c1 = (n_ch + 2) // 3
-            c2 = (n_ch * 2 + 2) // 3
-            chunks = [(0, c1), (c1, c2), (c2, n_ch)]
-
-        def _write_novel_chunk(bounds: tuple[int, int]) -> dict[str, Any] | None:
-            lo, hi = bounds
-            seg_n = hi - lo
+        # Pass on actual prose, including each voice and the previous ending.
+        paces = novel.pacing(pages, plan_by_idx, style)
+        chunks = novel.prose_batches(paces)
+        written: list[dict[str, Any]] = []
+        by_idx: dict[int, dict[str, Any]] = {}
+        for lo, hi in chunks:
             seg_specs = [
-                f"▶ 第{k + 1}章(idx={pages[k]['idx']}) 规定章名=《{pages[k]['title']}》 | 规定视角={pov_cn[pages[k]['pov']]} | 规定基调={tone_cn[pages[k]['tone']]}\n  {write_briefs[k]}"
+                f"▶ 第{k + 1}章(idx={k + 1}) 章名《{pages[k]['title']}》 | 唯一视角={novel.VOICES[pages[k]['pov']]} | 基调={novel.TONES[pages[k]['tone']]}\n  {novel.BEAT_NOTES[pages[k]['tone']]} {novel.PACE[paces[k]][1]}\n  {write_briefs[k]}"
                 for k in range(lo, hi)
             ]
             sys_w = (
-                f"你是资深中文小说家，正在执笔中短篇插画小说《{story_title}》的第 {lo + 1}–{hi} 章（全书共 {n_ch} 章）。\n"
-                "请以真正的文学出版物水准写作，彻底告别机械分幕解说或模板拼贴！\n\n"
-                "【绝对铁律（违反即退稿）】\n"
-                "1. **严禁机械标签**：正文中绝对禁止出现 `【她】` `【他】` `女主：` `男主：` `旁白：` `【场景】` 等任何剧本/角色标签！\n"
-                "2. **严格遵守各章规定视角**：\n"
-                "   - `近距第三人称`：用轻小说电影感散文写光影、空间、微表情与自由间接心理流，称呼角色用统一名字/称谓或「她」「他」；\n"
-                "   - `女主第一人称「我」`：整章沉浸在女主的「我」中，细腻写出她的感官颤栗、羞耻拉扯、心理失防，称男主用固定称谓或「他」；\n"
-                "   - `男主第一人称「我」`：整章沉浸在男主的「我」中，写出他的贴身观察、步步试探、掌控欲与呼吸压迫，称女主用固定称谓或「她」；\n"
-                "3. **像真正的小说一样自然融合**：\n"
-                "   - 每章 360–560 字，自然分成 4–6 段（段落间用 \\n\\n 分隔），节奏有呼吸感，长短句错落；\n"
-                "   - 把影片实录对白自然融入动作与心理描写之中（使用「……」中文引号，像真正的小说对话），切忌生硬罗列；\n"
-                "   - 剧情章注重氛围、留白、身份禁忌与心理暗涌；`防线动摇`与`官能炽热`章（nsfw）则让情欲描写从前文积蓄的心理张力中自然爆发——大胆而细腻地写出体温炙烤、呼吸凌乱、衣料摩擦、肌肤触碰、声息失控与理智融化的沉浸官能质感，同时扣紧人物关系与贯穿意象，绝不写成廉价流水账；\n"
-                "   - 本段首章自然承接前章余韵；若包含全书终章，必须用余韵与开篇意象形成文学闭环。\n\n"
-                "严格输出 JSON：\n"
-                f'{{"pages": [{{"idx": {pages[lo]["idx"]}, "narration": "360-560字完整小说章节正文（4-6自然段，\\n\\n分段，零标签）", '
-                '"quote": "本章最具灵魂的1句点睛台词（8-26字，无外层引号）", "frame_lines": [12, 28, 45]}]}}\n'
-                f"必须完整输出第 {lo + 1}–{hi} 章全部 {seg_n} 个 idx，并从各章实录对白行号中按时间升序选 3 个错开的 frame_lines（无对白则空数组）。"
+                "你是中文小说家。交付能直接连续阅读的小说正文，不要解说或剧本。不要角色、场景、视角标签。\n"
+                + (voice if fixed_pov else "已经逐章指定唯一视角。严格按指定视角写，绝不在章内换人。") + "\n" + novel.writer_brief(style, any(p["kind"] == "nsfw" for p in pages[lo:hi]))
+                + "\n" + novel.WRITING_RULES + "\n"
+                + novel.DIALOGUE_BRIEF + "\n" + novel.CONTINUITY + "\n"
+                "各章按分配的节奏和篇幅写。长短段错落，段落间用 \\n\\n 分隔。别把大段情节压成解说。"
+                "写完后默读一遍，在本次回答内改掉撞句、换人称、重复解释及时间倒退。\n"
+                "quote 仅供查找原片，可为空。frame_lines 选本章实录中三个分散的行号，无则空数组。"
+                "只输出 JSON 对象，不输出检查过程。格式如下\n"
+                f'{{"pages":[{{"idx":{lo + 1},"narration":"多段小说正文","quote":"原话","frame_lines":[],"handover":"写完再记下此刻的地点、谁知道什么、原文仍悬而未决的事，不超过60字"}}]}}\n'
+                f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。"
             )
-            usr_w = f"=== 全书《小说架构圣经》 ===\n{bible_block}\n\n=== 本次执笔章节详材（第 {lo + 1}–{hi} 章） ===\n" + "\n\n".join(seg_specs)
-            return self._call_story_llm_json(sys_w, usr_w, canonical_key=canonical_key, max_tokens=3600, user_id=user_id)
-
-        if len(chunks) == 1:
-            chunk_results = [_write_novel_chunk(chunks[0])]
-        else:
-            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-                chunk_results = list(pool.map(_write_novel_chunk, chunks))
-
-        by_idx: dict[int, dict[str, Any]] = {}
-        for p_res in chunk_results:
-            if not isinstance(p_res, dict):
-                continue
-            for item in (p_res.get("pages") or []):
-                if isinstance(item, dict):
-                    raw_i = item.get("idx") if item.get("idx") is not None else (item.get("chapter_idx") or item.get("page"))
-                    if raw_i is not None:
-                        try:
-                            by_idx[int(raw_i)] = item
-                        except (TypeError, ValueError):
-                            pass
+            usr_w = (
+                f"全书大纲\n{bible_block}\n{timeline}" + novel.handoff(written)
+                + ("\n覆盖终章，请停在最后一幕。不要预告下一章，也不能改动原事件的结局。" if hi == n_ch else "")
+                + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
+                + "\n\n".join(seg_specs)
+            )
+            res = self._call_story_llm_json(
+                sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id
+            )
+            block = novel.indexed(res.get("pages") if isinstance(res, dict) else None, lo + 1, hi)
+            for num in range(lo + 1, hi + 1):
+                item = block[num]
+                raw = item.get("narration")
+                nar = _clean_novel_prose(raw if isinstance(raw, str) else "")
+                if not nar or len(nar) > 1800 or (n_ch > 1 and len(nar) < 100):
+                    raise novel.IncompleteDraft(f"第 {num} 章没有写完，本次没有存成小说。")
+                if novel.stuck_in_loop(nar) or any(nar == pg["narration"] for pg in written):
+                    raise novel.IncompleteDraft(f"第 {num} 章大段重复，本次没有存成小说。")
+                if displaced(nar, num):
+                    raise novel.IncompleteDraft(f"第 {num} 章和后面的日期对不上，本次没有存成小说。")
+                p = pages[num - 1]
+                if not novel.consistent_voice(nar, p["pov"]):
+                    raise novel.IncompleteDraft(f"第 {num} 章的口吻偏离所选视角，本次没有存成小说。")
+                by_idx[int(p["idx"])] = item
+                written.append({"pov": p["pov"], "narration": nar, "handover": item.get("handover")})
+            if progress:
+                progress(len(written), n_ch)
 
         novelized = False
-        if pages and all(
-            _clean_novel_prose(str(by_idx.get(int(p["idx"]), {}).get("narration") or ""))
-            for p in pages
-        ):
+        if pages and len(by_idx) == n_ch:
             for p in pages:
                 pidx = int(p["idx"])
-                hit = by_idx.get(pidx)
-                if not hit:
-                    continue
-                nar = _clean_novel_prose(str(hit.get("narration") or ""))
-                qt = _clean_story_quote(str(hit.get("quote") or ""))
-                if nar:
-                    p["narration"] = nar[:1800]
-                if qt:
-                    p["quote"] = qt[:120]
-                    p["quote_text"] = qt[:120]
+                hit = by_idx[pidx]
+                nar = _clean_novel_prose(str(hit["narration"]))
+                p["narration"] = nar
+                p["inline_dialogue"] = True
+                choice = novel.anchor_quote(_clean_story_quote(str(hit.get("quote") or "")), nar, quotes_by_id[pidx])
+                if choice:
+                    p["quote"] = p["quote_text"] = choice[0]
+                    p["quote_ms"] = choice[1]
+                else:
+                    p["quote"] = p["quote_text"] = ""
                 flines = hit.get("frame_lines")
                 s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
                 span_ch = max(3000, e_ms - s_ms)
@@ -2141,32 +2136,24 @@ class SubtitlePlotService:
                             c_obj = cue_by_i.get(int(fl))
                         except (TypeError, ValueError):
                             c_obj = None
-                        if c_obj is not None:
-                            pts.append(max(s_ms, min(e_ms, int(c_obj.start_ms))))
-                    if len(pts) == 3:
+                        if c_obj is not None and s_ms <= c_obj.start_ms < e_ms:
+                            pts.append(int(c_obj.start_ms))
+                    if len(set(pts)) == 3:
                         pts.sort()
                         for k in range(1, 3):
                             if pts[k] - pts[k - 1] < min_gap:
                                 pts[k] = min(e_ms, pts[k - 1] + min_gap)
-                        p["frame_times"] = pts
+                        if pts[-1] < e_ms and len(set(pts)) == 3:
+                            p["frame_times"] = pts
+            pages[0]["_reading"] = "book"
+            pages[0]["_editorial"] = novel.editorial_notes(pages)
             novelized = True
 
         return story_title, epigraph, pages, novelized
 
     def has_cached_story(self, canonical_key: str, *, style: str = "ultimate", auto_prefer_cached: bool = False) -> bool:
-        store_style, _ = _normalize_story_style(style)
-        with self.db.user_db() as uconn:
-            if auto_prefer_cached:
-                r = uconn.execute(
-                    "SELECT 1 FROM story_scripts WHERE canonical_key = ? AND pages_json != '' AND pages_json != '[]' LIMIT 1",
-                    (canonical_key,),
-                ).fetchone()
-                return bool(r)
-            r = uconn.execute(
-                "SELECT 1 FROM story_scripts WHERE canonical_key = ? AND style = ? AND pages_json != '' AND pages_json != '[]' LIMIT 1",
-                (canonical_key, store_style),
-            ).fetchone()
-            return bool(r)
+        available = self._list_cached_story_styles(canonical_key)
+        return bool(available) if auto_prefer_cached else _normalize_story_style(style)[0] in available
 
     def export_story(
         self,
@@ -2176,9 +2163,13 @@ class SubtitlePlotService:
         fmt: str = "html",
         plot_only: bool = False,
         user_id: int = 1,
+        previous: bool = False,
+        revision: str = "",
     ) -> tuple[str, str, str]:
-        """Export cached/generated visual novel story as safe HTML, Markdown, or TXT."""
-        res = self.get_or_generate_story(canonical_key, style=style, auto_prefer_cached=True, user_id=user_id)
+        """Export exactly what the reader selected. An export must never pay for a rewrite."""
+        res = self.read_story(canonical_key, style=style, previous=previous)
+        if revision and res.get("ok") and revision != res["previous_revision" if previous else "active_revision"]:
+            raise ValueError("这一稿刚刚变动了，请刷新后再导出。")
         if not res.get("ok"):
             raise ValueError(str(res.get("detail") or "暂无可导出的视觉小说"))
         meta = self._full_item_meta(canonical_key)
@@ -2198,7 +2189,9 @@ class SubtitlePlotService:
                 lines += [f"> {epigraph}", ""]
             for i, p in enumerate(pages, 1):
                 lines.append(f"## 第 {i} 章 · {p.get('title') or f'第 {i} 幕'}")
-                if p.get("quote") or p.get("quote_text"):
+                if voice := novel.voice_label(p):
+                    lines.extend(["", f"*{voice}*", ""])
+                if not p.get("inline_dialogue") and (p.get("quote") or p.get("quote_text")):
                     lines.append(f"> 「{p.get('quote') or p.get('quote_text')}」")
                     lines.append("")
                 if p.get("narration"):
@@ -2211,7 +2204,9 @@ class SubtitlePlotService:
                 lines += [f"题记：{epigraph}", ""]
             for i, p in enumerate(pages, 1):
                 lines.append(f"【第 {i} 章】{p.get('title') or f'第 {i} 幕'}")
-                if p.get("quote") or p.get("quote_text"):
+                if voice := novel.voice_label(p):
+                    lines.append(voice)
+                if not p.get("inline_dialogue") and (p.get("quote") or p.get("quote_text")):
                     lines.append(f"「{p.get('quote') or p.get('quote_text')}」")
                 if p.get("narration"):
                     lines.append(str(p.get("narration")))
@@ -2221,13 +2216,16 @@ class SubtitlePlotService:
         blocks = []
         for i, p in enumerate(pages, 1):
             ch_t = html.escape(str(p.get("title") or f"第 {i} 幕"))
-            qt = html.escape(str(p.get("quote") or p.get("quote_text") or ""))
+            voice = novel.voice_label(p)
+            v_html = f'<small>{voice}</small>' if voice else ""
+            qt = "" if p.get("inline_dialogue") else html.escape(str(p.get("quote") or p.get("quote_text") or ""))
             narr = html.escape(str(p.get("narration") or "")).replace("\n", "<br/>")
             q_html = f'<blockquote style="border-left:3px solid #D95382;padding-left:12px;color:#F3C677;margin:10px 0;">「{qt}」</blockquote>' if qt else ""
-            blocks.append(f'<section style="margin:28px 0;padding:20px;border-radius:14px;background:#171522;border:1px solid #2A2638;"><h2 style="margin:0 0 10px;color:#fff;font-size:18px;">第 {i} 章 · {ch_t}</h2>{q_html}<p style="line-height:1.95;color:#E6E1EC;font-size:15px;">{narr}</p></section>')
+            blocks.append(f'<section style="margin:28px 0;padding:20px;border-radius:14px;background:#171522;border:1px solid #2A2638;"><h2 style="margin:0 0 10px;color:#fff;font-size:18px;">第 {i} 章 · {ch_t}</h2>{v_html}{q_html}<p style="line-height:1.95;color:#E6E1EC;font-size:15px;">{narr}</p></section>')
         ep_html = f'<p style="color:#B9AEC7;font-style:italic;margin-bottom:24px;">{html.escape(epigraph)}</p>' if epigraph else ""
         doc = (
             f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>'
+            '<meta name="viewport" content="width=device-width, initial-scale=1"/>'
             f'<title>{html.escape(title)}</title></head>'
             f'<body style="background:#0B0A10;color:#F2EFF6;font-family:system-ui,-apple-system,sans-serif;max-width:780px;margin:0 auto;padding:36px 20px;">'
             f'<div style="font-size:12px;color:#D95382;letter-spacing:1px;">{html.escape(num)}</div>'
@@ -2244,73 +2242,53 @@ class SubtitlePlotService:
         regenerate: bool = False,
         auto_prefer_cached: bool = False,
         user_id: int = 1,
+        alongside: bool = False,
+        revision: str = "",
+        deferred: bool = False,
+        progress: Progress | None = None,
     ) -> dict[str, Any]:
-        """Full 6-style Visual Novel Story Engine (1:1 legacy parity: ultimate v4_novel + 5 distinct literary styles)."""
+        """Serve existing books first, even after a re-split or when generation is paused."""
         store_style, prompt_style = _normalize_story_style(style)
-        if auto_prefer_cached and not regenerate:
-            avail_pre = self._list_cached_story_styles(canonical_key)
-            if avail_pre and store_style not in avail_pre:
-                store_style, prompt_style = _normalize_story_style(avail_pre[0])
-        meta_info = self._full_item_meta(canonical_key)
-        film_number = str(meta_info.get("number") or canonical_key).strip()
-
-        if not regenerate:
-            with self.db.user_db() as uconn:
-                row = uconn.execute(
-                    "SELECT pages_json, updated_at FROM story_scripts WHERE canonical_key = ? AND style = ?",
+        before = self._stored_stories(canonical_key)
+        old = self.read_story(canonical_key, style=store_style, auto_prefer_cached=auto_prefer_cached and not regenerate,
+                              alongside=alongside, shelf=before)
+        if old["ok"] and not regenerate:
+            return old
+        # Older clients can request a chapter-only reading with no model configured.
+        # Keep that cache reusable without promoting it into the shelf of written works.
+        if not regenerate and not self.llm.is_configured("story"):
+            with self.db.user_db() as conn:
+                row = conn.execute(
+                    "SELECT pages_json,updated_at FROM story_scripts WHERE canonical_key=? AND style=?",
                     (canonical_key, store_style),
                 ).fetchone()
             if row:
                 try:
-                    cached_pages = json.loads(row["pages_json"] or "[]")
-                except ValueError:
-                    cached_pages = []
-                llm_ready = self.llm.is_configured("story")
-                poisoned = (
-                    not isinstance(cached_pages, list)
-                    or not cached_pages
-                    or not all(isinstance(p, dict) for p in cached_pages)
-                    or (cached_pages[0].get("_novelized") is False and (llm_ready or not cached_pages[0].get("_offline_fallback")))
+                    fallback = json.loads(row[0])
+                except (TypeError, ValueError):
+                    fallback = []
+                if (isinstance(fallback, list) and fallback and all(isinstance(p, dict) for p in fallback)
+                        and fallback[0].get("_offline_fallback") and fallback[0].get("_novelized") is False):
+                    return {
+                        "ok": True, "canonical_key": canonical_key, "style": store_style,
+                        "story_title": str(fallback[0].get("_story_title") or ""),
+                        "epigraph": "", "word_count": _story_word_count(fallback),
+                        "cached": True, "novelized": False, "warning": STORY_FALLBACK_WARNING,
+                        "available_styles": [s for s in before if s in story_shelf.STYLES],
+                        "pages": fallback, "updated_at": row[1],
+                    }
+        expected = old.get("active_revision", "")
+        if regenerate and revision and expected != revision:
+            return {"ok": False, "detail": "这一稿刚被更新了，请重新打开再决定是否重写。"}
+        if deferred:
+            def write(report: Progress) -> dict:
+                return self.get_or_generate_story(
+                    canonical_key, style=store_style, user_id=user_id, regenerate=regenerate,
+                    revision=expected, auto_prefer_cached=auto_prefer_cached, progress=report,
                 )
-                if not poisoned and llm_ready and len(cached_pages) >= 2 and "_novelized" not in cached_pages[0]:
-                    texts = [str(p.get("narration") or "").strip() for p in cached_pages]
-                    if sum(map(len, texts)) <= 45 * len(texts):
-                        chapters = (self.get_chapters(canonical_key) or {}).get("chapters") or []
-                        details = {str(ch.get("idx") or i): str(ch.get("detail") or "").strip()
-                                   for i, ch in enumerate(chapters, 1)}
-                        poisoned = all(
-                            text == details.get(str(p.get("chapter_idx") or p.get("idx") or i))
-                            for i, (p, text) in enumerate(zip(cached_pages, texts), 1)
-                        )
-                if poisoned:
-                    with self.db.user_db() as uconn:
-                        uconn.execute(
-                            "DELETE FROM story_scripts WHERE canonical_key=? AND style=? AND pages_json IS ?",
-                            (canonical_key, store_style, row["pages_json"]),
-                        )
-            if row and not poisoned:
-                avail = self._list_cached_story_styles(canonical_key)
-                st_title = ""
-                epigraph = ""
-                if cached_pages and isinstance(cached_pages[0], dict):
-                    st_title = str(cached_pages[0].get("_story_title") or "")
-                    epigraph = str(cached_pages[0].get("_epigraph") or cached_pages[0].get("epigraph") or "")
-                if not st_title:
-                    st_title = _fallback_story_title(meta_info, "", cached_pages)
-                cached_is_novel = cached_pages[0].get("_novelized") is not False if cached_pages else True
-                return {
-                    "ok": True,
-                    "canonical_key": canonical_key,
-                    "style": store_style,
-                    "story_title": st_title,
-                    "epigraph": epigraph,
-                    "word_count": _story_word_count(cached_pages),
-                    "cached": True,
-                    "novelized": cached_is_novel,
-                    "available_styles": avail,
-                    "pages": cached_pages,
-                    "updated_at": row["updated_at"],
-                }
+            return self.story_jobs.start(canonical_key, store_style, user_id, write)
+        meta_info = self._full_item_meta(canonical_key)
+        film_number = str(meta_info.get("number") or canonical_key).strip()
 
         ch_data = self.get_chapters(canonical_key)
         if not ch_data or not ch_data.get("chapters"):
@@ -2331,12 +2309,13 @@ class SubtitlePlotService:
 
         if self.llm.is_configured("story"):
             try:
-                if prompt_style == "ultimate":
+                if prompt_style in novel.LONG_STYLES:
                     story_title, epigraph, pages, novelized = self._generate_ultimate_novel(
-                        canonical_key, meta_info, summary, chapters, local_cues, user_id=user_id
+                        canonical_key, meta_info, summary, chapters, local_cues, user_id=user_id, style=prompt_style,
+                        progress=progress,
                     )
                 else:
-                    # 1:1 inherited multi-chunk parallel generator for the 5 distinct literary styles
+                    # Keep the original illustrated short form for the quick read.
                     style_spec = _STORY_STYLES[prompt_style]
                     cue_by_i = {int(c.line_no): c for c in local_cues}
                     ch_bounds_map: dict[int, tuple[int, int]] = {}
@@ -2488,7 +2467,12 @@ class SubtitlePlotService:
                     "detail": str(exc),
                 }
             except Exception as exc:
-                llm_error = str(exc).strip() or STORY_FALLBACK_WARNING
+                if isinstance(exc, novel.IncompleteDraft):
+                    llm_error = str(exc)
+                elif "安全策略" in str(exc):
+                    llm_error = "模型因安全策略未能提供正文。"
+                else:
+                    llm_error = "这次没有收到完整正文。可以稍后重试，或先读已有章节。"
                 pages = []
                 novelized = False
 
@@ -2519,43 +2503,33 @@ class SubtitlePlotService:
             if epigraph:
                 pages[0]["_epigraph"] = epigraph
                 pages[0]["epigraph"] = epigraph
-            if prompt_style == "ultimate":
+            if prompt_style in novel.LONG_STYLES:
                 pages[0]["_prompt_ver"] = ULTIMATE_STORY_PROMPT_VER
 
         now = utc_now_iso()
         llm_was_configured = self.llm.is_configured("story")
-        if novelized is True:
-            pages[0]["_novelized"] = True
+        if not novelized and old["ok"]:
+            return {**old, "warning": (llm_error or "这次没有生成新稿。") + " 已保留原稿。", "rewrite_failed": True}
+        if novelized or not llm_was_configured:
+            pages[0]["_novelized"] = bool(novelized)
+            if not novelized:
+                pages[0]["_offline_fallback"] = True
             with self.db.user_db() as uconn:
-                uconn.execute(
-                    "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
-                    (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
+                saved = story_shelf.store(
+                    uconn, canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now, expected,
+                    offline=not novelized,
                 )
-        elif not llm_was_configured and pages:
-            # Offline mode (no LLM configured): cache deterministic fallback and auto-evict once LLM is configured
-            pages[0]["_novelized"] = False
-            pages[0]["_offline_fallback"] = True
-            with self.db.user_db() as uconn:
-                uconn.execute(
-                    "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
-                    (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
-                )
-        avail = self._list_cached_story_styles(canonical_key)
+                shelf = story_shelf.editions(uconn, canonical_key)
+            if not saved:
+                return {"ok": False, "detail": "这部小说已在别处更新，为避免覆盖，请重新打开。"}
+            if novelized:
+                result = self.read_story(canonical_key, style=store_style, alongside=alongside, shelf=shelf)
+                return {**result, "cached": False}
         return {
-            "ok": True,
-            "canonical_key": canonical_key,
-            "style": store_style,
-            "story_title": story_title,
-            "epigraph": epigraph,
-            "word_count": _story_word_count(pages),
-            "cached": False,
-            "novelized": novelized,
-            **({} if novelized else {"warning": llm_error or STORY_FALLBACK_WARNING}),
-            "available_styles": avail,
-            "pages": pages,
-            "updated_at": now,
+            "ok": True, "canonical_key": canonical_key, "style": store_style,
+            "story_title": story_title, "epigraph": epigraph, "word_count": _story_word_count(pages),
+            "cached": False, "novelized": False, "warning": llm_error or STORY_FALLBACK_WARNING,
+            "available_styles": self._list_cached_story_styles(canonical_key), "pages": pages, "updated_at": now,
         }
 
     # ==================================================================
