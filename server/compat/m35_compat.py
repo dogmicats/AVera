@@ -2967,8 +2967,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id, group=False)
         followed_names = res["follows"]
         with ctx.db.user_db() as conn:
-            progress = {r["actor_key"]: dict(r) for r in conn.execute(
-                "SELECT * FROM radar_follows WHERE user_id=?", (principal.user_id,))}
+            progress = {r["actor_key"]: r for r in ctx.search_curate.radar_actor_progress(
+                conn, principal.user_id,
+            )}
             health = [dict(r) for r in conn.execute("SELECT * FROM radar_provider_health ORDER BY provider")]
 
         regular = res["regular_items"]
@@ -3027,6 +3028,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
         follows_objs = []
         for nm in followed_names:
+            # A second device may have unfollowed during the catalog query.
+            if nm not in progress:
+                continue
             key = nm.lower()
             ar = actors.get(key)
             owned = len(owned_by_actor.get(key, ()))
@@ -3035,7 +3039,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "actor_id": int(ar["id"]) if ar else 0, "name": nm, "actor_name": nm,
                 "avatar": ctx.public_image_url(ar["avatar_path"]) if ar else "",
                 "added_at": progress[nm]["created_at"],
-                **{k: progress[nm][k] for k in ("last_status", "last_sync", "last_error", "last_fetched")},
+                **{k: progress[nm][k] for k in ("last_status", "last_sync", "last_error", "last_fetched",
+                                                "last_attempt", "last_added", "last_sources")},
                 "owned_count": owned, "missing_count": missing, "total_count": owned + missing,
             })
         items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]

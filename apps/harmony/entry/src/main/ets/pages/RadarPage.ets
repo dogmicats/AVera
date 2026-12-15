@@ -2,7 +2,7 @@ import { router } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { httpGet, httpPost } from '../common/Http';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { GlassBack, PageTitle } from '../view/GlassKit';
 
@@ -11,15 +11,24 @@ interface RadarFollow {
   actor_name: string;
   added_at: string;
   last_sync: string;
+  last_attempt?: string;
   last_status?: string;
   last_error?: string;
   last_fetched?: number;
+  last_added?: number;
   owned_count: number;
   total_count: number;
   missing_count?: number;
 }
 
+interface RadarMatch {
+  kind: string;
+  target_value: string;
+}
+
 interface RadarItem {
+  matches?: RadarMatch[];
+  kind?: string;
   number: string;
   actor_id: number;
   actor_name: string;
@@ -100,10 +109,13 @@ const RADAR_TABS: TabOpt[] = [
 struct RadarPage {
   @State loading: boolean = true;
   @State syncing: boolean = false;
+  @State loadError: boolean = false;
+  @State unauthenticated: boolean = false;
   @State syncState: RadarSyncState | undefined = undefined;
-  @State providers: RadarProviderHealth[] = [];
   @State tab: string = 'all';
   @State actorId: number = 0;
+  @State selectedKey: string = '';
+  @State syncScope: string = '';
   @State follows: RadarFollow[] = [];
   @State tabCounts: RadarTabCounts = {};
   @State items: RadarItem[] = [];
@@ -113,105 +125,236 @@ struct RadarPage {
   @State previewItem: RadarItem | undefined = undefined;
   @State toast: string = '';
   @StorageProp('amaneTopInset') topInset: number = 30;
+  @StorageProp('averaUserName') @Watch('onAccountChanged') storeUserName: string = '';
   private pollTimer: number = -1;
+  private toastTimer: number = -1;
+  private reqSeq: number = 0;
+  private pageActive: boolean = false;
+  private hiddenByLifecycle: boolean = false;
+  private boundSession: AccountSession | undefined = undefined;
 
   aboutToAppear(): void {
     setPageFullScreen(getContext(this), true);
-    this.load();
+    this.pageActive = true;
+    this.hiddenByLifecycle = false;
+    this.syncSession(true);
   }
 
-  aboutToDisappear(): void {
+  onPageShow(): void {
+    const wasHidden: boolean = this.hiddenByLifecycle;
+    this.hiddenByLifecycle = false;
+    this.pageActive = true;
+    if (this.syncSession(true) && wasHidden && (this.syncing || this.loading)) { this.load(); }
+  }
+
+  onPageHide(): void {
+    this.hiddenByLifecycle = true;
+    this.pageActive = false;
     this.stopPoll();
+    if (this.toastTimer >= 0) { clearTimeout(this.toastTimer); this.toastTimer = -1; }
+    this.reqSeq++;
   }
 
-  private stopPoll(): void {
-    if (this.pollTimer >= 0) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = -1;
+  aboutToDisappear(): void { this.pageActive = false; this.resetState(true, false); }
+  private onAccountChanged(): void { this.syncSession(true); }
+
+  private hasAccount(): boolean {
+    const b: string = Store.I.user.trim();
+    return Store.I.ready && (b.startsWith('http://') || b.startsWith('https://')) && Store.I.token.trim().length > 0;
+  }
+
+  private syncSession(reload: boolean): boolean {
+    if (!this.hasAccount()) { this.resetState(true, true); return false; }
+    if (this.boundSession === undefined || !Store.I.isSessionCurrent(this.boundSession)) {
+      this.resetState(true, false);
+      this.boundSession = Store.I.captureSession();
+      if (reload) {
+        this.loading = true;
+        if (this.pageActive) { this.load(); }
+      }
+      return false;
     }
+    return true;
+  }
+
+  private stopPoll(): void { if (this.pollTimer >= 0) { clearTimeout(this.pollTimer); this.pollTimer = -1; } }
+
+  private resetState(clearFilters: boolean, noAccount: boolean): void {
+    if (clearFilters) {
+      this.reqSeq++;
+      if (this.toastTimer >= 0) { clearTimeout(this.toastTimer); this.toastTimer = -1; }
+      this.toast = ''; this.tab = 'all'; this.actorId = 0; this.selectedKey = '';
+      this.loadError = false; this.unauthenticated = noAccount; this.loading = false;
+      if (noAccount) { this.boundSession = undefined; }
+    }
+    this.stopPoll();
+    this.syncing = false; this.syncScope = ''; this.syncState = undefined;
+    this.follows = []; this.tabCounts = {}; this.items = []; this.noiseItems = [];
+    this.noiseCount = 0; this.showNoise = false; this.previewItem = undefined;
   }
 
   private flash(msg: string): void {
+    if (this.toastTimer >= 0) { clearTimeout(this.toastTimer); }
     this.toast = msg;
-    setTimeout(() => {
-      this.toast = '';
-    }, 2000);
+    this.toastTimer = setTimeout(() => { this.toast = ''; this.toastTimer = -1; }, 2200);
+  }
+
+  private isValidActorId(id: number): boolean {
+    return typeof id === 'number' && isFinite(id) && Math.floor(id) === id && id > 0;
+  }
+
+  private followKeyIn(list: RadarFollow[], idx: number): string {
+    if (idx < 0 || idx >= list.length) { return ''; }
+    const f: RadarFollow = list[idx];
+    // Each user has one follow per actor key. Unknown performers all share the numeric id 0.
+    return `${this.isValidActorId(f.actor_id) ? f.actor_id : 0}:${f.actor_name || ''}:${f.added_at || ''}`;
+  }
+
+  private followKeyAt(idx: number): string { return this.followKeyIn(this.follows, idx); }
+
+  private followName(f: RadarFollow): string {
+    const n: string = (f.actor_name || '').trim();
+    return n.length > 0 ? n : (this.isValidActorId(f.actor_id) ? `演员 #${Math.floor(f.actor_id)}` : '未关联演员');
   }
 
   private async load(): Promise<void> {
-    if (!Store.I.ready) {
-      this.loading = false;
-      return;
-    }
+    if (!this.hasAccount()) { this.resetState(true, true); return; }
+    const seq: number = ++this.reqSeq;
+    const session: AccountSession = Store.I.captureSession();
+    this.boundSession = session;
+    this.unauthenticated = false;
+    this.stopPoll();
     try {
-      const qs: string = `?tab=${encodeURIComponent(this.tab)}` + (this.actorId > 0 ? `&actor_id=${this.actorId}` : '');
+      const reqId: number = this.isValidActorId(this.actorId) ? Math.floor(this.actorId) : 0;
+      const qs: string = `?tab=${encodeURIComponent(this.tab)}` + (reqId > 0 ? `&actor_id=${reqId}` : '');
       const raw: string = await httpGet(`${Store.I.user}/api/user/radar${qs}`, Store.I.token);
+      if (!this.pageActive || seq !== this.reqSeq) { return; }
+      if (!this.hasAccount() || !Store.I.isSessionCurrent(session)) { this.resetState(true, !this.hasAccount()); return; }
       const data = JSON.parse(raw) as RadarResp;
+      if (data === undefined || data === null || data.ok === false) { throw new Error('unavailable'); }
+      const nextFollows: RadarFollow[] = Array.isArray(data.follows) ? data.follows : [];
       this.syncing = data.syncing === true || (data.sync_state !== undefined && data.sync_state.running === true);
+      if (!this.syncing) { this.syncScope = ''; }
       this.syncState = data.sync_state;
-      this.providers = Array.isArray(data.providers) ? data.providers : [];
-      this.follows = Array.isArray(data.follows) ? data.follows : [];
+      this.follows = nextFollows;
+      if (this.selectedKey.length > 0) {
+        let matched: boolean = false;
+        for (let i = 0; i < nextFollows.length; i++) {
+          if (this.followKeyIn(nextFollows, i) === this.selectedKey) {
+            this.actorId = this.isValidActorId(nextFollows[i].actor_id) ? Math.floor(nextFollows[i].actor_id) : 0;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) { this.selectedKey = ''; this.actorId = 0; }
+      }
       this.tabCounts = data.tab_counts !== undefined ? data.tab_counts : {};
       this.items = Array.isArray(data.items) ? data.items : [];
       this.noiseItems = Array.isArray(data.noise_items) ? data.noise_items : [];
-      this.noiseCount = Number(data.noise_count || 0);
-      this.stopPoll();
-      if (this.syncing) {
+      this.noiseCount = Math.max(0, Number(data.noise_count || 0));
+      this.loadError = false;
+      if (this.syncing && this.pageActive) {
         this.pollTimer = setTimeout(() => {
-          this.load();
+          if (this.pageActive && this.hasAccount() && Store.I.isSessionCurrent(session)) { this.load(); }
         }, 1800);
       }
-    } catch (e) {
-      this.flash('加载雷达失败，请检查服务端连接');
+    } catch (_e) {
+      if (!this.pageActive || seq !== this.reqSeq) { return; }
+      if (!this.hasAccount() || !Store.I.isSessionCurrent(session)) { this.resetState(true, !this.hasAccount()); return; }
+      this.resetState(false, false);
+      this.loadError = true;
     }
-    this.loading = false;
+    if (this.pageActive && seq === this.reqSeq) { this.loading = false; }
   }
 
   private async triggerSync(mode: string = 'incremental'): Promise<void> {
-    if (this.syncing) {
-      return;
+    if (this.syncing || !this.hasAccount() || this.follows.length === 0) { return; }
+    let targetId: number = 0;
+    let scopeLabel: string = '全部关注';
+    if (this.selectedKey.length > 0) {
+      const sel: RadarFollow | undefined = this.selectedFollow();
+      if (sel === undefined) { return; }
+      if (!this.isValidActorId(sel.actor_id)) { this.flash('尚未关联本库演员，请切回「全部」统一更新'); return; }
+      targetId = Math.floor(sel.actor_id);
+      scopeLabel = this.followName(sel);
     }
+    const session: AccountSession = Store.I.captureSession();
     this.syncing = true;
+    this.syncScope = scopeLabel;
     try {
-      await httpPost(`${Store.I.user}/api/user/radar/sync`, Store.I.token,
-        JSON.stringify({ actor_id: this.actorId, mode: mode }));
+      const result: string = await httpPost(`${Store.I.user}/api/user/radar/sync`, Store.I.token,
+        JSON.stringify({ actor_id: targetId, mode: mode }));
+      if (!this.pageActive || !this.hasAccount() || !Store.I.isSessionCurrent(session)) { return; }
+      const ack: RadarResp = JSON.parse(result) as RadarResp;
+      if (!ack.ok) {
+        this.syncing = false; this.syncScope = '';
+        this.flash('未开始检查，请刷新关注后再试');
+        this.load();
+        return;
+      }
       this.stopPoll();
       this.pollTimer = setTimeout(() => {
-        this.load();
+        if (this.pageActive && this.hasAccount() && Store.I.isSessionCurrent(session)) { this.load(); }
       }, 1100);
-    } catch (e) {
+    } catch (_e) {
+      if (!this.pageActive || !this.hasAccount() || !Store.I.isSessionCurrent(session)) { return; }
       this.syncing = false;
-      this.flash('同步触发失败');
+      this.syncScope = '';
+      this.flash('服务暂不可用，请稍后重试');
     }
   }
 
+  private isUnlinkedSelected(): boolean {
+    const sel: RadarFollow | undefined = this.selectedFollow();
+    return sel !== undefined && !this.isValidActorId(sel.actor_id);
+  }
+
+  private filterItems(src: RadarItem[]): RadarItem[] {
+    if (!this.isUnlinkedSelected()) { return src; }
+    const sel: RadarFollow | undefined = this.selectedFollow();
+    const targetName: string = sel !== undefined ? (sel.actor_name || '').trim() : '';
+    if (targetName.length === 0) { return []; }
+    const out: RadarItem[] = [];
+    for (let i = 0; i < src.length; i++) {
+      // A merged card may list a different actor first, or match a keyword of the same name.
+      const matches: RadarMatch[] = src[i].matches || [];
+      if (matches.length > 0) {
+        if (matches.some((m: RadarMatch) => m.kind === 'actor' && m.target_value.trim() === targetName)) {
+          out.push(src[i]);
+        }
+      } else if ((!src[i].kind || src[i].kind === 'actor') && !this.isValidActorId(src[i].actor_id)
+          && (src[i].actor_name || '').trim() === targetName) { out.push(src[i]); }
+    }
+    return out;
+  }
+
+  private visibleNoiseCount(): number {
+    return this.isUnlinkedSelected() ? this.filterItems(this.noiseItems).length : this.noiseCount;
+  }
+
   private tabCountOf(k: string): number {
-    if (k === 'all') {
-      return Number(this.tabCounts.all || 0);
-    }
-    if (k === 'upcoming') {
-      return Number(this.tabCounts.upcoming || 0);
-    }
-    if (k === 'missing_new') {
-      return Number(this.tabCounts.missing_new || 0);
-    }
-    if (k === 'missing_old') {
-      return Number(this.tabCounts.missing_old || 0);
-    }
-    if (k === 'wanted') {
-      return Number(this.tabCounts.wanted || 0);
-    }
+    if (this.isUnlinkedSelected()) { return k === this.tab ? this.filterItems(this.items).length : 0; }
+    if (k === 'all') { return Math.max(0, Number(this.tabCounts.all || 0)); }
+    if (k === 'upcoming') { return Math.max(0, Number(this.tabCounts.upcoming || 0)); }
+    if (k === 'missing_new') { return Math.max(0, Number(this.tabCounts.missing_new || 0)); }
+    if (k === 'missing_old') { return Math.max(0, Number(this.tabCounts.missing_old || 0)); }
+    if (k === 'wanted') { return Math.max(0, Number(this.tabCounts.wanted || 0)); }
     return 0;
   }
 
   private async setState(num: string, st: string): Promise<void> {
+    if (!this.hasAccount()) { return; }
+    const session: AccountSession = Store.I.captureSession();
     try {
-      await httpPost(`${Store.I.user}/api/user/radar/state`, Store.I.token,
+      const result: string = await httpPost(`${Store.I.user}/api/user/radar/state`, Store.I.token,
         JSON.stringify({ number: num, state: st }));
+      if (!this.pageActive || !this.hasAccount() || !Store.I.isSessionCurrent(session)) { return; }
+      const ack: RadarResp = JSON.parse(result) as RadarResp;
+      if (ack.ok === false) { this.flash('状态未改变，请刷新后再试'); return; }
       this.flash(st === 'wanted' ? '已加入想看' : (st === 'ignored' ? '已忽略' : (st === 'legit' ? '已还原为正片' : '已取消想看')));
       this.load();
-    } catch (e) {
-      this.flash('状态更新失败');
+    } catch (_e) {
+      if (this.pageActive && this.hasAccount() && Store.I.isSessionCurrent(session)) { this.flash('状态更新失败，请稍后重试'); }
     }
   }
 
@@ -249,137 +392,220 @@ struct RadarPage {
   }
 
   private selectedFollow(): RadarFollow | undefined {
-    if (this.actorId <= 0) {
-      return undefined;
-    }
+    if (this.selectedKey.length === 0) { return undefined; }
     for (let i = 0; i < this.follows.length; i++) {
-      if (this.follows[i].actor_id === this.actorId) {
-        return this.follows[i];
-      }
+      if (this.followKeyAt(i) === this.selectedKey) { return this.follows[i]; }
     }
     return undefined;
   }
 
-  private hasAnyError(): boolean {
-    if (this.syncState !== undefined && this.syncState.last_status === 'error') {
-      return true;
+  private followKind(f: RadarFollow): string {
+    const st: string = (f.last_status || '').trim().toLowerCase();
+    const fetched: number = Math.max(0, Number(f.last_fetched || 0));
+    const added: number = Math.max(0, Number(f.last_added || 0));
+    if (st === 'never') { return 'never'; }
+    if (st === 'error') { return (fetched > 0 || added > 0) ? 'partial' : 'error'; }
+    if (st !== 'ok' && (f.last_sync || '').trim().length === 0 && (f.last_attempt || '').trim().length === 0 && fetched === 0 && added === 0) {
+      return 'never';
     }
-    const sel = this.selectedFollow();
-    if (sel !== undefined && sel.last_status === 'error') {
-      return true;
+    return (fetched > 0 || added > 0) ? 'ok' : 'ok_zero';
+  }
+
+  private followResultText(f: RadarFollow): string {
+    const fetched: number = Math.max(0, Number(f.last_fetched || 0));
+    const added: number = Math.max(0, Number(f.last_added || 0));
+    if (fetched > 0 && added > 0) { return `查到 ${fetched} 条，新增 ${added} 条`; }
+    return fetched > 0 ? `查到 ${fetched} 条` : (added > 0 ? `新增 ${added} 条` : '查到 0 条');
+  }
+
+  private followCardSub(f: RadarFollow): string {
+    const k: string = this.followKind(f);
+    const pre: string = this.isValidActorId(f.actor_id) ? '' : '未关联 · ';
+    const fetched: number = Math.max(0, Number(f.last_fetched || 0));
+    const added: number = Math.max(0, Number(f.last_added || 0));
+    if (k === 'never') { return `${pre}未检查`; }
+    if (k === 'partial') { return `${pre}部分结果 ${fetched > 0 ? `${fetched}条` : `+${added}`}`; }
+    if (k === 'error') { return `${pre}上次失败`; }
+    if (k === 'ok_zero') { return `${pre}查到 0 条`; }
+    return added > 0 ? `${pre}查到${fetched} 新增${added}` : `${pre}查到 ${fetched} 条`;
+  }
+
+  private fmtTime(raw: string | undefined): string {
+    const s: string = (raw || '').trim();
+    if (s.length === 0 || s.indexOf('://') >= 0) { return ''; }
+    const ms: number = Date.parse(s.indexOf('T') >= 0 ? s : s.replace(' ', 'T'));
+    if (!isNaN(ms)) {
+      const d: Date = new Date(ms);
+      const p = (n: number): string => n < 10 ? `0${n}` : `${n}`;
+      return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
     }
+    return s.length <= 19 ? s : s.substring(0, 16);
+  }
+
+  /** 返回 [never, partial, error, okZero] 数量 */
+  private kindCounts(): number[] {
+    const c: number[] = [0, 0, 0, 0];
     for (let i = 0; i < this.follows.length; i++) {
-      if (this.follows[i].last_status === 'error') {
-        return true;
-      }
+      const k: string = this.followKind(this.follows[i]);
+      if (k === 'never') { c[0]++; } else if (k === 'partial') { c[1]++; }
+      else if (k === 'error') { c[2]++; } else if (k === 'ok_zero') { c[3]++; }
     }
-    return false;
+    return c;
+  }
+
+  private bannerTone(): string {
+    if (this.syncing) { return 'syncing'; }
+    const sel: RadarFollow | undefined = this.selectedFollow();
+    if (sel !== undefined) { const k: string = this.followKind(sel); return (k === 'error' || k === 'partial') ? k : 'normal'; }
+    const c: number[] = this.kindCounts();
+    if (c[2] > 0) { return 'error'; }
+    if (c[1] > 0) { return 'partial'; }
+    if (this.syncState !== undefined && this.syncState.last_status === 'error') {
+      return this.syncState.fetched_total > 0 ? 'partial' : 'error';
+    }
+    return 'normal';
   }
 
   private diagnosticSummary(): string {
     if (this.syncing) {
-      if (this.syncState !== undefined && this.syncState.last_message.length > 0) {
-        return this.syncState.last_message;
+      if (this.syncState !== undefined && this.syncState.total > 0) {
+        const cur: string = (this.syncState.current_actor || '').trim();
+        return `正在检查（${this.syncState.done}/${this.syncState.total}）${cur.length > 0 ? ` · ${cur}` : ''}`;
       }
-      return '正在多页深度扫描关注演员完整履历…';
+      return this.syncScope.length > 0 ? `正在检查：${this.syncScope}…` : '正在检查已关注演员…';
     }
-    const sel = this.selectedFollow();
+    const sel: RadarFollow | undefined = this.selectedFollow();
     if (sel !== undefined) {
-      if (sel.last_status === 'error') {
-        return `${sel.actor_name} 同步失败：${sel.last_error || '数据源不可达'}`;
-      }
-      if (sel.last_status === 'ok') {
-        const miss: number = Math.max(0, sel.total_count - sel.owned_count);
-        return `${sel.actor_name} · 正片已收 ${sel.owned_count}/${sel.total_count} 部 · 缺 ${miss} 部`;
-      }
-      return `${sel.actor_name} 尚未同步，点右上角「同步」开始检索`;
+      const name: string = this.followName(sel);
+      const k: string = this.followKind(sel);
+      if (k === 'never') { return `${name}：已保存关注，尚未检查，可等待定时检查或手动更新`; }
+      if (k === 'partial') { return `${name}：上次部分结果，${this.followResultText(sel)}`; }
+      if (k === 'error') { return `${name}：上次检查失败，未查到结果`; }
+      return `${name}：上次检查已完成，${this.followResultText(sel)}`;
     }
-    if (this.syncState !== undefined && this.syncState.last_message.length > 0) {
-      return this.syncState.last_message;
+    const c: number[] = this.kindCounts();
+    if (c[0] === this.follows.length) { return `已关注 ${this.follows.length} 位 · 尚未检查，可等待定时检查或手动更新`; }
+    const parts: string[] = [`已关注 ${this.follows.length} 位`];
+    if (c[1] > 0) { parts.push(`${c[1]} 位部分结果`); }
+    if (c[2] > 0) { parts.push(`${c[2]} 位失败`); }
+    if (c[0] > 0) { parts.push(`${c[0]} 位未检查`); }
+    if (c[1] === 0 && c[2] === 0 && c[0] === 0) { parts.push(c[3] === this.follows.length ? '上次均查到 0 条' : '均已检查'); }
+    return parts.join(' · ');
+  }
+
+  private diagnosticDetail(): string {
+    if (this.syncing) { return ''; }
+    const sel: RadarFollow | undefined = this.selectedFollow();
+    if (sel !== undefined) {
+      const k: string = this.followKind(sel);
+      const parts: string[] = [`已拥有 ${Math.max(0, sel.owned_count)}/${Math.max(0, sel.total_count)}`];
+      const attemptT: string = this.fmtTime(sel.last_attempt);
+      const syncT: string = this.fmtTime(sel.last_sync);
+      if (attemptT.length > 0 && (attemptT !== syncT || k === 'error' || k === 'partial')) { parts.push(`最近尝试 ${attemptT}`); }
+      if (syncT.length > 0) { parts.push(`上次完整成功 ${syncT}`); }
+      if (!this.isValidActorId(sel.actor_id)) { parts.push('未关联本库，暂不可单查'); }
+      return parts.join(' · ');
     }
-    for (let i = 0; i < this.follows.length; i++) {
-      if (this.follows[i].last_status === 'error') {
-        return `${this.follows[i].actor_name}：${this.follows[i].last_error || '数据源不可达'}`;
+    const parts: string[] = [];
+    if (this.syncState !== undefined) {
+      const st: string = (this.syncState.last_status || '').trim().toLowerCase();
+      const fin: string = this.fmtTime(this.syncState.last_finished_at);
+      if (st !== 'never' && (st === 'ok' || st === 'error' || fin.length > 0)) {
+        const sc: string = this.syncState.total === 1 ? '上次仅查 1 位' : (this.syncState.total > 1 ? `上次检查 ${this.syncState.total} 位` : '上次检查');
+        const ft: number = Math.max(0, Number(this.syncState.fetched_total || 0));
+        parts.push(st === 'error' ? (ft > 0 ? `${sc}部分结果，查到 ${ft} 条` : `${sc}失败`) : `${sc}完成，查到 ${ft} 条`);
+        if (fin.length > 0) { parts.push(fin); }
       }
     }
-    return `共追踪 ${this.follows.length} 位演员 · 当前筛选 ${this.items.length} 部缺片`;
+    parts.push(`当前筛选 ${this.filterItems(this.items).length} 条`);
+    return parts.join(' · ');
+  }
+
+  private emptyItemsHint(): string {
+    if (this.syncing) { return '正在检查中，请稍候…'; }
+    const sel: RadarFollow | undefined = this.selectedFollow();
+    if (sel !== undefined) {
+      const k: string = this.followKind(sel);
+      if (k === 'never') {
+        return this.isValidActorId(sel.actor_id) ? '该演员尚未检查，等待定时检查或手动更新' : '该演员尚未关联本库且未检查，可切回「全部」统一更新';
+      }
+      if (k === 'partial') { return '上次仅获取部分结果，当前筛选下暂无展示条目'; }
+      if (k === 'error') { return '上次检查失败，暂未获取到可展示条目'; }
+      if (k === 'ok_zero') { return '上次检查已完成，查到 0 条'; }
+      return this.visibleNoiseCount() > 0 ? '当前筛选下暂无条目（下方有已过滤条目）' : '当前筛选下暂无条目';
+    }
+    const c: number[] = this.kindCounts();
+    if (c[0] === this.follows.length) { return '已保存关注，尚未检查，等待定时检查或手动更新'; }
+    if (c[2] > 0 && c[1] === 0 && c[2] + c[0] === this.follows.length) { return '上次检查失败，暂未获取到可展示条目'; }
+    if (c[1] > 0) { return '上次检查有部分结果，当前筛选下暂无展示条目'; }
+    if (c[3] === this.follows.length) { return '上次检查已完成，均查到 0 条'; }
+    return this.visibleNoiseCount() > 0 ? '当前筛选下暂无条目（下方有已过滤条目）' : '当前筛选下暂无条目';
   }
 
   private progressPct(f: RadarFollow): number {
-    if (f.total_count <= 0) {
-      return 0;
-    }
-    return Math.min(100, Math.round((f.owned_count * 100) / f.total_count));
+    return f.total_count <= 0 ? 0 : Math.min(100, Math.round((f.owned_count * 100) / f.total_count));
   }
 
   @Builder
   StatusBanner() {
     if (this.follows.length > 0) {
-      if (this.syncing || this.hasAnyError()) {
-        Column({ space: 6 }) {
-          Row({ space: 8 }) {
-            if (this.syncing) {
-              LoadingProgress().width(14).height(14).color(Theme.ACCENT)
-            } else {
-              Text('!').fontSize(11).fontWeight(FontWeight.Bold).fontColor('#FF7875')
-            }
-            Text(this.diagnosticSummary())
-              .fontSize(11.5)
-              .fontColor(this.syncing ? Theme.TEXT : '#FFB3B3')
-              .layoutWeight(1)
-              .maxLines(2)
-            if (!this.syncing && this.hasAnyError()) {
-              Text('配置代理 ›')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Theme.ACCENT_INK)
-                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                .backgroundColor('#24FFFFFF')
-                .borderRadius(9)
-                .onClick(() => {
-                  router.pushUrl({ url: 'pages/SettingsAiPage' });
-                })
+      if (this.bannerTone() !== 'normal') {
+        Column() {
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              if (this.syncing) {
+                LoadingProgress().width(14).height(14).color(Theme.ACCENT)
+              } else {
+                Text('!').fontSize(11).fontWeight(FontWeight.Bold)
+                  .fontColor(this.bannerTone() === 'partial' ? Theme.GOLD : Theme.DANGER)
+              }
+              Text(this.diagnosticSummary()).fontSize(11.5)
+                .fontColor(this.syncing ? Theme.TEXT : (this.bannerTone() === 'partial' ? Theme.GOLD : Theme.TEXT))
+                .layoutWeight(1).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (!this.syncing && this.bannerTone() === 'error') {
+                Text('配置代理 ›').fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 }).backgroundColor(Theme.STROKE_HI)
+                  .borderRadius(9).flexShrink(0)
+                  .onClick(() => { router.pushUrl({ url: 'pages/SettingsAiPage' }); })
+              }
+            }.width('100%').alignItems(VerticalAlign.Center)
+            if (this.diagnosticDetail().length > 0) {
+              Text(this.diagnosticDetail()).fontSize(10.5).fontColor(Theme.TEXT_DIM)
+                .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
             }
           }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (!this.syncing && this.providers.length > 0) {
-            Row({ space: 6 }) {
-              ForEach(this.providers, (p: RadarProviderHealth) => {
-                Text(`${p.provider}: ${p.in_cooldown ? `冷却(${p.cooldown_mins}m)` : (p.fail_count > 0 ? '异常' : '正常')}`)
-                  .fontSize(9.5)
-                  .fontColor(p.in_cooldown || p.fail_count > 0 ? '#FFB3B3' : '#9CE8C8')
-                  .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                  .backgroundColor('#1AFFFFFF')
-                  .borderRadius(7)
-              }, (p: RadarProviderHealth) => `ph-${p.provider}-${p.fail_count}-${p.in_cooldown ? 1 : 0}`)
-            }.width('100%')
-          }
-        }
-        .width('100%')
-        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-        .backgroundColor(this.syncing ? '#1F7C5CFF' : '#24FF4D4F')
-        .border({ width: 0.6, color: this.syncing ? Theme.inkAlpha(0.4) : '#4DFF4D4F' })
-        .borderRadius(12)
-        .margin({ left: 14, right: 14, bottom: 8 })
+          .width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 }).borderRadius(12)
+          .backgroundColor(this.syncing ? Theme.accentAlpha(0.12) : (this.bannerTone() === 'partial' ? Theme.alphaOf(Theme.GOLD, 0.14) : Theme.alphaOf(Theme.DANGER, 0.14)))
+          .border({ width: 0.6, color: this.syncing ? Theme.inkAlpha(0.4) : (this.bannerTone() === 'partial' ? Theme.alphaOf(Theme.GOLD, 0.4) : Theme.alphaOf(Theme.DANGER, 0.3)) })
+        }.width('100%').padding({ left: 14, right: 14, bottom: 8 })
       } else {
-        // 正常状态收敛为极简轻透单行摘要
-        Row({ space: 6 }) {
-          Text('✦')
-            .fontSize(10)
-            .fontColor(Theme.ACCENT_INK)
-          Text(this.diagnosticSummary())
-            .fontSize(11)
-            .fontColor(Theme.TEXT_DIM)
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, bottom: 6 })
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text('✦').fontSize(10).fontColor(Theme.ACCENT_INK)
+            Text(this.diagnosticSummary()).fontSize(11).fontColor(Theme.TEXT_DIM)
+              .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%').alignItems(VerticalAlign.Top)
+          if (this.diagnosticDetail().length > 0) {
+            Text(this.diagnosticDetail()).fontSize(10).fontColor(Theme.TEXT_FAINT)
+              .width('100%').padding({ left: 16 }).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.width('100%').padding({ left: 16, right: 16, bottom: 6 })
       }
     }
+  }
+
+  @Builder
+  EmptyNotice(title: string, sub: string, retry: boolean) {
+    Column({ space: 10 }) {
+      Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
+      Text(sub).fontSize(12).fontColor(Theme.TEXT_DIM).textAlign(TextAlign.Center).padding({ left: 24, right: 24 })
+      if (retry) {
+        Text('重新加载').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 }).backgroundColor(Theme.accentAlpha(0.18))
+          .border({ width: 0.6, color: Theme.inkAlpha(0.38) }).borderRadius(14)
+          .onClick(() => { this.loadError = false; this.loading = true; this.load(); })
+      }
+    }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
   }
 
   /** 双列画报级缺片卡片 */
@@ -477,7 +703,7 @@ struct RadarPage {
           .constraintSize({ minHeight: 32 })
 
         Row({ space: 4 }) {
-          if (it.actor_name.length > 0 && this.actorId === 0) {
+          if (it.actor_name.length > 0 && this.selectedKey.length === 0) {
             Text(it.actor_name)
               .fontSize(9.5)
               .fontColor(Theme.TEXT_FAINT)
@@ -507,6 +733,8 @@ struct RadarPage {
               .fontWeight(FontWeight.Medium)
               .fontColor(Theme.ON_ACCENT)
               .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
               .padding({ top: 5, bottom: 5 })
               .backgroundColor(Theme.ACCENT)
@@ -518,6 +746,8 @@ struct RadarPage {
               .fontWeight(FontWeight.Medium)
               .fontColor(it.state === 'wanted' ? Theme.ON_ACCENT : Theme.TEXT)
               .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
               .padding({ top: 5, bottom: 5 })
               .backgroundColor(it.state === 'wanted' ? Theme.ACCENT : '#22FFFFFF')
@@ -527,14 +757,16 @@ struct RadarPage {
           Text('复制')
             .fontSize(10)
             .fontColor(Theme.TEXT_DIM)
-            .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+            .maxLines(1)
+            .padding({ left: 7, right: 7, top: 5, bottom: 5 })
             .backgroundColor('#18FFFFFF')
             .borderRadius(8)
             .onClick(() => { this.copyNumber(it.number); })
           Text('✕')
             .fontSize(10)
             .fontColor(Theme.TEXT_FAINT)
-            .padding({ left: 7, right: 7, top: 5, bottom: 5 })
+            .maxLines(1)
+            .padding({ left: 6, right: 6, top: 5, bottom: 5 })
             .backgroundColor('#12FFFFFF')
             .borderRadius(8)
             .onClick(() => { this.setState(it.number, 'ignored'); })
@@ -558,142 +790,105 @@ struct RadarPage {
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
-        // 顶栏
-        Row({ space: 10 }) {
-          GlassBack({ scrim: true })
-          PageTitle({ text: '发售雷达', fs: 18 })
-          Blank()
-          if (!this.syncing) {
-            Text('全量')
-              .fontSize(11)
-              .fontColor(Theme.TEXT_DIM)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-              .backgroundColor('#18FFFFFF')
-              .border({ width: 0.6, color: '#24FFFFFF' })
-              .borderRadius(14)
-              .onClick(() => {
-                this.triggerSync('full');
-              })
+        // 顶栏（窄屏与大字号自动换行，按范围适配按钮文案与校验）
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+          Row({ space: 8 }) {
+            GlassBack({ scrim: true })
+            PageTitle({ text: '发售雷达', fs: 18 })
+          }.alignItems(VerticalAlign.Center).margin({ top: 2, bottom: 2 })
+
+          if (!this.unauthenticated && !this.loadError && this.follows.length > 0) {
+            Row({ space: 6 }) {
+              if (!this.syncing && !this.isUnlinkedSelected()) {
+                Text('全量').fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1)
+                  .padding({ left: 9, right: 9, top: 6, bottom: 6 }).backgroundColor(Theme.STROKE)
+                  .border({ width: 0.6, color: Theme.STROKE_HI }).borderRadius(14)
+                  .onClick(() => { this.triggerSync('full'); })
+              }
+              Row({ space: 5 }) {
+                if (this.syncing) { LoadingProgress().width(13).height(13).color(Theme.ACCENT_INK) }
+                Text(this.syncing ? '检查中…' : (this.isUnlinkedSelected() ? '不可单查' : (this.selectedKey.length > 0 ? '更新当前' : '更新全部')))
+                  .fontSize(11.5).fontWeight(FontWeight.Medium).maxLines(1)
+                  .fontColor(this.isUnlinkedSelected() && !this.syncing ? Theme.TEXT_FAINT : Theme.ACCENT_INK)
+              }
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 }).borderRadius(14)
+              .backgroundColor(this.isUnlinkedSelected() && !this.syncing ? Theme.STROKE : Theme.accentAlpha(0.18))
+              .border({ width: 0.6, color: this.isUnlinkedSelected() && !this.syncing ? Theme.STROKE : Theme.inkAlpha(0.38) })
+              .onClick(() => { this.triggerSync('incremental'); })
+            }.alignItems(VerticalAlign.Center).margin({ top: 2, bottom: 2 })
           }
-          Row({ space: 5 }) {
-            if (this.syncing) {
-              LoadingProgress().width(13).height(13).color(Theme.ACCENT_INK)
-            }
-            Text(this.syncing ? '同步中…' : '增量更新')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Theme.ACCENT_INK)
-          }
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundColor(Theme.accentAlpha(0.18))
-          .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
-          .borderRadius(14)
-          .onClick(() => {
-            this.triggerSync('incremental');
-          })
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: this.topInset + 8, bottom: 8 })
-        .alignItems(VerticalAlign.Center)
+        }.width('100%').padding({ left: 14, right: 14, top: this.topInset + 8, bottom: 6 })
 
         // 关注演员进度卡横滑带
-        if (this.follows.length > 0) {
+        if (!this.unauthenticated && !this.loadError && this.follows.length > 0) {
           Scroll() {
             Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text('全部追更')
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.actorId === 0 ? Theme.ON_ACCENT : Theme.TEXT)
-                Text(`${this.follows.length} 位演员`)
-                  .fontSize(9.5)
-                  .fontColor(this.actorId === 0 ? Theme.ON_ACCENT : Theme.TEXT_FAINT)
+                Text('全部追更').fontSize(11.5).fontWeight(FontWeight.Medium).maxLines(1)
+                  .fontColor(this.selectedKey.length === 0 ? Theme.ON_ACCENT : Theme.TEXT)
+                Text(`${this.follows.length} 位已关注`).fontSize(9.5).maxLines(1)
+                  .fontColor(this.selectedKey.length === 0 ? Theme.ON_ACCENT : Theme.TEXT_FAINT)
               }
-              .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-              .backgroundColor(this.actorId === 0 ? Theme.ACCENT : Theme.CARD)
-              .border({ width: 0.6, color: this.actorId === 0 ? Theme.ACCENT : '#1CFFFFFF' })
-              .borderRadius(12)
-              .alignItems(HorizontalAlign.Start)
-              .onClick(() => {
-                this.actorId = 0;
-                this.load();
-              })
+              .padding({ left: 12, right: 12, top: 7, bottom: 7 }).borderRadius(12).alignItems(HorizontalAlign.Start)
+              .backgroundColor(this.selectedKey.length === 0 ? Theme.ACCENT : Theme.CARD)
+              .border({ width: 0.6, color: this.selectedKey.length === 0 ? Theme.ACCENT : Theme.STROKE })
+              .onClick(() => { this.previewItem = undefined; this.selectedKey = ''; this.actorId = 0; this.load(); })
 
-              ForEach(this.follows, (f: RadarFollow) => {
-                Column({ space: 4 }) {
+              ForEach(this.follows, (f: RadarFollow, idx: number) => {
+                Column({ space: 3 }) {
                   Row({ space: 5 }) {
-                    if (f.last_status === 'error') {
-                      Text('!').fontSize(10).fontWeight(FontWeight.Bold).fontColor('#FF7875')
+                    if (this.followKind(f) === 'error' || this.followKind(f) === 'partial') {
+                      Text('!').fontSize(10).fontWeight(FontWeight.Bold)
+                        .fontColor(this.followKind(f) === 'partial' ? Theme.GOLD : Theme.DANGER)
                     }
-                    Text(f.actor_name.length > 0 ? f.actor_name : `#${f.actor_id}`)
-                      .fontSize(11.5)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.actorId === f.actor_id ? Theme.ON_ACCENT : Theme.TEXT)
-                    Text(`${f.owned_count}/${f.total_count}`)
-                      .fontSize(10)
-                      .fontColor(this.actorId === f.actor_id ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+                    Text(this.followName(f)).fontSize(11.5).fontWeight(FontWeight.Medium)
+                      .fontColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ON_ACCENT : Theme.TEXT)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 112 })
+                    Text(`${Math.max(0, f.owned_count)}/${Math.max(0, f.total_count)}`).fontSize(10)
+                      .fontColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ON_ACCENT : Theme.ACCENT_INK)
                       .fontFeature('"tnum" 1')
                   }
-                  // 迷你收集进度细条
+                  Text(this.followCardSub(f)).fontSize(9.5).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 164 })
+                    .fontColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ON_ACCENT
+                      : (this.followKind(f) === 'error' ? Theme.TEXT : (this.followKind(f) === 'partial' ? Theme.GOLD : Theme.TEXT_FAINT)))
                   Stack({ alignContent: Alignment.Start }) {
-                    Column()
-                      .width(86)
-                      .height(3)
-                      .borderRadius(2)
-                      .backgroundColor(this.actorId === f.actor_id ? '#40FFFFFF' : '#24FFFFFF')
-                    Column()
-                      .width(`${this.progressPct(f)}%`)
-                      .height(3)
-                      .borderRadius(2)
-                      .backgroundColor(this.actorId === f.actor_id ? '#FFFFFF' : Theme.ACCENT)
-                  }
-                  .width(86)
-                  .height(3)
+                    Column().width(86).height(3).borderRadius(2)
+                      .backgroundColor(this.selectedKey === this.followKeyAt(idx) ? '#40FFFFFF' : Theme.STROKE_HI)
+                    Column().width(`${this.progressPct(f)}%`).height(3).borderRadius(2)
+                      .backgroundColor(this.selectedKey === this.followKeyAt(idx) ? '#FFFFFF' : Theme.ACCENT)
+                  }.width(86).height(3)
                 }
-                .padding({ left: 11, right: 11, top: 7, bottom: 7 })
-                .backgroundColor(this.actorId === f.actor_id ? Theme.ACCENT : Theme.CARD)
-                .border({ width: 0.6, color: this.actorId === f.actor_id ? Theme.ACCENT : '#1CFFFFFF' })
-                .borderRadius(12)
-                .alignItems(HorizontalAlign.Start)
+                .padding({ left: 11, right: 11, top: 7, bottom: 7 }).borderRadius(12).alignItems(HorizontalAlign.Start)
+                .backgroundColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ACCENT : Theme.CARD)
+                .border({ width: 0.6, color: this.selectedKey === this.followKeyAt(idx) ? Theme.ACCENT : Theme.STROKE })
                 .onClick(() => {
-                  this.actorId = f.actor_id;
+                  this.previewItem = undefined;
+                  this.selectedKey = this.followKeyAt(idx);
+                  this.actorId = this.isValidActorId(f.actor_id) ? Math.floor(f.actor_id) : 0;
                   this.load();
                 })
-              }, (f: RadarFollow) => `rf-${f.actor_id}-${this.actorId}-${f.owned_count}-${f.total_count}-${f.last_status || ''}`)
-            }
-            .padding({ left: 14, right: 14, bottom: 8 })
-          }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
-          .width('100%')
+              }, (f: RadarFollow, idx: number) => `${this.followKeyAt(idx)}|${this.selectedKey === this.followKeyAt(idx) ? 1 : 0}|${f.owned_count}|${f.total_count}|${f.last_status || ''}|${f.last_fetched || 0}|${f.last_added || 0}|${f.last_attempt || ''}|${f.last_sync || ''}`)
+            }.padding({ left: 14, right: 14, bottom: 8 })
+          }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
         }
 
-        // 实时状态 / 诊断条
-        this.StatusBanner()
-
-        // 分桶筛选胶囊行（带精确数量）
-        Scroll() {
-          Row({ space: 7 }) {
-            ForEach(RADAR_TABS, (t: TabOpt) => {
-              Text(this.tabCountOf(t.k) > 0 ? `${t.l} ${this.tabCountOf(t.k)}` : t.l)
-                .fontSize(11.5)
-                .fontWeight(this.tab === t.k ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.tab === t.k ? Theme.ACCENT_INK : Theme.TEXT_DIM)
-                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                .backgroundColor(this.tab === t.k ? Theme.accentAlpha(0.18) : '#14FFFFFF')
-                .border({ width: 0.6, color: this.tab === t.k ? Theme.inkAlpha(0.4) : '#18FFFFFF' })
-                .borderRadius(13)
-                .onClick(() => {
-                  this.tab = t.k;
-                  this.load();
-                })
-            }, (t: TabOpt) => `rtab-${t.k}-${this.tab}-${this.tabCountOf(t.k)}`)
-          }
-          .padding({ left: 14, right: 14, bottom: 10 })
+        if (!this.unauthenticated && !this.loadError) {
+          this.StatusBanner()
+          Scroll() {
+            Row({ space: 7 }) {
+              ForEach(RADAR_TABS, (t: TabOpt) => {
+                Text(this.tabCountOf(t.k) > 0 ? `${t.l} ${this.tabCountOf(t.k)}` : t.l)
+                  .fontSize(11.5).fontWeight(this.tab === t.k ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.tab === t.k ? Theme.ACCENT_INK : Theme.TEXT_DIM).maxLines(1)
+                  .padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(13)
+                  .backgroundColor(this.tab === t.k ? Theme.accentAlpha(0.18) : Theme.STROKE)
+                  .border({ width: 0.6, color: this.tab === t.k ? Theme.inkAlpha(0.4) : Theme.STROKE })
+                  .onClick(() => { this.previewItem = undefined; this.tab = t.k; this.load(); })
+              }, (t: TabOpt) => `rtab-${t.k}-${this.tab}-${this.tabCountOf(t.k)}-${this.selectedKey}`)
+            }.padding({ left: 14, right: 14, bottom: 10 })
+          }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
 
         if (this.loading) {
           Column() {
@@ -702,55 +897,44 @@ struct RadarPage {
           .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
+        } else if (this.unauthenticated) {
+          this.EmptyNotice('请先登录账号', '登录后可查看个人关注与更新状态', false)
+        } else if (this.loadError) {
+          this.EmptyNotice('服务暂不可用', '暂时无法获取追更列表，请稍后重试', true)
         } else if (this.follows.length === 0) {
-          Column({ space: 10 }) {
-            Text('还没有开启追更的演员')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Theme.TEXT)
-            Text('进入任意演员详情页点「+ 追更雷达」，即可自动扫描全履历新作与历史缺片')
-              .fontSize(12)
-              .fontColor(Theme.TEXT_DIM)
-              .textAlign(TextAlign.Center)
-              .padding({ left: 32, right: 32 })
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .justifyContent(FlexAlign.Center)
+          this.EmptyNotice('还没有开启追更的演员', '进入任意演员详情页点「+ 追更雷达」，保存关注后可定时检查或手动更新', false)
         } else {
           Scroll() {
             Column({ space: 10 }) {
-              if (this.items.length === 0) {
-                Text(this.syncing
-                  ? '正在多页扫描履历并与本地片库比对，请稍候…'
-                  : (this.hasAnyError()
-                    ? '未能拉取到作品列表（详见上方红色原因提示）'
-                    : '当前筛选下暂无缺片（已全部入库或归入下方合集过滤）'))
+              if (this.filterItems(this.items).length === 0) {
+                Text(this.emptyItemsHint())
                   .fontSize(12)
                   .fontColor(Theme.TEXT_FAINT)
                   .width('100%')
                   .textAlign(TextAlign.Center)
-                  .padding({ top: 40, bottom: 24 })
+                  .padding({ left: 16, right: 16, top: 40, bottom: 24 })
               } else {
                 Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-                  ForEach(this.items, (it: RadarItem) => {
+                  ForEach(this.filterItems(this.items), (it: RadarItem) => {
                     this.GalleryCard(it, false)
-                  }, (it: RadarItem) => `ri-${it.number}-${it.state}`)
+                  }, (it: RadarItem) => `ri-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}`)
                 }
                 .width('100%')
               }
 
               // 折叠区：已过滤的合集 / VR 噪音条目
-              if (this.noiseCount > 0) {
+              if (this.visibleNoiseCount() > 0) {
                 Column({ space: 10 }) {
                   Row() {
-                    Text(`已自动过滤 ${this.noiseCount} 部合集 / VR（${this.showNoise ? '收起' : '展开核查'}）`)
+                    Text(`已自动过滤 ${this.visibleNoiseCount()} 部合集 / VR（${this.showNoise ? '收起' : '展开核查'}）`)
                       .fontSize(11.5)
                       .fontColor(Theme.TEXT_DIM)
-                    Blank()
+                      .layoutWeight(1)
+                      .maxLines(2)
                     Text(this.showNoise ? '▴' : '▾')
                       .fontSize(12)
                       .fontColor(Theme.TEXT_FAINT)
+                      .margin({ left: 6 })
                   }
                   .width('100%')
                   .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -762,9 +946,9 @@ struct RadarPage {
 
                   if (this.showNoise) {
                     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-                      ForEach(this.noiseItems, (it: RadarItem) => {
+                      ForEach(this.filterItems(this.noiseItems), (it: RadarItem) => {
                         this.GalleryCard(it, true)
-                      }, (it: RadarItem) => `rn-${it.number}-${it.state}`)
+                      }, (it: RadarItem) => `rn-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}`)
                     }
                     .width('100%')
                   }

@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import random
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -2113,6 +2114,7 @@ class SearchAndCurateService:
         actor_name: str,
         *,
         persist: bool = True,
+        local_only: bool = False,
         transport: Any | None = None,
     ) -> dict[str, Any]:
         """Discover former/alternate stage names from local actors table, built-in rename map & AVWIKI."""
@@ -2151,6 +2153,8 @@ class SearchAndCurateService:
                     for name in names:
                         _add(str(name or ""))
 
+        if local_only:
+            return {"ok": True, "actor_name": nm, "aliases": aliases, "avwiki_hit": False}
         # 3. Online AVWIKI lookup (graceful offline fallback via ProxyRouter)
         avwiki_hit = False
         try:
@@ -2191,31 +2195,80 @@ class SearchAndCurateService:
         except Exception:
             pass
 
-        # Persist merged aliases into catalog actors table if actor exists
         if persist and aliases:
-            now = utc_now_iso()
-            with self.db.catalog_db() as cconn:
-                arow = cconn.execute(
-                    "SELECT id, aliases_json FROM actors WHERE lower(canonical_name) = lower(?)",
-                    (nm,),
-                ).fetchone()
-                if arow:
-                    cur = []
-                    try:
-                        cur = json.loads(arow["aliases_json"] or "[]")
-                    except Exception:
-                        cur = []
-                    merged = list(dict.fromkeys([str(x) for x in cur if str(x).strip()] + aliases))
-                    cconn.execute(
-                        "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                        (json.dumps(merged, ensure_ascii=False), now, int(arow["id"])),
-                    )
+            self._persist_actor_aliases(nm, aliases)
         return {
             "ok": True,
             "actor_name": nm,
             "aliases": aliases,
             "avwiki_hit": avwiki_hit,
         }
+
+    def _persist_actor_aliases(self, nm: str, aliases: list[str]) -> None:
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            arow = cconn.execute(
+                "SELECT id, aliases_json FROM actors WHERE lower(canonical_name) = lower(?)",
+                (nm,),
+            ).fetchone()
+            if arow:
+                cur = []
+                try:
+                    cur = json.loads(arow["aliases_json"] or "[]")
+                except Exception:
+                    cur = []
+                merged = list(dict.fromkeys([str(x) for x in cur if str(x).strip()] + aliases))
+                cconn.execute(
+                    "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(merged, ensure_ascii=False), now, int(arow["id"])),
+                )
+
+    def refresh_subscription_aliases(self, subscription: dict[str, Any]) -> None:
+        """Optional follow-up. Never turn an old lookup into a fresh subscription."""
+        if subscription.get("kind") != "actor":
+            return
+        uid = int(subscription["user_id"])
+        name = subscription["target_value"]
+        try:
+            with self.db.user_db() as conn:
+                if not self._still_followed(conn, subscription, uid):
+                    return
+                if not conn.execute("SELECT 1 FROM users WHERE id=? AND NOT is_disabled", (uid,)).fetchone():
+                    return
+            result = self.lookup_avwiki_aliases(name, persist=False)
+            aliases = list(result.get("aliases") or [])
+            if not aliases:
+                return
+            with self.db.user_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT s.aliases_json FROM radar_subscriptions s JOIN users u ON u.id=s.user_id "
+                    "WHERE s.user_id=? AND s.id=? AND s.kind='actor' AND s.target_value=? "
+                    "AND s.updated_at=? AND NOT u.is_disabled",
+                    (uid, subscription["id"], name, subscription["updated_at"]),
+                ).fetchone()
+                if not row:
+                    return
+                merged = list(dict.fromkeys([*json.loads(row[0] or "[]"), *aliases]))
+                conn.execute(
+                    "UPDATE radar_subscriptions SET aliases_json=? WHERE id=? AND user_id=?",
+                    (json.dumps(merged, ensure_ascii=False), subscription["id"], uid),
+                )
+            self._persist_actor_aliases(name, aliases)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            # The saved rule, local names and check history remain usable offline.
+            return
+
+    @staticmethod
+    def radar_actor_progress(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
+        """Reader for both the legacy actor feed and the subscription list."""
+        return [dict(r) for r in conn.execute(
+            "SELECT f.*,coalesce(c.last_attempt,'') AS last_attempt,"
+            "coalesce(c.last_added,0) AS last_added,coalesce(c.last_sources,'') AS last_sources "
+            "FROM radar_follows f LEFT JOIN radar_checks c "
+            "ON c.user_id=f.user_id AND c.kind='actor' AND c.target_value=f.actor_key "
+            "WHERE f.user_id=? ORDER BY f.created_at DESC", (user_id,),
+        )]
 
     def list_radar_subscriptions(self, *, user_id: int = 1) -> dict[str, Any]:
         """List all 5D follow subscriptions (actor/keyword/studio/director/series) + legacy actor follows."""
@@ -2241,13 +2294,7 @@ class SearchAndCurateService:
                 "AND u.role='admin' AND NOT u.is_disabled ORDER BY p.updated_at DESC", (user_id,)
             )]
             sub_actors = {str(r["target_value"]).lower() for r in rows if r["kind"] == "actor"}
-            legacy_follows = [
-                dict(r)
-                for r in uconn.execute(
-                    "SELECT * FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
-                    (user_id,),
-                ).fetchall()
-            ]
+            legacy_follows = self.radar_actor_progress(uconn, user_id)
         out: list[dict[str, Any]] = []
         for r in rows:
             r["exclude_keywords"] = json.loads(r.pop("exclude_keywords_json", "[]") or "[]")
@@ -2286,7 +2333,8 @@ class SearchAndCurateService:
                     "created_at": str(lf.get("created_at") or ""),
                     "updated_at": str(lf.get("created_at") or ""),
                     "legacy_follow": True,
-                    **{key:lf[key] for key in ("last_sync","last_status","last_error","last_fetched")},
+                    **{key: lf[key] for key in ("last_sync", "last_status", "last_error", "last_fetched",
+                                                "last_attempt", "last_added", "last_sources")},
                 })
         return {
             "ok": True,
@@ -2305,6 +2353,7 @@ class SearchAndCurateService:
         noise_preset_enabled: bool = True,
         exclude_keywords: list[str] | None = None,
         fetch_avwiki: bool = True,
+        defer_aliases: bool = False,
         baseline_date: str = "",
         user_id: int = 1,
     ) -> dict[str, Any]:
@@ -2323,13 +2372,27 @@ class SearchAndCurateService:
         aliases: list[str] = []
         if k == "actor" and fetch_avwiki:
             try:
-                av = self.lookup_avwiki_aliases(tv, persist=True)
+                av = (self.lookup_avwiki_aliases(tv, persist=False, local_only=True)
+                      if defer_aliases else self.lookup_avwiki_aliases(tv, persist=True))
                 aliases = list(av.get("aliases") or [])
             except Exception:
                 aliases = []
 
-        now = utc_now_iso()
+        # A later edit or opt-out in this same second must supersede the pending lookup.
+        now = (dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+               if k == "actor" else utc_now_iso())
         with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
+            if k == "actor" and fetch_avwiki:
+                old = uconn.execute("SELECT aliases_json FROM radar_subscriptions "
+                                    "WHERE user_id=? AND kind='actor' AND target_value=?", (user_id, tv)).fetchone()
+                if old:
+                    try:
+                        previous = json.loads(old[0] or "[]")
+                        if isinstance(previous, list):
+                            aliases = list(dict.fromkeys([*(a for a in previous if isinstance(a, str)), *aliases]))
+                    except ValueError:
+                        pass
             uconn.execute(
                 "INSERT INTO radar_subscriptions "
                 "(user_id, kind, target_value, mode, noise_preset_enabled, exclude_keywords_json, aliases_json, baseline_date, created_at, updated_at) "

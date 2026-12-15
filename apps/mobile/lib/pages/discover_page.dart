@@ -82,6 +82,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
   List<PoolChannelInfo> _poolChannels = const [];
   List<Map<String, dynamic>> _poolItems = const [];
   List<Map<String, dynamic>> _radarFollows = const [];
+  bool _radarLoaded = false, _radarUnavailable = false;
+  int _radarLimit = 3;
 
   @override
   void initState() {
@@ -106,6 +108,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
       _poolOffset = _poolTotal = 0;
       _poolQuery = _poolChannel = _poolState = '';
       _poolItems = _poolTools = _radarFollows = const [];
+      _radarLoaded = _radarUnavailable = false;
+      _radarLimit = 3;
       _poolChannels = const [];
       _selectedPoolIds.clear();
       _resetSearch();
@@ -127,6 +131,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   @override
   void dispose() {
     _facetSeq++;
+    _poolSerial++;
     _poolSearch.dispose();
     _searchCtrl.dispose();
     super.dispose();
@@ -363,10 +368,67 @@ class _DiscoverPageState extends State<DiscoverPage> {
     });
   }
 
+  Map<String, dynamic>? _parseRadarItem(dynamic raw, {bool legacy = false}) {
+    if (raw is String) {
+      final val = raw.trim();
+      return val.isEmpty ? null : {'kind': 'actor', 'target_value': val};
+    }
+    if (raw is! Map) return null;
+    final val = ['target_value', 'actor_key', 'name']
+        .map((k) => '${raw[k] ?? ''}'.trim())
+        .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+    if (val.isEmpty) return null;
+    final rk = '${raw['kind'] ?? ''}'.trim().toLowerCase();
+    return {
+      'id': int.tryParse('${raw['id']}') ?? 0,
+      'kind': rk.isNotEmpty ? rk : (legacy ? 'actor' : ''),
+      'target_value': val,
+      'mode': '${raw['mode'] ?? ''}'.trim().toLowerCase(),
+      'last_status': '${raw['last_status'] ?? ''}'.trim().toLowerCase(),
+      'last_fetched': int.tryParse('${raw['last_fetched']}') ?? 0,
+      'last_added': int.tryParse('${raw['last_added']}') ?? 0,
+      'last_attempt': raw['last_attempt'],
+      'last_sync': raw['last_sync'],
+    };
+  }
+
+  Future<({List<Map<String, dynamic>> items, bool unavailable})> _fetchRadarFollows(AveraAppState app) async {
+    const fail = (items: <Map<String, dynamic>>[], unavailable: true);
+    try {
+      final raw = (await app.api.getJson('/api/v1/radar/subscriptions'))['items'];
+      return raw is List ? (items: raw.map((x) => _parseRadarItem(x)).whereType<Map<String, dynamic>>().toList(), unavailable: false) : fail;
+    } on ApiException catch (e) {
+      if (e.statusCode != 404 && e.statusCode != 405 && e.statusCode != 501) return fail;
+      try {
+        final legacyRes = await app.api.getJson('/api/v1/radar');
+        final raw = legacyRes['follows'];
+        return raw is List
+            ? (items: raw.map((x) => _parseRadarItem(x, legacy: true)).whereType<Map<String, dynamic>>().toList(), unavailable: false)
+            : fail;
+      } catch (_) {
+        return fail;
+      }
+    } catch (_) {
+      return fail;
+    }
+  }
+
+  void _applyRadarState(({List<Map<String, dynamic>> items, bool unavailable}) radarRes) {
+    _radarFollows = radarRes.items;
+    _radarLoaded = true;
+    _radarUnavailable = radarRes.unavailable;
+    if (_radarFollows.length <= 3) _radarLimit = 3;
+  }
+
   Future<void> _loadPoolAndRadar() async {
     final app = AveraAppScope.of(context);
     final serial = ++_poolSerial;
     final owner = _scopeKey(app);
+    if (!app.isLoggedIn || !app.api.hasAuth) {
+      if (mounted) setState(() { _radarFollows = const []; _radarLoaded = _radarUnavailable = false; _radarLimit = 3; });
+      return;
+    }
+    final radarFuture = _fetchRadarFollows(app);
     try {
       final results = await Future.wait([
         app.api.listPoolChannels().catchError((_) => <PoolChannelInfo>[]),
@@ -377,16 +439,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
           'offset': '$_poolOffset',
           if (_poolQuery.isNotEmpty) 'search': _poolQuery,
         }),
-        app.api.getJson('/api/v1/radar').catchError((_) => <String, dynamic>{}),
+        radarFuture,
         app.api.getJson('/api/v1/pool/tools').catchError((_) => <String, dynamic>{}),
       ]);
-      if (!mounted || serial != _poolSerial || owner != _scopeKey(app)) return;
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (serial != _poolSerial || owner != _scopeKey(curApp) || !curApp.isLoggedIn) return;
       final channels = results[0] as List<PoolChannelInfo>;
       final poolRes = results[1] as Map<String, dynamic>;
-      final radarRes = results[2] as Map<String, dynamic>;
-      final items = ((poolRes['items'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .toList();
+      final radarRes = results[2] as ({List<Map<String, dynamic>> items, bool unavailable});
+      final items = ((poolRes['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
       final total = (poolRes['total'] as num?)?.toInt() ?? items.length;
       if (_poolOffset > 0 && items.isEmpty && total <= _poolOffset) {
         _poolOffset = total > 0 ? ((total - 1) ~/ 36) * 36 : 0;
@@ -401,13 +463,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _poolTotal = total;
         _poolTools = ((tools['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
         _selectedPoolIds.removeWhere((id) => !validIds.contains(id));
-        _radarFollows = ((radarRes['follows'] as List?) ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .toList();
+        _applyRadarState(radarRes);
       });
     } catch (_) {
-      if (mounted && owner == _scopeKey(app) && serial == _poolSerial) {
-        _poolNote('订阅池暂时加载失败，保留上一次结果');
+      final radarRes = await radarFuture;
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (owner == _scopeKey(curApp) && serial == _poolSerial && curApp.isLoggedIn) {
+        setState(() => _applyRadarState(radarRes));
+        if (_seg == 5) _poolNote('订阅池暂时加载失败，保留上一次结果');
       }
     }
   }
@@ -1675,19 +1739,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
           ),
         ],
         const SizedBox(height: 12),
-        if (_radarFollows.isNotEmpty) ...[
-          SectionHead(
-            title: '追更雷达关注',
-            count: '${_radarFollows.length} 位',
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: _radarFollows
-                .map((r) => GlassCapsule(label: '${r['actor_key'] ?? ''}', fontSize: 11))
-                .toList(),
-          ),
+        if (app.isLoggedIn && (_radarLoaded || _radarUnavailable)) ...[
+          _buildRadarFollowsSection(pal),
           const SizedBox(height: 14),
         ],
         SectionHead(
@@ -1724,6 +1777,109 @@ class _DiscoverPageState extends State<DiscoverPage> {
           for (final item in _poolItems) _buildPoolItemCard(pal, item),
       ],
     );
+  }
+
+  String _fmtRadarTime(dynamic raw) {
+    final dt = raw is num && raw > 0
+        ? DateTime.fromMillisecondsSinceEpoch(raw > 1e11 ? raw.toInt() : (raw * 1000).round())
+        : (raw is String && raw.trim().isNotEmpty ? DateTime.tryParse(raw.trim())?.toLocal() : null);
+    if (dt == null) return '';
+    String p(int n) => n.toString().padLeft(2, '0');
+    final md = '${p(dt.month)}-${p(dt.day)} ${p(dt.hour)}:${p(dt.minute)}';
+    return dt.year == DateTime.now().year ? md : '${dt.year}-$md';
+  }
+
+  Widget _buildRadarFollowsSection(AveraPalette pal) {
+    const kinds = {'actor': '演员', 'keyword': '关键词', 'series': '系列', 'studio': '片商', 'creator': '创作者', 'director': '导演', 'anime': '动画'};
+    final total = _radarFollows.length;
+    final canFold = !_radarUnavailable && total > 3;
+    final visible = _radarFollows.take(_radarLimit);
+    final hidden = total - visible.length;
+    Widget badge(String text, Color color) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(color: pal.cardHi, borderRadius: BorderRadius.circular(6)),
+          child: Text(text, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: color)),
+        );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      SectionHead(
+        title: '追更关注',
+        count: _radarUnavailable ? '' : '$total 项',
+        trailing: _radarUnavailable
+            ? GlassCapsule(label: '刷新', fontSize: 11, padH: 9, padV: 4, onTap: _loadPoolAndRadar)
+            : canFold
+                ? GlassCapsule(label: _radarLimit > 3 ? '收起' : '展开', fontSize: 11, padH: 9, padV: 4,
+                    onTap: () => setState(() => _radarLimit = _radarLimit > 3 ? 3 : 15))
+                : null,
+      ),
+      const SizedBox(height: 6),
+      if (_radarUnavailable)
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(color: pal.card, borderRadius: BorderRadius.circular(12), border: Border.all(color: AveraTokens.stroke)),
+          child: const Text('已关注暂不可用，请稍后刷新', style: TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+        )
+      else if (total == 0)
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 4),
+          child: Text('暂未保存追更关注', style: TextStyle(fontSize: 12, color: AveraTokens.textFaint)),
+        )
+      else ...[
+        ...visible.map((item) {
+          final k = '${item['kind'] ?? ''}';
+          final kind = kinds[k] ?? (k.isEmpty ? '' : '关注');
+          final mode = switch ('${item['mode'] ?? ''}') { 'new_only' => '仅追新', 'full_backfill' => '含往期', _ => '' };
+          final status = '${item['last_status'] ?? ''}';
+          final fetched = (item['last_fetched'] as num?)?.toInt() ?? 0;
+          final added = (item['last_added'] as num?)?.toInt() ?? 0;
+          final attempt = _fmtRadarTime(item['last_attempt']);
+          final sync = _fmtRadarTime(item['last_sync']);
+          final counts = fetched > 0 ? '拉取 $fetched 条，新增 $added 条' : '新增 $added 条';
+          final (resultText, resultColor) = switch (status) {
+            'never' => ('未检查 · 可定时或手动更新', AveraTokens.textFaint),
+            'ok' => (fetched <= 0 && added <= 0 ? '上次完成 · 0 条' : '上次完成 · $counts', AveraTokens.textDim),
+            'error' when fetched > 0 || added > 0 => ('上次部分结果 · $counts', pal.ink),
+            'error' => ('上次检查失败', AveraTokens.danger),
+            _ => ('', AveraTokens.textDim),
+          };
+          final timeText = [
+            if (status != 'never' && attempt.isNotEmpty && (status == 'error' || sync.isEmpty || attempt != sync)) '最近尝试 $attempt',
+            if (status != 'never' && sync.isNotEmpty) '上次完整成功 $sync',
+          ].join(' · ');
+          return Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(color: pal.card, borderRadius: BorderRadius.circular(12), border: Border.all(color: AveraTokens.stroke, width: 0.75)),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Wrap(spacing: 6, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                if (kind.isNotEmpty) badge(kind, pal.ink),
+                Text('${item['target_value'] ?? ''}', maxLines: 2, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
+                if (mode.isNotEmpty) badge(mode, AveraTokens.textDim),
+              ]),
+              if (resultText.isNotEmpty) Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(resultText, style: TextStyle(fontSize: 11.5, color: resultColor, fontFeatures: const [FontFeature.tabularFigures()])),
+              ),
+              if (timeText.isNotEmpty) Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(timeText, style: const TextStyle(fontSize: 10.5, color: AveraTokens.textFaint, fontFeatures: [FontFeature.tabularFigures()])),
+              ),
+            ]),
+          );
+        }),
+        if (hidden > 0)
+          GestureDetector(
+            onTap: () => setState(() => _radarLimit += 12),
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Text('再看 ${hidden > 12 ? 12 : hidden} 项关注', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: pal.ink)),
+            ),
+          ),
+      ],
+    ]);
   }
 
   Widget _buildPoolItemCard(AveraPalette pal, Map<String, dynamic> item) {

@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -1037,22 +1037,28 @@ def build_m3_router() -> APIRouter:
     @router.post("/radar/subscriptions")
     async def upsert_5d_radar_subscription(
         request: Request,
+        background: BackgroundTasks,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         body = await request.json()
         try:
-            return await asyncio.to_thread(
+            fetch_aliases = bool((body or {}).get("fetch_avwiki", True))
+            result = await asyncio.to_thread(
                 ctx.search_curate.upsert_radar_subscription,
                 kind=str((body or {}).get("kind") or "actor"),
                 target_value=str((body or {}).get("target_value") or ""),
                 mode=str((body or {}).get("mode") or "new_only"),
                 noise_preset_enabled=bool((body or {}).get("noise_preset_enabled", True)),
                 exclude_keywords=list((body or {}).get("exclude_keywords") or []),
-                fetch_avwiki=bool((body or {}).get("fetch_avwiki", True)),
+                fetch_avwiki=fetch_aliases, defer_aliases=True,
                 baseline_date=str((body or {}).get("baseline_date") or ""),
                 user_id=principal.user_id,
             )
+            saved = result["subscription"]
+            if fetch_aliases and saved["kind"] == "actor":
+                background.add_task(ctx.search_curate.refresh_subscription_aliases, saved)
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

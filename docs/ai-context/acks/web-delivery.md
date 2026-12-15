@@ -804,3 +804,35 @@ Neon 高额度单账号交付 parts-web、parts-flutter、parts-harmony、buffer
 本地保存现可按人批量选择、暂停和核验续传。独立 Windows、NAS 试映并退回，8780 与公网核实，旧任务仍暂停。未连接私人云服务、未装手机。
 
 当前高额度单账号 Neon 处理 copies-ux01、copies-web、copies-flutter 和 copies-harmony；采用单项和批量共存、可验证暂停、清除需确认。Codex 核对实际字段、同组连续分段、大队列及写入边界。C01/C02 再测 390px 纯触摸，选四后刷新仍在，手动留到稍后再看后清空不牵连它，正片画面就地查看。choose-ux01 提及遮挡，实际鼠标与触摸都可命中，保留原布局。
+
+### 05R4-R · 追更复访
+
+- radar-web 第一轮在真实 API 与隔离样本上 390×844 有效宽度 390。一次关键词保存只有保存请求，刷新后 1 条且未发检查。实际却在吐司、确认卡、操作和条件卡中反复说等待；有失败时同一个「增量更新全部」占了多处。1398 宽下两块诊断展开且按钮重复，首张作品在 730px 以下。交同账号 Neon 收窄说明并保留原动作。当前没有手持端真机授权或截屏证据。
+- 线上只读核对五个关注含一个旧路径，旧条目也要保留最近检查时间与新增说明。继续共用两套列表的记录，取消后不显示迟到结果。
+
+### 05R4-T · 02.01 提前看订阅资料（接续）
+
+- 实看 8780 现有 305 条追更记录，标题、封面与片长都有，297 条有样片剧照，只有 5 条有标签，66 条与已有资料同号。这些数会随刷新变化，不等于缺片数。旧 self 246cb61 的 radar/server_ext.py:409,618,692,703,857 与 RadarPage.ets 先聚合，再补前排缺图，片库独立。沿用原服务，只在已允许的追更中多保留已有回复和真实缓存，另提供明确单条补资料。按用户展示、隐藏私密、不插空片、不重复动态、不启动下载、收费翻译或新外站轮询。人工指定需确认，复用原逻辑和撤销。
+- 暂登记后端 `server/ai/search_and_curate.py`、`server/domains/radar_shelf.py`、`server/domains/source_assignment.py`、`server/api/v1/m3_router.py`、`tests/test_radar_shelf.py`；Web `apps/web/src/pages/{LibraryPage,RadarPage}.tsx`、`apps/web/src/components/{RadarShelf,SourceFinder}.tsx`、`apps/web/src/api/radarShelf.ts`。高额度当前用户单账号 Neon 在独立副本做 T 入口与交互，先核对现有操作，再逐端复核；R 仍独立交付，后续 T 视实测收口。
+
+### 05R4-T · 共用解析
+
+- 补登记 `server/scraper/adapters.py`。实际 AVBase 作品页已有演员、系列、剧情解析，追更表曾仅读数量。把响应解析从请求方法中分出来，既有来源优先级、单源调用、跳转规则及付费条件都不变。不同番号不合并资料，权限和已忽略项必须以当前登录状态重新检查。
+
+### 05R4-T · 单片补资料与私密性
+
+- 补登记 `server/scraper/engine.py`。手动补资料不应先把服务端原始回复写入公共缓存，尤其是错误番号或检查期间取消的关注。为已有请求增加控制回写的选项，原先入库和其他用途默认不变。隔离验证包含跨账户、私密分组、错误番号和写入过程中归属改变。
+
+### 05R4-R · 窄屏再核对
+
+- radar-compact 收回后，桌面相同失败背景首张作品上移约 340 像素。390px 下后续主动试用两列，关键词会只剩一个字。上一候选 r1 不切换服务。调整名称、类型、范围层级并检查 320–430 和重复保存。
+
+### 05R4-T · 入口和双端复核
+
+- 增补 `apps/web/src/App.tsx`、`apps/web/src/components/Arrivals.tsx`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/widgets/radar_shelf.dart`、`apps/mobile/test/radar_shelf_test.dart`、`apps/harmony/entry/src/main/ets/pages/RadarPage.ets` 和同目录 `RadarShelf.ets`。shelf-ux01 建议从关注到有文件后直达同一部。采用资料独立、从对应动态和雷达导航、文件到达后按版本查看。保留已满意的片库、播放、动态、原有「仅资料」筛选与可用入口；不采用自行调整全局片库默认条件的部分。
+
+### 05R4-R · 2026-12-16 05:16:36 · 关注先保存，能看懂每次检查的结果与范围
+
+NAS 8780 已运行追更修订，局域网和公网 20/0，新旧成品与冷备核过。单项失败不改另外五项。移动端签名留存，未装机。下一批 T 订阅资料。
+
+单账号 Neon 交回 radar-ux01、radar-web、radar-compact、radar-flutter 与 radar-harmony。采纳分项结果和折叠诊断，Codex 补查避免误称已排队，验证较窄两列、持久化和更新范围。
