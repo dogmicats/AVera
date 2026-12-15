@@ -1348,6 +1348,8 @@ class MediaExperienceDomainService:
         where = ["ci.extrafanart_json != ''", "ci.extrafanart_json != '[]'", "ci.extrafanart_json != '{}'"]
         params: list[Any] = []
         joins = ""
+        from server.ingest.inventory import inventory_scope
+        allowed = inventory_scope(self.db, user_id)
         if scope == "library":
             lib_key = scope_name.strip()
             if not lib_key and scope_id > 0:
@@ -1355,7 +1357,11 @@ class MediaExperienceDomainService:
                     lr = cconn.execute("SELECT library_key FROM libraries WHERE id = ?", (int(scope_id),)).fetchone()
                     if lr:
                         lib_key = str(lr["library_key"])
+                if not lib_key:
+                    return {"scope": scope, "id": scope_id, "items": [], "candidates": 0}
             if lib_key:
+                if allowed is not None and lib_key not in allowed:
+                    return {"scope": scope, "id": scope_id, "items": [], "candidates": 0}
                 joins = " JOIN catalog_sources cs ON cs.item_id = ci.id AND cs.library_key = ?"
                 params.append(lib_key)
         elif scope == "actor":
@@ -1371,6 +1377,15 @@ class MediaExperienceDomainService:
         elif scope in ("series", "studio", "publisher", "director") and scope_name:
             where.append(f"ci.{scope} = ?")
             params.append(scope_name)
+
+        # Scope the sample before randomisation. As in the catalog, any granted
+        # copy permits the title, but a named library must itself be granted.
+        if allowed is not None:
+            where.append(
+                "EXISTS (SELECT 1 FROM catalog_sources visible WHERE visible.item_id=ci.id "
+                "AND visible.library_key IN (SELECT value FROM json_each(?)))"
+            )
+            params.append(json.dumps(sorted(allowed)))
 
         if allowed_cks is not None:
             if not allowed_cks:
@@ -1391,7 +1406,7 @@ class MediaExperienceDomainService:
         with self.db.catalog_db() as cconn:
             rows = cconn.execute(sql, tuple(params)).fetchall()
 
-        lanes: list[tuple[int, str, list[str]]] = []
+        lanes: list[tuple[int, str, str, list[str]]] = []
         for r in rows:
             ck = str(r["canonical_key"])
             if scope == "tag" and scope_name and scope_name not in json.loads(r["tags_json"] or "[]"):
@@ -1401,20 +1416,23 @@ class MediaExperienceDomainService:
             urls = self._extract_extrafanart_urls(str(r["extrafanart_json"] or "[]"))
             if urls:
                 random.shuffle(urls)
-                lanes.append((int(r["id"]), str(r["number"] or ck), urls))
+                lanes.append((int(r["id"]), ck, str(r["number"] or ck), urls))
             if len(lanes) >= want:
                 break
 
         items: list[dict[str, Any]] = []
         for round_no in range(4):
-            for iid, num, urls in lanes:
+            for iid, ck, num, urls in lanes:
                 if len(items) >= lim:
                     break
                 if round_no < len(urls):
                     u = urls[round_no]
                     dims = self.vision.probe_image_dims(u, allow_remote=False)
                     ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
-                    items.append({"id": iid, "number": num, "url": self._pub_url(u), "ratio": ratio})
+                    items.append({
+                        "id": iid, "canonical_key": ck, "number": num,
+                        "url": self._pub_url(u), "ratio": ratio,
+                    })
             if len(items) >= lim:
                 break
         return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}

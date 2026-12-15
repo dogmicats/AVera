@@ -196,6 +196,113 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     ),
   );
 
+  String _explained = '';
+  bool get _supportsRepair => _data?['supports_repair'] == true;
+
+  List<Widget> _sameTitleLinks(_Record item) {
+    final keys = item['same_title'];
+    if (keys is! List || keys.isEmpty) return [];
+    final links = <Widget>[];
+    for (final other in _items) {
+      final source = _sanitizeNotice(other['source']);
+      if (source == item['source'] ||
+          other['disabled'] == true ||
+          !keys.contains(other['key'])) {
+        continue;
+      }
+      final url = _detailLink(source, other['page_url']);
+      if (url != null) {
+        links.add(
+          _button(
+            '${_sanitizeNotice(other['source_name'])} ↗',
+            () => widget.open(url),
+          ),
+        );
+      }
+    }
+    return links;
+  }
+
+  Widget _sourceStatus(_Record b) {
+    final warning = _sanitizeNotice(b['warning']);
+    final notice = _sanitizeNotice(b['notice']);
+    final more = b['retry'] == 'more';
+    final checking = b['checking'] == true;
+    final issue = _sanitizeNotice(b['issue']);
+    final name = _sanitizeNotice(b['name']);
+    final open = b['source'] == _explained;
+    final retry = _active && _manage && (more || b['retry'] == 'board');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Flexible(
+              child:
+                  checking || issue.isEmpty
+                      ? _line(
+                        '$name · ${checking
+                            ? "正在核对…"
+                            : warning.isNotEmpty
+                            ? warning
+                            : notice}',
+                      )
+                      : Semantics(
+                        button: true,
+                        expanded: open,
+                        child: InkWell(
+                          onTap:
+                              () => setState(
+                                () =>
+                                    _explained =
+                                        open
+                                            ? ''
+                                            : _sanitizeNotice(b['source']),
+                              ),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 38),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.circle,
+                                  size: 6,
+                                  color: AveraTokens.gold,
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: _line(
+                                    '$name · $issue',
+                                    color: AveraTokens.textPrimary,
+                                  ),
+                                ),
+                                Icon(
+                                  open ? Icons.expand_less : Icons.expand_more,
+                                  color: AveraTokens.textDim,
+                                  size: 15,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+            ),
+            if (retry) ...[
+              const SizedBox(width: 8),
+              _button(
+                more ? '重试这一页' : '重试此来源',
+                _busy || checking
+                    ? null
+                    : () => _load('/retry', {'source': b['source']}),
+              ),
+            ],
+          ],
+        ),
+        if (issue.isNotEmpty && open && !checking) _line(warning),
+      ],
+    );
+  }
+
   Widget _card(_Record it, AveraPalette pal) {
     final key = _sanitizeNotice(it['key']);
     final source = _sanitizeNotice(it['source']);
@@ -204,6 +311,10 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final checking = it['checking'] == true;
     final opened = _expanded == key;
     final warning = _sanitizeNotice(it['warning']);
+    final disabled = it['disabled'] == true;
+    final notice = _sanitizeNotice(it['notice']);
+    final alternatives =
+        opened && !reference ? _sameTitleLinks(it) : <Widget>[];
     final rank = _toSafeInt(it['rank']);
     final fresh =
         it['new_numbers'] is List
@@ -215,7 +326,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final page = _detailLink(source, it['page_url']);
     final checked = _stamp(it['checked_at']);
     final links = <Widget>[];
-    if (opened && !reference) {
+    if (opened && !reference && !disabled) {
       for (final ep in _rows(it['episodes'])) {
         final url = _detailLink(source, ep['page_url']);
         final n = _toSafeInt(ep['number']);
@@ -258,24 +369,34 @@ class _DramaCatalogState extends State<_DramaCatalog> {
               color: pal.ink,
             ),
           if (warning.isNotEmpty) _line(warning, color: AveraTokens.gold),
+          if (notice.isNotEmpty && warning.isEmpty && !checking)
+            _line(notice, color: pal.ink),
           if (!reference)
             Wrap(
               spacing: 8,
               children: [
                 _button(
-                  opened ? '收起' : '查看分集',
+                  opened
+                      ? '收起'
+                      : disabled
+                      ? '查看记录'
+                      : '查看分集',
                   _busy && !opened
                       ? null
                       : () {
                         setState(() => _expanded = opened ? '' : key);
-                        if (!opened && _manage && _active && !checking) {
+                        if (!opened &&
+                            _manage &&
+                            _active &&
+                            !checking &&
+                            !disabled) {
                           _load('/episodes', {'key': key});
                         }
                       },
                 ),
                 _button(
                   following ? '取消追更' : '追更',
-                  _busy || (!_active && !following)
+                  _busy || ((!_active || disabled) && !following)
                       ? null
                       : () =>
                           _load('/follow', {'key': key, 'enabled': !following}),
@@ -286,7 +407,13 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           if (!reference && opened) ...[
             const Divider(color: AveraTokens.stroke),
             _line(checked.isEmpty ? '分集在原站打开' : '上次核对 $checked'),
-            if (links.isNotEmpty)
+            if (disabled)
+              _line(
+                _rows(it['episodes']).isEmpty
+                    ? '没有可用的旧链接。'
+                    : '上次列出 ${_rows(it["episodes"]).length} 集，已停用旧链接。',
+              )
+            else if (links.isNotEmpty)
               Wrap(spacing: 6, children: links)
             else
               _line(
@@ -312,17 +439,28 @@ class _DramaCatalogState extends State<_DramaCatalog> {
                         }),
                     lit: true,
                   ),
-                if (_manage && _active)
+                if (_manage && _active && !disabled)
                   _button(
-                    checking ? '核对中' : '重新核对',
+                    checking
+                        ? '核对中'
+                        : _supportsRepair
+                        ? '重新找链接'
+                        : '重新核对',
                     _busy || checking
                         ? null
+                        : _supportsRepair
+                        ? () => _load('/repair', {'key': key})
                         : () =>
                             _load('/episodes', {'key': key, 'refresh': true}),
                   ),
-                if (page != null) _button('原站 ↗', () => widget.open(page)),
+                if (!disabled && page != null)
+                  _button('原站 ↗', () => widget.open(page)),
               ],
             ),
+            if (alternatives.isNotEmpty) ...[
+              _line('其他来源有同名剧，请核对版本'),
+              Wrap(spacing: 6, children: alternatives),
+            ],
           ],
         ],
       ),
@@ -363,7 +501,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final status =
         checking
             ? ' · 正在查新…'
-            : _active && issues > 0
+            : !_supportsRepair && _active && issues > 0
             ? ' · $issues 个来源暂未更新${_manage ? "，可在站外设置查看" : ""}'
             : '';
     final summary = Column(
@@ -427,9 +565,14 @@ class _DramaCatalogState extends State<_DramaCatalog> {
               _line(
                 '${_sanitizeNotice(b["name"])} · ${_toSafeInt(b["count"])} 条  ${b["checking"] == true ? "查询中…" : _stamp(b["checked_at"])}',
               ),
-              if (_sanitizeNotice(b['warning']).isNotEmpty)
+              if (!_supportsRepair && _sanitizeNotice(b['warning']).isNotEmpty)
                 _line(_sanitizeNotice(b['warning']), color: AveraTokens.gold),
             ],
+          if (_supportsRepair && (_tab != 1 || _settings))
+            for (final b in boards)
+              if (_sanitizeNotice(b['warning']).isNotEmpty ||
+                  _sanitizeNotice(b['notice']).isNotEmpty)
+                _sourceStatus(b),
           if (_tab == 1 && _toSafeInt(_data?['pending']) > 0)
             _line('还有 ${_data?["pending"]} 部排队等候核对，可稍后回来查看。'),
           if (_feedback.isNotEmpty) _line(_feedback, color: pal.ink),

@@ -322,3 +322,194 @@ def test_asynchronous_more_keeps_distinct_source_cursors_and_skips_failure(publi
     assert {x["source"]: x["count"] for x in state["boards"]} == {
         "ai": 1, "recent": 1, "net": 2, "happ": 3, "calendar": 1, "charts": 1}
     assert len(world["checks"]) == 1
+
+
+def test_retired_provider_is_not_a_broken_directory_or_new_unread(public, monkeypatch):
+    c, ctx, world = public
+    other = viewer(c)
+    send(c, "visit")
+    settled(c)
+    send(c, "follow", key=WATCH, enabled=True)
+    settled(c)
+    world.update(numbers=[1, 2, 3, 4])
+    age(ctx)
+    assert ctx.drama_tracker.tick() == 1
+    original = settled(c)["items"][0]
+    assert original["new_numbers"] == [2, 4]
+    world["checks"].clear()
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE drama_boards SET next_page=2 WHERE source='ai'")
+        conn.execute("UPDATE drama_tracking SET attempted_at=0")
+    with monkeypatch.context() as m:
+        m.setattr(source, "BOARDS", {k: v for k, v in source.BOARDS.items() if k != "ai"})
+        state = settled(c)
+        assert len(state["items"]) == 6 and len(settled(c, other)["items"]) == 5
+        assert not state["more"] and not state["pending"]
+        item = state["items"][0]
+        assert item["disabled"] and "停用" in item["warning"] and item["following"]
+        assert item["new_numbers"] == [2, 4] and item["revision"] == original["revision"]
+        assert [ep["number"] for ep in item["episodes"]] == [1, 2, 3, 4]
+        assert not item["page_url"] and not any(ep["page_url"] for ep in item["episodes"])
+        assert set(item["same_title"]) == {"d" * 24, "e" * 24, "f" * 24}
+        assert not ctx.drama_tracker.tick()
+        send(c, "episodes", key=WATCH, status=409)
+        send(c, "repair", key=WATCH, status=409)
+        send(c, "retry", source="ai", status=409)
+        send(c, "refresh")
+        assert not settled(c)["pending"] and not world["checks"]
+        assert c.get(UPDATES).json()["drama_unread"] == 1
+    assert ctx.drama_tracker.tick() == 1
+    again = settled(c)["items"][0]
+    assert not again["disabled"] and again["following"] and again["page_url"] == original["page_url"]
+    assert again["new_numbers"] == [2, 4] and world["checks"] == [WATCH]
+    monkeypatch.setattr(source, "BOARDS", {k: v for k, v in source.BOARDS.items() if k != "ai"})
+    send(c, "seen", key=WATCH, revision=again["revision"])
+    assert not settled(c)["unread"]
+    send(c, "follow", key=WATCH, enabled=False)
+    assert not any(it["following"] for it in settled(c)["items"])
+
+
+def test_directory_retry_is_local_explicit_and_bounded(public):
+    c, ctx, world = public
+    other = viewer(c)
+    send(c, "retry", source="ai", status=409)
+    send(c, "repair", key=WATCH, status=409)
+    assert settled(c)["active"] is None and not world["calls"]
+    world["failed"] = "ai"
+    send(c, "visit")
+    initial = settled(c)
+    assert initial["supports_repair"] and len(initial["items"]) == 5
+    assert initial["boards"][0]["retry"] == "board"
+    assert initial["boards"][0]["issue"] == "目录暂不可用"
+    world["calls"].clear()
+    send(c, "retry", source="ai", headers=other, status=403)
+    send(c, "retry", source="https://other.invalid", status=422)
+    send(c, "retry", source="missing", status=409)
+    send(c, "retry", source="charts")
+    assert not world["calls"]
+    world["failed"] = None
+    send(c, "retry", source="ai")
+    done = settled(c)
+    assert len(done["items"]) == 6 and not done["boards"][0]["warning"]
+    assert "重新读到" in done["boards"][0]["notice"]
+    assert "秒后" in send(c, "retry", source="ai")["message"]
+    assert world["calls"] == ["ai"] and not world["checks"]
+    send(c, "setting", enabled=False)
+    assert not settled(c)["boards"][0]["notice"]
+    send(c, "retry", source="ai", status=409)
+    send(c, "repair", key=WATCH, status=409)
+    assert world["calls"] == ["ai"] and not world["checks"]
+
+
+def test_retry_only_failing_page_does_not_reset_other_cursors(public, monkeypatch):
+    c, ctx, world = public
+    first = source.fetch_board
+    calls = []
+
+    def head(router, name):
+        return source.DirectoryPage(first(router, name), 2 if name in {"ai", "net"} else 0)
+
+    def older(router, name, page):
+        calls.append((name, page))
+        if len(calls) == 1:
+            raise OSError
+        row = first(router, name)[0]
+        return source.DirectoryPage([dict(row, title="山上", key="c" * 24)], page + 1)
+
+    monkeypatch.setattr(source, "fetch_board", head)
+    monkeypatch.setattr(source, "fetch_older", older)
+    send(c, "visit")
+    settled(c)
+    send(c, "more")
+    state = settled(c)
+    assert state["boards"][0]["retry"] == "more" and len(state["items"]) == 6
+    assert state["boards"][0]["issue"] == "较早一页待补"
+    send(c, "retry", source="ai")
+    state = settled(c)
+    assert not state["boards"][0]["warning"] and "补回" in state["boards"][0]["notice"]
+    assert len(state["items"]) == 7 and calls == [("ai", 2), ("ai", 2)]
+    send(c, "more")
+    settled(c)
+    assert calls[-1] == ("net", 2)
+
+
+def test_repair_moves_only_verified_links_preserves_unread_and_survives_restart(public, monkeypatch):
+    c, ctx, world = public
+    other = viewer(c)
+    board = source.fetch_board
+    checks = []
+    path = "/duanju/1-corrected/"
+
+    def new_directory(router, name):
+        original = board(router, name)
+        return [dict(original[0], path=path)] if name == "ai" and world.get("moved") else original
+
+    def episodes(router, item):
+        checks.append(item["path"])
+        return [dict(number=i, page_url=source.BOARDS["ai"].origin + item["path"] + str(i) + "/")
+                for i in world["numbers"]]
+
+    monkeypatch.setattr(source, "fetch_board", new_directory)
+    monkeypatch.setattr(source, "fetch_episodes", episodes)
+    send(c, "visit")
+    settled(c)
+    send(c, "follow", key=WATCH, enabled=True)
+    settled(c)
+    age(ctx)
+    world.update(numbers=[1, 2, 3])
+    assert ctx.drama_tracker.tick() == 1
+    before = settled(c)["items"][0]
+    assert before["new_numbers"] == [2]
+    world["calls"].clear()
+    world.update(moved=True)
+    send(c, "repair", key=WATCH, headers=other, status=403)
+    send(c, "repair", key="a" * 24, status=409)
+    send(c, "repair", key="2" * 24, status=409)
+    assert not world["calls"]
+    send(c, "repair", key=WATCH)
+    entry = settled(c)["items"][0]
+    assert entry["page_url"].endswith(path) and entry["new_numbers"] == [2] and entry["following"]
+    assert all(path in ep["page_url"] for ep in entry["episodes"])
+    assert "更新 3 个" in entry["notice"] and checks[-1] == path and world["calls"] == ["ai"]
+    assert not settled(c, other)["items"][0]["notice"]
+    assert "秒后" in send(c, "repair", key=WATCH)["message"]
+    assert world["calls"] == ["ai"]
+    ctx.drama_tracker.close()
+    ctx.drama_tracker = DramaTracker(ctx.db, None)
+    assert settled(c)["items"][0]["page_url"].endswith(path)
+    age(ctx)
+    ctx.drama_tracker.tick()
+    assert settled(c)["items"][0]["new_numbers"] == [2] and checks[-1] == path
+    send(c, "repair", key=WATCH)
+    after = settled(c)["items"][0]
+    assert "链接未变" in after["notice"] and after["new_numbers"] == [2]
+
+
+def test_cancel_or_pause_during_relink_discards_late_response(public, monkeypatch):
+    c, ctx, world = public
+    send(c, "visit")
+    settled(c)
+    send(c, "follow", key=WATCH, enabled=True)
+    before = settled(c)["items"][0]
+    entered, release = threading.Event(), threading.Event()
+    original = source.fetch_board
+
+    def slow(router, name):
+        entered.set()
+        assert release.wait(timeout=6)
+        return original(router, name)
+
+    monkeypatch.setattr(source, "fetch_board", slow)
+    world["checks"].clear()
+    try:
+        send(c, "repair", key=WATCH)
+        assert entered.wait(timeout=2)
+        assert "正在" in send(c, "repair", key=WATCH)["message"]
+        send(c, "setting", enabled=False)
+    finally:
+        release.set()
+    ctx.drama_tracker.close()
+    after = settled(c)["items"][0]
+    assert not world["checks"]
+    assert not after["notice"] and not after["checking"]
+    assert after["episodes"] == before["episodes"] and after["revision"] == before["revision"]

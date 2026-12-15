@@ -136,7 +136,15 @@ export const DiscoverPage: React.FC = () => {
     if (next.get('tab') !== 'gallery' && id > 0) next.set('tab', 'gallery');
     setSearchParams(next);
   };
-  const [gachaSeed, setGachaSeed] = useState(0);
+  // Failures belong to this visit only. A manual retry can reuse the very same URL.
+  const [failedArt, setFailedArt] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => { setFailedArt(new Set()); }, [view, activeChannelId]);
+  const rejectArt = (url?: string | null) => {
+    if (url) setFailedArt((prev) => prev.has(url) ? prev : new Set(prev).add(url));
+  };
+  const firstArt = (...urls: Array<string | null | undefined>) =>
+    urls.find((url): url is string => Boolean(url && !failedArt.has(url)));
+
   const [miniSwipeIdx, setMiniSwipeIdx] = useState(0);
 
   const chapter1Ref = useRef<HTMLElement | null>(null);
@@ -172,8 +180,8 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub',
   });
 
-  const { data: gachaStills = [], isFetching: gachaLoading } = useQuery({
-    queryKey: ['stills-gacha', gachaSeed],
+  const { data: gachaPool = [], isFetching: gachaLoading, isError: gachaError, refetch: drawStills } = useQuery({
+    queryKey: ['stills-gacha', authUser?.id],
     queryFn: () => fetchStillsGacha(view === 'gacha' ? 36 : 18),
     enabled: view === 'hub' || view === 'gacha',
   });
@@ -184,7 +192,7 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub' || view === 'gallery',
   });
 
-  const { data: channelStills = [] } = useQuery({
+  const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
     queryKey: ['visual-channel-stills', activeChannelId],
     queryFn: () => fetchVisualChannelStills(activeChannelId),
     enabled: view === 'gallery' && activeChannelId > 0,
@@ -226,20 +234,47 @@ export const DiscoverPage: React.FC = () => {
   const nextSwipeCard: MediaItem | undefined =
     catalogPool[(miniSwipeIdx + 1) % Math.max(1, catalogPool.length)];
 
-  // 纯图剧照池（无 extrafanart 时自动用库内横图/海报优雅兜底，零黑框）
-  const contactSheetStills: StillItem[] = useMemo(() => {
-    if (gachaStills.length > 0) return gachaStills;
-    return catalogPool
-      .filter((m) => Boolean(m.fanart || m.poster))
-      .map((m) => ({
-        url: (m.fanart || m.poster)!,
-        metadata_id: m.id,
-        number: m.number,
-        title: m.title,
-        liked: Boolean(m.favorite),
-        actors: m.actors,
-      }));
-  }, [gachaStills, catalogPool]);
+  const swipeArt = firstArt(swipeCard?.fanart, swipeCard?.poster);
+  const nextSwipeArt = firstArt(nextSwipeCard?.fanart, nextSwipeCard?.poster);
+  // Keep the original slot for React, but use the filtered position for the lightbox.
+  // Re-indexing on every failed image remounts and reloads all later tiles.
+  const visibleStills = (items: StillItem[]) => items.flatMap((s, slot) =>
+    firstArt(s.url) ? [{ ...s, slot }] : []);
+  const gachaStills = visibleStills(gachaPool);
+  const channelStills = visibleStills(channelPool);
+  const refreshStills = async () => {
+    if (gachaLoading) return;
+    const result = await drawStills();
+    if (result.isError) {
+      if (gachaStills.length) pushToast('暂时没能换一批，原来的剧照还在。', 'info');
+      return;
+    }
+    setFailedArt(new Set());
+  };
+
+  // Replace a failed slot as a whole. Its detail link, like and similar-image
+  // actions must always belong to the image the user actually sees.
+  const contactSheetStills = useMemo(() => {
+    const fallback: StillItem[] = [];
+    for (const m of catalogPool) {
+      const url = [m.fanart, m.poster].find((src) => src && !failedArt.has(src));
+      if (url) fallback.push({
+        url, metadata_id: m.id, number: m.number, title: m.title,
+        liked: !gachaPool.length && Boolean(m.favorite), actors: m.actors,
+      });
+    }
+    if (!gachaPool.length) return fallback.slice(0, 6);
+    const visible = gachaPool.slice(0, 6);
+    const used = new Set(visible.map((s) => s.url));
+    const spare = [...gachaPool.slice(6), ...fallback];
+    return visible.map((s) => {
+      if (s.url && !failedArt.has(s.url)) return s;
+      const next = spare.find((item) => item.url && !used.has(item.url) && !failedArt.has(item.url));
+      if (next) used.add(next.url);
+      return next;
+    });
+  }, [gachaPool, catalogPool, failedArt]);
+  const clipArt = firstArt(clipPicks[0]?.url, contactSheetStills[5]?.url);
 
   // 从库内真实片源提取 Top 番号前缀（用于「番号前缀字典」视觉卡片）
   const topPrefixes = useMemo(() => {
@@ -354,7 +389,7 @@ export const DiscoverPage: React.FC = () => {
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <GlassCapsule size="sm" onClick={() => setGachaSeed((s) => s + 1)}>
+                  <GlassCapsule size="sm" onClick={() => void refreshStills()}>
                     <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一墙
                   </GlassCapsule>
                   <PrimaryCta
@@ -369,7 +404,12 @@ export const DiscoverPage: React.FC = () => {
 
               {/* 3x2 实时纯图剧照格 */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 flex-1">
-                {Array.from({ length: 6 }).map((_, idx) => {
+                {!gachaLoading && !contactSheetStills.some(Boolean) && (gachaError || failedArt.size > 0) ? (
+                  <button type="button" className="col-span-full py-8 text-sm text-[var(--ink)] cursor-pointer"
+                    onClick={() => void refreshStills()}>
+                    这批图片暂时打不开，点这里换一墙
+                  </button>
+                ) : Array.from({ length: 6 }).map((_, idx) => {
                   const s = contactSheetStills[idx];
                   if (!s) {
                     return (
@@ -391,6 +431,7 @@ export const DiscoverPage: React.FC = () => {
                     >
                       <img
                         src={transport.resolveMediaUrl(s.url)}
+                        onError={() => rejectArt(s.url)}
                         alt=""
                         loading="lazy"
                         className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-500"
@@ -462,9 +503,10 @@ export const DiscoverPage: React.FC = () => {
                   <div className="relative flex-1 min-h-[205px]">
                     {nextSwipeCard && nextSwipeCard.id !== swipeCard.id ? (
                       <div className="absolute inset-x-4 -top-2.5 bottom-3 rounded-2xl overflow-hidden border border-white/10 bg-[#171320] scale-[0.95] opacity-60 pointer-events-none">
-                        {(nextSwipeCard.fanart || nextSwipeCard.poster) ? (
+                        {nextSwipeArt ? (
                           <img
-                            src={transport.resolveMediaUrl(nextSwipeCard.fanart || nextSwipeCard.poster)}
+                            src={transport.resolveMediaUrl(nextSwipeArt)}
+                            onError={() => rejectArt(nextSwipeArt)}
                             alt=""
                             className="w-full h-full object-cover blur-[2px] opacity-45"
                           />
@@ -476,10 +518,11 @@ export const DiscoverPage: React.FC = () => {
                       onClick={() => navigate(`/item/${swipeCard.id}`)}
                       className="relative h-full min-h-[205px] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] bg-[#14111B] cursor-pointer group shadow-2xl"
                     >
-                      {(swipeCard.fanart || swipeCard.poster) ? (
+                      {swipeArt ? (
                         <img
                           key={swipeCard.id}
-                          src={transport.resolveMediaUrl(swipeCard.fanart || swipeCard.poster)}
+                          src={transport.resolveMediaUrl(swipeArt)}
+                          onError={() => rejectArt(swipeArt)}
                           alt={swipeCard.title}
                           className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-500"
                         />
@@ -577,14 +620,14 @@ export const DiscoverPage: React.FC = () => {
                 {/* 2x2 氛围双色剧照背景 */}
                 <div className="absolute inset-0 grid grid-cols-2 gap-0.5 opacity-60">
                   {[0, 1].map((i) => {
-                    const art =
-                      visualChannels[i]?.covers?.[0] ||
-                      visualChannels[i]?.cover ||
-                      contactSheetStills[i + 2]?.url;
+                    const art = firstArt(
+                      ...(visualChannels[i]?.covers || []), visualChannels[i]?.cover, contactSheetStills[i + 2]?.url,
+                    );
                     return art ? (
                       <img
                         key={i}
                         src={transport.resolveMediaUrl(art)}
+                        onError={() => rejectArt(art)}
                         alt=""
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
                       />
@@ -750,9 +793,10 @@ export const DiscoverPage: React.FC = () => {
                 onClick={() => switchView('clips')}
                 className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
               >
-                {clipPicks[0]?.url || contactSheetStills[5]?.url ? (
+                {clipArt ? (
                   <img
-                    src={transport.resolveMediaUrl(clipPicks[0]?.url || contactSheetStills[5]?.url)}
+                    src={transport.resolveMediaUrl(clipArt)}
+                    onError={() => rejectArt(clipArt)}
                     alt=""
                     className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
                   />
@@ -865,11 +909,12 @@ export const DiscoverPage: React.FC = () => {
               >
                 <div className="absolute inset-0 grid grid-cols-3 gap-0.5 opacity-35">
                   {[0, 1, 2].map((i) => {
-                    const art = topPrefixes[i]?.art || catalogPool[i]?.poster || catalogPool[i]?.fanart;
+                    const art = firstArt(topPrefixes[i]?.art, catalogPool[i]?.poster, catalogPool[i]?.fanart);
                     return art ? (
                       <img
                         key={i}
                         src={transport.resolveMediaUrl(art)}
+                        onError={() => rejectArt(art)}
                         alt=""
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
                       />
@@ -943,7 +988,7 @@ export const DiscoverPage: React.FC = () => {
                 <div className="relative z-10 flex items-start justify-between gap-2">
                   <div className="flex items-center -space-x-3">
                     {[0, 1, 2].map((i) => {
-                      const art = catalogPool[i + 4]?.poster || catalogPool[i]?.poster || catalogPool[i]?.fanart;
+                      const art = firstArt(catalogPool[i + 4]?.poster, catalogPool[i]?.poster, catalogPool[i]?.fanart);
                       return (
                         <div
                           key={i}
@@ -951,7 +996,7 @@ export const DiscoverPage: React.FC = () => {
                           style={{ transform: `rotate(${(i - 1) * 6}deg)` }}
                         >
                           {art ? (
-                            <img src={transport.resolveMediaUrl(art)} alt="" className="w-full h-full object-cover" />
+                            <img src={transport.resolveMediaUrl(art)} onError={() => rejectArt(art)} alt="" className="w-full h-full object-cover" />
                           ) : (
                             <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] to-black/70" />
                           )}
@@ -1097,7 +1142,7 @@ export const DiscoverPage: React.FC = () => {
 
             <div className="flex items-center gap-2">
               {view === 'gacha' ? (
-                <GlassCapsule size="sm" edgeLight onClick={() => setGachaSeed((s) => s + 1)}>
+                <GlassCapsule size="sm" edgeLight onClick={() => void refreshStills()}>
                   <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批
                 </GlassCapsule>
               ) : null}
@@ -1302,10 +1347,11 @@ export const DiscoverPage: React.FC = () => {
                         className="glass-card overflow-hidden cursor-pointer group relative"
                       >
                         <div className="grid grid-cols-2 gap-0.5 aspect-[16/10] bg-black/40 overflow-hidden">
-                          {(ch.covers || (ch.cover ? [ch.cover] : [])).slice(0, 2).map((c, idx) => (
+                          {(ch.covers || (ch.cover ? [ch.cover] : [])).filter((c) => firstArt(c)).slice(0, 2).map((c, idx) => (
                             <img
                               key={idx}
                               src={transport.resolveMediaUrl(c)}
+                              onError={() => rejectArt(c)}
                               alt={ch.name}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                             />
@@ -1341,15 +1387,24 @@ export const DiscoverPage: React.FC = () => {
                     ))}
                   </div>
                 )
+              ) : !channelStills.length && !channelLoading ? (
+                <EmptyGlassState
+                  title={channelError || channelPool.length ? '这个频道的图片暂时打不开' : '这个频道还没有剧照'}
+                  action={<GlassCapsule size="sm" onClick={() => {
+                    setFailedArt(new Set());
+                    void reloadChannel();
+                  }}>重新加载</GlassCapsule>}
+                />
               ) : (
                 <div className="columns-2 sm:columns-3 lg:columns-4 gap-3.5 space-y-3.5">
                   {channelStills.map((s, idx) => (
                     <div
-                      key={`${s.url}-${idx}`}
+                      key={`${s.url}-${s.slot}`}
                       className="group relative break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] bg-[var(--card)]"
                     >
                       <img
                         src={transport.resolveMediaUrl(s.url)}
+                        onError={() => rejectArt(s.url)}
                         alt={s.number || ''}
                         onClick={() =>
                           openLightbox(
@@ -1392,8 +1447,11 @@ export const DiscoverPage: React.FC = () => {
             gachaStills.length === 0 ? (
               <EmptyGlassState
                 icon={<ImageIcon className="w-6 h-6" />}
-                title="暂无可抽卡的剧照"
-                desc="刮削补全剧照后，这里将汇集全库沉浸式海报墙"
+                title={gachaLoading ? '正在抽取剧照…' : gachaError || gachaPool.length ? '这批剧照暂时打不开' : '暂无可抽卡的剧照'}
+                desc={!gachaLoading && !gachaError && !gachaPool.length ? '刮削补全剧照后，这里将汇集全库沉浸式海报墙' : undefined}
+                action={!gachaLoading && (gachaError || gachaPool.length > 0)
+                  ? <GlassCapsule size="sm" onClick={() => void refreshStills()}>重新抽取</GlassCapsule>
+                  : undefined}
               />
             ) : (
               <div
@@ -1402,14 +1460,15 @@ export const DiscoverPage: React.FC = () => {
                   columnCount: Math.max(2, Math.min(4, Number(cloudPrefs.still_columns || 3))),
                 }}
               >
-                {gachaStills.map((s, idx) => (
+                {gachaStills.map((s) => (
                   <div
-                    key={`${s.url}-${idx}`}
+                    key={`${s.url}-${s.slot}`}
                     onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
                     className="group relative break-inside-avoid rounded-xl overflow-hidden bg-[#2E2E36] cursor-pointer"
                   >
                     <img
                       src={transport.resolveMediaUrl(s.url)}
+                      onError={() => rejectArt(s.url)}
                       alt=""
                       loading="lazy"
                       className="w-full block group-hover:scale-[1.02] group-hover:brightness-105 transition duration-300"
@@ -1462,23 +1521,26 @@ export const DiscoverPage: React.FC = () => {
                     className="glass-card overflow-hidden cursor-pointer group"
                   >
                     <div className="relative aspect-video bg-black/50">
-                      <img
-                        src={transport.resolveMediaUrl(p.url)}
-                        alt={p.number || ''}
-                        className={[
-                          'w-full h-full object-cover group-hover:scale-105 transition-transform duration-500',
-                          p.live_clip ? 'group-hover:opacity-0 transition-opacity duration-200' : '',
-                        ].join(' ')}
-                      />
-                      {p.live_clip ? (
+                      {firstArt(p.url) ? (
+                        <img
+                          src={transport.resolveMediaUrl(p.url)}
+                          onError={() => rejectArt(p.url)}
+                          alt={p.number || ''}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
+                      ) : (
+                        <SceneArt fill variant="scene" label={p.number || p.title} hint={formatMs(p.ms)} />
+                      )}
+                      {p.live_clip && !failedArt.has(p.live_clip) ? (
                         <img
                           src={transport.resolveMediaUrl(p.live_clip)}
+                          onError={() => rejectArt(p.live_clip)}
                           alt=""
                           loading="lazy"
                           className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none"
                         />
                       ) : null}
-                      {p.live_clip ? (
+                      {firstArt(p.live_clip) ? (
                         <span className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/15 text-[9px] font-semibold tracking-wider text-white/90 group-hover:opacity-0 transition-opacity">
                           LIVE
                         </span>
@@ -1590,7 +1652,10 @@ export const DiscoverPage: React.FC = () => {
           >
             <div className="px-5 py-4 border-b border-[var(--stroke)] flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <img src={transport.resolveMediaUrl(similarModal.source.url)} alt="" className="w-12 h-8 rounded object-cover" />
+                {firstArt(similarModal.source.url) ? (
+                  <img src={transport.resolveMediaUrl(similarModal.source.url)} alt="" className="w-12 h-8 rounded object-cover"
+                    onError={() => rejectArt(similarModal.source.url)} />
+                ) : null}
                 <div>
                   <div className="text-sm font-bold text-white">跨片相似画面</div>
                   <div className="text-xs text-[var(--text-dim)]">点击任意剧照直达影片详情</div>
@@ -1614,7 +1679,12 @@ export const DiscoverPage: React.FC = () => {
                       }}
                       className="glass-card overflow-hidden cursor-pointer"
                     >
-                      <img src={transport.resolveMediaUrl(it.url)} alt="" className="w-full aspect-video object-cover" />
+                      {firstArt(it.url) ? (
+                        <img src={transport.resolveMediaUrl(it.url)} alt="" className="w-full aspect-video object-cover"
+                          onError={() => rejectArt(it.url)} />
+                      ) : (
+                        <SceneArt variant="scene" label={it.number} className="w-full aspect-video" />
+                      )}
                       <div className="p-2 text-xs font-bold text-[var(--ink)]">{it.number || `#${it.metadata_id}`}</div>
                     </div>
                   ))}

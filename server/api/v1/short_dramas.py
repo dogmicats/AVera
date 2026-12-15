@@ -33,6 +33,10 @@ class InspectInput(CatalogKey):
     refresh: StrictBool = False
 
 
+class BoardInput(BaseModel):
+    source: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
+
+
 class SeenInput(CatalogKey):
     revision: Id
 
@@ -101,6 +105,14 @@ def build_short_drama_router():
     @router.post("/catalog/refresh")
     def refresh(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return public_action(ctx, user, ctx.drama_tracker.visit, refresh=True)
+
+    @router.post("/catalog/retry")
+    def retry(body: BoardInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.retry, source=body.source)
+
+    @router.post("/catalog/repair")
+    def repair(body: CatalogKey, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.select, key=body.key, repair=True)
 
     @router.post("/catalog/setting")
     def toggle(body: ToggleInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

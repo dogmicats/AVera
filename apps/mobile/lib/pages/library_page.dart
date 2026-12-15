@@ -71,6 +71,9 @@ class _LibraryPageState extends State<LibraryPage> {
 
   List<MediaItem> _items = const [];
   List<Map<String, dynamic>> _gachaStills = const [];
+  String? _gachaLibrary;
+  int _gachaRevision = 0;
+  int _pickSeq = 0;
   int _total = 0;
   bool _loading = true;
   bool _loadingMore = false;
@@ -104,6 +107,7 @@ class _LibraryPageState extends State<LibraryPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
+      _gachaStills = const [];
       _items = const [];
       _total = 0;
       _error = '';
@@ -233,15 +237,17 @@ class _LibraryPageState extends State<LibraryPage> {
         _loading = false;
         _loadingMore = false;
         _items = const [];
+        _gachaStills = const [];
         _total = 0;
         _userTagUnavailable = _isUserTagMode;
       });
       return;
     }
     if (_gachaMode && !_isUserTagMode) {
-      await _loadGacha(reset: reset);
+      await _loadGacha(app, reqScope);
       return;
     }
+    _gachaStills = const [];
     if (!reset && _loadingMore) return;
     final reqSeq = ++_loadSeq;
     if (reset) {
@@ -324,32 +330,78 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
-  Future<void> _loadGacha({required bool reset}) async {
-    final app = AveraAppScope.of(context);
+  Future<void> _loadGacha(AveraAppState app, String scope) async {
+    final seq = ++_loadSeq;
+    final library = _libraryKey;
+    bool current() => mounted && seq == _loadSeq && _gachaMode &&
+        library == _libraryKey && _scopeKey(app) == scope && app.isLoggedIn;
     setState(() {
-      _loading = reset;
+      if (_gachaLibrary != library) _gachaStills = const [];
+      _gachaLibrary = library;
+      _loading = _gachaStills.isEmpty;
+      _loadingMore = false;
       _error = '';
     });
     try {
-      final data = await app.api.getJson('/api/v1/stills/gacha', query: {
-        'count': '30',
-        if (_libraryKey.isNotEmpty) 'library_key': _libraryKey,
+      final data = await app.api.getJson('/api/v1/stills', query: {
+        'scope': library.isEmpty ? 'all' : 'library',
+        if (library.isNotEmpty) 'name': library,
+        'limit': '30',
       });
-      final list = ((data['items'] ?? data['stills'] ?? const []) as List<dynamic>)
+      if (!current()) return;
+      final rows = (data['items'] as List)
           .whereType<Map<String, dynamic>>()
+          .where((row) => (row['url'] as String?)?.trim().isNotEmpty ?? false)
           .toList();
-      if (!mounted) return;
       setState(() {
-        _gachaStills = reset ? list : [..._gachaStills, ...list];
+        _gachaStills = rows;
+        _gachaRevision++;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
+      final denied = e is ApiException && (e.statusCode == 401 || e.statusCode == 403);
       setState(() {
-        _error = '$e';
+        if (denied) _gachaStills = const [];
+        _error = denied ? '请确认当前账号可以访问这个媒体库' : '暂时连不上剧照库，请稍后再试';
         _loading = false;
       });
+      if (_gachaStills.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('暂时没能换一批，已保留原来的剧照。下拉可重试。')),
+        );
+      }
     }
+  }
+
+  Future<void> _openStill(AveraAppState app, Map<String, dynamic> row) async {
+    final pick = ++_pickSeq;
+    final seq = _loadSeq;
+    final scope = _scopeKey(app);
+    var ck = (row['canonical_key'] as String?)?.trim() ?? '';
+    final id = row['id'];
+    // Older servers only returned the item ID. Resolve it on tap, never by number.
+    if (ck.isEmpty && id is int && id > 0) {
+      try {
+        final item = await app.api.getJson('/api/user/item/$id');
+        if (item['id'] == id) ck = (item['canonical_key'] as String?)?.trim() ?? '';
+      } on Exception {
+        // Keep the wall available and let the user retry this one item.
+      }
+    }
+    if (!mounted || pick != _pickSeq || seq != _loadSeq || scope != _scopeKey(app) ||
+        !_gachaStills.contains(row)) {
+      return;
+    }
+    if (ck.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('这张剧照的影片暂时打不开，点图可重试。')),
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
+    );
   }
 
   void _openLibPicker(AveraAppState app) {
@@ -1020,21 +1072,24 @@ class _LibraryPageState extends State<LibraryPage> {
     if (_gachaStills.isEmpty) {
       return AveraEmptyState(
         icon: Icons.photo_library_outlined,
-        title: '暂无可抽取的剧照',
-        subtitle: '确保影片已刮削剧照或截帧',
+        title: _error.isEmpty ? '暂无可抽取的剧照' : '暂时看不到这批剧照',
+        subtitle: _error.isEmpty ? '确保影片已刮削剧照或截帧' : _error,
         actionLabel: '重新抽取',
-        onAction: () => _loadGacha(reset: true),
+        onAction: () => _load(reset: true),
       );
     }
-    final urls = _gachaStills.map((m) => '${m['url'] ?? m['thumb'] ?? ''}').toList();
-    final ratios = _gachaStills
-        .map((m) => (m['aspect_ratio'] as num?)?.toDouble() ?? 1.5)
-        .toList();
+    final rows = _gachaStills;
+    final revision = _gachaRevision;
+    final urls = rows.map((m) => (m['url'] as String).trim()).toList();
+    final ratios = rows.map((m) {
+      final ratio = m['ratio'];
+      return ratio is num && ratio > 0 ? ratio.toDouble() : 1.5;
+    }).toList();
     return RefreshIndicator(
       color: pal.accent,
       backgroundColor: pal.card,
       edgeOffset: topPad,
-      onRefresh: () => _loadGacha(reset: true),
+      onRefresh: () => _load(reset: true),
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
         padding: EdgeInsets.fromLTRB(
@@ -1044,15 +1099,18 @@ class _LibraryPageState extends State<LibraryPage> {
           AveraTokens.bottomSafe + 12,
         ),
         child: StillsWall(
+          key: ValueKey(revision),
           urls: urls,
           ratios: ratios,
-          onPick: (i) {
-            final ck = '${_gachaStills[i]['canonical_key'] ?? ''}';
-            if (ck.isNotEmpty) {
-              Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
-              );
-            }
+          onPick: (i) => _openStill(app, rows[i]),
+          onImageError: (_, url) {
+            if (!mounted || revision != _gachaRevision || !_gachaMode) return;
+            setState(() {
+              _gachaStills = _gachaStills
+                  .where((row) => (row['url'] as String).trim() != url.trim())
+                  .toList();
+              if (_gachaStills.isEmpty) _error = '这批图片暂时打不开，换一批试试';
+            });
           },
         ),
       ),

@@ -22,6 +22,9 @@ export interface Series {
   checked_at: string;
   revision: number;
   status: string;
+  disabled?: boolean;
+  notice?: string;
+  same_title?: string[];
 }
 
 interface Props {
@@ -30,6 +33,8 @@ interface Props {
   busy: boolean;
   pending: boolean;
   canFetch: boolean;
+  repair?: boolean;
+  alternatives: Series[];
   active: boolean;
   onExpand: () => void;
   onFollow: () => void;
@@ -54,12 +59,14 @@ function when(stamp: string) {
   }) : '';
 }
 
-export function SeriesRow({ item, expanded, busy, pending, canFetch, active, onExpand, onFollow, onCheck, onSeen }: Props) {
+export function SeriesRow({ item, expanded, busy, pending, canFetch, repair, alternatives, active, onExpand, onFollow, onCheck, onSeen }: Props) {
   const isRef = item.reference;
   const unreadSet = new Set(isRef ? [] : item.new_numbers);
   const episodes = isRef ? [] : item.episodes.map((ep) => ({ number: ep.number, url: safeUrl(ep.page_url, item.source) })).filter((ep) => ep.url);
   const siteUrl = !isRef ? safeUrl(item.page_url, item.source) : '';
   const warn = item.warning;
+  const matches = alternatives.map(other => ({ ...other, url: safeUrl(other.page_url, other.source) }))
+    .filter(other => other.url && !other.disabled && other.source !== item.source);
   const writeDisabled = busy || pending;
   const btn = 'min-h-9 px-3 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
   const subBtn = 'min-h-9 px-2 rounded-full border text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors';
@@ -83,9 +90,9 @@ export function SeriesRow({ item, expanded, busy, pending, canFetch, active, onE
           <div className="flex flex-wrap items-center gap-1.5">
             <button type="button" onClick={onExpand} disabled={busy && !expanded} aria-expanded={expanded} className={`${btn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/85`}>
               {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              {expanded ? '收起' : '查看分集'}
+              {expanded ? '收起' : item.disabled ? '查看记录' : '查看分集'}
             </button>
-            <button type="button" disabled={busy || (!active && !item.following)} title={item.following ? '取消追更' : '追更这部剧'} onClick={onFollow} className={`${btn} ${item.following ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'}`}>
+            <button type="button" disabled={busy || ((!active || item.disabled) && !item.following)} title={item.following ? '取消追更' : '追更这部剧'} onClick={onFollow} className={`${btn} ${item.following ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'}`}>
               {pending && !expanded ? <RefreshCw className="w-3 h-3 animate-spin" /> : item.following ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
               {item.following ? '取消追更' : '追更'}
             </button>
@@ -96,21 +103,29 @@ export function SeriesRow({ item, expanded, busy, pending, canFetch, active, onE
         新到第 {item.new_numbers.slice(0, 8).join('、')} 集{unreadSet.size > 8 ? ' 等' : ''}
       </p>}
       {warn && <p className="text-[11px] text-[var(--gold)] leading-snug break-words">{warn}</p>}
+      {item.notice && !pending && !warn && <p role="status" className="text-xs text-[var(--ink)]">{item.notice}</p>}
       {!isRef && expanded && (
         <div className="pt-2 border-t border-[var(--stroke)] flex flex-col gap-2 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--text-dim)]">
             <span className="truncate">{item.checked_at ? `上次核对 ${when(item.checked_at)}` : '分集在原站打开'}</span>
             <div className="flex flex-wrap items-center gap-1.5">
               {unreadSet.size > 0 && <button type="button" disabled={writeDisabled} onClick={onSeen} className={`${subBtn} border-[var(--stroke-hi)] bg-[var(--soft)] text-[var(--ink)]`}><CheckCheck className="w-3 h-3" />标记这次已读</button>}
-              {canFetch && <button type="button" disabled={writeDisabled} onClick={onCheck} className={`${subBtn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/80`}><RefreshCw className={`w-3 h-3 ${pending ? 'animate-spin' : ''}`} />{pending ? '核对中' : '重新核对'}</button>}
+              {canFetch && !item.disabled && <button type="button" disabled={writeDisabled} onClick={onCheck} className={`${subBtn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/80`}><RefreshCw className={`w-3 h-3 ${pending ? 'animate-spin' : ''}`} />{pending ? '核对中' : repair ? '重新找链接' : '重新核对'}</button>}
               {siteUrl && <a href={siteUrl} target="_blank" rel="noopener noreferrer" className={`${subBtn} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.12] text-white/75`}>原站<ExternalLink className="w-3 h-3" /></a>}
             </div>
           </div>
-          {episodes.length > 0 ? (
+          {item.disabled ? <p className="text-xs text-[var(--text-dim)]">{item.episodes.length
+            ? `上次列出 ${item.episodes.length} 集，已停用旧链接。` : '没有可用的旧链接。'}</p> : episodes.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
               {episodes.map((ep) => <a key={`${ep.number}-${ep.url}`} href={ep.url} target="_blank" rel="noopener noreferrer" className={`min-h-9 px-3 rounded-lg border text-xs inline-flex items-center gap-1 transition-colors ${unreadSet.has(ep.number) ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.04] hover:bg-white/[0.12] border-[var(--stroke)] text-white/85'}`}>第{ep.number}集{unreadSet.has(ep.number) && <span className="text-[10px]">新</span>}</a>)}
             </div>
           ) : <p className="text-xs text-[var(--text-dim)]">{pending ? '正在核对最新分集…' : !active ? '已暂停站外核对' : !canFetch ? (item.following ? '服务器将定时核对你追的剧。' : '追更后由服务器定时核对，也可以到原站选集。') : '暂无可直达的公开分集'}</p>}
+          {matches.length > 0 && <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
+            <span>其他来源有同名剧，请核对版本</span>
+            {matches.map(other => <a key={other.key} href={other.url} target="_blank" rel="noopener noreferrer"
+              className={`${subBtn} border-[var(--stroke)] text-white/80 hover:bg-white/[0.12]`}>
+              {other.source_name}<ExternalLink className="w-3 h-3" /></a>)}
+          </div>}
         </div>
       )}
     </article>
@@ -119,7 +134,9 @@ export function SeriesRow({ item, expanded, busy, pending, canFetch, active, onE
 
 interface Directory {
   items: Series[];
-  boards: { source: string; name: string; checked_at: string; checking: boolean; warning: string; count: number }[];
+  boards: { source: string; name: string; checked_at: string; checking: boolean; warning: string; count: number;
+    retry?: '' | 'board' | 'more'; issue?: string; notice?: string }[];
+  supports_repair?: boolean;
   active: boolean | null;
   more: boolean;
   pending: number;
@@ -151,6 +168,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [settings, setSettings] = useState(false);
+  const [explained, setExplained] = useState('');
   const qc = useQueryClient();
   const inflight = useRef<AbortController | null>(null);
   const writing = useRef(false);
@@ -231,6 +249,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     updated.set('series', next);
     setParams(updated, { replace: true });
     setTerm('');
+    setExplained('');
     setExpanded('');
     setSettings(false);
     setMessage('');
@@ -243,7 +262,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const q = term.trim().toLocaleLowerCase();
   const visible = q ? list.filter(it => (it.title + ' ' + it.source_name).toLocaleLowerCase().includes(q)) : list;
   const boards = data?.boards.filter(it => ['charts', 'calendar'].includes(it.source) === (tab === 'charts')) || [];
-  const issues = boards.filter(b => b.warning).length;
+  const byKey = new Map(data?.items.map(it => [it.key, it]));
   const checking = boards.some(b => b.checking);
   const details = tab === 'charts' || (tab === 'list' && (settings || (enabled && !list.length && !checking)));
   const action = 'min-h-9 rounded-full px-3 border border-[var(--stroke)] hover:bg-white/[0.07] disabled:opacity-60 cursor-pointer';
@@ -286,26 +305,47 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
               : tab === 'following' ? '新集优先。补上的缺集也会提醒，标记已读不影响观看记录。'
               : '追更之后，新集会出现在个人动态。分集在原站打开。'}</p>
             {tab === 'list' && !details && list.length > 0 && <p>
-              {boards.filter(b => b.count > 0).length} 个来源 · {list.length} 条
-              {checking ? ' · 正在查新…' : enabled && issues > 0 ? ` · ${issues} 个来源暂未更新${manage ? '，可在站外设置查看' : ''}` : ''}
+              {boards.filter(b => b.count > 0).length} 个来源 · {boards.reduce((n, b) => n + b.count, 0)} 条
+              {checking ? ' · 正在查新…' : ''}
             </p>}
             {details && <div className="flex flex-wrap gap-x-4 gap-y-1">
               {boards.map(b => <span key={b.source}>{b.name} · {b.count} 条 {b.checking ? ' · 查询中…' : b.checked_at && ` · ${when(b.checked_at)}`}</span>)}
             </div>}
-            {details && boards.map(b => b.warning && <p key={b.source} className="text-[var(--gold)]">{b.name} · {b.warning}</p>)}
+            {(tab !== 'following' || settings) && boards.map(b => {
+              if (!b.warning && !b.notice) return null;
+              const open = explained === b.source;
+              return <div key={b.source} data-testid="drama-source-status">
+                <div className="flex items-center gap-2">
+                  {b.issue && !b.checking ? <button type="button" aria-expanded={open}
+                    className="inline-flex items-center gap-1.5 min-h-9 text-left text-[var(--text-secondary)] cursor-pointer hover:text-white"
+                    onClick={() => setExplained(open ? '' : b.source)}>
+                    <span className="size-1.5 shrink-0 rounded-full bg-[var(--gold)]" />
+                    <span>{b.name} · {b.issue}</span>
+                    {open ? <ChevronUp className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0" />}
+                  </button> : <span role="status">{b.name} · {b.checking ? '正在核对…' : b.warning || b.notice}</span>}
+                  {b.retry && enabled && manage && <button type="button" disabled={busy || b.checking}
+                    className={`${action} shrink-0 text-white/90`} aria-label={`重试${b.name}${b.retry === 'more' ? '的较早一页' : ''}`}
+                    onClick={() => void request('/retry', { source: b.source })}>
+                    {b.retry === 'more' ? '重试这一页' : '重试此来源'}
+                  </button>}
+                </div>
+                {b.issue && open && !b.checking && <p className="pl-3 pb-1">{b.warning}</p>}
+              </div>;
+            })}
             {tab === 'following' && data.pending > 0 && <p>还有 {data.pending} 部排队等候核对，可稍后回来查看。</p>}
             <div role="status" aria-live="polite" className="text-[var(--ink)]">{message}</div>
           </div>
           {visible.length > 0 ? <div className="grid items-start gap-2.5 lg:grid-cols-2">
             {visible.map(it => <SeriesRow key={it.key} item={it} expanded={expanded === it.key} busy={busy}
-              pending={it.checking} canFetch={!!manage && enabled} active={enabled}
+              pending={it.checking} canFetch={!!manage && enabled} active={enabled} repair={data.supports_repair}
+              alternatives={expanded === it.key ? (it.same_title ?? []).map(k => byKey.get(k)).filter((x): x is Series => !!x) : []}
               onExpand={() => {
                 const opening = expanded !== it.key;
                 setExpanded(opening ? it.key : '');
-                if (opening && manage && enabled && !it.checking) void request('/episodes', { key: it.key });
+                if (opening && manage && enabled && !it.disabled && !it.checking) void request('/episodes', { key: it.key });
               }}
               onFollow={() => void request('/follow', { key: it.key, enabled: !it.following })}
-              onCheck={() => void request('/episodes', { key: it.key, refresh: true })}
+              onCheck={() => void (data.supports_repair ? request('/repair', { key: it.key }) : request('/episodes', { key: it.key, refresh: true }))}
               onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
             />)}
           </div> : <div className="py-8 text-center text-sm text-[var(--text-secondary)]">

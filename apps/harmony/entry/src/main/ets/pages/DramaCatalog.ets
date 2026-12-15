@@ -3,8 +3,8 @@ import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 
 interface SeriesLaunch { browse?: boolean; following?: boolean; }
-interface SeriesWrite { key?: string; enabled?: boolean; refresh?: boolean; revision?: number; }
-interface SeriesBoard { source: string; name: string; count: number; checked_at: string; checking: boolean; warning: string; }
+interface SeriesWrite { source?: string; key?: string; enabled?: boolean; refresh?: boolean; revision?: number; }
+interface SeriesBoard { source: string; name: string; count: number; checked_at: string; checking: boolean; warning: string; issue?: string; retry?: string; notice?: string; }
 interface SeriesEpisode { number: number; page_url: string; }
 interface SeriesItem {
   key: string;
@@ -13,6 +13,9 @@ interface SeriesItem {
   source_name: string;
   status: string;
   rank: number;
+  disabled?: boolean;
+  notice?: string;
+  same_title?: string[];
   reference: boolean;
   page_url: string;
   episodes: SeriesEpisode[];
@@ -28,6 +31,7 @@ interface SeriesDirectory {
   more: boolean;
   pending: number;
   can_fetch: boolean;
+  supports_repair?: boolean;
   checking: boolean;
   unread: number;
   boards: SeriesBoard[];
@@ -67,6 +71,7 @@ export struct DramaCatalog {
   @State error: string = '';
   @State message: string = '';
   @State settings: boolean = false;
+  @State explained: string = '';
   @State version: number = 0;
   private alive: boolean = true;
   private seq: number = 0;
@@ -145,6 +150,7 @@ export struct DramaCatalog {
     if (next === 3) { this.stopTimer(); }
     if (!wasManual) { this.scroll.scrollEdge(Edge.Top); }
     this.tab = next;
+    this.explained = '';
     this.manual = next === 3;
     this.expanded = '';
     this.message = '';
@@ -171,6 +177,7 @@ export struct DramaCatalog {
     const total = loaded.reduce((sum: number, b: SeriesBoard) => sum + b.count, 0);
     const summary = `${loaded.length} 个来源 · ${total} 条`;
     if (boards.some((b: SeriesBoard) => b.checking)) { return summary + ' · 正在查新…'; }
+    if (this.directory?.supports_repair) { return summary; }
     const issues = boards.filter((b: SeriesBoard) => b.warning.length > 0).length;
     return !this.active() || issues === 0 ? summary :
       summary + ` · ${issues} 个来源暂未更新` + (this.canManage() ? '，可在站外设置查看' : '');
@@ -184,9 +191,38 @@ export struct DramaCatalog {
 
   private expand(item: SeriesItem): void {
     this.expanded = this.expanded === item.key ? '' : item.key;
-    if (this.expanded && this.canManage() && this.active() && !item.checking) {
+    if (this.expanded && this.canManage() && this.active() && !item.checking && !item.disabled) {
       this.load('/episodes', { key: item.key });
     }
+  }
+
+  private alternatives(item: SeriesItem): SeriesItem[] {
+    const keys = item.same_title;
+    if (!keys || !keys.length || !this.directory) { return []; }
+    return this.directory.items.filter((other: SeriesItem) => keys.includes(other.key) &&
+      other.source !== item.source && !other.disabled && publicPage(other.source, other.page_url));
+  }
+
+  @Builder
+  SourceStatus(b: SeriesBoard) {
+    Row({ space: 8 }) {
+      if (b.issue && !b.checking) {
+        Row({ space: 5 }) {
+          Circle().width(6).height(6).fill(Theme.GOLD)
+          Text(`${b.name} · ${b.issue} ${this.explained === b.source ? '⌃' : '⌄'}`)
+            .fontColor(Theme.TEXT).fontSize(12).lineHeight(18).layoutWeight(1)
+        }.layoutWeight(1).constraintSize({ minHeight: 38 })
+          .onClick(() => { this.explained = this.explained === b.source ? '' : b.source; })
+      } else {
+        Text(b.name + ' · ' + (b.checking ? '正在核对…' : (b.warning || b.notice || '')))
+          .fontColor(Theme.TEXT_DIM).fontSize(12).lineHeight(18).layoutWeight(1)
+      }
+      if (this.canManage() && this.active() && (b.retry === 'board' || b.retry === 'more')) {
+        this.Action(b.retry === 'more' ? '重试这一页' : '重试此来源', false, !this.busy && !b.checking,
+          () => { this.load('/retry', { source: b.source }); })
+      }
+    }.width('100%')
+    if (this.explained === b.source && b.issue && !b.checking) { this.Info(b.warning) }
   }
 
   private episodes(item: SeriesItem): SeriesEpisode[] {
@@ -230,19 +266,22 @@ export struct DramaCatalog {
         .fontWeight(FontWeight.Medium).fontSize(15).fontColor(Theme.TEXT).width('100%')
       this.Info(`${item.source_name} · ${item.status}`)
       if (item.warning) { this.Info(item.warning, Theme.GOLD) }
+      else if (item.notice && !item.checking) { this.Info(item.notice, Theme.ACCENT_INK) }
       if (item.new_numbers.length > 0) {
         this.Info(`新到第 ${item.new_numbers.slice(0,8).join('、')} 集${item.new_numbers.length > 8 ? ' 等' : ''}`, Theme.ACCENT_INK)
       }
       if (!item.reference) {
         Flex({ wrap: FlexWrap.Wrap }) {
-          this.Action(this.expanded === item.key ? '收起' : '查看分集', false, !this.busy, () => { this.expand(item); })
-          this.Action(item.following ? '取消追更' : '追更', !item.following, !this.busy && (this.active() || item.following),
+          this.Action(this.expanded === item.key ? '收起' : item.disabled ? '查看记录' : '查看分集', false, !this.busy, () => { this.expand(item); })
+          this.Action(item.following ? '取消追更' : '追更', !item.following, !this.busy && ((this.active() && !item.disabled) || item.following),
             () => { this.load('/follow', { key: item.key, enabled: !item.following }); })
         }.width('100%')
         if (this.expanded === item.key) {
           Divider().color(Theme.STROKE)
           this.Info(item.checked_at ? `上次核对 ${stamp(item.checked_at)}` : '分集在原站打开')
-          if (this.episodes(item).length > 0) {
+          if (item.disabled) {
+            this.Info(item.episodes.length ? `上次列出 ${item.episodes.length} 集，已停用旧链接。` : '没有可用的旧链接。')
+          } else if (this.episodes(item).length > 0) {
             Flex({ wrap: FlexWrap.Wrap }) {
               ForEach(this.episodes(item), (ep: SeriesEpisode) => {
                 this.Action(`第${ep.number}集${item.new_numbers.includes(ep.number) ? ' · 新' : ''}`, item.new_numbers.includes(ep.number),
@@ -258,14 +297,27 @@ export struct DramaCatalog {
               this.Action('标记这次已读', true, !item.checking && !this.busy,
                 () => { this.load('/seen', { key: item.key, revision: item.revision }); })
             }
-            if (this.active() && this.canManage()) {
-              this.Action(item.checking ? '核对中' : '重新核对', false, !item.checking && !this.busy,
-                () => { this.load('/episodes', { key: item.key, refresh: true }); })
+            if (this.active() && this.canManage() && !item.disabled) {
+              this.Action(item.checking ? '核对中' : this.directory?.supports_repair ? '重新找链接' : '重新核对',
+                false, !item.checking && !this.busy, () => {
+                  if (this.directory?.supports_repair) { this.load('/repair', { key: item.key }); }
+                  else { this.load('/episodes', { key: item.key, refresh: true }); }
+                })
             }
-            if (publicPage(item.source, item.page_url)) {
+            if (!item.disabled && publicPage(item.source, item.page_url)) {
               this.Action('原站 ↗', false, true, () => { if (this.current()) { this.openSource(item.page_url); } })
             }
           }.width('100%')
+          if (this.alternatives(item).length > 0) {
+            this.Info('其他来源有同名剧，请核对版本')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.alternatives(item), (other: SeriesItem) => {
+                this.Action(other.source_name + ' ↗', false, true, () => {
+                  if (this.current()) { this.openSource(other.page_url); }
+                })
+              }, (other: SeriesItem) => other.key + '-' + String(this.version))
+            }.width('100%')
+          }
         }
       }
     }.alignItems(HorizontalAlign.Start).width('100%').padding(12).borderRadius(Theme.R_CARD)
@@ -307,8 +359,15 @@ export struct DramaCatalog {
         } else if (this.tab === 2 || (this.tab === 0 && (this.settings || (this.active() && !this.directory.checking)))) {
           ForEach(this.boards(), (b: SeriesBoard) => {
             this.Info(`${b.name} · ${b.count} 条  ${b.checking ? '查询中…' : stamp(b.checked_at)}`)
-            if (b.warning) { this.Info(b.warning, Theme.GOLD) }
+            if (!this.directory?.supports_repair && b.warning) { this.Info(b.warning, Theme.GOLD) }
           }, (b: SeriesBoard) => `${b.source}-${this.version}`)
+        }
+        if (this.directory.supports_repair && (this.tab !== 1 || this.settings)) {
+          ForEach(this.boards(), (b: SeriesBoard) => {
+            if (b.warning || b.notice) {
+              this.SourceStatus(b)
+            }
+          }, (b: SeriesBoard) => `issue-${b.source}-${this.version}`)
         }
         if (this.tab === 1 && this.directory.pending > 0) { this.Info(`还有 ${this.directory.pending} 部排队等候核对，可稍后回来查看。`) }
         if (this.message) { this.Info(this.message, Theme.ACCENT_INK) }

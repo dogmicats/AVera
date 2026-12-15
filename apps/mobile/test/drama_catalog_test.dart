@@ -13,9 +13,14 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  for (final admin in [false, true]) {
+  for (final (admin, repair) in [
+    (false, false),
+    (true, false),
+    (true, true),
+    (false, true),
+  ]) {
     testWidgets(
-      'Directory, private update, original sources and explicit acknowledgement $admin',
+      'Directory, private update, original sources and explicit acknowledgement $admin / repair $repair',
       (tester) async {
         final mutations = <String>[];
         bool following = true;
@@ -34,6 +39,12 @@ void main() {
               case '$catalog/episodes':
                 expect(body['key'], key);
                 expect(admin, true);
+              case '$catalog/retry':
+                expect(admin && repair, true);
+                expect(body, {'source': 'net'});
+              case '$catalog/repair':
+                expect(admin && repair, true);
+                expect(body, {'key': key});
               case '$catalog/setting':
                 expect(admin, true);
                 active = body['enabled'] == true;
@@ -68,6 +79,7 @@ void main() {
                   : {
                     'can_fetch': admin,
                     'active': active,
+                    if (repair) 'supports_repair': true,
                     'checking': false,
                     'more': !mutations.contains('/more'),
                     'unread': newEpisode ? 1 : 0,
@@ -77,10 +89,28 @@ void main() {
                         'name': '第二站',
                         'source': 'net',
                         'count': 0,
-                        'warning': '稍后再试',
+                        if (repair && !mutations.contains('/retry'))
+                          'issue': '目录暂不可用',
+                        'warning': mutations.contains('/retry') ? '' : '稍后再试',
+                        if (repair)
+                          'retry': mutations.contains('/retry') ? '' : 'board',
+                        if (mutations.contains('/retry'))
+                          'notice': '已重新读到 2 条目录。',
                       },
                     ],
                     'items': [
+                      if (repair)
+                        for (final safe in [true, false])
+                          {
+                            'key': safe ? 'same' : 'unsafe',
+                            'title': '银河来信',
+                            'source': 'net',
+                            'source_name': safe ? '另一个站' : '未验证',
+                            'page_url':
+                                safe
+                                    ? 'https://appnetflav.com/vod/detail/id/7.html'
+                                    : 'https://other.invalid/vod/detail/id/7.html',
+                          },
                       {
                         'key': key,
                         'title': '银河来信',
@@ -90,6 +120,9 @@ void main() {
                         'status': '已列出 2 集',
                         'new_numbers': newEpisode ? [2] : [],
                         'revision': 72,
+                        if (mutations.contains('/repair'))
+                          'notice': '已更新 1 个分集链接。',
+                        if (repair) 'same_title': ['same', 'unsafe'],
                         'page_url':
                             'https://user@hongguopian.com/vod/detail/id/1.html',
                         'episodes': [
@@ -189,7 +222,18 @@ void main() {
         expect(find.text('第4集'), findsNothing);
         expect(find.text('第5集'), findsNothing);
         expect(find.text('原站 ↗'), findsNothing);
-        expect(find.text('重新核对'), admin ? findsOneWidget : findsNothing);
+        if (repair) {
+          expect(find.text('另一个站 ↗'), findsOneWidget);
+          expect(find.text('未验证 ↗'), findsNothing);
+          expect(find.text('重新找链接'), admin ? findsOneWidget : findsNothing);
+          if (admin) {
+            await press('重新找链接');
+            expect(find.text('已更新 1 个分集链接。'), findsOneWidget);
+            expect(find.text('第2集 · 新'), findsOneWidget);
+          }
+        } else {
+          expect(find.text('重新核对'), admin ? findsOneWidget : findsNothing);
+        }
         await press('标记这次已读');
         expect(find.text('第2集'), findsOneWidget);
         await press('取消追更');
@@ -198,14 +242,29 @@ void main() {
         expect(find.text('追更'), findsNothing);
         expect(find.text('查看分集'), findsNothing);
         await press('站外新剧');
-        expect(find.textContaining('1 个来源暂未更新'), findsOneWidget);
-        expect(find.text('稍后再试'), findsNothing);
+        if (repair) {
+          expect(find.text('第二站 · 目录暂不可用'), findsOneWidget);
+          expect(find.text('稍后再试'), findsNothing);
+          await press('第二站 · 目录暂不可用');
+          expect(find.text('稍后再试'), findsOneWidget);
+          expect(find.text('重试此来源'), admin ? findsOneWidget : findsNothing);
+          if (admin) {
+            await press('重试此来源');
+            expect(find.textContaining('已重新读到'), findsOneWidget);
+            expect(find.text('重试此来源'), findsNothing);
+          }
+          await tester.enterText(find.byType(TextField).first, '剧场');
+          await tester.pumpAndSettle();
+        } else {
+          expect(find.textContaining('1 个来源暂未更新'), findsOneWidget);
+          expect(find.text('稍后再试'), findsNothing);
+        }
         await press('追更');
         if (admin) {
           await press('再找一页较早的剧');
           expect(find.text('再找一页较早的剧'), findsNothing);
           await press('站外设置');
-          expect(find.text('稍后再试'), findsOneWidget);
+          if (!repair) expect(find.text('稍后再试'), findsOneWidget);
           await press('暂停全服站外更新');
           expect(find.text('恢复全服站外更新'), findsOneWidget);
         }
@@ -216,8 +275,10 @@ void main() {
         expect(find.text('查看追更'), findsNothing);
         expect(mutations, [
           if (admin) '/episodes',
+          if (admin && repair) '/repair',
           '/seen',
           '/follow',
+          if (admin && repair) '/retry',
           '/follow',
           if (admin) '/more',
           if (admin) '/setting',

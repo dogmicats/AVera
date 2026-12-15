@@ -18,6 +18,7 @@ class Board:
     detail: str = ""
     grid: str = ""
     next_path: str = ""
+    movable_detail: bool = False
 
 
 _VOD_DETAIL = r"/vod/detail/id/([1-9]\d{0,9})\.html"
@@ -26,7 +27,7 @@ _VOD_DETAIL = r"/vod/detail/id/([1-9]\d{0,9})\.html"
 BOARDS = {
     "ai": Board("91 成人短剧", "https://www.ysttv.com", "/biaoqian/aichengrenduanju/",
                 r"/duanju/([1-9]\d{0,9})-[a-zA-Z0-9-]{1,210}/", "ep-grid",
-                "/biaoqian/aichengrenduanju/page/{page}/"),
+                "/biaoqian/aichengrenduanju/page/{page}/", movable_detail=True),
     # This site's next link repeats page one. Do not advertise it.
     "recent": Board("红果成人短剧", "https://hongguopian.com", "/label/recent.html",
                     _VOD_DETAIL, "wk-ep-grid"),
@@ -119,6 +120,12 @@ def _fetch(router, url):
         router, url, limit=1_000_000, timeout=6.0, follow_redirects=False,
         headers={"User-Agent": "AVera/0.3 (+https://github.com/dogmicats/AVera)", "Accept": "text/html"},
     )
+    if code in (404, 410):
+        raise Unavailable("原站找不到这个页面，地址可能已变。")
+    if 300 <= code < 400:
+        raise Unavailable("原站要求跳转，尚未确认新地址。")
+    if code == 429:
+        raise Unavailable("原站暂时限制访问，请稍后再试。")
     if code != 200 or "text/html" not in headers.get("content-type", "").lower():
         raise Unavailable("暂时读不到公开页面，稍后可再查。")
     return data
@@ -272,8 +279,35 @@ def parse_episodes(series, data):
     return [{"number": n, "page_url": board.origin + numbered[n]} for n in sorted(numbered)]
 
 
+def detail_board(series):
+    """A historical follow can outlive its provider or its permitted URL format."""
+    board = BOARDS.get(series["source"])
+    if board and board.detail and re.fullmatch(board.detail, series["path"]):
+        return board
+    return None
+
+
 def fetch_episodes(router, series):
-    board = BOARDS[series["source"]]
-    if not board.detail or not re.fullmatch(board.detail, series["path"]):
+    board = detail_board(series)
+    if not board:
         raise Unavailable("没有可核对的选集页。")
     return parse_episodes(series, _fetch(router, board.origin + series["path"]))
+
+
+def refreshed_series(router, series):
+    """Resolve a moving slug inside one directory. Never search by title or follow a redirect."""
+    board = detail_board(series)
+    if not board or not board.movable_detail:
+        return series
+    try:
+        candidates = fetch_board(router, series["source"])
+    except Exception:
+        # An off-chart title or an unavailable index can still have a working detail page.
+        return series
+    for fresh in candidates:
+        if (fresh["key"] == series["key"] and fresh["source"] == series["source"]
+                and _name(fresh["title"]).casefold() == _name(series["title"]).casefold()
+                and detail_board(fresh) == board
+                and re.fullmatch(board.detail, fresh["path"])[1] == re.fullmatch(board.detail, series["path"])[1]):
+            return fresh
+    return series

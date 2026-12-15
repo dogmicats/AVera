@@ -142,3 +142,33 @@ def test_extra_directories_limit_by_specific_category_and_accept_numbered_labels
     assert episodes[1]["page_url"] == cat.BOARDS[source].origin + path + "2.html"
     with pytest.raises(cat.Unavailable):
         cat.parse_episodes(rows[0], detail.replace(grid, "related").encode())
+
+
+def test_relink_requires_same_source_id_and_title_and_no_offsite_url(monkeypatch):
+    original = dict(source="ai", path="/duanju/2-moon/", title="星夜", key="e" * 24)
+    changed = dict(original, path="/duanju/2-changed/")
+    rows = [dict(changed, path="/duanju/3-changed/"), dict(changed, source="net"),
+            dict(changed, title="星夜 第二季"), dict(changed, key="f" * 24),
+            dict(changed, path="//example.com/duanju/2-other/")]
+    monkeypatch.setattr(cat, "fetch_board", lambda router, name: rows)
+    assert cat.refreshed_series(None, original) == original
+    rows.append(changed)
+    assert cat.refreshed_series(None, original) == changed
+    assert cat.detail_board(dict(original, source="retired")) is None
+    monkeypatch.setattr(cat, "fetch_board", lambda *args: (_ for _ in ()).throw(OSError))
+    assert cat.refreshed_series(None, original) == original
+
+
+@pytest.mark.parametrize("status,reason", [(404, "找不到"), (410, "找不到"), (302, "跳转"), (429, "限制")])
+def test_page_unavailable_shows_local_reason_without_leaking_address(monkeypatch, status, reason):
+    calls = []
+
+    def respond(router, url, **options):
+        calls.append(url)
+        assert options["follow_redirects"] is False
+        return status, {"location": "https://other.example/"}, b"not disclosed"
+
+    monkeypatch.setattr(cat, "public_fetch", respond)
+    with pytest.raises(cat.Unavailable, match=reason) as error:
+        cat.fetch_board(None, "net")
+    assert len(calls) == 1 and "example" not in str(error.value) and "disclosed" not in str(error.value)
