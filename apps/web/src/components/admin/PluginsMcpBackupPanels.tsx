@@ -1,3 +1,4 @@
+import { SiteRulesPanel } from './SiteRulesPanel';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -143,6 +144,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <SiteRulesPanel />
       {/* 六槽位插件市场（Schema 驱动自动表单） */}
       <div className="glass-card p-6 space-y-4">
         <SectionHeader

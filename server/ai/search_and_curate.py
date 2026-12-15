@@ -11,6 +11,8 @@ import time
 import urllib.parse
 
 import httpx
+
+from server.plugins.site_adapters import sites
 from server.domains import playback_history
 from server.cache import TTLCache
 from server.ai.vision import public_fetch
@@ -1274,17 +1276,28 @@ class SearchAndCurateService:
     def _manifest(self):
         config = self.mirrors.get_pools() if getattr(self, "mirrors", None) else {}
         mf = _radar_defaults()
+        view = sites(self.db)
+        for key in ("avbase", "r18dev"):
+            mf[key + "_base"] = view.origin(key)
         for sid in ("javdb", "javbus"):
             bases = config.get("pools", {}).get(sid) or mf[sid + "_mirrors"]
             active = config.get("active", {}).get(sid)
-            mf[sid + "_mirrors"] = list(dict.fromkeys(b for b in (active, *bases) if b))
+            mf[sid + "_mirrors"] = view.domains(sid, list(dict.fromkeys(b for b in (active, *bases) if b)))
         return mf
 
     def _http_fetch(self, url, headers=None, timeout=12):
         hdrs = {"User-Agent": _UA, "Accept-Language": "ja,zh-CN;q=0.9,en;q=0.8", **(headers or {})}
         try:
-            status, _, data = public_fetch(self.proxy_router, url, timeout=timeout, headers=hdrs)
-            return status, data.decode("utf-8", errors="replace")
+            view = sites(self.db)
+            site = view.match(url, ("javdb", "javbus", "avbase", "r18dev"))
+            if site:
+                url = view.url(site, url)
+                if hdrs.get("Referer"):
+                    hdrs["Referer"] = view.url(site, hdrs["Referer"])
+            status, _, data = public_fetch(self.proxy_router, url, timeout=timeout, headers=hdrs,
+                                            **({"follow_redirects": False} if site else {}))
+            content = data.decode("utf-8", errors="replace")
+            return status, view.page(site, url, content) if site else content
         except (OSError, ValueError, httpx.HTTPError):
             return 0, ""
 
@@ -1305,8 +1318,9 @@ class SearchAndCurateService:
             if re.fullmatch("[A-Za-z0-9]+", val) and val.lower() not in _JAVDB_RESERVED:
                 hints[key + "_id"] = val
         url = str(ids.get("avbase_url") or ids.get("avbase") or "")
-        if url.startswith("https://www.avbase.net/talents/"):
-            hints["avbase_url"] = url
+        origin = sites(self.db).origin("avbase")
+        if url.startswith(("https://www.avbase.net/talents/", origin + "/talents/")):
+            hints["avbase_url"] = origin + "/talents/" + url.split("/talents/", 1)[1]
         return hints
 
     def _save_provider_id(self, aid, provider, ext_id):
@@ -2437,7 +2451,8 @@ class SearchAndCurateService:
         # 3. Online AVWIKI lookup (graceful offline fallback via ProxyRouter)
         avwiki_hit = False
         try:
-            url = f"https://av-wiki.net/?s={quote(nm)}"
+            view = sites(self.db)
+            url = view.url("avwiki", f"https://av-wiki.net/?s={quote(nm)}")
             kw: dict[str, Any] = {
                 "timeout": 8.0,
                 "follow_redirects": True,
@@ -2450,7 +2465,7 @@ class SearchAndCurateService:
                 kw["trust_env"] = False
                 if px:
                     kw["proxy"] = px
-            with httpx.Client(**kw) as hc:
+            with httpx.Client(**view.client_options("avwiki", url, kw)) as hc:
                 resp = hc.get(url)
             if resp.status_code == 200 and resp.text:
                 # A search page also has navigation, suggestions and unrelated profiles.

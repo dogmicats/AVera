@@ -20,6 +20,8 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+
+from server.plugins.site_adapters import sites
 from PIL import Image, ImageOps
 
 from server.ai import vision
@@ -81,8 +83,11 @@ class CreatorVisualsService:
                     len({u for u in json.loads(row["preview_images_json"]) if self.cached_path(u)}) >= 2)
 
     def _fetch(self, url: str, limit: int):
+        view = sites(self.db)
+        url = view.asset(url)
         return vision.public_fetch(self.proxy_router, url, timeout=6.0, limit=limit,
-                                   headers=_HEADERS, transport=self.transport)
+                                   headers=_HEADERS, transport=self.transport,
+                                   **({"follow_redirects": False} if view.match(url, view.overrides) else {}))
 
     def cache_remote_image(self, url: str, *, require_face: bool = True) -> tuple[str, float] | None:
         return self._cache_candidate(url, require_face, set())
@@ -172,7 +177,7 @@ class CreatorVisualsService:
             next(iter(aliases), "") or ("网红" if row["kind"] == "cn_selfie" else "写真"))
         params = urlencode({"q": f"{row['canonical_name']} {hint}", "count": "14", "adlt": "off"})
         try:
-            status, _, raw = self._fetch("https://www.bing.com/images/async?" + params, 2 << 20)
+            status, _, raw = self._fetch(sites(self.db).url("bing", "https://www.bing.com/images/async?" + params), 2 << 20)
             if status != 200:
                 return []
             urls = re.findall(r'&quot;murl&quot;:&quot;(https?://.*?)&quot;', raw.decode("utf-8", "replace"))

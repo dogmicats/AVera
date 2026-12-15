@@ -5,7 +5,7 @@ typedef _Record = Map<String, dynamic>;
 List<_Record> _rows(dynamic values) =>
     values is List ? values.whereType<_Record>().toList() : [];
 
-Uri? _detailLink(String source, dynamic url) {
+Uri? _detailLink(String source, dynamic url, dynamic approved) {
   final uri = _sourcePage(url);
   if (uri == null ||
       uri.hasPort ||
@@ -13,6 +13,28 @@ Uri? _detailLink(String source, dynamic url) {
       uri.hasQuery ||
       uri.hasFragment) {
     return null;
+  }
+  if (approved != null) {
+    if (approved is! String ||
+        approved.length > 261 ||
+        url is! String ||
+        !RegExp(
+          r'^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$',
+        ).hasMatch(approved) ||
+        RegExp(
+          r'\.(?:local|lan|home|internal|localhost|onion|arpa)$',
+        ).hasMatch(approved) ||
+        !url.startsWith('$approved/') ||
+        uri.origin != approved) {
+      return null;
+    }
+    final path = url.substring(approved.length);
+    if (!RegExp(r'^/[a-zA-Z0-9._~/-]{1,420}$').hasMatch(path) ||
+        path.contains('//') ||
+        path.split('/').any((part) => part == '.' || part == '..')) {
+      return null;
+    }
+    return uri;
   }
   if (source == 'ai' &&
       uri.host == 'www.ysttv.com' &&
@@ -210,7 +232,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           !keys.contains(other['key'])) {
         continue;
       }
-      final url = _detailLink(source, other['page_url']);
+      final url = _detailLink(source, other['page_url'], other['site_origin']);
       if (url != null) {
         links.add(
           _button(
@@ -221,6 +243,23 @@ class _DramaCatalogState extends State<_DramaCatalog> {
       }
     }
     return links;
+  }
+
+  Future<void> _siteRules([String? source]) async {
+    if (!_manage || _busy) return;
+    final session = AveraAppScope.of(context).api.sessionKey;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder:
+            (_) => SiteRulesPage(
+              group: '短剧',
+              focus: source == null ? '' : 'drama.$source',
+            ),
+      ),
+    );
+    if (mounted && session == AveraAppScope.of(context).api.sessionKey) {
+      await _load();
+    }
   }
 
   Widget _sourceStatus(_Record b) {
@@ -298,7 +337,14 @@ class _DramaCatalogState extends State<_DramaCatalog> {
             ],
           ],
         ),
-        if (issue.isNotEmpty && open && !checking) _line(warning),
+        if (issue.isNotEmpty && open && !checking) ...[
+          _line(warning),
+          if (_manage && _data?['supports_site_rules'] == true)
+            _button(
+              '修复站点',
+              _busy ? null : () => _siteRules(_sanitizeNotice(b['source'])),
+            ),
+        ],
       ],
     );
   }
@@ -323,12 +369,12 @@ class _DramaCatalogState extends State<_DramaCatalog> {
                 .where((n) => n > 0)
                 .toSet()
             : <int>{};
-    final page = _detailLink(source, it['page_url']);
+    final page = _detailLink(source, it['page_url'], it['site_origin']);
     final checked = _stamp(it['checked_at']);
     final links = <Widget>[];
     if (opened && !reference && !disabled) {
       for (final ep in _rows(it['episodes'])) {
-        final url = _detailLink(source, ep['page_url']);
+        final url = _detailLink(source, ep['page_url'], it['site_origin']);
         final n = _toSafeInt(ep['number']);
         if (url != null && n > 0) {
           links.add(
@@ -488,7 +534,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
             )
             .toList();
     final boards = _boards.where(
-      (b) => ['charts', 'calendar'].contains(b['source']) == (_tab == 2),
+      (b) =>
+          (b['reference'] ?? ['charts', 'calendar'].contains(b['source'])) ==
+          (_tab == 2),
     );
     final issues =
         boards.where((b) => _sanitizeNotice(b['warning']).isNotEmpty).length;
@@ -535,6 +583,8 @@ class _DramaCatalogState extends State<_DramaCatalog> {
                   ? "还没有查询站外目录。"
                   : "站外更新已暂停，保留上次结果。"}${_manage ? "服务器访问公开目录和选集页，仅追更后约每 4 小时核对。开关影响全服，个人追更各自可见。" : "请管理员开启站外更新。"}',
             ),
+            if (_manage && _settings && _data?['supports_site_rules'] == true)
+              _button('站点规则', _busy ? null : () => _siteRules()),
             if (_manage)
               _button(
                 _active

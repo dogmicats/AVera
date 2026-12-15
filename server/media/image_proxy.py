@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 if TYPE_CHECKING:
     from server.context import AppContext
 
@@ -246,7 +248,16 @@ def fetch_remote_image_cached(
     """Safely fetch a remote image via ProxyRouter with SSRF protection, Referer & bounded disk cache."""
     emby_bases = configured_emby_bases(ctx)
     allowed_bases = tuple(b for b, _k in emby_bases)
-    ok, _reason = is_safe_public_url(url, allowed_internal_bases=allowed_bases)
+    view = sites(ctx)
+    # A plugin cannot acquire a configured library's authentication by choosing its origin.
+    moved = view.asset(url) if not any(_url_matches_origin_base(url, b) for b in allowed_bases) else url
+    if moved != url and any(_url_matches_origin_base(moved, b) for b in allowed_bases):
+        raise PermissionError("请核对图片站点地址。")
+    adjusted = bool(view.match(moved, view.overrides)) and not any(
+        _url_matches_origin_base(url, b) for b in allowed_bases)
+    url = moved
+    ok, _reason = is_safe_public_url(url, allowed_internal_bases=allowed_bases,
+                                    fail_closed_on_dns=adjusted)
     if not ok:
         raise PermissionError(f"Blocked unsafe remote image URL: {_reason}")
 
@@ -275,6 +286,8 @@ def fetch_remote_image_cached(
         if channel != "local_direct":
             ref = referer_for_url(current_url)
             if ref:
+                ref = view.generated(ref, view.overrides)
+            if ref:
                 headers["Referer"] = ref
         _ch, proxy = ctx.proxy_router.resolve(current_url, channel=channel)
         ok, reason = is_safe_public_url(
@@ -297,6 +310,8 @@ def fetch_remote_image_cached(
                         ok_hop, reason_hop = is_safe_public_url(nxt, allowed_internal_bases=allowed_bases)
                         if not ok_hop:
                             raise PermissionError(f"Blocked unsafe redirect target: {reason_hop}")
+                        if adjusted and not _url_matches_origin_base(nxt, url):
+                            return None
                         current_url = nxt
                         continue
                     if resp.status_code != 200:

@@ -4,10 +4,14 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from html.parser import HTMLParser
 
 from server.ai.vision import public_fetch
+from server.plugins.site_adapters import DEFAULTS, public_path
 
 
 @dataclass(frozen=True)
@@ -15,29 +19,55 @@ class Board:
     name: str
     origin: str
     path: str
-    detail: str = ""
-    grid: str = ""
-    next_path: str = ""
-    movable_detail: bool = False
+    detail: str
+    grid: str
+    next_path: str
+    movable_detail: bool
+    rule: dict
+    episode: str
 
 
-_VOD_DETAIL = r"/vod/detail/id/([1-9]\d{0,9})\.html"
+def _pattern(template):
+    rx = re.escape(template)
+    for name, value in (("id", r"[1-9]\d{0,9}"), ("slug", "[a-zA-Z0-9-]{1,210}"),
+                        ("episode", r"[1-9]\d{0,3}"), ("index", r"[1-9]\d{0,3}")):
+        rx = rx.replace(re.escape("{" + name + "}"), f"(?P<{name}>{value})")
+    return rx
 
-# Keep site-specific markup and URL patterns here. No site address comes from a client.
-BOARDS = {
-    "ai": Board("91 成人短剧", "https://www.ysttv.com", "/biaoqian/aichengrenduanju/",
-                r"/duanju/([1-9]\d{0,9})-[a-zA-Z0-9-]{1,210}/", "ep-grid",
-                "/biaoqian/aichengrenduanju/page/{page}/", movable_detail=True),
-    # This site's next link repeats page one. Do not advertise it.
-    "recent": Board("红果成人短剧", "https://hongguopian.com", "/label/recent.html",
-                    _VOD_DETAIL, "wk-ep-grid"),
-    "net": Board("Netflav 短剧", "https://appnetflav.com", "/vod/type/id/2.html",
-                 _VOD_DETAIL, "episode-list", "/vod/show/id/2/page/{page}.html"),
-    "happ": Board("红果 AI 专栏", "https://apphongguo.com", "/vod/type/id/25.html",
-                  _VOD_DETAIL, "play-episode-grid", "/vod/show/id/25/page/{page}.html"),
-    "calendar": Board("黄果更新表", "https://www.hgdjweb.com.cn", "/schedule/"),
-    "charts": Board("黄果推荐榜", "https://www.hgdjweb.com.cn", "/charts/"),
-}
+
+def compile_board(spec):
+    rule = spec["board"]
+    return Board(spec["name"], spec["origin"], rule["path"], _pattern(rule.get("detail", "")),
+                 rule.get("grid", ""), rule.get("next", ""), rule["layout"] == "slug", rule,
+                 _pattern(rule.get("episode", "")))
+
+
+BOARDS = {k[6:]: compile_board(v) for k, v in DEFAULTS.items() if k.startswith("drama.")}
+_current = ContextVar("catalogue_snapshot", default=None)
+
+
+def boards():
+    view = _current.get()
+    return BOARDS if view is None else view
+
+
+@contextmanager
+def using(overrides):
+    """A preview, worker or second AVera instance cannot mutate another request's board definitions."""
+    view = BOARDS.copy()
+    for site, value in overrides.items():
+        if site.startswith("drama."):
+            if value is None:
+                view.pop(site[6:], None)
+            else:
+                view[site[6:]] = compile_board(value)
+    token = _current.set(view)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
 MAX_EPISODES = 500
 MAX_PER_BOARD = 60
 MAX_PAGES = 8
@@ -140,47 +170,68 @@ def _total(text):
     return int(n[1]) if n else 0
 
 
+def _node(selector):
+    tag, _, cls = selector.partition(".")
+    return tag, cls
+
+
+def _href(board, anchor):
+    raw = anchor.attrs.get("href") or ""
+    if board.rule.get("absolute_links") and raw.startswith(board.origin + "/"):
+        raw = raw[len(board.origin):]
+    return raw if public_path(raw) else ""
+
+
+def _select(element, rule, field):
+    found = element.first(*_node(rule[field]))
+    secondary = rule.get(field + "_fallback")
+    return element.first(*_node(secondary)) if found is None and secondary else found
+
+
 def _cards(doc, source):
-    if source == "ai":
-        if "AI成人短剧" not in doc.label("h1"):
-            return
-        for el in doc.find("a", "card"):
-            if not el.label("div", "meta").startswith("成人短剧"):
+    board = boards()[source]
+    r = board.rule
+    layout = r["layout"]
+    heading = doc.label("h1")
+    expected = r.get("heading")
+    if expected and (expected not in heading if layout in ("slug", "recent") else expected != heading):
+        return
+    groups = doc.find(*_node(r["group"])) if "group" in r else (doc,)
+    for listing in groups:
+        for el in listing.find(*_node(r["card"])):
+            title = _select(el, r, "title")
+            if not title:
                 continue
-            yield el.label("h3"), el.attrs.get("href", ""), el.label("span", "eps-flag"), 0
-    elif source == "recent":
-        if "最近更新" not in doc.label("h1"):
-            return
-        for el in doc.find("article", "film-card"):
-            heading = el.first("h3")
-            anchor = heading.first("a") if heading else None
-            meta = el.label("p", "wk-wide-m").split("·")
-            if anchor and len(meta) > 1 and "AI短" in meta[0]:
-                yield anchor.text(), anchor.attrs.get("href", ""), meta[1].strip(), 0
-    elif source == "net":
-        if doc.label("h1") != "NetflavAI成人短剧":
-            return
-        for el in doc.find("article", "film-card"):
-            heading = el.first("h3", "film-title")
-            anchor = heading.first("a") if heading else None
-            meta = el.first("div", "film-meta")
-            if anchor and meta and any(a.attrs.get("href") == BOARDS[source].path for a in meta.find("a")):
-                yield anchor.text(), anchor.attrs.get("href", ""), el.label("span", "poster-label"), 0
-    elif source == "happ":
-        if doc.label("h1") != "红果AI成人短剧":
-            return
-        for el in doc.find("a", "drama-data-card"):
-            if "AI短" in el.label("span", "drama-tags"):
-                yield el.label("h3"), el.attrs.get("href", ""), el.label("span", "drama-episodes"), 0
-    elif source == "calendar":
-        for el in doc.find("article", "poster"):
-            yield el.label("h3"), "", el.label("span", "episode"), 0
-    elif source == "charts":
-        for listing in doc.find("ol", "ranking-board"):
-            for el in listing.find("li"):
-                rank = el.label("strong")
+            marker = _select(el, r, "progress")
+            progress = marker.text() if marker else ""
+            if layout == "charts":
+                rank = el.label(*_node(r["rank"]))
                 if re.fullmatch(r"\d{1,3}", rank):
-                    yield el.label("h3"), "", el.label("small"), int(rank)
+                    yield title.text(), "", progress, int(rank)
+                continue
+            if layout == "calendar":
+                yield title.text(), "", progress, 0
+                continue
+            meta = el.first(*_node(r["category"]))
+            if not meta:
+                continue
+            if layout == "slug" and not meta.text().startswith(r["label"]):
+                continue
+            if layout == "column" and r["label"] not in meta.text():
+                continue
+            if layout == "recent":
+                parts = meta.text().split("·")
+                if r["label"] not in parts[0]:
+                    continue
+                if r["progress"] == r["category"]:
+                    if len(parts) < 2:
+                        continue
+                    progress = parts[1].strip()
+            if layout == "category" and not any(_href(board, a) == board.path for a in meta.find("a")):
+                continue
+            anchor = title.first(*_node(r["anchor"])) if "anchor" in r else el
+            if anchor:
+                yield (anchor.text() if "anchor" in r else title.text()), _href(board, anchor), progress, 0
 
 
 class DirectoryPage(list):
@@ -191,14 +242,14 @@ class DirectoryPage(list):
 
 
 def _older_path(source, page):
-    template = BOARDS[source].next_path
+    template = boards()[source].next_path
     if not template or type(page) is not int or not 2 <= page <= MAX_PAGES:
         raise Unavailable("这个来源暂时没有更多可查的页面。")
     return template.format(page=page)
 
 
 def parse_board(source, data, *, page=1):
-    board = BOARDS[source]
+    board = boards()[source]
     items = {}
     doc = _page(data)
     for name, path, progress, rank in _cards(doc, source):
@@ -208,9 +259,9 @@ def parse_board(source, data, *, page=1):
         identity = ""
         if board.detail:
             match = re.fullmatch(board.detail, path)
-            if not match:
+            if not match or not public_path(path):
                 continue
-            identity = match[1]
+            identity = match["id"]
         # A reused ID or a similarly named work in another season/source must not steal a follow.
         key = hashlib.sha256(f"{source}:{identity}:{title.casefold()}".encode()).hexdigest()[:24]
         count = _total(progress)
@@ -225,48 +276,117 @@ def parse_board(source, data, *, page=1):
     next_page = 0
     if board.next_path and page < MAX_PAGES:
         expected = _older_path(source, page + 1)
-        if any(el.attrs.get("href") == expected and "下一页" in el.text() for el in doc.find("a")):
+        if any(_href(board, el) == expected and "下一页" in el.text() for el in doc.find("a")):
             next_page = page + 1
-    return DirectoryPage(items.values(), next_page)
+    return DirectoryPage((remember(item) for item in items.values()), next_page)
 
 
 def fetch_older(router, source, page):
     path = _older_path(source, page)
-    return parse_board(source, _fetch(router, BOARDS[source].origin + path), page=page)
+    return parse_board(source, _fetch(router, boards()[source].origin + path), page=page)
 
 
 def fetch_board(router, source):
-    board = BOARDS[source]
+    board = boards()[source]
     return parse_board(source, _fetch(router, board.origin + board.path))
+
+
+def _slot(board, detail, href, number):
+    if not board.episode or not public_path(href):
+        return ""
+    series = re.fullmatch(board.detail, detail)
+    episode = re.fullmatch(board.episode, href)
+    if not series or not episode or series.groupdict() != {k: episode.groupdict().get(k) for k in series.groupdict()}:
+        return ""
+    if board.movable_detail:
+        return str(number) if episode["episode"] == str(number) else ""
+    return episode["index"]
+
+
+def remember(series, episodes=()):
+    """Persist the source's identity and slot separately, never infer a slot from episode order."""
+    board = detail_board(series)
+    if not board:
+        return series
+    match = re.fullmatch(board.detail, series["path"])
+    slots = {}
+    for ep in episodes:
+        path = urlsplit(ep["page_url"]).path
+        if slot := _slot(board, series["path"], path, ep["number"]):
+            slots[str(ep["number"])] = slot
+    return dict(series, locator=match.groupdict(), slots=slots)
+
+
+def relocate(series):
+    """Render a previous locator with the current template, including after an undo."""
+    src = series["source"]
+    board = boards().get(src)
+    if not board or not board.detail:
+        return series
+    locator = series.get("locator")
+    if not locator:
+        original = BOARDS.get(src)
+        match = original and original.detail and re.fullmatch(original.detail, series["path"])
+        if not match:
+            return series
+        locator = match.groupdict()
+    if set(locator) != ({"id", "slug"} if board.movable_detail else {"id"}):
+        return series
+    path = board.rule["detail"].format_map(locator)
+    if public_path(path) and re.fullmatch(board.detail, path):
+        return dict(series, path=path)
+    return series
+
+
+def verified_links(series, saved, episodes):
+    """The active host is authoritative. Legacy cached absolute URLs never authorize a host."""
+    board = detail_board(series)
+    if not board:
+        return []
+    original = BOARDS.get(series["source"])
+    detail = re.fullmatch(board.detail, series["path"]).groupdict()
+    results = []
+    for ep in episodes:
+        number = ep["number"]
+        slot = saved.get("slots", {}).get(str(number), "")
+        if not slot and original:
+            try:
+                slot = _slot(original, saved["path"], urlsplit(ep["page_url"]).path, number)
+            except ValueError:
+                slot = ""
+        url = ""
+        if slot:
+            path = board.rule["episode"].format(**detail, index=slot, episode=number)
+            if _slot(board, series["path"], path, number):
+                url = board.origin + path
+        results.append(dict(number=number, page_url=url))
+    return results
 
 
 def parse_episodes(series, data):
     source, path = series["source"], series["path"]
-    board = BOARDS[source]
+    board = boards()[source]
     match = re.fullmatch(board.detail, path) if board.detail else None
     if not match:
         raise Unavailable("这个来源只提供榜单。")
     doc = _page(data)
     if _name(doc.label("h1")).casefold() != _name(series["title"]).casefold():
         raise Unavailable("剧目名称有变化，暂不合并，请到来源页核对。")
-    grid = doc.first("div", board.grid)
+    grid = _select(doc, board.rule, "grid")
     numbered = {}
     paths = set()
     if grid:
         for anchor in grid.find("a"):
             # The player index is often an ordinal. After a missing episode it differs from the label.
             label = re.fullmatch(r"(?:第\s*)?0{0,3}([1-9]\d{0,3})(?:\s*集)?", anchor.text())
-            href = anchor.attrs.get("href", "")
+            href = _href(board, anchor)
             if not label:
                 continue
             number = int(label[1])
             advertised = _total(anchor.attrs.get("title", ""))
             if advertised and advertised != number:
                 continue
-            if source == "ai":
-                if href != f"{path}{number}/":
-                    continue
-            elif not re.fullmatch(rf"/vod/play/id/{match[1]}/sid/1/nid/[1-9]\d{{0,3}}\.html", href):
+            if not _slot(board, path, href, number):
                 continue
             if number in numbered and numbered[number] == href:
                 continue
@@ -281,8 +401,8 @@ def parse_episodes(series, data):
 
 def detail_board(series):
     """A historical follow can outlive its provider or its permitted URL format."""
-    board = BOARDS.get(series["source"])
-    if board and board.detail and re.fullmatch(board.detail, series["path"]):
+    board = boards().get(series["source"])
+    if board and board.detail and public_path(series["path"]) and re.fullmatch(board.detail, series["path"]):
         return board
     return None
 
@@ -308,6 +428,6 @@ def refreshed_series(router, series):
         if (fresh["key"] == series["key"] and fresh["source"] == series["source"]
                 and _name(fresh["title"]).casefold() == _name(series["title"]).casefold()
                 and detail_board(fresh) == board
-                and re.fullmatch(board.detail, fresh["path"])[1] == re.fullmatch(board.detail, series["path"])[1]):
+                and re.fullmatch(board.detail, fresh["path"])["id"] == re.fullmatch(board.detail, series["path"])["id"]):
             return fresh
     return series

@@ -57,6 +57,9 @@ export interface ShortDramaItem {
 
 export interface ShortDramaState {
   catalog_available?: boolean;
+  feed_tools?: boolean;
+  feed_undo?: { id: number; receipt: string };
+  feed_preview?: { id: number; host: string; count: number; overlap: number; previous: number; titles: string[]; receipt: string };
   can_fetch: boolean;
   feeds: ShortDramaFeed[];
   items: ShortDramaItem[];
@@ -74,6 +77,7 @@ type BusyAction =
   | { type: 'import' }
   | { type: 'follow'; key: string }
   | { type: 'keep'; id: number }
+  | { type: 'feed'; id: number }
   | { type: 'remove'; id: number };
 
 const MODE_LABELS: Record<ShortDramaFeed['mode'], string> = {
@@ -189,11 +193,67 @@ function normalizeState(raw: unknown): ShortDramaState {
 
   return {
     catalog_available: obj.catalog_available === true,
+    feed_tools: obj.feed_tools === true,
+    feed_preview: obj.feed_preview && /^[0-9a-f]{32}$/.test(obj.feed_preview.receipt) ? {
+      id: Number(obj.feed_preview.id), receipt: obj.feed_preview.receipt,
+      host: sanitizeTextNotice(obj.feed_preview.host), count: Number(obj.feed_preview.count) || 0,
+      previous: Number(obj.feed_preview.previous) || 0, overlap: Number(obj.feed_preview.overlap) || 0,
+      titles: normalizeStringList(obj.feed_preview.titles).slice(0, 3),
+    } : undefined,
+    feed_undo: obj.feed_undo && /^[0-9a-f]{32}$/.test(obj.feed_undo.receipt) ?
+      { id: Number(obj.feed_undo.id), receipt: obj.feed_undo.receipt } : undefined,
     can_fetch: Boolean(obj.can_fetch),
     feeds,
     items,
     message: sanitizeTextNotice(obj.message),
   };
+}
+
+function FeedRepair({ id, current, busy, send }: {
+  id: number; current: ShortDramaState; busy: boolean;
+  send: (payload: Record<string, unknown>, success?: (next: ShortDramaState) => void) => void;
+}) {
+  const [edit, setEdit] = useState(false);
+  const [address, setAddress] = useState('');
+  const [proof, setProof] = useState('');
+  const preview = proof && current.feed_preview?.id === id && proof === current.feed_preview.receipt
+    ? current.feed_preview : undefined;
+  const undo = current.feed_undo?.id === id && current.feed_undo;
+  const button = 'inline-flex items-center min-h-9 px-3 rounded-full text-xs text-[var(--text-primary)] border border-[var(--stroke)] hover:bg-[var(--soft)] disabled:opacity-50';
+  const close = () => { setEdit(false); setAddress(''); setProof(''); };
+  return <div className="space-y-2 pt-1.5 text-xs text-[var(--text-secondary)]">
+    <div className="flex flex-wrap gap-2 items-center">
+      {!edit && <button type="button" disabled={busy} className={button} onClick={() => send({ action: 'retry' })}>重试此来源</button>}
+      <button type="button" disabled={busy} className={button} onClick={() => edit ? close() : setEdit(true)}>
+        {edit ? '取消换址' : '更换地址'}
+      </button>
+      {!edit && undo && <>
+        <button type="button" disabled={busy} className={button} onClick={() => send({ action: 'undo', receipt: undo.receipt })}>
+          撤回换址
+        </button>
+        <span>10 分钟内可撤回，请先不要刷新。</span>
+      </>}
+    </div>
+    {edit && <form className="space-y-2" onSubmit={e => {
+      e.preventDefault();
+      if (!busy && address.trim()) send({ action: 'preview', address: address.trim() },
+        next => setProof(next.feed_preview?.receipt || ''));
+    }}>
+      <div className="flex flex-wrap gap-2">
+        <input type="url" required className="flex-1 min-h-10 min-w-0 rounded-xl border border-[var(--stroke)] bg-transparent px-3"
+          spellCheck={false} maxLength={1800} value={address} aria-label="新榜单地址" placeholder="新榜单的 HTTPS 地址"
+          autoComplete="off" disabled={busy} onChange={e => { setAddress(e.target.value); setProof(''); }} />
+        <button type="submit" className={button} disabled={busy || !address.trim()}>试读榜单</button>
+      </div>
+      {preview && <div className="space-y-1.5 leading-relaxed">
+        <p className="break-all">{preview.host} · 读到 {preview.count} 条。原来的 {preview.previous} 部中，有 {preview.overlap} 部同名。</p>
+        <p className="break-words">{preview.titles.join('、')}</p>
+        <p className={preview.overlap ? '' : 'text-[var(--gold)]'}>替换这份榜单，保留你的追更和已留存内容。请核对是否为原站。</p>
+        <button type="button" className={button + ' bg-[var(--soft)]'} disabled={busy}
+          onClick={() => send({ action: 'replace', receipt: preview.receipt }, close)}>确认替换</button>
+      </div>}
+    </form>}
+  </div>;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -652,7 +712,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                   key={feed.id}
                   className="rounded-2xl bg-white/[0.03] border border-[var(--stroke)] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
                 >
-                  <div className="min-w-0 space-y-1">
+                  <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs font-semibold text-white truncate max-w-full">
                         {feed.name}
@@ -675,6 +735,10 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                         <span className="break-words">{feed.warning}</span>
                       </p>
                     ) : null}
+                    {canFetch && state?.feed_tools && feed.mode === 'feed' && !isConfirming &&
+                      <FeedRepair id={feed.id} current={state} busy={busyAction !== null || loading}
+                        send={(payload, success) => void runPost('/api/v1/short-dramas/feed', { id: feed.id, ...payload },
+                          { type: 'feed', id: feed.id }, '未收到确认，请刷新后核对这份来源。', success)} />}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">

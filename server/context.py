@@ -47,6 +47,7 @@ from server.ingest.local_copies import LocalCopyService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.drama_tracker import DramaTracker
+from server.ingest.short_dramas import FeedRepair
 from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.events import ClientEventHub
 from server.mcp.server import AveraMCPServer
@@ -59,6 +60,7 @@ from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
 from server.media.vhash import PerceptualDedupService
 from server.network.discovery import LanDiscoveryService
 from server.plugins.manager import PluginManager
+from server.plugins.site_rules import SiteRules
 from server.providers.emby_jellyfin import EmbyJellyfinProvider
 from server.providers.legacy_amane import LegacyAmaneProvider
 from server.providers.local_dir import LocalDirProvider
@@ -105,6 +107,8 @@ class AppContext:
         self.proxy_router = ProxyRouter(ProxyChannelsConfig())
         self.reload_path_mappings()
         self.reload_proxy_config()
+        self.site_rules = SiteRules(self.db, self.proxy_router)
+        self.proxy_router.site_rules = self.db.site_rules = self.site_rules
 
         self.thumbs = ThumbnailPipeline(settings.thumbs_dir, max_cache_mb=settings.thumb_cache_max_mb)
         self.play_cache = CloudBlockCache(settings.play_cache_dir, max_cache_mb=settings.play_cache_max_mb)
@@ -174,6 +178,7 @@ class AppContext:
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.pool.sniffer = self.sniffer
         self.drama_tracker = DramaTracker(self.db, self.proxy_router)
+        self.feed_repair = FeedRepair()
         self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)
         self.plugins = PluginManager(
             self.db,

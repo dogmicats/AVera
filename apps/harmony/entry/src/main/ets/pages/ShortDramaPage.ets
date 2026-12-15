@@ -37,7 +37,26 @@ interface ShortDramaItem {
   episodes: ShortDramaEpisode[];
 }
 
+interface FeedAction {
+  id: number;
+  action: string;
+  address?: string;
+  receipt?: string;
+}
+
+interface FeedReceipt { id: number; receipt: string; }
+interface FeedPreview extends FeedReceipt {
+  host: string;
+  previous: number;
+  overlap: number;
+  count: number;
+  titles: string[];
+}
+
 interface ShortDramaState {
+  feed_tools?: boolean;
+  feed_preview?: FeedPreview;
+  feed_undo?: FeedReceipt;
   catalog_available: boolean;
   can_fetch: boolean;
   feeds: ShortDramaFeed[];
@@ -233,6 +252,9 @@ function parseState(rawText: string): ShortDramaState {
 
   return {
     catalog_available: obj['catalog_available'] === true,
+    feed_tools: obj['feed_tools'] === true,
+    feed_preview: obj['feed_preview'] as FeedPreview | undefined,
+    feed_undo: obj['feed_undo'] as FeedReceipt | undefined,
     can_fetch: Boolean(obj['can_fetch']),
     feeds: feeds,
     items: items,
@@ -323,6 +345,9 @@ struct ShortDramaPage {
   @State sourceName: string = '';
   @State sourceContent: string = '';
   @State confirmRemoveId: number = -1;
+  @State repairId: number = -1;
+  @State feedAddress: string = '';
+  @State previewReceipt: string = '';
   @State loggedOut: boolean = false;
 
   private alive: boolean = true;
@@ -378,6 +403,7 @@ struct ShortDramaPage {
     this.sourcesOpen = false;
     this.sourceName = '';
     this.sourceContent = '';
+    this.editFeed(-1);
     this.confirmRemoveId = -1;
     if (!this.hasActiveSession()) {
       this.loggedOut = true;
@@ -514,6 +540,83 @@ struct ShortDramaPage {
       '',
       '嗅探更新失败，已保留现有结果，请稍后重试。'
     );
+  }
+
+  private editFeed(id: number): void {
+    this.repairId = id;
+    this.feedAddress = '';
+    this.previewReceipt = '';
+    this.confirmRemoveId = -1;
+  }
+
+  private previewReady(id: number): boolean {
+    const preview = this.state?.feed_preview;
+    return !!preview && this.repairId === id && id === preview.id && this.previewReceipt.length > 0 &&
+      preview.receipt === this.previewReceipt;
+  }
+
+  private updateFeed(id: number, action: string): void {
+    if (this.isBusy() || !this.canFetchNow() || this.loading || !this.state?.feed_tools) { return; }
+    const payload: FeedAction = { id: id, action: action };
+    if (action === 'preview') {
+      if (!this.feedAddress.trim()) { return; }
+      payload.address = this.feedAddress.trim();
+    } else if (action === 'replace') {
+      if (!this.previewReady(id)) { return; }
+      payload.receipt = this.previewReceipt;
+    } else if (action === 'undo') {
+      if (this.state?.feed_undo?.id !== id) { return; }
+      payload.receipt = this.state.feed_undo.receipt;
+    }
+    this.runPost('/api/v1/short-dramas/feed', JSON.stringify(payload), 'feed', id.toString(),
+      '未收到确认，请刷新后核对这份来源。', (next: ShortDramaState) => {
+        if (action === 'preview') {
+          this.previewReceipt = next.feed_preview?.receipt || '';
+        } else {
+          this.editFeed(-1);
+        }
+      });
+  }
+
+  @Builder
+  FeedButton(title: string, doAction: () => void) {
+    Text(title).fontSize(12).fontColor(Theme.ACCENT_INK).constraintSize({ minHeight: 38 })
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(Theme.R_PILL)
+      .backgroundColor(Theme.ACCENT_SOFT).margin({ right: 6, bottom: 6 })
+      .enabled(!this.isBusy() && !this.loading).onClick(doAction)
+  }
+
+  @Builder
+  RepairFeed(id: number) {
+    Flex({ wrap: FlexWrap.Wrap }) {
+      if (this.repairId !== id) {
+        this.FeedButton('重试此来源', () => { this.updateFeed(id, 'retry'); })
+        this.FeedButton('更换地址', () => { this.editFeed(id); })
+        if (this.state?.feed_undo?.id === id) {
+          this.FeedButton('撤回换址', () => { this.updateFeed(id, 'undo'); })
+          Text('10 分钟内可撤回，请先不要刷新。').fontSize(12).fontColor(Theme.TEXT_DIM)
+        }
+      } else {
+        TextInput({ text: this.feedAddress, placeholder: '新榜单的 HTTPS 地址' })
+          .width('100%').maxLength(1800).fontSize(14).backgroundColor(Theme.BG)
+          .fontColor(Theme.TEXT).placeholderColor(Theme.TEXT_DIM).enabled(!this.isBusy())
+          .margin({ bottom: 8 }).onChange((value: string) => {
+            this.feedAddress = value;
+            this.previewReceipt = '';
+          })
+        if (this.previewReady(id) && this.state?.feed_preview) {
+          Text(`${this.state.feed_preview.host} · 读到 ${this.state.feed_preview.count} 条，` +
+            `原来的 ${this.state.feed_preview.previous} 部中有 ${this.state.feed_preview.overlap} 部同名。\n` +
+            this.state.feed_preview.titles.join('、') + '\n替换仅影响这份榜单，追更和留存保留。')
+            .fontColor(this.state.feed_preview.overlap ? Theme.TEXT : Theme.GOLD)
+            .fontSize(13).lineHeight(20).width('100%').margin({ bottom: 8 })
+          this.FeedButton('确认替换', () => { this.updateFeed(id, 'replace'); })
+        } else {
+          this.FeedButton('试读榜单', () => { this.updateFeed(id, 'preview'); })
+        }
+        this.FeedButton('取消换址', () => { this.editFeed(-1); })
+      }
+    }.width('100%')
   }
 
   private handleImport(): void {
@@ -872,6 +975,9 @@ struct ShortDramaPage {
                   .width('100%')
               }
 
+              if (feed.mode === 'feed' && this.state?.feed_tools && this.canFetchNow() && this.confirmRemoveId !== feed.id) {
+                this.RepairFeed(feed.id)
+              }
               Row({ space: 8 }) {
                 Blank()
                 if (this.confirmRemoveId === feed.id) {
@@ -911,6 +1017,7 @@ struct ShortDramaPage {
                     .opacity(this.isBusy() ? 0.45 : 1)
                     .onClick(() => {
                       if (!this.isBusy()) {
+                        this.editFeed(-1);
                         this.confirmRemoveId = feed.id;
                       }
                     })

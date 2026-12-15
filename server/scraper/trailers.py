@@ -6,6 +6,8 @@ import json
 from typing import Any, Iterator
 
 import httpx
+
+from server.plugins.site_adapters import sites
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
@@ -54,6 +56,11 @@ class TrailerProxyService:
         if not urls:
             raise HTTPException(status_code=404, detail="该影片暂无可用预告片地址")
         target_url = urls[index if 0 <= index < len(urls) else 0]
+        view = sites(self.proxy_router)
+        site = ""
+        if "?" not in target_url and "#" not in target_url:
+            site = view.match(target_url, ("javtrailers", "javdb", "javbus", "giga", "mgstage", "fc2_market"))
+            target_url = view.url(site, target_url)
         # DMM automatically routes via site_proxy channel if configured
         channel = "site_proxy" if "dmm.co.jp" in target_url.lower() else "scraper_proxy"
         _eff, proxy = self.proxy_router.resolve(target_url, channel=channel)
@@ -68,8 +75,16 @@ class TrailerProxyService:
         elif proxy:
             kwargs["proxy"] = proxy
 
-        client = httpx.Client(**kwargs)
-        resp = client.send(client.build_request("GET", target_url, headers=req_headers), stream=True)
+        client = httpx.Client(**view.client_options(site, target_url, kwargs))
+        try:
+            resp = client.send(client.build_request("GET", target_url, headers=req_headers), stream=True)
+        except httpx.HTTPError as exc:
+            client.close()
+            raise HTTPException(502, "这个预告暂时无法访问，请切换其他预告或稍后重试。") from exc
+        if site and 300 <= resp.status_code < 400:
+            resp.close()
+            client.close()
+            raise HTTPException(502, "预告片地址有变化，请先核对站点规则。")
         if resp.status_code >= 400:
             code = resp.status_code
             resp.close()

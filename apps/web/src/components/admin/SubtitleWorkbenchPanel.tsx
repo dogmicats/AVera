@@ -1,3 +1,4 @@
+import { SiteRepairLink } from '@/components/SiteRepairLink';
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -644,6 +645,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-5 space-y-2.5 text-xs">
               {searchModal.errors.length > 0 ? (
                 <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5">
+                  {searchModal.errors.some(err => !err.captcha) && <SiteRepairLink group="字幕"/>}
                   {searchModal.errors.map((err, ei) => (
                     <div key={`${err.provider}-${ei}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
                       <span>

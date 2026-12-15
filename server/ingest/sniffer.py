@@ -16,6 +16,8 @@ from xml.sax.saxutils import escape
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 from server.db.canonical import extract_version_tags, normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -429,6 +431,7 @@ class ResourceSnifferService:
             config = json.loads(row[0] if row else os.getenv("AVERA_CREATOR_SNIFF_INDEXERS", "[]"))
         except (ValueError, TypeError):
             config = []
+        view = sites(self.db)
         tasks: list[tuple[str, str]] = []
         for i, spec in enumerate(config[:6] if isinstance(config, list) else []):
             if isinstance(spec, str):
@@ -444,12 +447,13 @@ class ResourceSnifferService:
             if str(spec.get("type", "")).lower() == "torznab" and "{query}" not in template:
                 template += ("&" if "?" in template else "?") + "t=search&q={query}"
             for q in queries if "{query}" in template else queries[:1]:
-                tasks.append((source, template.replace("{query}", quote_plus(q))))
+                tasks.append((source, view.url(source, template.replace("{query}", quote_plus(q)))))
 
         def fetch(task: tuple[str, str]) -> tuple[str, list[dict[str, Any]] | None]:
             source, url = task
             try:
-                with httpx.Client(**self._make_client_kw(url, 6.0)) as client, client.stream("GET", url) as resp:
+                options = view.client_options(source, url, self._make_client_kw(url, 6.0))
+                with httpx.Client(**options) as client, client.stream("GET", url) as resp:
                     resp.raise_for_status()
                     data = bytearray()
                     for chunk in resp.iter_bytes():
@@ -505,16 +509,20 @@ class ResourceSnifferService:
 
     def _sniff_javdb(self, ck: str, headers: dict[str, str], timeout_sec: float) -> tuple[list[str], dict[str, Any]]:
         """Query JavDB search → exact detail page `/v/<id>` → `#magnets-content`."""
-        search_url = f"https://javdb.com/search?q={quote_plus(ck)}&f=all"
+        view = sites(self.db)
+        origin = view.origin("javdb")
+        search_url = view.url("javdb", f"{origin}/search?q={quote_plus(ck)}&f=all")
         compact = ck.replace("-", "").upper()
-        jdb_headers = {**headers, "Cookie": "over18=1; locale=zh", "Referer": "https://javdb.com/"}
+        jdb_headers = {**headers, "Cookie": "over18=1; locale=zh", "Referer": origin + "/"}
         try:
-            with httpx.Client(**self._make_client_kw(search_url, timeout_sec)) as client:
+            opts = view.client_options("javdb", search_url, self._make_client_kw(search_url, timeout_sec))
+            with httpx.Client(**opts) as client:
                 r = client.get(search_url, headers=jdb_headers)
                 if r.status_code != 200 or not r.text:
-                    return [], {"url": search_url, "source": "javdb", "status": r.status_code}
+                    return [], {"url": search_url, "source": "javdb", "status": r.status_code, "empty": not r.text}
                 detail_href = ""
-                for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', r.text, re.S | re.I):
+                page = view.page("javdb", search_url, r.text)
+                for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', page, re.S | re.I):
                     href = card_m.group(1)
                     body_txt = _clean_html_text(card_m.group(2))
                     if compact and compact in re.sub(r"[^A-Za-z0-9]", "", body_txt).upper():
@@ -522,27 +530,30 @@ class ResourceSnifferService:
                         break
                 if not detail_href:
                     return [], {"url": search_url, "source": "javdb", "status": 200, "matched": False}
-                detail_url = f"https://javdb.com{detail_href}"
+                detail_url = view.url("javdb", origin + detail_href)
                 dr = client.get(detail_url, headers={**jdb_headers, "Referer": search_url})
                 if dr.status_code != 200 or not dr.text:
-                    return [], {"url": detail_url, "source": "javdb", "status": dr.status_code}
-                mags = parse_javdb_magnets_html(dr.text, ck)
+                    return [], {"url": detail_url, "source": "javdb", "status": dr.status_code, "empty": not dr.text}
+                mags = parse_javdb_magnets_html(view.page("javdb", detail_url, dr.text), ck)
                 return mags, {"url": detail_url, "source": "javdb", "status": 200, "found": len(mags)}
-        except Exception as exc:
-            return [], {"url": search_url, "source": "javdb", "status": 0, "error": str(exc)[:120]}
+        except Exception:
+            return [], {"url": search_url, "source": "javdb", "status": 0, "error": "暂时连不上这个来源。"}
 
     def _sniff_javbus(self, ck: str, headers: dict[str, str], timeout_sec: float) -> tuple[list[str], dict[str, Any]]:
         """Query JavBus detail page + `/ajax/uncledatoolsbyajax.php` AJAX magnet table."""
-        detail_url = f"https://www.javbus.com/{quote_plus(ck)}"
-        jb_headers = {**headers, "Cookie": "existmag=mag", "Referer": "https://www.javbus.com/"}
+        view = sites(self.db)
+        origin = view.origin("javbus")
+        detail_url = view.url("javbus", f"{origin}/{quote_plus(ck)}")
+        jb_headers = {**headers, "Cookie": "existmag=mag", "Referer": origin + "/"}
         try:
-            with httpx.Client(**self._make_client_kw(detail_url, timeout_sec)) as client:
+            opts = view.client_options("javbus", detail_url, self._make_client_kw(detail_url, timeout_sec))
+            with httpx.Client(**opts) as client:
                 r = client.get(detail_url, headers=jb_headers)
                 if r.status_code != 200 or not r.text:
-                    return [], {"url": detail_url, "source": "javbus", "status": r.status_code}
+                    return [], {"url": detail_url, "source": "javbus", "status": r.status_code, "empty": not r.text}
                 mags: list[str] = []
                 # Direct magnets if already in HTML
-                mags.extend(parse_javbus_ajax_magnets_html(r.text, ck))
+                mags.extend(parse_javbus_ajax_magnets_html(view.page("javbus", detail_url, r.text), ck))
                 gid_m = re.search(r"var\s+gid\s*=\s*(\d+)", r.text)
                 uc_m = re.search(r"var\s+uc\s*=\s*(\d+)", r.text)
                 img_m = re.search(r"var\s+img\s*=\s*['\"]([^'\"]+)['\"]", r.text)
@@ -551,11 +562,11 @@ class ResourceSnifferService:
                     uc = uc_m.group(1) if uc_m else "0"
                     img = quote_plus(img_m.group(1)) if img_m else ""
                     ajax_url = (
-                        f"https://www.javbus.com/ajax/uncledatoolsbyajax.php"
+                        f"{origin}/ajax/uncledatoolsbyajax.php"
                         f"?gid={gid}&lang=zh&img={img}&uc={uc}&floor=421"
                     )
                     ar = client.get(
-                        ajax_url,
+                        view.url("javbus", ajax_url),
                         headers={
                             **jb_headers,
                             "Referer": detail_url,
@@ -563,10 +574,13 @@ class ResourceSnifferService:
                         },
                     )
                     if ar.status_code == 200 and ar.text:
-                        mags.extend(parse_javbus_ajax_magnets_html(ar.text, ck))
+                        mags.extend(parse_javbus_ajax_magnets_html(view.page("javbus", detail_url, ar.text), ck))
+                    else:
+                        return mags, {"url": detail_url, "source": "javbus", "status": ar.status_code,
+                                      "empty": not ar.text, "found": len(mags)}
                 return mags, {"url": detail_url, "source": "javbus", "status": 200, "found": len(mags)}
-        except Exception as exc:
-            return [], {"url": detail_url, "source": "javbus", "status": 0, "error": str(exc)[:120]}
+        except Exception:
+            return [], {"url": detail_url, "source": "javbus", "status": 0, "error": "暂时连不上这个来源。"}
 
     def sniff_for_item(
         self,
@@ -574,10 +588,13 @@ class ResourceSnifferService:
         *,
         release_date: str = "",
         extra_urls: list[str] | None = None,
+        source: str = "",
         timeout_sec: float = 10.0,
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Active on-demand Magnet/ED2K sniffer (JavDB + JavBus AJAX + Sukebei RSS) with proxy & unreleased guard."""
+        if source and (extra_urls or source not in {"javdb", "javbus", "sukebei"}):
+            raise ValueError("不支持该来源。")
         ck = normalize_number(canonical_key) or canonical_key.strip().upper()
         rel = (release_date or self._lookup_release_date(ck) or "").strip()
         if rel and len(rel) >= 10:
@@ -603,27 +620,21 @@ class ResourceSnifferService:
             "Accept": "application/rss+xml,text/html,application/xhtml+xml,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
-        if extra_urls:
-            targets = list(extra_urls)
-        else:
-            # 1) JavDB direct detail `#magnets-content`
-            jdb_mags, jdb_st = self._sniff_javdb(ck, headers, timeout_sec)
-            sources_checked.append(jdb_st)
-            blobs.extend(jdb_mags)
-            # 2) JavBus detail + AJAX magnet table
-            jb_mags, jb_st = self._sniff_javbus(ck, headers, timeout_sec)
-            sources_checked.append(jb_st)
-            blobs.extend(jb_mags)
-            # 3) Sukebei Nyaa RSS
-            targets = [f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(ck)}&c=2_2"]
+        view = sites(self.db)
 
-        for url in targets:
+        def feed(url):
+            key = "custom" if extra_urls else "sukebei"
+            parts = []
             try:
-                with httpx.Client(**self._make_client_kw(url, timeout_sec)) as client:
+                options = self._make_client_kw(url, timeout_sec)
+                if not extra_urls:
+                    options = view.client_options("sukebei", url, options)
+                with httpx.Client(**options) as client:
                     r = client.get(url, headers=headers)
-                sources_checked.append({"url": url, "source": "sukebei" if "nyaa.si" in url else "custom", "status": r.status_code})
                 if r.status_code == 200 and r.text:
-                    blobs.append(r.text)
+                    if not extra_urls and not re.search(r"<(?:rss|feed|rdf:RDF)\b", r.text, re.I):
+                        return [], {"url": url, "source": key, "status": 200, "error": "没有读到索引内容。"}
+                    parts.append(r.text)
                     # Convert Sukebei RSS <nyaa:infoHash> + <title> + <nyaa:size> into magnet URIs cleanly!
                     for item_m in re.finditer(r"<item>(.*?)</item>", r.text, re.S):
                         blk = item_m.group(1)
@@ -638,9 +649,37 @@ class ResourceSnifferService:
                                 unit = sz_m.group(2).lower()
                                 mult = 1024**3 if unit in ("gib", "gb") else 1024**2
                                 xl_part = f"&xl={int(val * mult)}"
-                            blobs.append(f"magnet:?xt=urn:btih:{ih.group(1).lower()}&dn={dn}{xl_part}")
-            except Exception as exc:
-                sources_checked.append({"url": url, "status": 0, "error": str(exc)[:120]})
+                            parts.append(f"magnet:?xt=urn:btih:{ih.group(1).lower()}&dn={dn}{xl_part}")
+                return parts, {"url": url, "source": key, "status": r.status_code, "empty": not r.text}
+            except Exception:
+                return [], {"url": url, "source": key, "status": 0, "error": "暂时连不上这个来源。"}
+
+        def lookup(key):
+            try:
+                if key == "sukebei":
+                    return feed(view.url(key, f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(ck)}&c=2_2"))
+                fn = self._sniff_javdb if key == "javdb" else self._sniff_javbus
+                return fn(ck, headers, timeout_sec)
+            except Exception:
+                return [], {"source": key, "status": 0, "error": "没有读完这个来源。"}
+
+        # A slow or unavailable public directory must not consume the full request budget
+        # before the other directories even start. Keep the original source order for scoring.
+        if extra_urls:
+            responses = [feed(url) for url in extra_urls]
+        elif source:
+            responses = [lookup(source)]
+        else:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                responses = list(pool.map(lookup, ("javdb", "javbus", "sukebei")))
+        failed = []
+        for payload, check in responses:
+            blobs.extend(payload)
+            sources_checked.append(check)
+            if check.get("status") == 404 and check["source"] == "javbus" and "found" not in check:
+                continue  # a single title may not be catalogued there
+            if check.get("error") or check.get("empty") or check.get("status") != 200:
+                failed.append(check["source"])
 
         saved_res = self.ingest_links_for_item(
             ck,
@@ -654,6 +693,7 @@ class ResourceSnifferService:
             "links": all_items,
             "items": all_items,
             "sources_checked": sources_checked,
+            "failed_sources": failed,
         }
 
     def ingest_links_for_item(

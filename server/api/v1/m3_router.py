@@ -1524,10 +1524,12 @@ def build_m3_router() -> APIRouter:
     def sniff_active(
         canonical_key: str,
         release_date: str = Query(default=""),
+        source: Literal["", "javdb", "javbus", "sukebei"] = Query(default=""),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.sniffer.sniff_for_item(canonical_key, release_date=release_date, user_id=_user.user_id)
+        return ctx.sniffer.sniff_for_item(canonical_key, release_date=release_date, user_id=_user.user_id,
+                                          source=source)
 
     @router.get("/ingest/sniff/{canonical_key}")
     def sniff_list(

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
+import threading
+import time
 import html
 import ipaddress
 import json
@@ -475,7 +478,105 @@ def read(ctx, user, message=""):
         rows = _sources(conn, uid)
         follows = _follows(conn, uid)
         feeds, items = _group(rows, follows, _saved(conn, uid) if rows else set())
-    return dict(can_fetch=user.is_admin, catalog_available=True, feeds=feeds, items=items, message=message)
+    return dict(can_fetch=user.is_admin, catalog_available=True, feed_tools=user.is_admin, feeds=feeds, items=items, message=message)
+
+
+class FeedRepair:
+    """One private feed, one bounded preview or undo per user and source. Never persist an expired URL."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._receipts = {}
+
+    def _issue(self, row, mode, url, items, warning=""):
+        now = time.monotonic()
+        identifier = row["user_id"], row["id"]
+        value = secrets.token_hex(16)
+        with self._lock:
+            self._receipts = {k: v for k, v in self._receipts.items() if v[0] > now and k != identifier}
+            if len(self._receipts) >= 24:
+                self._receipts.pop(next(iter(self._receipts)))
+            self._receipts[identifier] = (now + 600, value, row["revision"], mode, url, items, warning)
+        return value
+
+    def _take(self, row, action, receipt):
+        with self._lock:
+            key = (row["user_id"], row["id"])
+            data = self._receipts.get(key)
+            if (not data or data[0] < time.monotonic() or data[2] != row["revision"]
+                    or data[3] != action or not secrets.compare_digest(receipt, data[1])):
+                raise DramaError("来源已变化或试读已过期。请重新试读，原记录未变。")
+            del self._receipts[key]
+            return data[4:]
+
+    def forget(self, uid, source_id):
+        with self._lock:
+            self._receipts.pop((uid, source_id), None)
+
+    @staticmethod
+    def _row(conn, uid, source_id):
+        row = conn.execute("SELECT * FROM short_drama_sources WHERE user_id=? AND id=? AND mode='feed'",
+                           (uid, source_id)).fetchone()
+        if not row:
+            raise DramaError("这份来源已不可用。请刷新列表。")
+        return dict(row)
+
+    def run(self, ctx, user, *, id, action, address="", receipt=""):
+        if not user.is_admin:
+            raise PermissionError
+        uid = user.user_id
+        with ctx.db.user_db() as conn:
+            row = self._row(conn, uid, id)
+        warning = ""
+        if action == "preview":
+            url = _public_link(address.strip())
+            if not url or url != address.strip() or not url.startswith("https://"):
+                raise DramaError("请填写不含登录信息的公开 HTTPS 榜单地址。")
+            if row["url"] == url:
+                raise DramaError("地址没有变化，可直接点「重试」。")
+            try:
+                code, _, data = public_fetch(ctx.proxy_router, url, timeout=5.0, limit=BODY_LIMIT, follow_redirects=False)
+                items = _parse(_entries(data.decode("utf-8-sig"))) if code == 200 else []
+            except Exception:
+                items = []
+            if not items:
+                raise DramaError("新地址没有读到剧目。请核对地址，原来源未变。")
+        elif action == "retry":
+            url = row["url"]
+            items = _pull(ctx, url)
+        else:
+            url, items, warning = self._take(row, action, receipt)
+        key = "feed:" + _hash(url)
+        note = ""
+        result = {}
+        with ctx.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._row(conn, uid, id)["revision"] != row["revision"]:
+                raise DramaError("这份来源刚有变化，请刷新后重试。")
+            if conn.execute("SELECT 1 FROM short_drama_sources WHERE user_id=? AND source_key=? AND id<>?",
+                            (uid, key, id)).fetchone():
+                raise DramaError("这个地址已经在你的列表里，原来源未变。")
+            if action == "preview":
+                old = {it["key"] for it in json.loads(row["items_json"])}
+                current = {it["key"] for it in items}
+                token = self._issue(row, "replace", url, items)
+                result["feed_preview"] = dict(id=id, host=urlsplit(url).hostname, count=len(items),
+                                              overlap=len(old & current), previous=len(old), receipt=token,
+                                              titles=[it["title"] for it in items[:3]])
+            elif not items and action == "retry":
+                _failed(conn, uid, row)
+                note = "这份来源仍未响应，之前的结果保留。"
+            else:
+                conn.execute("UPDATE short_drama_sources SET url=?,source_key=?,items_json=?,warning=?,"
+                             "updated_at=?,revision=revision+1 WHERE id=? AND user_id=?",
+                             (url, key, json.dumps(items, ensure_ascii=False), warning, utc_now_iso(), id, uid))
+                note = f"已重新读到 {len(items)} 条。" if action == "retry" else "已撤回换址，原记录已恢复。"
+                if action == "replace":
+                    token = self._issue(dict(row, revision=row["revision"] + 1), "undo", row["url"],
+                                        json.loads(row["items_json"]), row["warning"])
+                    result["feed_undo"] = dict(id=id, receipt=token)
+                    note = "已更新来源地址，原追更保留。"
+        return dict(read(ctx, user, note), **result)
 
 
 def remove(ctx, user, source_id):
@@ -492,6 +593,7 @@ def remove(ctx, user, source_id):
             orphaned = {i["key"] for i in json.loads(row[0])} - retained
             conn.executemany("DELETE FROM short_drama_follows WHERE user_id=? AND series_key=?",
                              ((uid, key) for key in orphaned))
+    ctx.feed_repair.forget(uid, source_id)
     if row and row["mode"] == "index":
         return "已移除这份结果，订阅池不受影响。再次手动嗅探会查询仍启用的索引。"
     return "已移除来源。留进订阅池的剧集不受影响。"

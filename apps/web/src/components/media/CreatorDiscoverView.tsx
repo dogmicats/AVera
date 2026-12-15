@@ -1,3 +1,4 @@
+import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -957,6 +958,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <CreatorSourceNotice failed={sniffModal.data?.failed_sources} hasItems={!!sniffModal.data?.items?.length}/>
             {sniffModal.loading ? (
               <div className="py-10 text-center text-xs text-[var(--text-dim)]">
                 正在按艺名、别名与社交账号跨源检索可用资源…

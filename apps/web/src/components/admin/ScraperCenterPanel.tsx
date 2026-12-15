@@ -1,3 +1,4 @@
+import { SiteRepairLink } from '@/components/SiteRepairLink';
 import React, { useEffect, useState } from 'react';
 import { transport } from '@/adapters/transport';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -658,6 +659,7 @@ export const ScraperCenterPanel: React.FC<{
           {scrapePreview.error ? <div className="text-[11px] text-rose-300">{scrapePreview.error}</div> : null}
           {scrapePreview.source_errors && Object.keys(scrapePreview.source_errors).length > 0 ? (
             <div className="flex flex-wrap gap-1.5 pt-1">
+              <SiteRepairLink group="刮削"/>
               {Object.entries(scrapePreview.source_errors).map(([sid, msg]) => (
                 <span key={sid} className="px-2 py-0.5 rounded-lg bg-white/[0.04] text-[10px] text-[var(--text-faint)]">
                   {sid}：{msg}

@@ -8,10 +8,13 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import wraps
 
 from server.db.connection import utc_now_iso
 from server.ingest import drama_catalog as catalog
 from server.ingest.short_dramas import DramaError
+from server.plugins.site_adapters import sites
 
 BOARD_INTERVAL = 3600
 FOLLOW_INTERVAL = 4 * 3600
@@ -51,7 +54,7 @@ def _entries(row):
 
 def _current(conn):
     rows = {row["source"]: row for row in conn.execute("SELECT * FROM drama_boards")}
-    return rows, {item["key"]: item for src in catalog.BOARDS if src in rows
+    return rows, {item["key"]: catalog.relocate(item) for src in catalog.boards() if src in rows
                   for item in _entries(rows[src])}
 
 
@@ -65,14 +68,14 @@ def _available(series):
 
 def _selected(row, current, boards):
     """Prefer the last verified detail link to an older cached index, including after restart."""
-    saved = json.loads(row["series_json"])
+    saved = catalog.relocate(json.loads(row["series_json"]))
     latest = current.get(row["series_key"])
     if not latest or (row["following"] and not _available(latest)):
         return saved
     board = boards.get(latest["source"])
     if (board and row["checked_at"] and row["checked_at"] >= board["checked_at"]
             and saved["source"] == latest["source"] and _available(saved)):
-        return dict(latest, path=saved["path"])
+        return dict(latest, path=saved["path"], locator=saved.get("locator"))
     return latest
 
 
@@ -110,18 +113,42 @@ def _merge(previous, incoming):
     return newer - older
 
 
+def _consistent(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        # No I/O in this critical section except the local catalogue transaction.
+        with self._lock, catalog.using(sites(self.router).overrides):
+            return fn(self, *args, **kwargs)
+    return call
+
+
 class DramaTracker:
     """A single server owns the shared board cache. Reading it never starts a network request."""
 
     def __init__(self, db, proxy_router):
         self.db = db
         self.router = proxy_router
-        self._lock = threading.RLock()
+        plugins = getattr(proxy_router, "site_rules", None)
+        self._lock = plugins.lock if plugins else threading.RLock()
+        self._sources = {}
+        if plugins:
+            plugins.on_change = self.rules_changed
         self._workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="drama-check")
         self._jobs = {}
         # A short-lived receipt is enough for the existing polling clients. No viewing data here.
         self._repairs = {}
         self._closed = False
+
+    def rules_changed(self, site):
+        if not site.startswith("drama."):
+            return
+        source = site[6:]
+        # Revocation also covers an A -> B -> A transition during a single fetch.
+        with self._lock:
+            for key in [k for k, v in self._sources.items() if v == source]:
+                self._jobs.pop(key, None)
+                self._repairs.pop(key, None)
+                self._sources.pop(key, None)
 
     def close(self):
         with self._lock:
@@ -142,11 +169,13 @@ class DramaTracker:
             return "正在核对其他短剧，请稍后重试。"
         return ""
 
-    def _enqueue(self, key, fetch, store, *, repair=False, ticket=None):
+    def _enqueue(self, key, fetch, store, *, repair=False, ticket=None, source=None):
         """Caller owns the lock. A revoked job's result must not update any timestamp."""
         if self._closed or key in self._jobs or len(self._jobs) >= MAX_JOBS:
             return False
         ticket = self._jobs[key] = ticket or object()
+        self._sources = {k: v for k, v in self._sources.items() if k in self._jobs or k in self._repairs}
+        self._sources[key] = source or key[1]
         if repair:
             self._repairs[key] = (time.monotonic(), "")
 
@@ -185,7 +214,7 @@ class DramaTracker:
                     if self._jobs.get(key) is ticket:
                         self._jobs.pop(key, None)
 
-        self._workers.submit(run)
+        self._workers.submit(copy_context().run, run)
         return True
 
     def _board(self, source, *, repair=False):
@@ -209,6 +238,7 @@ class DramaTracker:
         return self._enqueue(("board", source), lambda: catalog.fetch_board(self.router, source), save,
                              repair=repair)
 
+    @_consistent
     def more(self, user):
         if not user.is_admin:
             raise PermissionError
@@ -218,7 +248,7 @@ class DramaTracker:
             # Keep each source's own position. A provider in backoff must not block its neighbours.
             rows = [row for row in conn.execute(
                 "SELECT * FROM drama_boards WHERE next_page > 0 ORDER BY next_page,source"
-            ) if row["source"] in catalog.BOARDS and catalog.BOARDS[row["source"]].next_path]
+            ) if row["source"] in catalog.boards() and catalog.boards()[row["source"]].next_path]
             if not rows:
                 return "目前可核对的页面都已列出。"
             ready = [row for row in rows if row["older_retry_at"] <= time.time()]
@@ -254,6 +284,7 @@ class DramaTracker:
         return self._enqueue(("board", src), lambda: catalog.fetch_older(self.router, src, page), save,
                              repair=repair)
 
+    @_consistent
     def retry(self, user, source):
         """Retry only the failing page. This route cannot activate a source or pick an address."""
         if not user.is_admin:
@@ -261,7 +292,7 @@ class DramaTracker:
         with self._lock, self.db.user_db() as conn:
             if not _setting(conn):
                 raise DramaError("站外更新已暂停，请管理员恢复后再查。")
-            board = catalog.BOARDS.get(source)
+            board = catalog.boards().get(source)
             if not board:
                 raise DramaError("这个来源已停用，其他来源仍可使用。")
             state = conn.execute("SELECT * FROM drama_boards WHERE source=?", (source,)).fetchone()
@@ -309,7 +340,7 @@ class DramaTracker:
             conn.execute(
                 "UPDATE drama_tracking SET series_json=?,episodes_json=?,unread_json=?,checked_at=?,"
                 "attempted_at=?,warning='',armed=following,revision=? WHERE id=?",
-                (_encode(target), _encode(episodes), _encode(sorted(unread)), now, now,
+                (_encode(catalog.remember(target, episodes)), _encode(episodes), _encode(sorted(unread)), now, now,
                  secrets.randbits(50) + 1, state["id"]),
             )
 
@@ -324,14 +355,15 @@ class DramaTracker:
 
         job = ("show", uid, key)
         ticket = object()
-        return self._enqueue(job, fetch, save, repair=repair, ticket=ticket)
+        return self._enqueue(job, fetch, save, repair=repair, ticket=ticket, source=series["source"])
 
     def _queue_boards(self, conn, force=False):
         rows, _ = _current(conn)
         now = int(time.time())
-        return sum(self._board(source) for source in catalog.BOARDS
+        return sum(self._board(source) for source in catalog.boards()
                    if _due(rows.get(source), now=now, interval=BOARD_INTERVAL, force=force))
 
+    @_consistent
     def visit(self, user, *, refresh=False, enabled=None):
         if not user.is_admin:
             raise PermissionError
@@ -388,6 +420,7 @@ class DramaTracker:
                     count += int(self._episodes(row, series))
         return count
 
+    @_consistent
     def tick(self):
         """The daemon only contacts sites for a deliberate follow, including off-chart works."""
         with self._lock, self.db.user_db() as conn:
@@ -395,6 +428,7 @@ class DramaTracker:
                 return 0
             return self._queue_follows(conn)
 
+    @_consistent
     def select(self, user, key, *, following=None, refresh=False, repair=False):
         uid = user.user_id
         if following is None and not user.is_admin:
@@ -427,7 +461,7 @@ class DramaTracker:
             if not state:
                 conn.execute(
                     "INSERT INTO drama_tracking(user_id,series_key,series_json,following) VALUES(?,?,?,?)",
-                    (uid, key, _encode(series), int(bool(following))),
+                    (uid, key, _encode(catalog.remember(series)), int(bool(following))),
                 )
                 state = _personal(conn, uid, key)
                 conn.execute(
@@ -456,6 +490,7 @@ class DramaTracker:
             )
         return "已标记这次更新。" if cur.rowcount else "选集已变化，请先查看最新结果。"
 
+    @_consistent
     def read(self, user, message=""):
         uid = user.user_id
         with self._lock, self.db.user_db() as conn:
@@ -473,7 +508,7 @@ class DramaTracker:
             receipts = {k: v[1] for k, v in self._repairs.items() if v[1] and now - v[0] < RECEIPT_TTL}
         boards, visible = [], []
         pending = 0
-        for src, board in catalog.BOARDS.items():
+        for src, board in catalog.boards().items():
             state = rows.get(src)
             kind = _retry_kind(state)
             count = len(_entries(state)) if state else 0
@@ -482,17 +517,19 @@ class DramaTracker:
                 summary = f"保留上次 {count} 条" if count else "目录暂不可用"
             elif kind == "more":
                 summary = "较早一页待补"
-            boards.append(dict(source=src, name=board.name, checking=("board", src) in jobs,
+            boards.append(dict(source=src, name=board.name, reference=not board.detail, checking=("board", src) in jobs,
                                checked_at=_stamp(state["checked_at"]) if state else "",
                                warning=(state["warning"] or state["older_warning"]) if state else "",
                                retry=kind, issue=summary, notice=receipts.get(("board", src), ""), count=count))
         for key, item in items.items():
             state = private.get(key)
-            board = catalog.BOARDS.get(item["source"])
+            board = catalog.boards().get(item["source"])
             reference = bool(board and not board.detail and not item["path"])
             disabled = not reference and not _available(item)
             episodes = json.loads(state["episodes_json"]) if state else []
             warning = state["warning"] if state else ""
+            if not disabled and state and episodes:
+                episodes = catalog.verified_links(item, json.loads(state["series_json"]), episodes)
             if disabled:
                 # Keep numbers and unread state. Never send an obsolete address to any client.
                 episodes = [dict(number=ep["number"], page_url="") for ep in episodes]
@@ -504,6 +541,7 @@ class DramaTracker:
                 key=key, title=item["title"], source=item["source"], source_name=board.name if board else "原来源",
                 reported=item["reported"], complete=item["complete"], rank=item["rank"],
                 reference=reference, disabled=disabled, status=_episode_status(item, episodes),
+                site_origin=board.origin if not disabled and not reference else "",
                 page_url=board.origin + item["path"] if not disabled and not reference else "",
                 episodes=episodes, following=bool(state and state["following"]),
                 checking=("show", uid, key) in jobs,
@@ -522,8 +560,8 @@ class DramaTracker:
             if not it["reference"]:
                 it["same_title"] = [candidate for source, candidate in by_title.get(
                     it["title"].casefold(), {}).items() if source != it["source"]]
-        return dict(items=visible, boards=boards, can_fetch=user.is_admin, active=active, supports_repair=True,
+        return dict(items=visible, boards=boards, can_fetch=user.is_admin, active=active, supports_repair=True, supports_site_rules=True,
                     checking=any(x["checking"] for x in boards + visible),
-                    pending=pending, more=any(row["next_page"] > 0 and src in catalog.BOARDS
-                                              and catalog.BOARDS[src].next_path for src, row in rows.items()),
+                    pending=pending, more=any(row["next_page"] > 0 and src in catalog.boards()
+                                              and catalog.boards()[src].next_path for src, row in rows.items()),
                     unread=sum(bool(x["new_numbers"]) for x in visible), message=message)

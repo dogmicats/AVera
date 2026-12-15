@@ -1,0 +1,361 @@
+{
+  "drama.ai": {
+    "name": "91 成人短剧",
+    "origin": "https://www.ysttv.com",
+    "uses": [
+      "短剧追更"
+    ],
+    "board": {
+      "layout": "slug",
+      "path": "/biaoqian/aichengrenduanju/",
+      "card": "a.card",
+      "title": "h3",
+      "progress": "span.eps-flag",
+      "detail": "/duanju/{id}-{slug}/",
+      "episode": "/duanju/{id}-{slug}/{episode}/",
+      "grid": "div.ep-grid",
+      "heading": "AI成人短剧",
+      "category": "div.meta",
+      "label": "成人短剧",
+      "next": "/biaoqian/aichengrenduanju/page/{page}/"
+    }
+  },
+  "drama.recent": {
+    "name": "红果成人短剧",
+    "origin": "https://hongguopian.com",
+    "uses": [
+      "短剧追更"
+    ],
+    "board": {
+      "layout": "recent",
+      "path": "/label/recent.html",
+      "card": "article.film-card",
+      "title": "h3",
+      "progress": "p.wk-wide-m",
+      "detail": "/vod/detail/id/{id}.html",
+      "episode": "/vod/play/id/{id}/sid/1/nid/{index}.html",
+      "grid": "div.wk-ep-grid",
+      "heading": "最近更新",
+      "category": "p.wk-wide-m",
+      "anchor": "a",
+      "label": "AI短"
+    }
+  },
+  "drama.net": {
+    "name": "Netflav 短剧",
+    "origin": "https://appnetflav.com",
+    "uses": [
+      "短剧追更"
+    ],
+    "board": {
+      "layout": "category",
+      "path": "/vod/type/id/2.html",
+      "card": "article.film-card",
+      "title": "h3.film-title",
+      "progress": "span.poster-label",
+      "detail": "/vod/detail/id/{id}.html",
+      "episode": "/vod/play/id/{id}/sid/1/nid/{index}.html",
+      "grid": "div.episode-list",
+      "heading": "NetflavAI成人短剧",
+      "category": "div.film-meta",
+      "anchor": "a",
+      "next": "/vod/show/id/2/page/{page}.html"
+    }
+  },
+  "drama.happ": {
+    "name": "红果 AI 专栏",
+    "origin": "https://apphongguo.com",
+    "uses": [
+      "短剧追更"
+    ],
+    "board": {
+      "layout": "column",
+      "path": "/vod/type/id/25.html",
+      "card": "a.drama-data-card",
+      "title": "h3",
+      "progress": "span.drama-episodes",
+      "detail": "/vod/detail/id/{id}.html",
+      "episode": "/vod/play/id/{id}/sid/1/nid/{index}.html",
+      "grid": "div.play-episode-grid",
+      "heading": "红果AI成人短剧",
+      "category": "span.drama-tags",
+      "label": "AI短",
+      "next": "/vod/show/id/25/page/{page}.html"
+    }
+  },
+  "drama.calendar": {
+    "name": "黄果更新表",
+    "origin": "https://www.hgdjweb.com.cn",
+    "uses": [
+      "短剧榜单"
+    ],
+    "board": {
+      "layout": "calendar",
+      "path": "/schedule/",
+      "card": "article.poster",
+      "title": "h3",
+      "progress": "span.episode"
+    }
+  },
+  "drama.charts": {
+    "name": "黄果推荐榜",
+    "origin": "https://www.hgdjweb.com.cn",
+    "uses": [
+      "短剧榜单"
+    ],
+    "board": {
+      "layout": "charts",
+      "path": "/charts/",
+      "card": "li",
+      "title": "h3",
+      "progress": "small",
+      "group": "ol.ranking-board",
+      "rank": "strong"
+    }
+  },
+  "javdb": {
+    "name": "JavDB",
+    "origin": "https://javdb.com",
+    "uses": [
+      "刮削",
+      "追更查缺",
+      "资源嗅探"
+    ]
+  },
+  "javbus": {
+    "name": "JavBus",
+    "origin": "https://www.javbus.com",
+    "uses": [
+      "刮削",
+      "追更查缺",
+      "资源嗅探"
+    ]
+  },
+  "jav321": {
+    "name": "Jav321",
+    "origin": "https://www.jav321.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "avbase": {
+    "name": "AVBase",
+    "origin": "https://www.avbase.net",
+    "uses": [
+      "刮削",
+      "追更查缺",
+      "演员资料"
+    ]
+  },
+  "r18dev": {
+    "name": "R18.dev",
+    "origin": "https://r18.dev",
+    "uses": [
+      "刮削",
+      "追更查缺"
+    ]
+  },
+  "javtrailers": {
+    "name": "JavTrailers",
+    "origin": "https://javtrailers.com",
+    "uses": [
+      "刮削",
+      "预告"
+    ]
+  },
+  "mgstage": {
+    "name": "MGStage",
+    "origin": "https://www.mgstage.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "giga": {
+    "name": "GIGA 官网",
+    "origin": "https://www.giga-web.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "fc2_market": {
+    "name": "FC2 官方市场",
+    "origin": "https://adult.contents.fc2.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "fc2ppvdb": {
+    "name": "FC2PPVDB",
+    "origin": "https://fc2ppvdb.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "1pondo": {
+    "name": "一本道 1Pondo",
+    "origin": "https://www.1pondo.tv",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "10musume": {
+    "name": "天然むすめ 10musume",
+    "origin": "https://www.10musume.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "pacopacomama": {
+    "name": "Pacopacomama",
+    "origin": "https://www.pacopacomama.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "muramura": {
+    "name": "Muramura",
+    "origin": "https://www.muramura.tv",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "caribbeancom": {
+    "name": "加勒比 Caribbeancom",
+    "origin": "https://www.caribbeancom.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "tokyo_hot": {
+    "name": "Tokyo-Hot 东热",
+    "origin": "https://my.tokyo-hot.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "heyzo": {
+    "name": "Heyzo",
+    "origin": "https://www.heyzo.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "sukebei": {
+    "name": "Sukebei",
+    "origin": "https://sukebei.nyaa.si",
+    "uses": [
+      "资源嗅探",
+      "短剧榜单",
+      "站外网红"
+    ]
+  },
+  "btdig": {
+    "name": "BTDig",
+    "origin": "https://btdig.com",
+    "uses": [
+      "资源嗅探",
+      "站外网红"
+    ]
+  },
+  "bt4g": {
+    "name": "BT4G",
+    "origin": "https://bt4gprx.com",
+    "uses": [
+      "资源嗅探",
+      "站外网红"
+    ]
+  },
+  "avwiki": {
+    "name": "AV Wiki",
+    "origin": "https://av-wiki.net",
+    "uses": [
+      "追更查缺",
+      "演员资料"
+    ]
+  },
+  "minnano": {
+    "name": "みんなのAV",
+    "origin": "https://www.minnano-av.com",
+    "uses": [
+      "演员资料"
+    ]
+  },
+  "instagram": {
+    "name": "Instagram",
+    "origin": "https://www.instagram.com",
+    "uses": [
+      "演员资料"
+    ]
+  },
+  "x": {
+    "name": "X",
+    "origin": "https://x.com",
+    "uses": [
+      "演员资料"
+    ]
+  },
+  "bing": {
+    "name": "Bing 图片",
+    "origin": "https://www.bing.com",
+    "uses": [
+      "演员图片"
+    ]
+  },
+  "yahoo": {
+    "name": "Yahoo 图片",
+    "origin": "https://search.yahoo.co.jp",
+    "uses": [
+      "演员图片"
+    ]
+  },
+  "gfriends": {
+    "name": "Gfriends 图库",
+    "origin": "https://cdn.jsdelivr.net",
+    "uses": [
+      "演员图片"
+    ]
+  },
+  "gfriends_raw": {
+    "name": "Gfriends 索引",
+    "origin": "https://raw.githubusercontent.com",
+    "uses": [
+      "演员资料"
+    ]
+  },
+  "xunlei": {
+    "name": "迅雷字幕",
+    "origin": "https://api-shoulei-ssl.xunlei.com",
+    "uses": [
+      "字幕"
+    ]
+  },
+  "avsubtitles": {
+    "name": "AVSubtitles",
+    "origin": "https://avsubtitles.com",
+    "uses": [
+      "字幕"
+    ]
+  },
+  "subtitlecat": {
+    "name": "Subtitle Cat",
+    "origin": "https://www.subtitlecat.com",
+    "uses": [
+      "字幕"
+    ]
+  },
+  "bangumi": {
+    "name": "Bangumi",
+    "origin": "https://api.bgm.tv",
+    "uses": [
+      "刮削",
+      "追更查缺"
+    ]
+  },
+  "dlsite": {
+    "name": "DLsite",
+    "origin": "https://www.dlsite.com",
+    "uses": [
+      "刮削"
+    ]
+  }
+}

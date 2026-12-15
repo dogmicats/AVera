@@ -14,6 +14,7 @@ dependencies = [
     "uvicorn[standard]>=0.30.0",
     "pydantic>=2.7.0",
     "httpx>=0.27.0",
+    "cryptography>=44.0.0",
     "pillow>=10.0.0",
     "python-multipart>=0.0.9",
 ]
@@ -35,3 +36,7 @@ include = ["server*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.setuptools.package-data]
+"server.plugins" = ["site_defaults.json"]
+"server.scraper" = ["default_rules.json"]

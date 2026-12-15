@@ -25,6 +25,7 @@ from server.api.v1.m3_router import build_m3_router
 from server.api.v1.m35_router import build_m35_router
 from server.api.v1.router import build_v1_router
 from server.api.v1.short_dramas import build_short_drama_router
+from server.api.v1.site_rules import build_site_router
 from server.compat.router import build_compat_router
 from server.config import REPO_ROOT, VERSION, AveraSettings
 from server.context import AppContext
@@ -84,6 +85,11 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                         await asyncio.to_thread(ctx.drama_tracker.tick)
                     except Exception as exc:
                         logging.getLogger("avera.watchdog").warning("Drama follow check failed (%s)", type(exc).__name__)
+                if interval >= 1.0 and not stop_evt.is_set():
+                    try:
+                        await asyncio.to_thread(ctx.site_rules.tick)
+                    except Exception as exc:
+                        logging.getLogger("avera.watchdog").warning("Site update check failed (%s)", type(exc).__name__)
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=interval)
@@ -148,6 +154,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_personal_updates_router())
     app.include_router(build_personal_memory_router())
     app.include_router(build_short_drama_router())
+    app.include_router(build_site_router())
     app.include_router(build_groups_router())
     app.include_router(build_creators_router())
     app.include_router(build_m2_router())

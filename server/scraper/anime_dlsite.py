@@ -13,6 +13,8 @@ from typing import Any
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 
 BANGUMI_API_BASE = "https://api.bgm.tv/v0"
@@ -59,12 +61,21 @@ class BangumiClient:
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
+        if not self.access_token:
+            return sites(self.proxy_router).client_options("bangumi", url, kw)
         return kw
+
+    def _endpoint(self, suffix):
+        address = self.base_url + suffix
+        # A configured API token remains scoped to its provider even after a public site move.
+        if self.access_token or self.base_url != BANGUMI_API_BASE:
+            return address
+        return sites(self.proxy_router).url("bangumi", address)
 
     def episodes(self, subject_id: str) -> tuple[list[dict[str, Any]], str]:
         """Only normal episodes. Retain earlier pages on interrupted responses."""
         self.last_network_error = False
-        url = f"{self.base_url}/episodes"
+        url = self._endpoint("/episodes")
         rows: dict[int, dict[str, Any]] = {}
         if not subject_id.isdecimal():
             return [], "未能确认动画条目，请核对名称。"
@@ -97,7 +108,7 @@ class BangumiClient:
         q = (keyword or "").strip()
         if not q:
             return []
-        url = f"{self.base_url}/search/subjects"
+        url = self._endpoint("/search/subjects")
         kw = self._options(url)
         payload = {
             "keyword": q,
@@ -177,7 +188,8 @@ class DLsiteClient:
         workno = extract_dlsite_code(code)
         if not workno:
             return None
-        url = f"https://www.dlsite.com/maniax/api/=/product.json?workno={workno}&locale=zh_CN"
+        view = sites(self.proxy_router)
+        url = view.url("dlsite", f"https://www.dlsite.com/maniax/api/=/product.json?workno={workno}&locale=zh_CN")
         kw: dict[str, Any] = {
             "timeout": self.timeout,
             "follow_redirects": True,
@@ -195,7 +207,7 @@ class DLsiteClient:
             if px:
                 kw["proxy"] = px
         try:
-            with httpx.Client(**kw) as hc:
+            with httpx.Client(**view.client_options("dlsite", url, kw)) as hc:
                 resp = hc.get(url)
             if resp.status_code != 200:
                 return None

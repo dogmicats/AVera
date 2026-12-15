@@ -1,3 +1,5 @@
+import { SiteRepairLink } from '@/components/SiteRepairLink';
+import type { SniffSource } from '@/api/averaV1';
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -526,6 +528,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, itemCount, syncin
                   <RefreshCw className="size-3" /> {selected ? '重试此演员' : '同步全部重试'}
                 </GlassCapsule>
               )}
+              {!demoMode && <SiteRepairLink group="追更查缺"/>}
               {hasUnconfiguredCreator && (
                 <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins')}>配置创作者来源 ›</GlassCapsule>
               )}
@@ -581,6 +584,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, itemCount, syncin
           </div>
           {showProviders && (
             <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)]/70 px-3 py-2">
+              {!demoMode && <SiteRepairLink group="追更查缺"/>}
               {unhealthyProviders.map(p => (
                 <span key={p.provider} title={p.last_error}
                   className={`rounded-full px-2 py-0.5 text-[11px] bg-[var(--bg-root)]/65 ${p.in_cooldown ? 'text-[var(--gold)]' : 'text-[var(--danger)]'}`}>
@@ -717,6 +721,8 @@ export const RadarPage: React.FC = () => {
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
   const busy = deciding || batchBusy || savingTargetId !== null || retryingId !== null;
+  const sniffSequence = React.useRef(0);
+  const [sniffIssues, setSniffIssues] = useState<Record<string, SniffSource[]>>({});
   const [sniffedMap, setSniffedMap] = useState<Record<string, PoolLink[]>>({});
 
   // Custom sub-pool creation & channel policy drawer state
@@ -953,10 +959,22 @@ export const RadarPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [mode, poolView, currentSwipe, busy, drawer, createPoolOpen, policyOpen, targetOpenId]);
 
-  const handleSniff = async (ck: string) => {
+  useEffect(() => {
+    setSniffedMap({});
+    setSniffIssues({});
+    setSniffing('');
+    return () => { sniffSequence.current++; };
+  }, [authUser]);
+
+  const handleSniff = async (ck: string, source?: SniffSource) => {
+    const seq = ++sniffSequence.current;
     setSniffing(ck);
     try {
-      const res = await sniffLinksForItem(ck, true);
+      const res = await sniffLinksForItem(ck, true, source);
+      if (seq !== sniffSequence.current) return;
+      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei'].includes(s));
+      setSniffIssues(prev => ({ ...prev, [ck]: source && !res.skipped_unreleased
+        ? [...(prev[ck] || []).filter(s => s !== source), ...failed] : failed }));
       if (res.skipped_unreleased) {
         setSniffedMap((prev) => ({ ...prev, [ck]: [] }));
         pushToast(`${ck} 尚未到发售日期，暂不查找资源链接`, 'info');
@@ -972,16 +990,35 @@ export const RadarPage: React.FC = () => {
         badges: l.badges || [],
       }));
       setSniffedMap((prev) => ({ ...prev, [ck]: links }));
-      if (links.length === 0) {
+      if (failed.length) {
+        pushToast(links.length ? `${links.length} 条链接可用，有 ${failed.length} 家没查完` : '部分来源未查完，可以单独补查', 'info');
+      } else if (source) {
+        pushToast('已补查此来源', 'accent');
+      } else if (links.length === 0) {
         pushToast(`${ck} 暂未找到可用磁力/ED2K 链接`, 'info');
       } else {
         pushToast(`为 ${ck} 找到 ${links.length} 条可用链接`, 'accent');
       }
     } catch (e) {
+      if (seq !== sniffSequence.current) return;
       pushToast(`查找链接失败，${radarError(e)}`, 'danger');
     } finally {
-      setSniffing('');
+      if (seq === sniffSequence.current) setSniffing('');
     }
+  };
+
+  const sniffNotice = (ck: string) => {
+    const issues = sniffIssues[ck];
+    if (!issues?.length) return null;
+    return <div className="flex flex-wrap gap-1.5 items-center text-xs text-[var(--gold)]" role="status">
+      <span>未查完</span>
+      {issues.map(s => <button key={s} type="button" disabled={!!sniffing || transport.isDemoMode()}
+        className="rounded-full border border-[var(--stroke)] min-h-8 px-2 hover:bg-[var(--soft)] disabled:opacity-50"
+        onClick={e => { e.stopPropagation(); void handleSniff(ck, s); }}>
+        {sniffing === ck ? '查询中' : '补查'} {{ javdb: 'JavDB', javbus: 'JavBus', sukebei: 'Sukebei' }[s]}
+      </button>)}
+      <SiteRepairLink group="资源嗅探" site={issues.length === 1 ? issues[0] : undefined}/>
+    </div>;
   };
 
   const copy = async (value: string, message = `已复制 ${value}`) => {
@@ -1279,7 +1316,7 @@ export const RadarPage: React.FC = () => {
         if (!alive) return;
         const raw = res.links || res.items || res.top_resources || [];
         if (raw.length > 0) {
-          setSniffedMap((prev) => ({
+          setSniffedMap((prev) => prev[ck] ? prev : ({
             ...prev,
             [ck]: raw.slice(0, 6).map((l) => ({
               uri: l.uri,
@@ -1294,7 +1331,7 @@ export const RadarPage: React.FC = () => {
       })
       .catch(() => {});
     return () => { alive = false; };
-  }, [preview?.number]);
+  }, [preview?.number, authUser]);
   useEffect(() => {
     if (links) results.current?.scrollIntoView({ block: 'nearest' });
   }, [links]);
@@ -1400,6 +1437,7 @@ export const RadarPage: React.FC = () => {
           )}
           {extraOrigins.length > 0 && <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-dim)]" title={uniqueOrigins.join(' · ')}><span className="max-w-full truncate rounded-full bg-[var(--stroke)] px-2 py-0.5">另见：{extraOrigins.slice(0, 2).join(' · ')}{extraOrigins.length > 2 ? ` +${extraOrigins.length - 2}` : ''}</span></div>}
           {clueNotes.length > 0 && <p className="truncate text-[11px] text-[var(--text-dim)]" title={clueNotes.join(' · ')}>线索：{clueNotes.slice(0, 2).join(' · ')}{clueNotes.length > 2 ? ` +${clueNotes.length - 2}` : ''}</p>}
+          {sniffNotice(it.canonical_key)}
           {delivery && (
             <div className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] ${delivery.state === 'failed' ? 'border-[var(--danger)]/30 bg-[var(--danger)]/10 text-[var(--danger)]' : delivery.state === 'unknown' ? 'border-[var(--gold)]/30 bg-[var(--gold)]/10 text-[var(--gold)]' : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 text-[var(--text-dim)]'}`}>
               <span className="min-w-0 flex-1 break-words" title={deliveryDetail || undefined}>{delivery.state === 'sent' ? '已交给工具，待文件出现' : delivery.state === 'sending' ? '正在交给工具…' : delivery.state === 'unknown' ? '交付结果不明，请到工具核对' : `交付失败${deliveryDetail ? `：${deliveryDetail}` : '，仅想看已保留'}`}</span>
@@ -2288,10 +2326,11 @@ export const RadarPage: React.FC = () => {
                   </GlassCapsule>
                   {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}
                 </div>
+                {sniffNotice(preview.number)}
                 {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
                   {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer font-medium" onClick={() => copyAllLinks(links)}>
                     优选磁力/ED2K 链接 · 复制全部（{links.length}）
-                  </button> : <span className="text-[var(--text-dim)]">暂无可用磁力或 ED2K 链接（可点击上方「嗅探磁力」实时拉取）</span>}
+                  </button> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「嗅探磁力」实时拉取）'}</span>}
                   {links.map((link, i) => (
                     <div key={i} className="flex gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
                       <div className="min-w-0 flex-1 space-y-1">

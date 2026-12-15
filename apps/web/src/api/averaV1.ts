@@ -1030,6 +1030,7 @@ export function keepCreatorClue(item: CreatorSniffItem) {
 }
 
 export interface CreatorSniffResponse {
+  failed_sources?: string[];
   ok: boolean;
   creator_id?: number;
   creator_name: string;
@@ -1563,14 +1564,17 @@ export interface SniffLinkItem {
   badges?: string[];
 }
 
-export async function sniffLinksForItem(canonicalKey: string, active = false): Promise<{
+export type SniffSource = 'javdb' | 'javbus' | 'sukebei';
+
+export async function sniffLinksForItem(canonicalKey: string, active = false, source?: SniffSource): Promise<{
+  failed_sources?: SniffSource[];
   links?: SniffLinkItem[];
   items?: SniffLinkItem[];
   top_resources?: SniffLinkItem[];
   skipped_unreleased?: boolean;
 }> {
   if (active) {
-    return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}/active`, {
+    return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}/active${source ? '?source=' + source : ''}`, {
       method: 'POST',
       body: '{}',
       timeoutMs: 30000,

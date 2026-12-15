@@ -23,6 +23,8 @@ from functools import lru_cache
 from itertools import islice
 
 import httpx
+
+from server.plugins.site_adapters import sites
 from PIL import Image
 from server.domains import playback_history
 from server.cache import TTLCache
@@ -1714,7 +1716,7 @@ class DiscoveryDomainService:
             ("instagram", f"https://www.instagram.com/explore/search/keyword/?q={q}", "Instagram"),
         ]
         for plat, url, label in defaults:
-            add(plat, url, label, label, 0)
+            add(plat, sites(self.db).url(plat, url), label, label, 0)
         rows = list(by_platform.values())
         return dict(ok=True, actor_id=aid, actor_name=name, links=rows, items=rows, sns=rows)
 
@@ -1728,7 +1730,10 @@ class DiscoveryDomainService:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
                 "Accept-Language": "ja,en;q=0.9",
             }
-            st, _, body = public_fetch(self.vision.proxy_router, url, timeout=5.0, limit=4 << 20, headers=hdr)
+            view = sites(self.db)
+            st, _, body = public_fetch(self.vision.proxy_router, view.url("avbase", url), timeout=5.0,
+                                       limit=4 << 20, headers=hdr,
+                                       **({"follow_redirects": False} if "avbase" in view.overrides else {}))
             if st != 200 or not body:
                 return 0
             m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', body.decode("utf-8", "ignore"), re.S)
@@ -1796,7 +1801,10 @@ class DiscoveryDomainService:
             try:
                 if time.time() - gf["at"] < GF_TTL:
                     return
-                status, _, blob = public_fetch(self.vision.proxy_router, GF_INDEX_URL, timeout=45, limit=32 << 20)
+                view = sites(self.db)
+                status, _, blob = public_fetch(self.vision.proxy_router, view.url("gfriends", GF_INDEX_URL),
+                                              timeout=45, limit=32 << 20,
+                                              **({"follow_redirects": False} if "gfriends" in view.overrides else {}))
                 if status != 200:
                     raise ValueError("索引不可用")
                 names, compact = _parse_gf_raw(blob.decode("utf-8"))
@@ -1834,6 +1842,7 @@ class DiscoveryDomainService:
                 key = nm.replace(" ", "")
                 hits = list(compact.get(key, []))
             for u in hits:
+                u = sites(self.db).url("gfriends", u)
                 if u not in seen:
                     seen.add(u)
                     out.append(u)
@@ -2071,7 +2080,10 @@ class DiscoveryDomainService:
         def _fetch_one(kind: str, url: str) -> list[str]:
             found: list[str] = []
             try:
-                st, _, body = public_fetch(self.vision.proxy_router, url, timeout=5.0, limit=6 << 20, headers=hdr)
+                view = sites(self.db)
+                st, _, body = public_fetch(self.vision.proxy_router, view.url(kind, url), timeout=5.0,
+                                           limit=6 << 20, headers=hdr,
+                                           **({"follow_redirects": False} if kind in view.overrides else {}))
                 if st != 200 or not body:
                     return []
                 txt = body.decode("utf-8", "ignore")

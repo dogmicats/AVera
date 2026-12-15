@@ -26,6 +26,8 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 from server.db.connection import utc_now_iso
 
@@ -415,7 +417,7 @@ class SubtitleProvider(ABC):
             kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
-        return httpx.Client(**kw)
+        return httpx.Client(**sites(self.proxy_router).client_options(self.provider_id, url, kw))
 
     @abstractmethod
     def search(self, query: str) -> list[SubtitleCandidate]:
@@ -449,7 +451,8 @@ class XunleiSubtitleProvider(SubtitleProvider):
         if lower not in variants:
             variants.append(lower)
 
-        url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
+        view = sites(self.proxy_router)
+        url = view.url("xunlei", "https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
         seen: set[str] = set()
         out: list[SubtitleCandidate] = []
         with self._client(url, timeout=SEARCH_TIMEOUT) as client:
@@ -457,7 +460,7 @@ class XunleiSubtitleProvider(SubtitleProvider):
                 if index and variant == lower and out:
                     break
                 try:
-                    resp = client.get(url, params={"name": variant}, headers={"Referer": "https://api-shoulei-ssl.xunlei.com/"})
+                    resp = client.get(url, params={"name": variant}, headers={"Referer": sites(self.proxy_router).origin("xunlei") + "/"})
                     resp.raise_for_status()
                     data = resp.json()
                 except (httpx.HTTPError, ValueError):
@@ -495,7 +498,7 @@ class XunleiSubtitleProvider(SubtitleProvider):
         if not link.startswith("http"):
             raise ValueError("缺少有效字幕下载链接")
         with self._client(link, timeout=FETCH_TIMEOUT) as client:
-            resp = client.get(link, headers={"Referer": "https://api-shoulei-ssl.xunlei.com/"})
+            resp = client.get(link, headers={"Referer": sites(self.proxy_router).origin("xunlei") + "/"})
             resp.raise_for_status()
             if len(resp.content) > MAX_SUB_BYTES:
                 raise ValueError("字幕文件超过 2 MiB 上限")
@@ -646,10 +649,11 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
             kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
-        return httpx.Client(**kw)
+        return httpx.Client(**sites(self.proxy_router).client_options(self.provider_id, url, kw))
 
     @classmethod
-    def _extract_links_from_html(cls, html_text: str, query: str) -> list[SubtitleCandidate]:
+    def _extract_links_from_html(cls, html_text: str, query: str, *, base: str = "") -> list[SubtitleCandidate]:
+        base = base or cls.BASE_URL
         out: list[SubtitleCandidate] = []
         seen: set[str] = set()
         # Match direct .srt/.vtt/.ass download hrefs or /download/... endpoints
@@ -664,11 +668,11 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
             if href.startswith("//"):
                 full = "https:" + href
             elif href.startswith("/"):
-                full = cls.BASE_URL + href
+                full = base + href
             elif href.startswith("http"):
                 full = href
             else:
-                full = cls.BASE_URL + "/" + href.lstrip("/")
+                full = base + "/" + href.lstrip("/")
             if full in seen:
                 continue
             seen.add(full)
@@ -700,17 +704,19 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
         if not q:
             return []
         out: list[SubtitleCandidate] = []
+        view = sites(self.proxy_router)
+        base = view.origin("avsubtitles")
         urls = [
-            f"{self.BASE_URL}/search?q={quote(q)}",
-            f"{self.BASE_URL}/?s={quote(q)}",
-            f"{self.BASE_URL}/{quote(q.lower())}",
+            view.url("avsubtitles", f"{base}/search?q={quote(q)}"),
+            view.url("avsubtitles", f"{base}/?s={quote(q)}"),
+            view.url("avsubtitles", f"{base}/{quote(q.lower())}"),
         ]
         saw_ok = False
         last_err = ""
         for u in urls:
             try:
                 with self._client(u, timeout=SEARCH_TIMEOUT) as client:
-                    resp = client.get(u, headers={"Referer": f"{self.BASE_URL}/"})
+                    resp = client.get(u, headers={"Referer": base + "/"})
                 if resp.status_code != 200:
                     last_err = f"HTTP {resp.status_code}"
                     continue
@@ -724,7 +730,7 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                             continue
                         dl = str(it.get("download_url") or it.get("url") or "").strip()
                         if dl.startswith("/"):
-                            dl = self.BASE_URL + dl
+                            dl = base + dl
                         if not dl.startswith("http"):
                             continue
                         ext = str(it.get("ext") or "srt").lower().lstrip(".")
@@ -744,7 +750,7 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                             )
                         )
                 else:
-                    out.extend(self._extract_links_from_html(resp.text, q))
+                    out.extend(self._extract_links_from_html(resp.text, q, base=base))
                 if out:
                     break
             except Exception as exc:
@@ -758,8 +764,11 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
         link = str(ref_payload.get("url") or "")
         if not link.startswith("http"):
             raise ValueError("缺少有效 avsubtitles 字幕下载链接")
+        view = sites(self.proxy_router)
+        if "?" not in link and "#" not in link:
+            link = view.url("avsubtitles", link)
         with self._client(link, timeout=FETCH_TIMEOUT) as client:
-            resp = client.get(link, headers={"Referer": f"{self.BASE_URL}/"})
+            resp = client.get(link, headers={"Referer": view.origin("avsubtitles") + "/"})
             resp.raise_for_status()
             if len(resp.content) > MAX_SUB_BYTES:
                 raise ValueError("字幕文件超过 2 MiB 上限")
@@ -776,16 +785,23 @@ class SubtitleCatProvider(SubtitleProvider):
     base = "https://www.subtitlecat.com/"
     links = re.compile(r"""href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
 
-    @classmethod
-    def _link(cls, page: str, href: str) -> str:
+    def _link(self, page: str, href: str) -> str:
+        view = sites(self.proxy_router)
         url = urljoin(page, html.unescape(href))
         parts = urlsplit(url)
-        if parts.scheme == "https" and parts.netloc in ("www.subtitlecat.com", "subtitlecat.com") and parts.path.startswith("/subs/"):
+        if parts.scheme != "https" or parts.username is not None or not parts.path.startswith("/subs/"):
+            return ""
+        if "subtitlecat" in view.overrides:
+            if parts.netloc in ("www.subtitlecat.com", "subtitlecat.com") and not parts.query and not parts.fragment:
+                return view.url("subtitlecat", self.base.rstrip("/") + parts.path)
+            if url.startswith(view.origin("subtitlecat") + "/"):
+                return url
+        elif parts.netloc in ("www.subtitlecat.com", "subtitlecat.com"):
             return url
         return ""
 
     def search(self, query: str) -> list[SubtitleCandidate]:
-        url = self.base + "index.php?search=" + quote(query)
+        url = sites(self.proxy_router).url("subtitlecat", self.base + "index.php?search=" + quote(query))
         with self._client(url) as client:
             resp = client.get(url, follow_redirects=False)
             resp.raise_for_status()

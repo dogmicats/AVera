@@ -1,3 +1,4 @@
+import 'site_rules.dart';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
@@ -410,6 +411,15 @@ class _ProfilePageState extends State<ProfilePage> {
                     'Emby 级片库授权 · 权限配额 · 在线设备 · 局域网广播',
                     () => Navigator.of(context).push(
                       MaterialPageRoute(builder: (_) => const AdminWorkbenchPage()),
+                    ),
+                  ),
+                if (app.isLoggedIn && app.isAdmin)
+                  _row(
+                    Icons.public_outlined,
+                    '站点规则',
+                    '站点换址、检查更新和撤回',
+                    () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const SiteRulesPage()),
                     ),
                   ),
                 _row(

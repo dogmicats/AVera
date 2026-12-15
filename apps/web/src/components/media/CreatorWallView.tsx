@@ -1,3 +1,4 @@
+import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -532,6 +533,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           </div>
 
           <div className="overflow-y-auto space-y-2 pr-1">
+            <CreatorSourceNotice failed={sniffModal.data?.failed_sources} hasItems={!!sniffModal.data?.items?.length}/>
             {sniffModal.loading ? (
               <div className="py-10 text-center text-xs text-[var(--text-dim)]">
                 正在扩展别名与社交账号，跨公开索引源嗅探并过滤水印垃圾…

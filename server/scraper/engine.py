@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -274,12 +276,14 @@ class ScraperEngine:
         downloaded = False
         used_url = ""
         for u in urls:
+            view = sites(self.proxy_router)
+            u = view.asset(u)
             parsed = urlparse(u)
             referer = f"{parsed.scheme}://{parsed.netloc}/"
             if "jdbstatic.com" in parsed.netloc:
-                referer = "https://javdb.com/"
+                referer = view.origin("javdb") + "/"
             elif "javbus" in parsed.netloc:
-                referer = "https://www.javbus.com/"
+                referer = view.origin("javbus") + "/"
             _eff, proxy = self.proxy_router.resolve(u, channel="scraper_proxy")
             kwargs: dict[str, Any] = {
                 "trust_env": False,
@@ -290,7 +294,8 @@ class ScraperEngine:
             if proxy:
                 kwargs["proxy"] = proxy
             try:
-                with httpx.Client(**kwargs) as client:
+                site = view.match(u, view.overrides)
+                with httpx.Client(**view.client_options(site, u, kwargs)) as client:
                     resp = client.get(u)
                 if resp.status_code == 200 and len(resp.content) >= 3000:
                     ct = (resp.headers.get("content-type") or "").lower()
@@ -343,12 +348,14 @@ class ScraperEngine:
             if dst_webp.is_file() and dst_webp.stat().st_size > 100:
                 localized.append(str(dst_webp).replace("\\", "/"))
                 continue
+            view = sites(self.proxy_router)
+            u = view.asset(u)
             parsed = urlparse(u)
             referer = f"{parsed.scheme}://{parsed.netloc}/"
             if "jdbstatic.com" in parsed.netloc:
-                referer = "https://javdb.com/"
+                referer = view.origin("javdb") + "/"
             elif "javbus" in parsed.netloc:
-                referer = "https://www.javbus.com/"
+                referer = view.origin("javbus") + "/"
             _eff, proxy = self.proxy_router.resolve(u, channel="scraper_proxy")
             kwargs: dict[str, Any] = {
                 "trust_env": False,
@@ -360,7 +367,8 @@ class ScraperEngine:
                 kwargs["proxy"] = proxy
             tmp_raw = out_dir / f".{safe_key}_{idx:02d}.raw.jpg"
             try:
-                with httpx.Client(**kwargs) as client:
+                site = view.match(u, view.overrides)
+                with httpx.Client(**view.client_options(site, u, kwargs)) as client:
                     resp = client.get(u)
                 if resp.status_code == 200 and len(resp.content) >= 2000:
                     ct = (resp.headers.get("content-type") or "").lower()

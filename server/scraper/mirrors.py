@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
 
@@ -102,10 +104,15 @@ class MirrorPoolManager:
     def speed_test_and_select(self, *, source: str = "all", auto_switch: bool = True, timeout_sec: float = 6.0) -> dict[str, Any]:
         """Concurrently benchmark all mirror candidates and optionally auto-promote the fastest healthy one."""
         st = self.get_pools()
+        view = sites(self.db)
         pools = st["pools"]
         target_sources = list(pools.keys()) if (source or "all").strip().lower() == "all" else [source.strip().lower()]
 
         def _probe(src: str, url: str) -> dict[str, Any]:
+            original = url
+            site = view.match(url, ("gfriends", "gfriends_raw") if src == "gfriends" else (src,))
+            if site:
+                url = view.url(site, url)
             t0 = time.perf_counter()
             kw: dict[str, Any] = {
                 "timeout": timeout_sec,
@@ -120,7 +127,7 @@ class MirrorPoolManager:
                 if px:
                     kw["proxy"] = px
             try:
-                with httpx.Client(**kw) as hc:
+                with httpx.Client(**view.client_options(site, url, kw)) as hc:
                     resp = hc.head(url)
                     if resp.status_code in (405, 501):
                         resp = hc.get(url)
@@ -128,7 +135,7 @@ class MirrorPoolManager:
                 ok = 200 <= resp.status_code < 400
                 return {
                     "source": src,
-                    "url": url,
+                    "url": url, "configured_url": original,
                     "ok": ok,
                     "status_code": resp.status_code,
                     "latency_ms": ms,
@@ -138,7 +145,7 @@ class MirrorPoolManager:
                 ms = int((time.perf_counter() - t0) * 1000)
                 return {
                     "source": src,
-                    "url": url,
+                    "url": url, "configured_url": original,
                     "ok": False,
                     "status_code": 0,
                     "latency_ms": ms,
@@ -162,12 +169,14 @@ class MirrorPoolManager:
         for s, lst in results_by_src.items():
             lst.sort(key=lambda x: (0 if x["ok"] else 1, int(x["latency_ms"])))
             if auto_switch and lst and lst[0]["ok"]:
-                best_url = lst[0]["url"]
+                best_url = lst[0]["configured_url"]
                 new_active[s] = best_url
                 if best_url != st["active"].get(s):
                     switched[s] = best_url
-        if new_active:
+        if new_active and view is sites(self.db):
             self.update_pools(active=new_active)
+        elif new_active:
+            switched.clear()
 
         return {
             "ok": True,

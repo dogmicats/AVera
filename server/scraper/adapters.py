@@ -21,6 +21,8 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from server.plugins.site_adapters import sites
+
 from server.config import ProxyRouter
 from server.scraper.rule_packs import RulePackManager
 
@@ -153,7 +155,10 @@ class BaseScraperAdapter:
         self._transport = transport
 
     def source_config(self) -> dict[str, Any]:
-        return dict((self.rules.active.get("sources") or {}).get(self.source_id) or {})
+        cfg = dict((self.rules.active.get("sources") or {}).get(self.source_id) or {})
+        if cfg.get("domains"):
+            cfg["domains"] = sites(self.proxy_router).domains(self.source_id, cfg["domains"])
+        return cfg
 
     def is_enabled(self) -> bool:
         cfg = self.source_config()
@@ -203,7 +208,17 @@ class BaseScraperAdapter:
             kwargs["transport"] = self._transport
         elif proxy:
             kwargs["proxy"] = proxy
-        return httpx.Client(**kwargs)
+        guarded = sites(self.proxy_router).client_options(self.source_id, url, kwargs, rewrite_paths=True)
+        return httpx.Client(**guarded)
+
+    def _page_text(self, resp: httpx.Response) -> str:
+        view = sites(self.proxy_router)
+        if self.source_id not in view.overrides:
+            return resp.text
+        return view.page(self.source_id, str(resp.url), resp.text)
+
+    def _source_url(self, url: str) -> str:
+        return sites(self.proxy_router).url(self.source_id, url)
 
     def _check_response(self, resp: httpx.Response) -> httpx.Response:
         mitigation = resp.headers.get("cf-mitigated", "").lower()
@@ -368,7 +383,7 @@ class R18DevAdapter(BaseScraperAdapter):
             extrafanart=gallery,
             community_score=float(data.get("score") or 0.0),
             trailer_urls=trailers,
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -392,7 +407,7 @@ class JavBusAdapter(BaseScraperAdapter):
             resp = self._get(url, cookies=cookies)
             if resp.status_code == 404:
                 return None
-            html = resp.text
+            html = self._page_text(resp)
             if "driver-verify" in str(resp.url) or "Age Verification" in html[:2500]:
                 continue
             title_m = re.search(r"<h3[^>]*>(.*?)</h3>", html, re.S | re.I)
@@ -426,7 +441,7 @@ class JavBusAdapter(BaseScraperAdapter):
                 fanart_url=fanart_url,
                 poster_url=fanart_url,
                 extrafanart=[u for u in stills if u],
-                source_url=url,
+                source_url=self._source_url(url),
             )
         return None
 
@@ -512,13 +527,13 @@ class JavDBAdapter(BaseScraperAdapter):
             if resp is None:
                 return None
             final_url = search_url
-            detail_href = self._pick_detail_href(resp.text, q)
+            detail_href = self._pick_detail_href(self._page_text(resp), q)
             if detail_href:
                 final_url = _abs_url(base, detail_href)
                 resp = self._request_page(client, final_url, referer=search_url)
                 if resp is None:
                     return None
-            html = resp.text
+            html = self._page_text(resp)
 
         # Parse real JavDB detail page (or synthetic fallback markup)
         cur_title_m = re.search(r'<strong class="current-title"[^>]*>([\s\S]*?)</strong>', html, re.I)
@@ -602,7 +617,7 @@ class JavDBAdapter(BaseScraperAdapter):
             extrafanart=stills[:16],
             community_score=float(score_m.group(1)) if score_m else 0.0,
             trailer_urls=trailers,
-            source_url=final_url,
+            source_url=self._source_url(final_url),
         )
 
 
@@ -621,7 +636,7 @@ class Jav321Adapter(BaseScraperAdapter):
         resp = self._post(f"{base}/search", data={"sn": canonical_key})
         if resp.status_code == 404 or "/video/" not in str(resp.url):
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h3_m = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html, re.I)
         if not h3_m:
             return None
@@ -724,7 +739,7 @@ class AVBaseAdapter(BaseScraperAdapter):
         })
         if resp.status_code != 200:
             return None
-        match = re.search(r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', resp.text, re.S)
+        match = re.search(r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', self._page_text(resp), re.S)
         if not match:
             return None
         try:
@@ -771,7 +786,7 @@ class AVBaseAdapter(BaseScraperAdapter):
             fanart_url=str(product.get("image_url") or product.get("thumbnail_url") or ""),
             extrafanart=stills,
             trailer_urls=[str(product["sample_movie_url"])] if product.get("sample_movie_url") else [],
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -794,7 +809,7 @@ class JavTrailersAdapter(BaseScraperAdapter):
         resp = self._get(url)
         if resp.status_code == 404:
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h1_m = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", html, re.I)
         if not h1_m:
             return None
@@ -808,7 +823,7 @@ class JavTrailersAdapter(BaseScraperAdapter):
             poster_url=cover_m.group(1) if cover_m else "",
             fanart_url=cover_m.group(1) if cover_m else "",
             trailer_urls=list(dict.fromkeys(trailers))[:3],
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -828,7 +843,7 @@ class MGStageAdapter(BaseScraperAdapter):
         resp = self._get(url, cookies={"adc": "1"})
         if resp.status_code == 404:
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h1_m = re.search(r'<h1 class="tag"[^>]*>([\s\S]*?)</h1>', html, re.I)
         if not h1_m:
             return None
@@ -854,7 +869,7 @@ class MGStageAdapter(BaseScraperAdapter):
             poster_url=_abs_url(base, cover_m.group(1)) if cover_m else "",
             fanart_url=_abs_url(base, cover_m.group(1)) if cover_m else "",
             extrafanart=[_abs_url(base, u) for u in stills[:12]],
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -881,7 +896,7 @@ class GigaOfficialAdapter(BaseScraperAdapter):
             resp = self._get(url)
             if resp.status_code == 404:
                 return None
-            html = resp.text
+            html = self._page_text(resp)
             giga_tags = re.findall(r'class="giga-tag"[^>]*>([^<]+)<', html)
             plot_m = re.search(r'class="giga-plot"[^>]*>([\s\S]*?)</div>', html, re.I)
             trailers = re.findall(r'data-trailer="(https?://[^"]+)"', html)
@@ -894,7 +909,7 @@ class GigaOfficialAdapter(BaseScraperAdapter):
                 plot=_strip_tags(plot_m.group(1)) if plot_m else "",
                 giga_tags=[t.strip() for t in giga_tags if t.strip()],
                 trailer_urls=trailers,
-                source_url=url,
+                source_url=self._source_url(url),
             )
 
         # Live GIGA Official workflow: acquire age-check session cookie -> search -> product detail
@@ -927,7 +942,7 @@ class GigaOfficialAdapter(BaseScraperAdapter):
                         headers={"Referer": f"{base}/top.php"},
                     )
                     self._check_response(rs)
-                    ids = list(dict.fromkeys(re.findall(r"product_id=(\d+)", rs.text)))
+                    ids = list(dict.fromkeys(re.findall(r"product_id=(\d+)", self._page_text(rs))))
                     if ids:
                         product_id = ids[0]
                         break
@@ -937,7 +952,7 @@ class GigaOfficialAdapter(BaseScraperAdapter):
                 detail_url = f"{base}/product/index.php?product_id={product_id}"
                 rp = client.get(detail_url, headers={"Referer": f"{base}/top.php"})
                 self._check_response(rp)
-                html = rp.text
+                html = self._page_text(rp)
         except SourceBlockedError:
             raise
         except httpx.HTTPError as exc:
@@ -1007,7 +1022,7 @@ class GigaOfficialAdapter(BaseScraperAdapter):
             fanart_url=cover,
             extrafanart=stills[:16],
             trailer_urls=trailers[:3],
-            source_url=detail_url,
+            source_url=self._source_url(detail_url),
         )
 
 
@@ -1031,9 +1046,9 @@ class FC2MarketAdapter(BaseScraperAdapter):
         base = domains[0].rstrip("/")
         url = f"{base}/article/{fc2_id}/"
         resp = self._get(url, cookies={"wei6H": "1"}, headers={"Accept-Language": "ja,zh-TW;q=0.8"})
-        if resp.status_code == 404 or "找不到您要找的商品" in resp.text or "お探しの商品が見つかりません" in resp.text:
+        if resp.status_code == 404 or "找不到您要找的商品" in self._page_text(resp) or "お探しの商品が見つかりません" in self._page_text(resp):
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h3_m = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html, re.I)
         if not h3_m:
             return None
@@ -1073,7 +1088,7 @@ class FC2MarketAdapter(BaseScraperAdapter):
             poster_url=cover,
             fanart_url=cover,
             extrafanart=stills[:12],
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1094,7 +1109,7 @@ class FC2PPVDBAdapter(BaseScraperAdapter):
         resp = self._get(url)
         if resp.status_code == 404:
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h2_m = re.search(r"<h2[^>]*>([\s\S]*?)</h2>", html, re.I)
         if not h2_m:
             return None
@@ -1110,7 +1125,7 @@ class FC2PPVDBAdapter(BaseScraperAdapter):
             tags=[html_lib.unescape(t).strip() for t in tags if t.strip()],
             poster_url=cover_m.group(1) if cover_m else "",
             fanart_url=cover_m.group(1) if cover_m else "",
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1172,7 +1187,7 @@ class _D2PassJsonAdapter(BaseScraperAdapter):
             poster_url=cover,
             fanart_url=cover,
             trailer_urls=trailers[:2],
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1252,7 +1267,7 @@ class CaribbeancomAdapter(BaseScraperAdapter):
             poster_url=cover,
             fanart_url=cover,
             extrafanart=stills,
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1274,14 +1289,14 @@ class TokyoHotAdapter(BaseScraperAdapter):
         sresp = self._get(f"{base}/product/?q={quote(code)}")
         if sresp.status_code == 404:
             return None
-        ids = list(dict.fromkeys(re.findall(r'href="/product/(\d+)/"', sresp.text)))
+        ids = list(dict.fromkeys(re.findall(r'href="/product/(\d+)/"', sself._page_text(resp))))
         if not ids:
             return None
         url = f"{base}/product/{ids[0]}/"
         resp = self._get(url)
         if resp.status_code == 404:
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h2s = [_strip_tags(x) for x in re.findall(r"<h2[^>]*>([\s\S]*?)</h2>", html, re.I)]
         title = next((x for x in h2s if x and x != "ログイン"), "")
         if not title:
@@ -1304,7 +1319,7 @@ class TokyoHotAdapter(BaseScraperAdapter):
             release_date=rel_m.group(1).replace("/", "-") if rel_m else "",
             poster_url=cover_m.group(1) if cover_m else "",
             fanart_url=cover_m.group(1) if cover_m else "",
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1325,7 +1340,7 @@ class HeyzoAdapter(BaseScraperAdapter):
         resp = self._get(url)
         if resp.status_code == 404:
             return None
-        html = resp.text
+        html = self._page_text(resp)
         h1_m = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", html, re.I)
         if not h1_m:
             return None
@@ -1346,7 +1361,7 @@ class HeyzoAdapter(BaseScraperAdapter):
             release_date=rel_m.group(1) if rel_m else "",
             poster_url=cover,
             fanart_url=cover,
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 
@@ -1391,7 +1406,7 @@ class MetaTubeAdapter(BaseScraperAdapter):
             poster_url=str(top.get("thumb_url") or ""),
             fanart_url=str(top.get("cover_url") or ""),
             community_score=float(top.get("score") or 0.0),
-            source_url=url,
+            source_url=self._source_url(url),
         )
 
 

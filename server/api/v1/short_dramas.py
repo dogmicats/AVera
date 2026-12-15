@@ -1,6 +1,8 @@
 """Explicitly sourced short dramas. Only the current account can see or retain its selections."""
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, StrictBool
 
@@ -23,6 +25,12 @@ class FollowInput(BaseModel):
 
 class Selection(BaseModel):
     id: Id
+
+
+class FeedAction(Selection):
+    action: Literal["retry", "preview", "replace", "undo"]
+    address: str = Field(default="", max_length=1800)
+    receipt: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
 
 
 class CatalogKey(BaseModel):
@@ -68,6 +76,15 @@ def build_short_drama_router():
     @router.post("/sniff")
     def sniff(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return update(ctx, user, dramas.sniff)
+
+    @router.post("/feed")
+    def repair(body: FeedAction, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        try:
+            return ctx.feed_repair.run(ctx, user, **body.model_dump())
+        except PermissionError as exc:
+            raise HTTPException(403, "只有管理员可以重查或更换榜单地址。") from exc
+        except dramas.DramaError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.post("/remove")
     def remove(body: Selection, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

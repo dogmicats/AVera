@@ -335,3 +335,40 @@
 - 局部恢复　同机隔离卷真实站点核对 137/0（含轮询），四个分集目录首批 72 条，追加后 137 条，另两张参考榜各 10 条，均为目录记录数。注入单源故障后重连原站读回 24 条，余下五个目录不变。各站抽一部核对选集。旧页恢复、停用、两部未读保留和同名版本另用可控资料复核。链接复核成功不代表原站视频能播放。来源改路径的精确匹配用样例验证。整站换域仍需维护者适配。
 - 客户端　网页、桌面、Android 与鸿蒙模拟器核验，故障界面截图均用虚构资料。Android 复查媒体库切换与点图进详情，网页复查坏图补位、连续候选损坏及同址恢复。真实 NAS 首页内置示例核对五种宽度。移动真机、iOS 与跨日追更仍待核验。独立服务初次及重新加载离线包分别核验 157/0。保留前份成品，本次 2,636 文件核对解压内容和摘要。五份旧弹幕前端草稿随本机实包保留，未纳入本次提交，弹幕专项沿用用户免测决定。
 - 后续维护　追更、状态、权限和修复入口归本体。随附站点由项目维护，第三方可由具名作者维护。独立验证、更新、撤回规则为提案，未下载可执行插件。九类依赖逐项清单随本地体验包留存。建议优先处理查缺和嗅探的部分失败、个人来源换址预检、远程播放原连接恢复、下载交接不确定时先查状态再重试。没有将其他模块的审查记作完成开发。用户授权 Codex 临时代前端，Neon 独立复核待额度恢复。
+
+### 05R3 · 站点适配与独立规则更新 · 2026-12-15 13:38 接单
+
+- 功能归属　用户要求网站换域名无需更新整个 AVera，其他外站沿用同一处理方式，仍在真实 NAS 验收。主线开发与整合从 c067b7d 接续，按用户授权 Codex 暂代前端。沿旧 self 的雷达清单与扩展故障隔离、现有热更新、镜像池及追更实现就地扩展。旧地址还在三端跳转限制、抓取适配与历史条目里，单改域名常量不够。
+- 手上任务　站点插件限定为数据规则。管理者在原入口检查修复、查看变化、验证、应用、撤回。按来源识别版本和维护者，支持脱离整包的本机与订阅分发。不得对未知地址自动授信，不重写个人账号、带凭据服务、签名媒体或播放内核。先核实真实用到的来源，再按适配类型接入。Web 先行，移动端核对目标与更新。切换前独立验证变更、撤销和恢复。用户媒体读写及既有偏好保持。
+- 登记服务与测试　`pyproject.toml`、`server/context.py`、`server/app.py`、`server/plugins/site_adapters.py`、`server/plugins/site_defaults.json`、`server/plugins/site_rules.py`、`server/plugins/site_updates.py`、`server/api/v1/site_rules.py`、`tools/site_pack.py`、`server/ingest/drama_catalog.py`、`server/ingest/drama_tracker.py`、`server/ingest/short_dramas.py`、`server/api/v1/short_dramas.py`、`tests/test_site_rules.py`、`tests/test_site_api.py`、`tests/test_site_drama.py`。
+- 登记其他来源　`server/ai/radar_sources.py`、`server/ai/search_and_curate.py`、`server/ai/subtitle_providers.py`、`server/ai/subtitles.py`、`server/ingest/sniffer.py`、`server/scraper/rule_packs.py`、`server/scraper/mirrors.py`、`server/scraper/adapters.py`、`server/scraper/engine.py`、`server/scraper/anime_dlsite.py`、`server/domains/discovery.py`、`server/domains/creator_visuals.py`、`server/domains/creator_enrichment.py`、`server/media/image_proxy.py`、`server/scraper/trailers.py`、`tests/test_site_integrations.py`。
+- 登记客户端　`apps/web/src/components/admin/SiteRulesPanel.tsx`、`apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`、`apps/web/src/components/media/DramaCatalog.tsx`、`apps/web/src/components/media/ShortDramaView.tsx`、`apps/web/src/api/siteRules.ts`、`apps/mobile/lib/pages/drama_catalog.dart`、`apps/mobile/lib/pages/account_workbench_page.dart`、`apps/mobile/lib/pages/site_rules.dart`、`apps/mobile/test/site_rules_test.dart`、`apps/mobile/test/drama_catalog_test.dart`、`apps/harmony/entry/src/main/ets/pages/DramaCatalog.ets`、`apps/harmony/entry/src/main/ets/pages/SettingsPage.ets`、`apps/harmony/entry/src/main/ets/pages/SiteRules.ets`。
+- 公共项与并发　`CHANGELOG.md`、`CHANGELOG.user.md`、`docs/ai-context/CURRENT_STATE.md`、`docs/ai-context/acks/web-delivery.md`。触及应用装配、依赖、各端共用数据，不改版本与规划，不合并其他会话的发布、规划及已有五处弹幕草稿。留意跨来源耦合、在途响应、私有地址和确认后地址变化、已有手工镜像、端缓存和回退。构包、设备和 NAS 先取得资源锁。
+
+### 05R3 · 补登记 personal
+
+- 个人来源与公共目录分开处理，原地只重查一份榜单，或先试读替代地址、明确确认后在原条目替换，防止误清关注或越权显示地址。保留原全量和粘贴入口。
+- `apps/mobile/lib/pages/short_drama_page.dart`、`apps/harmony/entry/src/main/ets/pages/ShortDramaPage.ets`、`tests/test_site_personal.py`。
+
+### 05R3 · 补登记 repairLinks
+
+- 按失败来源提供修复入口；影片嗅探复用原有去噪、未发售保护和查询通路，支持只补查公开失败项；不重试投递、不修改播放器或人工配置。
+- `server/api/v1/m3_router.py`、`apps/web/src/api/averaV1.ts`、`apps/web/src/components/admin/ScraperCenterPanel.tsx`、`apps/web/src/components/admin/SubtitleWorkbenchPanel.tsx`、`apps/web/src/components/media/CreatorDiscoverView.tsx`、`apps/web/src/components/media/CreatorWallView.tsx`、`apps/web/src/components/SiteRepairLink.tsx`、`apps/web/src/pages/RadarPage.tsx`。
+
+### 05R3 · 补登记 sitePage
+
+- 鸿蒙站点规则页从设置和故障来源推入，返回时刷新对应短剧目录。
+- `apps/harmony/entry/src/main/resources/base/profile/main_pages.json`。
+
+### 05R3 · 补登记 mobileEntry
+
+- 账户页按管理员可见条件进入「站点规则」，使用系统文档选择器单次选取签名规则包，无需扫描手机存储。
+- `apps/mobile/lib/pages/profile_page.dart`、`apps/mobile/pubspec.yaml`、`apps/mobile/pubspec.lock`。
+
+### 05R3 · 2026-12-15 16:13:21 留存
+
+- 范围　主线接续 c067b7d。用户指定 Codex 暂代客户端与主线，Gemini 高额度恢复前停调，独立复核待补，不记双端共识。登记中无需实际修改的 `server/ai/radar_sources.py`、`server/ai/subtitles.py`、`server/scraper/rule_packs.py` 与 `apps/mobile/lib/pages/account_workbench_page.dart` 沿用旧实现。客户端账号入口按最终补登记落在个人页。
+- 交付　39 项适配由 6 项短剧与 33 项其他公开站点组成，按站点身份去重，一项可跨功能。Web 和桌面由「插件」管理，短剧能从站外设置或故障行进入。Flutter 从个人页进入，鸿蒙从设置进入。后端集中核对、版本切换、订阅和缓存。线上没有公开维护者频道，订阅流程用受控来源验证。维护者可通过本地工具与独立签名目录发布，不提供远程可执行代码。只有兼容的分集与榜单读取方式可独立增加短剧站。
+- 验证　真实 NAS 通过独立镜像恢复、临时库与浏览器断网回退、真实资料副本升降演练，16:04:12 切入现用入口。实际服务只读核对两份修订，不代替用户决定。隔离实例的签名试读、安装、重启、离线撤回与重新启用分别判定。最终用实际网络接口及路由校验断网，临时实例与临时卷已移除。真实站点访问到列表、详情与分集，未实播。真实服务与隔离核对数字见开发日志。
+- 留存　独立保留 Windows 本机端、桌面端、NAS 离线镜像、APK、HAP、25 张实屏、维护指南、随附签名包和脱离仓库运行的离线工具。整包与解压文件逐项核对，上一份保留。移动端验证用专用模拟器，HarmonyOS 的 ARM 签名包与测试用 x86 模拟器包分别保管。原有五处页面工作区变动只随本机包验证。无对外推送、正式版本、公开发布或新端口。
+- 后续　优先复核外站身份、分集和原功能效果，保持更新与启用分离。真实维护频道的托管、具名维护者与密钥交接另行决定。私人网盘、模型和带账号连接仍留在原设置。正式发行前补主责复核、真机及 iOS 证据。

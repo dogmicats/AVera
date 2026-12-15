@@ -63,6 +63,7 @@
     "pages/CaretakerPage",
     "pages/SubscriptionPoolPage",
     "pages/ShortDramaPage",
+    "pages/SiteRules",
     "pages/CreatorsPage",
     "pages/ArrivalsPage",
     "pages/TriageInboxPage",

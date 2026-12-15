@@ -7,6 +7,7 @@ import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
+import 'site_rules.dart';
 
 part 'drama_catalog.dart';
 
@@ -83,13 +84,17 @@ class _ShortDramaState {
   const _ShortDramaState({
     required this.canFetch,
     required this.catalogAvailable,
+    required this.feedTools,
+    this.preview,
+    this.undo,
     required this.feeds,
     required this.items,
     required this.message,
   });
 
   final bool canFetch;
-  final bool catalogAvailable;
+  final bool catalogAvailable, feedTools;
+  final _Record? preview, undo;
   final List<_ShortDramaFeed> feeds;
   final List<_ShortDramaItem> items;
   final String message;
@@ -260,6 +265,10 @@ _ShortDramaState _parseState(Map<String, dynamic> obj) {
   return _ShortDramaState(
     canFetch: obj['can_fetch'] == true,
     catalogAvailable: obj['catalog_available'] == true,
+    feedTools: obj['feed_tools'] == true,
+    preview:
+        obj['feed_preview'] is _Record ? obj['feed_preview'] as _Record : null,
+    undo: obj['feed_undo'] is _Record ? obj['feed_undo'] as _Record : null,
     feeds: feeds,
     items: items,
     message: _sanitizeNotice(obj['message']),
@@ -324,7 +333,9 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
   final Set<String> _expandedKeys = <String>{};
 
   bool _sourcesOpen = false;
-  int? _confirmRemoveId;
+  int? _confirmRemoveId, _repairId;
+  String _receipt = '';
+  final _feedAddress = TextEditingController();
 
   String _loadedScopeKey = '';
   int _epoch = 0;
@@ -366,7 +377,7 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
       _onlyFollowing = false;
       _expandedKeys.clear();
       _sourcesOpen = false;
-      _confirmRemoveId = null;
+      _editFeed(null);
       _sourceNameCtrl.clear();
       _sourceContentCtrl.clear();
       if (app.isLoggedIn) {
@@ -382,6 +393,7 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
     _epoch++;
     _sourceNameCtrl.dispose();
     _sourceContentCtrl.dispose();
+    _feedAddress.dispose();
     super.dispose();
   }
 
@@ -570,6 +582,126 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
       'keep',
       '${ep.id}',
       '留存到订阅池失败，请稍后重试。',
+    );
+  }
+
+  void _editFeed(int? id) {
+    _repairId = id;
+    _feedAddress.clear();
+    _receipt = '';
+    _confirmRemoveId = null;
+  }
+
+  void _repairFeed(int id, String action) {
+    if (_isBusy || _loading || !_canFetchNow || _state?.feedTools != true) {
+      return;
+    }
+    final request = <String, dynamic>{'id': id, 'action': action};
+    if (action == 'preview') {
+      final address = _feedAddress.text.trim();
+      if (address.isEmpty) return;
+      request['address'] = address;
+    } else if (action == 'replace') {
+      if (_receipt.isEmpty ||
+          _state?.preview?['id'] != id ||
+          _receipt != _state?.preview?['receipt']) {
+        return;
+      }
+      request['receipt'] = _receipt;
+    } else if (action == 'undo') {
+      if (_state?.undo?['id'] != id) return;
+      request['receipt'] = _state?.undo?['receipt'];
+    }
+    _runPost(
+      '/api/v1/short-dramas/feed',
+      request,
+      'feed',
+      '$id',
+      '未收到确认，请刷新后核对这份来源。',
+      onSuccess: (next) {
+        if (action == 'preview') {
+          _receipt =
+              next.preview?['receipt'] is String
+                  ? next.preview!['receipt'] as String
+                  : '';
+        } else {
+          _editFeed(null);
+        }
+      },
+    );
+  }
+
+  Widget _feedTools(int id) {
+    final trial = _state?.preview;
+    final ready =
+        trial != null &&
+        _receipt.isNotEmpty &&
+        trial['id'] == id &&
+        trial['receipt'] == _receipt;
+    final editing = _repairId == id;
+    final busy = _isBusy || _loading;
+    Widget button(String name, VoidCallback fn) => TextButton(
+      onPressed: busy ? null : fn,
+      child: Text(name, style: const TextStyle(fontSize: 12)),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (editing) ...[
+          TextField(
+            controller: _feedAddress,
+            decoration: const InputDecoration(
+              hintText: '新榜单的 HTTPS 地址',
+              counterText: '',
+            ),
+            onChanged: (_) => setState(() => _receipt = ''),
+            enabled: !busy,
+            maxLength: 1800,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: TextInputType.url,
+          ),
+          if (ready)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                '${_sanitizeNotice(trial['host'])} · 读到 ${_toSafeInt(trial['count'])} 条，'
+                '原来的 ${_toSafeInt(trial['previous'])} 部中有 ${_toSafeInt(trial['overlap'])} 部同名。\n'
+                '${_normalizeStringList(trial['titles']).take(3).join('、')}\n替换仅影响这份榜单，追更和留存保留。',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color:
+                      _toSafeInt(trial['overlap']) > 0
+                          ? AveraTokens.textPrimary
+                          : AveraTokens.gold,
+                ),
+              ),
+            ),
+        ],
+        Wrap(
+          spacing: 4,
+          children: [
+            if (editing) ...[
+              if (ready)
+                button('确认替换', () => _repairFeed(id, 'replace'))
+              else
+                button('试读榜单', () => _repairFeed(id, 'preview')),
+              button('取消换址', () => setState(() => _editFeed(null))),
+            ] else ...[
+              button('重试此来源', () => _repairFeed(id, 'retry')),
+              button('更换地址', () => setState(() => _editFeed(id))),
+              if (_state?.undo?['id'] == id)
+                button('撤回换址', () => _repairFeed(id, 'undo')),
+            ],
+          ],
+        ),
+        if (!editing && _state?.undo?['id'] == id)
+          const Text(
+            '10 分钟内可撤回，请先不要刷新。',
+            style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+          ),
+      ],
     );
   }
 
@@ -1378,6 +1510,11 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
               ),
             ),
           ],
+          if (_canFetchNow &&
+              _state?.feedTools == true &&
+              feed.mode == 'feed' &&
+              !confirming)
+            _feedTools(feed.id),
           const SizedBox(height: 8),
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
@@ -1444,7 +1581,10 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                   child: GestureDetector(
                     onTap: () {
                       if (!_isBusy) {
-                        setState(() => _confirmRemoveId = feed.id);
+                        setState(() {
+                          _editFeed(null);
+                          _confirmRemoveId = feed.id;
+                        });
                       }
                     },
                     child: Container(

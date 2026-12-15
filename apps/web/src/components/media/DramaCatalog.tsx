@@ -1,3 +1,4 @@
+import { SiteRulesPanel } from '@/components/admin/SiteRulesPanel';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
@@ -8,6 +9,7 @@ export interface Series {
   key: string;
   title: string;
   source: string;
+  site_origin?: string;
   source_name: string;
   reported: number;
   complete: boolean;
@@ -42,7 +44,17 @@ interface Props {
   onSeen: () => void;
 }
 
-function safeUrl(raw: string, source: string) {
+function safeUrl(raw: string, source: string, originHint?: string) {
+  // New servers bind every generated URL to the selected site. Keep the old allow-list for older servers.
+  if (originHint !== undefined) {
+    if (!originHint || originHint.length > 261 ||
+        !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/.test(originHint) ||
+        /\.(?:local|lan|home|internal|localhost|onion|arpa)$/.test(originHint) ||
+        !raw?.startsWith(originHint + '/')) return '';
+    const path = raw.slice(originHint.length);
+    return /^\/[a-zA-Z0-9._~/-]{1,420}$/.test(path) && !path.includes('//') &&
+      !path.split('/').some(part => part === '..' || part === '.') ? raw : '';
+  }
   if (source === 'ai') {
     return /^https:\/\/www\.ysttv\.com\/duanju\/[1-9]\d*-[\w-]+\/(?:[1-9]\d*\/)?$/.test(raw) ? raw : '';
   }
@@ -62,10 +74,10 @@ function when(stamp: string) {
 export function SeriesRow({ item, expanded, busy, pending, canFetch, repair, alternatives, active, onExpand, onFollow, onCheck, onSeen }: Props) {
   const isRef = item.reference;
   const unreadSet = new Set(isRef ? [] : item.new_numbers);
-  const episodes = isRef ? [] : item.episodes.map((ep) => ({ number: ep.number, url: safeUrl(ep.page_url, item.source) })).filter((ep) => ep.url);
-  const siteUrl = !isRef ? safeUrl(item.page_url, item.source) : '';
+  const episodes = isRef ? [] : item.episodes.map((ep) => ({ number: ep.number, url: safeUrl(ep.page_url, item.source, item.site_origin) })).filter((ep) => ep.url);
+  const siteUrl = !isRef ? safeUrl(item.page_url, item.source, item.site_origin) : '';
   const warn = item.warning;
-  const matches = alternatives.map(other => ({ ...other, url: safeUrl(other.page_url, other.source) }))
+  const matches = alternatives.map(other => ({ ...other, url: safeUrl(other.page_url, other.source, other.site_origin) }))
     .filter(other => other.url && !other.disabled && other.source !== item.source);
   const writeDisabled = busy || pending;
   const btn = 'min-h-9 px-3 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
@@ -134,7 +146,8 @@ export function SeriesRow({ item, expanded, busy, pending, canFetch, repair, alt
 
 interface Directory {
   items: Series[];
-  boards: { source: string; name: string; checked_at: string; checking: boolean; warning: string; count: number;
+  supports_site_rules?: boolean;
+  boards: { reference?: boolean; source: string; name: string; checked_at: string; checking: boolean; warning: string; count: number;
     retry?: '' | 'board' | 'more'; issue?: string; notice?: string }[];
   supports_repair?: boolean;
   active: boolean | null;
@@ -168,6 +181,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [settings, setSettings] = useState(false);
+  const [repairSite, setRepairSite] = useState('');
   const [explained, setExplained] = useState('');
   const qc = useQueryClient();
   const inflight = useRef<AbortController | null>(null);
@@ -250,6 +264,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     setParams(updated, { replace: true });
     setTerm('');
     setExplained('');
+    setRepairSite('');
     setExpanded('');
     setSettings(false);
     setMessage('');
@@ -261,7 +276,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const list = data?.items.filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
   const q = term.trim().toLocaleLowerCase();
   const visible = q ? list.filter(it => (it.title + ' ' + it.source_name).toLocaleLowerCase().includes(q)) : list;
-  const boards = data?.boards.filter(it => ['charts', 'calendar'].includes(it.source) === (tab === 'charts')) || [];
+  const boards = data?.boards.filter(it => (it.reference ?? ['charts', 'calendar'].includes(it.source)) === (tab === 'charts')) || [];
   const byKey = new Map(data?.items.map(it => [it.key, it]));
   const checking = boards.some(b => b.checking);
   const details = tab === 'charts' || (tab === 'list' && (settings || (enabled && !list.length && !checking)));
@@ -289,7 +304,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
               placeholder="找剧名、来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-24 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />}
             {manage && enabled && <button type="button" className={action} disabled={busy || checking}
               onClick={() => void request('/refresh')}>查新</button>}
-            {manage && <button type="button" className={action} aria-expanded={settings} onClick={() => setSettings(!settings)}>站外设置</button>}
+            {manage && <button type="button" className={action} aria-expanded={settings} onClick={() => { setRepairSite(''); setSettings(!settings); }}>站外设置</button>}
           </div>
           {(settings || !enabled) && <div className="space-y-2 rounded-xl border border-[var(--stroke)] p-3 text-[var(--text-secondary)]">
             <p>{data.active === null ? '还没有查询站外目录。' : !enabled ? '站外更新已暂停，已有记录仍可查看。' : ''}
@@ -329,12 +344,20 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                     {b.retry === 'more' ? '重试这一页' : '重试此来源'}
                   </button>}
                 </div>
-                {b.issue && open && !b.checking && <p className="pl-3 pb-1">{b.warning}</p>}
+                {b.issue && open && !b.checking && <div className="pl-3 pb-1 flex flex-wrap items-center gap-2">
+                  <span>{b.warning}</span>
+                  {manage && data.supports_site_rules && <button type="button" className={action}
+                    aria-expanded={repairSite === b.source} onClick={() => setRepairSite(repairSite === b.source ? '' : b.source)}>
+                    {repairSite === b.source ? '收起修复' : '修复站点'}
+                  </button>}
+                </div>}
               </div>;
             })}
             {tab === 'following' && data.pending > 0 && <p>还有 {data.pending} 部排队等候核对，可稍后回来查看。</p>}
             <div role="status" aria-live="polite" className="text-[var(--ink)]">{message}</div>
           </div>
+          {manage && data.supports_site_rules && (settings || repairSite) &&
+            <SiteRulesPanel compact focus={repairSite && 'drama.' + repairSite} onChanged={() => void request()}/>}
           {visible.length > 0 ? <div className="grid items-start gap-2.5 lg:grid-cols-2">
             {visible.map(it => <SeriesRow key={it.key} item={it} expanded={expanded === it.key} busy={busy}
               pending={it.checking} canFetch={!!manage && enabled} active={enabled} repair={data.supports_repair}

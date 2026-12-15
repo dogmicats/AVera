@@ -4,13 +4,14 @@ import { Theme } from '../common/Theme';
 
 interface SeriesLaunch { browse?: boolean; following?: boolean; }
 interface SeriesWrite { source?: string; key?: string; enabled?: boolean; refresh?: boolean; revision?: number; }
-interface SeriesBoard { source: string; name: string; count: number; checked_at: string; checking: boolean; warning: string; issue?: string; retry?: string; notice?: string; }
+interface SeriesBoard { reference?: boolean; source: string; name: string; count: number; checked_at: string; checking: boolean; warning: string; issue?: string; retry?: string; notice?: string; }
 interface SeriesEpisode { number: number; page_url: string; }
 interface SeriesItem {
   key: string;
   title: string;
   source: string;
   source_name: string;
+  site_origin?: string;
   status: string;
   rank: number;
   disabled?: boolean;
@@ -32,6 +33,7 @@ interface SeriesDirectory {
   pending: number;
   can_fetch: boolean;
   supports_repair?: boolean;
+  supports_site_rules?: boolean;
   checking: boolean;
   unread: number;
   boards: SeriesBoard[];
@@ -39,8 +41,18 @@ interface SeriesDirectory {
   message: string;
 }
 
-function publicPage(source: string, url: string): boolean {
+function publicPage(source: string, url: string, approved?: string): boolean {
   if (!url || url.length > 1024) { return false; }
+  if (approved !== undefined) {
+    if (!approved || approved.length > 261 ||
+      !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/.test(approved) ||
+      /\.(?:local|lan|home|internal|localhost|onion|arpa)$/.test(approved) || !url.startsWith(approved + '/')) {
+      return false;
+    }
+    const path: string = url.slice(approved.length);
+    return /^\/[a-zA-Z0-9._~/-]{1,420}$/.test(path) && !path.includes('//') &&
+      !path.split('/').some((part: string) => part === '.' || part === '..');
+  }
   if (source === 'ai') {
     return /^https:\/\/www\.ysttv\.com\/duanju\/[1-9]\d*-[\w-]+\/(?:[1-9]\d*\/)?$/.test(url);
   }
@@ -60,6 +72,7 @@ function stamp(value: string): string {
 @Component
 export struct DramaCatalog {
   @Link manual: boolean;
+  @StorageProp('averaSiteRulesEpoch') @Watch('onSiteChange') siteEpoch: number = 0;
   @Prop admin: boolean = false;
   firstSession: boolean = false;
   openSource: (url: string) => void = () => {};
@@ -144,6 +157,16 @@ export struct DramaCatalog {
     }
   }
 
+  private onSiteChange(): void {
+    if (this.current() && this.directory && !this.manual) { this.load(); }
+  }
+
+  private editSite(source: string = ''): void {
+    if (!this.canManage() || !this.current()) { return; }
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/SiteRules',
+      params: { focus: source ? 'drama.' + source : '', group: '短剧' } });
+  }
+
   private choose(next: number): void {
     if (this.tab === next) { return; }
     const wasManual: boolean = this.manual;
@@ -186,7 +209,7 @@ export struct DramaCatalog {
   private boards(): SeriesBoard[] {
     if (!this.directory) { return []; }
     return this.directory.boards.filter((b: SeriesBoard) =>
-      (b.source === 'charts' || b.source === 'calendar') === (this.tab === 2));
+      (b.reference ?? (b.source === 'charts' || b.source === 'calendar')) === (this.tab === 2));
   }
 
   private expand(item: SeriesItem): void {
@@ -200,7 +223,7 @@ export struct DramaCatalog {
     const keys = item.same_title;
     if (!keys || !keys.length || !this.directory) { return []; }
     return this.directory.items.filter((other: SeriesItem) => keys.includes(other.key) &&
-      other.source !== item.source && !other.disabled && publicPage(other.source, other.page_url));
+      other.source !== item.source && !other.disabled && publicPage(other.source, other.page_url, other.site_origin));
   }
 
   @Builder
@@ -222,11 +245,16 @@ export struct DramaCatalog {
           () => { this.load('/retry', { source: b.source }); })
       }
     }.width('100%')
-    if (this.explained === b.source && b.issue && !b.checking) { this.Info(b.warning) }
+    if (this.explained === b.source && b.issue && !b.checking) {
+      this.Info(b.warning)
+      if (this.canManage() && this.directory?.supports_site_rules) {
+        this.Action('修复站点', false, !this.busy, () => { this.editSite(b.source); })
+      }
+    }
   }
 
   private episodes(item: SeriesItem): SeriesEpisode[] {
-    return item.episodes.filter((e: SeriesEpisode) => e.number > 0 && publicPage(item.source, e.page_url));
+    return item.episodes.filter((e: SeriesEpisode) => e.number > 0 && publicPage(item.source, e.page_url, item.site_origin));
   }
 
   @Builder
@@ -304,7 +332,7 @@ export struct DramaCatalog {
                   else { this.load('/episodes', { key: item.key, refresh: true }); }
                 })
             }
-            if (!item.disabled && publicPage(item.source, item.page_url)) {
+            if (!item.disabled && publicPage(item.source, item.page_url, item.site_origin)) {
               this.Action('原站 ↗', false, true, () => { if (this.current()) { this.openSource(item.page_url); } })
             }
           }.width('100%')
@@ -345,6 +373,9 @@ export struct DramaCatalog {
           if (!this.active()) { this.Info(this.directory.active === null ? '还没有查询站外目录。' : '站外更新已暂停，保留上次结果。') }
           if (this.canManage()) {
             this.Info('服务器访问公开目录和选集页，仅追更后约每 4 小时核对。开关影响全服，个人追更各自可见。')
+            if (this.settings && this.directory.supports_site_rules) {
+              this.Action('站点规则', false, !this.busy, () => { this.editSite(); })
+            }
             this.Action(this.active() ? '暂停全服站外更新' : this.directory.active === null ? '查看站外新剧' : '恢复全服站外更新',
               true, !this.busy, () => { this.settings = false; this.load('/setting', { enabled: !this.active() }); })
           } else {

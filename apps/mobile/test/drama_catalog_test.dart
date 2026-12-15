@@ -80,6 +80,7 @@ void main() {
                     'can_fetch': admin,
                     'active': active,
                     if (repair) 'supports_repair': true,
+                    if (repair) 'supports_site_rules': true,
                     'checking': false,
                     'more': !mutations.contains('/more'),
                     'unread': newEpisode ? 1 : 0,
@@ -116,6 +117,7 @@ void main() {
                         'title': '银河来信',
                         'source': 'recent',
                         'source_name': '剧场',
+                        if (repair) 'site_origin': 'https://moved.example',
                         'following': following,
                         'status': '已列出 2 集',
                         'new_numbers': newEpisode ? [2] : [],
@@ -129,15 +131,32 @@ void main() {
                           {
                             'number': 1,
                             'page_url':
-                                'https://hongguopian.com/vod/play/id/1/sid/1/nid/1.html',
+                                repair
+                                    ? 'https://moved.example/go/1/1/'
+                                    : 'https://hongguopian.com/vod/play/id/1/sid/1/nid/1.html',
                           },
                           {
                             'number': 2,
                             'page_url':
-                                'https://hongguopian.com/vod/play/id/1/sid/1/nid/2.html',
+                                repair
+                                    ? 'https://moved.example/go/1/2/'
+                                    : 'https://hongguopian.com/vod/play/id/1/sid/1/nid/2.html',
                           },
                           {'number': 3, 'page_url': 'https://other.invalid/'},
                           {'number': 4, 'page_url': 'javascript:dummy()'},
+                          {
+                            'number': 6,
+                            'page_url': 'https://moved.example/../go/1/6/',
+                          },
+                          {
+                            'number': 7,
+                            'page_url':
+                                'https://moved.example.other.org/go/1/7/',
+                          },
+                          {
+                            'number': 8,
+                            'page_url': 'https://moved.example/play?key=1',
+                          },
                           {
                             'number': 5,
                             'page_url':
@@ -221,6 +240,9 @@ void main() {
         expect(find.text('第3集'), findsNothing);
         expect(find.text('第4集'), findsNothing);
         expect(find.text('第5集'), findsNothing);
+        expect(find.text('第6集'), findsNothing);
+        expect(find.text('第7集'), findsNothing);
+        expect(find.text('第8集'), findsNothing);
         expect(find.text('原站 ↗'), findsNothing);
         if (repair) {
           expect(find.text('另一个站 ↗'), findsOneWidget);
@@ -248,6 +270,7 @@ void main() {
           await press('第二站 · 目录暂不可用');
           expect(find.text('稍后再试'), findsOneWidget);
           expect(find.text('重试此来源'), admin ? findsOneWidget : findsNothing);
+          expect(find.text('修复站点'), admin ? findsOneWidget : findsNothing);
           if (admin) {
             await press('重试此来源');
             expect(find.textContaining('已重新读到'), findsOneWidget);
@@ -264,6 +287,7 @@ void main() {
           await press('再找一页较早的剧');
           expect(find.text('再找一页较早的剧'), findsNothing);
           await press('站外设置');
+          expect(find.text('站点规则'), repair ? findsOneWidget : findsNothing);
           if (!repair) expect(find.text('稍后再试'), findsOneWidget);
           await press('暂停全服站外更新');
           expect(find.text('恢复全服站外更新'), findsOneWidget);

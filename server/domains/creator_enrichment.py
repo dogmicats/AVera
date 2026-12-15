@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+
+from server.plugins.site_adapters import sites
 from PIL import Image
 
 from server.config import ProxyRouter
@@ -553,7 +555,10 @@ class CreatorPackManager:
                 pass
 
         last_err = ""
+        view = sites(self.db)
         for url in GFRIENDS_DEFAULT_URLS:
+            key = view.match(url, ("gfriends", "gfriends_raw"))
+            url = view.url(key, url)
             kw: dict[str, Any] = {
                 "timeout": 18.0,
                 "follow_redirects": True,
@@ -567,7 +572,7 @@ class CreatorPackManager:
                 if px:
                     kw["proxy"] = px
             try:
-                with httpx.Client(**kw) as hc:
+                with httpx.Client(**view.client_options(key, url, kw)) as hc:
                     resp = hc.get(url)
                 if resp.status_code == 200 and resp.text.strip():
                     res = self.import_pack_data(
@@ -1677,14 +1682,18 @@ class AutoCreatorBootstrapService:
                 return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_bangumi() -> dict[str, Any]:
+            view = sites(self.db)
             url = "https://api.bgm.tv/v0/subjects/1"
             tok = str(raw_cfg.get("bangumi_token") or "").strip()
             hdrs = {"User-Agent": "AVera/1.0 (https://github.com/dogmicats/AVera)", "Accept": "application/json"}
             if tok:
                 hdrs["Authorization"] = f"Bearer {tok}"
+            else:
+                url = view.url("bangumi", url)
             t0 = _time.perf_counter()
             try:
-                with httpx.Client(**_http_kw(url, hdrs)) as hc:
+                options = _http_kw(url, hdrs)
+                with httpx.Client(**(options if tok else view.client_options("bangumi", url, options))) as hc:
                     resp = hc.get(url)
                 ms = int((_time.perf_counter() - t0) * 1000)
                 if resp.status_code == 200:
@@ -1695,10 +1704,12 @@ class AutoCreatorBootstrapService:
                 return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_dlsite() -> dict[str, Any]:
-            url = "https://www.dlsite.com/maniax/api/=/product.json?workno=RJ01000001&locale=zh_CN"
+            view = sites(self.db)
+            url = view.url("dlsite", "https://www.dlsite.com/maniax/api/=/product.json?workno=RJ01000001&locale=zh_CN")
             t0 = _time.perf_counter()
             try:
-                with httpx.Client(**_http_kw(url, {"User-Agent": "Mozilla/5.0 AVera-Metadata/1.0", "Cookie": "adultchecked=1"})) as hc:
+                options = _http_kw(url, {"User-Agent": "Mozilla/5.0 AVera-Metadata/1.0", "Cookie": "adultchecked=1"})
+                with httpx.Client(**view.client_options("dlsite", url, options)) as hc:
                     resp = hc.get(url)
                 ms = int((_time.perf_counter() - t0) * 1000)
                 if resp.status_code in (200, 404):
@@ -1711,9 +1722,13 @@ class AutoCreatorBootstrapService:
         def _test_gfriends() -> dict[str, Any]:
             t0 = _time.perf_counter()
             last_err = ""
+            view = sites(self.db)
             for u in GFRIENDS_DEFAULT_URLS:
                 try:
-                    with httpx.Client(**_http_kw(u, {"User-Agent": "AVera-gfriends/1.0"})) as hc:
+                    key = view.match(u, ("gfriends", "gfriends_raw"))
+                    u = view.url(key, u)
+                    options = _http_kw(u, {"User-Agent": "AVera-gfriends/1.0"})
+                    with httpx.Client(**view.client_options(key, u, options)) as hc:
                         resp = hc.head(u)
                     ms = int((_time.perf_counter() - t0) * 1000)
                     if resp.status_code in (200, 302, 304):
