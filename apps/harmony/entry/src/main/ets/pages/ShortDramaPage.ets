@@ -3,6 +3,7 @@ import { router } from '@kit.ArkUI';
 import { httpGet, httpPost, HttpError } from '../common/Http';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { DramaCatalog } from './DramaCatalog';
 
 interface ShortDramaFeed {
   id: number;
@@ -37,6 +38,7 @@ interface ShortDramaItem {
 }
 
 interface ShortDramaState {
+  catalog_available: boolean;
   can_fetch: boolean;
   feeds: ShortDramaFeed[];
   items: ShortDramaItem[];
@@ -230,6 +232,7 @@ function parseState(rawText: string): ShortDramaState {
   }
 
   return {
+    catalog_available: obj['catalog_available'] === true,
     can_fetch: Boolean(obj['can_fetch']),
     feeds: feeds,
     items: items,
@@ -312,6 +315,7 @@ struct ShortDramaPage {
   @State errorCanRetrySniff: boolean = false;
   @State feedbackText: string = '';
 
+  @State manual: boolean = false;
   @State onlyFollowing: boolean = false;
   @State expandedKeys: string[] = [];
 
@@ -368,6 +372,7 @@ struct ShortDramaPage {
     this.errorText = '';
     this.errorCanRetrySniff = false;
     this.feedbackText = '';
+    this.manual = false;
     this.onlyFollowing = false;
     this.expandedKeys = [];
     this.sourcesOpen = false;
@@ -696,7 +701,7 @@ struct ShortDramaPage {
           .fontColor(Theme.TEXT)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.summarySubtitle())
+        Text(this.state?.catalog_available ? '成人 AI 短剧 · 站外查新与个人追更' : this.summarySubtitle())
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_FAINT)
           .maxLines(1)
@@ -1211,7 +1216,15 @@ struct ShortDramaPage {
         .layoutWeight(1)
         .padding({ left: 28, right: 28 })
         .justifyContent(FlexAlign.Center)
-      } else {
+      } else if (this.state?.catalog_available) {
+        DramaCatalog({
+          manual: $manual,
+          admin: this.canFetchNow(),
+          firstSession: this.epoch === 1,
+          openSource: (url: string) => { this.openSource(url); }
+        })
+      }
+      if (!this.loggedOut && (!this.state?.catalog_available || this.manual)) {
         Scroll() {
           Column({ space: 12 }) {
             // 顶部轻操作条：手动嗅探（仅 can_fetch 为真）+ 折叠管理来源 + 只看追更

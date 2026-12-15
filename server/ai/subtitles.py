@@ -23,7 +23,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -730,6 +730,10 @@ def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 58000) -> st
     return "\n".join(lines)
 
 
+class _BatchStopped(Exception):
+    """This item is no longer owned by this worker. Roll back uncommitted records."""
+
+
 class SubtitlePlotService:
     """Manages 3-tier subtitle discovery, plot chapter splitting, controlled plot tags & Story Mode."""
 
@@ -751,6 +755,9 @@ class SubtitlePlotService:
         self._estimate_cache = TTLCache(60, 32)
         self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
         self._plot_tags_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
+        self._batch_stop = threading.Event()
+        self._batch_threads: dict[int, threading.Thread] = {}
         self._seed_plot_tags()
 
     def _seed_plot_tags(self) -> None:
@@ -2575,6 +2582,7 @@ class SubtitlePlotService:
         provider: str = "",
         lang: str = "",
         analysis_only: bool | None = None,
+        on_cached: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> dict[str, Any]:
         max_lim = max(MAX_SUB_BYTES, 5 * 1024 * 1024)
         if not raw or len(raw) > max_lim:
@@ -2587,7 +2595,8 @@ class SubtitlePlotService:
             ext = ".srt"
         stored_name = f"{sid}{ext}"
         dst = self.subtitles_dir / stored_name
-        dst.write_bytes(text.encode("utf-8"))
+        if not on_cached:
+            dst.write_bytes(text.encode("utf-8"))
 
         safe_lang = lang or lang_tag_of("", filename)
         # P1-4: Auto-mark analysis_only=1 when item has Chinese hardsub (-C / 中字 with no external sub)
@@ -2610,6 +2619,12 @@ class SubtitlePlotService:
                     "VALUES(?,?,?,?,?,?,?)",
                     (canonical_key, filename, source, provider, sid, "save", now),
                 )
+                if on_cached:
+                    # Both the saved track and the item's progress must survive a power loss together.
+                    on_cached(uconn, sid)
+                    # Cancellation is checked inside the transaction before a late download can be published.
+                    if not dst.is_file() or dst.read_bytes() != text.encode("utf-8"):
+                        dst.write_bytes(text.encode("utf-8"))
         sample = " / ".join(c.text for c in cues[:3])[:160]
         return {
             "id": sid,
@@ -2787,7 +2802,9 @@ class SubtitlePlotService:
             if not row:
                 return []
             srcs = cconn.execute(
-                "SELECT library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ? AND is_online = 1",
+                "SELECT s.library_key, s.file_path, s.is_online, s.is_strm FROM catalog_sources s "
+                "JOIN libraries l ON l.library_key = s.library_key "
+                "WHERE s.item_id = ? AND s.is_online = 1 AND l.read_only = 0",
                 (int(row["id"]),),
             ).fetchall()
             num = str(row["number"] or canonical_key).strip()
@@ -2827,6 +2844,8 @@ class SubtitlePlotService:
                             if not alt.exists():
                                 target = alt
                                 break
+                        else:
+                            continue
                 target.write_text(text, encoding="utf-8", newline="\n")
             except OSError:
                 continue
@@ -2853,6 +2872,7 @@ class SubtitlePlotService:
         ref: str,
         lang: str = "",
         name: str = "",
+        _batch_commit: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> dict[str, Any]:
         prov = self.providers.get(provider)
         if not prov:
@@ -2873,7 +2893,11 @@ class SubtitlePlotService:
             source="online",
             provider=provider,
             lang=tag,
+            on_cached=_batch_commit,
         )
+        # Background matching writes only managed tracks, even when the host media mount is writable.
+        if _batch_commit:
+            return {"ok": True, "kind": "cache", **stored}
         written = self._try_write_local_sidecar(
             canonical_key,
             text=text,
@@ -3331,79 +3355,196 @@ class SubtitlePlotService:
         return {"ok": True, "canonical_key": canonical_key, "state": "confirmed"}
 
     def auto_create_task(self, canonical_keys: list[str], *, min_score: int = 60, lang: str = "chs") -> dict[str, Any]:
-        """P1-4: Create async background subtitle auto-match task (up to 200 items) with real cancellation checks."""
+        """The ordered inputs and the visible task are committed together before starting work."""
         cks = [str(x).strip() for x in canonical_keys if str(x).strip()][:200]
+        if not cks:
+            raise ValueError("请先选择需要补字幕的影片。")
         now = utc_now_iso()
-        with self.db.user_db() as uconn:
-            cur = uconn.execute(
-                "INSERT INTO subtitle_auto_tasks(state, scope, total, done, ok_count, results_json, note, created_at, updated_at, finished_at) "
-                "VALUES('running', ?, ?, 0, 0, '[]', '后台检索中…', ?, ?, '')",
+        with self.db.user_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO subtitle_auto_tasks(state, scope, total, note, created_at, updated_at) "
+                "VALUES('queued', ?, ?, '等待后台检索…', ?, ?)",
                 (f"{len(cks)}部", len(cks), now, now),
             )
             tid = int(cur.lastrowid)
-
-        def _worker() -> None:
-            results: list[dict[str, Any]] = []
-            ok_n = 0
-            done_n = 0
-            cancelled = False
-            for ck in cks:
-                # Check cancellation flag before each item (P1-4)
-                with self.db.user_db() as uconn:
-                    st_row = uconn.execute("SELECT state FROM subtitle_auto_tasks WHERE id = ?", (tid,)).fetchone()
-                if not st_row or str(st_row["state"]) == "cancelled":
-                    cancelled = True
-                    break
-                try:
-                    # Staged priority: Chinese providers first, auto-fallback to avsubtitles (JP) only if no CN hit!
-                    foreign_title = catalog_content_type(self._item_meta(ck).get("content_type")) in ("anime", "western")
-                    primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id not in ("avsubtitles", "subtitlecat")]
-                    sr = self.search_online(canonical_key=ck, provider_ids=None if foreign_title else primary_ids)
-                    best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
-                    if not best and not foreign_title and self.providers.get("avsubtitles") is not None:
-                        sr_jp = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"])
-                        best = next((c for c in sr_jp["items"] if int(c["score"]) >= min_score), None)
-                    if best:
-                        saved = self.save_online_subtitle(
-                            canonical_key=ck,
-                            provider=best["provider"],
-                            ref=best["ref"],
-                            lang=best["lang_tag"] if best["provider"] == "avsubtitles" else (lang or best["lang_tag"]),
-                            name=best["name"],
-                        )
-                        ok_n += 1
-                        results.append({"canonical_key": ck, "ok": True, "provider": best["provider"], "subtitle_id": saved["subtitle_id"]})
-                    else:
-                        results.append({"canonical_key": ck, "ok": False, "error": f"未找到评分 >= {min_score} 的候选字幕"})
-                except Exception as exc:
-                    results.append({"canonical_key": ck, "ok": False, "error": str(exc)})
-                done_n += 1
-                with self.db.user_db() as uconn:
-                    uconn.execute(
-                        "UPDATE subtitle_auto_tasks SET done = ?, ok_count = ?, results_json = ?, note = ?, updated_at = ? "
-                        "WHERE id = ? AND state = 'running'",
-                        (done_n, ok_n, json.dumps(results, ensure_ascii=False), f"进度 {done_n}/{len(cks)} · 命中 {ok_n}", utc_now_iso(), tid),
-                    )
-            fin = utc_now_iso()
-            final_state = "cancelled" if cancelled else "done"
-            final_note = f"已取消（完成 {done_n}/{len(cks)}，命中 {ok_n}）" if cancelled else f"命中 {ok_n}/{len(cks)}"
-            with self.db.user_db() as uconn:
-                uconn.execute(
-                    "UPDATE subtitle_auto_tasks SET state = ?, done = ?, ok_count = ?, results_json = ?, note = ?, updated_at = ?, finished_at = ? WHERE id = ?",
-                    (final_state, done_n, ok_n, json.dumps(results, ensure_ascii=False), final_note, fin, fin, tid),
-                )
-
-        th = threading.Thread(target=_worker, name=f"avera-sub-auto-{tid}", daemon=True)
-        th.start()
+            conn.execute(
+                "INSERT INTO subtitle_auto_plans(task_id, keys_json, min_score, lang) VALUES(?,?,?,?)",
+                (tid, json.dumps(cks, ensure_ascii=False), int(min_score), lang),
+            )
+        self._start_batches()
+        task = self.auto_get_task(tid)
         return {
             "ok": True,
             "task_id": tid,
-            "state": "running",
+            "state": task["state"],
             "total": len(cks),
-            "done": 0,
-            "ok_count": 0,
+            "done": task["done"],
+            "ok_count": task["ok_count"],
             "hint": f"已启动后台批量检索任务 #{tid}（共 {len(cks)} 部），可随时查询进度或取消。",
         }
+
+    def resume_auto_tasks(self) -> None:
+        """An old progress-only record is not a work list. Never reconstruct it by scanning the library."""
+        with self._batch_lock:
+            if self._batch_threads:
+                return
+            self._batch_stop.clear()
+            now = utc_now_iso()
+            with self.db.user_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM subtitle_auto_plans WHERE task_id NOT IN "
+                    "(SELECT id FROM subtitle_auto_tasks WHERE state IN ('running','queued'))"
+                )
+                conn.execute(
+                    "UPDATE subtitle_auto_tasks SET state=CASE WHEN total>0 AND done=total THEN 'done' ELSE 'failed' END,"
+                    "note=CASE WHEN total>0 AND done=total THEN '命中 '||ok_count||'/'||total "
+                    "ELSE '旧版未保留剩余名单，已查结果仍在。请重新选择未完成的影片补字幕。' END,"
+                    "updated_at=?,finished_at=? WHERE state IN ('running','queued') AND id NOT IN "
+                    "(SELECT task_id FROM subtitle_auto_plans)", (now, now),
+                )
+                conn.execute("UPDATE subtitle_auto_plans SET generation=generation+1")
+                conn.execute(
+                    "UPDATE subtitle_auto_tasks SET state='queued',note='服务已重启，排队继续检索…',updated_at=? "
+                    "WHERE state IN ('queued','running')", (now,),
+                )
+        self._start_batches()
+
+    def stop_auto_tasks(self) -> None:
+        # The next server can pick up an in-flight request. Never block shutdown on an offline source.
+        with self._batch_lock:
+            self._batch_stop.set()
+            threads = list(self._batch_threads.values())
+        deadline = time.monotonic() + 2
+        for worker in threads:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _start_batches(self) -> None:
+        with self._batch_lock:
+            slots = 2 - len(self._batch_threads)
+            if self._batch_stop.is_set() or slots <= 0:
+                return
+            with self.db.user_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                plans = conn.execute(
+                    "SELECT p.*, t.total, t.done FROM subtitle_auto_plans p "
+                    "JOIN subtitle_auto_tasks t ON t.id=p.task_id "
+                    "WHERE t.state='queued' ORDER BY t.id LIMIT ?", (slots,),
+                ).fetchall()
+                for plan in plans:
+                    note = (f"服务已重启，从第 {plan['done'] + 1} 部继续检索…" if plan["generation"]
+                            else "后台检索中…")
+                    conn.execute("UPDATE subtitle_auto_tasks SET state='running',note=?,updated_at=? WHERE id=?",
+                                 (note, utc_now_iso(), plan["task_id"]))
+            for plan in plans:
+                tid = plan["task_id"]
+                thread = threading.Thread(target=self._batch_worker, args=(plan,),
+                                          name=f"avera-sub-auto-{tid}", daemon=True)
+                self._batch_threads[tid] = thread
+                thread.start()
+
+    def _batch_worker(self, plan: sqlite3.Row) -> None:
+        tid = plan["task_id"]
+        try:
+            self._run_batch(plan)
+        except _BatchStopped:
+            pass
+        except Exception:
+            if not self._batch_stop.is_set():
+                now = utc_now_iso()
+                with self.db.user_db() as conn:
+                    cur = conn.execute(
+                        "UPDATE subtitle_auto_tasks SET state='failed',note=?,updated_at=?,finished_at=? "
+                        "WHERE id=? AND state='running' AND EXISTS (SELECT 1 FROM subtitle_auto_plans "
+                        "WHERE task_id=? AND generation=?)",
+                        ("检索进度无法核对，已保留完成记录。请重新选择未完成的影片。", now, now,
+                         tid, tid, plan["generation"]),
+                    )
+                    if cur.rowcount:
+                        conn.execute("DELETE FROM subtitle_auto_plans WHERE task_id=?", (tid,))
+        finally:
+            with self._batch_lock:
+                self._batch_threads.pop(tid, None)
+            self._start_batches()
+
+    def _run_batch(self, plan: sqlite3.Row) -> None:
+        tid, generation = plan["task_id"], plan["generation"]
+        keys, min_score, lang = json.loads(plan["keys_json"]), plan["min_score"], plan["lang"]
+        if (not isinstance(keys, list) or not 0 < len(keys) == plan["total"] <= 200
+                or not all(isinstance(ck, str) and ck for ck in keys)):
+            raise ValueError("invalid batch")
+
+        def active():
+            if self._batch_stop.is_set():
+                raise _BatchStopped
+            with self.db.user_db() as conn:
+                task = conn.execute(
+                    "SELECT t.* FROM subtitle_auto_tasks t JOIN subtitle_auto_plans p ON t.id=p.task_id "
+                    "WHERE t.id=? AND t.state='running' AND p.generation=?", (tid, generation),
+                ).fetchone()
+            if not task:
+                raise _BatchStopped
+            return task
+
+        task = active()
+        results = json.loads(task["results_json"])
+        if (not isinstance(results, list) or not 0 <= task["done"] == len(results) < len(keys)
+                or [r["canonical_key"] for r in results] != keys[:len(results)]
+                or sum(bool(r["ok"]) for r in results) != task["ok_count"]):
+            raise ValueError("invalid progress")
+
+        def record(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+            if self._batch_stop.is_set():
+                raise _BatchStopped
+            done = len(results) + 1
+            ok = task["ok_count"] + int(item["ok"])
+            last, now = done == len(keys), utc_now_iso()
+            note = f"命中 {ok}/{done}" if last else f"进度 {done}/{len(keys)} · 命中 {ok}"
+            cur = conn.execute(
+                "UPDATE subtitle_auto_tasks SET state=?,done=?,ok_count=?,results_json=?,note=?,updated_at=?,finished_at=? "
+                "WHERE id=? AND state='running' AND done=? AND EXISTS (SELECT 1 FROM subtitle_auto_plans "
+                "WHERE task_id=? AND generation=?)",
+                ("done" if last else "running", done, ok, json.dumps([*results, item], ensure_ascii=False),
+                 note, now, now if last else "", tid, done - 1, tid, generation),
+            )
+            if not cur.rowcount:
+                raise _BatchStopped
+            if last:
+                conn.execute("DELETE FROM subtitle_auto_plans WHERE task_id=?", (tid,))
+
+        for ck in keys[len(results):]:
+            task = active()
+            results = json.loads(task["results_json"])
+            try:
+                # Keep the existing provider priority, minimum score and fallback language.
+                foreign_title = catalog_content_type(self._item_meta(ck).get("content_type")) in ("anime", "western")
+                primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id not in ("avsubtitles", "subtitlecat")]
+                sr = self.search_online(canonical_key=ck, provider_ids=None if foreign_title else primary_ids,
+                                        stop_event=self._batch_stop)
+                best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
+                if not best and not foreign_title and self.providers.get("avsubtitles") is not None:
+                    active()
+                    sr_jp = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"], stop_event=self._batch_stop)
+                    best = next((c for c in sr_jp["items"] if int(c["score"]) >= min_score), None)
+                if best:
+                    active()
+
+                    def save_progress(conn: sqlite3.Connection, sid: str) -> None:
+                        record(conn, {"canonical_key": ck, "ok": True, "provider": best["provider"], "subtitle_id": sid})
+
+                    self.save_online_subtitle(
+                        canonical_key=ck, provider=best["provider"], ref=best["ref"],
+                        lang=best["lang_tag"] if best["provider"] == "avsubtitles" else (lang or best["lang_tag"]),
+                        name=best["name"], _batch_commit=save_progress,
+                    )
+                    continue
+                error = f"未找到评分 >= {min_score} 的候选字幕"
+            except (_BatchStopped, sqlite3.Error):
+                raise
+            except Exception:
+                error = "这部影片的字幕暂时无法获取，请稍后单独重试。"
+            with self.db.user_db() as conn:
+                record(conn, {"canonical_key": ck, "ok": False, "error": error})
 
     def auto_list_tasks(self, *, limit: int = 50) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 50)))
@@ -3426,11 +3567,16 @@ class SubtitlePlotService:
         return d
 
     def auto_cancel_task(self, task_id: int) -> dict[str, Any]:
-        with self.db.user_db() as uconn:
-            cur = uconn.execute(
-                "UPDATE subtitle_auto_tasks SET state = 'cancelled', updated_at = ? WHERE id = ? AND state IN ('queued','running')",
-                (utc_now_iso(), task_id),
+        now = utc_now_iso()
+        with self.db.user_db() as conn:
+            cur = conn.execute(
+                "UPDATE subtitle_auto_tasks SET state='cancelled', updated_at=?,finished_at=?,"
+                "note='已取消（完成 '||done||'/'||total||'，命中 '||ok_count||'）' "
+                "WHERE id=? AND state IN ('queued','running')",
+                (now, now, task_id),
             )
+            if cur.rowcount:
+                conn.execute("DELETE FROM subtitle_auto_plans WHERE task_id=?", (task_id,))
         return {"ok": cur.rowcount > 0, "task_id": task_id, "state": "cancelled"}
 
     def javzimu_provider(self) -> JavzimuSubtitleProvider:

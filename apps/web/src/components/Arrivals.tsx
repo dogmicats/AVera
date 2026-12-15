@@ -47,6 +47,7 @@ export interface ArrivalIncomplete {
 
 export interface ArrivalsResponse {
   unread: number;
+  drama_unread?: number;
   today: number;
   next_before: number | null;
   items: ArrivalRow[];
@@ -137,6 +138,7 @@ function normalizeArrivalsResponse(raw: unknown): ArrivalsResponse {
 
   return {
     unread: toSafeInt(obj.unread, 0),
+    drama_unread: toSafeInt(obj.drama_unread, 0),
     today: toSafeInt(obj.today, 0),
     next_before: toNullableId(obj.next_before),
     items,
@@ -349,7 +351,8 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
 
   const activeData = drawerQuery.data ?? (period === 'unread' && currentBefore === 0 ? summaryQuery.data : undefined);
   const countSource = drawerQuery.data ?? summaryQuery.data;
-  const unreadCount = countSource?.unread ?? 0;
+  const dramaCount = countSource?.drama_unread ?? 0;
+  const unreadCount = (countSource?.unread ?? 0) + dramaCount;
   const todayCount = countSource?.today ?? 0;
   const incompleteList = activeData?.incomplete ?? countSource?.incomplete ?? [];
   const items = activeData?.items ?? [];
@@ -439,7 +442,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
 
   const openDrawer = () => {
     const initialPeriod: ArrivalPeriod =
-      !demoMode && countSource && countSource.unread === 0 && countSource.today > 0
+      !demoMode && countSource && unreadCount === 0 && countSource.today > 0
         ? 'today'
         : 'unread';
     setPeriod(initialPeriod);
@@ -577,6 +580,9 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
   // 首页轻入口文案：不暴露作品标题/番号/图片，且绝不把未查完计入新片。
   const homeTriggerCopy = useMemo(() => {
     const incCount = incompleteList.length;
+    if (dramaCount > 0 && unreadCount === dramaCount) {
+      return { compact: `短剧 ${dramaCount}`, full: `${dramaCount} 部短剧有新集` };
+    }
     if (unreadCount > 0) {
       return {
         compact: `动态 ${unreadCount}`,
@@ -593,7 +599,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
       compact: `未查完 ${incCount}`,
       full: `${incCount} 项追更未查完`,
     };
-  }, [unreadCount, todayCount, incompleteList.length]);
+  }, [unreadCount, todayCount, incompleteList.length, dramaCount]);
 
   let triggerNode: React.ReactNode = null;
   if (variant === 'radar') {
@@ -843,7 +849,18 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
                       </section>
                     ) : null}
 
-                    {items.length === 0 ? (
+                    {period === 'unread' && pageNum === 1 && dramaCount > 0 && (
+                      <button type="button" data-testid="drama-arrival" disabled={actionBusy} onClick={() => {
+                        navigatingOutRef.current = true;
+                        clearResumeSnapshot();
+                        setOpen(false);
+                        navigate('/discover?tab=dramas&series=following');
+                      }} className="flex w-full items-center justify-between gap-2 rounded-2xl border border-[var(--stroke-hi)] bg-[var(--soft)] p-4 text-left text-sm">
+                        <span>{dramaCount} 部短剧有新集</span>
+                        <span className="text-[var(--ink)]">查看追更 →</span>
+                      </button>
+                    )}
+                    {items.length === 0 && !(period === 'unread' && pageNum === 1 && dramaCount > 0) ? (
                       pageNum > 1 ? (
                         <EmptyGlassState
                           icon={<Bell className="size-6" />}

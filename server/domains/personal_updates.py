@@ -170,6 +170,9 @@ def updates(ctx, uid, *, period, offset_min, before):
             "AND NOT EXISTS(SELECT 1 FROM tombstone_ledger t WHERE t.user_id=e.user_id AND t.canonical_key=e.canonical_key) "
             "ORDER BY e.id DESC", (uid, start),
         ).fetchall()
+        drama_count = conn.execute(
+            "SELECT count(*) FROM drama_tracking WHERE user_id=? AND following=1 AND unread_json!='[]'", (uid,)
+        ).fetchone()[0]
         paused = radar_paused(conn, uid)
         followed = _followed(conn, uid, active, rows)
     keys = {r["canonical_key"] for r in rows if r["canonical_key"] not in paused}
@@ -208,7 +211,9 @@ def updates(ctx, uid, *, period, offset_min, before):
             }
     for card in visible:
         card["canonical_key"] = keys_by_source.get((card["item_id"], card["source_id"]), "")
-    return {"unread": unread, "today": today, "incomplete": incomplete, "items": visible,
+    # Series have their own explicit acknowledgment and are not pool or library events.
+    return {**({"drama_unread": drama_count} if drama_count else {}),
+            "unread": unread, "today": today, "incomplete": incomplete, "items": visible,
             "next_before": page[PAGE_SIZE - 1]["id"] if len(page) > PAGE_SIZE else None}
 
 

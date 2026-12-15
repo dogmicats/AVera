@@ -23,6 +23,7 @@ from typing import Any, Callable
 from server.db.canonical import normalize_number, parse_media_identity
 from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.release_year import matches_release_year, year_bounds
 from server.media.classifier import (
     CONTENT_TYPE_META,
     classify_media_item,
@@ -97,6 +98,11 @@ def evaluate_filter_on_item(
     """Evaluate a saved-filter JSON specification against a single item + its aggregated source info."""
     if not has_active_filter(flt):
         return False
+
+    if flt.get("year_from") or flt.get("year_to"):
+        start, end = year_bounds(flt.get("year_from"), flt.get("year_to"))
+        if not matches_release_year(row.get("release_date"), start, end):
+            return False
 
     ck = str(row.get("canonical_key") or "")
     uctx = user_ctx or {}

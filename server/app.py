@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import threading
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -28,6 +30,29 @@ from server.config import REPO_ROOT, VERSION, AveraSettings
 from server.context import AppContext
 from server.domains.discovery import ConcurrentMemoryEdit
 from server.mcp.router import build_mcp_router
+
+
+@lru_cache(maxsize=8)
+def _asset_version(path: Path, mtime_ns: int, size: int) -> str:
+    # File stat is only a local memoization key. Identical builds share a cache URL.
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:20]
+
+
+def _web_entry(dist: Path) -> str:
+    """Keep the relative mount point and the old asset paths, even behind a caching proxy."""
+    html = (dist / "index.html").read_text(encoding="utf-8")
+    for name in ("avera-app.js", "avera-app.css"):
+        path = dist / "assets" / name
+        target = f'"./assets/{name}"'
+        if target not in html:
+            continue
+        try:
+            meta = path.stat()
+            version = _asset_version(path, meta.st_mtime_ns, meta.st_size)
+        except FileNotFoundError:
+            continue  # A development build may still be copying its assets.
+        html = html.replace(target, f'"./assets/{name}?v={version}"')
+    return html
 
 
 def create_app(settings: AveraSettings | None = None) -> FastAPI:
@@ -54,12 +79,18 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
+                if interval >= 1.0 and not stop_evt.is_set():
+                    try:
+                        await asyncio.to_thread(ctx.drama_tracker.tick)
+                    except Exception as exc:
+                        logging.getLogger("avera.watchdog").warning("Drama follow check failed (%s)", type(exc).__name__)
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=interval)
                 except asyncio.TimeoutError:
                     continue
 
+        ctx.subtitles.resume_auto_tasks()
         ctx.creator_enrichment.resume_sweeps()
         ctx.local_copies.start()
         ctx.pool.interrupt_deliveries()
@@ -74,6 +105,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             stop_evt.set()
             # Cancelling to_thread alone still leaves the executor running a full batch.
             finish_jobs.set()
+            await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
+            await asyncio.to_thread(ctx.drama_tracker.close)
             await asyncio.to_thread(ctx.local_copies.close)
             ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.creator_visuals.close)
@@ -226,12 +259,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     web_dist_dir = web_dir / "dist"
     if (web_dist_dir / "index.html").is_file():
         @app.get("/", include_in_schema=False)
-        def serve_index() -> FileResponse:
-            return FileResponse(
-                web_dist_dir / "index.html",
-                media_type="text/html",
-                headers={"Cache-Control": "no-cache"},
-            )
+        def serve_index() -> HTMLResponse:
+            return HTMLResponse(_web_entry(web_dist_dir), headers={"Cache-Control": "no-cache"})
 
         if (web_dist_dir / "app-icon.png").is_file():
             @app.get("/app-icon.png", include_in_schema=False)

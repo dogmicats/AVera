@@ -25,6 +25,22 @@ class Selection(BaseModel):
     id: Id
 
 
+class CatalogKey(BaseModel):
+    key: str = Field(pattern=r"^[a-f0-9]{24}$")
+
+
+class InspectInput(CatalogKey):
+    refresh: StrictBool = False
+
+
+class SeenInput(CatalogKey):
+    revision: Id
+
+
+class ToggleInput(BaseModel):
+    enabled: StrictBool
+
+
 def build_short_drama_router():
     router = APIRouter(prefix="/api/v1/short-dramas", tags=["short-dramas"])
 
@@ -60,5 +76,46 @@ def build_short_drama_router():
     @router.post("/keep")
     def keep(body: Selection, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return update(ctx, user, dramas.keep, body.id)
+
+    def public_action(ctx, user, action, **kwargs):
+        try:
+            message = action(user, **kwargs)
+        except PermissionError as exc:
+            raise HTTPException(403, "只有管理员能管理站外查新。") from exc
+        except dramas.DramaError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return ctx.drama_tracker.read(user, message=message)
+
+    @router.get("/catalog")
+    def catalog(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return ctx.drama_tracker.read(user)
+
+    @router.post("/catalog/visit")
+    def visit(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.visit)
+
+    @router.post("/catalog/more")
+    def older(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.more)
+
+    @router.post("/catalog/refresh")
+    def refresh(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.visit, refresh=True)
+
+    @router.post("/catalog/setting")
+    def toggle(body: ToggleInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.visit, enabled=body.enabled)
+
+    @router.post("/catalog/episodes")
+    def inspect(body: InspectInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.select, key=body.key, refresh=body.refresh)
+
+    @router.post("/catalog/follow")
+    def track(body: FollowInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.select, key=body.key, following=body.enabled)
+
+    @router.post("/catalog/seen")
+    def seen(body: SeenInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return public_action(ctx, user, ctx.drama_tracker.seen, key=body.key, revision=body.revision)
 
     return router

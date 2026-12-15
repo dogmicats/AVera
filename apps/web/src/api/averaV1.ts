@@ -59,6 +59,7 @@ export interface SmartGroup {
   visibility_mode?: 'normal' | 'hide_home' | 'private' | string;
   item_count: number;
   preview_posters: string[];
+  include_keys?: string[];
   filter: { year_from?: string; year_to?: string; [k: string]: unknown };
 }
 

@@ -285,3 +285,36 @@
 **跨端证据**　同一份调试 APK 在 Android 模拟器两次切后台无响应，现场线程经 FlutterJNI.nativeSurfaceChanged、WindowSurfaceVk::destroy 到模拟器 libvulkan_enc 的 on_vkWaitForFences。只调整模拟器图形设置后，连续四轮实播、切后台、返回、暂停、退出与重开通过。保留真机复核，不推断硬件结果。桌面原生播放与网页重新打开同一长版，短版 54.9 秒未被覆盖。鸿蒙 x64 模拟器核过界面、权限相关可见状态、数据联动和版本选择，无 ARM 播放库。留存后于 2026-12-15 07:21:37 复核设备门、授权目标、操作锁、API 26、ARM64、旧包不存在和交付包签名。使用未加覆盖、降级或授权选项的首次安装。设备核对到唯一目标包，构建号与架构相符，屏幕仍休眠。保留本机调试包，未唤醒或启动，真机播放未验。安装摘要仅存本机 phone05gate.log。Flutter 测试 47 项、鸿蒙脚本 9 项及冻结校验通过，不能替代真机。
 
 **接续**　使用各端真机补 Android 切后台与鸿蒙 ARM 实播，补苹果端。用具备来源和使用许可的实际热门成人短剧榜单检验分季、分集、去重及更新，覆盖跨日变化。当前只用两路受控榜、两路索引和三份普通公开短片源，不填假名次或默认订阅。NAS 只读 20 部抽样只说明肖像候选范围扩大，未判定真人身份命中。真实商业网盘还需单独核验。以上均为本机阶段留存，完整产品验收仍开放。
+
+### 05R · 站外成人 AI 短剧主动发现与追更 · 开发登记
+
+- 功能归属　用户希望像黄果更新表一样直接看热门成人 AI 短剧，不能再把自行找源和导入设成使用前提。P03、P04、P10。保留原始 05 和所有已满意入口。
+- 当前任务　从 main `8858f44` 接手。旧 self 检索无相同短剧追更实现，沿原热门短剧、个人动态、站外榜单和公开资料请求实现。核对公开更新表、实际分集、进度差、取消与跨账号。Codex 负责后端与主线集成，Gemini 4 Neon 在独立干净副本给最小前端修改并做普通交付复核。网页先验，再同步移动端。未修改生产服务。当前工作区已有的五处弹幕相关草稿及策划与发布角色内容各自保留。
+- 取舍　Neon 建议首屏优先可核对剧目、按账号看新集，导流页只作进度参考，原导入独立保留。整合采用。公开详情由站方标号决定，分集按钮仅通往明确对应的来源网页。只读取公开文本，不代登录或取视频。榜单、已核对选集、个人已留和已入库不混用。定时检查以主动追更为前提。额度受限的专用体验复核另记。
+- 具体路径　后端与单测 `server/ai/vision.py`、`server/ingest/drama_catalog.py`、`server/ingest/drama_tracker.py`、`server/api/v1/short_dramas.py`、`server/domains/personal_updates.py`、`server/db/schema.py`、`server/context.py`、`server/app.py`、`tests/test_drama_catalog.py`、`tests/test_drama_tracker.py`。网页及桌面 `apps/web/src/components/media/ShortDramaView.tsx`、`apps/web/src/components/media/DramaCatalog.tsx`、`apps/web/src/pages/DiscoverPage.tsx`、`apps/web/src/components/Arrivals.tsx`。移动端 `apps/mobile/lib/pages/short_drama_page.dart`、`apps/mobile/lib/pages/drama_catalog.dart`、`apps/mobile/lib/pages/home_page.dart`、`apps/mobile/lib/pages/arrivals_page.dart`、`apps/mobile/test/drama_catalog_test.dart`、`apps/harmony/entry/src/main/ets/pages/ShortDramaPage.ets`、`apps/harmony/entry/src/main/ets/pages/DramaCatalog.ets`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/harmony/entry/src/main/ets/pages/ArrivalsPage.ets`。
+- 公共件与并发　`CHANGELOG.md`、`CHANGELOG.user.md`、`docs/ai-context/acks/web-delivery.md`、`docs/ai-context/CURRENT_STATE.md`由主线统一维护。按需取得集成构包、沙盒和设备锁。生产隧道只做本次用户单独授权的连接器恢复，无上线授权。网页实包使用隔离资料，不能覆盖用户真实安装。
+
+- 兼容探测　补登记 `server/ingest/short_dramas.py`，旧查询只多返回站外目录可用标志，老服继续显示原来源页，普通读取不发站外请求。
+
+- 多端实测纠偏　鸿蒙的追更角标需在异步返回后更新。Android 原有 `home_page.dart` 中甄选标题和特色标记在测试宽 320、字体 1.8 倍时超出 23 像素，沿用原文字、间距和点击范围，仅在放不下时允许换行。未触及播放设置。
+
+- 授权与实机差异　用户单独确认可在备份且验证回退后切换 NAS 的 AVera、验证公网。仅该服务，保持原站和隧道。隔离实测发现电脑可达的两家选集在 NAS 直连不可用。增补两家能直接联网且有选集的公开分类，合计四个独立目录。各保留来源身份，重复目录和仅能安装应用的入口不充作选集。按原路径同步多端。
+
+- 现网预检　外网入口使用固定脚本路径且已命中长缓存，源站更新后老标签仍可能取得之前的客户端。补登记 `tests/test_web_asset_version.py`，沿用已登记的服务入口，为网页入口引用加与内容匹配的标识，旧固定路径继续可用，保留子目录部署与本机客户端路径。隧道在切换前曾再次丢失连接，单独跟进用户授权，未改路由。
+
+- 断点复核　用户在切换前追加字幕批量自动检索的中断重开验证，线上旧任务已结束。补登记 `server/ai/subtitles.py`、`tests/test_subtitle_resume.py` 及既有数据库迁移、服务启动/退出。对照旧 self 的 `extensions/public/subtitles/server_ext.py` 及现有自动检索原函数。真实部署另按用户最新授权仅将 NAS 上当前 AVera 的两个媒体挂载持久配置为可读写。逐库只读、自动整理、写回开关均沿用用户设置，验收副本仍只读。
+
+– 追加接单（2026-12-15 10:24，主线整合）发布同伴反馈片库年份条件保存为分组后失效。先在独立安装包复现，核对旧 self 筛选规则与网页保存、预览、首页和分组成员。登记 `server/domains/query_builder.py`、`server/domains/smart_groups.py`、`server/db/connection.py`、`server/db/schema.py`、`server/db/release_year.py`、`tests/test_group_years.py`，必要时由 Neon 单独复核并薄改 `apps/web/src/pages/LibraryPage.tsx`。仅修正已表达的年份限制，手动加入、排除和可见性规则保留。
+
+– 追加接单（2026-12-15 10:54，主线整合）用户明确个人验收只认 NAS 上的 8780，其他环境只能作为预检。此前已将含双栏首页的运行镜像切至该入口，核对到真实预览有非宽屏画幅。登记 `apps/web/src/pages/HomePage.tsx`、`apps/harmony/entry/src/main/ets/view/HeroBanner.ets`、已登记的 Flutter 首页及网页片库，在原版双栏上保留完整预览边缘、海报和手动加入的成员。根据用户刚刚明确委托，额度恢复前 Codex 暂代前端，暂停双 Gemini 相关调度，不补签独立评审。
+
+– 补登记 `apps/web/src/api/averaV1.ts` 仅声明已有的分组手动加入字段。网页保留旧服务的年份回显能力，手工指定例外时按服务端成员展示，额外筛选依旧生效。
+
+– 根据用户要求将 NAS 8780 设为这条交付线的实际验收入口，补登记 `tools/verify_web_delivery.py`、`tests/test_web_delivery.py`。只读取交付首页及固定的两份应用资源，逐个对照实际交付包，识别旧容器、子路径失效或同一版本的缓存偏差。检查不使用账户，不修改部署，不代替实际界面验收。
+
+### 05R · 2026-12-15 11:44:07 交付
+
+- 用户可感知结果　实际入口桌面上左边海报和资料，右边预览完整展示，继续观看单独在下。公开分集和参考榜分开，手动来源还在。年份分组在重开后与预览一致。延续用户满意的原体验，不将演示数据写入个人库。
+- 核验　先后两次切换，第二次修非标准宽高比。隔离实包初测与重新载入各 157 项，真实入口两路径 18 项，容器内 8 项；实际入口内置示例核 320、390、1024、1280、1440 宽。分集在同机独立数据卷初次 72、加载后 137，参考榜各 10。追更、补集、撤回、不同账号、网络失败用可控样本。新旧分组 20→3，手动例外后再筛选。强停和正常退出两种字幕批次恢复到末项，原来已结束的线上批次未重跑。
+- 归档　2,625 文件核对解压内容和摘要，包含 60 张合成资料实屏，桌面、Android 与鸿蒙模拟器、Windows 本机、NAS。恢复点独立保存，未外发。移动真机和 iOS、来源实际跨日更新、上游字幕匹配准确率、旧批次缺少原始清单的逐项续作都不作已验证。原弹幕专项按用户决定免测。之前存在的五处前端草稿随本机体验环境保留，未纳入本次提交。
+- 协作与设计　早期 Neon 选集和展示建议已采纳。后续用户明确临时改由 Codex 代前端，未补签。对照 self 源码与外发分支历史，另附离线自动更新提案，检查与安装分权、服务与客户端分开，兼容更新优先保新资料。未启用或更改现有升级通道。

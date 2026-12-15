@@ -1277,6 +1277,8 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (4, "Creator Hub & Local Perceptual Video Dedup (vHash, keyframe sliding-window & duplicate_candidates)", CATALOG_SCHEMA_V4),
     (5, "Zero-Touch Creator Metadata Engine: actor locks/sources, external_ids, AI comic-drama episode_sort_num, creator_packs & blocklist", CATALOG_SCHEMA_V5),
     (6, "Verified independent copies and edition evidence", CATALOG_SCHEMA_V6),
+    # Data-only migration. Run the same Python predicate used by interactive filtering.
+    (7, "Apply saved release years to existing rule-based group members", ""),
 ]
 
 USER_SCHEMA_V7 = """
@@ -1627,6 +1629,49 @@ CREATE TABLE IF NOT EXISTS short_drama_follows (
 """
 
 
+USER_SCHEMA_V19 = """
+-- Only fixed public directory snapshots are shared. Selections and episode observations are private.
+CREATE TABLE IF NOT EXISTS drama_boards (
+    source TEXT PRIMARY KEY,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    older_json TEXT NOT NULL DEFAULT '[]',
+    next_page INTEGER NOT NULL DEFAULT 0,
+    older_warning TEXT NOT NULL DEFAULT '',
+    older_retry_at INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    attempted_at INTEGER NOT NULL DEFAULT 0,
+    warning TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS drama_tracking (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    series_key TEXT NOT NULL,
+    series_json TEXT NOT NULL,
+    following INTEGER NOT NULL DEFAULT 0,
+    armed INTEGER NOT NULL DEFAULT 0,
+    episodes_json TEXT NOT NULL DEFAULT '[]',
+    unread_json TEXT NOT NULL DEFAULT '[]',
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    attempted_at INTEGER NOT NULL DEFAULT 0,
+    warning TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(user_id,series_key)
+);
+CREATE INDEX IF NOT EXISTS idx_drama_due ON drama_tracking(following,attempted_at);
+"""
+
+
+USER_SCHEMA_V20 = """
+-- Keep unfinished work separate from the public progress record. No provider tokens or download URLs.
+CREATE TABLE IF NOT EXISTS subtitle_auto_plans (
+    task_id INTEGER PRIMARY KEY REFERENCES subtitle_auto_tasks(id) ON DELETE CASCADE,
+    keys_json TEXT NOT NULL,
+    min_score INTEGER NOT NULL,
+    lang TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1646,4 +1691,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (16, "Record the original edition of personal stills and timed notes", USER_SCHEMA_V16),
     (17, "Keep each account's own labels separate from shared catalog tags", USER_SCHEMA_V17),
     (18, "Personal short series sources and follows", USER_SCHEMA_V18),
+    (19, "Public short drama directories and per-account verified episodes", USER_SCHEMA_V19),
+    (20, "Resumable subtitle batches with per-item progress", USER_SCHEMA_V20),
 ]

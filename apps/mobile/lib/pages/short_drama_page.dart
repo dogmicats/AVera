@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../core/api_client.dart';
@@ -5,6 +7,8 @@ import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
+
+part 'drama_catalog.dart';
 
 class _ShortDramaFeed {
   const _ShortDramaFeed({
@@ -78,12 +82,14 @@ class _ShortDramaItem {
 class _ShortDramaState {
   const _ShortDramaState({
     required this.canFetch,
+    required this.catalogAvailable,
     required this.feeds,
     required this.items,
     required this.message,
   });
 
   final bool canFetch;
+  final bool catalogAvailable;
   final List<_ShortDramaFeed> feeds;
   final List<_ShortDramaItem> items;
   final String message;
@@ -253,6 +259,7 @@ _ShortDramaState _parseState(Map<String, dynamic> obj) {
 
   return _ShortDramaState(
     canFetch: obj['can_fetch'] == true,
+    catalogAvailable: obj['catalog_available'] == true,
     feeds: feeds,
     items: items,
     message: _sanitizeNotice(obj['message']),
@@ -288,7 +295,14 @@ String _toSafeError(Object err, String fallback, {bool forSniff = false}) {
 }
 
 class ShortDramaPage extends StatefulWidget {
-  const ShortDramaPage({super.key});
+  const ShortDramaPage({
+    super.key,
+    this.browse = false,
+    this.following = false,
+  });
+
+  final bool browse;
+  final bool following;
 
   @override
   State<ShortDramaPage> createState() => _ShortDramaPageState();
@@ -609,11 +623,80 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
         _onlyFollowing ? items.where((it) => it.following).toList() : items;
     final standaloneEmpty = st != null && feeds.isEmpty && items.isEmpty;
 
+    final library = SingleChildScrollView(
+      physics: const AlwaysScrollableScrollPhysics(
+        parent: BouncingScrollPhysics(),
+      ),
+      padding: const EdgeInsets.fromLTRB(
+        AveraTokens.pagePad,
+        4,
+        AveraTokens.pagePad,
+        AveraTokens.bottomSafe,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (st != null) ...[
+            _buildActionBar(
+              ctaGradient,
+              pal,
+              st,
+              standaloneEmpty,
+              followingCount,
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_feedbackText.isNotEmpty) ...[
+            _buildFeedbackBanner(pal),
+            const SizedBox(height: 12),
+          ],
+          if (warningFeeds.isNotEmpty) ...[
+            _buildWarningBanner(pal, warningFeeds),
+            const SizedBox(height: 12),
+          ],
+          if (_errorText.isNotEmpty && st != null) ...[
+            _buildErrorBanner(pal, dangerColor),
+            const SizedBox(height: 12),
+          ],
+          if (standaloneEmpty || _sourcesOpen) ...[
+            _buildSourceManager(
+              ctaGradient,
+              pal,
+              dangerColor,
+              feeds,
+              standaloneEmpty,
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_loading && st == null) _buildLoadingCard(pal),
+          if (!_loading && st == null && _errorText.isNotEmpty)
+            _buildInitialErrorCard(pal),
+          if (st != null && feeds.isNotEmpty && items.isEmpty)
+            _buildNoItemsCard(ctaGradient, pal),
+          if (st != null && items.isNotEmpty) ...[
+            if (visibleItems.isEmpty)
+              _buildNoFollowingCard(pal)
+            else
+              for (var i = 0; i < visibleItems.length; i++) ...[
+                _buildDramaCard(ctaGradient, pal, visibleItems[i]),
+                if (i + 1 < visibleItems.length) const SizedBox(height: 12),
+              ],
+          ],
+        ],
+      ),
+    );
+
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
       body: Column(
         children: [
-          NavHeader(title: '热门短剧', subtitle: _summarySubtitle()),
+          NavHeader(
+            title: '热门短剧',
+            subtitle:
+                st?.catalogAvailable == true
+                    ? '成人 AI 短剧 · 站外查新与个人追更'
+                    : _summarySubtitle(),
+          ),
           Expanded(
             child:
                 !app.isLoggedIn
@@ -622,73 +705,16 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                       title: '请先登录账号',
                       subtitle: '热门短剧仅对当前登录账号展示。登录或切回有效账号后将自动读取。',
                     )
-                    : SingleChildScrollView(
-                      physics: const AlwaysScrollableScrollPhysics(
-                        parent: BouncingScrollPhysics(),
-                      ),
-                      padding: const EdgeInsets.fromLTRB(
-                        AveraTokens.pagePad,
-                        4,
-                        AveraTokens.pagePad,
-                        AveraTokens.bottomSafe,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (st != null) ...[
-                            _buildActionBar(
-                              ctaGradient,
-                              pal,
-                              st,
-                              standaloneEmpty,
-                              followingCount,
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                          if (_feedbackText.isNotEmpty) ...[
-                            _buildFeedbackBanner(pal),
-                            const SizedBox(height: 12),
-                          ],
-                          if (warningFeeds.isNotEmpty) ...[
-                            _buildWarningBanner(pal, warningFeeds),
-                            const SizedBox(height: 12),
-                          ],
-                          if (_errorText.isNotEmpty && st != null) ...[
-                            _buildErrorBanner(pal, dangerColor),
-                            const SizedBox(height: 12),
-                          ],
-                          if (standaloneEmpty || _sourcesOpen) ...[
-                            _buildSourceManager(
-                              ctaGradient,
-                              pal,
-                              dangerColor,
-                              feeds,
-                              standaloneEmpty,
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                          if (_loading && st == null) _buildLoadingCard(pal),
-                          if (!_loading && st == null && _errorText.isNotEmpty)
-                            _buildInitialErrorCard(pal),
-                          if (st != null && feeds.isNotEmpty && items.isEmpty)
-                            _buildNoItemsCard(ctaGradient, pal),
-                          if (st != null && items.isNotEmpty) ...[
-                            if (visibleItems.isEmpty)
-                              _buildNoFollowingCard(pal)
-                            else
-                              for (var i = 0; i < visibleItems.length; i++) ...[
-                                _buildDramaCard(
-                                  ctaGradient,
-                                  pal,
-                                  visibleItems[i],
-                                ),
-                                if (i + 1 < visibleItems.length)
-                                  const SizedBox(height: 12),
-                              ],
-                          ],
-                        ],
-                      ),
-                    ),
+                    : st != null && st.catalogAvailable
+                    ? _DramaCatalog(
+                      key: ValueKey(_epoch),
+                      admin: st.canFetch,
+                      browse: widget.browse && _epoch == 0,
+                      following: widget.following,
+                      open: _openSource,
+                      own: library,
+                    )
+                    : library,
           ),
         ],
       ),

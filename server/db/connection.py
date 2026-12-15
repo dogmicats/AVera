@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 
 from server.config import SQLITE_BUSY_TIMEOUT_MS
+from server.db.release_year import repair_group_years
 from server.db.schema import (
     CATALOG_MIGRATIONS,
     PENDING_KEY_MIGRATIONS,
@@ -291,6 +292,8 @@ class DatabaseManager:
                 elif db_label == "catalog" and ver == 5:
                     self._ensure_table_columns(conn, CATALOG_SCHEMA_V5_COLUMNS)
                 conn.executescript(sql)
+                if db_label == "catalog" and ver == 7:
+                    repair_group_years(conn)
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(?,?,?)",
                     (ver, utc_now_iso(), note),

@@ -23,6 +23,31 @@ const INTERVAL_STATIC_MS: number = 7000;
 const INTERVAL_LIVE_MS: number = 10500;
 const PHONE_INFO_H: number = 188;
 
+// 每次进入动态展示时重新等首帧，避免慢连接下先盖住静态底图。
+@Component
+struct HeroLiveFrame {
+  @Prop src: string = '';
+  @State private readySrc: string = '';
+  onFailure: (url: string) => void = () => {};
+
+  build() {
+    Image(this.src)
+      .width('100%')
+      .height('100%')
+      .objectFit(ImageFit.Contain)
+      .backgroundColor(this.readySrc === this.src ? Theme.CARD_HI : Color.Transparent)
+      .onComplete((ev) => {
+        if (ev !== undefined && ev.loadingStatus === 1 && ev.width > 0) {
+          this.readySrc = this.src;
+        }
+      })
+      .onError(() => {
+        this.readySrc = '';
+        this.onFailure(this.src);
+      })
+  }
+}
+
 /**
  * 首页顶部 Hero 轮播：
  * - 手机端（<720vp）：上方完整不压暗 16:9 核心媒体区，下方固定左侧小竖海报 + 右侧资料与操作按钮；
@@ -506,14 +531,10 @@ export struct HeroBanner {
       }
 
       if (this.canShowLive(item, index)) {
-        Image(this.liveCoverSrc(item))
-          .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Cover)
-          .backgroundColor(Color.Transparent)
-          .onError(() => {
-            this.markLiveFailed(item, this.liveCoverSrc(item));
-          })
+        HeroLiveFrame({
+          src: this.liveCoverSrc(item),
+          onFailure: (url: string) => this.markLiveFailed(item, url)
+        })
       }
     }
     .width(this.isWide() ? this.wideMediaW() : '100%')

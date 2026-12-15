@@ -1162,6 +1162,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               _HeroLiveOverlay(
                 key: ValueKey('hero-live-${item.id}-$liveUrl'),
                 url: liveUrl,
+                background: pal.cardHi,
                 onError: () => _markLiveFailed(item, liveUrl),
               ),
           ],
@@ -1694,7 +1695,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 }
                 Navigator.of(context)
                     .push(
-                      MaterialPageRoute(builder: (_) => const ShortDramaPage()),
+                      MaterialPageRoute(builder: (_) => const ShortDramaPage(browse: true)),
                     )
                     .then((_) {
                   if (mounted && _routeCovered) {
@@ -1883,7 +1884,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         const Text(
                           '甄选',
@@ -1893,7 +1897,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             color: AveraTokens.textPrimary,
                           ),
                         ),
-                        const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                           decoration: BoxDecoration(
@@ -2471,28 +2474,31 @@ class _HeroLiveOverlay extends StatelessWidget {
   const _HeroLiveOverlay({
     super.key,
     required this.url,
+    required this.background,
     required this.onError,
   });
 
   final String url;
+  final Color background;
   final VoidCallback onError;
 
   @override
   Widget build(BuildContext context) {
     return Image.network(
       url,
-      fit: BoxFit.cover,
+      fit: BoxFit.contain,
       width: double.infinity,
       height: double.infinity,
       gaplessPlayback: false,
       filterQuality: FilterQuality.medium,
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        if (wasSynchronouslyLoaded) return child;
+        final ready = ColoredBox(color: background, child: child);
+        if (wasSynchronouslyLoaded) return ready;
         return AnimatedOpacity(
           opacity: frame == null ? 0.0 : 1.0,
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOut,
-          child: child,
+          child: ready,
         );
       },
       errorBuilder: (_, __, ___) {

@@ -17,7 +17,7 @@ interface ArrivalRow {
   can_want: boolean;
 }
 interface ArrivalIncomplete { target: string; reason: string; }
-interface ArrivalsPayload { unread: number; today: number; next_before: number; items: ArrivalRow[]; incomplete: ArrivalIncomplete[]; }
+interface ArrivalsPayload { unread: number; drama_unread: number; today: number; next_before: number; items: ArrivalRow[]; incomplete: ArrivalIncomplete[]; }
 interface SeenBody { ids: number[]; }
 interface ArrivalDetailRouteParams { id: number; focusSourceId: number; }
 
@@ -56,7 +56,7 @@ function parseArrivals(rawText: string): ArrivalsPayload {
   const obj: Record<string, Object> = JSON.parse(rawText) as Record<string, Object>;
   const items: ArrivalRow[] = [];
   const incomplete: ArrivalIncomplete[] = [];
-  if (obj === undefined || obj === null) { return { unread: 0, today: 0, next_before: 0, items: items, incomplete: incomplete }; }
+  if (obj === undefined || obj === null) { return { unread: 0, drama_unread: 0, today: 0, next_before: 0, items: items, incomplete: incomplete }; }
   if (Array.isArray(obj['items'])) {
     const src: Object[] = obj['items'] as Object[];
     for (let i: number = 0; i < src.length; i++) {
@@ -85,7 +85,7 @@ function parseArrivals(rawText: string): ArrivalsPayload {
       incomplete.push({ target: target.length > 0 ? target : '未命名订阅', reason: reason.length > 0 ? reason : '尚未完成检查' });
     }
   }
-  return { unread: safeInt(obj['unread']), today: safeInt(obj['today']), next_before: safeInt(obj['next_before']), items: items, incomplete: incomplete };
+  return { unread: safeInt(obj['unread']), drama_unread: safeInt(obj['drama_unread']), today: safeInt(obj['today']), next_before: safeInt(obj['next_before']), items: items, incomplete: incomplete };
 }
 function safeError(err: Object, fallback: string): string {
   if (err instanceof HttpError) {
@@ -113,7 +113,9 @@ struct ArrivalsPage {
   @State items: ArrivalRow[] = [];
   @State incomplete: ArrivalIncomplete[] = [];
   @State allPending: boolean = false;
+  @State dramaCount: number = 0;
   @State unreadCount: number = 0;
+  private refreshDrama: boolean = false;
   @State todayCount: number = 0;
   @State nextBefore: number = 0;
   @State countsReady: boolean = false;
@@ -136,7 +138,14 @@ struct ArrivalsPage {
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void { this.alive = true; this.resetForSession(); }
-  onPageShow(): void { if (!Store.I.isSessionCurrent(this.boundSession) || !this.hasSession()) { this.resetForSession(); } }
+  onPageShow(): void {
+    if (!Store.I.isSessionCurrent(this.boundSession) || !this.hasSession()) {
+      this.resetForSession();
+    } else if (this.refreshDrama) {
+      this.refreshDrama = false;
+      this.handleRefresh();
+    }
+  }
   aboutToDisappear(): void { this.alive = false; this.epoch++; }
   private hasSession(): boolean { return Store.I.ready && Store.I.user.length > 0 && Store.I.token.trim().length > 0; }
   private onAccountChange(): void { if (this.alive && (!Store.I.isSessionCurrent(this.boundSession) || !this.hasSession())) { this.resetForSession(); } }
@@ -164,6 +173,7 @@ struct ArrivalsPage {
     this.seenInFlight = false; this.wantInFlight = false;
     this.boundSession = Store.I.captureSession();
     this.period = 'unread'; this.cursorStack = [0];
+    this.dramaCount = 0; this.refreshDrama = false;
     this.items = []; this.incomplete = []; this.unreadCount = 0; this.todayCount = 0; this.nextBefore = 0;
     this.countsReady = false; this.loaded = false; this.loading = false; this.error = '';
     this.markingSeen = false; this.wantingId = 0; this.feedbackText = ''; this.feedbackIsError = false;
@@ -217,7 +227,8 @@ struct ArrivalsPage {
       const raw: string = await httpGet(url, Store.I.token);
       if (!this.reqAlive(e, s) || t !== this.tabEpoch || seq !== this.reqSeq) { return; }
       const data: ArrivalsPayload = parseArrivals(raw);
-      this.unreadCount = data.unread; this.todayCount = data.today; this.nextBefore = data.next_before;
+      this.dramaCount = data.drama_unread;
+      this.unreadCount = data.unread + data.drama_unread; this.todayCount = data.today; this.nextBefore = data.next_before;
       this.items = data.items; this.incomplete = data.incomplete;
       this.countsReady = true; this.loaded = true; this.error = ''; this.renderTick++;
     } catch (err) {
@@ -429,7 +440,20 @@ struct ArrivalsPage {
       } else {
         List({ space: 10, scroller: this.scroller }) {
           if (this.incomplete.length > 0) { ListItem() { this.IncompleteSection() } }
-          if (this.items.length === 0) {
+          if (this.period === 'unread' && !this.hasPrev() && this.dramaCount > 0) {
+            ListItem() {
+              Row({ space: 8 }) {
+                Text(`${this.dramaCount} 部短剧有新集`).fontSize(14).fontColor(Theme.TEXT).layoutWeight(1)
+                Text('查看追更 ›').fontSize(13).fontColor(Theme.ACCENT_INK)
+              }.width('100%').padding(16).backgroundColor(Theme.ACCENT_SOFT).borderRadius(Theme.R_CARD)
+              .onClick(() => {
+                if (this.loading || this.actionBusy()) { return; }
+                this.refreshDrama = true;
+                router.pushUrl({ url: 'pages/ShortDramaPage', params: { following: true } });
+              })
+            }
+          }
+          if (this.items.length === 0 && !(this.period === 'unread' && !this.hasPrev() && this.dramaCount > 0)) {
             ListItem() {
               if (this.cursorStack.length > 1) {
                 this.StateBox('当前页已无更多记录', '动态位置可能已更新，可回到第一页继续查看。', false, '回到第一页', () => { this.handleRefresh(); })

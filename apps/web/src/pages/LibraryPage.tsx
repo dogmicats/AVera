@@ -525,9 +525,12 @@ export const LibraryPage: React.FC = () => {
     ? libraries
     : libraries.filter((lib, i) => i < 8 || libraryIds.includes(lib.id));
   const hiddenLibraryCount = Math.max(0, libraries.length - visibleLibraries.length);
-  // Group membership currently omits years. Intersect saved bounds with any further filtering.
-  const from = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
-  const to = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
+  // Include overrides are members even outside the saved years. Only new filters
+  // may hide them. Keep the saved bounds for derived groups and older servers.
+  const savedFrom = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
+  const savedTo = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
+  const from = activeGroup?.include_keys?.length ? yearFrom.trim() || undefined : savedFrom;
+  const to = activeGroup?.include_keys?.length ? yearTo.trim() || undefined : savedTo;
 
   const isPersonalTagFacet = facetKind === 'user_tag_id';
   const personalTagLabel = isPersonalTagFacet && memoryAccess.enabled
@@ -1121,8 +1124,8 @@ export const LibraryPage: React.FC = () => {
       marks: marks.length > 0 ? marks : undefined,
       min_rating: minRating > 0 ? minRating : undefined,
       q: effectiveQuery || undefined,
-      year_from: from || undefined,
-      year_to: to || undefined,
+      year_from: savedFrom || undefined,
+      year_to: savedTo || undefined,
       studio: studio.trim() || undefined,
       tags: tagNames.length > 0 ? tagNames : undefined,
       series: series.trim() || undefined,
@@ -1136,7 +1139,7 @@ export const LibraryPage: React.FC = () => {
 
   const groupPreviewFilter = useMemo(
     () => buildGroupFilterSpec(),
-    [contentType, libraries, libraryIds, marks, minRating, effectiveQuery, from, to, studio, tagNames, series, prefix, watchState, minScore, onlineOnly, multiOnly],
+    [contentType, libraries, libraryIds, marks, minRating, effectiveQuery, savedFrom, savedTo, studio, tagNames, series, prefix, watchState, minScore, onlineOnly, multiOnly],
   );
 
   const { data: previewRes, isFetching: previewFetching } = useQuery({

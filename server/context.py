@@ -46,6 +46,7 @@ from server.domains.task_logs import TaskLogService
 from server.ingest.local_copies import LocalCopyService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
+from server.ingest.drama_tracker import DramaTracker
 from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.events import ClientEventHub
 from server.mcp.server import AveraMCPServer
@@ -172,6 +173,7 @@ class AppContext:
         )
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.pool.sniffer = self.sniffer
+        self.drama_tracker = DramaTracker(self.db, self.proxy_router)
         self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)
         self.plugins = PluginManager(
             self.db,

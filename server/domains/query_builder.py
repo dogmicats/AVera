@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager
+from server.db.release_year import matches_release_year, year_bounds
 from server.db.text_norm import norm_query
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.fingerprint import compute_rel_path
@@ -943,8 +944,7 @@ class UnifiedQueryBuilder:
         multi_raw = str(params.get("multi") or "").strip()
         online_only = str(params.get("online_only") or "").strip().lower() in ("1", "true", "yes")
         non_std_raw = params.get("non_standard")
-        year_from = str(params.get("year_from") or "").strip()
-        year_to = str(params.get("year_to") or "").strip()
+        year_from, year_to = year_bounds(params.get("year_from"), params.get("year_to"))
         min_score = 0.0
         if str(params.get("min_score") or "").strip():
             try:
@@ -1137,11 +1137,7 @@ class UnifiedQueryBuilder:
                 if multi_raw == "0" and sinfo["count"] != 1:
                     continue
 
-                rel = str(r["release_date"] or "")
-                yr = rel[:4] if len(rel) >= 4 else ""
-                if year_from and year_from.isdigit() and (not yr or yr < year_from):
-                    continue
-                if year_to and year_to.isdigit() and (not yr or yr > year_to):
+                if not matches_release_year(r["release_date"], year_from, year_to):
                     continue
                 if min_score > 0 and score_val < min_score:
                     continue

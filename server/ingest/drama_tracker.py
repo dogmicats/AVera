@@ -1,0 +1,389 @@
+"""Public directories, plus private, explicitly requested episode checks."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from server.db.connection import utc_now_iso
+from server.ingest import drama_catalog as catalog
+from server.ingest.short_dramas import DramaError
+
+BOARD_INTERVAL = 3600
+FOLLOW_INTERVAL = 4 * 3600
+RETRY_INTERVAL = 15 * 60
+MANUAL_INTERVAL = 30
+MAX_FOLLOWS = 120
+MAX_PREVIEWS = 32
+MAX_JOBS = 12
+_SETTING = "public_drama_boards"
+log = logging.getLogger(__name__)
+
+
+def _stamp(value):
+    return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat() if value else ""
+
+
+def _encode(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _setting(conn):
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (_SETTING,)).fetchone()
+    return row[0] == "true" if row else None
+
+
+def _due(row, *, now, interval, force=False):
+    if not row or not row["attempted_at"]:
+        return True
+    minimum = MANUAL_INTERVAL if force else RETRY_INTERVAL if row["warning"] else interval
+    return now - row["attempted_at"] >= minimum
+
+
+def _entries(row):
+    return json.loads(row["items_json"]) + json.loads(row["older_json"])
+
+
+def _current(conn):
+    rows = {row["source"]: row for row in conn.execute("SELECT * FROM drama_boards")}
+    return rows, {item["key"]: item for src in catalog.BOARDS if src in rows
+                  for item in _entries(rows[src])}
+
+
+def _personal(conn, uid, key):
+    return conn.execute("SELECT * FROM drama_tracking WHERE user_id=? AND series_key=?", (uid, key)).fetchone()
+
+
+def _episode_status(series, episodes):
+    n = series["reported"]
+    reported = f"全 {n} 集" if series["complete"] and n else f"更新至 {n} 集" if n else "集数待核对"
+    if not episodes:
+        return reported if not catalog.BOARDS[series["source"]].detail else "来源标注 · " + reported
+    last = episodes[-1]["number"]
+    if len(episodes) != last:
+        available = {ep["number"] for ep in episodes}
+        gaps = [n for n in range(1, last) if n not in available]
+        label = "、".join(map(str, gaps[:4]))
+        return f"到第 {last} 集 · 缺第 {label} 集" + ("等" if len(gaps) > 4 else "")
+    if n > last:
+        return f"列出 {len(episodes)} 集 · 来源标注 {n} 集"
+    return f"已列出 {last} 集" + (" · 已完结" if series["complete"] and last == n else "")
+
+
+def _merge(previous, incoming):
+    """Never drop a known episode or turn a rollback + reappearance into an update."""
+    older = {x["number"] for x in previous}
+    newer = {x["number"] for x in incoming}
+    if not older.issubset(newer):
+        raise catalog.Unavailable("这次选集少于上次，已保留原记录。可到来源页核对。")
+    return newer - older
+
+
+class DramaTracker:
+    """A single server owns the shared board cache. Reading it never starts a network request."""
+
+    def __init__(self, db, proxy_router):
+        self.db = db
+        self.router = proxy_router
+        self._lock = threading.RLock()
+        self._workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="drama-check")
+        self._jobs = {}
+        self._closed = False
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._jobs.clear()
+        self._workers.shutdown(wait=True, cancel_futures=True)
+
+    def _enqueue(self, key, fetch, store):
+        """Caller owns the lock. A revoked job's result must not update any timestamp."""
+        if self._closed or key in self._jobs or len(self._jobs) >= MAX_JOBS:
+            return False
+        ticket = self._jobs[key] = object()
+
+        def run():
+            try:
+                with self._lock:
+                    if self._jobs.get(key) is not ticket:
+                        return
+                try:
+                    rows, warning = fetch(), ""
+                except catalog.Unavailable as exc:
+                    rows, warning = None, str(exc)
+                except Exception:
+                    rows, warning = None, "暂时连不上来源，稍后可再查。"
+                with self._lock:
+                    if self._jobs.get(key) is ticket:
+                        with self.db.user_db() as conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            if _setting(conn):
+                                store(conn, rows, warning, int(time.time()))
+            except Exception as exc:
+                # Do not log titles, URLs, headers or provider error bodies.
+                log.warning("Could not record short series check (%s)", type(exc).__name__)
+            finally:
+                with self._lock:
+                    if self._jobs.get(key) is ticket:
+                        self._jobs.pop(key, None)
+
+        self._workers.submit(run)
+        return True
+
+    def _board(self, source):
+        def save(conn, rows, warning, now):
+            conn.execute("INSERT OR IGNORE INTO drama_boards(source) VALUES(?)", (source,))
+            if warning:
+                conn.execute("UPDATE drama_boards SET attempted_at=?,warning=? WHERE source=?",
+                             (now, warning, source))
+                return
+            old = conn.execute("SELECT * FROM drama_boards WHERE source=?", (source,)).fetchone()
+            same = ([it["key"] for it in json.loads(old["items_json"])] == [it["key"] for it in rows])
+            # A moving first page invalidates old offsets. Tracked titles have their own snapshots.
+            if not same or old["older_json"] == "[]":
+                conn.execute("UPDATE drama_boards SET older_json='[]',next_page=?,older_warning='',"
+                             "older_retry_at=0 WHERE source=?", (getattr(rows, "next_page", 0), source))
+            conn.execute("UPDATE drama_boards SET items_json=?,checked_at=?,attempted_at=?,warning='' "
+                         "WHERE source=?", (_encode(rows), now, now, source))
+
+        return self._enqueue(("board", source), lambda: catalog.fetch_board(self.router, source), save)
+
+    def more(self, user):
+        if not user.is_admin:
+            raise PermissionError
+        with self._lock, self.db.user_db() as conn:
+            if not _setting(conn):
+                raise DramaError("站外更新已暂停，请管理员恢复后再查。")
+            # Keep each source's own position. A provider in backoff must not block its neighbours.
+            rows = [row for row in conn.execute(
+                "SELECT * FROM drama_boards WHERE next_page > 0 ORDER BY next_page,source"
+            ) if row["source"] in catalog.BOARDS and catalog.BOARDS[row["source"]].next_path]
+            if not rows:
+                return "目前可核对的页面都已列出。"
+            ready = [row for row in rows if row["older_retry_at"] <= time.time()]
+            if not ready:
+                return "上次没有读到更早的剧目，请稍后再试。"
+            row = next((r for r in ready if ("board", r["source"]) not in self._jobs), None)
+            if row is None:
+                return "正在查询其他剧目，请稍后再试。"
+            src, page = row["source"], row["next_page"]
+
+            def save(db, rows, warning, now):
+                state = db.execute("SELECT * FROM drama_boards WHERE source=?", (src,)).fetchone()
+                if not state or page != state["next_page"]:
+                    return
+                if warning:
+                    db.execute("UPDATE drama_boards SET older_warning=?,older_retry_at=? WHERE source=?",
+                               ("更早的剧目暂时查不到，已保留当前列表，稍后可重试。", now + MANUAL_INTERVAL, src))
+                    return
+                keys = {it["key"] for it in _entries(state)}
+                new = [it for it in rows if it["key"] not in keys]
+                older = json.loads(state["older_json"]) + new
+                db.execute("UPDATE drama_boards SET older_json=?,next_page=?,older_warning=?,"
+                           "older_retry_at=0 WHERE source=?",
+                           (_encode(older), rows.next_page if new else 0,
+                            "" if new else "来源返回了重复页面，已停止翻页。", src))
+
+            if not self._enqueue(("board", src), lambda: catalog.fetch_older(self.router, src, page), save):
+                return "正在查询其他剧目，请稍后再试。"
+        return ""
+
+    def _episodes(self, row, series):
+        uid, key = row["user_id"], row["series_key"]
+
+        def save(conn, episodes, warning, now):
+            state = _personal(conn, uid, key)
+            if not state or state["id"] != row["id"]:
+                return
+            if episodes:
+                try:
+                    additions = _merge(json.loads(state["episodes_json"]), episodes)
+                except catalog.Unavailable as exc:
+                    warning = str(exc)
+            if warning:
+                conn.execute("UPDATE drama_tracking SET attempted_at=?,warning=? WHERE id=?",
+                             (now, warning, state["id"]))
+                return
+            unread = set(json.loads(state["unread_json"]))
+            if state["following"] and state["armed"]:
+                unread.update(additions)
+            conn.execute(
+                "UPDATE drama_tracking SET series_json=?,episodes_json=?,unread_json=?,checked_at=?,"
+                "attempted_at=?,warning='',armed=following,revision=? WHERE id=?",
+                (_encode(series), _encode(episodes), _encode(sorted(unread)), now, now,
+                 secrets.randbits(50) + 1, state["id"]),
+            )
+
+        return self._enqueue(("show", uid, key), lambda: catalog.fetch_episodes(self.router, series), save)
+
+    def _queue_boards(self, conn, force=False):
+        rows, _ = _current(conn)
+        now = int(time.time())
+        return sum(self._board(source) for source in catalog.BOARDS
+                   if _due(rows.get(source), now=now, interval=BOARD_INTERVAL, force=force))
+
+    def visit(self, user, *, refresh=False, enabled=None):
+        if not user.is_admin:
+            raise PermissionError
+        # Activation is an explicit POST from this feature, never a side effect of starting AVera.
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = _setting(conn)
+            if enabled is not None or active is None:
+                active = enabled is not False
+                conn.execute(
+                    "INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    (_SETTING, _encode(active), utc_now_iso()),
+                )
+            if not active:
+                self._jobs.clear()
+                return "站外更新已暂停，保留上次结果和个人追更。" if enabled is False else ""
+            queued = self._queue_boards(conn, force=refresh or enabled is True)
+            if refresh:
+                queued += self._queue_follows(conn, uid=user.user_id, force=True)
+                # Keep manual fan-out bounded too. Queue remaining due titles durably so that
+                # a refresh of a longer list does not silently stop at the first four.
+                later = [row for row in conn.execute(
+                    "SELECT id,series_key,attempted_at FROM drama_tracking WHERE user_id=? AND following=1",
+                    (user.user_id,),
+                ) if ("show", user.user_id, row["series_key"]) not in self._jobs and
+                    _due(row, now=int(time.time()), interval=FOLLOW_INTERVAL, force=True)]
+                if later:
+                    conn.executemany("UPDATE drama_tracking SET attempted_at=0 WHERE id=?",
+                                     [(row["id"],) for row in later])
+                    return f"还有 {len(later)} 部已排队，关掉页面后服务器会继续核对。"
+                if not queued:
+                    return "刚刚查过或正在查询，已有结果会保留。"
+        return ""
+
+    def _queue_follows(self, conn, uid=None, *, force=False):
+        now = int(time.time())
+        args = (uid,) if uid is not None else ()
+        query = "SELECT * FROM drama_tracking WHERE following=1"
+        if uid is not None:
+            query += " AND user_id=?"
+        query += " ORDER BY attempted_at,id"
+        count = 0
+        _, current = _current(conn)
+        for row in conn.execute(query, args):
+            if count >= 4 or len(self._jobs) >= MAX_JOBS:
+                break
+            if _due(row, now=now, interval=FOLLOW_INTERVAL, force=force):
+                series = current.get(row["series_key"]) or json.loads(row["series_json"])
+                count += int(self._episodes(row, series))
+        return count
+
+    def tick(self):
+        """The daemon only contacts sites for a deliberate follow, including off-chart works."""
+        with self._lock, self.db.user_db() as conn:
+            if self._closed or not _setting(conn):
+                return 0
+            return self._queue_follows(conn)
+
+    def select(self, user, key, *, following=None, refresh=False):
+        uid = user.user_id
+        if following is None and not user.is_admin:
+            raise PermissionError
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = _personal(conn, uid, key)
+            job = ("show", uid, key)
+            if following is False:
+                self._jobs.pop(job, None)
+                conn.execute("DELETE FROM drama_tracking WHERE user_id=? AND series_key=?", (uid, key))
+                return "已取消追更，订阅池不受影响。"
+            if not _setting(conn):
+                raise DramaError("站外更新已暂停，请管理员恢复后再查。")
+            _, public = _current(conn)
+            series = public.get(key)
+            if not series and state and state["following"]:
+                series = json.loads(state["series_json"])
+            if not series or not catalog.BOARDS[series["source"]].detail:
+                raise DramaError("这条记录没有可核对的剧目页，请刷新目录后再选。")
+            if following and state and state["following"]:
+                return ""
+            if following and conn.execute(
+                "SELECT count(*) FROM drama_tracking WHERE user_id=? AND following=1", (uid,),
+            ).fetchone()[0] >= MAX_FOLLOWS:
+                raise DramaError("追更已满，请先取消不再追的短剧。")
+            if not state:
+                conn.execute(
+                    "INSERT INTO drama_tracking(user_id,series_key,series_json,following) VALUES(?,?,?,?)",
+                    (uid, key, _encode(series), int(bool(following))),
+                )
+                state = _personal(conn, uid, key)
+                conn.execute(
+                    "DELETE FROM drama_tracking WHERE id IN (SELECT id FROM drama_tracking WHERE user_id=? "
+                    "AND following=0 ORDER BY id DESC LIMIT -1 OFFSET ?)", (uid, MAX_PREVIEWS),
+                )
+            elif following:
+                # A recent preview is a baseline. Older data must be reconciled without a retroactive alert.
+                armed = int(bool(state["checked_at"]) and not state["warning"] and
+                            time.time() - state["checked_at"] < FOLLOW_INTERVAL)
+                conn.execute("UPDATE drama_tracking SET following=1,armed=? WHERE id=?", (armed, state["id"]))
+            if user.is_admin and job not in self._jobs:
+                if _due(state, now=int(time.time()), interval=FOLLOW_INTERVAL, force=refresh):
+                    if not self._episodes(state, series):
+                        if not following:
+                            raise DramaError("正在核对其他短剧，请稍后重试。")
+                elif refresh:
+                    return "刚刚核对过，请稍后再试。"
+        return "已追更，核对到新集时会出现在个人动态里。" if following else ""
+
+    def seen(self, user, key, revision):
+        with self.db.user_db() as conn:
+            cur = conn.execute(
+                "UPDATE drama_tracking SET unread_json='[]' WHERE user_id=? AND series_key=? "
+                "AND following=1 AND revision=?", (user.user_id, key, revision),
+            )
+        return "已标记这次更新。" if cur.rowcount else "选集已变化，请先查看最新结果。"
+
+    def read(self, user, message=""):
+        uid = user.user_id
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN")
+            active = _setting(conn)
+            rows, items = _current(conn)
+            private = {}
+            for row in conn.execute("SELECT * FROM drama_tracking WHERE user_id=?", (uid,)):
+                key = row["series_key"]
+                private[key] = row
+                if row["following"]:
+                    items.setdefault(key, json.loads(row["series_json"]))
+            jobs = set(self._jobs)
+        boards, visible = [], []
+        pending = 0
+        for src, board in catalog.BOARDS.items():
+            state = rows.get(src)
+            boards.append(dict(source=src, name=board.name, checking=("board", src) in jobs,
+                               checked_at=_stamp(state["checked_at"]) if state else "",
+                               warning=(state["warning"] or state["older_warning"]) if state else "",
+                               count=len(_entries(state)) if state else 0))
+        for key, item in items.items():
+            state = private.get(key)
+            board = catalog.BOARDS[item["source"]]
+            episodes = json.loads(state["episodes_json"]) if state else []
+            if (active and state and state["following"] and not state["attempted_at"]
+                    and ("show", uid, key) not in jobs):
+                pending += 1
+            visible.append(dict(
+                key=key, title=item["title"], source=item["source"], source_name=board.name,
+                reported=item["reported"], complete=item["complete"], rank=item["rank"],
+                reference=not board.detail, status=_episode_status(item, episodes),
+                page_url=board.origin + item["path"] if board.detail else "",
+                episodes=episodes, following=bool(state and state["following"]),
+                checking=("show", uid, key) in jobs,
+                checked_at=_stamp(state["checked_at"]) if state else "",
+                new_numbers=json.loads(state["unread_json"]) if state else [],
+                warning=state["warning"] if state else "", revision=state["revision"] if state else 0,
+            ))
+        visible.sort(key=lambda it: (not bool(it["new_numbers"]), not it["following"], it["reference"]))
+        return dict(items=visible, boards=boards, can_fetch=user.is_admin, active=active,
+                    checking=any(x["checking"] for x in boards + visible),
+                    pending=pending, more=any(row["next_page"] > 0 for row in rows.values()),
+                    unread=sum(bool(x["new_numbers"]) for x in visible), message=message)

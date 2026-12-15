@@ -5,6 +5,7 @@ import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
+import 'short_drama_page.dart';
 
 class _ArrivalRow {
   const _ArrivalRow(
@@ -33,12 +34,13 @@ class _ArrivalIncomplete {
 class _ArrivalsPayload {
   const _ArrivalsPayload(
     this.unread,
+    this.dramaUnread,
     this.today,
     this.nextBefore,
     this.items,
     this.incomplete,
   );
-  final int unread, today, nextBefore;
+  final int unread, dramaUnread, today, nextBefore;
   final List<_ArrivalRow> items;
   final List<_ArrivalIncomplete> incomplete;
 }
@@ -148,6 +150,7 @@ _ArrivalsPayload _parseArrivals(Map<String, dynamic> obj) {
   }
   return _ArrivalsPayload(
     _safeInt(obj['unread']),
+    _safeInt(obj['drama_unread']),
     _safeInt(obj['today']),
     _safeInt(obj['next_before']),
     items,
@@ -185,6 +188,7 @@ class _ArrivalsPageState extends State<ArrivalsPage> {
   List<int> _cursorStack = <int>[0];
   List<_ArrivalRow> _items = const <_ArrivalRow>[];
   List<_ArrivalIncomplete> _incomplete = const <_ArrivalIncomplete>[];
+  int _dramaCount = 0;
   int _unreadCount = 0, _todayCount = 0, _nextBefore = 0, _wantingId = 0;
   int _epoch = 0, _tabEpoch = 0, _reqSeq = 0;
   bool _countsReady = false, _loaded = false, _loading = false;
@@ -266,6 +270,7 @@ class _ArrivalsPageState extends State<ArrivalsPage> {
     _items = const <_ArrivalRow>[];
     _incomplete = const <_ArrivalIncomplete>[];
     _unreadCount = 0;
+    _dramaCount = 0;
     _todayCount = 0;
     _nextBefore = 0;
     _countsReady = false;
@@ -371,7 +376,8 @@ class _ArrivalsPageState extends State<ArrivalsPage> {
       }
       final data = _parseArrivals(res);
       setState(() {
-        _unreadCount = data.unread;
+        _dramaCount = data.dramaUnread;
+        _unreadCount = data.unread + _dramaCount;
         _todayCount = data.today;
         _nextBefore = data.nextBefore;
         _items = data.items;
@@ -975,9 +981,25 @@ class _ArrivalsPageState extends State<ArrivalsPage> {
                         _unreadCount > 0 ? () => _switchPeriod('unread') : null,
                   ));
       final ctaGrad = theme.ctaGradient();
+      final showDrama = _period == 'unread' && !_hasPrev && _dramaCount > 0;
       final entries = <Widget>[
+        if (showDrama)
+          Card(
+            color: pal.soft,
+            child: ListTile(
+              title: Text('$_dramaCount 部短剧有新集'),
+              subtitle: Text('查看追更', style: TextStyle(color: pal.ink)),
+              trailing: Icon(Icons.chevron_right_rounded, color: pal.ink),
+              onTap: _actionBusy || _loading ? null : () async {
+                await Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: (_) => const ShortDramaPage(following: true)),
+                );
+                if (mounted) _handleRefresh();
+              },
+            ),
+          ),
         if (_incomplete.isNotEmpty) _buildIncompleteSection(),
-        if (_items.isEmpty)
+        if (_items.isEmpty && !showDrama)
           emptyWidget
         else
           ..._items.map((r) => _buildArrivalCard(r, ctaGrad, pal)),

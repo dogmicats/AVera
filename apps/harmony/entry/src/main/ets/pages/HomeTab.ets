@@ -1600,7 +1600,7 @@ export struct HomeTab {
       .borderRadius(Theme.R_PILL)
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
-        router.pushUrl({ url: 'pages/ShortDramaPage' });
+        router.pushUrl({ url: 'pages/ShortDramaPage', params: { browse: true } });
       })
 
       Row({ space: 6 }) {

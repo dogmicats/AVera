@@ -118,6 +118,7 @@ export const DiscoverPage: React.FC = () => {
   const resolveView = (raw: string | null): DiscoverView =>
     raw && VALID_VIEWS.has(raw) ? (raw as DiscoverView) : 'hub';
 
+  const [browseDrama, setBrowseDrama] = useState(false);
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
@@ -154,6 +155,7 @@ export const DiscoverPage: React.FC = () => {
   }, [searchParams, view]);
 
   const switchView = (next: DiscoverView, extraParams?: Record<string, string>) => {
+    setBrowseDrama(next === 'dramas');
     setView(next);
     if (next === 'hub') {
       setSearchParams({});
@@ -1060,11 +1062,11 @@ export const DiscoverPage: React.FC = () => {
                       <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 热门短剧
                     </h3>
                     <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                      聚合多来源热门成人短剧，按剧目查看来源与分集，只保留你点选的订阅池资源
+                      {isAdmin ? '打开时由服务器查询成人 AI 短剧目录，点追更后有新集就提醒' : '浏览热门成人 AI 短剧，追更后在个人动态查看新集'}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {['多源汇总', '按剧分组', '追更优先', '自选留池'].map((lbl) => (
+                    {['公开选集', '黄果榜单', '我的来源'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"
@@ -1502,7 +1504,7 @@ export const DiscoverPage: React.FC = () => {
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
-          {view === 'dramas' ? <ShortDramaView isAdmin={isAdmin} /> : null}
+          {view === 'dramas' ? <ShortDramaView isAdmin={isAdmin} browse={browseDrama} /> : null}
         </div>
       )}
 

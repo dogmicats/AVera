@@ -475,7 +475,7 @@ def read(ctx, user, message=""):
         rows = _sources(conn, uid)
         follows = _follows(conn, uid)
         feeds, items = _group(rows, follows, _saved(conn, uid) if rows else set())
-    return dict(can_fetch=user.is_admin, feeds=feeds, items=items, message=message)
+    return dict(can_fetch=user.is_admin, catalog_available=True, feeds=feeds, items=items, message=message)
 
 
 def remove(ctx, user, source_id):

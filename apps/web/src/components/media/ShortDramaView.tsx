@@ -19,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { DramaCatalog } from './DramaCatalog';
 import { transport } from '@/adapters/transport';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 
@@ -55,6 +56,7 @@ export interface ShortDramaItem {
 }
 
 export interface ShortDramaState {
+  catalog_available?: boolean;
   can_fetch: boolean;
   feeds: ShortDramaFeed[];
   items: ShortDramaItem[];
@@ -62,6 +64,7 @@ export interface ShortDramaState {
 }
 
 interface ShortDramaViewProps {
+  browse?: boolean;
   isAdmin?: boolean;
 }
 
@@ -185,6 +188,7 @@ function normalizeState(raw: unknown): ShortDramaState {
     : [];
 
   return {
+    catalog_available: obj.catalog_available === true,
     can_fetch: Boolean(obj.can_fetch),
     feeds,
     items,
@@ -216,7 +220,12 @@ function toSafeChineseError(err: unknown, fallback: string): string {
   return fallback;
 }
 
-export const ShortDramaView: React.FC<ShortDramaViewProps> = ({ isAdmin = false }) => {
+export const ShortDramaView: React.FC<ShortDramaViewProps> = (props) => {
+  const { scope } = useMemoryAccess();
+  return <ScopedShortDrama key={scope} {...props} />;
+};
+
+const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, browse }) => {
   const { enabled, scope } = useMemoryAccess();
 
   const [state, setState] = useState<ShortDramaState | null>(null);
@@ -716,7 +725,8 @@ export const ShortDramaView: React.FC<ShortDramaViewProps> = ({ isAdmin = false 
     </section>
   );
 
-  return (
+  if (!state && !errorText) return <p role="status" className="text-sm text-[var(--text-dim)]">正在读取短剧…</p>;
+  const library = (
     <div className="space-y-4" data-testid="short-drama-view">
       {/* 顶部轻控制台：概览 + 嗅探更新 + 折叠式来源管理 */}
       <section className="rounded-3xl glass-card edge-light p-4 sm:p-5 space-y-3">
@@ -1286,4 +1296,9 @@ export const ShortDramaView: React.FC<ShortDramaViewProps> = ({ isAdmin = false 
       ) : null}
     </div>
   );
+  return state?.catalog_available ? (
+    <DramaCatalog scope={scope} browse={Boolean(browse)} admin={canFetch} own={state.feeds.length}>
+      {library}
+    </DramaCatalog>
+  ) : library;
 };

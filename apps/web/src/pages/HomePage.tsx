@@ -237,7 +237,8 @@ export const HomePage: React.FC = () => {
   const showHeroLive = Boolean(heroLiveEnabled && heroLiveSrc && !heroLiveSrcFailed);
   const heroLiveReady = Boolean(showHeroLive && heroLiveLoaded[heroLiveSrc]);
   const heroLiveRatio = heroLiveSrc ? heroLiveRatios[heroLiveSrc] : undefined;
-  const heroLiveNeedsContain = typeof heroLiveRatio === 'number' && heroLiveRatio < 1.45;
+  // The stage is 16:9. A 704×480 or scope source must keep all four edges.
+  const heroLiveHasMargins = typeof heroLiveRatio === 'number' && Math.abs(heroLiveRatio - 16 / 9) > 0.005;
   const showHeroLiveToggle = Boolean(
     activeHero && (Boolean(heroLiveSrc) || !transport.isDemoMode()),
   );
@@ -662,7 +663,7 @@ export const HomePage: React.FC = () => {
                 {/* 真动图淡入层（加载前透明不闪烁，失败立即卸载回退静态，兼顾旧非宽屏缓存等比展示） */}
                 {showHeroLive ? (
                   <>
-                    {heroLiveNeedsContain && heroBackdropSrc ? (
+                    {heroLiveHasMargins ? (
                       <div
                         aria-hidden="true"
                         className={[
@@ -684,7 +685,7 @@ export const HomePage: React.FC = () => {
                       }
                       className={[
                         'absolute inset-0 z-[3] w-full h-full transition-opacity duration-500 ease-out motion-reduce:transition-none',
-                        heroLiveNeedsContain ? 'object-contain' : 'object-cover object-center',
+                        'object-contain',
                         heroLiveReady ? 'opacity-100' : 'opacity-0 pointer-events-none',
                       ].join(' ')}
                     />

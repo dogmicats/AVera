@@ -1,0 +1,230 @@
+import 'dart:convert';
+
+import 'package:avera/core/api_client.dart';
+import 'package:avera/core/app_state.dart';
+import 'package:avera/core/storage.dart';
+import 'package:avera/pages/arrivals_page.dart';
+import 'package:avera/pages/short_drama_page.dart';
+import 'package:avera/theme/avera_theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  for (final admin in [false, true]) {
+    testWidgets(
+      'Directory, private update, original sources and explicit acknowledgement $admin',
+      (tester) async {
+        final mutations = <String>[];
+        bool following = true;
+        bool newEpisode = true;
+        bool active = true;
+        final client = MockClient((request) async {
+          expect(request.url.host, 'fixture.invalid');
+          final path = request.url.path;
+          const base = '/api/v1/short-dramas';
+          const catalog = '$base/catalog';
+          const key = '0123456789abcdef01234567';
+          if (request.method == 'POST') {
+            final body = jsonDecode(utf8.decode(request.bodyBytes));
+            mutations.add(path.substring(catalog.length));
+            switch (path) {
+              case '$catalog/episodes':
+                expect(body['key'], key);
+                expect(admin, true);
+              case '$catalog/setting':
+                expect(admin, true);
+                active = body['enabled'] == true;
+              case '$catalog/seen':
+                expect(body, {'key': key, 'revision': 72});
+                newEpisode = false;
+              case '$catalog/follow':
+                expect(body['key'], key);
+                following = body['enabled'] == true;
+              case '$catalog/more':
+              case '$catalog/visit':
+                expect(admin, true);
+              default:
+                fail('Unexpected mutation');
+            }
+          }
+          final response =
+              path == '/api/v1/discovery/updates'
+                  ? {
+                    'unread': 0,
+                    'today': 0,
+                    'drama_unread': newEpisode ? 1 : 0,
+                    'items': [],
+                  }
+                  : path == base
+                  ? {
+                    'can_fetch': admin,
+                    'catalog_available': true,
+                    'feeds': [],
+                    'items': [],
+                  }
+                  : {
+                    'can_fetch': admin,
+                    'active': active,
+                    'checking': false,
+                    'more': !mutations.contains('/more'),
+                    'unread': newEpisode ? 1 : 0,
+                    'boards': [
+                      {'name': '剧场', 'source': 'recent', 'count': 1},
+                      {
+                        'name': '第二站',
+                        'source': 'net',
+                        'count': 0,
+                        'warning': '稍后再试',
+                      },
+                    ],
+                    'items': [
+                      {
+                        'key': key,
+                        'title': '银河来信',
+                        'source': 'recent',
+                        'source_name': '剧场',
+                        'following': following,
+                        'status': '已列出 2 集',
+                        'new_numbers': newEpisode ? [2] : [],
+                        'revision': 72,
+                        'page_url':
+                            'https://user@hongguopian.com/vod/detail/id/1.html',
+                        'episodes': [
+                          {
+                            'number': 1,
+                            'page_url':
+                                'https://hongguopian.com/vod/play/id/1/sid/1/nid/1.html',
+                          },
+                          {
+                            'number': 2,
+                            'page_url':
+                                'https://hongguopian.com/vod/play/id/1/sid/1/nid/2.html',
+                          },
+                          {'number': 3, 'page_url': 'https://other.invalid/'},
+                          {'number': 4, 'page_url': 'javascript:dummy()'},
+                          {
+                            'number': 5,
+                            'page_url':
+                                'https://appnetflav.com/vod/play/id/1/sid/1/nid/5.html',
+                          },
+                        ],
+                      },
+                      {
+                        'key': 'ranking',
+                        'title': '雨过天晴',
+                        'rank': 3,
+                        'source': 'charts',
+                        'reference': true,
+                        'source_name': '推荐榜',
+                        'status': '全 5 集',
+                      },
+                    ],
+                  };
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(response)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        SharedPreferences.setMockInitialValues({});
+        final storage = AveraStorage();
+        await storage.init();
+        final api =
+            AveraApiClient(httpClient: client)
+              ..lanUrl = 'http://fixture.invalid'
+              ..activeBase = 'http://fixture.invalid'
+              ..token = 'fixture';
+        final theme = AveraThemeController(initialKey: 'rose');
+        final app =
+            AveraAppState(storage: storage, api: api, theme: theme)
+              ..initialized = true
+              ..connected = true
+              ..username = 'sample';
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(320, 1230);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        Future<void> build(Widget page) async {
+          await tester.pumpWidget(
+            AveraAppScope(
+              state: app,
+              child: AveraThemeScope(
+                controller: theme,
+                child: MaterialApp(
+                  theme: theme.buildThemeData(),
+                  home: MediaQuery(
+                    data: MediaQueryData(
+                      size: tester.view.physicalSize,
+                      textScaler: TextScaler.linear(1.4),
+                    ),
+                    child: page,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> press(String text) async {
+          final finder = find.text(text);
+          await tester.ensureVisible(finder);
+          await tester.pumpAndSettle();
+          await tester.tap(finder);
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+        }
+
+        await build(const ArrivalsPage());
+        await press('查看追更');
+        expect(mutations, isEmpty);
+        expect(find.text('银河来信'), findsOneWidget);
+        expect(find.text('雨过天晴'), findsNothing);
+        await press('查看分集');
+        expect(find.text('第2集 · 新'), findsOneWidget);
+        expect(find.text('第3集'), findsNothing);
+        expect(find.text('第4集'), findsNothing);
+        expect(find.text('第5集'), findsNothing);
+        expect(find.text('原站 ↗'), findsNothing);
+        expect(find.text('重新核对'), admin ? findsOneWidget : findsNothing);
+        await press('标记这次已读');
+        expect(find.text('第2集'), findsOneWidget);
+        await press('取消追更');
+        await press('黄果榜单');
+        expect(find.textContaining('雨过天晴'), findsOneWidget);
+        expect(find.text('追更'), findsNothing);
+        expect(find.text('查看分集'), findsNothing);
+        await press('站外新剧');
+        expect(find.textContaining('1 个来源暂未更新'), findsOneWidget);
+        expect(find.text('稍后再试'), findsNothing);
+        await press('追更');
+        if (admin) {
+          await press('再找一页较早的剧');
+          expect(find.text('再找一页较早的剧'), findsNothing);
+          await press('站外设置');
+          expect(find.text('稍后再试'), findsOneWidget);
+          await press('暂停全服站外更新');
+          expect(find.text('恢复全服站外更新'), findsOneWidget);
+        }
+        await press('我的来源');
+        expect(find.textContaining('添加来源'), findsWidgets);
+        await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
+        await tester.pumpAndSettle();
+        expect(find.text('查看追更'), findsNothing);
+        expect(mutations, [
+          if (admin) '/episodes',
+          '/seen',
+          '/follow',
+          '/follow',
+          if (admin) '/more',
+          if (admin) '/setting',
+        ]);
+        await build(const ShortDramaPage(browse: true));
+        expect(mutations.where((e) => e == '/visit').length, admin ? 1 : 0);
+      },
+    );
+  }
+}

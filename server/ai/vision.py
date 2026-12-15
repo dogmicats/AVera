@@ -578,7 +578,8 @@ def _film_outfit_cues(title: str, tags_str: str, original_title: str = "", serie
 _RE_COMPILATION = re.compile(r"BEST|総集編|ベスト|4時間|8時間|12時間|COMPLETE|BOX|オムニバス|全\d+タイトル|合集|总集篇|VR", re.I)
 
 
-def public_fetch(router, url, *, method="GET", timeout=8.0, limit=12 << 20, headers=None, transport=None):
+def public_fetch(router, url, *, method="GET", timeout=8.0, limit=12 << 20, headers=None, transport=None,
+                 follow_redirects=True):
     """Check every hop before routing. Bound decoded response bytes, including chunked bodies."""
     for _ in range(5):
         parsed = urllib.parse.urlsplit(url)
@@ -589,6 +590,8 @@ def public_fetch(router, url, *, method="GET", timeout=8.0, limit=12 << 20, head
                           trust_env=False, timeout=timeout, follow_redirects=False) as client:
             with client.stream(method, url, headers=headers) as resp:
                 if resp.has_redirect_location:
+                    if not follow_redirects:
+                        return resp.status_code, resp.headers, b""
                     url = urllib.parse.urljoin(url, resp.headers["location"])
                     continue
                 buf = bytearray()
