@@ -19,7 +19,8 @@ from typing import Any, Callable
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager
 from server.db.release_year import matches_release_year, year_bounds
-from server.db.text_norm import norm_query
+from server.db.text_norm import load_builtin_aliases, norm_query
+from server.domains import keyword
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.fingerprint import compute_rel_path
 from server.media.cloud_guard import get_cloud_mount_scope
@@ -29,7 +30,6 @@ from server.providers.base import compute_marks
 
 _SQLITE_IN_BATCH = 500
 _PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
-_TOKEN_SPLIT_RE = re.compile(r"[\s\-_/]+")
 
 def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: set[int] | None = None):
     """Yield each visible item once, even when several authorized sources point to it."""
@@ -246,7 +246,7 @@ class UnifiedQueryBuilder:
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin", "personal_tags",
+            "search_alias", "name_pinyin", "name_variant", "personal_tags",
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
@@ -279,7 +279,7 @@ class UnifiedQueryBuilder:
                         vcfg = {}
                     virtual_libs.append((str(lr["library_key"]), vcfg))
 
-            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json FROM actors").fetchall()
+            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json, bio_json FROM actors").fetchall()
             actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
             actor_by_name = {str(r["canonical_name"]): r for r in actor_by_id.values()}
             actor_alias_pairs: list[tuple[str, str]] = []
@@ -333,7 +333,9 @@ class UnifiedQueryBuilder:
                     slot["online"] = True
                 vtags = json.loads(s["version_tags_json"] or "[]")
                 slot["vtags"].update(vtags)
-                if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
+                subtitled = bool(s["has_external_sub"]) or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags)
+                slot.setdefault("file_marks", set()).add(tuple(compute_marks(vtags, has_external_sub=subtitled)))
+                if subtitled:
                     slot["has_sub"] = True
                 mi = json.loads(s["media_info_json"] or "{}")
                 mos = str(mi.get("mosaic") or "").upper()
@@ -661,20 +663,21 @@ class UnifiedQueryBuilder:
     # Alias & Pinyin Expansion for Search Tokens
     # ------------------------------------------------------------------
 
-    def _expand_token_targets(self, tok: str, user_id: int = 1) -> list[str]:
+    def _expand_token_targets(self, tok: str, user_id: int = 1, *, snapshot=None) -> list[str]:
         targets: list[str] = []
         tok_low = norm_query(tok).lower()
         if not tok_low:
             return targets
-        # 1. Exact + fuzzy match against catalog.db actors.aliases_json (e.g. "蕾" -> "つぼみ", "tsubomi" -> "つぼみ")
-        snap = self._catalog_snapshot()
+        # Hand-curated aliases have priority over pinyin suggestions.
+        targets.extend(v for _, v in load_builtin_aliases().get(tok_low, []) if v.strip())
+        snap = snapshot or self._catalog_snapshot()
         alias_pairs: list[tuple[str, str]] = snap.get("actor_alias_pairs") or []
         for al_low, cname in alias_pairs:
             if al_low == tok_low and cname not in targets:
                 targets.append(cname)
         if len(targets) < 6:
             for al_low, cname in alias_pairs:
-                if (tok_low in al_low or (len(al_low) >= 2 and al_low in tok_low)) and cname not in targets:
+                if tok_low in al_low and cname not in targets:
                     targets.append(cname)
                     if len(targets) >= 6:
                         break
@@ -686,8 +689,8 @@ class UnifiedQueryBuilder:
                 if r["target"] not in targets:
                     targets.append(str(r["target"]))
             for r in uconn.execute(
-                "SELECT target FROM name_variant WHERE LOWER(alias) = ? LIMIT 12",
-                (tok_low,),
+                "SELECT target FROM name_variant WHERE user_id = ? AND LOWER(alias) = ? LIMIT 12",
+                (user_id, tok_low),
             ):
                 if r["target"] not in targets:
                     targets.append(str(r["target"]))
@@ -1015,9 +1018,25 @@ class UnifiedQueryBuilder:
         cast_max = int(params["cast_max"]) if str(params.get("cast_max") or "").strip().isdigit() else None
 
         # Search tokens + alias/pinyin expansion
-        tokens = [t for t in _TOKEN_SPLIT_RE.split(q_norm) if t][:6] if q_norm else []
-        tok_expansions = {t: self._expand_token_targets(t, user_id=user_id) for t in tokens}
-        override_search_cks = set(self.override_keys_matching_tokens(tokens, user_id=user_id)) if tokens else set()
+        tokens = keyword.words(q_norm)
+        if q_raw and not tokens:
+            tokens = [q_norm]
+        if len(tokens) > 64:
+            raise BadFilterError("搜索词太多，请保留 64 个以内的关键词。")
+        tok_expansions = {t: self._expand_token_targets(t, user_id=user_id, snapshot=snap) for t in tokens}
+        search = keyword.KeywordMatch(tokens, tok_expansions, any_word=qmode == "or")
+        overrides = {}
+        if tokens:
+            with self.db.user_db() as uconn:
+                for ck0, fields in uconn.execute(
+                    "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)
+                ):
+                    try:
+                        obj = json.loads(fields or "{}")
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(obj, dict):
+                        overrides[ck0] = keyword.override_text(obj)
 
         # 4. Filter rows deterministically
         matched: list[dict[str, Any]] = []
@@ -1052,6 +1071,19 @@ class UnifiedQueryBuilder:
                 # User-level library RBAC hard scope (server-side enforcement)
                 if allowed_library_keys is not None and not (sinfo["libs"] & allowed_library_keys):
                     continue
+
+                rel_rank, reasons = 4, ()
+                if tokens:
+                    linked = () if "_keywords" in r else [
+                        snap["actor_by_id"][aid]["canonical_name"] for aid in item_actor_ids.get(iid, [])
+                        if aid in snap["actor_by_id"]
+                    ]
+                    if not search.possible(r, linked, overrides.get(ck)):
+                        continue
+                    match = search.match(keyword.index(r, linked), overrides.get(ck))
+                    if match is None:
+                        continue
+                    rel_rank, reasons = match
 
                 # Multi-library AND semantics (inherits core/filters.py)
                 if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
@@ -1214,40 +1246,8 @@ class UnifiedQueryBuilder:
                     if not any(lo_a <= a <= hi_a for a in ages_gender):
                         continue
 
-                # Search token matching (AND / OR + alias/pinyin + override)
-                rel_rank = 4
-                if tokens:
-                    num_u = str(r["number"] or "").upper()
-                    num_compact = num_u.replace("-", "")
-                    hay_norm = norm_query(
-                        f"{ck} {r['number']} {r['title']} {r['original_title']} "
-                        f"{' '.join(actors)} {' '.join(tags)} {r['series']} {r['studio']}"
-                    ).lower()
-                    token_hits: list[bool] = []
-                    for tok in tokens:
-                        tl = tok.lower()
-                        tl_compact = tl.replace("-", "")
-                        hit = (
-                            tl in hay_norm
-                            or (tl_compact and tl_compact in num_compact.lower())
-                            or any(exp.lower() in hay_norm for exp in tok_expansions.get(tok, []))
-                        )
-                        token_hits.append(hit)
-                    ok_q = (any(token_hits) if qmode == "or" else all(token_hits)) or (ck in override_search_cks)
-                    if not ok_q:
-                        continue
-                    qn_u = q_norm.upper()
-                    qn_c = qn_u.replace("-", "")
-                    if num_u == qn_u or num_compact == qn_c:
-                        rel_rank = 0
-                    elif num_u.startswith(qn_u) or num_compact.startswith(qn_c):
-                        rel_rank = 1
-                    elif q_norm.lower() in norm_query(str(r["title"] or "")).lower():
-                        rel_rank = 2
-                    elif q_norm.lower() in norm_query(str(r["series"] or "")).lower():
-                        rel_rank = 3
-
                 matched.append({
+                    "match_reasons": reasons,
                     "row": r,
                     "actors": actors,
                     "tags": tags,
@@ -1538,6 +1538,8 @@ class UnifiedQueryBuilder:
                     f"/api/user/items/{iid}/live-cover?variant=wide",
                     cache_v=str(int(lc_w.stat().st_mtime)),
                 )
+            if e.get("match_reasons"):
+                card["match_reasons"] = list(e["match_reasons"])
             items_out.append(card)
 
         return {

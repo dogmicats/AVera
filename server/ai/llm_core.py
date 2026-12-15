@@ -12,6 +12,7 @@ import math
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -615,6 +616,17 @@ class LLMCore:
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
         return result
 
+    @contextmanager
+    def _chat_slot(self, *, interactive_search: bool):
+        # A search already has local results. Never queue it behind a long
+        # backfill or cancel that work to make room.
+        if not self._serial_lock.acquire(blocking=not interactive_search):
+            raise LLMFuseTrippedError("模型正在处理其他内容，先保留本地匹配。")
+        try:
+            yield
+        finally:
+            self._serial_lock.release()
+
     def chat_complete(
         self,
         system_prompt: str,
@@ -684,9 +696,10 @@ class LLMCore:
             ],
         }
         # Fuse #6: strict serial concurrency = 1
-        with self._serial_lock:
+        search = task_type == "smart_search"
+        with self._chat_slot(interactive_search=search):
             try:
-                resp = self._post_chat(profile, body, self.cfg.timeout_sec)
+                resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
             except httpx.HTTPError as exc:
                 self._handle_transient_error(task_type, est_in, f"Network error: {exc}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 请求网络异常：{exc}") from exc

@@ -1489,11 +1489,11 @@ export interface SearchExpandNearRow {
   near?: string;
 }
 
-export async function runSmartSearch(q: string, dropChips: string[] = []): Promise<SmartSearchResponse> {
+export async function runSmartSearch(q: string, dropChips: string[] = [], interpret = false): Promise<SmartSearchResponse> {
   if (demo()) return getDemoSmartSearch(q);
   const raw = await transport.request<Record<string, unknown>>('/api/v1/search/smart', {
     method: 'POST',
-    body: JSON.stringify({ q, limit: 36, drop_chips: dropChips }),
+    body: JSON.stringify({ q, limit: 36, drop_chips: dropChips, interpret }),
     timeoutMs: 35000,
   });
   const rawMovies = (raw.movies ?? raw.films ?? []) as Array<Record<string, unknown>>;
@@ -1553,10 +1553,12 @@ export async function runSmartSearch(q: string, dropChips: string[] = []): Promi
   });
 
   const rawScenes = (raw.scenes ?? raw.chapters ?? []) as NonNullable<SmartSearchResponse['scenes']>;
-  const scenes = rawScenes.length > 0 ? rawScenes : extractedScenes || [];
+  const scenes = rawScenes.length > 0 ? rawScenes.map((sc) => ({
+    ...sc, poster: sc.poster || movies.find((m) => m.id === sc.metadata_id)?.poster,
+  })) : extractedScenes || [];
   const parsed = raw.parsed as SmartSearchResponse['parsed'] | undefined;
   const rawChips = (raw.chips ?? raw.parsed_chips ?? parsed?.chip_objs ?? []) as Array<
-    string | { id?: string; kind?: string; label?: string; text?: string; negated?: boolean }
+    string | { id?: string; kind?: string; label?: string; text?: string; negated?: boolean; alternatives?: string[] }
   >;
   const chips = rawChips.map((c, idx) =>
     typeof c === 'string'
@@ -1566,11 +1568,15 @@ export async function runSmartSearch(q: string, dropChips: string[] = []): Promi
           kind: c.kind || 'kw',
           label: c.label || c.text || c.id || '',
           negated: Boolean(c.negated),
+          alternatives: c.alternatives?.filter((v) => typeof v === 'string'),
         },
   );
   return {
     ok: Boolean(raw.ok ?? true),
     q: String(raw.q || q),
+    total: Number(raw.total ?? movies.length),
+    notice: typeof raw.notice === 'string' ? raw.notice : undefined,
+    partial_count: Number(raw.partial_count || 0),
     parsed,
     chips,
     movies,

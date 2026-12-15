@@ -553,10 +553,11 @@ class AveraApiClient {
         .toList();
   }
 
-  Future<Map<String, dynamic>> smartSearch(String q, {List<String> dropChips = const []}) =>
-      getJson('/api/v1/search/smart', query: {
+  Future<Map<String, dynamic>> smartSearch(String q, {List<String> dropChips = const [], bool interpret = false}) =>
+      postJson('/api/v1/search/smart', body: {
         'q': q,
-        if (dropChips.isNotEmpty) 'drop_chips': dropChips.join(','),
+        if (dropChips.isNotEmpty) 'drop_chips': dropChips,
+        if (interpret) 'interpret': true,
       });
 
   Future<Map<String, dynamic>> getSubtitlesForItem(String canonicalKey) =>

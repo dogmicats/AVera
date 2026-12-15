@@ -252,6 +252,8 @@ class AppContext:
             settings.backups_dir,
             play_cache=self.play_cache,
         )
+        self.search_stats_tier.query_builder = self.query_builder
+        self.search_curate.query_builder = self.query_builder
         self.prefs_qr = PreferencesAndQRService(self.db, self.auth)
         self.lan_discovery = LanDiscoveryService(self.db, self.settings, self.auth)
         self.metadata_providers_cfg = MetadataProvidersConfigService(self.db)

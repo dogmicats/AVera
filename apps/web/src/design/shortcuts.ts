@@ -22,7 +22,7 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
 };
 
 export const SHORTCUT_META: Array<{ action: ShortcutAction; label: string; desc: string }> = [
-  { action: 'search', label: '全局三维智能搜索', desc: '呼出影片 / 剧照 / 剧情桥段搜索框' },
+  { action: 'search', label: '全库搜索', desc: '输入关键词，或按描述找影片和画面' },
   { action: 'quickLook', label: '悬停卡片速览', desc: '指针悬停影片卡弹出 QuickLook（←/→ 连翻）' },
   { action: 'toggleRail', label: '无干扰画布（侧栏开关）', desc: '收起或展开左侧玻璃导轨' },
   { action: 'favorite', label: '悬停快捷收藏', desc: '指针悬停影片卡直接加入/取消收藏' },

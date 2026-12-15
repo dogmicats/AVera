@@ -7,6 +7,7 @@ export interface MediaPalette {
 }
 
 export interface MediaItem {
+  match_reasons?: string[];
   local_hint?: { filename: string; folder: string; seconds: number; size: number };
   id: number;
   canonical_key?: string;
@@ -731,6 +732,7 @@ export interface FacetItem {
 }
 
 export interface SmartSearchChip {
+  alternatives?: string[];
   id: string;
   kind: string;
   label: string;
@@ -752,9 +754,13 @@ export interface SmartSearchScene {
 }
 
 export interface SmartSearchResponse {
+  total?: number;
+  notice?: string;
+  partial_count?: number;
   ok: boolean;
   q: string;
   parsed?: {
+    llm_decomposed?: boolean;
     chip_objs?: SmartSearchChip[];
     summary?: string;
   };

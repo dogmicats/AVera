@@ -37,6 +37,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
   // 3D Search state
   final _searchCtrl = TextEditingController();
   bool _searching = false;
+  int _searchSeq = 0, _searchTotal = 0;
+  bool _spoken = false, _searched = false, _anyWord = false, _aiUsed = false;
+  bool _aiAvailable = false;
+  String _searchNotice = '';
   List<Map<String, dynamic>> _parsedChips = const [];
   final Set<String> _droppedChips = <String>{};
   List<MediaItem> _searchFilms = const [];
@@ -90,6 +94,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _resetSearch();
+      _aiAvailable = false;
+      _searchCtrl.clear();
       _facetSeq++;
       _facets = const [];
       _facetLoading = false;
@@ -114,6 +121,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
     switch (_seg) {
+      case 0:
+        final scope = _loadedScopeKey;
+        final caps = await app.api.getJson('/api/v1/experience/capabilities')
+            .catchError((_) => <String, dynamic>{});
+        if (mounted && scope == _loadedScopeKey) {
+          setState(() => _aiAvailable = caps['search'] == true);
+        }
+        break;
       case 1:
         break;
       case 2:
@@ -132,29 +147,62 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
   }
 
-  Future<void> _runSmartSearch() async {
+  void _resetSearch() {
+    ++_searchSeq;
+    _searchFilms = const [];
+    _searchStills = const [];
+    _parsedChips = const [];
+    _droppedChips.clear();
+    _searchNotice = '';
+    _searchTotal = 0;
+    _searched = _searching = _anyWord = _aiUsed = false;
+  }
+
+  Future<void> _search({bool any = false, bool more = false, bool ai = false, String? drop}) async {
     final app = AveraAppScope.of(context);
     final q = _searchCtrl.text.trim();
     if (q.isEmpty) return;
-    setState(() => _searching = true);
+    final seq = ++_searchSeq;
+    final priorDrops = {..._droppedChips};
+    if (drop == null) {
+      _droppedChips.clear();
+    } else {
+      _droppedChips.add(drop);
+    }
+    setState(() {
+      _searchNotice = '';
+      _searching = true;
+    });
     try {
-      final res = await app.api.smartSearch(q, dropChips: _droppedChips.toList());
-      if (!mounted) return;
-      setState(() {
-        _parsedChips = ((res['parsed_chips'] as List?) ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .toList();
-        _searchFilms = ((res['films'] as List?) ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .map(MediaItem.fromJson)
-            .toList();
-        _searchStills = ((res['stills'] as List?) ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .toList();
-        _searching = false;
-      });
+      if (!_spoken) {
+        final page = await app.api.listCatalogItems({
+          'q': q, 'qmode': any ? 'or' : 'and', 'limit': '36',
+          'offset': more ? '${_searchFilms.length}' : '0',
+        });
+        if (!mounted || seq != _searchSeq) return;
+        _searchFilms = more ? [..._searchFilms, ...page.items] : page.items;
+        _searchTotal = page.total;
+        _anyWord = any;
+      } else {
+        final res = await app.api.smartSearch(q, dropChips: _droppedChips.toList(), interpret: ai);
+        if (!mounted || seq != _searchSeq) return;
+        List<Map<String, dynamic>> readList(String key) =>
+            ((res[key] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+        _parsedChips = readList('parsed_chips');
+        _searchFilms = readList('films').map(MediaItem.fromJson).toList();
+        _searchStills = readList('stills');
+        _searchTotal = (res['total'] as num?)?.toInt() ?? _searchFilms.length;
+        _searchNotice = res['notice']?.toString() ?? '';
+        _aiUsed = res['parsed']?['llm_decomposed'] == true;
+      }
+      _searched = true;
     } catch (_) {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && seq == _searchSeq) {
+        _droppedChips..clear()..addAll(priorDrops);
+        _searchNotice = '这次没能查完，请检查连接后再试。';
+      }
+    } finally {
+      if (mounted && seq == _searchSeq) setState(() => _searching = false);
     }
   }
 
@@ -752,7 +800,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   @override
   Widget build(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top;
-    const tabs = ['三维搜', '桥段墙', '视觉频道', '反差盲盒', '分类墙', '订阅池&雷达'];
+    const tabs = ['搜索', '桥段墙', '视觉频道', '反差盲盒', '分类墙', '订阅池&雷达'];
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -817,20 +865,33 @@ class _DiscoverPageState extends State<DiscoverPage> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
       children: [
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (final spoken in [false, true])
+            GlassCapsule(
+              label: spoken ? '按描述找' : '关键词',
+              active: _spoken == spoken,
+              onTap: () {
+                if (_spoken == spoken) return;
+                setState(() {
+                  _resetSearch();
+                  _spoken = spoken;
+                });
+              },
+            ),
+        ]),
+        const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
               child: TextField(
                 controller: _searchCtrl,
                 style: const TextStyle(fontSize: 13.5, color: AveraTokens.textPrimary),
-                onSubmitted: (_) {
-                  _droppedChips.clear();
-                  _runSmartSearch();
-                },
+                onChanged: (_) => setState(_resetSearch),
+                onSubmitted: (_) => _search(),
                 decoration: InputDecoration(
-                  hintText: '试试：2024年后 中字 暖光 未看过…',
+                  hintText: _spoken ? '想看2023 年后有中字的，不要合集' : '番号、演员、片名，空格分词',
                   hintStyle: const TextStyle(fontSize: 12.5, color: AveraTokens.textFaint),
-                  prefixIcon: const Icon(Icons.auto_awesome_rounded, size: 18, color: AveraTokens.textDim),
+                  prefixIcon: Icon(_spoken ? Icons.auto_awesome_rounded : Icons.search_rounded, size: 18, color: AveraTokens.textDim),
                   filled: true,
                   fillColor: pal.card,
                   isDense: true,
@@ -846,13 +907,25 @@ class _DiscoverPageState extends State<DiscoverPage> {
               label: '搜',
               height: 44,
               busy: _searching,
-              onTap: () {
-                _droppedChips.clear();
-                _runSmartSearch();
-              },
+              onTap: () => _search(),
             ),
           ],
         ),
+        if (_searched && !_spoken)
+          Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+            Text('${_anyWord ? "任一词符合" : "全部词符合"} · $_searchTotal 部',
+                style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+            if (RegExp(r'\s').hasMatch(_searchCtrl.text.trim()))
+              TextButton(onPressed: _searching ? null : () => _search(any: !_anyWord),
+                child: Text(_anyWord ? '改回全部符合' : '放宽为任一词符合')),
+          ]),
+        if (_searched && _spoken && _aiAvailable && !_aiUsed && _droppedChips.isEmpty)
+          Align(alignment: Alignment.centerLeft, child: TextButton(
+            onPressed: _searching ? null : () => _search(ai: true),
+            child: const Text('用 AI 细读 · 仅发送搜索词'),
+          )),
+        if (_searchNotice.isNotEmpty)
+          Text(_searchNotice, style: const TextStyle(color: AveraTokens.textDim, fontSize: 13)),
         if (_parsedChips.isNotEmpty) ...[
           const SizedBox(height: 10),
           Wrap(
@@ -866,24 +939,22 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 fontSize: 11,
                 padH: 9,
                 padV: 4,
-                onTap: () {
-                  _droppedChips.add(id);
-                  _runSmartSearch();
-                },
+                onTap: () { if (!_searching) _search(drop: id); },
               );
             }).toList(),
           ),
         ],
         const SizedBox(height: 14),
         if (_searchFilms.isEmpty && _searchStills.isEmpty)
-          const AveraEmptyState(
+          AveraEmptyState(
             icon: Icons.travel_explore_rounded,
-            title: '三维智能检索（结构化 + 剧情 + 画面）',
-            subtitle: '输入自然语言条件，支持点击移除任意解析条件胶囊，并可直接空降命中的剧情章节。',
+            title: _searching ? '正在查找…' : _searched ? '没有同时符合的影片' : _spoken ? '说说你想看的情节或画面' : '在片库里查找',
+            subtitle: _spoken ? '先在本地识别条件，点条件可以移除。' : '输入演员和片名片段，默认需要每个词都符合。',
           )
         else ...[
           if (_searchFilms.isNotEmpty) ...[
-            SectionHead(title: '命中影片', count: '${_searchFilms.length} 部'),
+            SectionHead(title: _aiUsed ? 'AI 细读' : '命中影片', count: _spoken && _searchTotal > _searchFilms.length
+                ? '前 ${_searchFilms.length} / $_searchTotal 部' : '${_searchFilms.length} 部'),
             const SizedBox(height: 8),
             GridView.builder(
               shrinkWrap: true,
@@ -912,6 +983,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
               },
             ),
           ],
+          if (!_spoken && _searchFilms.length < _searchTotal)
+            TextButton(onPressed: _searching ? null : () => _search(more: true, any: _anyWord),
+                child: const Text('加载更多')),
           if (_searchStills.isNotEmpty) ...[
             const SizedBox(height: 18),
             SectionHead(title: '命中剧照瀑布流', count: '${_searchStills.length} 张'),

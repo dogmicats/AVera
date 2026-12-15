@@ -24,7 +24,8 @@ from server.ai.radar_sources import LABELS, anime_releases, catalogue_releases, 
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.db.text_norm import norm_query, rel_score
+from server.db.text_norm import norm_query
+from server.ai.retrieval import Retrieval
 from server.ingest.pool import apply_radar_choice, radar_paused
 from server.ingest.inventory import (inventory_scope, library_aliases, owned_condition, remote_key,
                                      scene_key, scene_signature, source_condition)
@@ -32,8 +33,6 @@ from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 from server.scraper.rule_packs import RulePackManager
 
-_YEAR_AFTER_RE = re.compile(r"(20\d{2})\s*年?(?:以后|之后|后|\+)")
-_YEAR_EXACT_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _COMPILATION_TITLE_RE = re.compile(
     r"(BEST|ベスト|総集編|合集|精选|精選|COMPLETE|コンプリート|8時間|12時間|4時間|240分|480分|大全集|豪華版|BOX|"
     r"\bcompilation\b|\bbest\s+of\b|\bmega\s*pack\b|\bbehind\s+the\s+scenes\b|\bbts\b|\btrailer\b|\bpreview\b|"
@@ -169,6 +168,8 @@ class SearchAndCurateService:
     ) -> None:
         self.db = db
         self._daily_cache = TTLCache(300, 64)
+        self._retrieval = Retrieval(db)
+        self.query_builder = None
         self.palettes = palettes
         self.vision = vision
         self.rules = rules
@@ -211,325 +212,23 @@ class SearchAndCurateService:
     # 1. 3D Hybrid Smart Search (Structured + Plot/FTS5 + Visual RRF)
     # ------------------------------------------------------------------
 
-    def parse_natural_query(self, raw_query: str, *, drop_chips: list[str] | None = None) -> dict[str, Any]:
-        q = (raw_query or "").strip()
-        dropped = {str(c).strip().lower() for c in (drop_chips or []) if str(c).strip()}
-        parsed: dict[str, Any] = {
-            "raw": q,
-            "min_year": None,
-            "unwatched": False,
-            "required_marks": [],
-            "mood": "",
-            "keywords": [],
-            "parsed_chips": [],
-            "dropped_chips": sorted(dropped),
-        }
-        if not q:
-            return parsed
-
-        def _is_dropped(chip_id: str, kind: str, label: str, val: str = "") -> bool:
-            cands = {chip_id.lower(), kind.lower(), label.lower()}
-            if val:
-                cands.add(f"{kind}:{val}".lower())
-                cands.add(val.lower())
-            return bool(cands & dropped)
-
-        m_after = _YEAR_AFTER_RE.search(q)
-        if m_after:
-            yr = int(m_after.group(1))
-            cid = f"min_year:{yr}"
-            lbl = f"{yr}年后"
-            if not _is_dropped(cid, "min_year", lbl, str(yr)):
-                parsed["min_year"] = yr
-                parsed["parsed_chips"].append({"id": cid, "kind": "min_year", "label": lbl, "value": yr})
-            q = _YEAR_AFTER_RE.sub(" ", q)
-        else:
-            m_yr = _YEAR_EXACT_RE.search(q)
-            if m_yr:
-                yr = int(m_yr.group(1))
-                cid = f"min_year:{yr}"
-                lbl = f"{yr}年+"
-                if not _is_dropped(cid, "min_year", lbl, str(yr)):
-                    parsed["min_year"] = yr
-                    parsed["parsed_chips"].append({"id": cid, "kind": "min_year", "label": lbl, "value": yr})
-
-        if any(k in q for k in ("未看过", "没看过", "未看", "unwatched")):
-            cid = "unwatched"
-            if not _is_dropped(cid, "unwatched", "未看过"):
-                parsed["unwatched"] = True
-                parsed["parsed_chips"].append({"id": cid, "kind": "unwatched", "label": "未看过", "value": True})
-            for k in ("未看过", "没看过", "未看", "unwatched"):
-                q = q.replace(k, " ")
-
-        for mark, triggers in (
-            ("中字", ("中字", "字幕", "中文")),
-            ("破解", ("破解", "无码破解")),
-            ("无码", ("无码", "無碼")),
-            ("4K", ("4K", "4k")),
-        ):
-            if any(t in q for t in triggers):
-                cid = f"mark:{mark}"
-                if not _is_dropped(cid, "mark", mark, mark):
-                    parsed["required_marks"].append(mark)
-                    parsed["parsed_chips"].append({"id": cid, "kind": "mark", "label": mark, "value": mark})
-                for t in triggers:
-                    q = q.replace(t, " ")
-
-        for mood, triggers in (
-            ("warm", ("暖光", "暖黄", "暖色调", "温馨")),
-            ("cool", ("冷光", "冷色调", "清冷")),
-            ("neon", ("霓虹", "夜景", "暗夜")),
-        ):
-            if any(t in q for t in triggers):
-                cid = f"mood:{mood}"
-                if not _is_dropped(cid, "mood", triggers[0], mood):
-                    parsed["mood"] = mood
-                    parsed["parsed_chips"].append({"id": cid, "kind": "mood", "label": triggers[0], "value": mood})
-
-        tokens = [t.strip() for t in re.split(r"[\s,，、/]+", q) if len(t.strip()) >= 1]
-        kws: list[str] = []
-        for t in tokens:
-            if t.isdigit():
-                continue
-            cid = f"kw:{t}"
-            if _is_dropped(cid, "keyword", t, t):
-                continue
-            kws.append(t)
-            parsed["parsed_chips"].append({"id": cid, "kind": "keyword", "label": t, "value": t})
-        parsed["keywords"] = kws
-        return parsed
+    def parse_natural_query(self, raw_query: str, *, drop_chips: list[str] | None = None,
+                            user_id: int = 1, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
+        _, idx, _, _ = self._retrieval.scope(self.query_builder, user_id, allowed_library_keys)
+        return self._retrieval.planner.plan(raw_query, idx, user_id, drop_chips)[0]
 
     def search_3d(
-        self,
-        raw_query: str,
-        *,
-        limit: int = 30,
-        user_id: int = 1,
-        drop_chips: list[str] | None = None,
-        allowed_library_keys: set[str] | None = None,
+        self, raw_query: str, *, limit: int = 30, user_id: int = 1,
+        drop_chips: list[str] | None = None, allowed_library_keys: set[str] | None = None, llm=None,
     ) -> dict[str, Any]:
-        """3D Hybrid Recall (Structured Filters ∩ RRF(Metadata/Plot + Visual Channel))."""
-        qspec = self.parse_natural_query(raw_query, drop_chips=drop_chips)
-        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
-            return {
-                "ok": True,
-                "query": qspec,
-                "parsed_chips": qspec.get("parsed_chips", []),
-                "films": [],
-                "stills": [],
-                "total": 0,
-            }
-
-        with self.db.user_db() as uconn:
-            watched_cks = {
-                r["canonical_key"]
-                for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ?", (user_id,)).fetchall()
-            }
-            pal_map = {
-                r["canonical_key"]: r["dominant"]
-                for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()
-            }
-            chap_map: dict[str, dict[str, Any]] = {}
-            for r in uconn.execute("SELECT canonical_key, summary, chapters_json FROM media_chapters WHERE status='ok'").fetchall():
-                chap_map[r["canonical_key"]] = {
-                    "summary": r["summary"] or "",
-                    "chapters": json.loads(r["chapters_json"] or "[]"),
-                }
-
-        # Visual channel recall scores (computed first so visual-only hits join 10k-catalog candidate pool)
-        vis_res = self.vision.query_visual_channel(raw_query, limit=60) if raw_query.strip() else {"items": []}
-        vis_rank = {it["canonical_key"]: idx + 1 for idx, it in enumerate(vis_res["items"])}
-
-        # Build 10k-catalog-safe candidate set via catalog_fts + direct key/chapter/visual hits (ZERO hardcoded LIMIT 400!)
-        with self.db.catalog_db() as cconn:
-            cand_ids: set[int] = set()
-            if qspec["keywords"]:
-                for kw in qspec["keywords"]:
-                    safe_kw = re.sub(r'["\'*():^]', " ", kw).strip()
-                    if safe_kw:
-                        try:
-                            for fr in cconn.execute(
-                                "SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT 500",
-                                (f'"{safe_kw}"',),
-                            ).fetchall():
-                                cand_ids.add(int(fr[0]))
-                        except Exception:
-                            pass
-                        like_pat = f"%{safe_kw}%"
-                        for lr in cconn.execute(
-                            "SELECT id FROM catalog_items WHERE canonical_key LIKE ? OR number LIKE ? "
-                            "OR title LIKE ? OR actors_json LIKE ? OR tags_json LIKE ? LIMIT 500",
-                            (like_pat, like_pat, like_pat, like_pat, like_pat),
-                        ).fetchall():
-                            cand_ids.add(int(lr["id"]))
-                extra_cks = set(vis_rank.keys())
-                for ck, ch_info in chap_map.items():
-                    ch_blob = f"{ch_info.get('summary', '')} " + " ".join(
-                        f"{c.get('title', '')} {c.get('detail', '')} {c.get('quote_text', '')}"
-                        for c in (ch_info.get("chapters") or [])
-                    )
-                    if any(rel_score(ch_blob, norm_query(kw)) is not None for kw in qspec["keywords"]):
-                        extra_cks.add(ck)
-                if extra_cks:
-                    ck_list = list(extra_cks)
-                    for i in range(0, len(ck_list), 500):
-                        chunk = ck_list[i : i + 500]
-                        ph = ",".join("?" for _ in chunk)
-                        for r in cconn.execute(f"SELECT id FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)).fetchall():
-                            cand_ids.add(int(r["id"]))
-
-                items = []
-                id_list = sorted(cand_ids)
-                for i in range(0, len(id_list), 500):
-                    chunk = id_list[i : i + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    items.extend(
-                        dict(r)
-                        for r in cconn.execute(
-                            f"SELECT id, canonical_key, number, title, original_title, plot, actors_json, tags_json, "
-                            f"studio, series, release_date, scores_json, poster_path, extrafanart_json "
-                            f"FROM catalog_items WHERE id IN ({ph}) ORDER BY updated_at DESC",
-                            tuple(chunk),
-                        ).fetchall()
-                    )
-            else:
-                where_sql = []
-                params: list[Any] = []
-                if qspec["min_year"]:
-                    where_sql.append("substr(release_date, 1, 4) >= ?")
-                    params.append(str(qspec["min_year"]))
-                w_clause = f"WHERE {' AND '.join(where_sql)}" if where_sql else ""
-                items = [
-                    dict(r)
-                    for r in cconn.execute(
-                        f"SELECT id, canonical_key, number, title, original_title, plot, actors_json, tags_json, "
-                        f"studio, series, release_date, scores_json, poster_path, extrafanart_json "
-                        f"FROM catalog_items {w_clause} ORDER BY updated_at DESC",
-                        tuple(params),
-                    ).fetchall()
-                ]
-
-            vtags_by_item: dict[int, tuple[list[str], bool]] = {}
-            libs_by_item: dict[int, set[str]] = {}
-            if items:
-                id_list = [int(x["id"]) for x in items]
-                for i in range(0, len(id_list), 500):
-                    chunk = id_list[i : i + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    for s in cconn.execute(
-                        f"SELECT item_id, library_key, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
-                        tuple(chunk),
-                    ).fetchall():
-                        iid = int(s["item_id"])
-                        libs_by_item.setdefault(iid, set()).add(str(s["library_key"] or ""))
-                        prev_tags, prev_sub = vtags_by_item.get(iid, ([], False))
-                        prev_tags.extend(json.loads(s["version_tags_json"] or "[]"))
-                        vtags_by_item[iid] = (prev_tags, prev_sub or bool(s["has_external_sub"]))
-
-        # Structured filter + text/plot scoring
-        private_hidden_ids = (
-            self.smart_groups.get_hidden_item_ids(scope="catalog")
-            if getattr(self, "smart_groups", None) is not None
-            else set()
+        if len(raw_query or "") > 480:
+            return {"ok": True, "q": raw_query, "query": {}, "parsed_chips": [], "movies": [],
+                    "films": [], "stills": [], "scenes": [], "total": 0,
+                    "notice": "这段描述太长了。请保留 480 字以内的关键条件。"}
+        return self._retrieval.run(
+            self, raw_query, limit=limit, user_id=user_id, drops=drop_chips, allowed=allowed_library_keys,
+            llm=llm, vision=self.vision if llm is not None else None,
         )
-        text_scored: list[tuple[float, dict[str, Any], dict[str, Any] | None]] = []
-        for it in items:
-            ck = it["canonical_key"]
-            iid = int(it["id"])
-            if iid in private_hidden_ids:
-                continue
-            if allowed_library_keys is not None and not (libs_by_item.get(iid, set()) & allowed_library_keys):
-                continue
-            if qspec["unwatched"] and ck in watched_cks:
-                continue
-            rel = str(it["release_date"] or "")
-            if qspec["min_year"] and len(rel) >= 4 and rel[:4].isdigit() and int(rel[:4]) < qspec["min_year"]:
-                continue
-
-            vtags, has_sub = vtags_by_item.get(iid, ([], False))
-            marks = compute_marks(vtags, has_external_sub=has_sub)
-            if any(rm not in marks for rm in qspec["required_marks"]):
-                continue
-
-            mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
-            if qspec["mood"] and mood and mood != qspec["mood"]:
-                continue
-
-            actors = json.loads(it["actors_json"] or "[]")
-            tags = json.loads(it["tags_json"] or "[]")
-            ch_info = chap_map.get(ck) or {}
-            hay_text = f"{ck} {it['number']} {it['title']} {it['original_title']} {it['plot']} {' '.join(actors)} {' '.join(tags)} {ch_info.get('summary', '')}"
-
-            t_score = 0.0
-            matched_chapter = None
-            for kw in qspec["keywords"]:
-                qn = norm_query(kw)
-                rs = rel_score(hay_text, qn)
-                if rs is not None:
-                    t_score += max(1.0, 5.0 - rs)
-                # Check chapter-level hit for direct jump timestamp!
-                for ch in ch_info.get("chapters") or []:
-                    ch_hay = f"{ch.get('title', '')} {ch.get('detail', '')} {ch.get('quote_text', '')}"
-                    if rel_score(ch_hay, qn) is not None:
-                        t_score += 3.0
-                        if matched_chapter is None:
-                            matched_chapter = {
-                                "idx": ch.get("idx"),
-                                "title": ch.get("title"),
-                                "jump_ms": ch.get("quote_ms") or ch.get("start_ms") or 0,
-                                "quote_text": ch.get("quote_text") or "",
-                            }
-
-            if not qspec["keywords"] or t_score > 0 or ck in vis_rank:
-                text_scored.append((t_score, {**it, "marks": marks, "actors": actors, "tags": tags, "mood": mood}, matched_chapter))
-
-        text_scored.sort(key=lambda x: -x[0])
-        text_rank = {x[1]["canonical_key"]: idx + 1 for idx, x in enumerate(text_scored)}
-
-        # Reciprocal Rank Fusion (RRF, k=60)
-        fused: list[tuple[float, dict[str, Any], dict[str, Any] | None]] = []
-        for t_sc, it, m_ch in text_scored:
-            ck = it["canonical_key"]
-            rrf = (1.0 / (60 + text_rank[ck])) + (1.0 / (60 + vis_rank[ck]) if ck in vis_rank else 0.0)
-            if t_sc > 0:
-                rrf += 0.01 * min(t_sc, 10.0)
-            fused.append((rrf, it, m_ch))
-        fused.sort(key=lambda x: -x[0])
-
-        films_out = []
-        stills_out = []
-        for rrf, it, m_ch in fused[:limit]:
-            stills = json.loads(it.get("extrafanart_json") or "[]")
-            films_out.append({
-                "id": int(it["id"]),
-                "canonical_key": it["canonical_key"],
-                "number": it["number"],
-                "title": it["title"],
-                "actors": it["actors"][:3],
-                "tags": it["tags"][:6],
-                "marks": it["marks"],
-                "release_date": it["release_date"],
-                "mood": it["mood"] or "rose",
-                "matched_chapter": m_ch,
-                "rrf_score": round(rrf, 4),
-            })
-            if stills:
-                stills_out.append({
-                    "canonical_key": it["canonical_key"],
-                    "title": it["title"],
-                    "url": self._pub_url(stills[0]),
-                    "rrf_score": round(rrf, 4),
-                })
-
-        return {
-            "ok": True,
-            "query": qspec,
-            "parsed_chips": qspec.get("parsed_chips", []),
-            "films": films_out,
-            "stills": stills_out[:limit],
-            "total": len(fused),
-            "strict_hits": sum(1 for score, _, _ in text_scored if score > 0 or not qspec["keywords"]),
-        }
 
     smart_search = search_3d
 

@@ -340,7 +340,7 @@ export const AdvancedFilterPage: React.FC = () => {
             </PrimaryCta>
           )}
           <GlassCapsule size="sm" onClick={() => setSearchOpen(true)}>
-            <Search className="size-3.5 text-[var(--ink)]" /> 自然语言搜
+            <Search className="size-3.5 text-[var(--ink)]" /> 全库搜索
           </GlassCapsule>
           {active && (
             <GlassCapsule size="sm" onClick={() => replaceFilters()}>

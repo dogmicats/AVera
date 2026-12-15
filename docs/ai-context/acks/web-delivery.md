@@ -479,3 +479,29 @@
 ### 05R4-N · 2026-12-15 19:19:59 · 交织叙事、正文衔接与可回读的两份稿件
 
 视觉小说各写法共用连贯长篇和保稿路径，交织叙事、同幕对读、可选规划模型已在 NAS 生效并留存可退版本。指定历史稿 10 章对应，原三份未动。隔离接收端验证分工，真实小模型仍会输出缺字段的大纲，未用真实用户素材重写，未认定文笔达标。用户授权 Codex 暂代前端，Neon 待复核。
+
+### 05R4-B · 追加普通搜索（开发整合）
+
+- 用户要求能用演员＋片名精确找片，不自动调用 AI。范围包括联想、提交、明确开启 AI、可见库及多端一致性，进一步核对确认命中的是演员与系列名，不需要推测译名。普通模式提供逐词匹配依据，不做译名补查。保留手动拓宽及原有高级搜索。Codex 按授权暂代前端。
+
+- `server/domains/query_builder.py`、`server/domains/search_stats_tier.py`、`server/domains/keyword.py`。
+- `server/context.py`。
+- `apps/web/src/components/overlays/GlobalOverlays.tsx`、`apps/web/src/components/layout/AppShell.tsx`、`apps/web/src/pages/AdvancedFilterPage.tsx`、`apps/web/src/design/shortcuts.ts`、`apps/web/src/api/client.ts`、`apps/web/src/types/amane.ts`、`apps/web/src/pages/LibraryPage.tsx`。
+- `apps/harmony/entry/src/main/ets/pages/SearchPage.ets`、`apps/harmony/entry/src/main/ets/pages/search/SearchTypes.ets`。
+- `apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/pages/library_page.dart`、`apps/mobile/lib/core/models.dart`、`apps/mobile/lib/core/api_client.dart`。
+- `tests/test_keyword_search.py`。
+
+### 05R4-B · 追加旧版检索对照、按描述找和 MCP 工作台
+
+- 用户反馈自然语言慢、不理解描述及 MCP 混乱。核查 self-3.0.1.0 实际解析、否定、多实体、依据与排除分支。普通搜索、旧接口不新增外发，模型只在明确点击时处理本次输入。MCP 的开关、权限、设备和已有配置不变。
+
+- `server/ai/search_and_curate.py`、`server/ai/natural_query.py`、`server/ai/intent.py`、`server/ai/retrieval.py`、`server/ai/llm_core.py`。
+- `server/domains/library_traits.py`。
+- `server/api/v1/m3_router.py`。
+- `server/compat/m35_compat.py`。
+- `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`。
+- `tests/test_spoken_search.py`。
+
+### 05R4-S · 2026-12-15 20:04:34 · 普通搜索、按描述找与三端选择
+
+搜索已在 8780 交付并留存 05R4-S。当前近邻任务为小说单章换视角，MCP 工作台与待审池放在 B 一并交付。Codex 暂代前端，高额度 Neon 待复核。

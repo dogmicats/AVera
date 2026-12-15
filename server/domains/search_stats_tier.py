@@ -21,7 +21,8 @@ from server.config import FINISH_RATIO, VERSION
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.discovery import stable_facet_id
-from server.domains.query_builder import _best_score_of
+from server.domains.query_builder import UnifiedQueryBuilder, _best_score_of
+from server.domains.keyword import words
 
 STATS_VERSION = 2
 STATS_KEEP_DAYS = 730
@@ -139,6 +140,7 @@ class SearchStatsTierService:
         self._pinyin_map: dict[str, tuple[str, str]] = {}
         self._builtin_aliases: list[tuple[str, str, str]] = []
         self.image_url_fn: Callable[[str], str] | None = None
+        self.query_builder: UnifiedQueryBuilder | None = None
         self._suggest_sig: tuple[Any, ...] | None = None
         self._suggest_cache: dict[str, Any] | None = None
         self._load_dictionaries()
@@ -152,10 +154,7 @@ class SearchStatsTierService:
     def _suggest_snapshot(self) -> dict[str, Any]:
         """P2-1: Version-stamped lightweight suggest index avoiding repeated full-table SQL scans."""
         with self.db.catalog_db() as cconn:
-            s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
-            s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
-            s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM catalog_sources").fetchone()
-            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), str(s2[1]), int(s3[0]), int(s3[1]))
+            sig = self.db.version("catalog_items", "catalog_sources", "actors", "item_actors")
             if self._suggest_sig == sig and self._suggest_cache is not None:
                 return self._suggest_cache
 
@@ -172,7 +171,7 @@ class SearchStatsTierService:
                 "director": Counter(),
             }
             for r in cconn.execute(
-                "SELECT id, canonical_key, number, title, release_date, poster_path, "
+                "SELECT id, canonical_key, number, title, original_title, release_date, poster_path, "
                 "actors_json, tags_json, series, studio, director "
                 "FROM catalog_items ORDER BY release_date DESC, id DESC"
             ).fetchall():
@@ -194,7 +193,7 @@ class SearchStatsTierService:
                     "number": str(r["number"] or r["canonical_key"]),
                     "num_c": num_u.replace("-", ""),
                     "title": str(r["title"] or ""),
-                    "title_l": norm_query(str(r["title"] or "")).lower(),
+                    "title_l": norm_query(f"{r['title'] or ''} {r['original_title'] or ''}"),
                     "actors": acts,
                     "tags": tags,
                     "series": str(r["series"] or "").strip(),
@@ -415,7 +414,23 @@ class SearchStatsTierService:
                     if v:
                         counts_by_kind[col][v] += 1
 
-        if "film" in kinds:
+        # The preview and Enter share an intersection and visibility scope.
+        # Never cap the pool for one actor before checking the second word.
+        if "film" in kinds and self.query_builder and (len(words(raw)) > 1 or
+                                                      re.search(r"[a-zA-Z][-_]\d", raw)):
+            from server.domains.query_builder import BadFilterError
+            try:
+                page = self.query_builder.query_items(
+                    {"q": raw, "limit": 14 if kinds == ["film"] else 10}, user_id=user_id,
+                    allowed_library_keys=allowed_library_keys, sign_fn=sign_fn,
+                )
+            except BadFilterError:
+                page = {"items": [], "total": 0}
+            totals["film"] = page["total"]
+            for f in page["items"]:
+                items_out.append({k: f.get(k) for k in ("id", "canonical_key", "number", "title", "release", "poster")}
+                                 | {"type": "film", "tier": 1, "match_reasons": f.get("match_reasons", [])})
+        elif "film" in kinds:
             film_lim = 14 if kinds == ["film"] else 10
             seen_ids: set[int] = set()
             film_hits: list[dict[str, Any]] = []

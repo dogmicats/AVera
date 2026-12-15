@@ -2484,6 +2484,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             })
         return {"ok": True, "enabled": True, "items": items}
 
+    @router.post("/search/smart")
+    def compat_spoken_search(
+        body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        interpret = body.get("interpret") is True
+        if interpret:
+            assert_can_use_ai(ctx, principal)
+        drop = body.get("drop_chips", [])
+        dropped = drop.split(",") if isinstance(drop, str) else drop if isinstance(drop, list) else []
+        try:
+            limit = max(1, min(60, int(body.get("limit") or 30)))
+        except (ValueError, TypeError, OverflowError):
+            raise HTTPException(status_code=400, detail="请使用有效的结果数量。")
+        return ctx.search_curate.search_3d(
+            str(body.get("q") or ""), limit=limit, drop_chips=[str(d) for d in dropped],
+            user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            llm=ctx.llm if interpret else None,
+        )
+
     @router.get("/search/smart")
     def compat_ai_smart_search(
         q: str = Query(..., min_length=1),

@@ -625,12 +625,16 @@ def build_m3_router() -> APIRouter:
         return res
 
     @router.post("/search/smart")
-    async def search_smart_post(
-        request: Request,
+    def search_smart_post(
+        body: dict[str, Any],
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        body = await request.json()
+        # Def endpoint runs off the event loop. Only this explicit opt-in may
+        # contact the configured model, and only with the supplied words.
+        interpret = body.get("interpret") is True
+        if interpret:
+            assert_can_use_ai(ctx, principal)
         raw_drop = body.get("drop_chips")
         if isinstance(raw_drop, str):
             dropped = [x.strip() for x in raw_drop.split(",") if x.strip()]
@@ -639,9 +643,12 @@ def build_m3_router() -> APIRouter:
         else:
             dropped = []
         q_str = str(body.get("q") or "")
+        try:
+            limit = max(1, min(100, int(body.get("limit") or 30)))
+        except (ValueError, TypeError, OverflowError):
+            raise HTTPException(status_code=400, detail="请使用有效的结果数量。")
         res = ctx.search_curate.search_3d(
-            q_str,
-            limit=max(1, min(100, int(body.get("limit") or 30))),
+            q_str, limit=limit, llm=ctx.llm if interpret else None,
             user_id=principal.user_id,
             drop_chips=dropped,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
