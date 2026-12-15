@@ -30,6 +30,7 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.discovery import ConcurrentMemoryEdit, decode_base64_image
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.streaming import CloudBlockCache
+from server.domains.source_parts import order_parts, part_fields
 from server.providers.base import source_filename
 from server.providers.fs_probe import PathState, probe_path
 
@@ -1082,7 +1083,7 @@ class MediaExperienceDomainService:
             return sources
         placeholders = ",".join("?" for _ in cks)
         with self.db.catalog_db() as catalog:
-            visible_counts: dict[str, int] = {}
+            visible = {key: [] for key in sources}
             for row in catalog.execute(
                 "SELECT ci.canonical_key, cs.id, cs.file_path, cs.library_key, cs.version_tags_json FROM catalog_sources cs "
                 "JOIN catalog_items ci ON ci.id = cs.item_id "
@@ -1094,14 +1095,20 @@ class MediaExperienceDomainService:
                     # Distinguish an inaccessible version from a missing legacy one.
                     versions[f"f{sid}"] = {"hidden": True}
                     continue
-                ck = row["canonical_key"]
-                visible_counts[ck] = visible_counts.get(ck, 0) + 1
+                visible[row["canonical_key"]].append(row)
+        for ck, rows in visible.items():
+            versions = sources[ck]
+            parts = part_fields(rows)
+            for idx, row in enumerate(rows, 1):
+                sid = int(row["id"])
                 try:
                     tags = json.loads(row["version_tags_json"] or "[]")
                 except ValueError:
                     tags = []
                 tags = [str(tag) for tag in tags if tag] if isinstance(tags, list) else []
-                label = f"版本 {visible_counts[ck]}" + (f" · {'/'.join(tags[:2])}" if tags else "")
+                label = parts.get(sid, {}).get("source_title", f"版本 {idx}")
+                if tags:
+                    label += " · " + "/".join(tags[:2])
                 versions[f"f{sid}"] = {
                     "source_id": sid, "label": label, "file_name": source_filename(row["file_path"]),
                 }
@@ -1765,9 +1772,9 @@ class MediaExperienceDomainService:
             ).fetchall()
 
         out: list[dict[str, Any]] = []
-        for s in srcs:
-            if allowed_library_keys is not None and str(s["library_key"] or "") not in allowed_library_keys:
-                continue
+        visible = [s for s in srcs if allowed_library_keys is None or str(s["library_key"] or "") in allowed_library_keys]
+        parts = part_fields(visible)
+        for s in visible:
             sid = int(s["id"])
             fp = str(s["file_path"] or "")
             name = source_filename(fp) or f"source-{sid}"
@@ -1778,6 +1785,7 @@ class MediaExperienceDomainService:
             out.append({
                 "key": f"f{sid}",
                 "file_id": sid,
+                **parts.get(sid, {}),
                 "name": name,
                 "size": int(s["file_size"] or 0),
                 "duration": round(float(s["duration_sec"] or 0), 1),
@@ -1792,7 +1800,9 @@ class MediaExperienceDomainService:
                 "remux_url": urls.get("play_remux", ""),
             })
         out.sort(key=lambda x: (0 if x["available"] else 1, -x["size"]))
-        return {"items": out, "source": source_label, "metadata_id": iid, "canonical_key": canonical_key}
+        order_parts(out, online="available")
+        return {"items": out, "source": source_label, "metadata_id": iid,
+                "canonical_key": canonical_key, "parts_resolved": True}
 
     def get_stream_choice(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:

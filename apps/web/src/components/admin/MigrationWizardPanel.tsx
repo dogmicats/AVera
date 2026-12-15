@@ -33,6 +33,7 @@ import {
   type MigrationResult,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
+import { classifyCreateReceipt, resolveLocalAddPolicy, SourceLocation, type StorageLocationMode } from './SourceLocation';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import {
@@ -168,7 +169,11 @@ type MigrationPersona =
 
 export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ onGoLibrary }) => {
   const qc = useQueryClient();
-  const { capabilities, pushToast } = useApp();
+  const appState = useApp();
+  const { capabilities, pushToast } = appState;
+  const { authUser, transportCfg } = appState;
+  const accountKey = JSON.stringify([transportCfg.mode, transportCfg.serverBase, authUser?.id ?? authUser?.user_id, authUser?.username]);
+  const prevAccountKeyRef = useRef(accountKey);
   const serverEnv = getServerEnvironment(capabilities);
   const [persona, setPersona] = useState<MigrationPersona>('amane_harmony');
 
@@ -206,12 +211,37 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
 
   // --- 本地目录 / NFO (MDCx / JavSP / Kodi) ---
   const [nfoProvider, setNfoProvider] = useState<'local' | 'strm'>('local');
+  const [nfoLocationMode, setNfoLocationMode] = useState<StorageLocationMode>('auto');
   const [nfoStrmOnLocalSsd, setNfoStrmOnLocalSsd] = useState(false);
   const [nfoName, setNfoName] = useState('');
   const [nfoPath, setNfoPath] = useState('');
   const [nfoBrowseOpen, setNfoBrowseOpen] = useState(false);
   const [nfoPathError, setNfoPathError] = useState('');
   const [nfoBusy, setNfoBusy] = useState(false);
+  const nfoSubmitLockRef = useRef(false);
+
+  const resetNfoChoiceState = () => {
+    setNfoLocationMode('auto');
+    setNfoStrmOnLocalSsd(false);
+    setNfoBrowseOpen(false);
+    setNfoPathError('');
+  };
+
+  const selectPersona = (next: MigrationPersona) => {
+    if (next !== persona) {
+      resetNfoChoiceState();
+    }
+    setPersona(next);
+  };
+
+  useEffect(() => {
+    if (prevAccountKeyRef.current === accountKey) return;
+    prevAccountKeyRef.current = accountKey;
+    setNfoProvider('local');
+    setNfoName('');
+    setNfoPath('');
+    resetNfoChoiceState();
+  }, [accountKey]);
 
   // --- Jvedio .sqlite 上传预检导入 ---
   const jvInputRef = useRef<HTMLInputElement | null>(null);
@@ -359,6 +389,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   };
 
   const handleNfoConnect = async () => {
+    if (nfoSubmitLockRef.current) return;
     const check = validateLocalDirPath(nfoPath, serverEnv);
     if (!check.ok) {
       const msg = check.error || '请填写正确的文件夹路径';
@@ -369,58 +400,70 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     setNfoPathError('');
     const cleanPath = check.path;
     const attachWord = serverEnv === 'docker' ? '只读挂载' : '只读接入';
+    nfoSubmitLockRef.current = true;
     setNfoBusy(true);
     try {
       const cleanName = nfoName.trim() || cleanPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '本地片库';
       const libKey = `nfo_${Date.now().toString(36)}`;
-      const isStrmLocalSsd = nfoProvider === 'strm' && nfoStrmOnLocalSsd;
-      const isCloudMount = nfoProvider === 'strm' && !isStrmLocalSsd;
-      const isLocalAutoScan = nfoProvider === 'local' || isStrmLocalSsd;
-      const basePayload = {
+      const isStrmProvider = nfoProvider === 'strm';
+      const isStrmLocalSsd = isStrmProvider && nfoStrmOnLocalSsd;
+      const isExclusiveCloudStrm = isStrmProvider && !isStrmLocalSsd;
+      const policy = isStrmProvider
+        ? { is_cloud_mount: isExclusiveCloudStrm, initial_scan: isStrmLocalSsd }
+        : resolveLocalAddPolicy(nfoLocationMode);
+      const created = await createV1Library({
         library_key: libKey,
         name: cleanName,
         provider: nfoProvider,
         root_path: cleanPath,
         read_only: true,
-        is_cloud_mount: isCloudMount,
+        ...policy,
         ...(isStrmLocalSsd ? { config: { local_placeholders: true } } : {}),
-      };
-      const created = await createV1Library(
-        isLocalAutoScan ? { ...basePayload, initial_scan: true } : basePayload,
-      );
+      });
+      if (prevAccountKeyRef.current !== accountKey) return;
       setNfoName('');
       setNfoPath('');
-      setNfoBrowseOpen(false);
-      setNfoStrmOnLocalSsd(false);
+      resetNfoChoiceState();
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
+      void qc.invalidateQueries({ queryKey: ['browse'] });
 
-      if (isLocalAutoScan) {
-        if (created?.initial_scan_started === true) {
-          pushToast(
-            isStrmLocalSsd
-              ? `已${attachWord}本地 .strm 目录「${cleanName}」，后台已开始渐进扫描，翻看片库不会连接远端正片`
-              : `已${attachWord}「${cleanName}」，后台已开始读取 .nfo 与封面，现在即可去片库查看`,
-            'accent',
-          );
-        } else {
-          pushToast(`已${attachWord}「${cleanName}」，本次未自动启动扫描，可前往「管理片源」手动扫描`, 'info');
+      if (isExclusiveCloudStrm) {
+        try {
+          const scanRes = await scanV1Library(libKey);
+          const feedback = evaluateManualScanResult(scanRes, {
+            createdPrefix: `已${attachWord}「${cleanName}」`,
+            actionWord: '扫描',
+          });
+          pushToast(feedback.message, feedback.tone);
+        } catch {
+          pushToast(`已${attachWord}「${cleanName}」，但本次扫描未能完成，请前往「管理片源」手动重新扫描`, 'danger');
         }
         return;
       }
 
-      try {
-        const scanRes = await scanV1Library(libKey);
-        const feedback = evaluateManualScanResult(scanRes, {
-          createdPrefix: `已${attachWord}「${cleanName}」`,
-          actionWord: '扫描',
-        });
-        pushToast(feedback.message, feedback.tone);
-      } catch {
-        pushToast(`已${attachWord}「${cleanName}」，但本次扫描未能完成，请前往「管理片源」手动重新扫描`, 'danger');
+      const outcome = classifyCreateReceipt(created, policy.is_cloud_mount);
+      if (outcome === 'discovering') {
+        pushToast(
+          isStrmLocalSsd
+            ? `已${attachWord}本地 .strm 目录「${cleanName}」，正在后台发现影片，翻看片库不会连接远端正片`
+            : `已${attachWord}「${cleanName}」，正在后台发现影片并读取 .nfo 与封面，现在即可去片库查看`,
+          'accent',
+        );
+      } else if (outcome === 'cloud_waiting') {
+        pushToast(
+          `已按网盘映射${attachWord}「${cleanName}」，暂未扫描。到「片源」点开文件夹可修改位置或立即扫描`,
+          'info',
+        );
+      } else {
+        pushToast(
+          `已${attachWord}「${cleanName}」，暂未扫描。到「片源」点开文件夹可立即扫描`,
+          'info',
+        );
       }
     } catch (e) {
       pushToast(sanitizeUserError(e, '接入目录失败'), 'danger');
     } finally {
+      nfoSubmitLockRef.current = false;
       setNfoBusy(false);
     }
   };
@@ -522,7 +565,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             <button
               key={card.id}
               type="button"
-              onClick={() => setPersona(card.id)}
+              onClick={() => selectPersona(card.id)}
               className={[
                 'p-3.5 rounded-2xl border text-left transition-all cursor-pointer space-y-1',
                 active
@@ -925,24 +968,27 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <select
               value={nfoProvider}
+              disabled={nfoBusy}
               onChange={(e) => {
                 const next = e.target.value as 'local' | 'strm';
                 setNfoProvider(next);
+                setNfoLocationMode('auto');
                 if (next !== 'strm') setNfoStrmOnLocalSsd(false);
               }}
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0 disabled:opacity-50"
             >
               <option value="local" className="bg-[var(--card)] text-white">
                 {serverEnv === 'windows'
-                  ? '本地文件夹 / UNC 共享'
+                  ? '普通目录（本机 / 共享 / 混合 .strm）'
                   : serverEnv === 'docker'
-                    ? '本地硬盘 / 容器已挂载目录'
-                    : '本地硬盘 / NAS 目录'}
+                    ? '普通目录（容器已映射 / 混合 .strm）'
+                    : '普通目录（本地 / NAS / 混合 .strm）'}
               </option>
-              <option value="strm" className="bg-[var(--card)] text-white">网盘虚拟库（.strm）</option>
+              <option value="strm" className="bg-[var(--card)] text-white">专属 .strm 目录（纯占位文件）</option>
             </select>
             <input
               value={nfoName}
+              disabled={nfoBusy}
               onChange={(e) => setNfoName(e.target.value)}
               placeholder={
                 serverEnv === 'windows'
@@ -951,13 +997,22 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                     ? '显示名称（如：NAS 主片库）'
                     : '显示名称（如：主片库）'
               }
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0 disabled:opacity-50"
             />
             <input
               value={nfoPath}
+              disabled={nfoBusy}
               onChange={(e) => {
                 setNfoPath(e.target.value);
                 if (nfoPathError) setNfoPathError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.repeat) {
+                  e.preventDefault();
+                  if (nfoPath.trim() && !nfoBusy) {
+                    void handleNfoConnect();
+                  }
+                }
               }}
               placeholder={
                 serverEnv === 'windows'
@@ -966,7 +1021,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                     ? '容器内路径（如 /media/影片）'
                     : '文件夹路径（如 /media/影片 或 D:\\影片）'
               }
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono min-w-0"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono min-w-0 disabled:opacity-50"
             />
           </div>
           {nfoPathError ? (
@@ -983,43 +1038,61 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               env={serverEnv}
               selectLabel="选用"
               onSelect={(picked) => {
+                if (nfoBusy) return;
                 setNfoPath(picked);
                 setNfoPathError('');
                 setNfoBrowseOpen(false);
               }}
             />
           ) : null}
-          {nfoProvider === 'strm' ? (
+          {nfoProvider === 'local' ? (
+            <SourceLocation mode={nfoLocationMode} onChange={setNfoLocationMode} disabled={nfoBusy} />
+          ) : (
             <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-1.5 text-[11px] text-[var(--text-dim)] leading-relaxed">
               <label className="inline-flex items-center gap-2 text-white cursor-pointer select-none">
                 <input
                   type="checkbox"
+                  disabled={nfoBusy}
                   checked={nfoStrmOnLocalSsd}
                   onChange={(e) => setNfoStrmOnLocalSsd(e.target.checked)}
                   className="accent-[var(--accent)]"
                 />
-                <span>这些 .strm 文件放在本地硬盘上</span>
+                <span>这些 .strm 小文件放在本机或 NAS 本地硬盘上</span>
               </label>
-              <div>
+              <div className="break-words">
                 {nfoStrmOnLocalSsd
-                  ? '及时发现本地目录里的变化。翻看片库时不会连接远端正片。'
-                  : '目录也在网盘上时请保持未勾选，AVera 会减少对它的读取。'}
+                  ? '按本地硬盘接入，及时发现 .strm 变化，翻看片库不会连接远端正片。若目录同时有实体视频与 .strm，也可直接选上方「普通目录」。'
+                  : '默认按网盘映射保护，不自动高频扫描；若确认 .strm 小文件实际存在本地硬盘再勾选。'}
               </div>
             </div>
-          ) : null}
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <PrimaryCta size="sm" disabled={nfoBusy || !nfoPath.trim()} onClick={() => void handleNfoConnect()}>
-              <FolderOpen className="w-3.5 h-3.5" /> 只读接入并秒读 NFO
+              <FolderOpen className="w-3.5 h-3.5" />{' '}
+              {nfoBusy
+                ? '接入中…'
+                : nfoProvider === 'strm' && !nfoStrmOnLocalSsd
+                  ? '只读接入并扫描一次'
+                  : nfoProvider === 'local' && nfoLocationMode === 'cloud'
+                    ? '只读接入（暂不扫描）'
+                    : '只读接入目录'}
             </PrimaryCta>
             <GlassCapsule
               size="sm"
+              disabled={nfoBusy}
               active={nfoBrowseOpen}
               onClick={() => setNfoBrowseOpen((v) => !v)}
             >
               <FolderOpen className="w-3.5 h-3.5" /> {nfoBrowseOpen ? '收起目录浏览' : '浏览目录'}
             </GlassCapsule>
             {onGoLibrary ? (
-              <GlassCapsule size="sm" onClick={onGoLibrary}>
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  resetNfoChoiceState();
+                  onGoLibrary();
+                }}
+              >
                 {serverEnv === 'windows'
                   ? '去片源页按大类添加文件夹'
                   : serverEnv === 'docker'
@@ -1028,7 +1101,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                 <ArrowRight className="w-3.5 h-3.5" />
               </GlassCapsule>
             ) : null}
-            <GlassCapsule size="sm" onClick={() => setPersona('emby')}>
+            <GlassCapsule size="sm" onClick={() => selectPersona('emby')}>
               再去叠加同步 Emby 观影记忆 →
             </GlassCapsule>
           </div>
@@ -1105,11 +1178,11 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                 <ArrowRight className="w-3.5 h-3.5" />
               </PrimaryCta>
             ) : (
-              <PrimaryCta size="sm" onClick={() => setPersona('local_nfo')}>
+              <PrimaryCta size="sm" onClick={() => selectPersona('local_nfo')}>
                 填写本地目录立即接入 →
               </PrimaryCta>
             )}
-            <GlassCapsule size="sm" onClick={() => setPersona('emby')}>
+            <GlassCapsule size="sm" onClick={() => selectPersona('emby')}>
               去同步 Emby 多年观影记忆 →
             </GlassCapsule>
           </div>

@@ -5,6 +5,10 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
+import re
+import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +33,9 @@ class RenderedImage:
 class ThumbnailPipeline:
     def __init__(self, thumbs_dir: Path, max_cache_mb: int = 2048) -> None:
         self.thumbs_dir = Path(thumbs_dir)
+        # Bound the lock count independently of library size. A cold image may
+        # be requested by the list, the detail page and the player at once.
+        self._writers = tuple(threading.Lock() for _ in range(64))
         self.max_cache_bytes = max(1, max_cache_mb) * 1024 * 1024
         for tier in TIER_SPECS:
             (self.thumbs_dir / tier).mkdir(parents=True, exist_ok=True)
@@ -56,17 +63,9 @@ class ThumbnailPipeline:
         max_w, quality = TIER_SPECS[tier]
         out_path = self.thumbs_dir / tier / f"v{THUMB_ASSET_VERSION}_{sig}.webp"
         if not out_path.is_file():
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = out_path.with_suffix(".tmp.webp")
-            with Image.open(src) as img:
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGB")
-                if img.width > max_w:
-                    ratio = max_w / float(img.width)
-                    new_h = max(1, int(round(img.height * ratio)))
-                    img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
-                img.save(tmp_path, format="WEBP", quality=quality, method=4)
-            os.replace(tmp_path, out_path)
+            with self._writers[hash(out_path) % len(self._writers)]:
+                if not out_path.is_file():
+                    self._render(src, out_path, max_w, quality)
         else:
             # Touch mtime for LRU tracking
             try:
@@ -81,14 +80,54 @@ class ThumbnailPipeline:
             size_bytes=out_path.stat().st_size,
         )
 
+    @staticmethod
+    def _render(src: Path, out_path: Path, max_w: int, quality: int) -> None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        # A second process can build the same key. Only publish a closed,
+        # complete file. Active writes are never considered LRU candidates.
+        with Image.open(src) as img:
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            if img.width > max_w:
+                new_h = max(1, int(round(img.height * (max_w / float(img.width)))))
+                img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+            handle = tempfile.NamedTemporaryFile(
+                dir=out_path.parent, prefix=out_path.stem + ".", suffix=".part", delete=False,
+            )
+            try:
+                with handle:
+                    img.save(handle, format="WEBP", quality=quality, method=4)
+                if not out_path.is_file():
+                    try:
+                        os.replace(handle.name, out_path)
+                    except PermissionError:
+                        # Windows won't replace the other process's open result.
+                        if not out_path.is_file():
+                            raise
+            finally:
+                Path(handle.name).unlink(missing_ok=True)
+
     def purge_stale_versions(self) -> int:
         """Delete cached thumbnails belonging to older THUMB_ASSET_VERSION generations."""
         prefix = f"v{THUMB_ASSET_VERSION}_"
         removed = 0
-        for p in self.thumbs_dir.rglob("*.webp"):
-            if p.is_file() and not p.name.startswith(prefix):
-                p.unlink(missing_ok=True)
-                removed += 1
+        cutoff = time.time() - 3600
+        for p in self.thumbs_dir.rglob("*"):
+            if p.suffix not in {".webp", ".part"} or p.is_symlink():
+                continue
+            staging = re.fullmatch(r"v\d+_[a-f0-9]{24}\.(?:tmp\.webp|[a-z0-9_]+\.part)", p.name)
+            try:
+                if staging:
+                    if p.stat().st_mtime >= cutoff:
+                        continue
+                elif p.suffix != ".webp" or p.name.startswith(prefix):
+                    continue
+                if p.is_file():
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except (FileNotFoundError, PermissionError):
+                # The writer or a concurrent cleanup may already own this file.
+                continue
         return removed
 
     def enforce_lru_quota(self) -> dict[str, int]:
@@ -96,9 +135,12 @@ class ThumbnailPipeline:
         files: list[tuple[float, int, Path]] = []
         total = 0
         for p in self.thumbs_dir.rglob("*.webp"):
-            if not p.is_file():
+            if p.name.endswith(".tmp.webp") or not p.is_file():
                 continue
-            st = p.stat()
+            try:
+                st = p.stat()
+            except FileNotFoundError:
+                continue
             total += st.st_size
             files.append((st.st_mtime, st.st_size, p))
 

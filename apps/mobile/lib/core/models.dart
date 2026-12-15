@@ -291,6 +291,10 @@ class MediaSource {
     this.playDirect = '',
     this.playRemux = '',
     this.hasExternalSub = false,
+    this.sourceTitle = '',
+    this.partNumber,
+    this.partGroup,
+    this.partCount,
   });
 
   final int id;
@@ -306,27 +310,61 @@ class MediaSource {
   final String playDirect;
   final String playRemux;
   final bool hasExternalSub;
+  final String sourceTitle;
+  final int? partNumber;
+  final int? partGroup;
+  final int? partCount;
+
+  bool get isPart => partNumber != null;
+
+  String get displaySourceTitle {
+    final trimmed = sourceTitle.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    final p = partNumber;
+    if (p != null && p > 0) {
+      final g = partGroup;
+      if (g != null && g > 1) return '第 $g 组 · 第 $p 段';
+      return '第 $p 段';
+    }
+    return '';
+  }
+
+  String get shortFileName {
+    final leaf = mediaDisplayName(fileName);
+    return leaf.isEmpty ? mediaDisplayName(filePath) : leaf;
+  }
+
+  bool matchesSourceId(int targetId) {
+    if (targetId <= 0) return false;
+    if (id > 0) return id == targetId;
+    return normalizeMediaFileKey(fileKey) == 'f$targetId';
+  }
 
   factory MediaSource.fromJson(Map<String, dynamic> json) {
     final id = (json['id'] as num?)?.toInt() ?? 0;
     final path = '${json['file_path'] ?? json['path'] ?? ''}';
-    final seg = path.replaceAll('\\', '/').split('/').last;
+    final seg = mediaDisplayName(path);
     final rawFk = normalizeMediaFileKey('${json['file_key'] ?? json['key'] ?? ''}');
     final fileKey = rawFk.isNotEmpty ? rawFk : (id > 0 ? 'f$id' : '');
+    final rawName = mediaDisplayName(_optTrimmedString(json['name'] ?? json['filename']));
     return MediaSource(
       id: id,
       fileKey: fileKey,
-      fileName: '${json['name'] ?? (seg.isNotEmpty ? seg : '文件 #$id')}',
+      fileName: rawName.isNotEmpty ? rawName : (seg.isNotEmpty ? seg : '文件 #$id'),
       filePath: path,
       libraryKey: '${json['library_key'] ?? ''}',
       libraryName: '${json['library_name'] ?? ''}'.trim(),
       fileSize: (json['file_size'] as num?)?.toInt() ?? (json['size'] as num?)?.toInt() ?? 0,
-      durationSec: (json['duration_sec'] as num?)?.toInt() ?? 0,
+      durationSec: (json['duration_sec'] as num?)?.toInt() ?? (json['duration'] as num?)?.toInt() ?? 0,
       isOnline: json['is_online'] != false && json['is_online'] != 0 && json['available'] != false,
       versionTags: _strList(json['version_tags']),
       playDirect: '${json['play_direct'] ?? ''}',
       playRemux: '${json['play_remux'] ?? ''}',
       hasExternalSub: json['has_external_sub'] == true || json['has_external_sub'] == 1,
+      sourceTitle: _optTrimmedString(json['source_title']),
+      partNumber: _optPositiveInt(json['part_number']),
+      partGroup: _optPositiveInt(json['part_group']),
+      partCount: _optPositiveInt(json['part_count']),
     );
   }
 }
@@ -487,6 +525,12 @@ class MediaDetail {
   final ItemPalette palette;
   final bool watchLater;
 
+  bool get hasPartSources =>
+      sources.any((s) => s.isPart || s.sourceTitle.trim().isNotEmpty);
+
+  bool get allSourcesAreParts =>
+      sources.isNotEmpty && sources.every((s) => s.isPart);
+
   MediaSource? sourceByKey(String key) {
     final target = normalizeMediaFileKey(key);
     if (target.isEmpty) return null;
@@ -531,7 +575,11 @@ class MediaDetail {
     if (requested.isNotEmpty) {
       final target = sourceByKey(requested);
       if (target == null || !playable(target)) {
-        return choose('指定的版本暂不可用。可改选其他版本，原位置不会带过去。');
+        return choose(
+          hasPartSources
+              ? '指定的分段或版本暂不可用。可改选其他文件，原位置不会带过去。'
+              : '指定的版本暂不可用。可改选其他版本，原位置不会带过去。',
+        );
       }
       return direct(target);
     }
@@ -541,23 +589,45 @@ class MediaDetail {
     }
     final h = item.history;
     if (h.resumeStatus == 'unmatched') {
-      return choose('上次看的版本暂不可用，进度已保留。请选择这次要看的版本。');
+      return choose(
+        hasPartSources
+            ? '上次看的分段或版本暂不可用，进度已保留。请选择这次要看的文件。'
+            : '上次看的版本暂不可用，进度已保留。请选择这次要看的版本。',
+      );
     }
     if (h.hasResumableProgress) {
       if (h.resumeFileKey.isNotEmpty || h.resumeStatus == 'matched') {
         final last = sourceByKey(h.resumeFileKey);
         if (last == null || !playable(last)) {
-          return choose('上次看的版本暂不可用，进度已保留。请选择这次要看的版本。');
+          final lastTitle = last?.displaySourceTitle ?? '';
+          return choose(
+            hasPartSources
+                ? (lastTitle.isNotEmpty
+                    ? '上次看的「$lastTitle」暂不可用，进度已保留。请选择这次要看的文件。'
+                    : '上次看的分段或版本暂不可用，进度已保留。请选择这次要看的文件。')
+                : '上次看的版本暂不可用，进度已保留。请选择这次要看的版本。',
+          );
         }
         return direct(last);
       }
       if (sources.length != 1) {
-        return choose('旧进度没有记录版本。请选择这次要看的版本，各版单独续看。');
+        return choose(
+          hasPartSources
+              ? '旧进度没有记录分段或版本。请选择这次要看的文件，各文件单独续看。'
+              : '旧进度没有记录版本。请选择这次要看的版本，各版单独续看。',
+        );
       }
     }
     if (defaultKey.isNotEmpty) {
       if (preferred == null || !playable(preferred)) {
-        return choose('上次选的版本暂不可用，请重新选择。');
+        final prefTitle = preferred?.displaySourceTitle ?? '';
+        return choose(
+          hasPartSources
+              ? (prefTitle.isNotEmpty
+                  ? '上次选的「$prefTitle」暂不可用，请重新选择。'
+                  : '上次选的分段或版本暂不可用，请重新选择。')
+              : '上次选的版本暂不可用，请重新选择。',
+        );
       }
       return direct(preferred);
     }
@@ -1139,6 +1209,22 @@ int _parseRuntimeSec(Map<String, dynamic> json) {
 }
 
 String _optTrimmedString(dynamic raw) => raw is String ? raw.trim() : '';
+
+/// Only the leaf belongs in a source picker, including for signed links.
+String mediaDisplayName(String raw) {
+  final path = raw.trim().replaceAll('\\', '/').split(RegExp(r'[?#]')).first;
+  if (path.contains('://') && !path.split('://').last.contains('/')) return '';
+  return path.split('/').last.trim();
+}
+
+int? _optPositiveInt(dynamic raw) {
+  if (raw is int) return raw > 0 ? raw : null;
+  if (raw is num && raw.isFinite && raw.toInt() == raw) {
+    final v = raw.toInt();
+    return v > 0 ? v : null;
+  }
+  return null;
+}
 
 List<String> _strList(dynamic raw) {
   if (raw is List) {

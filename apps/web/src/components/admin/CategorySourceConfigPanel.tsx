@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRightLeft,
@@ -27,6 +27,7 @@ import {
   type MountEntryV1,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
+import { classifyCreateReceipt, resolveLocalAddPolicy, SourceLocation, type StorageLocationMode } from './SourceLocation';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import {
   getServerPathCopy,
@@ -62,6 +63,10 @@ const SCAN_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 3600, label: '每 1 小时' },
   { value: 86400, label: '每天一次' },
 ];
+
+function normalizePathForMatch(rawPath: string): string {
+  return rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
 
 function inferCategoryId(lib: AveraLibrary, customIds: Set<string>): string {
   const cfgType = String(lib.config?.default_content_type || '').trim().toLowerCase();
@@ -124,7 +129,11 @@ export const CategorySourceConfigPanel: React.FC<{
   refetchLibs: () => Promise<unknown>;
   onOpenMigration?: () => void;
 }> = ({ libs, refetchLibs, onOpenMigration }) => {
-  const { pushToast } = useApp();
+  const appState = useApp();
+  const { pushToast } = appState;
+  const { authUser, transportCfg } = appState;
+  const accountKey = JSON.stringify([transportCfg.mode, transportCfg.serverBase, authUser?.id ?? authUser?.user_id, authUser?.username]);
+  const prevAccountKeyRef = useRef(accountKey);
   const serverEnv = useServerEnvironment();
   const pathCopy = getServerPathCopy(serverEnv);
   const queryClient = useQueryClient();
@@ -139,7 +148,9 @@ export const CategorySourceConfigPanel: React.FC<{
   const [browsePath, setBrowsePath] = useState('');
   const [manualPath, setManualPath] = useState('');
   const [manualPathError, setManualPathError] = useState('');
+  const [addLocationMode, setAddLocationMode] = useState<StorageLocationMode>('auto');
   const [addingPath, setAddingPath] = useState('');
+  const addingLockRef = useRef(false);
 
   // Secondary folder config card state
   const [selectedLibKey, setSelectedLibKey] = useState<string | null>(null);
@@ -164,6 +175,20 @@ export const CategorySourceConfigPanel: React.FC<{
     queryFn: () => browseMountedDirsV1(browsePath),
     enabled: pickerCatId !== null || editPathPickerOpen,
   });
+
+  const resetPickerAddState = () => {
+    setBrowsePath('');
+    setManualPath('');
+    setManualPathError('');
+    setAddLocationMode('auto');
+  };
+
+  useEffect(() => {
+    if (prevAccountKeyRef.current === accountKey) return;
+    prevAccountKeyRef.current = accountKey;
+    setPickerCatId(null);
+    resetPickerAddState();
+  }, [accountKey]);
 
   const categories = useMemo<CategorySlot[]>(() => {
     const extras: CategorySlot[] = contentTypes
@@ -253,6 +278,7 @@ export const CategorySourceConfigPanel: React.FC<{
   };
 
   const handleQuickAddFolder = async (cat: CategorySlot, entry: { path: string; name?: string; is_cloud_hint?: boolean }) => {
+    if (addingLockRef.current) return;
     const check = validateLocalDirPath(entry.path, serverEnv);
     if (!check.ok) {
       const msg = check.error || '目录路径格式不正确';
@@ -262,17 +288,17 @@ export const CategorySourceConfigPanel: React.FC<{
     }
     setManualPathError('');
     const cleanPath = check.path;
-    const normLow = cleanPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const normLow = normalizePathForMatch(cleanPath);
     if (addedPaths.has(normLow)) {
       pushToast('这个文件夹已经添加过了', 'info');
       return;
     }
+    addingLockRef.current = true;
     setAddingPath(cleanPath);
     try {
       const key = makeLibraryKey(cat.id, cleanPath, existingKeys);
       const name = (entry.name || folderBaseName(cleanPath)).trim();
-      const isCloud = Boolean(entry.is_cloud_hint);
-      const shouldInitialScan = !isCloud;
+      const policy = resolveLocalAddPolicy(addLocationMode, entry.is_cloud_hint === true);
       const created = await createV1Library({
         library_key: key,
         name,
@@ -280,26 +306,36 @@ export const CategorySourceConfigPanel: React.FC<{
         root_path: cleanPath,
         read_only: true,
         writeback_enabled: false,
-        is_cloud_mount: isCloud,
-        ...(shouldInitialScan ? { initial_scan: true } : {}),
+        ...policy,
         config: {
           default_content_type: cat.primaryType,
-          auto_scan_interval_sec: isCloud ? 0 : 600,
+          ...(policy.is_cloud_mount === true ? { auto_scan_interval_sec: 0 } : {}),
         },
       });
-      const initialScanStarted = shouldInitialScan && Boolean(created?.initial_scan_started);
+      if (prevAccountKeyRef.current !== accountKey) return;
+      setManualPath('');
+      setAddLocationMode('auto');
       await refetchLibs();
       void queryClient.invalidateQueries({ queryKey: ['browse'] });
-      setManualPath('');
-      pushToast(
-        initialScanStarted
-          ? `已添加「${name}」到${cat.title}，正在后台发现影片，可直接进入片库查看`
-          : `已添加「${name}」到${cat.title}`,
-        'accent',
-      );
+      if (prevAccountKeyRef.current !== accountKey) return;
+      const outcome = classifyCreateReceipt(created, policy.is_cloud_mount);
+      if (outcome === 'discovering') {
+        pushToast(`已添加「${name}」到${cat.title}，正在后台发现本地影片，可直接进入片库查看`, 'accent');
+      } else if (outcome === 'cloud_waiting') {
+        pushToast(
+          `已按网盘映射添加「${name}」到${cat.title}，暂未扫描。点开文件夹可修改位置或立即扫描`,
+          'info',
+        );
+      } else {
+        pushToast(
+          `已添加「${name}」到${cat.title}，暂未扫描。点开文件夹可立即扫描`,
+          'info',
+        );
+      }
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '添加失败', 'danger');
     } finally {
+      addingLockRef.current = false;
       setAddingPath('');
     }
   };
@@ -408,6 +444,7 @@ export const CategorySourceConfigPanel: React.FC<{
   };
 
   const mountEntries: MountEntryV1[] = mountsResp?.entries ?? [];
+  const isAdding = Boolean(addingPath);
 
   return (
     <section className="glass-card p-6 space-y-5">
@@ -448,15 +485,10 @@ export const CategorySourceConfigPanel: React.FC<{
                 <GlassCapsule
                   size="sm"
                   active={pickerOpen}
+                  disabled={isAdding}
                   onClick={() => {
-                    if (pickerOpen) {
-                      setPickerCatId(null);
-                      setManualPathError('');
-                    } else {
-                      setPickerCatId(cat.id);
-                      setBrowsePath('');
-                      setManualPathError('');
-                    }
+                    setPickerCatId(pickerOpen ? null : cat.id);
+                    resetPickerAddState();
                   }}
                 >
                   {pickerOpen ? <X className="w-3.5 h-3.5" /> : <FolderPlus className="w-3.5 h-3.5 text-[var(--ink)]" />}
@@ -476,26 +508,29 @@ export const CategorySourceConfigPanel: React.FC<{
                         <button
                           type="button"
                           disabled={
-                            addedPaths.has(browsePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()) ||
-                            Boolean(addingPath)
+                            addedPaths.has(normalizePathForMatch(browsePath)) ||
+                            isAdding
                           }
                           onClick={() => void handleQuickAddFolder(cat, { path: browsePath })}
                           className="px-2 py-0.5 rounded-md bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
-                          添加当前目录
+                          {isAdding && addingPath === normalizeLocalDirPath(browsePath) ? '添加中…' : '添加当前目录'}
                         </button>
                       ) : null}
                       {browsePath ? (
                         <button
                           type="button"
+                          disabled={isAdding}
                           onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
-                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
+                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
                         >
                           返回上级
                         </button>
                       ) : null}
                     </div>
                   </div>
+
+                  <SourceLocation mode={addLocationMode} onChange={setAddLocationMode} disabled={isAdding} />
 
                   {!browsePath ? (
                     <div className="text-[11px] text-[var(--text-faint)] leading-relaxed break-words">
@@ -509,9 +544,9 @@ export const CategorySourceConfigPanel: React.FC<{
                     <div className="max-h-52 overflow-y-auto space-y-1 pr-1">
                       {mountEntries.map((ent) => {
                         const isWinDrive = serverEnv === 'windows' && isWindowsDriveRoot(ent.path);
-                        const normLow = ent.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+                        const normLow = normalizePathForMatch(ent.path);
                         const already = addedPaths.has(normLow);
-                        const busy = addingPath === ent.path;
+                        const busy = addingPath === normalizeLocalDirPath(ent.path);
                         return (
                           <div
                             key={ent.path}
@@ -519,7 +554,7 @@ export const CategorySourceConfigPanel: React.FC<{
                           >
                             <button
                               type="button"
-                              disabled={!isWinDrive && (already || busy)}
+                              disabled={isAdding || (!isWinDrive && already)}
                               onClick={() =>
                                 isWinDrive
                                   ? setBrowsePath(ent.path)
@@ -541,9 +576,10 @@ export const CategorySourceConfigPanel: React.FC<{
                               {isWinDrive ? (
                                 <button
                                   type="button"
+                                  disabled={isAdding}
                                   title="打开盘符查看子文件夹"
                                   onClick={() => setBrowsePath(ent.path)}
-                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
                                 >
                                   进入 <ChevronRight className="w-3 h-3" />
                                 </button>
@@ -556,18 +592,19 @@ export const CategorySourceConfigPanel: React.FC<{
                                   ) : (
                                     <button
                                       type="button"
-                                      disabled={busy}
+                                      disabled={isAdding}
                                       onClick={() => void handleQuickAddFolder(cat, ent)}
-                                      className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                      className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                                     >
                                       {busy ? '…' : '添加'}
                                     </button>
                                   )}
                                   <button
                                     type="button"
+                                    disabled={isAdding}
                                     title="查看子文件夹"
                                     onClick={() => setBrowsePath(ent.path)}
-                                    className="p-1 rounded-md text-[var(--text-dim)] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                                    className="p-1 rounded-md text-[var(--text-dim)] hover:text-white hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
                                   >
                                     <ChevronRight className="w-3.5 h-3.5" />
                                   </button>
@@ -589,24 +626,28 @@ export const CategorySourceConfigPanel: React.FC<{
                     <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
                       <input
                         value={manualPath}
+                        disabled={isAdding}
                         onChange={(e) => {
                           setManualPath(e.target.value);
                           if (manualPathError) setManualPathError('');
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && manualPath.trim()) {
-                            void handleQuickAddFolder(cat, { path: manualPath });
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.repeat) {
+                            e.preventDefault();
+                            if (manualPath.trim() && !isAdding) {
+                              void handleQuickAddFolder(cat, { path: manualPath });
+                            }
                           }
                         }}
                         placeholder={pathCopy.manualPlaceholder}
-                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px] disabled:opacity-50"
                       />
                       <PrimaryCta
                         size="sm"
-                        disabled={!manualPath.trim() || Boolean(addingPath)}
+                        disabled={!manualPath.trim() || isAdding}
                         onClick={() => void handleQuickAddFolder(cat, { path: manualPath })}
                       >
-                        添加
+                        {isAdding && addingPath === normalizeLocalDirPath(manualPath) ? '添加中…' : '添加'}
                       </PrimaryCta>
                     </div>
                     {manualPathError ? (

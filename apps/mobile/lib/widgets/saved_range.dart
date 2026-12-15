@@ -436,6 +436,11 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
       if (!isAlive()) return const _ExpiredRangeSheet();
       final pal = AveraThemeScope.paletteOf(ctx);
       final rangeText = formatSavedRangeMs(startMs, endMs);
+      final hasPartOptions = options.any(
+        (o) => o.source.isPart || o.source.sourceTitle.trim().isNotEmpty,
+      );
+      final allPartOptions =
+          hasPartOptions && options.every((o) => o.source.isPart);
       return Container(
         constraints: BoxConstraints(
           maxHeight: MediaQuery.sizeOf(ctx).height * 0.82,
@@ -453,12 +458,14 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
             children: [
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      '选择本章所属版本',
+                      hasPartOptions
+                          ? (allPartOptions ? '选择本章所属分段' : '选择本章所属分段或版本')
+                          : '选择本章所属版本',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.bold,
                         color: AveraTokens.textPrimary,
@@ -490,9 +497,11 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
                 ),
               ),
               const SizedBox(height: 4),
-              const Text(
-                '各版剪辑可能不同，请按片名和时长核对。',
-                style: TextStyle(
+              Text(
+                hasPartOptions
+                    ? '各段或各版文件可能不同，请按段号、文件名和时长核对。'
+                    : '各版剪辑可能不同，请按片名和时长核对。',
+                style: const TextStyle(
                   fontSize: 11.5,
                   height: 1.4,
                   color: AveraTokens.textDim,
@@ -507,10 +516,27 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
                   itemBuilder: (_, i) {
                     final opt = options[i];
                     final src = opt.source;
+                    final sourceTitle = src.displaySourceTitle;
+                    final shortName = src.shortFileName;
+                    final fallbackTitle = src.fileKey.trim().isNotEmpty
+                        ? src.fileKey.trim()
+                        : '文件 #${opt.sourceId}';
+                    final primaryTitle = sourceTitle.isNotEmpty
+                        ? sourceTitle
+                        : (shortName.isNotEmpty ? shortName : fallbackTitle);
+                    final fileHint = sourceTitle.isNotEmpty &&
+                            shortName.isNotEmpty &&
+                            shortName != sourceTitle
+                        ? shortName
+                        : '';
                     final durText =
                         src.durationSec > 0
                             ? '时长 ${formatSavedClockMs(src.durationSec * 1000)}'
-                            : '时长未提供';
+                            : ((src.isPart ||
+                                    sourceTitle.isNotEmpty ||
+                                    hasPartOptions)
+                                ? '时长未知'
+                                : '时长未提供');
                     final metaParts = <String>[
                       durText,
                       src.isOnline ? '在线' : (opt.isCached ? '已缓存' : '可用'),
@@ -540,12 +566,7 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      src.fileName.trim().isEmpty
-                                          ? '版本 ${i + 1}'
-                                          : src.fileName
-                                              .replaceAll('\\', '/')
-                                              .split('/')
-                                              .last,
+                                      primaryTitle,
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -554,6 +575,18 @@ Future<SavedRangeSourceOption?> showChapterVersionPickerSheet({
                                         color: AveraTokens.textPrimary,
                                       ),
                                     ),
+                                    if (fileHint.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        fileHint,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: AveraTokens.textDim,
+                                        ),
+                                      ),
+                                    ],
                                     const SizedBox(height: 3),
                                     Text(
                                       metaParts.join(' · '),
@@ -614,6 +647,8 @@ Future<SavedRangeBookmarkResult?> showSegmentBookmarkSheet({
   required int initialEndMs,
   required int durationMs,
   required String versionLabel,
+  bool isPart = false,
+  bool hasSourceTitle = false,
   required int Function() readCurrentMs,
   required Future<SavedRangeOutcome> Function(int startMs, int endMs) onSubmit,
   required SavedRangeAliveCheck isAlive,
@@ -628,6 +663,8 @@ Future<SavedRangeBookmarkResult?> showSegmentBookmarkSheet({
           initialEndMs: initialEndMs,
           durationMs: durationMs,
           versionLabel: versionLabel,
+          isPart: isPart,
+          hasSourceTitle: hasSourceTitle,
           readCurrentMs: readCurrentMs,
           onSubmit: onSubmit,
           isAlive: isAlive,
@@ -641,6 +678,8 @@ class _SegmentBookmarkSheet extends StatefulWidget {
     required this.initialEndMs,
     required this.durationMs,
     required this.versionLabel,
+    this.isPart = false,
+    this.hasSourceTitle = false,
     required this.readCurrentMs,
     required this.onSubmit,
     required this.isAlive,
@@ -650,6 +689,8 @@ class _SegmentBookmarkSheet extends StatefulWidget {
   final int initialEndMs;
   final int durationMs;
   final String versionLabel;
+  final bool isPart;
+  final bool hasSourceTitle;
   final int Function() readCurrentMs;
   final Future<SavedRangeOutcome> Function(int startMs, int endMs) onSubmit;
   final SavedRangeAliveCheck isAlive;
@@ -718,7 +759,9 @@ class _SegmentBookmarkSheetState extends State<_SegmentBookmarkSheet> {
       return '终点时间须晚于起点时间';
     }
     if (widget.durationMs > 0 && e > widget.durationMs) {
-      return '终点超过了当前版本的时长';
+      return widget.isPart
+          ? '终点超过了当前分段的时长'
+          : (widget.hasSourceTitle ? '终点超过了当前文件的时长' : '终点超过了当前版本的时长');
     }
     return '';
   }
@@ -904,9 +947,7 @@ class _SegmentBookmarkSheetState extends State<_SegmentBookmarkSheet> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  widget.durationMs > 0
-                      ? '当前版本：${widget.versionLabel} · 总长 ${formatSavedClockMs(widget.durationMs)}'
-                      : '当前版本：${widget.versionLabel}',
+                  '${widget.isPart ? '当前分段' : (widget.hasSourceTitle ? '当前播放' : '当前版本')}：${widget.versionLabel}${widget.durationMs > 0 ? ' · 总长 ${formatSavedClockMs(widget.durationMs)}' : ((widget.isPart || widget.hasSourceTitle) ? ' · 时长未知' : '')}',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(

@@ -41,7 +41,19 @@ export interface MediaItem {
   versions?: number;
 }
 
-export interface MediaFile {
+export interface SourceLabel {
+  /** 服务端对确有分段的作品按源生成的安全展示名（如 第 1 段、第 2 组 · 第 1 段、版本 1）。 */
+  source_title?: string;
+  /** 分段集号（正整数，可能缺段；老服务端与普通剪辑缺省）。 */
+  part_number?: number;
+  /** 分段组号（正整数；老服务端与普通剪辑缺省）。 */
+  part_group?: number;
+  /** 同组内当前账号可见的不同集号数量（不代表全套；老服务端与普通剪辑缺省）。 */
+  part_count?: number;
+  legacyPart?: boolean;
+}
+
+export interface MediaFile extends SourceLabel {
   id: number;
   path: string;
   size: number;
@@ -65,7 +77,7 @@ export interface ResumeVersion {
 }
 
 /** 一个条目下的可播版本（amane-user /api/user/streams）。 */
-export interface StreamItem {
+export interface StreamItem extends SourceLabel {
   key: string;
   file_id: number;
   name: string;
@@ -85,6 +97,7 @@ export interface StreamItem {
 }
 
 export interface StreamList {
+  parts_resolved?: boolean;
   items: StreamItem[];
   source: string;
   metadata_id: number;
@@ -122,6 +135,7 @@ export interface MediaPalette {
 }
 
 export interface ItemDetail {
+  parts_resolved?: boolean;
   id: number;
   number: string;
   title: string;

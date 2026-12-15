@@ -1,9 +1,10 @@
 import {
   CommentItem, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
-  MediaFile, MediaItem, MediaPalette, ResumeVersion, StatKV,
+  SourceLabel, MediaFile, MediaItem, MediaPalette, ResumeVersion, StatKV,
   PosterRef, StreamItem, StreamList, SuggestItem, SuggestResult, SuggestTotals, emptySuggestTotals,
   SearchHistoryItem, SearchHistoryList
 } from './Types';
+import { groupKeyOf, partGroupKeys, partNoOf } from './Parts';
 
 /**
  * 服务端字段有可能是 null / 缺失（scratch 数据、老条目），
@@ -48,6 +49,47 @@ function hasNonEmptyStr(value: string | undefined): boolean {
     return false;
   }
   return value.trim().length > 0;
+}
+
+function optStr(value: string | undefined): string | undefined {
+  if (value === undefined || value === null || typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed: string = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function optPosInt(value: number | undefined): number | undefined {
+  const n: number = safePositiveNum(value);
+  return n > 0 && n === Math.trunc(n) ? n : undefined;
+}
+
+function copySourceLabel(dst: SourceLabel, src: SourceLabel): void {
+  dst.source_title = optStr(src.source_title);
+  dst.part_number = optPosInt(src.part_number);
+  dst.part_group = optPosInt(src.part_group);
+  dst.part_count = optPosInt(src.part_count);
+}
+
+// 仅旧服务未判定时使用原有分段识别。新服务未成组也有明确回执。
+function legacyPartLabels(items: SourceLabel[], paths: string[]): void {
+  if (items.length < 2 || items.some((x: SourceLabel) => x.source_title !== undefined || x.part_number !== undefined)) {
+    return;
+  }
+  const keys: string[] = partGroupKeys(paths);
+  for (let i = 0; i < paths.length; i++) {
+    const group: number = keys.indexOf(groupKeyOf(paths[i]));
+    const part: number = partNoOf(paths[i]);
+    if (group >= 0 && part > 0) {
+      items[i].part_number = part;
+      items[i].part_group = group + 1;
+      items[i].legacyPart = true;
+    }
+  }
+}
+
+export function legacyPartOrder(a: SourceLabel, b: SourceLabel): number {
+  return a.legacyPart && b.legacyPart ? (a.part_number ?? 0) - (b.part_number ?? 0) : 0;
 }
 
 /**
@@ -162,7 +204,8 @@ export function safeFile(raw: MediaFile): MediaFile {
   file.id = Math.trunc(num(raw.id));
   file.path = str(raw.path);
   file.size = num(raw.size);
-  file.duration = num(raw.duration);
+  const dur: number = num(raw.duration);
+  file.duration = dur > 0 ? dur : 0;
   file.definition = str(raw.definition);
   file.mosaic = str(raw.mosaic);
   file.has_subtitle_in_name = Number(raw.has_subtitle_in_name) === 1;
@@ -173,6 +216,7 @@ export function safeFile(raw: MediaFile): MediaFile {
   } else {
     file.is_online = raw.is_online === true || Number(raw.is_online) !== 0;
   }
+  copySourceLabel(file, raw);
   return file;
 }
 
@@ -284,6 +328,10 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
     for (let i = 0; i < raw.files.length; i++) {
       files.push(safeFile(raw.files[i]));
     }
+  }
+  d.parts_resolved = raw.parts_resolved === true;
+  if (!d.parts_resolved) {
+    legacyPartLabels(files, files.map((f: MediaFile): string => f.path));
   }
   d.files = files;
   d.marks = Array.isArray(raw.marks) ? raw.marks : [];
@@ -622,12 +670,13 @@ export function safeStreams(raw: StreamList): StreamItem[] {
     if (s === undefined || s === null) {
       continue;
     }
-    out.push({
+    const dur: number = num(s.duration);
+    const item: StreamItem = {
       key: str(s.key),
       file_id: Math.trunc(num(s.file_id)),
       name: str(s.name),
       size: Math.trunc(num(s.size)),
-      duration: Number(s.duration) || 0,
+      duration: dur > 0 ? dur : 0,
       definition: str(s.definition),
       has_subtitle: s.has_subtitle === true,
       library: str(s.library),
@@ -636,7 +685,12 @@ export function safeStreams(raw: StreamList): StreamItem[] {
       detail: str(s.detail),
       url: s.url === undefined || s.url === null ? '' : str(s.url),
       remux_url: s.remux_url === undefined || s.remux_url === null ? '' : str(s.remux_url)
-    });
+    };
+    copySourceLabel(item, s);
+    out.push(item);
+  }
+  if (!raw.parts_resolved) {
+    legacyPartLabels(out, out.map((it: StreamItem): string => it.name));
   }
   return out;
 }
@@ -662,4 +716,114 @@ export function safePosterRefs(raw: PosterRef[]): PosterRef[] {
     }
   }
   return out;
+}
+
+export function isPartNumber(value: number | undefined): boolean {
+  return optPosInt(value) !== undefined;
+}
+
+export function isFilePart(file: MediaFile): boolean {
+  return isPartNumber(file.part_number);
+}
+
+/** 仅按来源 id 或 f<id> 键严格对应，绝不按列表下标或文件名猜测。 */
+export function matchStreamFile(files: MediaFile[], stream: StreamItem): MediaFile | undefined {
+  const key: string = stream.key.trim();
+  const fid: number = Math.trunc(num(stream.file_id));
+  for (let i = 0; i < files.length; i++) {
+    const id: number = Math.trunc(num(files[i].id));
+    if (id <= 0) {
+      continue;
+    }
+    if (key.length > 0 ? `f${id}` === key : (fid > 0 && id === fid)) {
+      return files[i];
+    }
+  }
+  return undefined;
+}
+
+export function isStreamPart(stream: StreamItem, matchedFile?: MediaFile): boolean {
+  if (isPartNumber(stream.part_number)) {
+    return true;
+  }
+  return matchedFile !== undefined && isPartNumber(matchedFile.part_number);
+}
+
+export function sourcePartTitle(
+  sourceTitle: string | undefined,
+  partNumber: number | undefined,
+  partGroup: number | undefined
+): string {
+  const title: string | undefined = optStr(sourceTitle);
+  if (title !== undefined) {
+    return title;
+  }
+  const pn: number | undefined = optPosInt(partNumber);
+  if (pn !== undefined) {
+    const pg: number | undefined = optPosInt(partGroup);
+    if (pg !== undefined && pg > 1) {
+      return `第 ${pg} 组 · 第 ${pn} 段`;
+    }
+    return `第 ${pn} 段`;
+  }
+  return '';
+}
+
+export function fileSourceTitle(file: MediaFile): string {
+  return sourcePartTitle(file.source_title, file.part_number, file.part_group);
+}
+
+export function streamSourceTitle(stream: StreamItem, matchedFile?: MediaFile): string {
+  const st: string | undefined = optStr(stream.source_title) !== undefined
+    ? stream.source_title : (matchedFile !== undefined ? matchedFile.source_title : undefined);
+  const pn: number | undefined = optPosInt(stream.part_number) !== undefined
+    ? stream.part_number : (matchedFile !== undefined ? matchedFile.part_number : undefined);
+  const pg: number | undefined = optPosInt(stream.part_group) !== undefined
+    ? stream.part_group : (matchedFile !== undefined ? matchedFile.part_group : undefined);
+  return sourcePartTitle(st, pn, pg);
+}
+
+/** 构造播放器顶栏/回看展示名：有服务端安全展示名时前置段号与画质，无则保留原文件名。 */
+export function formatSourcePlayLabel(sourceTitle: string, definition: string, rawName: string): string {
+  const title: string = sourceTitle.trim();
+  const def: string = definition.trim();
+  const raw: string = rawName.trim();
+  if (title.length === 0) {
+    return raw;
+  }
+  if (raw === title || raw.startsWith(`${title} · `)) {
+    return raw;
+  }
+  const parts: string[] = [title];
+  if (def.length > 0) {
+    parts.push(def);
+  }
+  if (raw.length > 0) {
+    parts.push(raw);
+  }
+  return parts.join(' · ');
+}
+
+/** 仅统计本次实际可见的段号，不把份数或最大段号当成总集数。 */
+export function summarizeParts(rows: SourceLabel[]): string {
+  if (!rows.length) {
+    return '';
+  }
+  const groups: Set<number> = new Set<number>();
+  const numbers: Set<number> = new Set<number>();
+  for (let i = 0; i < rows.length; i++) {
+    groups.add(rows[i].part_group ?? 1);
+    numbers.add(rows[i].part_number ?? 0);
+  }
+  if (groups.size > 1) {
+    return `分段 · ${groups.size} 组 · ${rows.length} 份`;
+  }
+  const extra: string = rows.length > numbers.size ? ` · ${rows.length} 份` : '';
+  return `分段 · ${numbers.size} 段${extra}`;
+}
+
+export function summarizeStreams(rows: StreamItem[], files: MediaFile[]): string {
+  const labels: SourceLabel[] = rows.map((it: StreamItem): SourceLabel =>
+    isPartNumber(it.part_number) ? it : (matchStreamFile(files, it) ?? it));
+  return summarizeParts(labels);
 }

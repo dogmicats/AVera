@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from server.domains import playback_history
+from server.domains.source_parts import order_parts, part_fields
 from server.ai.search_and_curate import era_and_prefix, watch_weight
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
@@ -27,7 +28,7 @@ from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
 from server.media.classifier import catalog_content_type, get_all_content_type_meta
-from server.media.cloud_guard import looks_like_cloud_mount
+from server.media.cloud_guard import configured_cloud_mount
 from server.providers.base import compute_marks, source_filename
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
@@ -202,9 +203,7 @@ def build_compat_router() -> APIRouter:
             if not isinstance(config, dict):
                 config = {}
             provider = r["provider"]
-            cloud = config.get("is_cloud_mount")
-            if cloud is None:
-                cloud = provider == "strm" or looks_like_cloud_mount(r["name"], r["root_path"])
+            cloud = configured_cloud_mount(provider, r["name"], r["root_path"], config)
             lib = {
                 "id": int(r["id"]), "key": r["library_key"], "name": r["name"],
                 "provider": provider, "count": cnt_map.get(r["library_key"], 0),
@@ -761,9 +760,11 @@ def build_compat_router() -> APIRouter:
         data["needs_scrape"] = needs_scrape
         data["suggested_number"] = suggested_number
         data["triage_reason"] = triage_reason
+        parts = part_fields(srcs)
         data["files"] = [
             {
                 "id": int(s["id"]),
+                **parts.get(s["id"], {}),
                 "path": s["file_path"] if principal.role == "admin" else source_filename(s["file_path"]),
                 "size": int(s["file_size"]),
                 "duration": int(s["duration_sec"]),
@@ -772,6 +773,8 @@ def build_compat_router() -> APIRouter:
             }
             for s in srcs
         ]
+        order_parts(data["files"])
+        data["parts_resolved"] = True
         with ctx.db.user_db() as uconn:
             fav = uconn.execute(
                 "SELECT 1 FROM favorites WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)

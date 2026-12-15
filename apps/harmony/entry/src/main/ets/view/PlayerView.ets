@@ -8,14 +8,16 @@ import { Gallery } from '../common/Gallery';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { AppLog } from '../common/AppLog';
-import { DetailParams, ItemDetail, MediaFile, PlayerParams } from '../common/Types';
-import { safeDetail } from '../common/Safe';
+import { DetailParams, ItemDetail, MediaFile, PlayerParams, StreamItem, StreamList } from '../common/Types';
 import {
-  HistorySavePayload, findMediaFile, isFileOnline, normalizeResumePos,
+  fileSourceTitle, formatSourcePlayLabel, isFilePart, isStreamPart, matchStreamFile,
+  safeDetail, safeStreams, streamSourceTitle, legacyPartOrder, summarizeStreams
+} from '../common/Safe';
+import {
+  HistorySavePayload, fileBaseName, fileKeyOfId, findMediaFile, isFileOnline, normalizeResumePos,
   resolveSwitchTargetPosition, sanitizePlayerError
 } from '../common/EditionProgress';
 import { clock } from '../common/Util';
-import { inPartGroup, partGroupKeys, partNoOf, partsHint } from '../common/Parts';
 import { common } from '@kit.AbilityKit';
 import { SubtitleClient, SubtitleItem, LocalCandidate, SubtitleChoice,
   dedupSubtitles, subSourceLabel } from '../common/Subtitles';
@@ -48,16 +50,6 @@ interface SnapResult {
   picked: boolean;
   still: boolean;
   reason: string;
-}
-
-/** 版本（一个条目下的多个文件/清晰度）。 */
-interface VerItem {
-  key: string;
-  name: string;
-  size: number;
-  definition: string;
-  duration: number;
-  available: boolean;
 }
 
 /** 同系列的其它片（选集面板第二个 tab）。 */
@@ -155,6 +147,7 @@ export struct PlayerView {
   @Param titleParam: string = '';
   @Param keyParam: string = '';
   @Param nameParam: string = '';
+  @Param sourceTitleParam: string = '';
   @Param posParam: number = 0;
   /** auto（跟设置）/ portrait（页内 16:9）/ portraitFull / landscape。 */
   @Param modeParam: string = 'auto';
@@ -169,6 +162,9 @@ export struct PlayerView {
   @Event onExited: () => void = () => {};
   /** 形态变了就通知宿主（宿主据此决定返回键行为：先退全屏还是直接退出）。 */
   @Event onModeChange: (mode: string) => void = (mode: string) => {};
+  /** 当前播放来源变化时同步给宿主（例如页内播放器切分段后同步高亮与状态）。 */
+  @Event onSourceChange: (fileKey: string, fileName: string, sourceTitle: string) => void =
+    (fileKey: string, fileName: string, sourceTitle: string) => {};
 
   /**
    * 宿主请求「退出全屏」：每次自增一下。
@@ -184,6 +180,15 @@ export struct PlayerView {
       return;
     }
     this.exitToPortrait();
+  }
+
+  @Monitor('keyParam')
+  private onKeyParamChange(): void {
+    const nextKey: string = this.keyParam.trim();
+    if (!this.started || nextKey.length === 0 || nextKey === this.fileKey) {
+      return;
+    }
+    this.switchEdition(nextKey, this.nameParam, true, this.sourceTitleParam);
   }
 
   @Monitor('viewMode')
@@ -227,8 +232,10 @@ export struct PlayerView {
   private metaId: number = 0;
   private metaNumber: string = '';
   private metaTitle: string = '';
-  private fileKey: string = '';
-  private fileName: string = '';
+  @Local fileKey: string = '';
+  @Local fileName: string = '';
+  @Local currentSourceBadge: string = '';
+  private cachedDetailFiles: MediaFile[] = [];
   private startPos: number = 0;
   private tickId: number = -1;
   private saveId: number = -1;
@@ -351,7 +358,7 @@ export struct PlayerView {
   /** 选集面板（R12）：版本切换 + 同系列其它片，带海报和演员。 */
   @Local showPicker: boolean = false;
   @Local pickerTab: string = 'version';
-  @Local versions: VerItem[] = [];
+  @Local versions: StreamItem[] = [];
   @Local siblings: SibItem[] = [];
   @Local sibName: string = '';
   @Local pickerLoading: boolean = false;
@@ -522,6 +529,7 @@ export struct PlayerView {
     this.metaTitle = this.titleParam;
     this.fileKey = this.keyParam.trim();
     this.fileName = this.nameParam;
+    this.currentSourceBadge = this.sourceTitleParam.trim();
     this.startPos = this.posParam > 5 ? this.posParam : 0;
     if (this.fileKey.length > 0 && this.startPos > 5) {
       this.localEditionPos.set(this.fileKey, this.startPos);
@@ -1282,18 +1290,23 @@ export struct PlayerView {
       if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
         return;
       }
-      const obj = JSON.parse(text) as Record<string, Object>;
-      const raw = obj.items;
-      if (!Array.isArray(raw) || raw.length === 0) {
+      const items: StreamItem[] = safeStreams(JSON.parse(text) as StreamList);
+      if (items.length === 0) {
         return;
       }
-      const it = raw[0] as VerItem;
-      const key: string = String(it.key).trim();
+      const it: StreamItem = items[0];
+      const key: string = it.key.trim().length > 0 ? it.key.trim() : fileKeyOfId(it.file_id);
       if (key.length > 0) {
         this.fileKey = key;
-        if (this.fileName.length === 0) {
-          this.fileName = String(it.name);
+        const mf: MediaFile | undefined = matchStreamFile(this.cachedDetailFiles, it);
+        const title: string = streamSourceTitle(it, mf);
+        if (title.length > 0) {
+          this.currentSourceBadge = title;
         }
+        if (this.fileName.length === 0) {
+          this.fileName = formatSourcePlayLabel(title, it.definition, it.name);
+        }
+        this.onSourceChange(this.fileKey, this.fileName, this.currentSourceBadge);
       }
     } catch (err) {
       const e = err as BusinessError;
@@ -2087,7 +2100,12 @@ export struct PlayerView {
    * - 断网/失败时仅回退到本地同一文件已有进度或片头，绝不跨版复制 this.pos；
    * - 过时应答或换号后的返回一律丢弃；离线缓存原路径保留，绝不自动更换版本。
    */
-  private async switchEdition(targetKey: string, targetName: string, fromEmbedded: boolean): Promise<void> {
+  private async switchEdition(
+    targetKey: string,
+    targetName: string,
+    fromEmbedded: boolean,
+    targetSourceTitle: string = ''
+  ): Promise<void> {
     const cleanKey: string = targetKey.trim();
     if (cleanKey.length > 0 && cleanKey === this.fileKey && !this.openFailed) {
       if (!fromEmbedded) {
@@ -2126,10 +2144,14 @@ export struct PlayerView {
     this.completed = false;
     this.lastSavedPos = -1;
     this.errorText = '';
-    this.resetClipDraft(this.clipStartMs >= 0 || this.showClipPanel ? '已切换版本，旧起点已清除' : '');
+    const hadPartContext: boolean = this.currentSourceBadge.length > 0 || targetSourceTitle.trim().length > 0;
+    this.resetClipDraft(this.clipStartMs >= 0 || this.showClipPanel
+      ? (hadPartContext ? '已切换分段或版本，旧起点已清除' : '已切换版本，旧起点已清除') : '');
     this.startPos = 0;
     this.fileKey = cleanKey;
     this.fileName = targetName;
+    this.currentSourceBadge = targetSourceTitle.trim();
+    this.onSourceChange(this.fileKey, this.fileName, this.currentSourceBadge);
     this.versions = [];
 
     const localPos: number = this.getLocalEditionPos(cleanKey);
@@ -2145,6 +2167,7 @@ export struct PlayerView {
           return;
         }
         freshDetail = safeDetail(JSON.parse(text) as ItemDetail);
+        this.cachedDetailFiles = freshDetail.files;
       } catch (err) {
         const e = err as BusinessError;
         console.info(`[amane] switch item detail: ${e.code}`);
@@ -2154,20 +2177,33 @@ export struct PlayerView {
       }
     }
 
-    if (freshDetail !== undefined && cleanKey.length > 0 && !hasOffline) {
+    if (freshDetail !== undefined && cleanKey.length > 0) {
       const mf: MediaFile | undefined = findMediaFile(freshDetail.files, cleanKey);
-      if ((mf === undefined && cleanKey.startsWith('f')) || (mf !== undefined && !isFileOnline(mf))) {
+      if (mf !== undefined) {
+        const mfTitle: string = fileSourceTitle(mf);
+        if (mfTitle.length > 0) {
+          this.currentSourceBadge = mfTitle;
+          const rawName: string = targetName.trim().length > 0 ? targetName.trim() : fileBaseName(mf.path);
+          this.fileName = formatSourcePlayLabel(mfTitle, mf.definition, rawName);
+          this.onSourceChange(this.fileKey, this.fileName, this.currentSourceBadge);
+        }
+      }
+      if (!hasOffline && ((mf === undefined && cleanKey.startsWith('f')) || (mf !== undefined && !isFileOnline(mf)))) {
         this.switching = false;
         this.openFailed = true;
-        this.errorText = '该版本当前离线，暂不可播放';
+        this.errorText = mf !== undefined && isFilePart(mf) ? '该分段当前离线，暂不可播放' : '该版本当前离线，暂不可播放';
         return;
       }
     }
 
     this.startPos = resolveSwitchTargetPosition(freshDetail, cleanKey, localPos);
     await this.openMedia(seq, true);
-    if (fromEmbedded && !this.disposed && seq === this.openSeq && !this.openFailed) {
-      this.toast('已切换版本');
+    if (!this.disposed && seq === this.openSeq && !this.openFailed) {
+      if (this.currentSourceBadge.length > 0) {
+        this.toast(`已切换 · ${this.currentSourceBadge}`);
+      } else if (fromEmbedded) {
+        this.toast('已切换版本');
+      }
     }
   }
 
@@ -2198,23 +2234,9 @@ export struct PlayerView {
         this.pickerLoading = false;
         return;
       }
-      const obj = JSON.parse(text) as Record<string, Object>;
-      const raw = obj.items;
-      const out: VerItem[] = [];
-      if (Array.isArray(raw)) {
-        for (let i = 0; i < raw.length; i++) {
-          const it = raw[i] as VerItem;
-          out.push({
-            key: String(it.key),
-            name: String(it.name),
-            size: Number(it.size) || 0,
-            definition: String(it.definition),
-            duration: Number(it.duration) || 0,
-            available: it.available === true
-          });
-        }
-      }
+      const out: StreamItem[] = safeStreams(JSON.parse(text) as StreamList);
       this.versions = out;
+      this.syncCurrentSourceFromStreams(out);
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] versions: ${e.code}`);
@@ -2222,79 +2244,170 @@ export struct PlayerView {
     this.pickerLoading = false;
   }
 
-  /** 版本列表里的分段组键（见 `common/Parts.ets`）：同目录同前缀、至少两段才算。 */
-  private versionPartKeys(): string[] {
-    const names: string[] = [];
-    for (let i = 0; i < this.versions.length; i++) {
-      names.push(this.versions[i].name);
-    }
-    return partGroupKeys(names);
+  private streamKeyOf(v: StreamItem): string {
+    const k: string = v.key.trim();
+    return k.length > 0 ? k : fileKeyOfId(v.file_id);
   }
 
-  /**
-   * 版本 tab 拆成两块：**版本**（不同画质 / 来源）与**分集**（同一部被切开的 cd1/cd2）。
-   *
-   * 之前它们平铺在一个列表里 —— 用户看到「3 个版本」，实际是 1 版 + 3 段
-   * （2026-11-13 反馈：「多版本和分集堆在一起」）。判定保守，见 `common/Parts.ets`。
-   */
-  private versionOnly(): VerItem[] {
-    const keys: string[] = this.versionPartKeys();
-    const out: VerItem[] = [];
+  private isCurrentStream(v: StreamItem): boolean {
+    if (this.fileKey.length === 0) {
+      return false;
+    }
+    return this.streamKeyOf(v) === this.fileKey;
+  }
+
+  private syncCurrentSourceFromStreams(list: StreamItem[]): void {
+    if (this.fileKey.length === 0) {
+      return;
+    }
+    for (let i = 0; i < list.length; i++) {
+      const s: StreamItem = list[i];
+      if (this.isCurrentStream(s)) {
+        const mf: MediaFile | undefined = matchStreamFile(this.cachedDetailFiles, s);
+        const title: string = streamSourceTitle(s, mf);
+        if (title.length > 0) {
+          this.currentSourceBadge = title;
+          this.fileName = formatSourcePlayLabel(title, s.definition, s.name);
+          this.onSourceChange(this.fileKey, this.fileName, this.currentSourceBadge);
+        } else if (this.fileName.length === 0 && s.name.length > 0) {
+          this.fileName = s.name;
+        }
+        return;
+      }
+    }
+  }
+
+  /** 仅按服务端分段字段区分版本与分段，严格保留服务端返回顺序，不在端侧猜文件名或重排。 */
+  private versionOnly(): StreamItem[] {
+    const out: StreamItem[] = [];
     for (let i = 0; i < this.versions.length; i++) {
-      if (!inPartGroup(this.versions[i].name, keys)) {
-        out.push(this.versions[i]);
+      const s: StreamItem = this.versions[i];
+      const mf: MediaFile | undefined = matchStreamFile(this.cachedDetailFiles, s);
+      if (!isStreamPart(s, mf)) {
+        out.push(s);
       }
     }
     return out;
   }
 
-  private partOnly(): VerItem[] {
-    const keys: string[] = this.versionPartKeys();
-    const out: VerItem[] = [];
+  private partOnly(): StreamItem[] {
+    const out: StreamItem[] = [];
     for (let i = 0; i < this.versions.length; i++) {
-      if (inPartGroup(this.versions[i].name, keys)) {
-        out.push(this.versions[i]);
+      const s: StreamItem = this.versions[i];
+      const mf: MediaFile | undefined = matchStreamFile(this.cachedDetailFiles, s);
+      if (isStreamPart(s, mf)) {
+        out.push(s);
       }
     }
-    out.sort((a: VerItem, b: VerItem) => partNoOf(a.name) - partNoOf(b.name));
-    return out;
+    return out.sort(legacyPartOrder);
   }
 
-  /** 选集面板里的一行：版本与分集共用同一套渲染，只有分组标题不同。 */
+  private partOnlySummary(): string {
+    return summarizeStreams(this.partOnly(), this.cachedDetailFiles);
+  }
+
+  private pickerSourceTabLabel(): string {
+    const pCount: number = this.partOnly().length;
+    const vCount: number = this.versionOnly().length;
+    if (pCount === 0) {
+      return `${this.versions.length} 个版本`;
+    }
+    if (vCount === 0) {
+      return this.partOnlySummary();
+    }
+    return `版本 (${vCount}) · 分段`;
+  }
+
+  private verTitle(v: StreamItem): string {
+    return streamSourceTitle(v, matchStreamFile(this.cachedDetailFiles, v));
+  }
+
+  private verIsPart(v: StreamItem): boolean {
+    return isStreamPart(v, matchStreamFile(this.cachedDetailFiles, v));
+  }
+
+  private verDuration(v: StreamItem): number {
+    if (v.duration > 0) {
+      return v.duration;
+    }
+    const mf: MediaFile | undefined = matchStreamFile(this.cachedDetailFiles, v);
+    return mf !== undefined && mf.duration > 0 ? mf.duration : 0;
+  }
+
+  /** 选集面板里的一行：版本与分段共用同一套渲染，同集多份保留画质/文件/时长线索。 */
   @Builder
-  VerRow(v: VerItem) {
+  VerRow(v: StreamItem) {
     Row({ space: 10 }) {
-      if (v.key === this.fileKey) {
+      if (this.isCurrentStream(v)) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(12)
           .fontColor([Theme.ACCENT_INK])
       }
       Column({ space: 4 }) {
-        Text(v.name)
-          .fontSize(12)
-          .fontWeight(v.key === this.fileKey ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(v.key === this.fileKey ? Theme.TEXT : Theme.TEXT_DIM)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        if (this.verTitle(v).length > 0) {
+          Text(this.verTitle(v))
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.isCurrentStream(v) ? Theme.TEXT : Theme.TEXT_DIM)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          if (v.name.trim().length > 0 && v.name.trim() !== this.verTitle(v)) {
+            Text(v.name.trim())
+              .fontSize(10)
+              .fontColor(Theme.TEXT_FAINT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+        } else {
+          Text(v.name)
+            .fontSize(12)
+            .fontWeight(this.isCurrentStream(v) ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.isCurrentStream(v) ? Theme.TEXT : Theme.TEXT_DIM)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
         Row({ space: 6 }) {
           if (v.definition.length > 0) {
             Text(v.definition)
               .fontSize(9)
-              .fontColor(v.key === this.fileKey ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+              .fontColor(this.isCurrentStream(v) ? Theme.ACCENT_INK : Theme.TEXT_DIM)
               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .backgroundColor(v.key === this.fileKey ? Theme.accentAlpha(0.18) : '#1FFFFFFF')
+              .backgroundColor(this.isCurrentStream(v) ? Theme.accentAlpha(0.18) : '#1FFFFFFF')
               .borderRadius(6)
           }
-          Text(`${Math.round(v.size / 1048576)} MB`)
-            .fontSize(9)
-            .fontColor(Theme.TEXT_FAINT)
-            .fontFeature('"tnum" 1')
+          if (v.size > 0 || !this.verIsPart(v)) {
+            Text(`${Math.round(v.size / 1048576)} MB`)
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+              .fontFeature('"tnum" 1')
+          }
+          if (this.verDuration(v) > 0) {
+            Text(clock(this.verDuration(v)))
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+              .fontFeature('"tnum" 1')
+          } else if (this.verIsPart(v)) {
+            Text('时长未知')
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+          }
+          if (v.library.length > 0) {
+            Text(v.library)
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
         }
+        .width('100%')
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
-      if (v.key === this.fileKey) {
+      if (this.isCurrentStream(v)) {
         Text('当前')
           .fontSize(9)
           .fontWeight(FontWeight.Medium)
@@ -2308,9 +2421,9 @@ export struct PlayerView {
     .width('100%')
     .padding({ left: 12, right: 12, top: 9, bottom: 9 })
     .borderRadius(12)
-    .backgroundColor(v.key === this.fileKey ? Theme.accentAlpha(0.16) : '#00000000')
+    .backgroundColor(this.isCurrentStream(v) ? Theme.accentAlpha(0.16) : '#00000000')
     .border({
-      width: v.key === this.fileKey ? 0.75 : 0,
+      width: this.isCurrentStream(v) ? 0.75 : 0,
       color: Theme.accentAlpha(0.48)
     })
     .onClick(() => {
@@ -2355,9 +2468,11 @@ export struct PlayerView {
     }
   }
 
-  /** 换版本：走共享防竞态切换，按目标版自身记录或片头起播，不跨版复制位置。 */
-  private pickVersion(v: VerItem): void {
-    this.switchEdition(v.key, v.name, false);
+  /** 换版本/分段：走共享防竞态切换，按目标文件自身记录或片头起播，不跨文件复制位置。 */
+  private pickVersion(v: StreamItem): void {
+    const title: string = this.verTitle(v);
+    const label: string = formatSourcePlayLabel(title, v.definition, v.name);
+    this.switchEdition(this.streamKeyOf(v), label, false, title);
   }
 
   /** 换到同系列的另一部片：整页重开最稳（等于从详情页点进来）。 */
@@ -3994,6 +4109,34 @@ export struct PlayerView {
         })
       }
 
+      // 竖屏 16:9 紧凑态当前分段提示与切换入口（仅在服务端返回安全展示名时显示，普通剪辑不额外占位）
+      if (this.viewMode === 'portrait' && this.showControls && !this.collapsedChrome()
+        && !this.screenLocked && !this.pipActive && this.currentSourceBadge.length > 0
+        && !this.tempSpeedActive && this.skipToastTitle.length === 0) {
+        Row({ space: 4 }) {
+          Text(this.currentSourceBadge)
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ACCENT_INK)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 160 })
+          Text('切换 ›')
+            .fontSize(9.5)
+            .fontColor(Theme.TEXT_DIM)
+            .maxLines(1)
+        }
+        .padding({ left: 9, right: 8, top: 4, bottom: 4 })
+        .borderRadius(12)
+        .backgroundColor(Theme.alphaOf(Theme.BG, 0.56))
+        .backdropBlur(18)
+        .border({ width: 0.6, color: Theme.accentAlpha(0.45) })
+        .position({ x: 10, y: 44 })
+        .onClick(() => {
+          this.openPicker();
+        })
+      }
+
       // 弹幕层（B 站式）：从右往左飞，按轨道排，不吃触摸。
       if (this.danmuOn && this.live.length > 0 && !this.shrunken()) {
         Stack({ alignContent: Alignment.TopStart }) {
@@ -4434,13 +4577,15 @@ export struct PlayerView {
 
             // 丝绒双 Tab 分段胶囊
             Row({ space: 6 }) {
-              Text(`${this.versions.length} 个版本`)
+              Text(this.pickerSourceTabLabel())
                 .fontSize(12)
                 .fontWeight(this.pickerTab === 'version' ? FontWeight.Medium : FontWeight.Normal)
                 .fontColor(this.pickerTab === 'version' ? Theme.ACCENT_INK : Theme.TEXT_DIM)
                 .layoutWeight(1)
                 .height(32)
                 .textAlign(TextAlign.Center)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .backgroundColor(this.pickerTab === 'version' ? Theme.accentAlpha(0.22) : '#00000000')
                 .border({
                   width: this.pickerTab === 'version' ? 0.75 : 0,
@@ -4488,21 +4633,21 @@ export struct PlayerView {
             Scroll() {
               if (this.pickerTab === 'version') {
                 Column({ space: 4 }) {
-                  ForEach(this.versionOnly(), (v: VerItem) => {
+                  ForEach(this.versionOnly(), (v: StreamItem) => {
                     this.VerRow(v)
-                  }, (v: VerItem) => `ver-${v.key}`)
+                  }, (v: StreamItem) => `ver-${this.streamKeyOf(v)}-${this.isCurrentStream(v) ? 1 : 0}`)
                   if (this.partOnly().length > 0) {
                     Row() {
-                      Text(`分集 · ${partsHint(this.partOnly().length)}`)
+                      Text(this.partOnlySummary())
                         .fontSize(10)
                         .fontColor(Theme.TEXT_FAINT)
                     }
                     .width('100%')
                     .padding({ left: 10, right: 10, top: 8, bottom: 2 })
 
-                    ForEach(this.partOnly(), (v: VerItem) => {
+                    ForEach(this.partOnly(), (v: StreamItem) => {
                       this.VerRow(v)
-                    }, (v: VerItem) => `part-${v.key}`)
+                    }, (v: StreamItem) => `part-${this.streamKeyOf(v)}-${this.isCurrentStream(v) ? 1 : 0}`)
                   }
                 }
                 .width('100%')

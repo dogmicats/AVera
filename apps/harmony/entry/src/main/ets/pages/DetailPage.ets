@@ -15,7 +15,10 @@ import {
   StreamList
 } from '../common/Types';
 import { clock, runtimeText, scoreText, sizeText, dateText } from '../common/Util';
-import { safeDetail, safeItems, safeStreams } from '../common/Safe';
+import {
+  fileSourceTitle, formatSourcePlayLabel, isFilePart, isStreamPart, matchStreamFile,
+  safeDetail, safeItems, safeStreams, streamSourceTitle, legacyPartOrder, summarizeStreams, summarizeParts
+} from '../common/Safe';
 import {
   DetailPlayPlan, EditionPosition, fileBaseName, fileKeyOfId, fileNameOfKey, findMediaFile,
   isFileOnline, resolveAutoplayPlan, resolveDetailPrimaryPlan, resolveEditionPosition,
@@ -36,7 +39,6 @@ import { CollectionSheet } from '../ext/collections/CollectionSheet';
 import { CastSheet } from '../ext/cast/CastSheet';
 import { Downloader, OfflineTask, NEED_WIFI } from '../common/Downloader';
 import { Reason, ReasonLine } from '../common/Reason';
-import { inPartGroup, partGroupKeys, partNoOf, partsHint } from '../common/Parts';
 import { RatingStars, rateColor, rateLabel } from '../ext/ratings/RatingStars';
 import { StillsWall } from '../view/StillsWall';
 import { PosterCard } from '../view/PosterCard';
@@ -74,7 +76,9 @@ import { PendingDecide, PickRow, StillParams, StreamChoiceResult, WARM_AT, empty
 interface BookmarkVersionOption {
   sourceId: number;
   key: string;
+  title: string;
   name: string;
+  isPart: boolean;
   duration: number;
   definition: string;
   library: string;
@@ -102,6 +106,7 @@ export struct DetailPage {
   @State playerOn: boolean = false;
   @State pKey: string = '';
   @State pName: string = '';
+  @State pSourceTitle: string = '';
   @State pPos: number = 0;
   /** 页内播放器当前形态（由 PlayerView 上报）：返回键据此先退全屏。 */
   @State pMode: string = 'portrait';
@@ -479,7 +484,8 @@ export struct DetailPage {
     // 用页面自己的起播链路（亮点条也是它）：`startAt` 只消费一次，
     // 直接设 pPos + playerOn 会让播放器挂在「反复 seek 到 0」的死循环里（真机 22:42 抓到）。
     this.pKey = h.fileKey;
-    this.pName = h.fileName;
+    this.pName = this.resolvePlayLabel(h.fileKey, h.fileName);
+    this.pSourceTitle = this.sourceTitleOfKey(h.fileKey);
     this.playAt(h.pos, h.fileKey, h.fileName);
   }
 
@@ -798,21 +804,88 @@ export struct DetailPage {
     return id > 0 ? `库 ${id}` : '';
   }
 
-  /** 可播版本（streams）里的分段组键，口径与文件列表一致。 */
-  private streamPartKeys(): string[] {
-    const names: string[] = [];
-    for (let i = 0; i < this.streams.length; i++) {
-      names.push(this.streams[i].name);
+  /** 按来源 id / f<id> 严格匹配已拉取的流条目，绝不按列表顺序或文件名猜测。 */
+  private findStreamByKey(fileKey: string): StreamItem | undefined {
+    const key: string = fileKey.trim();
+    if (key.length === 0) {
+      return undefined;
     }
-    return partGroupKeys(names);
+    for (let i = 0; i < this.streams.length; i++) {
+      const s: StreamItem = this.streams[i];
+      if (s.key.trim() === key || (s.file_id > 0 && fileKeyOfId(s.file_id) === key)) {
+        return s;
+      }
+    }
+    return undefined;
+  }
+
+  private sourceTitleOfKey(fileKey: string): string {
+    const key: string = fileKey.trim();
+    if (key.length === 0) {
+      return '';
+    }
+    const mf: MediaFile | undefined = findMediaFile(this.detail.files, key);
+    const st: StreamItem | undefined = this.findStreamByKey(key);
+    if (st !== undefined) {
+      return streamSourceTitle(st, mf);
+    }
+    return mf !== undefined ? fileSourceTitle(mf) : '';
+  }
+
+  private resolvePlayLabel(fileKey: string, fallbackName: string): string {
+    const key: string = fileKey.trim();
+    const mf: MediaFile | undefined = key.length > 0 ? findMediaFile(this.detail.files, key) : undefined;
+    const st: StreamItem | undefined = key.length > 0 ? this.findStreamByKey(key) : undefined;
+    const title: string = st !== undefined
+      ? streamSourceTitle(st, mf) : (mf !== undefined ? fileSourceTitle(mf) : '');
+    const def: string = st !== undefined && st.definition.length > 0
+      ? st.definition : (mf !== undefined ? mf.definition : '');
+    const raw: string = fallbackName.trim().length > 0
+      ? fallbackName.trim()
+      : (st !== undefined && st.name.trim().length > 0
+        ? st.name.trim()
+        : (mf !== undefined ? this.fileName(mf.path) : ''));
+    return formatSourcePlayLabel(title, def, raw);
+  }
+
+  private filePlayLabel(file: MediaFile): string {
+    return formatSourcePlayLabel(fileSourceTitle(file), file.definition, this.fileName(file.path));
+  }
+
+  private streamPlayLabel(s: StreamItem): string {
+    const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+    const title: string = streamSourceTitle(s, mf);
+    const def: string = s.definition.length > 0 ? s.definition : (mf !== undefined ? mf.definition : '');
+    const raw: string = s.name.trim().length > 0 ? s.name.trim() : (mf !== undefined ? this.fileName(mf.path) : '');
+    return formatSourcePlayLabel(title, def, raw);
+  }
+
+  private hasPartFiles(): boolean {
+    for (let i = 0; i < this.detail.files.length; i++) {
+      if (isFilePart(this.detail.files[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasPartStreams(): boolean {
+    for (let i = 0; i < this.streams.length; i++) {
+      const mf: MediaFile | undefined = matchStreamFile(this.detail.files, this.streams[i]);
+      if (isStreamPart(this.streams[i], mf)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private versionStreams(): StreamItem[] {
-    const keys: string[] = this.streamPartKeys();
     const out: StreamItem[] = [];
     for (let i = 0; i < this.streams.length; i++) {
-      if (!inPartGroup(this.streams[i].name, keys)) {
-        out.push(this.streams[i]);
+      const s: StreamItem = this.streams[i];
+      const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+      if (!isStreamPart(s, mf)) {
+        out.push(s);
       }
     }
     if (this.arrivalKey.length > 0) {
@@ -822,71 +895,130 @@ export struct DetailPage {
     return out;
   }
 
+  /** 严格按服务端返回顺序保留分段（在线优先且已按集号排好），不在端侧按文件名重排。 */
   private partStreams(): StreamItem[] {
-    const keys: string[] = this.streamPartKeys();
     const out: StreamItem[] = [];
     for (let i = 0; i < this.streams.length; i++) {
-      if (inPartGroup(this.streams[i].name, keys)) {
-        out.push(this.streams[i]);
+      const s: StreamItem = this.streams[i];
+      const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+      if (isStreamPart(s, mf)) {
+        out.push(s);
       }
     }
-    out.sort((a: StreamItem, b: StreamItem) => partNoOf(a.name) - partNoOf(b.name));
-    return out;
+    return out.sort(legacyPartOrder);
   }
 
-  /** 分段组键（见 `common/Parts.ets`）：同目录同前缀、至少两段才算一组分段。 */
-  private filePartKeys(): string[] {
-    const paths: string[] = [];
-    for (let i = 0; i < this.detail.files.length; i++) {
-      paths.push(this.detail.files[i].path);
-    }
-    return partGroupKeys(paths);
-  }
-
-  /**
-   * 文件区拆两块（2026-11-13 用户反馈：多版本与分集堆在一起）。
-   *
-   * **版本** = 同一部的不同画质 / 来源（4K、破解、有码）；
-   * **分集** = 同一部被切开的 cd1/cd2/cd3（碟片容量所限），它们不是版本。
-   */
   private versionFiles(): MediaFile[] {
-    const keys: string[] = this.filePartKeys();
     const out: MediaFile[] = [];
     for (let i = 0; i < this.detail.files.length; i++) {
-      if (!inPartGroup(this.detail.files[i].path, keys)) {
+      if (!isFilePart(this.detail.files[i])) {
         out.push(this.detail.files[i]);
       }
     }
     return out;
   }
 
+  /** 严格按服务端返回顺序保留分段文件，同集多份全部保留。 */
   private partFiles(): MediaFile[] {
-    const keys: string[] = this.filePartKeys();
     const out: MediaFile[] = [];
     for (let i = 0; i < this.detail.files.length; i++) {
-      if (inPartGroup(this.detail.files[i].path, keys)) {
+      if (isFilePart(this.detail.files[i])) {
         out.push(this.detail.files[i]);
       }
     }
-    // 按段号排：cd1 必须在 cd2 前面（入库顺序不保证）
-    out.sort((a: MediaFile, b: MediaFile) => partNoOf(a.path) - partNoOf(b.path));
-    return out;
+    return out.sort(legacyPartOrder);
   }
 
-  /** 文件区标题：分段不再算进「版本」里；全是分段时不写「版本（0）」。 */
+  private partFilesSummary(): string {
+    return summarizeParts(this.partFiles());
+  }
+
+  private partStreamsSummary(): string {
+    return summarizeStreams(this.partStreams(), this.detail.files);
+  }
+
+  private versionSheetTitle(): string {
+    const hasParts: boolean = this.streams.length > 0 ? this.hasPartStreams() : this.hasPartFiles();
+    if (!hasParts) {
+      return this.detail.files.length > 1 ? '选择版本' : '选择流';
+    }
+    const hasVers: boolean = this.streams.length > 0
+      ? this.versionStreams().length > 0 : this.versionFiles().length > 0;
+    return hasVers ? '选择版本 / 分段' : '选择分段';
+  }
+
+  private fileResumePos(file: MediaFile): number {
+    const key: string = fileKeyOfId(file.id);
+    return key.length > 0 ? resolveEditionPosition(this.detail, key).position : 0;
+  }
+
+  private activePartKey(): string {
+    if (this.playerOn && this.pKey.length > 0) {
+      return this.pKey;
+    }
+    return this.primaryPlayPlan().fileKey;
+  }
+
+  private hasDuplicatePartNumber(file: MediaFile): boolean {
+    if (file.part_number === undefined) {
+      return false;
+    }
+    const pn: number = file.part_number;
+    const pg: number = file.part_group !== undefined ? file.part_group : 1;
+    let count: number = 0;
+    for (let i = 0; i < this.detail.files.length; i++) {
+      const f: MediaFile = this.detail.files[i];
+      if (f.part_number === pn && (f.part_group !== undefined ? f.part_group : 1) === pg) {
+        count++;
+        if (count > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private partChipMeta(file: MediaFile): string {
+    const clues: string[] = [];
+    clues.push(file.duration > 0 ? clock(file.duration) : '时长未知');
+    const pos: number = this.fileResumePos(file);
+    if (pos > 5) {
+      clues.push(`续播 ${clock(pos)}`);
+    }
+    if (!isFileOnline(file)) {
+      clues.push('暂离线');
+    } else if (this.hasDuplicatePartNumber(file)) {
+      const lib: string = this.libraryName(file.library_id);
+      if (lib.length > 0) {
+        clues.push(lib);
+      }
+      if (file.size > 0) {
+        clues.push(sizeText(file.size));
+      } else if (lib.length === 0) {
+        const fn: string = this.fileName(file.path);
+        if (fn.length > 0) {
+          clues.push(fn);
+        }
+      }
+    }
+    return clues.join(' · ');
+  }
+
+  /** 文件区标题：分段不再算进「版本」里；普通剪辑与老服务端保持原显示。 */
   private filesTitle(): string {
     const v: number = this.versionFiles().length;
     const p: number = this.partFiles().length;
     if (p === 0) {
       return v > 1 ? `版本（${v}）· 点一行播这个文件` : `文件（${v}）`;
     }
+    const summary: string = this.partFilesSummary();
     if (v === 0) {
-      return `分集（${p} 段）· 点一行播这个文件`;
+      return `${summary} · 点一行播这个文件`;
     }
-    return `版本（${v}）· 分集 ${p} 段`;
+    return `版本（${v}）· ${summary}`;
   }
 
-  /** 一行文件（含右滑删除扩展的包裹）：版本区与分集区共用。 */
+  /** 一行文件（含右滑删除扩展的包裹）：版本区与分段区共用。 */
   @Builder
   FileEntry(file: MediaFile) {
     if (AppConfig.ENABLE_LOCAL_DELETE) {
@@ -895,7 +1027,7 @@ export struct DetailPage {
         fileId: file.id,
         number: this.detail.number,
         onTap: () => {
-          this.playFile(`f${file.id}`, this.fileName(file.path));
+          this.playFile(fileKeyOfId(file.id), this.filePlayLabel(file));
         },
         onDeleted: (fileId: number, mode: string, freed: number) => {
           this.afterDelete(fileId, mode, freed);
@@ -910,22 +1042,40 @@ export struct DetailPage {
       }
       .width('100%')
       .onClick(() => {
-        this.playFile(`f${file.id}`, this.fileName(file.path));
+        this.playFile(fileKeyOfId(file.id), this.filePlayLabel(file));
       })
     }
   }
 
-  /** 一行文件：文件名 + 清晰度 / 所在库 / 体积，点一下直接播这个版本。 */
+  /** 一行文件：分段显示服务端安全展示名 + 文件线索；普通剪辑与老服务端保持原文件名显示。 */
   @Builder
   FileRow(file: MediaFile) {
     Row({ space: 8 }) {
       Column({ space: 3 }) {
-        Text(this.fileName(file.path))
-          .fontSize(11)
-          .fontColor(Theme.TEXT)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        if (fileSourceTitle(file).length > 0) {
+          Text(fileSourceTitle(file))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          if (this.fileName(file.path).length > 0 && this.fileName(file.path) !== fileSourceTitle(file)) {
+            Text(this.fileName(file.path))
+              .fontSize(10)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+        } else {
+          Text(this.fileName(file.path))
+            .fontSize(11)
+            .fontColor(Theme.TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
         Row({ space: 5 }) {
           Text(file.definition.length > 0 ? file.definition : '视频')
             .fontSize(9)
@@ -941,9 +1091,28 @@ export struct DetailPage {
               .backgroundColor('#2AF2C14E')
               .borderRadius(4)
           }
-          Text(sizeText(file.size))
-            .fontSize(9)
-            .fontColor(Theme.TEXT_FAINT)
+          if (file.size > 0 || !isFilePart(file)) {
+            Text(sizeText(file.size))
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+          }
+          if (isFilePart(file)) {
+            Text(file.duration > 0 ? clock(file.duration) : '时长未知')
+              .fontSize(9)
+              .fontColor(Theme.TEXT_FAINT)
+              .fontFeature('"tnum" 1')
+          }
+          if (this.fileResumePos(file) > 5) {
+            Text(`续播 ${clock(this.fileResumePos(file))}`)
+              .fontSize(9)
+              .fontColor(Theme.ACCENT_INK)
+              .fontFeature('"tnum" 1')
+          }
+          if (!isFileOnline(file)) {
+            Text('暂离线')
+              .fontSize(9)
+              .fontColor(Theme.DANGER)
+          }
         }
         .width('100%')
       }
@@ -958,6 +1127,82 @@ export struct DetailPage {
     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
     .backgroundColor(Theme.BG_RAISED)
     .borderRadius(6)
+  }
+
+  /** 仅对确有分段的作品展示紧凑分段入口：保留全部可见段与同集多份，无时长照常展示并标时长未知。 */
+  @Builder
+  PartStrip() {
+    if (this.hasPartFiles()) {
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text(this.partFilesSummary())
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT_DIM)
+          Blank()
+          Text('全部 ›')
+            .fontSize(11)
+            .fontColor(Theme.ACCENT_INK)
+            .onClick(() => {
+              this.openVersions();
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(this.partFiles(), (f: MediaFile) => {
+              Column({ space: 3 }) {
+                Row({ space: 5 }) {
+                  Text(fileSourceTitle(f))
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(fileKeyOfId(f.id) === this.activePartKey() ? Theme.ACCENT_INK : Theme.TEXT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (f.definition.length > 0) {
+                    Text(f.definition)
+                      .fontSize(9)
+                      .fontColor(Theme.TEXT_DIM)
+                      .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+                      .backgroundColor(Theme.accentAlpha(0.14))
+                      .borderRadius(4)
+                  }
+                }
+                .alignItems(VerticalAlign.Center)
+
+                Text(this.partChipMeta(f))
+                  .fontSize(9.5)
+                  .fontColor(Theme.TEXT_FAINT)
+                  .fontFeature('"tnum" 1')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .constraintSize({ minWidth: 108, maxWidth: 210 })
+              .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+              .backgroundColor(fileKeyOfId(f.id) === this.activePartKey() ? Theme.accentAlpha(0.16) : Theme.CARD)
+              .border({
+                width: 0.75,
+                color: fileKeyOfId(f.id) === this.activePartKey() ? Theme.inkAlpha(0.45) : Theme.STROKE
+              })
+              .borderRadius(12)
+              .opacity(isFileOnline(f) || this.hasOfflineFor(fileKeyOfId(f.id)) ? 1 : 0.6)
+              .onClick(() => {
+                this.playFile(fileKeyOfId(f.id), this.filePlayLabel(f));
+              })
+            }, (f: MediaFile) => `pchip-${f.id}-${fileKeyOfId(f.id) === this.activePartKey() ? 1 : 0}-${Math.trunc(this.fileResumePos(f))}`)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .margin({ top: 12 })
+    }
   }
 
   /**
@@ -1141,7 +1386,8 @@ export struct DetailPage {
       FloatBox.close(this.getUIContext());
       if (s !== undefined && s.mid === this.metaId) {
         this.pKey = s.fileKey;
-        this.pName = s.fileName;
+        this.pName = this.resolvePlayLabel(s.fileKey, s.fileName);
+        this.pSourceTitle = this.sourceTitleOfKey(s.fileKey);
         this.pPos = s.pos;
         this.playerOn = true;
       }
@@ -1427,8 +1673,12 @@ export struct DetailPage {
     } else if (this.arrivalPending > 0 && this.detail.id === reqMid) {
       const key: string = fileKeyOfId(this.arrivalPending);
       this.arrivalPending = 0;
-      const found: boolean = findMediaFile(this.detail.files, key) !== undefined;
-      this.openVersions(found ? '这次更新的版本已标出。' : '这次更新的版本暂不可用，可查看其他版本。', -1, key);
+      const mf: MediaFile | undefined = findMediaFile(this.detail.files, key);
+      const label: string = mf !== undefined ? fileSourceTitle(mf) : '';
+      const hint: string = mf !== undefined
+        ? (label.length > 0 ? `这次更新的「${label}」已标出。` : '这次更新的版本已标出。')
+        : (this.hasPartFiles() ? '这次更新的分段暂不可用，可查看其他分段或版本。' : '这次更新的版本暂不可用，可查看其他版本。');
+      this.openVersions(hint, -1, key);
     }
     // 分类归属与待下载状态共享同一次 /facets 请求，消除重复拉取
     if (AppConfig.ENABLE_FACETS) {
@@ -1777,7 +2027,8 @@ export struct DetailPage {
       return;
     }
     this.pKey = plan.fileKey;
-    this.pName = plan.fileName;
+    this.pName = this.resolvePlayLabel(plan.fileKey, plan.fileName);
+    this.pSourceTitle = this.sourceTitleOfKey(plan.fileKey);
     this.pPos = plan.position;
     this.playerOn = true;
   }
@@ -1813,7 +2064,12 @@ export struct DetailPage {
       this.playAt(sec, key, '');
       return;
     }
-    this.openVersions(`原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。`, sec);
+    this.openVersions(
+      this.hasPartFiles()
+        ? `原分段或版本未确定。请选择一项从 ${clock(sec)} 播放，仅这次使用。`
+        : `原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。`,
+      sec
+    );
   }
 
   private cancelBookmarkFlow(): void {
@@ -1868,25 +2124,29 @@ export struct DetailPage {
     const seen: number[] = [];
     for (let i: number = 0; i < this.streams.length; i++) {
       const s: StreamItem = this.streams[i];
-      const sid: number = parseSourceId(s.key);
-      if (sid <= 0 || seen.indexOf(sid) >= 0 || !this.isKeyPlayable(s.key)) {
+      const key: string = s.key.trim().length > 0 ? s.key.trim() : fileKeyOfId(s.file_id);
+      const sid: number = parseSourceId(key);
+      if (sid <= 0 || seen.indexOf(sid) >= 0 || !this.isKeyPlayable(key)) {
         continue;
       }
-      const mf: MediaFile | undefined = findMediaFile(this.detail.files, s.key);
+      const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+      const title: string = streamSourceTitle(s, mf);
       const name: string = s.name.trim().length > 0
         ? s.name.trim() : (mf !== undefined ? fileBaseName(mf.path).trim() : '');
       const dur: number = s.duration > 0 ? s.duration : (mf !== undefined && mf.duration > 0 ? mf.duration : 0);
-      if (name.length === 0 || dur <= 0) {
+      if (title.length === 0 && name.length === 0) {
         continue;
       }
       seen.push(sid);
       const opt: BookmarkVersionOption = {
         sourceId: sid,
-        key: s.key,
+        key: key,
+        title: title,
         name: name,
+        isPart: isStreamPart(s, mf),
         duration: dur,
-        definition: s.definition,
-        library: s.library
+        definition: s.definition.length > 0 ? s.definition : (mf !== undefined ? mf.definition : ''),
+        library: s.library.length > 0 ? s.library : (mf !== undefined ? this.libraryName(mf.library_id) : '')
       };
       out.push(opt);
     }
@@ -1898,16 +2158,19 @@ export struct DetailPage {
         if (sid <= 0 || seen.indexOf(sid) >= 0 || !this.isKeyPlayable(key)) {
           continue;
         }
+        const title: string = fileSourceTitle(f);
         const name: string = fileBaseName(f.path).trim();
         const dur: number = f.duration > 0 ? f.duration : 0;
-        if (name.length === 0 || dur <= 0) {
+        if (title.length === 0 && name.length === 0) {
           continue;
         }
         seen.push(sid);
         const opt: BookmarkVersionOption = {
           sourceId: sid,
           key: key,
+          title: title,
           name: name,
+          isPart: isFilePart(f),
           duration: dur,
           definition: f.definition,
           library: this.libraryName(f.library_id)
@@ -1963,11 +2226,14 @@ export struct DetailPage {
       await this.submitChapterBookmark(ch, sourceId, seq, mid, session);
       return;
     }
+    const hasPartsBefore: boolean = this.hasPartStreams() || this.hasPartFiles();
     this.bookmarkBusy = false;
     this.bookmarkSavingIdx = -1;
     this.bookmarkChapter = ch;
-    this.bookmarkSheetTitle = '选择要收藏的版本';
-    this.bookmarkSheetNotice = '未能唯一确认本章对应版本，请从以下明确可播版本中选择。';
+    this.bookmarkSheetTitle = hasPartsBefore ? '选择要收藏的分段或版本' : '选择要收藏的版本';
+    this.bookmarkSheetNotice = hasPartsBefore
+      ? '未能唯一确认本章对应的分段或版本，请从以下可播项中选择。'
+      : '未能唯一确认本章对应版本，请从以下明确可播版本中选择。';
     this.bookmarkSheetError = '';
     this.bookmarkCanPick = true;
     this.bookmarkNeedRefresh = false;
@@ -1984,6 +2250,18 @@ export struct DetailPage {
       this.bookmarkLoadingOptions = false;
     }
     const opts: BookmarkVersionOption[] = this.collectBookmarkVersionOptions();
+    let hasPartOpt: boolean = false;
+    for (let i: number = 0; i < opts.length; i++) {
+      if (opts[i].isPart) {
+        hasPartOpt = true;
+        break;
+      }
+    }
+    const hasParts: boolean = hasPartsBefore || this.hasPartStreams() || hasPartOpt;
+    if (hasParts) {
+      this.bookmarkSheetTitle = '选择要收藏的分段或版本';
+      this.bookmarkSheetNotice = '未能唯一确认本章对应的分段或版本，请从以下可播项中选择。';
+    }
     this.bookmarkOptions = opts;
     if (opts.length === 0) {
       this.bookmarkNeedRefresh = true;
@@ -1991,7 +2269,9 @@ export struct DetailPage {
         this.bookmarkSheetError = '版本列表加载失败，请重试或刷新页面后再试。';
         this.bookmarkCanRetry = true;
       } else {
-        this.bookmarkSheetError = '没有可用的在线版本（需具备版本名与时长），请刷新核对影片文件。';
+        this.bookmarkSheetError = hasParts
+          ? '没有可用的在线分段或版本，请刷新核对影片文件。'
+          : '没有可用的在线版本，请刷新核对影片文件。';
       }
     }
   }
@@ -2372,7 +2652,8 @@ export struct DetailPage {
       this.flash(other);
       return;
     }
-    this.flash(ok > 0 ? `已把 ${ok} 个版本排进队列` : '这些版本都已经下过或在队列里了');
+    const unit: string = this.hasPartStreams() ? '文件' : '版本';
+    this.flash(ok > 0 ? `已把 ${ok} 个${unit}排进队列` : `这些${unit}都已经下过或在队列里了`);
   }
 
   private playFile(fileKey: string, fileName: string): void {
@@ -2397,22 +2678,30 @@ export struct DetailPage {
         }
       } else {
         this.startAt = explicitStart;
-        this.openVersions('有多个版本，请选择要播放的版本');
+        const pickHint: string = this.hasPartFiles()
+          ? (this.versionFiles().length === 0 ? '该片包含多个分段，请选择要播放的分段' : '有多个版本或分段，请选择要播放的文件')
+          : '有多个版本，请选择要播放的版本';
+        this.openVersions(pickHint);
         return;
       }
     }
     if (key.length > 0 && !this.isKeyPlayable(key)) {
-      const missing: boolean = this.detail.files.length > 0 && findMediaFile(this.detail.files, key) === undefined;
-      const hint: string = missing ? '该版本已不存在，请选择其他版本' : '该版本当前离线，暂不可播放';
+      const mf: MediaFile | undefined = findMediaFile(this.detail.files, key);
+      const missing: boolean = this.detail.files.length > 0 && mf === undefined;
+      const isPart: boolean = mf !== undefined && isFilePart(mf);
+      const hint: string = missing
+        ? (this.hasPartFiles() ? '该分段或版本已不存在，请选择其他文件' : '该版本已不存在，请选择其他版本')
+        : (isPart ? '该分段当前离线，暂不可播放' : '该版本当前离线，暂不可播放');
       this.flash(hint);
       if (this.detail.files.length > 1) {
         this.openVersions(hint);
       }
       return;
     }
-    if (name.length === 0 && key.length > 0) {
-      name = fileNameOfKey(this.detail.files, key);
+    if (key.length > 0) {
+      name = this.resolvePlayLabel(key, name);
     }
+    const sourceTitle: string = key.length > 0 ? this.sourceTitleOfKey(key) : '';
     // 2.6.1.34 保留：已完播不强制从头；但仅续播所选 fileKey 自己的记录，绝不跨版套用
     const ep: EditionPosition = resolveEditionPosition(this.detail, key);
     const start: number = explicitStart >= 0 ? explicitStart : ep.position;
@@ -2428,6 +2717,7 @@ export struct DetailPage {
     if (Store.I.prefString('player_open_mode', 'bili') === 'bili') {
       this.pKey = key;
       this.pName = name;
+      this.pSourceTitle = sourceTitle;
       this.pPos = start;
       this.playerOn = true;
       return;
@@ -2532,6 +2822,10 @@ export struct DetailPage {
   }
 
   private versionLine(s: StreamItem): string {
+    const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+    const isPart: boolean = isStreamPart(s, mf);
+    const dur: number = s.duration > 0 ? s.duration : (mf !== undefined && mf.duration > 0 ? mf.duration : 0);
+    const lib: string = s.library.length > 0 ? s.library : (mf !== undefined ? this.libraryName(mf.library_id) : '');
     const parts: string[] = [];
     if (s.definition.length > 0) {
       parts.push(s.definition);
@@ -2539,11 +2833,13 @@ export struct DetailPage {
     if (s.size > 0) {
       parts.push(sizeText(s.size));
     }
-    if (s.duration > 0) {
-      parts.push(clock(s.duration));
+    if (dur > 0) {
+      parts.push(clock(dur));
+    } else if (isPart) {
+      parts.push('时长未知');
     }
-    if (s.library.length > 0) {
-      parts.push(s.library);
+    if (lib.length > 0) {
+      parts.push(lib);
     }
     const ep: EditionPosition = resolveEditionPosition(this.detail, s.key);
     if (ep.position > 5) {
@@ -2553,6 +2849,18 @@ export struct DetailPage {
       parts.push('暂离线');
     }
     return parts.join(' · ');
+  }
+
+  private streamDisplayTitle(s: StreamItem): string {
+    return streamSourceTitle(s, matchStreamFile(this.detail.files, s));
+  }
+
+  private streamRawFileName(s: StreamItem): string {
+    if (s.name.trim().length > 0) {
+      return s.name.trim();
+    }
+    const mf: MediaFile | undefined = matchStreamFile(this.detail.files, s);
+    return mf !== undefined ? this.fileName(mf.path) : '';
   }
 
   private async toggleFav(): Promise<void> {
@@ -2577,12 +2885,30 @@ export struct DetailPage {
   VersionRow(s: StreamItem) {
     Row({ space: 10 }) {
       Column({ space: 4 }) {
-        Text(s.name.length > 0 ? s.name : '视频文件')
-          .fontSize(13)
-          .fontColor(Theme.TEXT)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        if (this.streamDisplayTitle(s).length > 0) {
+          Text(this.streamDisplayTitle(s))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          if (this.streamRawFileName(s).length > 0 && this.streamRawFileName(s) !== this.streamDisplayTitle(s)) {
+            Text(this.streamRawFileName(s))
+              .fontSize(10.5)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+        } else {
+          Text(s.name.length > 0 ? s.name : '视频文件')
+            .fontSize(13)
+            .fontColor(Theme.TEXT)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
         Row({ space: 6 }) {
           // 上次选的那一版标出来，下次点播放就是它（2.6.1.14）
           if (s.key === this.arrivalKey && this.arrivalKey.length > 0) {
@@ -2674,7 +3000,8 @@ export struct DetailPage {
     .borderRadius(10)
     .onClick(() => {
       if (!this.isKeyPlayable(s.key)) {
-        this.flash('该版本当前离线，暂不可播放');
+        const isPart: boolean = isStreamPart(s, matchStreamFile(this.detail.files, s));
+        this.flash(isPart ? '该分段当前离线，暂不可播放' : '该版本当前离线，暂不可播放');
         return;
       }
       if (this.chapterChoice >= 0) {
@@ -2682,7 +3009,7 @@ export struct DetailPage {
       } else if (!this.arrivalKey) {
         this.rememberStream(s.key);
       }
-      this.playFile(s.key, s.name);
+      this.playFile(s.key, this.streamPlayLabel(s));
     })
   }
 
@@ -2692,7 +3019,7 @@ export struct DetailPage {
       Column({ space: 12 }) {
         Row({ space: 10 }) {
           Column({ space: 2 }) {
-            Text(this.detail.files.length > 1 ? '选择版本' : '选择流')
+            Text(this.versionSheetTitle())
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor(Theme.TEXT)
@@ -2783,10 +3110,10 @@ export struct DetailPage {
                 this.VersionRow(s)
               }, (s: StreamItem) => `ver-${s.key}`)
 
-              // 分集：同一部被切开的 cd1/cd2 —— 与版本分开列，别混成「N 个版本」
+              // 分段：由服务端标记并已按在线优先与集号排好 —— 与版本分开列，不猜文件名或总集数
               if (this.partStreams().length > 0) {
                 Row() {
-                  Text(`分集 · ${partsHint(this.partStreams().length)}`)
+                  Text(this.partStreamsSummary())
                     .fontSize(11)
                     .fontColor(Theme.TEXT_FAINT)
                 }
@@ -2805,9 +3132,13 @@ export struct DetailPage {
           .constraintSize({ maxHeight: 340 })
           .width('100%')
 
-          // 批量：多版本片子一次全排进队列（2.5.7）。单文件没有这条，主按钮那个就够了。
+          // 批量：多版本/多分段片子一次全排进队列（2.5.7）。单文件没有这条，主按钮那个就够了。
           if (this.streams.length > 1) {
-            Text(`把 ${this.streams.length} 个版本都排进下载队列`)
+            Text(this.hasPartStreams()
+              ? (this.versionStreams().length === 0
+                ? `把 ${this.streams.length} 个分段都排进下载队列`
+                : `把 ${this.streams.length} 个文件都排进下载队列`)
+              : `把 ${this.streams.length} 个版本都排进下载队列`)
               .fontSize(11)
               .fontColor(Theme.ACCENT_INK)
               .width('100%')
@@ -2911,16 +3242,34 @@ export struct DetailPage {
               ForEach(this.bookmarkOptions, (opt: BookmarkVersionOption) => {
                 Row({ space: 10 }) {
                   Column({ space: 3 }) {
-                    Text(opt.name)
-                      .fontSize(13)
-                      .fontColor(Theme.TEXT)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .width('100%')
+                    if (opt.title.length > 0) {
+                      Text(opt.title)
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Theme.TEXT)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                      if (opt.name.length > 0 && opt.name !== opt.title) {
+                        Text(opt.name)
+                          .fontSize(10.5)
+                          .fontColor(Theme.TEXT_DIM)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width('100%')
+                      }
+                    } else {
+                      Text(opt.name)
+                        .fontSize(13)
+                        .fontColor(Theme.TEXT)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                    }
                     Row({ space: 6 }) {
-                      Text(clock(opt.duration))
+                      Text(opt.duration > 0 ? clock(opt.duration) : '时长未知')
                         .fontSize(10)
-                        .fontColor(Theme.ACCENT_INK)
+                        .fontColor(opt.duration > 0 ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
                         .fontFeature('"tnum" 1')
                       if (opt.definition.length > 0) {
                         Text(opt.definition)
@@ -2945,7 +3294,7 @@ export struct DetailPage {
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
 
-                  Text(this.bookmarkBusy ? '收藏中…' : '选此版')
+                  Text(this.bookmarkBusy ? '收藏中…' : (opt.isPart ? '选此段' : '选此版'))
                     .fontSize(11)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Theme.ON_ACCENT)
@@ -3454,7 +3803,7 @@ export struct DetailPage {
                       SymbolGlyph($r('sys.symbol.play_fill'))
                         .fontSize(14)
                         .fontColor([this.palOnDomColor()])
-                      Text(this.resumable() ? `继续播放 · ${clock(this.resumePosition())}` : this.playLabel())
+                      Text(this.resumable() ? this.primaryResumeLabel() : this.playLabel())
                         .fontSize(14)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(this.palOnDomColor())
@@ -3613,6 +3962,9 @@ export struct DetailPage {
               }
               .width('100%')
               .margin({ top: 16 })
+
+              // 多段作品的紧凑选段条（仅在服务端返回分段元数据时显示，普通剪辑零改动）
+              this.PartStrip()
 
               // 今日推荐理由：紧跟主按钮 —— 从推荐位进来的人第一眼就看到「为什么是它」
               this.ReasonCard()
@@ -4346,7 +4698,7 @@ export struct DetailPage {
 
                     if (this.partFiles().length > 0) {
                       Row() {
-                        Text(`分集 · ${partsHint(this.partFiles().length)}`)
+                        Text(this.partFilesSummary())
                           .fontSize(11)
                           .fontColor(Theme.TEXT_FAINT)
                       }
@@ -4476,7 +4828,7 @@ export struct DetailPage {
         .width(54)
         .height(54)
 
-        Text(this.resumable() ? `继续播放 ${clock(this.resumePosition())}` : '播放')
+        Text(this.posterPlayLabel())
           .fontSize(11)
           .fontColor('#F2FFFFFF')
       }
@@ -4636,6 +4988,7 @@ export struct DetailPage {
               titleParam: this.detail.title,
               keyParam: this.pKey,
               nameParam: this.pName,
+              sourceTitleParam: this.pSourceTitle,
               posParam: this.pPos,
               modeParam: 'portrait',
               autoplay: true,
@@ -4643,6 +4996,11 @@ export struct DetailPage {
               exitSignal: this.pExitSig,
               onModeChange: (m: string) => {
                 this.pMode = m;
+              },
+              onSourceChange: (fk: string, fn: string, st: string) => {
+                this.pKey = fk;
+                this.pName = fn;
+                this.pSourceTitle = st;
               },
               onAskRate: () => {
                 // 第一次从横屏转回竖屏：不弹窗，把「我的评分」那块高亮一下
@@ -4919,15 +5277,45 @@ export struct DetailPage {
     return parts.join(' · ');
   }
 
+  private primaryResumeLabel(): string {
+    const plan: DetailPlayPlan = this.primaryPlayPlan();
+    const title: string = plan.fileKey.length > 0 ? this.sourceTitleOfKey(plan.fileKey) : '';
+    if (title.length > 0) {
+      return `继续播放 ${title} · ${clock(plan.position)}`;
+    }
+    return `继续播放 · ${clock(plan.position)}`;
+  }
+
+  private posterPlayLabel(): string {
+    const plan: DetailPlayPlan = this.primaryPlayPlan();
+    const title: string = plan.fileKey.length > 0 ? this.sourceTitleOfKey(plan.fileKey) : '';
+    if (plan.canResume) {
+      return title.length > 0 ? `继续播放 ${title} ${clock(plan.position)}` : `继续播放 ${clock(plan.position)}`;
+    }
+    if (!plan.needPicker && title.length > 0) {
+      return `播放 ${title}`;
+    }
+    return '播放';
+  }
+
   private playLabel(): string {
-    if (this.resumable()) {
+    const plan: DetailPlayPlan = this.primaryPlayPlan();
+    if (plan.canResume) {
       return '继续播放';
     }
-    // 2.6.1.16：分段不算版本 —— 只有 cd1/cd2 的片子别再写「2 个版本」
+    if (!plan.needPicker && plan.fileKey.length > 0) {
+      const title: string = this.sourceTitleOfKey(plan.fileKey);
+      if (title.length > 0) {
+        return `播放 · ${title}`;
+      }
+    }
     const v: number = this.versionFiles().length;
     const p: number = this.partFiles().length;
     if (v === 0 && p > 0) {
-      return `播放 · 分集 ${p} 段`;
+      return `播放 · ${this.partFilesSummary()}`;
+    }
+    if (v > 0 && p > 0) {
+      return `播放 · ${v} 版 / 分段`;
     }
     if (v > 1) {
       return `播放 · ${v} 个版本`;

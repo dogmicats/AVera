@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.domains import playback_history
+from server.domains.source_parts import order_parts, part_fields
 from server.auth import AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
@@ -24,7 +25,10 @@ from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.classifier import get_valid_content_types
-from server.media.cloud_guard import configured_cloud_mount, is_library_cloud_mount, looks_like_cloud_mount
+from server.media.cloud_guard import (
+    configured_cloud_mount, get_cloud_mount_scope, is_library_cloud_mount, is_path_on_cloud_mount,
+    looks_like_cloud_mount,
+)
 from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
@@ -91,6 +95,9 @@ def _viewer_source(source: dict[str, Any]) -> dict[str, Any]:
         "id", "item_id", "library_key", "library_name", "provider", "is_online", "is_strm",
         "is_cloud_mount", "file_size", "disc_part", "version_tags", "play_direct", "play_remux",
     )}
+    for field in ("part_group", "part_number", "part_count", "source_title"):
+        if field in source:
+            safe[field] = source[field]
     safe["filename"] = source_filename(source["file_path"])
     # Providers also store diagnostics such as emby_raw_path inside media_info.
     info = source["media_info"]
@@ -1052,6 +1059,10 @@ def build_v1_router() -> APIRouter:
         from server.media.classifier import infer_dir_default_content_type
         from server.providers.local_dir import IGNORED_SUBDIR_NAMES
 
+        # Do not probe a mount to decide if it is expensive to scan. A named
+        # subdirectory may have no cloud hint of its own.
+        _, mounted_roots = get_cloud_mount_scope(ctx.db)
+
         def _list_children(dir_p: Path, limit: int = 80) -> list[dict[str, Any]]:
             out: list[dict[str, Any]] = []
             try:
@@ -1070,7 +1081,7 @@ def build_v1_router() -> APIRouter:
                             "name": nm,
                             "path": ep,
                             "parent": canonical_source_path(str(dir_p)),
-                            "is_cloud_hint": bool(looks_like_cloud_mount(nm, ep)),
+                            "is_cloud_hint": looks_like_cloud_mount(nm, ep) or is_path_on_cloud_mount(ep, mounted_roots),
                             "suggested_content_type": infer_dir_default_content_type(nm, ep),
                         })
                         if len(out) >= limit:
@@ -1147,7 +1158,7 @@ def build_v1_router() -> APIRouter:
         for norm_r in top_roots:
             p = Path(norm_r)
             children = _list_children(p, limit=60)
-            is_cloud = bool(looks_like_cloud_mount(p.name, norm_r))
+            is_cloud = looks_like_cloud_mount(p.name, norm_r) or is_path_on_cloud_mount(norm_r, mounted_roots)
             roots_out.append({
                 "name": p.name or norm_r,
                 "path": norm_r,
@@ -1200,6 +1211,12 @@ def build_v1_router() -> APIRouter:
                 ]
         elif payload.is_cloud_mount is not None:
             cfg_data["is_cloud_mount"] = bool(payload.is_cloud_mount)
+        if payload.provider == "local" and cfg_data.get("is_cloud_mount") is None:
+            # Quick add, pasted paths and migration all honor an already registered
+            # mount. The administrator can still explicitly designate a local disk.
+            _, mounted_roots = get_cloud_mount_scope(ctx.db)
+            if is_path_on_cloud_mount(root_path_val, mounted_roots):
+                cfg_data["is_cloud_mount"] = True
         cfg_data["is_cloud_mount"] = configured_cloud_mount(payload.provider, payload.name, root_path_val, cfg_data)
         with ctx.db.catalog_db() as conn:
             existing = conn.execute("SELECT root_path, provider FROM libraries WHERE library_key=?",
@@ -1682,7 +1699,8 @@ def build_v1_router() -> APIRouter:
             srcs = [
                 dict(s)
                 for s in cconn.execute(
-                    "SELECT cs.*, COALESCE(l.name, '') AS library_name, COALESCE(l.root_path, '') AS library_root, "
+                    "SELECT cs.*, COALESCE(l.provider, '') AS library_provider, "
+                    "COALESCE(l.name, '') AS library_name, COALESCE(l.root_path, '') AS library_root, "
                     "COALESCE(l.config_json, '{}') AS library_config_json "
                     "FROM catalog_sources cs LEFT JOIN libraries l ON l.library_key = cs.library_key "
                     "WHERE cs.item_id = ? ORDER BY cs.is_online DESC, cs.id ASC",
@@ -1703,9 +1721,13 @@ def build_v1_router() -> APIRouter:
                 ).fetchall()
             ]
 
+        parts = part_fields(srcs)
         for s in srcs:
+            s.update(parts.get(s["id"], {}))
             lcfg = json.loads(s.pop("library_config_json", "{}") or "{}")
-            s["is_cloud_mount"] = bool(lcfg.get("is_cloud_mount") or looks_like_cloud_mount(str(s.get("library_root") or s.get("file_path") or "")))
+            s["is_cloud_mount"] = configured_cloud_mount(
+                s.pop("library_provider"), s["library_name"], s["library_root"] or s["file_path"], lcfg,
+            )
             s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
             if principal.role == "admin":
@@ -1715,6 +1737,7 @@ def build_v1_router() -> APIRouter:
             if s["is_strm"]:
                 # The upstream URL is needed only by the actual playback response.
                 s["stream_ref"] = s["play_direct"] if s["stream_ref"] else ""
+        order_parts(srcs)
 
         with ctx.db.user_db() as uconn:
             fav = uconn.execute(
@@ -1792,6 +1815,7 @@ def build_v1_router() -> APIRouter:
             "scrape_sources": cached_sources,
             "trailers": signed_trailers,
             "trailer_sources_raw": raw_trailers if ctx.settings.trailers_enabled else [],
+            "parts_resolved": True,
             "sources": srcs if principal.role == "admin" else [_viewer_source(s) for s in srcs],
             "favorite": bool(fav),
             "rating": int(rating["score"]) if rating else 0,

@@ -39,6 +39,8 @@ class AveraPlayerPage extends StatefulWidget {
     required this.streamUrl,
     this.fileKey = '',
     this.fileName = '',
+    this.sourceTitle = '',
+    this.isPart = false,
     this.startPositionSec = 0,
     this.chapters = const [],
     this.itemId,
@@ -53,6 +55,8 @@ class AveraPlayerPage extends StatefulWidget {
   final String streamUrl;
   final String fileKey;
   final String fileName;
+  final String sourceTitle;
+  final bool isPart;
   final double startPositionSec;
   final List<PlotChapter> chapters;
   final int? itemId;
@@ -1070,9 +1074,24 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   bool get _canConfirmCurrentVersion =>
       _confirmedItemId != null && _confirmedSourceId != null;
 
+  String get _trimmedSourceTitle => widget.sourceTitle.trim();
+
+  String get _currentTargetPrefix {
+    if (widget.isPart) return '当前分段';
+    if (_trimmedSourceTitle.isNotEmpty) return '当前播放';
+    return '当前版本';
+  }
+
   String get _confirmedVersionLabel {
-    final name = widget.fileName.trim();
-    if (name.isNotEmpty) return name;
+    final st = _trimmedSourceTitle;
+    final shortName = mediaDisplayName(widget.fileName);
+    if (st.isNotEmpty) {
+      if (shortName.isNotEmpty && shortName != st) {
+        return '$st · $shortName';
+      }
+      return st;
+    }
+    if (shortName.isNotEmpty) return shortName;
     return widget.fileKey.trim();
   }
 
@@ -1116,7 +1135,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     final sourceId = _confirmedSourceId;
     if (itemId == null || sourceId == null) {
       _flashHud(
-        '当前播放版本未确认，无法收藏片段',
+        widget.isPart
+            ? '当前播放分段未确认，无法收藏片段'
+            : '当前播放版本未确认，无法收藏片段',
         duration: const Duration(milliseconds: 2400),
       );
       return;
@@ -1142,6 +1163,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       initialEndMs: endMs,
       durationMs: _duration.inMilliseconds,
       versionLabel: _confirmedVersionLabel,
+      isPart: widget.isPart,
+      hasSourceTitle: _trimmedSourceTitle.isNotEmpty,
       readCurrentMs: _currentBookmarkMs,
       isAlive: () => _isBookmarkAlive(seq, itemId, fileKey, canonicalKey),
       onSubmit: (sMs, eMs) async {
@@ -1580,6 +1603,33 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                     ),
                   ),
                 ),
+                if (_trimmedSourceTitle.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 130),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: pal.accent.withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: pal.accent.withValues(alpha: 0.45),
+                          width: 0.5,
+                        ),
+                      ),
+                      child: Text(
+                        _trimmedSourceTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: pal.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -1857,7 +1907,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
               final sourceId = _confirmedSourceId;
               if (itemId == null || sourceId == null) {
                 setModal(() {
-                  drawerNotice = '当前播放版本未确认，无法收藏本章。';
+                  drawerNotice = widget.isPart
+                      ? '当前播放分段未确认，无法收藏本章。'
+                      : '当前播放版本未确认，无法收藏本章。';
                   drawerNoticeIsError = true;
                 });
                 return;
@@ -1967,7 +2019,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                     if (_canConfirmCurrentVersion) ...[
                       const SizedBox(height: 4),
                       Text(
-                        '当前版本：$_confirmedVersionLabel',
+                        '$_currentTargetPrefix：$_confirmedVersionLabel',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(

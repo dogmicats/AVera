@@ -3,6 +3,7 @@ import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useEffect, useRef, useState } from 'react';
+import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
 import { SourceFinder } from '@/components/SourceFinder';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -125,7 +126,7 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import { LocalPreview } from '@/components/LocalPreview';
 import { useTonight } from '@/components/Tonight';
-import type { ItemDetail, SubtitleSearchResult } from '@/types/amane';
+import type { ItemDetail, MediaFile, MediaSourceItem, StreamItem, SubtitleSearchResult } from '@/types/amane';
 
 const detailTabs = ['overview', 'chapters', 'stills', 'highlights', 'files', 'reviews'] as const;
 type DetailTab = typeof detailTabs[number];
@@ -212,6 +213,24 @@ function formatWriteError(err: unknown, offlineText: string, fallbackText: strin
 
 function isDraftDirty(draft: CommentEditDraft): boolean {
   return draft.body !== draft.baseBody || draft.conflict || Boolean(draft.error) || Boolean(draft.submitting);
+}
+
+function resolveStrictSourceId(fileId?: number, key?: string): number | null {
+  const validFileId =
+    typeof fileId === 'number' && Number.isSafeInteger(fileId) && fileId > 0 ? fileId : null;
+  const trimmedKey = typeof key === 'string' ? key.trim() : '';
+  const parsedFromKey = trimmedKey ? parseMemorySourceId(trimmedKey) : null;
+  if (validFileId !== null && parsedFromKey !== null) {
+    return validFileId === parsedFromKey ? validFileId : null;
+  }
+  return validFileId ?? parsedFromKey;
+}
+
+function isRawFileKeyLabel(label: string, fileKey?: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return true;
+  if (fileKey && trimmed === fileKey.trim()) return true;
+  return /^f[1-9]\d*$/.test(trimmed);
 }
 
 function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
@@ -713,7 +732,7 @@ export const DetailPage: React.FC = () => {
   };
   const resumePosSec = Math.max(0, Math.floor(detail.position || 0));
   const resumeKey = typeof detailResume.resume_file_key === 'string' ? detailResume.resume_file_key.trim() : '';
-  const playableStreams =
+  const playableStreams: StreamItem[] =
     streams.length > 0
       ? streams
       : (detail.files ?? []).map((f) => ({
@@ -726,8 +745,12 @@ export const DetailPage: React.FC = () => {
           has_subtitle: f.has_external_subtitle,
           library: `库 #${f.library_id}`,
           content_type: '',
-          available: !mayNeedExternalPlayer(f.path),
+          available: (f.is_online == null || Boolean(f.is_online)) && !mayNeedExternalPlayer(f.path),
           detail: f.mosaic,
+          source_title: f.source_title,
+          part_number: f.part_number,
+          part_group: f.part_group,
+          part_count: f.part_count,
         }));
   const hasMultipleVersions = playableStreams.length > 1;
   const resumeKeyMatched = Boolean(
@@ -758,7 +781,8 @@ export const DetailPage: React.FC = () => {
   }
   const handleHeroPlayClick = () => {
     if (!canResume) {
-      navigate(`/play/${detail.id}`);
+      const target = hasSegmentedParts && preferredSourceForHero?.available ? preferredSourceForHero.key : '';
+      navigate(`/play/${detail.id}` + (target ? `?key=${encodeURIComponent(target)}` : ''));
       return;
     }
     if (resumeKey && resumeKeyMatched) {
@@ -779,23 +803,97 @@ export const DetailPage: React.FC = () => {
   };
   const absPlayUrl = resolveSignedExternalUrl(preferredStream);
 
-  const versionOrder = [...new Set([
-    ...(detail.sources ?? []).map(s => s.id), ...playableStreams.map(s => s.file_id),
-  ])].sort((a, b) => a - b);
+  const copySourceById = new Map<number, CopySource>();
+  for (const src of localCopies?.sources ?? []) {
+    copySourceById.set(src.source_id, src);
+  }
+  const detailFileById = new Map<number, MediaFile>();
+  for (const f of detail.files ?? []) {
+    if (typeof f.id === 'number' && Number.isSafeInteger(f.id) && f.id > 0) {
+      detailFileById.set(f.id, f);
+    }
+  }
+  const detailSourceById = new Map<number, MediaSourceItem>();
+  for (const s of detail.sources ?? []) {
+    if (typeof s.id === 'number' && Number.isSafeInteger(s.id) && s.id > 0) {
+      detailSourceById.set(s.id, s);
+    }
+  }
+  const streamById = new Map<number, StreamItem>();
+  for (const st of playableStreams) {
+    const sid = resolveStrictSourceId(st.file_id, st.key);
+    if (sid !== null) streamById.set(sid, st);
+  }
+  const editions = editionLabels(detail.files, detail.sources, playableStreams);
+  const hasSegmentedParts = editions.count > 0;
+  const heroSegmentBadge = hasSegmentedParts ? `选段 · ${editions.count} 段` : '';
+  const filesSectionSubtitle = hasSegmentedParts ? '每段单独记进度，同一段可按画质和来源选择' : undefined;
+  const getSourceDisplayMeta = (id: number | null, key?: string) => {
+    const sid = id && (!key || !/^f[0-9]+$/.test(key) || key === 'f' + id) ? id : 0;
+    const entry = editions.lookup(sid);
+    const st = streamById.get(sid);
+    const source = detailSourceById.get(sid);
+    const file = detailFileById.get(sid);
+    const copySrc = copySourceById.get(sid);
+    return {
+      ...entry, source, file, copySrc,
+      compactLabel: entry.displayTitle,
+      kindLabel: sourceKindLabel(copySrc?.kind),
+      definition: st?.definition || file?.definition || source?.resolution || '',
+      size: Number(st?.size || file?.size || source?.file_size || 0),
+      duration: Number(st?.duration || file?.duration || source?.duration_sec || 0),
+    };
+  };
+
+  const resolveLinkedSourceLabel = (
+    fileId?: number,
+    fileKey?: string,
+    fallbackLabel?: string,
+    versionStatus?: string,
+  ): string => {
+    const fallback = typeof fallbackLabel === 'string' ? fallbackLabel.trim() : '';
+    if (versionStatus && versionStatus !== 'matched') return fallback;
+    const sourceId = resolveStrictSourceId(fileId, fileKey);
+    const meta = getSourceDisplayMeta(sourceId, fileKey);
+    if (meta.stableVersionNumber === null) return fallback;
+    if (meta.hasPartMeta) return meta.compactLabel;
+    if (fallback && !isRawFileKeyLabel(fallback, fileKey)) return fallback;
+    return meta.displayTitle;
+  };
+
+  const preferredSourceForHero = preferredStream ?? playableStreams.find(s => s.key === savedStreamKey) ?? playableStreams[0];
+  const preferredSourceMeta = preferredSourceForHero
+    ? getSourceDisplayMeta(
+        resolveStrictSourceId(preferredSourceForHero.file_id, preferredSourceForHero.key),
+        preferredSourceForHero.key,
+      )
+    : null;
+
+  const heroResumeLabel = (() => {
+    if (resumeUnconfirmed) return hasSegmentedParts ? '待选分段' : '待选版本';
+    const resolvedResume = resumeKey
+      ? resolveLinkedSourceLabel(undefined, resumeKey, detailResume.resume_label || undefined, 'matched')
+      : '';
+    if (resolvedResume) return resolvedResume;
+    return typeof detailResume.resume_label === 'string' ? detailResume.resume_label.trim() : '';
+  })();
+
   const chapterBookmarkVersions = findSource ? [] : playableStreams.flatMap(st => {
     const sourceId = parseMemorySourceId(st.key);
     if (!sourceId || (st.file_id > 0 && sourceId !== st.file_id) || !st.available) return [];
-    const file = detail.files?.find(f => f.id === sourceId);
-    const source = detail.sources?.find(s => s.id === sourceId);
-    const { label } = filmSourceDisplay(source, file, false);
-    const position = versionOrder.indexOf(sourceId);
-    const name = position >= 0 ? `版本 ${position + 1}` : '已选片源';
+    const meta = getSourceDisplayMeta(sourceId, st.key);
+    const { label } = filmSourceDisplay(meta.source, meta.file, false);
+    const name = meta.displayTitle;
     return [{
-      sourceId, key: st.key,
-      label: label && label !== '已授权在线片源' ? `${name} · ${label}` : name,
-      duration: Number(st.duration || file?.duration || 0),
-      definition: st.definition || file?.definition || '',
+      sourceId,
+      key: st.key,
+      isPart: meta.isPart,
+      label: label && label !== '已授权在线片源' && label !== name ? `${name} · ${label}` : name,
+      duration: meta.duration,
+      definition: meta.definition,
+      copyKind: meta.kindLabel,
       library: st.library || '',
+      size: meta.size,
     }];
   });
 
@@ -884,7 +982,9 @@ export const DetailPage: React.FC = () => {
       } catch (err) {
         if (!isStillValid()) return;
         const status = getErrorStatus(err);
-        let message = '暂时无法确认影片版本，请稍后重试，或到「文件」页查看可用片源。';
+        let message = hasSegmentedParts
+          ? '暂时无法确认影片分段或版本，请稍后重试，或到「分段与文件」页查看可用片源。'
+          : '暂时无法确认影片版本，请稍后重试，或到「文件」页查看可用片源。';
         let action: ChapterBookmarkUiState['action'] = 'retry';
         if (status === 401 || status === 403) {
           message = '当前账号无权收藏本章，请检查登录状态和片库权限。';
@@ -1326,10 +1426,6 @@ export const DetailPage: React.FC = () => {
     }
   };
 
-  const copySourceById = new Map<number, CopySource>();
-  for (const src of localCopies?.sources ?? []) {
-    copySourceById.set(src.source_id, src);
-  }
   const copyTargets = localCopies?.targets ?? [];
   const itemCopyJobs = localCopies?.jobs ?? [];
   const playableFileIds = new Set(playableStreams.map((st) => st.file_id));
@@ -1454,6 +1550,18 @@ export const DetailPage: React.FC = () => {
                 size="sm"
               />
               {detail.source_count === 0 && <span className="text-xs text-[var(--gold)]">仅有资料</span>}
+              {heroSegmentBadge ? (
+                <button
+                  type="button"
+                  className="px-3 py-1.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] hover:bg-[var(--card)] cursor-pointer"
+                  onClick={() => {
+                    setTab('files');
+                    requestAnimationFrame(() => document.getElementById('item-files')?.scrollIntoView({ block: 'center' }));
+                  }}
+                >
+                  {heroSegmentBadge} ›
+                </button>
+              ) : null}
               {detail.overridden ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已本地覆写</span>
               ) : null}
@@ -1489,11 +1597,14 @@ export const DetailPage: React.FC = () => {
                     <span className="text-[13px] font-bold">继续播放</span>
                     <span className="text-[10px] opacity-85 tabular-nums max-w-[14rem] truncate">
                       {formatTime(detail.position)} 起
-                      {resumeUnconfirmed
-                        ? ' · 待选版本'
-                        : detailResume.resume_label
-                          ? ` · ${detailResume.resume_label}`
-                          : ''}
+                      {heroResumeLabel ? ` · ${heroResumeLabel}` : ''}
+                    </span>
+                  </span>
+                ) : hasSegmentedParts && preferredSourceMeta?.displayTitle ? (
+                  <span className="flex flex-col items-start leading-tight text-left">
+                    <span className="text-[13px] font-bold">立即播放</span>
+                    <span className="text-[10px] opacity-85 max-w-[14rem] truncate">
+                      {preferredSourceMeta.compactLabel}
                     </span>
                   </span>
                 ) : (
@@ -1502,8 +1613,11 @@ export const DetailPage: React.FC = () => {
               </PrimaryCta>
 
               {canResume ? (
-                <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/play/${detail.id}?t=0`)}>
-                  <RotateCcw className="w-4 h-4" /> 从头
+                <GlassCapsule size="lg" edgeLight onClick={() => {
+                  const key = hasSegmentedParts && resumeKeyMatched ? resumeKey : '';
+                  navigate(`/play/${detail.id}?t=0` + (key ? `&key=${encodeURIComponent(key)}` : ''));
+                }}>
+                  <RotateCcw className="w-4 h-4" /> {hasSegmentedParts && resumeKeyMatched ? '本段从头' : '从头'}
                 </GlassCapsule>
               ) : null}
 
@@ -1553,7 +1667,9 @@ export const DetailPage: React.FC = () => {
                 {moreMenuOpen ? (
                   <div ref={morePanelRef} className="absolute w-56 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
                     {!findSource && <>
-                    <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">外部播放器</div>
+                    <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)] truncate">
+                      外部播放器{hasSegmentedParts && preferredSourceMeta ? ` · ${preferredSourceMeta.compactLabel}` : ''}
+                    </div>
                     {([
                       ['mpv', '用 mpv 播放'],
                       ['potplayer', '用 PotPlayer 播放'],
@@ -1703,7 +1819,7 @@ export const DetailPage: React.FC = () => {
             <Star className="w-3.5 h-3.5" /> 高光 ({highlights?.items?.length || 0})
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
-            <HardDrive className="w-3.5 h-3.5" /> 文件 ({streams.length || detail.files?.length || 0})
+            <HardDrive className="w-3.5 h-3.5" /> {hasSegmentedParts ? '分段与文件' : '文件'} ({streams.length || detail.files?.length || 0})
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'reviews'} onClick={() => setTab('reviews')}>
             <MessageSquare className="w-3.5 h-3.5" /> 评价 ({(detail.comments?.length || 0) + annotations.length})
@@ -2159,9 +2275,13 @@ export const DetailPage: React.FC = () => {
                         {isCheckingThis
                           ? chapterBookmarkUi.savingSourceId
                             ? '收藏中…'
-                            : '确认版本…'
+                            : hasSegmentedParts
+                              ? '确认分段…'
+                              : '确认版本…'
                           : isPickerOpen
-                            ? '收起版本选择'
+                            ? hasSegmentedParts
+                              ? '收起分段选择'
+                              : '收起版本选择'
                             : '收藏本章'}
                       </GlassCapsule>
                     </div>
@@ -2171,19 +2291,23 @@ export const DetailPage: React.FC = () => {
                         onClick={(e) => e.stopPropagation()}
                         role="region"
                         ref={versionRegion}
-                        aria-label="选择本章对应版本"
+                        aria-label={hasSegmentedParts ? '选择本章对应分段或片源' : '选择本章对应版本'}
                         className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-3 space-y-2.5 cursor-default text-xs"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 space-y-0.5">
-                            <div className="font-semibold text-[var(--text-primary)]">选择要收藏的影片版本</div>
+                            <div className="font-semibold text-[var(--text-primary)]">
+                              {hasSegmentedParts ? '选择要收藏的分段或片源' : '选择要收藏的影片版本'}
+                            </div>
                             <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                              各版剪辑可能不同，请核对 {rangeText} 对应的版本。
+                              {hasSegmentedParts
+                                ? `各分段与剪辑的时间轴可能不同，请核对 ${rangeText} 对应的分段或片源。`
+                                : `各版剪辑可能不同，请核对 ${rangeText} 对应的版本。`}
                             </p>
                           </div>
                           <button
                             type="button"
-                            aria-label="关闭版本选择"
+                            aria-label={hasSegmentedParts ? '关闭分段选择' : '关闭版本选择'}
                             disabled={bookmarkSave.saving}
                             onClick={() => setChapterBookmarkUi(null)}
                             className="p-1 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50"
@@ -2195,7 +2319,7 @@ export const DetailPage: React.FC = () => {
                         {streamsLoading ? (
                           <div className="flex items-center gap-2 py-2 text-[11px] text-[var(--text-dim)]">
                             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span>正在读取可播版本…</span>
+                            <span>{hasSegmentedParts ? '正在读取可播分段…' : '正在读取可播版本…'}</span>
                           </div>
                         ) : chapterBookmarkVersions.length === 0 ? (
                           <div className="space-y-2">
@@ -2204,7 +2328,9 @@ export const DetailPage: React.FC = () => {
                                 ? '当前影片暂无可用文件，匹配到片源后再收藏本章。'
                                 : detail.is_online === false
                                   ? '当前影片文件处于离线状态，恢复在线后再收藏本章。'
-                                  : '暂未找到明确的可播版本，请到「文件」页确认可用片源。'}
+                                  : hasSegmentedParts
+                                    ? '暂未找到明确的可播分段，请到「分段与文件」页确认可用片源。'
+                                    : '暂未找到明确的可播版本，请到「文件」页确认可用片源。'}
                             </p>
                             <div className="flex flex-wrap items-center gap-2">
                               <GlassCapsule
@@ -2215,7 +2341,7 @@ export const DetailPage: React.FC = () => {
                                   setTab('files');
                                 }}
                               >
-                                {detail.source_count === 0 ? '去查找片源' : '查看文件'}
+                                {detail.source_count === 0 ? '去查找片源' : hasSegmentedParts ? '查看分段与文件' : '查看文件'}
                               </GlassCapsule>
                               <GlassCapsule
                                 type="button"
@@ -2247,7 +2373,9 @@ export const DetailPage: React.FC = () => {
                                     <div className="text-[11px] text-[var(--text-dim)] tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                       <span>时长 {ver.duration > 0 ? formatTime(ver.duration) : '未知'}</span>
                                       {ver.definition ? <span>· {ver.definition}</span> : null}
+                                      {ver.copyKind ? <span>· {ver.copyKind}</span> : null}
                                       {ver.library ? <span>· {ver.library}</span> : null}
+                                      {ver.size > 0 ? <span>· {formatBytes(ver.size)}</span> : null}
                                     </div>
                                   </div>
                                   <span className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink)]">
@@ -2259,7 +2387,7 @@ export const DetailPage: React.FC = () => {
                                     ) : (
                                       <>
                                         <Bookmark className="w-3.5 h-3.5" />
-                                        收藏此版
+                                        {ver.isPart ? '收藏此段' : '收藏此版'}
                                       </>
                                     )}
                                   </span>
@@ -2390,22 +2518,37 @@ export const DetailPage: React.FC = () => {
                 subtitle="点击关键帧进入灯箱大图或直达对应秒数播放"
               />
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                {highlights.items.map((h, i) => (
+                {highlights.items.map((h, i) => {
+                  const highlightLabel = resolveLinkedSourceLabel(
+                    h.file_id,
+                    h.file_key,
+                    h.file_label,
+                    h.version_status,
+                  );
+                  return (
                   <div
                     key={`${h.file_id}-${h.ms}`}
                     onClick={() =>
                       openLightbox(
-                        highlights.items.map((x) => ({
-                          url: x.url,
-                          title: `${detail.number} · ${formatTime(x.t)}`,
-                          subtitle: [x.file_label, detail.title].filter(Boolean).join(' · '),
-                          metadataId: detail.id,
-                          timestampSec: x.version_status && x.version_status !== 'matched' ? undefined : x.ms / 1000,
-                          momentMs: x.ms,
-                          picked: x.picked,
-                          revision: x.revision,
-                          fileKey: x.file_key,
-                        })),
+                        highlights.items.map((x) => {
+                          const itemLabel = resolveLinkedSourceLabel(
+                            x.file_id,
+                            x.file_key,
+                            x.file_label,
+                            x.version_status,
+                          );
+                          return {
+                            url: x.url,
+                            title: `${detail.number} · ${formatTime(x.t)}`,
+                            subtitle: [itemLabel, detail.title].filter(Boolean).join(' · '),
+                            metadataId: detail.id,
+                            timestampSec: x.version_status && x.version_status !== 'matched' ? undefined : x.ms / 1000,
+                            momentMs: x.ms,
+                            picked: x.picked,
+                            revision: x.revision,
+                            fileKey: x.file_key,
+                          };
+                        }),
                         i,
                       )
                     }
@@ -2429,9 +2572,9 @@ export const DetailPage: React.FC = () => {
                         />
                       ) : null}
                       {h.picked ? (
-                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 z-10">
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-white">
-                            我选的{h.file_label ? ` · ${h.file_label}` : ''}
+                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 z-10 max-w-[calc(100%-0.75rem)]">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-white truncate">
+                            我选的{highlightLabel ? ` · ${highlightLabel}` : ''}
                           </span>
                           {h.live_clip ? (
                             <span className="px-1.5 py-0.5 rounded bg-black/65 border border-white/15 text-[9px] font-semibold text-white/90">
@@ -2454,18 +2597,23 @@ export const DetailPage: React.FC = () => {
                                 pushToast('删除截帧失败', 'danger');
                               }
                             }}
-                            className="p-0.5 rounded bg-black/70 text-white/80 hover:text-rose-300 cursor-pointer"
+                            className="p-0.5 rounded bg-black/70 text-white/80 hover:text-rose-300 cursor-pointer shrink-0"
                           >
                             <Trash2 className="w-3 h-3" />
                           </button>
                         </div>
+                      ) : hasSegmentedParts && highlightLabel ? (
+                        <span className="absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded bg-black/70 border border-white/15 text-[10px] font-medium text-white/90 max-w-[75%] truncate">
+                          {highlightLabel}
+                        </span>
                       ) : null}
                       <span className="absolute bottom-1.5 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-[var(--ink)] tabular-nums">
                         {formatTime(h.t)}
                       </span>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ) : loadingHighlights ? (
@@ -2481,7 +2629,11 @@ export const DetailPage: React.FC = () => {
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
           <div id="item-files" />
-          <SectionHeader title={findSource ? '查找片源' : '可播版本'} badge={`${streams.length || detail.files?.length || 0} 个`} />
+          <SectionHeader
+            title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
+            badge={`${streams.length || detail.files?.length || 0} ${hasSegmentedParts ? '份' : '个'}`}
+            subtitle={filesSectionSubtitle}
+          />
           <SourceFinder item={detail} />
           {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
             <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2497,11 +2649,13 @@ export const DetailPage: React.FC = () => {
             <div className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
               <div className="space-y-0.5 min-w-0 flex-1">
                 <div className="font-semibold text-white">
-                  该片段原版本未确定 · 目标时间{' '}
+                  {hasSegmentedParts ? '该片段原分段或版本未确定' : '该片段原版本未确定'} · 目标时间{' '}
                   <span className="text-[var(--ink)] tabular-nums">{formatMs(momentMs)}</span>
                 </div>
                 <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                  选一份从这个时间播放。不同剪辑的画面可能有差异。
+                  {hasSegmentedParts
+                    ? '选对应分段或片源从这个时间播放。不同分段与剪辑的画面和时间轴可能有差异。'
+                    : '选一份从这个时间播放。不同剪辑的画面可能有差异。'}
                 </div>
               </div>
               <GlassCapsule
@@ -2520,11 +2674,15 @@ export const DetailPage: React.FC = () => {
           <div className="space-y-2.5">
             {playableStreams.map((st) => {
               const needExt = mayNeedExternalPlayer(st.name);
+              const sourceId = resolveStrictSourceId(st.file_id, st.key);
+              const sourceMeta = getSourceDisplayMeta(sourceId, st.key);
               const { label, copyPath } = filmSourceDisplay(
-                detail.sources?.find((s) => s.id === st.file_id),
-                detail.files?.find((f) => f.id === st.file_id),
+                sourceMeta.source,
+                sourceMeta.file,
                 authUser?.role === 'admin',
               );
+              const showSourceBadge =
+                hasSegmentedParts || (playableStreams.length > 1 && sourceMeta.stableVersionNumber !== null);
               const streamAbs = resolveSignedExternalUrl(st);
               const verHist = hasMultipleVersions ? resumeVersionMap.get(st.key) : undefined;
               const verPosSec = verHist ? Math.max(0, Math.floor(verHist.position || 0)) : 0;
@@ -2533,39 +2691,65 @@ export const DetailPage: React.FC = () => {
                 canContinueVer || (hasMultipleVersions && (resumeVersionMap.size > 0 || canResume))
                   ? `/play/${detail.id}?t=0&key=${encodeURIComponent(st.key)}`
                   : `/play/${detail.id}?key=${encodeURIComponent(st.key)}`;
-              const copySrc = copySourceById.get(st.file_id);
-              const sourceJob = pickJobForSource(itemCopyJobs, st.file_id);
+              const copySrc = sourceMeta.copySrc;
+              const copySourceId = sourceId ?? st.file_id;
+              const sourceJob = pickJobForSource(itemCopyJobs, copySourceId);
               const allowedTargets = getAllowedCopyTargets(copySrc, copyTargets);
               const hasActiveCopy = Boolean(sourceJob && isActiveLocalCopyState(sourceJob.state));
               const canSaveToLocal = Boolean(
                 canManageLocalCopies && copySrc?.can_save && allowedTargets.length > 0 && !hasActiveCopy,
               );
-              const isCopyConfirmOpen = copyConfirmSourceId === st.file_id && canSaveToLocal;
+              const isCopyConfirmOpen = copyConfirmSourceId === copySourceId && canSaveToLocal;
+              const copyConfirmFallbackLabel =
+                hasSegmentedParts && label && label !== sourceMeta.displayTitle && label !== '已授权在线片源'
+                  ? `${sourceMeta.displayTitle} · ${label}`
+                  : hasSegmentedParts
+                    ? sourceMeta.displayTitle
+                    : label;
               return (
                 <div
                   key={st.key}
-                  ref={arrivalId > 0 && arrivalId === st.file_id ? arrivalNode : undefined}
+                  ref={arrivalId > 0 && arrivalId === copySourceId ? arrivalNode : undefined}
                   className={`p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2 ${
-                    arrivalId > 0 && arrivalId === st.file_id ? 'ring-1 ring-[var(--ink)]' : ''
+                    arrivalId > 0 && arrivalId === copySourceId ? 'ring-1 ring-[var(--ink)]' : ''
                   }`}
                 >
-                  {arrivalId > 0 && arrivalId === st.file_id ? (
-                    <span className="text-xs font-semibold text-[var(--ink)]">个人动态提到的版本</span>
+                  {arrivalId > 0 && arrivalId === copySourceId ? (
+                    <span className="text-xs font-semibold text-[var(--ink)]">
+                      {sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
+                    </span>
                   ) : null}
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {showSourceBadge ? (
+                        <span
+                          className={[
+                            'px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 border',
+                            sourceMeta.isPart
+                              ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.4)]'
+                              : 'bg-white/10 text-white/85 border-[var(--stroke)]',
+                          ].join(' ')}
+                        >
+                          {sourceMeta.displayTitle}
+                        </span>
+                      ) : null}
+                      {(!showSourceBadge || label !== sourceMeta.displayTitle) ? (
+                        <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
+                      ) : null}
+                    </div>
                     <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
                       {st.size > 0 ? formatBytes(st.size) : (copySrc?.kind === 'link' ? '大小未知' : '')}
                     </span>
                   </div>
                   {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
                   {copySrc?.kind === 'local' && copySrc.available ? (
-                    <LocalPreview itemId={detail.id} sourceId={st.file_id} />
+                    <LocalPreview itemId={detail.id} sourceId={copySourceId} />
                   ) : null}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       {copySrc?.definition || st.definition ? <span>{copySrc?.definition || st.definition} ·</span> : null}
                       <span>{st.library}</span>
+                      {sourceMeta.duration > 0 ? <span className="tabular-nums">· {formatTime(sourceMeta.duration)}</span> : null}
                       {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
                       {verHist?.finished ? <span className="text-[var(--ink)]">· 已看完</span> : null}
                       {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
@@ -2578,7 +2762,7 @@ export const DetailPage: React.FC = () => {
                             navigate(`/play/${detail.id}?t=${momentSec}&key=${encodeURIComponent(st.key)}`);
                           }}
                         >
-                          <Play className="w-3 h-3 fill-current" /> 从 {formatMs(momentMs)} 播此版
+                          <Play className="w-3 h-3 fill-current" /> 从 {formatMs(momentMs)} {sourceMeta.isPart ? '播此段' : '播此版'}
                         </PrimaryCta>
                       ) : null}
                       {copyPath && (
@@ -2607,7 +2791,7 @@ export const DetailPage: React.FC = () => {
                           navigate(playFromStartUrl);
                         }}
                       >
-                        <Play className="w-3 h-3" /> 播放此版
+                        <Play className="w-3 h-3" /> {sourceMeta.isPart ? '播放此段' : '播放此版'}
                       </GlassCapsule>
                       <a
                         href={buildExternalPlayerUri('mpv', streamAbs)}
@@ -2621,7 +2805,7 @@ export const DetailPage: React.FC = () => {
                           active={isCopyConfirmOpen}
                           onClick={() => {
                             setCopySubmitError('');
-                            setCopyConfirmSourceId((cur) => (cur === st.file_id ? null : st.file_id));
+                            setCopyConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
                           }}
                         >
                           <HardDrive className="w-3 h-3 text-[var(--ink)]" />
@@ -2633,10 +2817,10 @@ export const DetailPage: React.FC = () => {
                   {isCopyConfirmOpen && copySrc ? (
                     <LocalCopyConfirmPanel
                       source={copySrc}
-                      fallbackLabel={label}
+                      fallbackLabel={copyConfirmFallbackLabel}
                       fallbackSize={st.size}
                       targets={allowedTargets}
-                      submitting={copySubmittingSourceId === st.file_id}
+                      submitting={copySubmittingSourceId === copySourceId}
                       errorText={copySubmitError}
                       onConfirm={(targetKey) => void handleConfirmLocalCopy(copySrc, targetKey)}
                       onCancel={() => {
@@ -3036,7 +3220,7 @@ export const DetailPage: React.FC = () => {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="选择续播片源"
+          aria-label={hasSegmentedParts ? '选择续播分段或片源' : '选择续播片源'}
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
           onClick={() => setResumePickerOpen(false)}
         >
@@ -3046,9 +3230,11 @@ export const DetailPage: React.FC = () => {
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-sm font-bold text-white">选择续播片源</h3>
+                <h3 className="text-sm font-bold text-white">
+                  {hasSegmentedParts ? '选择续播分段或片源' : '选择续播片源'}
+                </h3>
                 <p className="text-[11px] text-[var(--text-dim)] mt-1 leading-relaxed">
-                  原观看版本未确认，为避免串错剪辑，请明确选择要从{' '}
+                  {hasSegmentedParts ? '原观看分段或版本未确认，为避免串错分段或剪辑，请明确选择要从 ' : '原观看版本未确认，为避免串错剪辑，请明确选择要从 '}
                   <span className="text-[var(--ink)] font-semibold tabular-nums">{formatTime(resumePosSec)}</span>{' '}
                   继续播放的片源。
                 </p>
@@ -3066,11 +3252,28 @@ export const DetailPage: React.FC = () => {
             {playableStreams.length > 0 ? (
               <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
                 {playableStreams.map((st) => {
+                  const sourceId = resolveStrictSourceId(st.file_id, st.key);
+                  const sourceMeta = getSourceDisplayMeta(sourceId, st.key);
                   const { label } = filmSourceDisplay(
-                    detail.sources?.find((s) => s.id === st.file_id),
-                    detail.files?.find((f) => f.id === st.file_id),
+                    sourceMeta.source,
+                    sourceMeta.file,
                     authUser?.role === 'admin',
                   );
+                  const showBadge =
+                    hasSegmentedParts || (playableStreams.length > 1 && sourceMeta.stableVersionNumber !== null);
+                  const detailClues = [
+                    sourceMeta.definition,
+                    sourceMeta.kindLabel,
+                    st.library,
+                    sourceMeta.duration > 0 ? formatTime(sourceMeta.duration) : '',
+                    st.size > 0
+                      ? formatBytes(st.size)
+                      : sourceMeta.copySrc?.kind === 'link'
+                        ? '大小未知'
+                        : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
                   return (
                     <button
                       key={st.key}
@@ -3082,11 +3285,27 @@ export const DetailPage: React.FC = () => {
                       className="w-full p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] hover:border-[var(--ink)] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="text-xs font-semibold text-white truncate" title={label}>
-                          {label}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {showBadge ? (
+                            <span
+                              className={[
+                                'px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 border',
+                                sourceMeta.isPart
+                                  ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.4)]'
+                                  : 'bg-white/10 text-white/85 border-[var(--stroke)]',
+                              ].join(' ')}
+                            >
+                              {sourceMeta.displayTitle}
+                            </span>
+                          ) : null}
+                          {(!showBadge || label !== sourceMeta.displayTitle) ? (
+                            <div className="text-xs font-semibold text-white truncate" title={label}>
+                              {label}
+                            </div>
+                          ) : null}
                         </div>
                         <div className="text-[11px] text-[var(--text-dim)] truncate tabular-nums">
-                          {st.definition || 'HD'} · {st.library} · {formatBytes(st.size)}
+                          {detailClues}
                         </div>
                       </div>
                       <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-semibold tabular-nums">
@@ -3145,7 +3364,17 @@ export const DetailPage: React.FC = () => {
             </div>
             <div className="space-y-2.5">
               <div className="space-y-1">
-                <div className="text-[11px] text-[var(--text-dim)]">视频播放直链</div>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                  <span>视频播放直链</span>
+                  {(() => {
+                    const castLabel = castModal.key
+                      ? resolveLinkedSourceLabel(undefined, castModal.key, undefined, 'matched')
+                      : '';
+                    return hasSegmentedParts && castLabel ? (
+                      <span className="text-[var(--ink)] font-medium truncate max-w-[16rem]">{castLabel}</span>
+                    ) : null;
+                  })()}
+                </div>
                 <div className="p-3 rounded-2xl bg-black/40 border border-[var(--stroke)] font-mono text-[11px] text-[var(--ink)] break-all select-all">
                   {castModal.url}
                 </div>

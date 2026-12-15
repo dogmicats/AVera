@@ -751,3 +751,35 @@
 05R4-F 个人片段与章节已在 NAS 启用并留存。已有跨端包，真机实测未做。接续 08.01、08.04 分段和占位文件，再处理本地保存与发现。
 
 Neon 已交回 memory-detail、memory-player、memory-mine、memory-flutter、memory-harmony、memory-playlists。采纳按版记录及就近选择，Codex 接入校验，补齐错误回执、断网、重复与窄屏验证。实测新入库的版本会暂时无时长，后续分段批次不能因缺少时长藏掉仍在线的文件。
+
+### 05R4-D · 分段展示一致性与对账
+
+新旧服务混用时仍以相同的实际文件 ID 对齐两页。由服务端统一给同一段的多份文件标记，网页只合并来自不同接口的同一份资料和兼容旧服务，不重复合成段数。普通剪辑和同段不同画质保持原可用入口。继续以自建试映素材核对起点和画面。
+
+- `apps/web/src/adapters/sourceDisplay.ts`、`apps/web/src/adapters/sourceDisplay.js`、`apps/web/src/adapters/sourceDisplay.d.ts`、`apps/web/src/adapters/sourceEdition.ts`，按实际存在或新增项登记。
+- `apps/mobile/test/parts_test.dart`。
+
+### 05R4-O · 本地副本与批量管理入口（开发登记）
+
+独立试映旧流程从文件页进入，管理面板在「洗版清理」内部，未设置目标时整个入口消失。按 08.06 和 B02/S03，保留单版确认和老入口，增加明确的目标选择、可处理总数、暂停与继续、按人或片预览，用户确认以后才发任务。手机设备下载、保存到服务端和收藏分开。先由已登录的高额度 Neon 单账号走查，再在脱敏副本中按端实现，Codex 核查传输、权限、删临时件与最终成品。不会启动旧任务、改用户目录授权或安装移动客户端。
+
+- `apps/web/src/api/localCopies.ts`、`apps/web/src/components/LocalCopies.tsx`、`apps/web/src/components/admin/LocalCopyManager.tsx`、`apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`、`apps/web/src/pages/DetailPage.tsx`。
+- `apps/mobile/lib/widgets/local_copies.dart`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/tools_settings_pages.dart`、`apps/mobile/test/local_copies_test.dart`。
+- `apps/harmony/entry/src/main/ets/pages/LocalCopies.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/pages/SettingsAiPage.ets`。按需以已有设置管理区为准，不动旧版私有队列。
+- `tests/test_copy_queue.py`、`tests/test_copy_delivery.py`。
+
+### 05R4-D · 快速进出详情时的图片读取
+
+Windows 实际试映库反复在播放器与片库间切换，记录到一次缩略图请求返回 500。同一张初访图片会被多处请求，临时文件名固定。先用并发生成和故障写入的独立用例验证，再在同批保护首访、浏览和临时文件清理，图片格式、版本号、画质和已存在的文件不变。
+
+- `server/media/thumbs.py`、`tests/test_thumb_concurrency.py`，沿用 `server/api/v1/router.py` 的图片路由。
+
+### 05R4-D · 目录位置交互共用
+
+Neon 已交回两处新增面板。共同采用单次自动、本地、网盘三个选项，保留原专属 STRM 主动首扫。原型里同一段位置判断和文案重复两份，收为 `apps/web/src/components/admin/SourceLocation.tsx`。改用应用真实的账号与服务标识，保留操作回执，各端不探测视频。
+
+### 05R4-D · 2026-12-16 04:00:52 · 同片分段、目录位置与网盘重试
+
+同片分段、目录位置、缓存与播放重试已在 NAS 生效并备份。实际影片只查分段，播放恢复和目录操作在隔离副本验证。下一批继续本地保存、暂停和按演员选择。
+
+Neon 高额度单账号交付 parts-web、parts-flutter、parts-harmony、buffer-web 与 sources-web，另有 strm-ux01、sources-ux01。整合保留旧端分段回退并修正重试时的进度提交，未更换播放器。

@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from server.db.connection import utc_now_iso
+from server.domains.source_parts import part_fields
 
 
 def sources_for(db, keys, allowed: set[str] | None) -> dict[str, dict]:
@@ -15,21 +16,26 @@ def sources_for(db, keys, allowed: set[str] | None) -> dict[str, dict]:
     result = {key: {} for key in keys}
     if not result:
         return result
+    visible = {key: [] for key in result}
     with db.catalog_db() as conn:
         for row in conn.execute(
-            "SELECT ci.canonical_key,cs.id,cs.library_key,cs.version_tags_json,cs.oshash,cs.file_size,cs.is_online "
+            "SELECT ci.canonical_key,cs.id,cs.library_key,cs.file_path,cs.version_tags_json,cs.oshash,cs.file_size,cs.is_online "
             "FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
             "WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) ORDER BY cs.id",
             (json.dumps(list(result)),),
         ):
             if allowed is not None and row["library_key"] not in allowed:
                 continue
-            versions = result[row["canonical_key"]]
+            visible[row["canonical_key"]].append(row)
+    for ck, rows in visible.items():
+        versions = result[ck]
+        parts = part_fields(rows)
+        for row in rows:
             try:
                 tags = json.loads(row["version_tags_json"] or "[]")
             except ValueError:
                 tags = []
-            label = f"版本 {len(versions) + 1}"
+            label = parts.get(row["id"], {}).get("source_title", f"版本 {len(versions) + 1}")
             if isinstance(tags, list) and tags:
                 label += " · " + "/".join(str(tag) for tag in tags[:2])
             oshash = str(row["oshash"] or "").lower()

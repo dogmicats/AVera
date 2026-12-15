@@ -79,10 +79,16 @@ export interface MediaSourceItem {
   resolution?: string;
   codec?: string;
   is_online: number;
+  is_strm?: boolean | number;
+  is_cloud_mount?: boolean | number;
   has_external_sub?: number;
   version_tags?: string[];
   play_direct?: string;
   play_remux?: string;
+  source_title?: string;
+  part_number?: number;
+  part_group?: number;
+  part_count?: number;
 }
 
 export interface AuthUser {
@@ -161,6 +167,7 @@ export interface CloudUserPreferences {
 
 export interface MediaFile {
   id: number;
+  is_online?: number | boolean;
   path: string;
   size: number;
   duration: number;
@@ -169,6 +176,10 @@ export interface MediaFile {
   has_subtitle_in_name: boolean;
   has_external_subtitle: boolean;
   library_id: number;
+  source_title?: string;
+  part_number?: number;
+  part_group?: number;
+  part_count?: number;
 }
 
 export interface StreamItem {
@@ -183,6 +194,10 @@ export interface StreamItem {
   content_type: string;
   available: boolean;
   detail: string;
+  source_title?: string;
+  part_number?: number;
+  part_group?: number;
+  part_count?: number;
 }
 
 export interface CommentItem {
