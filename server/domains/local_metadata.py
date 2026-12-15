@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from server.db.connection import utc_now_iso
-from server.domains.creators import CreatorMatchIndex
+from server.domains.creator_profiles import Directory
+from server.domains.creators import CreatorMatchIndex, match_creators_for_path
 from server.media.cn_parser import parse_cn_metadata
 from server.media.metadata_common import ascii_tag_matches
 from server.media.western_parser import parse_western_metadata
@@ -112,6 +114,27 @@ def register_local_creators(
     return list(dict.fromkeys(names))
 
 
+def match_creator_folder(
+    conn: sqlite3.Connection, metadata: dict, relative: Path, directory: Directory,
+    cache: CreatorMatchIndex, title: str = "",
+) -> list[str]:
+    """Use the same credits in first scan and offline reparse, even without a model."""
+    identified = match_creators_for_path(
+        conn, relative, title=title, creator_index=cache, directory=directory, claim_seeds=True,
+    )
+    parsed = str(metadata.get("creator_name") or "")
+    if identified:
+        # Parser fields are useful for the same creator. Never append [Travel]
+        # to a known @account just because the prefix happened to be bracketed.
+        if parsed and identified == [parsed] and metadata.get("actors") == [parsed]:
+            register_local_creators(conn, metadata, "cn_selfie", cache)
+        return identified
+    if any(directory.ambiguous(v) or cache.disallowed(v)
+           for v in [parsed, *metadata.get("actors", []), *metadata.get("creator_aliases", [])] if v):
+        return []
+    return register_local_creators(conn, metadata, "cn_selfie", cache)
+
+
 def refresh_local_fts(conn: sqlite3.Connection, item_id: int) -> None:
     row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
     if not row:
@@ -126,6 +149,7 @@ def refresh_local_fts(conn: sqlite3.Connection, item_id: int) -> None:
 def apply_local_metadata(
     conn: sqlite3.Connection, item_id: int, metadata: dict[str, Any], content_type: str,
     evidence: str = "", actor_cache: CreatorMatchIndex | None = None,
+    *, directory: Directory | None = None, root: str = "",
 ) -> None:
     row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
     if not row:
@@ -142,8 +166,21 @@ def apply_local_metadata(
     if metadata.get("upgraded_content_type") and "content_type" not in locks:
         updates["content_type"] = metadata["upgraded_content_type"]
     if "actors" not in locks and "actors_json" not in locks:
-        actors = register_local_creators(conn, metadata, content_type, actor_cache)
-        actors = list(dict.fromkeys([*json.loads(row["actors_json"] or "[]"), *actors]))
+        existing = json.loads(row["actors_json"] or "[]")
+        if directory is not None:
+            actors = []
+            # Never override or extend explicit, remote, or previously linked
+            # credits with a weaker filename guess during enrichment.
+            if not existing and not metadata.get("_credited") and not json.loads(row["external_ids_json"] or "{}"):
+                try:
+                    relative = Path(evidence).relative_to(root) if root else Path(evidence).name
+                except ValueError:
+                    relative = Path(evidence).name
+                actors = match_creator_folder(conn, metadata, Path(relative), directory,
+                                               actor_cache or CreatorMatchIndex(conn), str(metadata.get("title") or ""))
+        else:
+            actors = register_local_creators(conn, metadata, content_type, actor_cache)
+        actors = list(dict.fromkeys([*existing, *actors]))
         updates["actors_json"] = json.dumps(actors, ensure_ascii=False)
         for name in actors:
             actor = conn.execute("SELECT id FROM actors WHERE canonical_name=?", (name,)).fetchone()

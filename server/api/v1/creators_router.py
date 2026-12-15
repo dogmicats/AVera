@@ -141,6 +141,7 @@ def build_creators_router() -> APIRouter:
     def list_creators(
         creator_kind: str = Query(default="creators", description="creators | all | cn_selfie | cn_studio | twitter_creator | jav_actor | ..."),
         content_type: str = Query(default=""),
+        owned_only: bool = Query(default=False),
         q: str = Query(default=""),
         sort: str = Query(default="count_desc"),
         limit: int = Query(default=60, ge=1, le=200),
@@ -152,6 +153,7 @@ def build_creators_router() -> APIRouter:
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             creator_kind=creator_kind,
             content_type=content_type,
+            owned_only=owned_only,
             q=q,
             sort=sort,
             limit=limit,
@@ -298,12 +300,13 @@ def build_creators_router() -> APIRouter:
     @router.get("/creators/{creator_id:int}")
     def get_creator_detail(
         creator_id: int,
+        owned_only: bool = Query(default=False),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
             return ctx.creators.get_creator_detail(
-                creator_id,
+                creator_id, owned_only=owned_only,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
             )

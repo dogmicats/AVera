@@ -48,9 +48,8 @@ function collectCreatorPreviewUrls(
   avatarUrl?: string,
 ): string[] {
   const rawCandidates: Array<string | undefined> = [
-    ...(Array.isArray(previewImages) ? previewImages : []),
-    ...(Array.isArray(previewPosters) ? previewPosters : []),
-    avatarUrl,
+    // An explicit empty list also means that no work image was safe to attribute.
+    ...(Array.isArray(previewImages) ? previewImages : [...(previewPosters ?? []), avatarUrl]),
   ];
   const seen = new Set<string>();
   const urls: string[] = [];
@@ -66,15 +65,260 @@ function collectCreatorPreviewUrls(
   return urls;
 }
 
+function normalizeStringList(raw?: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function getCreatorPlatform(creator?: CreatorV1 | null): string {
+  const raw = creator?.display_platform ?? creator?.platform ?? '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function getCreatorBio(creator?: CreatorV1 | null): string {
+  const raw = creator?.display_bio ?? creator?.bio ?? '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function getCreatorStyleTags(creator?: CreatorV1 | null): string[] {
+  const primary = normalizeStringList(creator?.style_tags);
+  if (primary.length > 0) return primary;
+  return normalizeStringList(creator?.tags);
+}
+
+function getCreatorSignatureWorks(creator?: CreatorV1 | null): string[] {
+  return normalizeStringList(creator?.signature_works);
+}
+
+function getCreatorProfileLabel(creator?: CreatorV1 | null): string {
+  const raw = creator?.profile_label ?? '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function getCreatorAliases(creator?: CreatorV1 | null): string[] {
+  const nameKey = (creator?.name || '').trim().toLowerCase();
+  return normalizeStringList(creator?.aliases).filter((a) => a.toLowerCase() !== nameKey);
+}
+
+function getCreatorHandle(creator?: CreatorV1 | null): string {
+  const raw = creator?.social_handle ?? '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function getCreatorCopySearchTerm(creator?: CreatorV1 | null): string {
+  if (!creator) return '';
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const push = (val?: string) => {
+    const trimmed = (val || '').trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    terms.push(trimmed);
+  };
+  push(creator.name);
+  for (const alias of getCreatorAliases(creator).slice(0, 2)) push(alias);
+  push(getCreatorHandle(creator));
+  return terms.join(' ');
+}
+
+function formatFriendlyError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const msg = raw.trim();
+  if (!msg) return fallback;
+  if (/(?:^|\b)(401|403)(?:\b|$)|unauthoriz|forbidden|permission|权限|登录/i.test(msg)) {
+    return '当前账号暂无此操作权限或登录已失效，请重新登录后再试';
+  }
+  if (/network|failed to fetch|timeout|timed out|abort|econn|offline|网络|超时/i.test(msg)) {
+    return '网络暂时不可用，请稍后重试';
+  }
+  if (/^https?:\/\/|^\/api\/|stack|typeerror|syntaxerror|referenceerror|unexpected token|http\s+\d{3}|\{\s*"/i.test(msg)) {
+    return fallback;
+  }
+  if (/[\u4e00-\u9fff]/.test(msg) && msg.length <= 60) {
+    return msg;
+  }
+  return fallback;
+}
+
+const SafeWorkThumb: React.FC<{
+  src: string;
+  alt: string;
+  className?: string;
+}> = ({ src, alt, className = '' }) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    return (
+      <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
+        暂无封面
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth === 0) setFailed(true);
+      }}
+      onError={() => setFailed(true)}
+      className={className}
+    />
+  );
+};
+
+const SafeAvatarImg: React.FC<{
+  src: string;
+  alt: string;
+  className?: string;
+  fallback: React.ReactNode;
+}> = ({ src, alt, className = '', fallback }) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    return <>{fallback}</>;
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth === 0) setFailed(true);
+      }}
+      onError={() => setFailed(true)}
+      className={className}
+    />
+  );
+};
+
+const CreatorPreviewCollage: React.FC<{
+  urls: string[];
+  alt: string;
+  zoomOnGroupHover?: boolean;
+  onImageError: (url: string) => void;
+}> = ({ urls, alt, zoomOnGroupHover = false, onImageError }) => {
+  const imgClass = zoomOnGroupHover
+    ? 'w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500'
+    : 'w-full h-full object-cover object-[50%_18%]';
+
+  const handleLoad = (url: string) => (e: React.SyntheticEvent<HTMLImageElement>) => {
+    if (e.currentTarget.naturalWidth === 0) onImageError(url);
+  };
+
+  if (urls.length >= 3) {
+    return (
+      <div className="grid grid-cols-12 gap-0.5 w-full h-full">
+        <div className="col-span-7 h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+          <img
+            key={urls[0]}
+            src={urls[0]}
+            alt={alt}
+            loading="lazy"
+            onLoad={handleLoad(urls[0])}
+            onError={() => onImageError(urls[0])}
+            className={imgClass}
+          />
+        </div>
+        <div className="col-span-5 grid grid-rows-2 gap-0.5 h-full min-h-0 min-w-0">
+          <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+            <img
+              key={urls[1]}
+              src={urls[1]}
+              alt=""
+              loading="lazy"
+              onLoad={handleLoad(urls[1])}
+              onError={() => onImageError(urls[1])}
+              className={imgClass}
+            />
+          </div>
+          <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+            <img
+              key={urls[2]}
+              src={urls[2]}
+              alt=""
+              loading="lazy"
+              onLoad={handleLoad(urls[2])}
+              onError={() => onImageError(urls[2])}
+              className={imgClass}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (urls.length === 2) {
+    return (
+      <div className="grid grid-cols-2 gap-0.5 w-full h-full">
+        {urls.map((url, idx) => (
+          <div key={url} className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+            <img
+              src={url}
+              alt={idx === 0 ? alt : ''}
+              loading="lazy"
+              onLoad={handleLoad(url)}
+              onError={() => onImageError(url)}
+              className={imgClass}
+            />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      key={urls[0]}
+      src={urls[0]}
+      alt={alt}
+      loading="lazy"
+      onLoad={handleLoad(urls[0])}
+      onError={() => onImageError(urls[0])}
+      className={imgClass}
+    />
+  );
+};
+
 interface LocalInfluencerCardProps {
   creator: CreatorV1;
   isSubscribed: boolean;
+  subscribeBusy: boolean;
+  onToggleSubscribe: (creatorId: number, creatorName: string) => void;
+  onCopySearchTerm: (term: string) => void;
   onSelect: (creatorId: number) => void;
 }
 
 const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   creator,
   isSubscribed,
+  subscribeBusy,
+  onToggleSubscribe,
+  onCopySearchTerm,
   onSelect,
 }) => {
   const candidates = useMemo(
@@ -97,133 +341,461 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
     });
   };
 
-  const handleImgLoad = (url: string) => (e: React.SyntheticEvent<HTMLImageElement>) => {
-    if (e.currentTarget.naturalWidth === 0) markFailed(url);
-  };
-
   const visiblePreviews = candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
   const initial = (creator.name || '?').trim().slice(0, 1).toUpperCase() || '?';
+  const platform = getCreatorPlatform(creator);
+  const displayPlatform = platform === getCreatorProfileLabel(creator) ? '' : platform;
+  const displayBio = getCreatorBio(creator);
+  const styleTags = getCreatorStyleTags(creator);
+  const signatureWorks = getCreatorSignatureWorks(creator);
+  const profileLabel = getCreatorProfileLabel(creator);
+  const aliases = getCreatorAliases(creator);
+  const socialHandle = getCreatorHandle(creator);
+  const copySearchTerm = getCreatorCopySearchTerm(creator);
+  const hasProfileBody =
+    Boolean(displayBio) ||
+    styleTags.length > 0 ||
+    signatureWorks.length > 0 ||
+    aliases.length > 0 ||
+    (visiblePreviews.length > 0 && Boolean(socialHandle && socialHandle !== displayPlatform));
 
   return (
     <article
       onClick={() => onSelect(creator.id)}
       className="group glass-card overflow-hidden flex flex-col cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all min-w-0"
     >
-      <div className="relative aspect-[16/10] w-full bg-[var(--card)] overflow-hidden">
-        {visiblePreviews.length >= 3 ? (
-          <div className="grid grid-cols-12 gap-0.5 w-full h-full">
-            <div className="col-span-7 h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
-              <img
-                key={visiblePreviews[0]}
-                src={visiblePreviews[0]}
-                alt={creator.name}
-                loading="lazy"
-                onLoad={handleImgLoad(visiblePreviews[0])}
-                onError={() => markFailed(visiblePreviews[0])}
-                className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-              />
+      <div
+        className={
+          visiblePreviews.length > 0
+            ? 'relative aspect-[16/10] grow w-full bg-[var(--card)] overflow-hidden'
+            : 'relative min-h-[120px] w-full bg-[var(--card)] overflow-hidden'
+        }
+      >
+        {visiblePreviews.length > 0 ? (
+          <>
+            <CreatorPreviewCollage
+              urls={visiblePreviews}
+              alt={creator.name}
+              zoomOnGroupHover
+              onImageError={markFailed}
+            />
+            {profileLabel ? (
+              <div className="absolute top-2.5 right-2.5 z-10 max-w-[65%]">
+                <span
+                  className="inline-block max-w-full truncate px-2 py-0.5 rounded-full text-[10px] bg-black/65 backdrop-blur-sm border border-[var(--stroke)] text-white/85"
+                  title={profileLabel}
+                >
+                  {profileLabel}
+                </span>
+              </div>
+            ) : null}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+            <div className="absolute bottom-2.5 left-3 right-3 z-10 flex items-end justify-between gap-2 min-w-0">
+              <div className="min-w-0">
+                <div
+                  className="text-sm font-bold text-white line-clamp-2 break-words leading-snug pill-shadow-text"
+                  title={creator.name}
+                >
+                  {creator.name}
+                </div>
+                {displayPlatform ? (
+                  <div className="text-[11px] text-white/75 truncate">{displayPlatform}</div>
+                ) : null}
+              </div>
             </div>
-            <div className="col-span-5 grid grid-rows-2 gap-0.5 h-full min-h-0 min-w-0">
-              <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
-                <img
-                  key={visiblePreviews[1]}
-                  src={visiblePreviews[1]}
-                  alt=""
-                  loading="lazy"
-                  onLoad={handleImgLoad(visiblePreviews[1])}
-                  onError={() => markFailed(visiblePreviews[1])}
-                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                />
-              </div>
-              <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
-                <img
-                  key={visiblePreviews[2]}
-                  src={visiblePreviews[2]}
-                  alt=""
-                  loading="lazy"
-                  onLoad={handleImgLoad(visiblePreviews[2])}
-                  onError={() => markFailed(visiblePreviews[2])}
-                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                />
-              </div>
-            </div>
-          </div>
-        ) : visiblePreviews.length === 2 ? (
-          <div className="grid grid-cols-2 gap-0.5 w-full h-full">
-            {visiblePreviews.map((url, idx) => (
-              <div key={url} className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
-                <img
-                  src={url}
-                  alt={idx === 0 ? creator.name : ''}
-                  loading="lazy"
-                  onLoad={handleImgLoad(url)}
-                  onError={() => markFailed(url)}
-                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                />
-              </div>
-            ))}
-          </div>
-        ) : visiblePreviews.length === 1 ? (
-          <img
-            key={visiblePreviews[0]}
-            src={visiblePreviews[0]}
-            alt={creator.name}
-            loading="lazy"
-            onLoad={handleImgLoad(visiblePreviews[0])}
-            onError={() => markFailed(visiblePreviews[0])}
-            className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-          />
+          </>
         ) : (
           <div
-            className="w-full h-full pb-6 flex flex-col items-center justify-center gap-1.5 text-[var(--text-faint)]"
+            className="w-full h-full p-3.5 flex flex-col justify-between gap-2 min-w-0"
             style={{
               background:
                 'radial-gradient(circle at 25% 25%, rgba(var(--accent-rgb),0.22), transparent 65%)',
             }}
           >
-            <span className="text-2xl font-bold text-[var(--ink)] opacity-80">{initial}</span>
-            <span className="text-[11px] text-[var(--text-dim)]">暂无作品预览</span>
+            <div className="flex items-start justify-between gap-2 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[var(--soft)] border border-[var(--stroke-hi)] flex items-center justify-center text-base font-bold text-[var(--ink)] shrink-0">
+                {initial}
+              </div>
+              {profileLabel ? (
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10px] bg-black/50 border border-[var(--stroke)] text-[var(--text-dim)] max-w-[65%] truncate"
+                  title={profileLabel}
+                >
+                  {profileLabel}
+                </span>
+              ) : null}
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div
+                className="text-sm font-bold text-white line-clamp-2 break-words leading-snug"
+                title={creator.name}
+              >
+                {creator.name}
+              </div>
+              {displayPlatform || socialHandle ? (
+                <div className="text-[11px] text-[var(--text-dim)] truncate">
+                  {[displayPlatform, socialHandle && socialHandle !== displayPlatform ? socialHandle : '']
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              ) : styleTags.length === 0 && !displayBio && signatureWorks.length === 0 ? (
+                <div className="text-[11px] text-[var(--text-faint)]">暂无预览图</div>
+              ) : null}
+            </div>
           </div>
         )}
-
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
-
-        <div className="absolute bottom-2.5 left-3 right-3 z-10 flex items-end justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div
-              className="text-sm font-bold text-white truncate pill-shadow-text"
-              title={creator.name}
-            >
-              {creator.name}
-            </div>
-            {creator.platform ? (
-              <div className="text-[11px] text-white/75 truncate">{creator.platform}</div>
-            ) : null}
-          </div>
-        </div>
       </div>
 
-      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
+      {hasProfileBody ? (
+        <div className="px-3.5 pt-2.5 pb-2 space-y-1.5 min-w-0 flex-1">
+          {displayBio ? (
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
+              {displayBio}
+            </p>
+          ) : null}
+          {styleTags.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1 min-w-0">
+              {styleTags.slice(0, 3).map((tag) => (
+                <span
+                  key={tag}
+                  className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-white/85 max-w-full truncate"
+                >
+                  {tag}
+                </span>
+              ))}
+              {styleTags.length > 3 ? (
+                <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
+                  +{styleTags.length - 3}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {signatureWorks.length > 0 ? (
+            <div
+              className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words"
+              title={`代表作：${signatureWorks.join(' · ')}`}
+            >
+              代表作：{signatureWorks.slice(0, 2).join(' · ')}
+            </div>
+          ) : !displayBio && aliases.length > 0 ? (
+            <div className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words">
+              别名：{aliases.slice(0, 2).join(' · ')}
+            </div>
+          ) : visiblePreviews.length > 0 && socialHandle && socialHandle !== displayPlatform && !displayBio ? (
+            <div className="text-[11px] text-[var(--text-faint)] truncate">{socialHandle}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="mt-auto px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] min-w-0">
           <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-medium tabular-nums shrink-0">
             {creator.item_count} 部
           </span>
-          {isSubscribed ? (
-            <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 shrink-0">
-              追更中
-            </span>
-          ) : null}
           {creator.open_duplicates > 0 ? (
             <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-[var(--gold)] tabular-nums shrink-0">
               {creator.open_duplicates} 重复
             </span>
           ) : null}
         </div>
-        <span className="text-[11px] text-[var(--text-dim)] group-hover:text-white transition-colors shrink-0">
-          查看作品 →
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={subscribeBusy}
+            aria-pressed={isSubscribed}
+            title={isSubscribed ? '点击取消追更' : '追更新作'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSubscribe(creator.id, creator.name);
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+              isSubscribed
+                ? 'bg-emerald-500/20 border-emerald-400/30 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-white/[0.05] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white hover:border-[var(--stroke-hi)]'
+            }`}
+          >
+            <Bell className="w-3 h-3 shrink-0" />
+            <span>{isSubscribed ? '追更中' : '追更'}</span>
+          </button>
+          {copySearchTerm ? (
+            <button
+              type="button"
+              title={`复制搜词：${copySearchTerm}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCopySearchTerm(copySearchTerm);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-white/[0.05] border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white hover:border-[var(--stroke-hi)] transition-colors cursor-pointer"
+            >
+              <Copy className="w-3 h-3 shrink-0" />
+              <span>搜词</span>
+            </button>
+          ) : null}
+          <span className="text-[11px] text-[var(--text-dim)] group-hover:text-white transition-colors shrink-0">
+            去作品 →
+          </span>
+        </div>
       </div>
     </article>
+  );
+};
+
+interface LocalInfluencerProfileHeaderProps {
+  creator?: CreatorV1;
+  worksCount: number;
+  isLoading: boolean;
+  isError: boolean;
+  isSubscribed: boolean;
+  isAdmin: boolean;
+  showDedup: boolean;
+  busyKey: string;
+  onBack: () => void;
+  onToggleSubscribe: (creatorId: number, creatorName: string) => void;
+  onCopySearchTerm: (term: string) => void;
+  onCropAvatar: (creator: CreatorV1) => void;
+  onOpenDedup: () => void;
+}
+
+const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> = ({
+  creator,
+  worksCount,
+  isLoading,
+  isError,
+  isSubscribed,
+  isAdmin,
+  showDedup,
+  busyKey,
+  onBack,
+  onToggleSubscribe,
+  onCopySearchTerm,
+  onCropAvatar,
+  onOpenDedup,
+}) => {
+  const candidates = useMemo(
+    () =>
+      creator
+        ? collectCreatorPreviewUrls(creator.preview_images, creator.preview_posters, creator.avatar_url)
+        : [],
+    [creator],
+  );
+  const candidatesKey = candidates.join('\n');
+  const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set());
+  const [bioExpanded, setBioExpanded] = useState(false);
+  const [tagsExpanded, setTagsExpanded] = useState(false);
+  const [worksExpanded, setWorksExpanded] = useState(false);
+
+  useEffect(() => {
+    setFailedUrls((prev) => (prev.size === 0 ? prev : new Set()));
+  }, [candidatesKey]);
+
+  useEffect(() => {
+    setBioExpanded(false);
+    setTagsExpanded(false);
+    setWorksExpanded(false);
+  }, [creator?.id]);
+
+  const markFailed = (url: string) => {
+    setFailedUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
+
+  const visiblePreviews = candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
+  const initial = (creator?.name || '?').trim().slice(0, 1).toUpperCase() || '?';
+  const platform = getCreatorPlatform(creator);
+  const displayPlatform = platform === getCreatorProfileLabel(creator) ? '' : platform;
+  const displayBio = getCreatorBio(creator);
+  const styleTags = getCreatorStyleTags(creator);
+  const signatureWorks = getCreatorSignatureWorks(creator);
+  const profileLabel = getCreatorProfileLabel(creator);
+  const aliases = getCreatorAliases(creator);
+  const socialHandle = getCreatorHandle(creator);
+  const copySearchTerm = getCreatorCopySearchTerm(creator);
+  const shownTags = tagsExpanded ? styleTags : styleTags.slice(0, 6);
+  const shownSignatureWorks = worksExpanded ? signatureWorks : signatureWorks.slice(0, 4);
+
+  return (
+    <div className="glass-card p-3.5 sm:p-4 space-y-3 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <GlassCapsule size="sm" onClick={onBack}>
+          <ArrowLeft className="w-3.5 h-3.5" /> 返回列表
+        </GlassCapsule>
+        {creator ? (
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+            <GlassCapsule
+              size="sm"
+              active={isSubscribed}
+              disabled={busyKey === `sub-${creator.id}`}
+              aria-pressed={isSubscribed}
+              title={isSubscribed ? '点击取消追更' : '追更新作'}
+              onClick={() => onToggleSubscribe(creator.id, creator.name)}
+            >
+              <Bell className="w-3.5 h-3.5" /> {isSubscribed ? '追更中' : '追更新作'}
+            </GlassCapsule>
+            {copySearchTerm ? (
+              <GlassCapsule
+                size="sm"
+                title={`复制搜词：${copySearchTerm}`}
+                onClick={() => onCopySearchTerm(copySearchTerm)}
+              >
+                <Copy className="w-3.5 h-3.5" /> 复制搜词
+              </GlassCapsule>
+            ) : null}
+            {isAdmin ? (
+              <GlassCapsule
+                size="sm"
+                dim
+                disabled={busyKey === `crop-${creator.id}`}
+                onClick={() => onCropAvatar(creator)}
+              >
+                <Camera className="w-3.5 h-3.5" /> 重裁头像
+              </GlassCapsule>
+            ) : null}
+            {isAdmin && creator.open_duplicates > 0 ? (
+              <GlassCapsule
+                size="sm"
+                dim
+                active={showDedup}
+                onClick={onOpenDedup}
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--gold)]" /> 查重 ({creator.open_duplicates})
+              </GlassCapsule>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {isLoading && !creator ? (
+        <div className="flex flex-col sm:flex-row gap-3.5 items-start">
+          <SkeletonBlock className="w-full sm:w-52 aspect-[16/10] rounded-2xl shrink-0" />
+          <div className="flex-1 w-full space-y-2 py-1">
+            <SkeletonBlock className="h-5 w-40 rounded-lg" />
+            <SkeletonBlock className="h-3.5 w-64 max-w-full rounded-lg" />
+            <SkeletonBlock className="h-3.5 w-48 max-w-full rounded-lg" />
+          </div>
+        </div>
+      ) : creator ? (
+        <div className="flex flex-col md:flex-row gap-3.5 items-start min-w-0">
+          {visiblePreviews.length > 0 ? (
+            <div className="w-full h-36 sm:h-auto sm:w-56 md:w-60 shrink-0 sm:aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] bg-[var(--card)]">
+              <CreatorPreviewCollage
+                urls={visiblePreviews}
+                alt={creator.name}
+                onImageError={markFailed}
+              />
+            </div>
+          ) : null}
+
+          <div className="flex-1 min-w-0 w-full space-y-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              {visiblePreviews.length === 0 ? (
+                <div className="w-11 h-11 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] flex items-center justify-center text-base font-bold text-[var(--ink)] shrink-0">
+                  {initial}
+                </div>
+              ) : null}
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+                  <h2
+                    className="text-base sm:text-lg font-bold text-white leading-snug break-words"
+                    title={creator.name}
+                  >
+                    {creator.name}
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums shrink-0">
+                    {creator.item_count ?? worksCount} 部作品
+                  </span>
+                  {profileLabel ? (
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-dim)] max-w-full truncate"
+                      title={profileLabel}
+                    >
+                      {profileLabel}
+                    </span>
+                  ) : null}
+                </div>
+                {displayPlatform || socialHandle || aliases.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--text-dim)] min-w-0">
+                    {displayPlatform ? <span className="break-words">{displayPlatform}</span> : null}
+                    {socialHandle && socialHandle !== displayPlatform ? (
+                      <span className="text-[var(--text-faint)] break-all">{socialHandle}</span>
+                    ) : null}
+                    {aliases.length > 0 ? (
+                      <span className="text-[var(--text-faint)] break-words">
+                        别名：{aliases.slice(0, 4).join(' · ')}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {styleTags.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                {shownTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] border border-[var(--stroke)] text-white/85 max-w-full truncate"
+                  >
+                    {tag}
+                  </span>
+                ))}
+                {styleTags.length > 6 ? (
+                  <button
+                    type="button"
+                    onClick={() => setTagsExpanded((v) => !v)}
+                    className="px-2 py-0.5 rounded-full text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {tagsExpanded ? '收起标签' : `+${styleTags.length - 6}`}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {displayBio ? (
+              <div className="space-y-1 min-w-0">
+                <p
+                  className={`text-xs text-[var(--text-dim)] leading-relaxed break-words ${
+                    bioExpanded ? '' : 'line-clamp-2'
+                  }`}
+                >
+                  {displayBio}
+                </p>
+                {displayBio.length > 90 ? (
+                  <button
+                    type="button"
+                    onClick={() => setBioExpanded((v) => !v)}
+                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {bioExpanded ? '收起简介' : '展开简介'}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {signatureWorks.length > 0 ? (
+              <div className="text-[11px] text-[var(--text-faint)] leading-relaxed break-words">
+                <span className="text-[var(--text-dim)]">代表作：</span>
+                <span>{shownSignatureWorks.join(' · ')}</span>
+                {signatureWorks.length > 4 ? (
+                  <button
+                    type="button"
+                    onClick={() => setWorksExpanded((v) => !v)}
+                    className="ml-1.5 text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {worksExpanded ? '收起' : `展开全部 (${signatureWorks.length})`}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : !isError ? (
+        <div className="text-xs text-[var(--text-dim)]">未找到对应的创作者档案</div>
+      ) : null}
+    </div>
   );
 };
 
@@ -236,6 +808,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const { pushToast, authUser } = useApp();
+  const isInfluencer = creatorKind === 'cn_selfie';
+  const viewer = authUser?.id;
 
   const [sort, setSort] = useState<'count_desc' | 'name_asc' | 'recent'>(() => {
     try {
@@ -297,8 +871,23 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const [sniffModal, setSniffModal] = useState<{ creatorName: string; loading: boolean; data: CreatorSniffResponse | null; error: string } | null>(null);
   const [clueStates, setClueStates] = useState<Record<string, string>>({});
   const clueGenRef = useRef(0), clueBusyRef = useRef(new Set<string>());
+  const prevAuthUserRef = useRef(authUser);
   useEffect(() => { clueGenRef.current += 1; clueBusyRef.current.clear(); setClueStates({}); }, [authUser, sniffModal?.creatorName, !sniffModal]);
   useEffect(() => () => { clueGenRef.current += 1; clueBusyRef.current.clear(); }, []);
+  useEffect(() => {
+    if (isInfluencer && sniffModal) setSniffModal(null);
+  }, [isInfluencer, sniffModal]);
+  useEffect(() => {
+    if (prevAuthUserRef.current === authUser) return;
+    prevAuthUserRef.current = authUser;
+    setSniffModal(null);
+    setShowSuggestions(false);
+    setBusyKey('');
+    void qc.invalidateQueries({ queryKey: ['v1-creator-subscriptions'] });
+    void qc.invalidateQueries({ queryKey: ['v1-creators-wall'] });
+    void qc.invalidateQueries({ queryKey: ['v1-creator-detail'] });
+    void qc.invalidateQueries({ queryKey: ['v1-unassigned-items'] });
+  }, [authUser, qc]);
   const isClueItem = (it: CreatorSniffItem) => /^(magnet:|ed2k:)/i.test(String(it.uri || '').trim()) && /^(|magnet|ed2k)$/i.test(String(it.protocol || it.kind || '').trim());
   const clueLabels: Record<string, string> = { pending: '保存中…', wanted: '已想看', owned: '已入库', ignored: '已忽略', deferred: '已延后', shared: '已保留' };
   const handleKeepClue = async (it: CreatorSniffItem) => {
@@ -320,14 +909,25 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     } finally { if (clueGenRef.current === gen) clueBusyRef.current.delete(uri); }
   };
 
-  const { data: subResp, refetch: refetchSubs } = useQuery({
-    queryKey: ['v1-creator-subscriptions'],
+  const { data: subResp, isError: subError, refetch: refetchSubs } = useQuery({
+    queryKey: ['v1-creator-subscriptions', viewer],
     queryFn: () => fetchCreatorSubscriptionsV1(),
     enabled: creatorKind === 'cn_selfie' || creatorKind === 'creators',
   });
-  const subscribedIds = new Set<number>(subResp?.creator_ids ?? []);
+  const subscribedIds = useMemo(
+    () => new Set<number>(subError ? [] : (subResp?.creator_ids ?? [])),
+    [subError, subResp?.creator_ids],
+  );
+
+  const handleCopySearchTerm = async (term: string) => {
+    const trimmed = term.trim();
+    if (!trimmed) return;
+    const ok = await copyToClipboard(trimmed);
+    pushToast(ok ? `已复制搜词：${trimmed}` : '复制失败，请手动复制', ok ? 'accent' : 'danger');
+  };
 
   const handleSniffCreator = async (creatorId: number, creatorName: string) => {
+    if (isInfluencer) return;
     setSniffModal({ creatorName, loading: true, data: null, error: '' });
     try {
       const res = await sniffCreatorResourcesV1(creatorId, 20);
@@ -337,7 +937,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         creatorName,
         loading: false,
         data: null,
-        error: e instanceof Error ? e.message : '嗅探请求失败',
+        error: formatFriendlyError(e, '嗅探请求失败，请稍后重试'),
       });
     }
   };
@@ -347,26 +947,43 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     try {
       const nextSub = !subscribedIds.has(creatorId);
       const res = await toggleCreatorSubscribeV1(creatorId, nextSub);
-      pushToast(res.subscribed ? `已将「${creatorName}」加入自动追更嗅探` : `已取消追更「${creatorName}」`, res.subscribed ? 'accent' : 'info');
+      const addedMsg = isInfluencer
+        ? `已追更「${creatorName}」`
+        : `已将「${creatorName}」加入自动追更嗅探`;
+      pushToast(res.subscribed ? addedMsg : `已取消追更「${creatorName}」`, res.subscribed ? 'accent' : 'info');
       await refetchSubs();
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '订阅操作失败', 'danger');
+      pushToast(formatFriendlyError(e, '追更操作失败，请稍后重试'), 'danger');
     } finally {
       setBusyKey('');
     }
   };
 
-  const { data: unassignedResp, isLoading: unassignedLoading } = useQuery({
-    queryKey: ['v1-unassigned-items', creatorKind, searchQuery.trim()],
+  const handleCropAvatar = async (cr: CreatorV1) => {
+    setBusyKey(`crop-${cr.id}`);
+    try {
+      await cropCreatorAvatarV1(cr.id);
+      pushToast(`已为「${cr.name}」重新裁切头像`, 'accent');
+      invalidateAll();
+    } catch (e) {
+      pushToast(formatFriendlyError(e, '重裁头像失败，请确认存在本地清晰帧'), 'danger');
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const { data: unassignedResp, isLoading: unassignedLoading, isError: unassignedError, refetch: refetchUnassigned } = useQuery({
+    queryKey: ['v1-unassigned-items', creatorKind, searchQuery.trim(), viewer],
     queryFn: () => fetchUnassignedItemsV1('cn_selfie', searchQuery.trim(), 120),
     enabled: creatorKind === 'cn_selfie',
   });
 
-  const { data: listResp, isLoading } = useQuery({
-    queryKey: ['v1-creators-wall', creatorKind, searchQuery.trim(), sort],
+  const { data: listResp, isLoading, isError: listError, refetch: refetchList } = useQuery({
+    queryKey: ['v1-creators-wall', creatorKind, searchQuery.trim(), sort, viewer],
     queryFn: () =>
       fetchCreatorsV1({
         creator_kind: creatorKind,
+        owned_only: isInfluencer || undefined,
         q: searchQuery.trim() || undefined,
         sort,
         limit: 120,
@@ -374,9 +991,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       }),
   });
 
-  const { data: detailResp, isLoading: detailLoading } = useQuery({
-    queryKey: ['v1-creator-detail', selectedId],
-    queryFn: () => fetchCreatorDetailV1(selectedId!),
+  const { data: detailResp, isLoading: detailLoading, isError: detailError, refetch: refetchDetail } = useQuery({
+    queryKey: ['v1-creator-detail', selectedId, viewer, isInfluencer],
+    queryFn: () => fetchCreatorDetailV1(selectedId!, isInfluencer),
     enabled: selectedId !== null,
   });
 
@@ -413,7 +1030,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     return (
       <div className="space-y-4">
         <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <GlassCapsule size="sm" onClick={() => setViewingUnassigned(false)}>
               <ArrowLeft className="w-3.5 h-3.5" /> 返回网黄列表
             </GlassCapsule>
@@ -431,6 +1048,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               <SkeletonBlock key={i} className="aspect-video rounded-2xl" />
             ))}
           </div>
+        ) : unassignedError ? (
+          <EmptyGlassState
+            title="暂时无法加载未归属散片"
+            desc="可能登录已过期或暂无访问权限，请稍后重试。"
+            action={
+              <GlassCapsule size="sm" onClick={() => void refetchUnassigned()}>
+                重新加载
+              </GlassCapsule>
+            }
+          />
         ) : unassignedItems.length === 0 ? (
           <EmptyGlassState title="已全部归集完毕" desc="当前没有未归属的散片。" />
         ) : (
@@ -443,23 +1070,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                     onClick={() => navigate(`/item/${w.id}`)}
                     className="relative aspect-video bg-black/50 overflow-hidden cursor-pointer group"
                   >
-                    {thumb ? (
-                      <img
-                        src={transport.resolveMediaUrl(thumb)}
-                        alt={w.title || w.number}
-                        loading="lazy"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
-                        暂无封面
-                      </div>
-                    )}
+                    <SafeWorkThumb
+                      src={thumb ? transport.resolveMediaUrl(thumb) : ''}
+                      alt={w.title || w.number}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
                   </div>
                   <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
                     <div
                       onClick={() => navigate(`/item/${w.id}`)}
-                      className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)]"
+                      className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)] break-words"
                     >
                       {w.title || w.number}
                     </div>
@@ -475,6 +1095,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                             const res = await claimItemToCreatorV1(cid, w.id);
                             pushToast(`已归入「${String((res as { creator_name?: string }).creator_name || '')}」`, 'accent');
                             invalidateAll();
+                          } catch (err) {
+                            pushToast(formatFriendlyError(err, '归入操作失败，请稍后重试'), 'danger');
                           } finally {
                             setBusyKey('');
                           }
@@ -593,87 +1215,101 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     const cr = detailResp?.creator;
     const works = detailResp?.works ?? [];
     const avatarSrc = cr?.avatar_url || cr?.preview_images?.[0] || cr?.preview_posters?.[0] || '';
+    const nonInfluencerPlatform = getCreatorPlatform(cr);
     return (
       <div className="space-y-4">
-        <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <GlassCapsule size="sm" onClick={() => setSelectedId(null)}>
-              <ArrowLeft className="w-3.5 h-3.5" /> 返回列表
-            </GlassCapsule>
-            <div className="w-11 h-11 rounded-full overflow-hidden border border-[var(--stroke-hi)] bg-white/[0.06] shrink-0 flex items-center justify-center">
-              {avatarSrc ? (
-                <img
-                  src={transport.resolveMediaUrl(avatarSrc)}
+        {isInfluencer ? (
+          <LocalInfluencerProfileHeader
+            creator={cr}
+            worksCount={works.length}
+            isLoading={detailLoading}
+            isError={detailError}
+            isSubscribed={cr ? subscribedIds.has(cr.id) : false}
+            isAdmin={isAdmin}
+            showDedup={showDedup}
+            busyKey={busyKey}
+            onBack={() => setSelectedId(null)}
+            onToggleSubscribe={(id, name) => void handleToggleSubscribe(id, name)}
+            onCopySearchTerm={(term) => void handleCopySearchTerm(term)}
+            onCropAvatar={(creator) => void handleCropAvatar(creator)}
+            onOpenDedup={() => {
+              setSelectedId(null);
+              setShowDedup(true);
+            }}
+          />
+        ) : (
+          <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <GlassCapsule size="sm" onClick={() => setSelectedId(null)}>
+                <ArrowLeft className="w-3.5 h-3.5" /> 返回列表
+              </GlassCapsule>
+              <div className="w-11 h-11 rounded-full overflow-hidden border border-[var(--stroke-hi)] bg-white/[0.06] shrink-0 flex items-center justify-center">
+                <SafeAvatarImg
+                  src={avatarSrc ? transport.resolveMediaUrl(avatarSrc) : ''}
                   alt={cr?.name || ''}
                   className="w-full h-full object-cover"
+                  fallback={<UserRound className="w-5 h-5 text-[var(--text-dim)]" />}
                 />
-              ) : (
-                <UserRound className="w-5 h-5 text-[var(--text-dim)]" />
-              )}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-bold text-white truncate">{cr?.name || '加载中…'}</h2>
-                <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums shrink-0">
-                  {cr?.item_count ?? works.length} 部作品
-                </span>
               </div>
-              {cr?.platform ? (
-                <div className="text-[11px] text-[var(--text-dim)]">{cr.platform}</div>
-              ) : null}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-bold text-white break-words">
+                    {cr?.name || (detailLoading ? '加载中…' : '创作者档案')}
+                  </h2>
+                  {cr ? (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums shrink-0">
+                      {cr.item_count ?? works.length} 部作品
+                    </span>
+                  ) : null}
+                </div>
+                {nonInfluencerPlatform ? (
+                  <div className="text-[11px] text-[var(--text-dim)]">{nonInfluencerPlatform}</div>
+                ) : null}
+              </div>
             </div>
+            {cr ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassCapsule
+                  size="sm"
+                  onClick={() => void handleSniffCreator(cr.id, cr.name)}
+                >
+                  <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 嗅探资源
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  active={subscribedIds.has(cr.id)}
+                  disabled={busyKey === `sub-${cr.id}`}
+                  aria-pressed={subscribedIds.has(cr.id)}
+                  title={subscribedIds.has(cr.id) ? '点击取消追更' : '追更新作'}
+                  onClick={() => void handleToggleSubscribe(cr.id, cr.name)}
+                >
+                  <Bell className="w-3.5 h-3.5" /> {subscribedIds.has(cr.id) ? '追更中' : '追更新作'}
+                </GlassCapsule>
+                {isAdmin ? (
+                  <GlassCapsule
+                    size="sm"
+                    disabled={busyKey === `crop-${cr.id}`}
+                    onClick={() => void handleCropAvatar(cr)}
+                  >
+                    <Camera className="w-3.5 h-3.5" /> 重裁头像
+                  </GlassCapsule>
+                ) : null}
+                {isAdmin && cr.open_duplicates > 0 ? (
+                  <GlassCapsule
+                    size="sm"
+                    active={showDedup}
+                    onClick={() => {
+                      setSelectedId(null);
+                      setShowDedup(true);
+                    }}
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[var(--gold)]" /> 查重 ({cr.open_duplicates})
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            ) : null}
           </div>
-          {cr ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <GlassCapsule
-                size="sm"
-                onClick={() => void handleSniffCreator(cr.id, cr.name)}
-              >
-                <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 嗅探资源
-              </GlassCapsule>
-              <GlassCapsule
-                size="sm"
-                active={subscribedIds.has(cr.id)}
-                disabled={busyKey === `sub-${cr.id}`}
-                onClick={() => void handleToggleSubscribe(cr.id, cr.name)}
-              >
-                <Bell className="w-3.5 h-3.5" /> {subscribedIds.has(cr.id) ? '追更中' : '追更新作'}
-              </GlassCapsule>
-              {isAdmin ? (
-                <GlassCapsule
-                  size="sm"
-                  disabled={busyKey === `crop-${cr.id}`}
-                  onClick={async () => {
-                    setBusyKey(`crop-${cr.id}`);
-                    try {
-                      await cropCreatorAvatarV1(cr.id);
-                      pushToast(`已为「${cr.name}」重新裁切头像`, 'accent');
-                      invalidateAll();
-                    } catch {
-                      pushToast('重裁头像失败，请确认存在本地清晰帧', 'danger');
-                    } finally {
-                      setBusyKey('');
-                    }
-                  }}
-                >
-                  <Camera className="w-3.5 h-3.5" /> 重裁头像
-                </GlassCapsule>
-              ) : null}
-              {isAdmin && cr.open_duplicates > 0 ? (
-                <GlassCapsule
-                  size="sm"
-                  active={showDedup}
-                  onClick={() => {
-                    setSelectedId(null);
-                    setShowDedup(true);
-                  }}
-                >
-                  <Copy className="w-3.5 h-3.5 text-[var(--gold)]" /> 查重 ({cr.open_duplicates})
-                </GlassCapsule>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+        )}
 
         {detailLoading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -681,6 +1317,21 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               <SkeletonBlock key={i} className="aspect-video rounded-2xl" />
             ))}
           </div>
+        ) : detailError ? (
+          <EmptyGlassState
+            title="暂时无法加载这位创作者的档案"
+            desc="可能没有查看权限、登录已过期，或档案已被移出，请稍后重试。"
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <GlassCapsule size="sm" onClick={() => setSelectedId(null)}>
+                  返回列表
+                </GlassCapsule>
+                <GlassCapsule size="sm" onClick={() => void refetchDetail()}>
+                  重新加载
+                </GlassCapsule>
+              </div>
+            }
+          />
         ) : works.length === 0 ? (
           <EmptyGlassState title="该创作者名下暂无可见作品" desc="可能已被移出或不在当前权限范围内。" />
         ) : (
@@ -694,22 +1345,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                   className="group glass-card overflow-hidden cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
                 >
                   <div className="relative aspect-video bg-black/50 overflow-hidden">
-                    {thumb ? (
-                      <img
-                        src={transport.resolveMediaUrl(thumb)}
-                        alt={w.title || w.number}
-                        loading="lazy"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
-                        暂无封面
-                      </div>
-                    )}
+                    <SafeWorkThumb
+                      src={thumb ? transport.resolveMediaUrl(thumb) : ''}
+                      alt={w.title || w.number}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
                     {isAdmin ? (
                       <button
                         type="button"
                         title="移出该创作者名下"
+                        disabled={busyKey === `unlink-${w.id}`}
                         onClick={async (e) => {
                           e.stopPropagation();
                           setBusyKey(`unlink-${w.id}`);
@@ -717,18 +1362,20 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                             await unlinkCreatorWorkV1(selectedId, w.id);
                             pushToast('已从该创作者档案移出', 'info');
                             invalidateAll();
+                          } catch (err) {
+                            pushToast(formatFriendlyError(err, '移出操作失败，请稍后重试'), 'danger');
                           } finally {
                             setBusyKey('');
                           }
                         }}
-                        className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/65 text-white/80 hover:text-white opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer"
+                        className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/65 text-white/80 hover:text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer disabled:opacity-50"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     ) : null}
                   </div>
                   <div className="p-3 space-y-1">
-                    <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">
+                    <div className="text-xs font-semibold text-white line-clamp-2 leading-snug break-words">
                       {w.title || w.number}
                     </div>
                     <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums">
@@ -741,7 +1388,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             })}
           </div>
         )}
-        {renderSniffModal()}
+        {!isInfluencer ? renderSniffModal() : null}
       </div>
     );
   }
@@ -754,7 +1401,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           <span className="text-[var(--text-dim)] tabular-nums">
             我已收录 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
           </span>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {(
               [
                 ['count_desc', '按作品数'],
@@ -774,7 +1421,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               size="sm"
               edgeLight
               onClick={() => navigate('/discover?tab=creators')}
-              title="前往发现页浏览站外实时热榜与未收录推荐（与本地片库完全隔离）"
+              title="前往发现页浏览站外创作者与榜单"
             >
               <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 去发现页逛站外热榜
               <ArrowUpRight className="w-3.5 h-3.5 text-[var(--ink)]" />
@@ -838,6 +1485,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       await claimCreatorSuggestionV1(sg.name, sg);
                       pushToast(`已归拢「${sg.name}」`, 'accent');
                       invalidateAll();
+                    } catch (err) {
+                      pushToast(formatFriendlyError(err, '建卡操作失败，请稍后重试'), 'danger');
                     } finally {
                       setBusyKey('');
                     }
@@ -855,6 +1504,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                     try {
                       await dismissCreatorSuggestionV1(sg.name);
                       invalidateAll();
+                    } catch (err) {
+                      pushToast(formatFriendlyError(err, '忽略操作失败，请稍后重试'), 'danger');
                     } finally {
                       setBusyKey('');
                     }
@@ -922,6 +1573,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                                 pushToast('已合并并保留左版为主版本', 'accent');
                                 await refetchDedup();
                                 invalidateAll();
+                              } catch (err) {
+                                pushToast(formatFriendlyError(err, '合并操作失败，请稍后重试'), 'danger');
                               } finally {
                                 setBusyKey('');
                               }
@@ -940,6 +1593,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                                 pushToast('已合并并保留左版为主版本', 'accent');
                                 await refetchDedup();
                                 invalidateAll();
+                              } catch (err) {
+                                pushToast(formatFriendlyError(err, '合并操作失败，请稍后重试'), 'danger');
                               } finally {
                                 setBusyKey('');
                               }
@@ -959,6 +1614,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                                 pushToast('已合并并保留右版为主版本', 'accent');
                                 await refetchDedup();
                                 invalidateAll();
+                              } catch (err) {
+                                pushToast(formatFriendlyError(err, '合并操作失败，请稍后重试'), 'danger');
                               } finally {
                                 setBusyKey('');
                               }
@@ -977,6 +1634,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                                 pushToast('已合并并保留右版为主版本', 'accent');
                                 await refetchDedup();
                                 invalidateAll();
+                              } catch (err) {
+                                pushToast(formatFriendlyError(err, '合并操作失败，请稍后重试'), 'danger');
                               } finally {
                                 setBusyKey('');
                               }
@@ -994,6 +1653,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                               await resolveDedupCandidateV1(cand.id, 'dismiss');
                               await refetchDedup();
                               invalidateAll();
+                            } catch (err) {
+                              pushToast(formatFriendlyError(err, '处理查重项失败，请稍后重试'), 'danger');
                             } finally {
                               setBusyKey('');
                             }
@@ -1102,6 +1763,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             ))}
           </div>
         )
+      ) : listError ? (
+        <EmptyGlassState
+          title="暂时无法加载创作者列表"
+          desc="可能登录已过期或网络暂时不可用，请稍后重试。"
+          action={
+            <GlassCapsule size="sm" onClick={() => void refetchList()}>
+              重新加载
+            </GlassCapsule>
+          }
+        />
       ) : creators.length === 0 ? (
         <EmptyGlassState
           title={searchQuery.trim() ? '没有找到匹配的创作者' : '还没有归集到创作者档案'}
@@ -1114,6 +1785,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               key={c.id}
               creator={c}
               isSubscribed={subscribedIds.has(c.id)}
+              subscribeBusy={busyKey === `sub-${c.id}`}
+              onToggleSubscribe={(id, name) => void handleToggleSubscribe(id, name)}
+              onCopySearchTerm={(term) => void handleCopySearchTerm(term)}
               onSelect={setSelectedId}
             />
           ))}
@@ -1133,7 +1807,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                 <div className="text-sm font-semibold text-white">未归属散片</div>
                 <div className="text-[11px] text-[var(--text-dim)]">直接播放或一键归入已有网黄</div>
               </div>
-              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
+              <div className="mt-auto px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
                 <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums shrink-0">
                   {unassignedTotal} 部孤片
                 </span>
@@ -1155,18 +1829,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                 className="group glass-card p-3.5 flex flex-col items-center text-center gap-2.5 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
               >
                 <div className="relative w-24 h-24 rounded-full overflow-hidden border-2 border-[var(--stroke-hi)] group-hover:border-[var(--accent)] bg-white/[0.06] transition-colors shrink-0">
-                  {img ? (
-                    <img
-                      src={transport.resolveMediaUrl(img)}
-                      alt={c.name}
-                      loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-xl font-bold text-[var(--ink)]">
-                      {c.name.slice(0, 1).toUpperCase()}
-                    </div>
-                  )}
+                  <SafeAvatarImg
+                    src={img ? transport.resolveMediaUrl(img) : ''}
+                    alt={c.name}
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    fallback={
+                      <div className="w-full h-full flex items-center justify-center text-xl font-bold text-[var(--ink)]">
+                        {(c.name || '?').slice(0, 1).toUpperCase()}
+                      </div>
+                    }
+                  />
                 </div>
                 <div className="min-w-0 w-full space-y-1">
                   <div className="text-sm font-semibold text-white truncate" title={c.name}>
@@ -1191,7 +1863,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           })}
         </div>
       )}
-      {renderSniffModal()}
+      {!isInfluencer ? renderSniffModal() : null}
     </div>
   );
 };

@@ -15,10 +15,20 @@ import type {
 export interface CreatorV1 {
   id: number;
   name: string;
+  creator_kind?: string;
   avatar_url?: string;
   preview_images?: string[];
   preview_posters?: string[];
   platform?: string;
+  display_platform?: string;
+  bio?: string;
+  display_bio?: string;
+  tags?: string[];
+  style_tags?: string[];
+  signature_works?: string[];
+  profile_label?: string;
+  aliases?: string[];
+  social_handle?: string;
   item_count: number;
   open_duplicates: number;
 }
@@ -131,7 +141,7 @@ export function purgeRecycleBinV1(recycleId?: number) {
 }
 
 export function fetchCreatorsV1(params: {
-  creator_kind?: string; q?: string; sort?: string; limit?: number; offset?: number;
+  creator_kind?: string; q?: string; sort?: string; limit?: number; offset?: number; owned_only?: boolean;
 }) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -140,8 +150,8 @@ export function fetchCreatorsV1(params: {
   return transport.request<Page<CreatorV1>>(`/api/v1/creators?${query}`);
 }
 
-export function fetchCreatorDetailV1(creatorId: number) {
-  return transport.request<{ creator: CreatorV1; works: MediaItem[] }>(`/api/v1/creators/${creatorId}`);
+export function fetchCreatorDetailV1(creatorId: number, ownedOnly = false) {
+  return transport.request<{ creator: CreatorV1; works: MediaItem[] }>(`/api/v1/creators/${creatorId}${ownedOnly ? "?owned_only=true" : ""}`);
 }
 
 export function fetchCreatorSuggestionsV1(limit = 16) {

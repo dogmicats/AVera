@@ -857,3 +857,17 @@ NAS 8780 已运行追更修订，局域网和公网 20/0，新旧成品与冷备
 已备份切换，内网和公网同版。保留 Windows、NAS、Android、HarmonyOS 成品和 14 张隔离实测图，未装真机。旧资料不在后台整批补抓。
 
 Neon 本机单账号独立意见 shelf-ux01、shelf-entry，实作 shelf-web、shelf-compact、shelf-flutter、shelf-harmony。整合时采用四区、轻量入口，实际窄屏试用后压缩占位；不增加浏览写入和自动补抓。
+
+05R4-G 补登记　实际样片能识别账号，但离线资料解析又把文件名前缀当人名加回。补齐 `server/domains/creator_enrichment.py`、`server/domains/local_metadata.py` 的同一归属判断，验证重扫、手工与锁定档案。
+
+05R4-E 登记　开发整合，主责后端。按 03.06 整改现有热门短剧，公开榜单、个人来源、追更、规则修复保留，用户从本地作品观看。`server/ingest/{drama_catalog,short_dramas,drama_tracker,drama_library}.py`、`server/api/v1/short_dramas.py`、`server/media/classifier.py`、`server/providers/local_dir.py`、`server/plugins/site_adapters.py`、`server/plugins/site_defaults.json`、`tests/test_*drama*.py`，Web `components/media/{DramaCatalog,ShortDramaView,DramaLibrary}.tsx`、`pages/DiscoverPage.tsx`、`components/admin/CategorySourceConfigPanel.tsx`，移动 `lib/pages/{short_drama_page,drama_catalog,drama_library}.dart`、对应测试与 Harmony `pages/{ShortDramaPage,DramaCatalog,DramaLibrary}.ets`。按用户最新分工由当前单一 Neon 做前端主责与体验预审、Codex 核对旧入口和实际数据后整合，不动播放内核、下载通道或真实目录。
+
+05R4-E 补登记　封面按来源与剧目放入服务端已有图片目录，限容量和并发，不保留采集时的外站临时地址。涉及 `server/context.py`、`server/ingest/drama_art.py`、`tests/test_drama_art.py`。
+
+05R4-E 补登记　`server/plugins/site_rules.py` 的来源更新预览明确列出图源域名变更，沿用现有确认和回退。
+
+### 05R4-G · 2026-12-16 06:27:36 · 站外和片库共用创作者资料，文件夹和账号有据可认
+
+网黄档案、片源范围和图片归属已在 NAS 8780 更新，内外入口通过，回退点可用。手机包已留存，真机待验。
+
+单一登录 Neon 独立复核 creator-ux01 和实作 creator-discover、creator-wall、creator-flutter、creator-harmony。保留拼图，避免“仅本地”混淆，改用“内置资料”。整合时补回厂牌与其他类别入口，增加权限、冲突与实际重扫验证。

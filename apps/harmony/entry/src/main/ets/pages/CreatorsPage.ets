@@ -4,15 +4,60 @@ import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { DetailParams } from '../common/Types';
 
-interface LibCreator { id: number; name: string; creator_kind: string; item_count: number; platform: string; previews: string[]; }
-interface CreatorWork { id: number; canonical_key: string; number: string; title: string; }
-interface DiscoverCreator { key: string; canonical_name: string; display_name: string; platform: string; previews: string[]; aliases: string[]; handles: string[]; kind: string; subscribed: boolean; owned_count: number; trend_badge: string; bio: string; }
 interface SniffItem { uri: string; title: string; label: string; size_text: string; source: string; }
 interface SniffLibBody { limit: number; }
-interface SubLibBody { subscribed: boolean; }
 interface SniffDiscBody { name: string; limit: number; }
-interface SubDiscBody { canonical_name: string; display_name: string; kind: string; platform: string; subscribed: boolean; }
 interface ClueBody { title: string; uri: string; }
+interface LibCreator {
+  id: number;
+  name: string;
+  creator_kind: string;
+  item_count: number;
+  platform: string;
+  bio: string;
+  style_tags: string[];
+  signature_works: string[];
+  aliases: string[];
+  handles: string[];
+  profile_label: string;
+  previews: string[];
+}
+interface CreatorWork { id: number; canonical_key: string; number: string; title: string; }
+interface LibDetailResult { creator: LibCreator; works: CreatorWork[]; }
+interface DiscoverCreator {
+  key: string;
+  canonical_name: string;
+  display_name: string;
+  platform: string;
+  raw_platform: string;
+  previews: string[];
+  aliases: string[];
+  handles: string[];
+  kind: string;
+  subscribed: boolean;
+  owned_count: number;
+  trend_badge: string;
+  source_kind: string;
+  source_label: string;
+  bio: string;
+  style_tags: string[];
+  signature_works: string[];
+}
+interface CreatorProfileView {
+  name: string;
+  canonicalName: string;
+  statusLabel: string;
+  sourceLabel: string;
+  platform: string;
+  kind: string;
+  styleTags: string[];
+  signatureWorks: string[];
+  aliases: string[];
+  handles: string[];
+  bio: string;
+}
+interface SubLibBody { subscribed: boolean; }
+interface SubDiscBody { canonical_name: string; display_name: string; kind: string; platform: string; subscribed: boolean; }
 
 function cleanText(raw: Object | undefined | null): string {
   if (typeof raw !== 'string') { return ''; }
@@ -57,9 +102,7 @@ function safeMediaUrl(raw: string): string {
   for (let i: number = 0; i < bases.length; i++) { if (originOf(bases[i]) === target) { return Store.I.img(s); } }
   return '';
 }
-function collectPreviews(imgs: Object | undefined, posters: Object | undefined, avatar: Object | undefined): string[] {
-  const raw: string[] = strList(imgs, false).concat(strList(posters, false));
-  if (typeof avatar === 'string' && (avatar as string).trim().length > 0) { raw.push((avatar as string).trim()); }
+function collectSafeUrls(raw: string[]): string[] {
   const out: string[] = [];
   for (let i: number = 0; i < raw.length; i++) {
     const u: string = safeMediaUrl(raw[i]);
@@ -67,48 +110,193 @@ function collectPreviews(imgs: Object | undefined, posters: Object | undefined, 
   }
   return out;
 }
-function jsonArray(rawText: string, key: string): Object[] {
-  const obj: Record<string, Object> = JSON.parse(rawText) as Record<string, Object>;
+function collectLibPreviews(it: Record<string, Object>, fallback: string[] | undefined): string[] {
+  if (it['preview_images'] !== undefined) {
+    return collectSafeUrls(strList(it['preview_images'], false));
+  }
+  if (fallback !== undefined && it['preview_posters'] === undefined && it['avatar_url'] === undefined) {
+    return fallback;
+  }
+  const raw: string[] = strList(it['preview_posters'], false);
+  if (typeof it['avatar_url'] === 'string' && (it['avatar_url'] as string).trim().length > 0) {
+    raw.push((it['avatar_url'] as string).trim());
+  }
+  return collectSafeUrls(raw);
+}
+function collectDiscoverPreviews(it: Record<string, Object>): string[] {
+  if (it['preview_images'] !== undefined) {
+    return collectSafeUrls(strList(it['preview_images'], false));
+  }
+  const raw: string[] = [];
+  if (typeof it['avatar_url'] === 'string' && (it['avatar_url'] as string).trim().length > 0) {
+    raw.push((it['avatar_url'] as string).trim());
+  }
+  return collectSafeUrls(raw);
+}
+function resolveLibProfileLabel(it: Record<string, Object>, fallback: string): string {
+  const label: string = cleanText(it['profile_label']);
+  if (label.length > 0) { return label; }
+  const sourceKind: string = cleanText(it['source_kind']).toLowerCase();
+  if (sourceKind === 'curated') { return '内置资料'; }
+  return fallback;
+}
+function resolveDiscoverSourceLabel(it: Record<string, Object>, trendBadge: string): string {
+  const sourceKind: string = cleanText(it['source_kind']).toLowerCase();
+  const profileLabel: string = cleanText(it['profile_label']);
+  const explicit: string = cleanText(it['source_label'])
+    || cleanText(it['source_name'])
+    || cleanText(it['chart_name'])
+    || cleanText(it['plugin_name']);
+  if (sourceKind === 'curated') { return '内置资料'; }
+  if (sourceKind === 'plugin') {
+    if (profileLabel.length > 0) { return profileLabel; }
+    if (explicit.length > 0) { return explicit; }
+    if (trendBadge.length > 0) { return trendBadge; }
+    return '外部榜单';
+  }
+  if (profileLabel.length > 0) { return profileLabel; }
+  if (explicit.length > 0) { return explicit; }
+  return trendBadge;
+}
+function jsonObj(rawText: string): Record<string, Object> {
+  const parsed: Object = JSON.parse(rawText) as Object;
+  if (parsed !== undefined && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, Object>;
+  }
+  return {};
+}
+function jsonArrayFromObj(obj: Record<string, Object>, key: string): Object[] {
   return Array.isArray(obj[key]) ? (obj[key] as Object[]) : [];
 }
+function parseLibCreatorObj(it: Record<string, Object>, fallback: LibCreator | undefined): LibCreator | undefined {
+  const id: number = it['id'] !== undefined ? Math.max(0, safeInt(it['id'])) : (fallback !== undefined ? fallback.id : 0);
+  if (id <= 0) { return undefined; }
+  const rawName: string = cleanText(it['name']);
+  const name: string = rawName.length > 0 ? rawName : (fallback !== undefined ? fallback.name : `创作者 #${id}`);
+  const rawKind: string = cleanText(it['creator_kind']);
+  const kind: string = rawKind.length > 0 ? rawKind : (fallback !== undefined ? fallback.creator_kind : '');
+  const itemCount: number = it['item_count'] !== undefined ? Math.max(0, safeInt(it['item_count'])) : (fallback !== undefined ? fallback.item_count : 0);
+  const dispPlatform: string = cleanText(it['display_platform']);
+  const rawPlatform: string = cleanText(it['platform']);
+  const platform: string = dispPlatform.length > 0 ? dispPlatform : (rawPlatform.length > 0 ? rawPlatform : (fallback !== undefined ? fallback.platform : ''));
+  const dispBio: string = cleanText(it['display_bio']);
+  const rawBio: string = cleanText(it['bio']);
+  const bio: string = dispBio.length > 0 ? dispBio : (rawBio.length > 0 ? rawBio : (fallback !== undefined ? fallback.bio : ''));
+  const styleTags: string[] = it['style_tags'] !== undefined
+    ? strList(it['style_tags'], true)
+    : (it['tags'] !== undefined ? strList(it['tags'], true) : (fallback !== undefined ? fallback.style_tags : []));
+  const sigWorks: string[] = it['signature_works'] !== undefined
+    ? strList(it['signature_works'], true)
+    : (fallback !== undefined ? fallback.signature_works : []);
+  const aliases: string[] = it['aliases'] !== undefined
+    ? strList(it['aliases'], true)
+    : (fallback !== undefined ? fallback.aliases : []);
+  const handles: string[] = it['handles'] !== undefined
+    ? strList(it['handles'], true)
+    : (fallback !== undefined ? fallback.handles : []);
+  const profileLabel: string = resolveLibProfileLabel(it, fallback !== undefined ? fallback.profile_label : '');
+  const previews: string[] = collectLibPreviews(it, fallback !== undefined ? fallback.previews : undefined);
+  return {
+    id: id,
+    name: name,
+    creator_kind: kind,
+    item_count: itemCount,
+    platform: platform,
+    bio: bio,
+    style_tags: styleTags,
+    signature_works: sigWorks,
+    aliases: aliases,
+    handles: handles,
+    profile_label: profileLabel,
+    previews: previews
+  };
+}
 function parseLibCreators(rawText: string): LibCreator[] {
-  const list: Object[] = jsonArray(rawText, 'items');
+  const list: Object[] = jsonArrayFromObj(jsonObj(rawText), 'items');
   const out: LibCreator[] = [];
   for (let i: number = 0; i < list.length; i++) {
-    const it = list[i] as Record<string, Object>;
-    const id: number = it !== undefined && it !== null ? Math.max(0, safeInt(it['id'])) : 0;
-    if (id <= 0) { continue; }
-    const name: string = cleanText(it['name']);
-    out.push({ id: id, name: name.length > 0 ? name : `创作者 #${id}`, creator_kind: cleanText(it['creator_kind']), item_count: Math.max(0, safeInt(it['item_count'])), platform: cleanText(it['platform']), previews: collectPreviews(it['preview_images'], it['preview_posters'], it['avatar_url']) });
+    const rawItem: Object = list[i];
+    if (rawItem === undefined || rawItem === null || typeof rawItem !== 'object' || Array.isArray(rawItem)) { continue; }
+    const parsed: LibCreator | undefined = parseLibCreatorObj(rawItem as Record<string, Object>, undefined);
+    if (parsed !== undefined) { out.push(parsed); }
   }
   return out;
 }
-function parseWorks(rawText: string): CreatorWork[] {
-  const list: Object[] = jsonArray(rawText, 'works');
+function parseWorksFromObj(obj: Record<string, Object>): CreatorWork[] {
+  const list: Object[] = jsonArrayFromObj(obj, 'works');
   const out: CreatorWork[] = [];
   for (let i: number = 0; i < list.length; i++) {
-    const w = list[i] as Record<string, Object>;
-    if (w === undefined || w === null) { continue; }
-    const num: string = cleanText(w['number']); const title: string = cleanText(w['title']);
-    out.push({ id: Math.max(0, safeInt(w['id'])), canonical_key: typeof w['canonical_key'] === 'string' ? (w['canonical_key'] as string).trim() : '', number: num, title: title.length > 0 ? title : (num.length > 0 ? num : '未命名作品') });
+    const rawWork: Object = list[i];
+    if (rawWork === undefined || rawWork === null || typeof rawWork !== 'object' || Array.isArray(rawWork)) { continue; }
+    const w = rawWork as Record<string, Object>;
+    const num: string = cleanText(w['number']);
+    const title: string = cleanText(w['title']);
+    out.push({
+      id: Math.max(0, safeInt(w['id'])),
+      canonical_key: typeof w['canonical_key'] === 'string' ? (w['canonical_key'] as string).trim() : '',
+      number: num,
+      title: title.length > 0 ? title : (num.length > 0 ? num : '未命名作品')
+    });
   }
   return out;
 }
+function parseLibDetail(rawText: string, fallback: LibCreator): LibDetailResult {
+  const obj: Record<string, Object> = jsonObj(rawText);
+  const works: CreatorWork[] = parseWorksFromObj(obj);
+  const rawCreator: Object | undefined = obj['creator'];
+  let creator: LibCreator = fallback;
+  if (rawCreator !== undefined && rawCreator !== null && typeof rawCreator === 'object' && !Array.isArray(rawCreator)) {
+    const parsed: LibCreator | undefined = parseLibCreatorObj(rawCreator as Record<string, Object>, fallback);
+    if (parsed !== undefined) { creator = parsed; }
+  }
+  return { creator: creator, works: works };
+}
 function parseDiscover(rawText: string): DiscoverCreator[] {
-  const list: Object[] = jsonArray(rawText, 'items');
+  const list: Object[] = jsonArrayFromObj(jsonObj(rawText), 'items');
   const out: DiscoverCreator[] = [];
   for (let i: number = 0; i < list.length; i++) {
-    const it = list[i] as Record<string, Object>;
-    if (it === undefined || it === null || safeInt(it['owned_count']) > 0) { continue; }
-    const cname: string = cleanText(it['canonical_name']); const dname: string = cleanText(it['display_name']);
+    const rawItem: Object = list[i];
+    if (rawItem === undefined || rawItem === null || typeof rawItem !== 'object' || Array.isArray(rawItem)) { continue; }
+    const it = rawItem as Record<string, Object>;
+    if (safeInt(it['owned_count']) > 0) { continue; }
+    const cname: string = cleanText(it['canonical_name']);
+    const dname: string = cleanText(it['display_name']);
     const name: string = dname.length > 0 ? dname : cname;
     if (name.length === 0) { continue; }
-    out.push({ key: cname.length > 0 ? cname : name, canonical_name: cname.length > 0 ? cname : name, display_name: name, platform: cleanText(it['platform']), previews: collectPreviews(it['preview_images'], undefined, it['avatar_url']), aliases: strList(it['aliases'], true), handles: strList(it['handles'], true), kind: cleanText(it['kind']), subscribed: Boolean(it['subscribed']), owned_count: 0, trend_badge: cleanText(it['trend_badge']), bio: cleanText(it['bio']) });
+    const rawPlatform: string = cleanText(it['platform']);
+    const dispPlatform: string = cleanText(it['display_platform']);
+    const platform: string = dispPlatform.length > 0 ? dispPlatform : rawPlatform;
+    const dispBio: string = cleanText(it['display_bio']);
+    const rawBio: string = cleanText(it['bio']);
+    const bio: string = dispBio.length > 0 ? dispBio : rawBio;
+    const trendBadge: string = cleanText(it['trend_badge']);
+    const sourceKind: string = cleanText(it['source_kind']).toLowerCase();
+    const styleTags: string[] = it['style_tags'] !== undefined ? strList(it['style_tags'], true) : strList(it['tags'], true);
+    const kind: string = cleanText(it['kind']) || cleanText(it['creator_kind']);
+    out.push({
+      key: cname.length > 0 ? cname : name,
+      canonical_name: cname.length > 0 ? cname : name,
+      display_name: name,
+      platform: platform,
+      raw_platform: rawPlatform.length > 0 ? rawPlatform : platform,
+      previews: collectDiscoverPreviews(it),
+      aliases: strList(it['aliases'], true),
+      handles: strList(it['handles'], true),
+      kind: kind,
+      subscribed: Boolean(it['subscribed']),
+      owned_count: 0,
+      trend_badge: trendBadge,
+      source_kind: sourceKind,
+      source_label: resolveDiscoverSourceLabel(it, trendBadge),
+      bio: bio,
+      style_tags: styleTags,
+      signature_works: strList(it['signature_works'], true)
+    });
   }
   return out;
 }
 function parseSniff(rawText: string): SniffItem[] {
-  const list: Object[] = jsonArray(rawText, 'items');
+  const list: Object[] = jsonArrayFromObj(jsonObj(rawText), 'items');
   const out: SniffItem[] = [];
   for (let i: number = 0; i < list.length; i++) {
     const it = list[i] as Record<string, Object>;
@@ -137,6 +325,8 @@ struct CreatorCollageStage {
   @Prop subline: string = '';
   @Prop badge: string = '';
   @Prop subBadge: string = '';
+  @Prop tags: string[] = [];
+  @Prop summary: string = '';
   @State private visible: string[] = [];
   private failed: string[] = [];
   private lastKey: string = '';
@@ -159,7 +349,6 @@ struct CreatorCollageStage {
     this.failed.push(u);
     this.recompute();
   }
-  private initialChar(): string { const t: string = this.title.trim(); return t.length > 0 ? t.substring(0, 1).toUpperCase() : '?'; }
 
   @Builder
   TileImg(url: string) {
@@ -186,26 +375,52 @@ struct CreatorCollageStage {
       } else if (this.visible.length === 1) {
         this.TileImg(this.visible[0])
       } else {
-        Column({ space: 5 }) {
-          Text(this.initialChar()).fontSize(26).fontWeight(FontWeight.Bold).fontColor(Theme.ACCENT_INK)
-          Text('暂无预览').fontSize(11).fontColor(Theme.TEXT_FAINT)
-        }.width('100%').height('100%').padding({ bottom: 26 }).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+        Column({ space: 6 }) {
+          if (this.tags.length > 0) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Center }) {
+              ForEach(this.tags.slice(0, 3), (tag: string, idx: number) => {
+                Text(tag)
+                  .fontSize(10.5).fontColor(Theme.ACCENT_INK)
+                  .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 })
+                  .margin({ right: 5, bottom: 4 })
+                  .backgroundColor(Theme.accentAlpha(0.16))
+                  .border({ width: 0.6, color: Theme.inkAlpha(0.35) }).borderRadius(Theme.R_PILL)
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: '100%' })
+              }, (tag: string, idx: number) => `st-${idx}-${tag}`)
+            }.width('100%')
+          }
+          if (this.summary.length > 0) {
+            Text(this.summary)
+              .fontSize(11.5).fontColor(Theme.TEXT_DIM).lineHeight(16)
+              .maxLines(this.tags.length > 0 ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          } else if (this.tags.length === 0) {
+            Text('暂无图片资料').fontSize(11.5).fontColor(Theme.TEXT_FAINT)
+          }
+        }.width('100%').height('100%').padding({ left: 12, right: 12, top: 38, bottom: 52 })
+          .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Start)
           .linearGradient({ angle: 135, colors: [[Theme.accentAlpha(0.18), 0.0], [Theme.CARD_HI, 0.72], [Theme.CARD, 1.0]] })
       }
-      Column().width('100%').height('100%').hitTestBehavior(HitTestMode.None).linearGradient({
-        angle: 180, colors: [[Theme.alphaOf(Theme.BG, 0.0), 0.32], [Theme.alphaOf(Theme.BG, 0.52), 0.70], [Theme.alphaOf(Theme.BG, 0.90), 1.0]]
-      })
+      if (this.visible.length > 0) {
+        Column().width('100%').height('100%').hitTestBehavior(HitTestMode.None).linearGradient({
+          angle: 180, colors: [[Theme.alphaOf(Theme.BG, 0.0), 0.32], [Theme.alphaOf(Theme.BG, 0.52), 0.70], [Theme.alphaOf(Theme.BG, 0.90), 1.0]]
+        })
+      }
       if (this.badge.length > 0 || this.subBadge.length > 0) {
         Row({ space: 6 }) {
           if (this.badge.length > 0) {
             Text(this.badge).fontSize(10.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
               .padding({ left: 8, right: 8, top: 3, bottom: 3 }).backgroundColor(Theme.alphaOf(Theme.BG, 0.72))
               .border({ width: 0.6, color: Theme.STROKE_HI }).borderRadius(Theme.R_PILL)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: this.subBadge.length > 0 ? '64%' : '100%' })
           }
           if (this.subBadge.length > 0) {
             Text(this.subBadge).fontSize(10.5).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
               .padding({ left: 8, right: 8, top: 3, bottom: 3 }).backgroundColor(Theme.accentAlpha(0.24))
               .border({ width: 0.6, color: Theme.inkAlpha(0.45) }).borderRadius(Theme.R_PILL)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(0)
           }
         }.width('100%').height('100%').padding(10).alignItems(VerticalAlign.Top).hitTestBehavior(HitTestMode.None)
       }
@@ -239,6 +454,7 @@ struct CreatorsPage {
   @State refreshed: number = 0;
   @State subscribedIds: number[] = [];
   @State expandedLibId: number = -1;
+  @State expandedLibDetail: LibCreator | undefined = undefined;
   @State worksList: CreatorWork[] = [];
   @State worksLoading: boolean = false;
   @State worksError: string = '';
@@ -249,7 +465,6 @@ struct CreatorsPage {
   @State discLoaded: boolean = false;
   @State expandedDiscKey: string = '';
   @State busyKey: string = '';
-  @State feedbackText: string = '';
   @State sniffOpen: boolean = false;
   @State sniffTitle: string = '';
   @State sniffLoading: boolean = false;
@@ -258,6 +473,7 @@ struct CreatorsPage {
   @State sniffItems: SniffItem[] = [];
   @State clueBusyUris: string[] = [];
   @State clueDoneUris: string[] = [];
+  @State feedbackText: string = '';
 
   private alive: boolean = true;
   private epoch: number = 0;
@@ -280,9 +496,11 @@ struct CreatorsPage {
     this.epoch++; this.tabEpoch++; this.boundSession = Store.I.captureSession();
     this.libTotal = 0; this.discTotal = 0; this.libOffset = 0; this.discOffset = 0;
     this.isAdmin = false; this.libItems = []; this.libLoading = false; this.libError = ''; this.libLoaded = false;
-    this.subscribedIds = []; this.expandedLibId = -1; this.worksList = []; this.worksLoading = false; this.worksError = '';
+    this.subscribedIds = []; this.expandedLibId = -1; this.expandedLibDetail = undefined;
+    this.worksList = []; this.worksLoading = false; this.worksError = '';
     this.discItems = []; this.subscribedDiscKeys = []; this.discLoading = false; this.discError = ''; this.discLoaded = false;
-    this.expandedDiscKey = ''; this.busyKey = ''; this.feedbackText = ''; this.closeSniff();
+    this.closeSniff();
+    this.expandedDiscKey = ''; this.busyKey = ''; this.feedbackText = '';
     if (!this.hasSession()) { this.loggedOut = true; return; }
     this.loggedOut = false;
     this.confirmAdmin();
@@ -290,7 +508,8 @@ struct CreatorsPage {
   }
   private switchTab(next: string): void {
     if (this.activeTab === next) { return; }
-    this.activeTab = next; this.tabEpoch++; this.feedbackText = ''; this.closeSniff();
+    this.closeSniff();
+    this.activeTab = next; this.tabEpoch++; this.feedbackText = '';
     this.libLoading = false; this.discLoading = false; this.worksLoading = false;
     if ((next === 'library' && !this.libLoaded) || (next === 'discover' && !this.discLoaded)) { this.loadTab(next); }
   }
@@ -303,7 +522,7 @@ struct CreatorsPage {
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/v1/auth/me`, Store.I.token);
       if (!this.reqAlive(e, s) || seq !== this.adminSeq) { return; }
-      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const obj: Record<string, Object> = jsonObj(raw);
       const role: string = typeof obj['role'] === 'string' ? (obj['role'] as string).trim().toLowerCase() : '';
       this.isAdmin = role === 'admin';
       if (this.isAdmin) { this.loadSubscriptions(); }
@@ -314,7 +533,7 @@ struct CreatorsPage {
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/v1/creators/subscriptions`, Store.I.token);
       if (!this.reqAlive(e, s) || !this.isAdmin) { return; }
-      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const obj: Record<string, Object> = jsonObj(raw);
       const ids: number[] = [];
       if (Array.isArray(obj['creator_ids'])) {
         const arr: Object[] = obj['creator_ids'] as Object[];
@@ -330,11 +549,11 @@ struct CreatorsPage {
     const seq: number = isLib ? ++this.libSeq : ++this.discSeq;
     if (isLib) { this.libLoading = true; this.libError = ''; } else { this.discLoading = true; this.discError = ''; }
     const offset: number = append ? (isLib ? this.libOffset : this.discOffset) : 0;
-    const path: string = (isLib ? '/api/v1/creators?limit=48' : '/api/v1/creators/discover?scope=unowned&limit=36') + `&offset=${offset}`;
+    const path: string = (isLib ? '/api/v1/creators?owned_only=true&limit=48' : '/api/v1/creators/discover?scope=unowned&limit=36') + `&offset=${offset}`;
     try {
       const raw: string = await httpGet(`${Store.I.user}${path}`, Store.I.token);
       if (!this.reqAlive(e, s) || t !== this.tabEpoch || seq !== (isLib ? this.libSeq : this.discSeq)) { return; }
-      const payload = JSON.parse(raw) as Record<string, Object>;
+      const payload: Record<string, Object> = jsonObj(raw);
       const count: number = Array.isArray(payload['items']) ? (payload['items'] as Object[]).length : 0;
       const total: number = count === 0 ? offset : Math.max(offset + count, safeInt(payload['total']));
       if (!append) { this.refreshed++; }
@@ -343,11 +562,24 @@ struct CreatorsPage {
         const page: LibCreator[] = parseLibCreators(raw);
         const listed: Set<number> = new Set(this.libItems.map((c: LibCreator) => c.id));
         this.libItems = append ? this.libItems.concat(page.filter((c: LibCreator) => !listed.has(c.id))) : page;
+        if (!append && this.expandedLibId > 0) {
+          const stillExists: boolean = page.some((c: LibCreator) => c.id === this.expandedLibId);
+          if (!stillExists) {
+            this.expandedLibId = -1; this.expandedLibDetail = undefined;
+            this.worksList = []; this.worksError = ''; this.worksLoading = false; this.worksSeq++;
+          } else {
+            this.expandedLibDetail = undefined;
+          }
+        }
         this.libTotal = total; this.libOffset = offset + count; this.libLoaded = true;
       } else {
         const page: DiscoverCreator[] = parseDiscover(raw);
         const listed: Set<string> = new Set(this.discItems.map((c: DiscoverCreator) => c.key));
         this.discItems = append ? this.discItems.concat(page.filter((c: DiscoverCreator) => !listed.has(c.key))) : page;
+        if (!append && this.expandedDiscKey.length > 0) {
+          const stillExists: boolean = page.some((c: DiscoverCreator) => c.key === this.expandedDiscKey);
+          if (!stillExists) { this.expandedDiscKey = ''; }
+        }
         const subs: string[] = append ? this.subscribedDiscKeys.slice() : [];
         for (let i: number = 0; i < page.length; i++) {
           if (page[i].subscribed && subs.indexOf(page[i].key) < 0) { subs.push(page[i].key); }
@@ -357,7 +589,7 @@ struct CreatorsPage {
       }
     } catch (err) {
       if (!this.reqAlive(e, s) || t !== this.tabEpoch || seq !== (isLib ? this.libSeq : this.discSeq)) { return; }
-      const msg: string = safeError(err as Object, isLib ? '片库创作者加载失败，请稍后重试。' : '站外热榜加载失败，请稍后重试。');
+      const msg: string = safeError(err as Object, isLib ? '片库创作者加载失败，请稍后重试。' : '未收录创作者加载失败，请稍后重试。');
       if (isLib) { this.libError = msg; if (this.libItems.length > 0) { this.feedbackText = msg; } }
       else { this.discError = msg; if (this.discItems.length > 0) { this.feedbackText = msg; } }
     } finally {
@@ -368,14 +600,18 @@ struct CreatorsPage {
   }
   private async toggleLibExpand(item: LibCreator): Promise<void> {
     if (this.expandedLibId === item.id) {
-      this.expandedLibId = -1; this.worksList = []; this.worksError = ''; this.worksLoading = false; this.worksSeq++; return;
+      this.expandedLibId = -1; this.expandedLibDetail = undefined;
+      this.worksList = []; this.worksError = ''; this.worksLoading = false; this.worksSeq++; return;
     }
     const e: number = this.epoch; const t: number = this.tabEpoch; const s: AccountSession = this.boundSession; const seq: number = ++this.worksSeq;
-    this.expandedLibId = item.id; this.worksList = []; this.worksError = ''; this.worksLoading = true;
+    this.expandedLibId = item.id; this.expandedLibDetail = undefined;
+    this.worksList = []; this.worksError = ''; this.worksLoading = true;
     try {
-      const raw: string = await httpGet(`${Store.I.user}/api/v1/creators/${item.id}`, Store.I.token);
+      const raw: string = await httpGet(`${Store.I.user}/api/v1/creators/${item.id}?owned_only=true`, Store.I.token);
       if (!this.reqAlive(e, s) || t !== this.tabEpoch || seq !== this.worksSeq) { return; }
-      this.worksList = parseWorks(raw);
+      const detail: LibDetailResult = parseLibDetail(raw, item);
+      this.expandedLibDetail = detail.creator;
+      this.worksList = detail.works;
     } catch (err) {
       if (!this.reqAlive(e, s) || t !== this.tabEpoch || seq !== this.worksSeq) { return; }
       this.worksError = safeError(err as Object, '作品列表加载失败，请稍后重试。');
@@ -397,7 +633,7 @@ struct CreatorsPage {
     try {
       const raw: string = await httpPost(`${Store.I.user}${path}`, Store.I.token, bodyJson);
       if (!this.reqAlive(e, s)) { return; }
-      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const obj: Record<string, Object> = jsonObj(raw);
       const okSub: boolean = obj['subscribed'] !== undefined ? Boolean(obj['subscribed']) : nextSub;
       apply(okSub);
       this.feedbackText = okSub ? `已追更「${label}」` : `已取消追更「${label}」`;
@@ -437,13 +673,94 @@ struct CreatorsPage {
       if (this.reqAlive(e, s) && seq === this.sniffSeq) { this.feedbackText = safeError(err as Object, '保留线索失败，请稍后重试。'); }
     } finally { if (this.reqAlive(e, s) && seq === this.sniffSeq) { this.clueBusyUris = this.clueBusyUris.filter((u: string) => u !== item.uri); } }
   }
-  private subtitleText(): string {
-    if (this.activeTab === 'library') { return this.libLoaded ? `片库 ${this.libTotal} 位` : '片库创作者与作品'; }
-    return this.discLoaded ? `站外热榜 · 未收录 ${this.discTotal} 位` : '站外热榜与未收录发现';
+  private activeLibProfile(item: LibCreator): LibCreator {
+    if (this.expandedLibDetail !== undefined && this.expandedLibDetail.id === item.id) { return this.expandedLibDetail; }
+    return item;
+  }
+  private stageSummary(bio: string, signatureWorks: string[], aliases: string[]): string {
+    if (bio.length > 0) { return bio; }
+    if (signatureWorks.length > 0) { return `代表作：${signatureWorks.slice(0, 2).join(' / ')}`; }
+    if (aliases.length > 0) { return `别名：${aliases.slice(0, 2).join(' / ')}`; }
+    return '';
+  }
+  private libSubline(item: LibCreator): string {
+    const parts: string[] = [];
+    if (item.platform.length > 0) { parts.push(item.platform); }
+    if (item.signature_works.length > 0) {
+      parts.push(item.signature_works[0]);
+    } else if (item.style_tags.length > 0) {
+      parts.push(item.style_tags.slice(0, 2).join(' · '));
+    }
+    return parts.join(' · ');
   }
   private discSubline(item: DiscoverCreator): string {
-    if (item.platform.length > 0 && item.handles.length > 0) { return `${item.platform} · ${item.handles[0]}`; }
-    return item.platform.length > 0 ? item.platform : (item.handles.length > 0 ? item.handles[0] : '站外未收录');
+    const parts: string[] = [];
+    if (item.platform.length > 0) { parts.push(item.platform); }
+    if (item.handles.length > 0) {
+      parts.push(item.handles[0]);
+    } else if (item.signature_works.length > 0) {
+      parts.push(item.signature_works[0]);
+    } else if (item.style_tags.length > 0) {
+      parts.push(item.style_tags.slice(0, 2).join(' · '));
+    }
+    return parts.join(' · ');
+  }
+  private libProfileView(item: LibCreator): CreatorProfileView {
+    return {
+      name: item.name,
+      canonicalName: '',
+      statusLabel: '',
+      sourceLabel: item.profile_label,
+      platform: item.platform,
+      kind: item.creator_kind,
+      styleTags: item.style_tags,
+      signatureWorks: item.signature_works,
+      aliases: item.aliases,
+      handles: item.handles,
+      bio: item.bio
+    };
+  }
+  private discProfileView(item: DiscoverCreator): CreatorProfileView {
+    return {
+      name: item.display_name,
+      canonicalName: item.canonical_name,
+      statusLabel: '未收录',
+      sourceLabel: item.source_label,
+      platform: item.platform,
+      kind: item.kind,
+      styleTags: item.style_tags,
+      signatureWorks: item.signature_works,
+      aliases: item.aliases,
+      handles: item.handles,
+      bio: item.bio
+    };
+  }
+  private hasProfileContent(info: CreatorProfileView): boolean {
+    return info.statusLabel.length > 0
+      || info.sourceLabel.length > 0
+      || info.platform.length > 0
+      || info.kind.length > 0
+      || info.styleTags.length > 0
+      || info.signatureWorks.length > 0
+      || info.aliases.length > 0
+      || info.handles.length > 0
+      || info.bio.length > 0
+      || (info.canonicalName.length > 0 && info.canonicalName !== info.name)
+      || info.name.length > 14;
+  }
+  private hasProfileDetails(info: CreatorProfileView): boolean {
+    return info.platform.length > 0
+      || info.kind.length > 0
+      || info.styleTags.length > 0
+      || info.signatureWorks.length > 0
+      || info.aliases.length > 0
+      || info.handles.length > 0
+      || info.bio.length > 0
+      || (info.canonicalName.length > 0 && info.canonicalName !== info.name);
+  }
+  private subtitleText(): string {
+    if (this.activeTab === 'library') { return this.libLoaded ? `片库 ${this.libTotal} 位` : '片库创作者与作品'; }
+    return this.discLoaded ? `未收录 ${this.discTotal} 位` : '未收录创作者资料';
   }
 
   @Builder
@@ -456,33 +773,106 @@ struct CreatorsPage {
   @Builder
   StateBox(msg: string, sub: string, isErr: boolean, tab: string) {
     Column({ space: 8 }) {
-      Text(msg).fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(isErr ? Theme.DANGER : Theme.TEXT)
-      if (sub.length > 0) { Text(sub).fontSize(12).fontColor(Theme.TEXT_DIM) }
+      Text(msg).fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(isErr ? Theme.DANGER : Theme.TEXT).textAlign(TextAlign.Center)
+      if (sub.length > 0) { Text(sub).fontSize(12).fontColor(Theme.TEXT_DIM).textAlign(TextAlign.Center).lineHeight(18) }
       if (isErr) {
         Text('重试').fontSize(13).fontColor(Theme.ON_ACCENT).padding({ left: 18, right: 18, top: 8, bottom: 8 })
           .borderRadius(Theme.R_PILL).linearGradient(Theme.ctaGradient()).onClick(() => { this.loadTab(tab); })
       }
-    }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+    }.width('100%').layoutWeight(1).padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD }).justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  ProfileBlock(info: CreatorProfileView, showEmptyFallback: boolean) {
+    Column({ space: 6 }) {
+      if (info.statusLabel.length > 0 || info.sourceLabel.length > 0 || info.platform.length > 0 || info.kind.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Center }) {
+          if (info.statusLabel.length > 0) {
+            Text(info.statusLabel).fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.GOLD)
+              .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 }).margin({ right: 6, bottom: 4 })
+              .backgroundColor(Theme.CARD_HI).border({ width: 0.6, color: Theme.STROKE_HI }).borderRadius(Theme.R_PILL)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '100%' })
+          }
+          if (info.sourceLabel.length > 0) {
+            Text(`资料出处：${info.sourceLabel}`).fontSize(11).fontColor(Theme.TEXT_DIM)
+              .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 }).margin({ right: 6, bottom: 4 })
+              .backgroundColor(Theme.CARD_HI).border({ width: 0.6, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '100%' })
+          }
+          if (info.platform.length > 0) {
+            Text(info.platform).fontSize(11.5).fontColor(Theme.TEXT_DIM).margin({ right: 6, bottom: 4 })
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '100%' })
+          }
+          if (info.kind.length > 0 && info.kind !== info.platform) {
+            Text(info.kind).fontSize(11.5).fontColor(Theme.TEXT_FAINT).margin({ right: 6, bottom: 4 })
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '100%' })
+          }
+        }.width('100%')
+      }
+      if (info.name.length > 14) {
+        Text(info.name).fontSize(12.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT).width('100%').lineHeight(18)
+      }
+      if (info.canonicalName.length > 0 && info.canonicalName !== info.name) {
+        Text(`规范名：${info.canonicalName}`).fontSize(11.5).fontColor(Theme.TEXT_DIM).width('100%').lineHeight(17)
+      }
+      if (info.styleTags.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Center }) {
+          ForEach(info.styleTags, (tag: string, idx: number) => {
+            Text(tag).fontSize(11).fontColor(Theme.ACCENT_INK)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 }).margin({ right: 6, bottom: 4 })
+              .backgroundColor(Theme.accentAlpha(0.14)).border({ width: 0.6, color: Theme.inkAlpha(0.35) }).borderRadius(Theme.R_PILL)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '100%' })
+          }, (tag: string, idx: number) => `tag-${idx}-${tag}`)
+        }.width('100%')
+      }
+      if (info.bio.length > 0) {
+        Text(info.bio).fontSize(12).fontColor(Theme.TEXT_DIM).width('100%').lineHeight(18)
+      }
+      if (info.signatureWorks.length > 0) {
+        Column({ space: 3 }) {
+          Text('代表作（资料）').fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_FAINT)
+          Text(info.signatureWorks.join(' / ')).fontSize(12).fontColor(Theme.TEXT_DIM).width('100%').lineHeight(18)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }
+      if (info.aliases.length > 0) {
+        Text(`别名：${info.aliases.join(' / ')}`).fontSize(11.5).fontColor(Theme.TEXT_FAINT).width('100%').lineHeight(17)
+      }
+      if (info.handles.length > 0) {
+        Text(`账号：${info.handles.join(' · ')}`).fontSize(11.5).fontColor(Theme.TEXT_FAINT).width('100%').lineHeight(17)
+      }
+      if (showEmptyFallback && !this.hasProfileDetails(info)) {
+        Text('暂无更多文字资料').fontSize(12).fontColor(Theme.TEXT_FAINT)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   LibCard(item: LibCreator) {
     Column() {
       CreatorCollageStage({
-        urls: item.previews, title: item.name, subline: item.platform,
-        badge: `${item.item_count} 部`, subBadge: this.isLibSub(item.id) ? '追更中' : ''
+        urls: item.previews,
+        title: item.name,
+        subline: this.libSubline(item),
+        badge: `${item.item_count} 部`,
+        subBadge: this.isLibSub(item.id) ? '追更中' : '',
+        tags: item.style_tags,
+        summary: this.stageSummary(item.bio, item.signature_works, item.aliases)
       }).onClick(() => { this.toggleLibExpand(item); })
       Row({ space: 8 }) {
-        Text(this.expandedLibId === item.id ? '收起作品 ▴' : '查看作品 ▾').fontSize(12).fontColor(Theme.ACCENT_INK).onClick(() => { this.toggleLibExpand(item); })
+        Text(this.expandedLibId === item.id ? '收起作品 ▴' : '查看作品 ▾')
+          .fontSize(12).fontColor(Theme.ACCENT_INK).padding({ top: 4, bottom: 4 }).maxLines(1)
+          .onClick(() => { this.toggleLibExpand(item); })
         Blank()
         if (this.isAdmin) {
+          if (['cn_studio', 'western_star', 'western_performer', '3d_artist', 'comic_creator', 'fc2_seller'].indexOf(item.creator_kind) >= 0) {
           Text('嗅探').fontSize(11.5).fontColor(Theme.TEXT).padding({ left: 10, right: 10, top: 5, bottom: 5 })
             .backgroundColor(Theme.CARD_HI).border({ width: 0.75, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
             .onClick(() => { const b: SniffLibBody = { limit: 20 }; this.runSniff(item.name, `/api/v1/creators/${item.id}/sniff`, JSON.stringify(b)); })
+          }
           Text(this.isLibSub(item.id) ? '已追更' : '追更').fontSize(11.5).fontColor(this.isLibSub(item.id) ? Theme.ACCENT_INK : Theme.TEXT)
             .padding({ left: 10, right: 10, top: 5, bottom: 5 }).backgroundColor(this.isLibSub(item.id) ? Theme.accentAlpha(0.20) : Theme.CARD_HI)
             .border({ width: 0.75, color: this.isLibSub(item.id) ? Theme.inkAlpha(0.48) : Theme.STROKE }).borderRadius(Theme.R_PILL)
-            .opacity(this.busyKey === `ls-${item.id}` ? 0.5 : 1)
+            .maxLines(1).opacity(this.busyKey === `ls-${item.id}` ? 0.5 : 1)
             .onClick(() => {
               const nextSub: boolean = !this.isLibSub(item.id);
               const b: SubLibBody = { subscribed: nextSub };
@@ -497,7 +887,12 @@ struct CreatorsPage {
       if (this.expandedLibId === item.id) {
         Column({ space: 8 }) {
           Divider().color(Theme.STROKE).strokeWidth(0.5)
-          Text(`${item.name} · 片库作品`).fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
+          if (this.hasProfileContent(this.libProfileView(this.activeLibProfile(item)))) {
+            this.ProfileBlock(this.libProfileView(this.activeLibProfile(item)), false)
+            Divider().color(Theme.STROKE).strokeWidth(0.5)
+          }
+          Text(!this.worksLoading && this.worksError.length === 0 && this.worksList.length > 0 ? `片库作品 (${this.worksList.length})` : '片库作品')
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
           if (this.worksLoading) { Text('正在加载作品…').fontSize(12).fontColor(Theme.TEXT_FAINT) }
           else if (this.worksError.length > 0) { Text(this.worksError).fontSize(12).fontColor(Theme.DANGER) }
           else if (this.worksList.length === 0) { Text('名下暂无可见作品').fontSize(12).fontColor(Theme.TEXT_FAINT) }
@@ -506,7 +901,9 @@ struct CreatorsPage {
               Row({ space: 8 }) {
                 Column({ space: 2 }) {
                   Text(w.title).fontSize(12.5).fontColor(Theme.TEXT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (w.number.length > 0 && w.number !== w.title) { Text(w.number).fontSize(10.5).fontColor(Theme.TEXT_FAINT) }
+                  if (w.number.length > 0 && w.number !== w.title) {
+                    Text(w.number).fontSize(10.5).fontColor(Theme.TEXT_FAINT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 Text('›').fontSize(16).fontColor(Theme.TEXT_DIM)
               }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 }).backgroundColor(Theme.CARD_HI)
@@ -522,24 +919,32 @@ struct CreatorsPage {
   DiscoverCard(item: DiscoverCreator) {
     Column() {
       CreatorCollageStage({
-        urls: item.previews, title: item.display_name, subline: this.discSubline(item),
-        badge: item.trend_badge.length > 0 ? item.trend_badge : '站外热榜', subBadge: this.isDiscSub(item.key) ? '已追更' : '未收录'
+        urls: item.previews,
+        title: item.display_name,
+        subline: this.discSubline(item),
+        badge: item.source_label,
+        subBadge: this.isDiscSub(item.key) ? '追更中' : '未收录',
+        tags: item.style_tags,
+        summary: this.stageSummary(item.bio, item.signature_works, item.aliases)
       }).onClick(() => { this.expandedDiscKey = this.expandedDiscKey === item.key ? '' : item.key; })
       Row({ space: 8 }) {
-        Text(this.expandedDiscKey === item.key ? '收起信息 ▴' : '站外详情 ▾').fontSize(12).fontColor(Theme.ACCENT_INK)
+        Text(this.expandedDiscKey === item.key ? '收起资料 ▴' : '查看资料 ▾')
+          .fontSize(12).fontColor(Theme.ACCENT_INK).padding({ top: 4, bottom: 4 }).maxLines(1)
           .onClick(() => { this.expandedDiscKey = this.expandedDiscKey === item.key ? '' : item.key; })
         Blank()
         if (this.isAdmin) {
+          if (item.kind === 'cn_studio') {
           Text('嗅探').fontSize(11.5).fontColor(Theme.TEXT).padding({ left: 10, right: 10, top: 5, bottom: 5 })
             .backgroundColor(Theme.CARD_HI).border({ width: 0.75, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
             .onClick(() => { const b: SniffDiscBody = { name: item.canonical_name, limit: 20 }; this.runSniff(item.display_name, '/api/v1/creators/discover/sniff', JSON.stringify(b)); })
+          }
           Text(this.isDiscSub(item.key) ? '已追更' : '追更').fontSize(11.5).fontColor(this.isDiscSub(item.key) ? Theme.ACCENT_INK : Theme.TEXT)
             .padding({ left: 10, right: 10, top: 5, bottom: 5 }).backgroundColor(this.isDiscSub(item.key) ? Theme.accentAlpha(0.20) : Theme.CARD_HI)
             .border({ width: 0.75, color: this.isDiscSub(item.key) ? Theme.inkAlpha(0.48) : Theme.STROKE }).borderRadius(Theme.R_PILL)
-            .opacity(this.busyKey === `ds-${item.key}` ? 0.5 : 1)
+            .maxLines(1).opacity(this.busyKey === `ds-${item.key}` ? 0.5 : 1)
             .onClick(() => {
               const nextSub: boolean = !this.isDiscSub(item.key);
-              const b: SubDiscBody = { canonical_name: item.canonical_name, display_name: item.display_name, kind: item.kind, platform: item.platform, subscribed: nextSub };
+              const b: SubDiscBody = { canonical_name: item.canonical_name, display_name: item.display_name, kind: item.kind, platform: item.raw_platform, subscribed: nextSub };
               this.postSub(`ds-${item.key}`, '/api/v1/creators/discover/subscribe', JSON.stringify(b), nextSub, item.display_name, (ok: boolean) => {
                 const next: string[] = this.subscribedDiscKeys.filter((k: string) => k !== item.key);
                 if (ok) { next.push(item.key); }
@@ -549,14 +954,9 @@ struct CreatorsPage {
         }
       }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
       if (this.expandedDiscKey === item.key) {
-        Column({ space: 6 }) {
+        Column({ space: 8 }) {
           Divider().color(Theme.STROKE).strokeWidth(0.5)
-          Text('站外热榜档案 · 尚未收录至片库').fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.GOLD)
-          if (item.canonical_name !== item.display_name) { Text(`规范名：${item.canonical_name}`).fontSize(12).fontColor(Theme.TEXT_DIM) }
-          if (item.platform.length > 0 || item.kind.length > 0) { Text(`平台/分类：${item.platform || '—'} · ${item.kind || '—'}`).fontSize(12).fontColor(Theme.TEXT_DIM) }
-          if (item.aliases.length > 0) { Text(`别名：${item.aliases.join(' / ')}`).fontSize(12).fontColor(Theme.TEXT_DIM) }
-          if (item.handles.length > 0) { Text(`账号：${item.handles.join(' · ')}`).fontSize(12).fontColor(Theme.TEXT_DIM) }
-          if (item.bio.length > 0) { Text(item.bio).fontSize(12).fontColor(Theme.TEXT_FAINT).lineHeight(18) }
+          this.ProfileBlock(this.discProfileView(item), true)
         }.width('100%').padding({ left: 12, right: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
       }
     }.width('100%').backgroundColor(Theme.CARD).borderRadius(Theme.R_CARD).border({ width: 0.75, color: Theme.STROKE }).clip(true)
@@ -606,7 +1006,7 @@ struct CreatorsPage {
       .fontColor(this.activeTab === tab ? Theme.ACCENT_INK : Theme.TEXT_DIM).padding({ left: 16, right: 16, top: 7, bottom: 7 })
       .backgroundColor(this.activeTab === tab ? Theme.accentAlpha(0.22) : Theme.CARD)
       .border({ width: 0.75, color: this.activeTab === tab ? Theme.inkAlpha(0.48) : Theme.STROKE })
-      .borderRadius(Theme.R_PILL).onClick(() => { this.switchTab(tab); })
+      .borderRadius(Theme.R_PILL).maxLines(1).onClick(() => { this.switchTab(tab); })
   }
 
   build() {
@@ -617,16 +1017,16 @@ struct CreatorsPage {
             .width(36).height(36).borderRadius(18).justifyContent(FlexAlign.Center)
             .backgroundColor(Theme.CARD).border({ width: 0.75, color: Theme.STROKE }).onClick(() => { router.back(); })
           Column({ space: 2 }) {
-            Text('创作者').fontSize(Theme.T_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT)
+            Text('创作者').fontSize(Theme.T_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT).maxLines(1)
             Text(this.subtitleText()).fontSize(Theme.T_META).fontColor(Theme.TEXT_FAINT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 8, bottom: 8 })
         Row({ space: 8 }) {
           this.TabPill('片库', 'library')
-          this.TabPill('站外热榜', 'discover')
+          this.TabPill('未收录', 'discover')
           Blank()
           Text('刷新').fontSize(12).fontColor(Theme.TEXT_DIM).padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(Theme.CARD).border({ width: 0.75, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
+            .backgroundColor(Theme.CARD).border({ width: 0.75, color: Theme.STROKE }).borderRadius(Theme.R_PILL).maxLines(1)
             .onClick(() => { this.loadTab(this.activeTab); })
         }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 10 }).alignItems(VerticalAlign.Center)
         if (this.feedbackText.length > 0) {
@@ -640,7 +1040,7 @@ struct CreatorsPage {
         } else if (this.activeTab === 'library') {
           if (this.libLoading && this.libItems.length === 0) { this.StateBox('正在加载片库创作者…', '', false, 'library') }
           else if (this.libError.length > 0 && this.libItems.length === 0) { this.StateBox(this.libError, '', true, 'library') }
-          else if (this.libItems.length === 0) { this.StateBox('片库暂无创作者', '可切换至「站外热榜」发现未收录创作者。', false, 'library') }
+          else if (this.libItems.length === 0) { this.StateBox('片库暂无创作者', '当前账号可见片源中暂无关联创作者，可切换至「未收录」查看创作者资料。', false, 'library') }
           else {
             List({ space: 12 }) {
               ForEach(this.libItems, (item: LibCreator) => { ListItem() { this.LibCard(item) } }, (item: LibCreator) => `lib-${item.id}-${this.refreshed}`)
@@ -648,9 +1048,9 @@ struct CreatorsPage {
             }.width('100%').layoutWeight(1).padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: Theme.pageBottomSafe() }).scrollBar(BarState.Off)
           }
         } else {
-          if (this.discLoading && this.discItems.length === 0) { this.StateBox('正在加载站外热榜…', '', false, 'discover') }
+          if (this.discLoading && this.discItems.length === 0) { this.StateBox('正在加载未收录创作者…', '', false, 'discover') }
           else if (this.discError.length > 0 && this.discItems.length === 0) { this.StateBox(this.discError, '', true, 'discover') }
-          else if (this.discItems.length === 0) { this.StateBox('暂无站外未收录推荐', '请稍后刷新查看最新站外热榜。', false, 'discover') }
+          else if (this.discItems.length === 0) { this.StateBox('暂时没有新的创作者', '请稍后刷新查看最新资料。', false, 'discover') }
           else {
             List({ space: 12 }) {
               ForEach(this.discItems, (item: DiscoverCreator) => { ListItem() { this.DiscoverCard(item) } }, (item: DiscoverCreator) => `${item.key}-${this.refreshed}`)

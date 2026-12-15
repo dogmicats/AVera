@@ -1059,7 +1059,7 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 视觉卡 3：站外热门网黄榜（与本地片库物理隔离，真图预览 + 实时热榜插件 + 一键嗅探追更） */}
+              {/* 视觉卡 3：热门网黄榜（站外榜单与内置资料，与本地片库清晰区分） */}
               <div
                 onClick={() => switchView('creators')}
                 className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
@@ -1073,7 +1073,7 @@ export const DiscoverPage: React.FC = () => {
                 />
                 <div className="relative z-10 flex items-start justify-between gap-2">
                   <span className="px-2.5 py-0.5 rounded-full bg-violet-500/25 text-violet-200 border border-violet-400/35 text-[11px] font-semibold inline-flex items-center gap-1">
-                    <Flame className="w-3 h-3" /> 站外热榜 · 真图预览 · 插件可扩展
+                    <Flame className="w-3 h-3 shrink-0" /> 站外榜单 · 内置资料
                   </span>
                   <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
                     <ArrowUpRight className="w-4 h-4" />
@@ -1086,11 +1086,13 @@ export const DiscoverPage: React.FC = () => {
                       <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄榜
                     </h3>
                     <p className="text-xs text-white/65 mt-0.5">
-                      与本地片库严格隔离——先看真人预览、风格简介与热榜动态，满意再嗅探或追更入池
+                      {isAdmin
+                        ? '浏览站外创作者档案、标签与代表作，支持追更、复制搜词或直达库内作品'
+                        : '浏览站外创作者档案、标签与代表作，支持复制搜词或直达库内作品'}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {['站外未收录', 'OnlyFans', '推特女菩萨', '国产自拍'].map((lbl) => (
+                    {['OnlyFans', '推特女菩萨', '国产自拍', '热门厂牌'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"

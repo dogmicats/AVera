@@ -30,11 +30,13 @@ void main() {
             case '/api/v1/auth/me':
               content = {'role': admin ? 'admin' : 'member'};
             case root:
+              expect(req.url.queryParameters['owned_only'], 'true');
               content = {
                 'items': [
                   {
                     'id': 7,
                     'name': '主创甲',
+                    'creator_kind': 'onlyfans',
                     'item_count': 2,
                     'platform': '摄影周刊',
                     'preview_images': [
@@ -43,14 +45,25 @@ void main() {
                       '/api/first',
                       '/api/second',
                       '/api/third',
+                      '/api/extra',
                     ],
-                    'preview_posters': ['/api/extra'],
+                    'preview_posters': ['/api/unverified'],
                     'avatar_url': '/api/last',
                   },
                 ],
               };
             case '$root/7':
+              expect(req.url.queryParameters['owned_only'], 'true');
               content = {
+                'creator': {
+                  'id': 7,
+                  'name': '主创甲',
+                  'display_bio': '关于海边的日常记录',
+                  'bio': '旧资料占位',
+                  'style_tags': ['手持摄影'],
+                  'signature_works': ['海边纪行'],
+                  'profile_label': '样例周榜',
+                },
                 'works': [
                   {
                     'id': 1,
@@ -74,12 +87,14 @@ void main() {
                   if (loadMore)
                     {
                       'canonical_name': 'creator-c',
+                      'kind': 'cn_studio',
                       'display_name': '主创丙',
                       'owned_count': 0,
                     }
                   else
                     {
                       'canonical_name': 'creator-b',
+                      'kind': 'cn_selfie',
                       'display_name': '主创乙',
                       'owned_count': 0,
                       'trend_badge': '春日活动周榜前十',
@@ -169,7 +184,7 @@ void main() {
         await pump(1);
         expect(find.text('主创甲'), findsOneWidget);
         expect(paths, isNot(contains('/api/v1/creators/discover')));
-        expect(find.text('嗅探'), admin ? findsOneWidget : findsNothing);
+        expect(find.text('嗅探'), findsNothing);
         expect(find.text('已追更'), admin ? findsOneWidget : findsNothing);
         List<String> urls() =>
             tester
@@ -186,18 +201,23 @@ void main() {
         expect(urls(), ['/api/second', '/api/third', '/api/extra']);
         await press(find.text('查看作品 ▾'));
         expect(paths.last, '/api/v1/creators/7');
+        expect(find.textContaining('关于海边的日常记录'), findsWidgets);
+        expect(find.textContaining('旧资料占位'), findsNothing);
+        expect(find.textContaining('海边纪行'), findsWidgets);
+        expect(find.textContaining('手持摄影'), findsWidgets);
         await pump(1.8);
         expect(tester.takeException(), isNull);
         await press(find.text('站外热榜'));
         expect(find.text('主创甲'), findsNothing);
         expect(find.text('主创乙'), findsOneWidget);
+        expect(find.text('嗅探'), findsNothing);
         await press(find.text('加载更多'));
         expect(find.text('主创乙'), findsOneWidget);
         expect(find.text('主创丙'), findsOneWidget);
         expect(find.text('加载更多'), findsNothing);
         expect(find.textContaining('未收录'), findsWidgets);
         expect(find.byType(Image), findsNothing);
-        expect(find.text('嗅探'), admin ? findsNWidgets(2) : findsNothing);
+        expect(find.text('嗅探'), admin ? findsOneWidget : findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

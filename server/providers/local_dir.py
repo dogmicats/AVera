@@ -22,9 +22,10 @@ from typing import Any, Callable
 from server.db.canonical import is_junk_ad_video, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_enrichment import resolve_cn_studio_by_code
-from server.domains.local_metadata import parse_local_metadata, register_local_creators, rekey_local_item
+from server.domains.local_metadata import match_creator_folder, parse_local_metadata, register_local_creators, rekey_local_item
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.metadata_common import fingerprint_key
+from server.domains.creator_profiles import Directory
 from server.domains.creators import (
     clean_selfie_filename,
     CreatorMatchIndex,
@@ -662,6 +663,9 @@ class LocalDirProvider:
                         lib_default_ct = infer_dir_default_content_type(str(root), str(lrow["name"] or ""))
 
             creator_index = CreatorMatchIndex(conn)
+            # Read the same approved feed as the wall once, not once per file.
+            # Other libraries keep their existing classification and scan cost.
+            directory = Directory.read(self.db) if lib_default_ct == "cn_selfie" else None
             placeholders = {
                 r["file_path"]: r for r in conn.execute(
                     "SELECT id,item_id,file_path,stream_ref,is_online,updated_at,media_info_json FROM catalog_sources "
@@ -872,6 +876,9 @@ class LocalDirProvider:
             )
             if seed_hint:
                 preliminary = replace(preliminary, content_type="cn_selfie")
+            explicit_credits = bool((has_nfo or social_meta) and nfo.get("actors"))
+            if explicit_credits and social_meta:
+                media_info["metadata_source"] = "social"
             structured = parse_local_metadata(str(file_path), str(root), preliminary.content_type)
             parsed_cn_code = str(structured.get("cn_code") or "")
             non_jav_identity = preliminary.content_type in ("western", "cn", "cn_studio", "cn_selfie", "anime", "comic_3d", "clip") or lib_default_ct in ("western", "cn_selfie", "anime", "comic_3d", "clip")
@@ -1096,21 +1103,39 @@ class LocalDirProvider:
                 )
                 existing_locks = set(json.loads(existing_row["locked_fields_json"] or "[]")) if existing_row else set()
                 # Auto-claim known Creators / 网黄 via filename OR parent-folder alias matching!
-                matched_creators = (
-                    match_creators_for_path(
-                        conn, file_path, creator_index=creator_index,
-                        title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""),
-                        claim_seeds=cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip")
-                        and not authoritative and not ({"actors", "actors_json"} & existing_locks),
+                # In a creator folder, explicit local credits take precedence. A folder
+                # or release-group label must not add a guessed second performer.
+                trusted_credits = explicit_credits or authoritative or bool({"actors", "actors_json"} & existing_locks)
+                creator_title = str(nfo.get("title") or ugc_clean.get("clean_title") or "")
+                sidecar_actors = (nfo.get("actors") or []) if explicit_credits or (not directory and social_meta) else []
+                if directory and cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip"):
+                    # A rescan must not undo manual links made after the first import
+                    # (e.g. a separate canonical creator linked to a sidecar alias).
+                    pinned = []
+                    if existing_row and not authoritative:
+                        pinned = [r[0] for r in conn.execute(
+                            "SELECT a.canonical_name FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
+                            "WHERE ia.item_id=? AND a.creator_kind!='jav_actor' AND a.profile_source='manual' "
+                            "ORDER BY a.id", (existing_row["id"],),
+                        )]
+                    inferred = sidecar_actors if trusted_credits else match_creator_folder(
+                        conn, structured, file_path.relative_to(root), directory, creator_index, creator_title,
                     )
-                    if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")
-                    else []
-                )
-                local_actors = []
-                if not authoritative and not ({"actors", "actors_json"} & existing_locks):
-                    local_actors = register_local_creators(conn, structured, cls.content_type, actor_cache=creator_index)
-                sidecar_actors = (nfo.get("actors") or []) if (has_nfo or social_meta) else []
-                merged_actors = list(dict.fromkeys([*sidecar_actors, *local_actors, *matched_creators]))
+                    merged_actors = list(dict.fromkeys([*pinned, *inferred]))
+                else:
+                    can_parse = not authoritative and not ({"actors", "actors_json"} & existing_locks)
+                    matched_creators = (
+                        match_creators_for_path(
+                            conn, file_path, creator_index=creator_index, title=creator_title,
+                            claim_seeds=cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip") and can_parse,
+                        )
+                        if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")
+                        else []
+                    )
+                    local_actors = register_local_creators(
+                        conn, structured, cls.content_type, actor_cache=creator_index
+                    ) if can_parse else []
+                    merged_actors = list(dict.fromkeys([*sidecar_actors, *local_actors, *matched_creators]))
                 merged_tags = list(dict.fromkeys([*(nfo.get("tags") or []), *(ugc_clean.get("tags") or [])]))
                 if authoritative:
                     merged_actors = json.loads(existing_row["actors_json"] or "[]")

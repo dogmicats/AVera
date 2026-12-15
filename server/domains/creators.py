@@ -24,7 +24,8 @@ from urllib.parse import urlsplit
 
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.domains.creator_visuals import is_asset_url
+from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
+from server.domains.creator_visuals import is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 from server.media.metadata_common import ascii_tag_matches
 
@@ -342,14 +343,22 @@ class CreatorMatchIndex:
                 for bucket in buckets:
                     bucket.discard(aid)
 
+    def disallowed(self, name: str) -> bool:
+        term = _identity(name)
+        owners = self._canonical.get(term) or self._terms.get(term, ())
+        return term in self.blocked or len(owners) > 1 or any(
+            not self.rows[i]["auto_match_enabled"] or self.rows[i]["creator_kind"] not in CATALOG_KINDS
+            for i in owners
+        )
+
     def lookup(self, name: str, terms: set[str]) -> sqlite3.Row | None:
         matches = self._canonical.get(name.casefold())
         if not matches:
             matches = {aid for term in terms for aid in self._terms.get(term, ())}
         return self.rows[min(matches)] if matches else None
 
-    def match(self, hay: str, only_non_jav: bool) -> list[str]:
-        text = hay.lower()
+    def match(self, hay: str, only_non_jav: bool, *, unique: bool = False) -> list[str]:
+        text = to_simplified_zh(hay).casefold() if unique else hay.lower()
         candidates = set()
         for size, aliases in self._by_length.items():
             for pos in range(len(text) - size + 1):
@@ -360,7 +369,19 @@ class CreatorMatchIndex:
             if only_non_jav and row["creator_kind"] == "jav_actor":
                 continue
             name = row["canonical_name"].strip()
-            if name and any(_alias_matches_text(a, hay) for a in self._aliases[aid]):
+            if unique:
+                if row["creator_kind"] not in CATALOG_KINDS:
+                    continue
+                terms = self._aliases[aid]
+                if any(_identity(v) in self.blocked for v in terms if v):
+                    continue
+                # A repeated alias is a reason to ask for a manual association,
+                # not to attach this work to everyone using the same alias.
+                available = [v for v in terms if v and (
+                    self._canonical.get(_identity(v)) or self._terms.get(_identity(v))) == {aid}]
+            else:
+                available = self._aliases[aid]
+            if name and any(_alias_matches_text(a, text) for a in available):
                 matches.append(name)
         return list(dict.fromkeys(matches))
 
@@ -389,9 +410,19 @@ def match_cn_seeds(text: str, blocked: set[str]) -> list[dict[str, Any]]:
 def _claim_seed(conn: sqlite3.Connection, index: CreatorMatchIndex, seed: dict[str, Any]) -> str:
     name = seed["canonical_name"]
     terms = {s.casefold().lstrip("@") for s in _seed_terms(seed)}
-    existing = index.lookup(name, terms)
+    owners = index._canonical.get(name.casefold())
+    if not owners:
+        owners = {aid for term in terms for aid in index._terms.get(term, ())}
+    if len(owners) > 1:
+        return ""
+    existing = index.rows[next(iter(owners))] if owners else None
     if existing:
-        if not existing["auto_match_enabled"] or existing["creator_kind"] == "jav_actor":
+        if not existing["auto_match_enabled"] or existing["creator_kind"] not in CATALOG_KINDS:
+            return ""
+        if not profile_match(seed, {
+            "name": existing["canonical_name"], "social_handle": existing["social_handle"],
+            "aliases": _parse_aliases_json(existing["aliases_json"]), "creator_kind": existing["creator_kind"],
+        }):
             return ""
         locks = set(_parse_aliases_json(existing["locked_fields_json"]))
         aliases = _parse_aliases_json(existing["aliases_json"])
@@ -427,6 +458,7 @@ def match_creators_for_path(
     only_non_jav_creators: bool = True,
     creator_index: CreatorMatchIndex | None = None,
     claim_seeds: bool = False,
+    directory: Directory | None = None,
 ) -> list[str]:
     """Return matching Creator `canonical_name`s for a file path (filename + 2 parent folders) and title."""
     p = Path(str(file_path or ""))
@@ -443,8 +475,10 @@ def match_creators_for_path(
 
     if claim_seeds:
         index = creator_index or CreatorMatchIndex(conn)
-        seeded = [_claim_seed(conn, index, s) for s in match_cn_seeds(hay, index.blocked)]
-        return list(dict.fromkeys([*filter(None, seeded), *index.match(hay, only_non_jav_creators)]))
+        choices = directory.from_text(hay, index.blocked) if directory is not None else match_cn_seeds(hay, index.blocked)
+        seeded = [_claim_seed(conn, index, s) for s in choices]
+        names = index.match(hay, only_non_jav_creators, unique=directory is not None)
+        return list(dict.fromkeys([*filter(None, seeded), *names]))
     if creator_index is not None:
         return creator_index.match(hay, only_non_jav_creators)
 
@@ -473,6 +507,22 @@ def match_creators_for_path(
             if cname not in matched:
                 matched.append(cname)
     return matched
+
+
+_NOT_PRIVATE = ("NOT EXISTS (SELECT 1 FROM group_members gm JOIN smart_groups sg ON sg.id=gm.group_id "
+                "WHERE gm.item_id=ci.id AND sg.visibility_mode='private')")
+
+
+def _visible_work(allowed, owned_only):
+    if owned_only:
+        from server.ingest.inventory import owned_condition
+        selected, args = owned_condition(allowed)
+    elif allowed is not None:
+        scope, args = _library_scope(allowed)
+        selected = f"ci.id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+    else:
+        selected, args = "1", ()
+    return f"{selected} AND {_NOT_PRIVATE}", args
 
 
 def _library_scope(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
@@ -508,6 +558,8 @@ class CreatorHubService:
         s = str(raw or "").strip()
         if not s:
             return ""
+        if is_asset_url(s):
+            return s
         return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     def list_creators(
@@ -515,6 +567,7 @@ class CreatorHubService:
         *,
         creator_kind: str = "",
         content_type: str = "",
+        owned_only: bool = False,
         q: str = "",
         sort: str = "count_desc",
         limit: int = 60,
@@ -523,15 +576,21 @@ class CreatorHubService:
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-        key = (creator_kind, content_type, q, sort, limit, offset, libs)
+        key = (creator_kind, content_type, q, sort, limit, offset, libs, owned_only)
         result = self._list_cache.get_or_create(
             key, lambda: self._list_creators(
-                creator_kind=creator_kind, content_type=content_type, q=q, sort=sort,
+                creator_kind=creator_kind, content_type=content_type, q=q, sort=sort, owned_only=owned_only,
                 limit=limit, offset=offset, allowed_library_keys=allowed_library_keys,
             ),
             version=self.db.version("actors", "item_actors", "catalog_items", "catalog_sources",
-                                    "duplicate_candidates", "creator_blocklist"),
+                                    "duplicate_candidates", "creator_blocklist", "group_members", "smart_groups"),
         )
+        # Refresh display-only profiles after the cached work query. Edits and locked
+        # fields are never backfilled from a plugin, a hidden entry or another user.
+        if any(card["creator_kind"] in CATALOG_KINDS for card in result["items"]):
+            directory = Directory.read(self.db)
+            for card in result["items"]:
+                directory.decorate(card)
         # Sign only visible previews and keep caller-specific URLs out of the cache.
         for card in result["items"]:
             previews = [
@@ -549,6 +608,7 @@ class CreatorHubService:
         *,
         creator_kind: str = "",
         content_type: str = "",
+        owned_only: bool = False,
         q: str = "",
         sort: str = "count_desc",
         limit: int = 60,
@@ -559,8 +619,7 @@ class CreatorHubService:
         q_low = (q or "").strip().lower()
         ct_filter = (content_type or "").strip().lower()
         kind_filter = (creator_kind or "").strip().lower()
-        scope, params = _library_scope(allowed_library_keys)
-        visible = "" if allowed_library_keys is None else f"WHERE ci.id IN (SELECT item_id FROM catalog_sources WHERE {scope}) "
+        visible, params = _visible_work(allowed_library_keys, owned_only)
         dup_scope, dup_params = _visible_duplicates(allowed_library_keys)
 
         with self.db.catalog_db() as cconn:
@@ -570,7 +629,7 @@ class CreatorHubService:
                 "SELECT ia.actor_id, ci.id AS item_id, ci.content_type, "
                 "ci.runtime_sec, ci.poster_path, ci.fanart_path "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
-                f"{visible}ORDER BY ci.updated_at DESC", params,
+                f"WHERE {visible} ORDER BY ci.updated_at DESC", params,
             ):
                 row_ct = str(row["content_type"] or "jav").lower()
                 if ct_filter and row_ct != ct_filter and not (ct_filter == "cn" and row_ct == "cn_studio"):
@@ -591,6 +650,8 @@ class CreatorHubService:
         kind_buckets = {
             "cn_selfie": "cn_selfie",
             "twitter_creator": "cn_selfie",
+            "onlyfans": "cn_selfie",
+            "onlyfans_creator": "cn_selfie",
             "western_star": "western_star",
             "western_performer": "western_star",
             "cn_studio": "cn_studio",
@@ -612,7 +673,7 @@ class CreatorHubService:
             aid = int(a["id"])
             ckind = str(a.get("creator_kind") or "jav_actor")
             items = actor_items.get(aid, [])
-            if (ct_filter or allowed_library_keys is not None) and not items:
+            if (owned_only or ct_filter or allowed_library_keys is not None) and not items:
                 continue
             cname = str(a.get("canonical_name") or "")
             sh = str(a.get("social_handle") or "")
@@ -699,11 +760,11 @@ class CreatorHubService:
         *,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
+        owned_only: bool = False,
     ) -> dict[str, Any]:
-        scope, params = _library_scope(allowed_library_keys)
-        works_sql = "SELECT item_id FROM item_actors WHERE actor_id=?"
-        if allowed_library_keys is not None:
-            works_sql += f" AND item_id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+        visible, params = _visible_work(allowed_library_keys, owned_only)
+        works_sql = ("SELECT ia.item_id FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+                     f"WHERE ia.actor_id=? AND {visible}")
         work_params = (creator_id, *params)
         dup_scope, dup_params = _visible_duplicates(allowed_library_keys)
         with self.db.catalog_db() as cconn:
@@ -721,7 +782,7 @@ class CreatorHubService:
                     work_params,
                 ).fetchall()
             ]
-            if allowed_library_keys is not None and not items:
+            if (owned_only or allowed_library_keys is not None) and not items:
                 raise FileNotFoundError(f"创作者不存在：#{creator_id}")
             total = cconn.execute(f"SELECT COUNT(*) FROM ({works_sql})", work_params).fetchone()[0]
             open_dups = cconn.execute(
@@ -751,7 +812,7 @@ class CreatorHubService:
                 "studio": it["studio"] or "",
             })
 
-        return {
+        result = {
             "ok": True,
             "creator": {
                 "id": int(row["id"]),
@@ -772,6 +833,16 @@ class CreatorHubService:
             },
             "works": works,
         }
+        card = result["creator"]
+        if card["creator_kind"] in CATALOG_KINDS:
+            from server.media.cloud_guard import get_cloud_mount_scope
+            _, roots = get_cloud_mount_scope(self.db)
+            with self.db.catalog_db() as conn:
+                card["_works"] = [work["id"] for work in works[:8]]
+                _local_previews(conn, [card], wall=True, cloud_roots=roots)
+            Directory.read(self.db).decorate(card)
+            card["preview_images"] = [self._pub_url(ref) for ref in card.get("preview_images", [])]
+        return result
 
     def unlink_item(self, creator_id: int, item_id: int) -> dict[str, Any]:
         from server.domains.local_metadata import refresh_local_fts
@@ -1325,21 +1396,34 @@ class CreatorHubService:
 
     def bootstrap_creators(self) -> dict[str, int]:
         """Claim seeded names even when a folder contains only one item."""
+        directory = Directory.read(self.db)
         claimed = 0
         with self.db.catalog_db() as conn:
             index = CreatorMatchIndex(conn)
             initial = len(index.rows)
             rows = conn.execute(
-                "SELECT ci.id, ci.title, cs.file_path, ci.locked_fields_json FROM catalog_items ci "
-                "JOIN catalog_sources cs ON cs.item_id=ci.id "
+                "SELECT ci.id, ci.title, cs.file_path, ci.locked_fields_json, l.root_path, ci.content_type, "
+                "ci.external_ids_json, ci.actors_json, cs.media_info_json FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id=ci.id LEFT JOIN libraries l ON l.library_key=cs.library_key "
                 "WHERE ci.content_type IN ('cn','cn_selfie','clip','cn_studio')"
             ).fetchall()
             for row in rows:
                 if {"actors", "actors_json"} & set(_parse_aliases_json(row["locked_fields_json"])):
                     continue
                 path = Path(row["file_path"].replace(chr(92), "/"))
+                if row["content_type"] == "cn_selfie":
+                    if (json.loads(row["external_ids_json"] or "{}") or _parse_aliases_json(row["actors_json"])
+                            or json.loads(row["media_info_json"] or "{}").get("metadata_source") in {"nfo", "social"}):
+                        continue
+                    try:
+                        root = Path((row["root_path"] or "").replace(chr(92), "/"))
+                        path = path.relative_to(root) if row["root_path"] else Path(path.name)
+                    except ValueError:
+                        path = Path(path.name)
                 hay = " / ".join([path.stem, path.parent.name, path.parent.parent.name, row["title"] or ""])
-                for seed in match_cn_seeds(hay, index.blocked):
+                seeds = (directory.from_text(hay, index.blocked) if row["content_type"] == "cn_selfie"
+                         else match_cn_seeds(hay, index.blocked))
+                for seed in seeds:
                     name = _claim_seed(conn, index, seed)
                     actor = index.lookup(name, set()) if name else None
                     if actor and self._bind_creator_to_item(conn, row["id"], actor["id"], name, utc_now_iso()):
@@ -1730,7 +1814,7 @@ def _discovery_row(row: sqlite3.Row) -> dict[str, Any]:
     for field in (*_LIST_FIELDS, "preview_images"):
         entry[field] = _parse_aliases_json(entry.pop(field + "_json"))
     entry["source"] = entry["source_kind"]
-    return entry
+    return project_builtin(entry)
 
 
 def ingest_creator_trends(
@@ -1843,8 +1927,8 @@ def _creator_taste(db: DatabaseManager, user_id: int, allowed: set[str] | None,
     visible_keys = []
     with db.catalog_db() as conn:
         for ck, raw_tags, raw_cast in conn.execute(
-            "SELECT canonical_key,tags_json,actors_json FROM catalog_items "
-            "WHERE canonical_key IN (SELECT value FROM json_each(?))" + visible,
+            "SELECT canonical_key,tags_json,actors_json FROM catalog_items ci "
+            f"WHERE {_NOT_PRIVATE} AND canonical_key IN (SELECT value FROM json_each(?))" + visible,
             (json.dumps(list(weights)), *args),
         ):
             visible_keys.append(ck)
@@ -1881,7 +1965,7 @@ def _profile_actors(conn: sqlite3.Connection, profiles: list[dict[str, Any]], al
         return
     wanted = {key for p in profiles for key in _identity_keys(p)}
     matches: dict[str, list] = defaultdict(list)
-    for row in conn.execute("SELECT id,canonical_name,aliases_json,social_handle,avatar_path,profile_source FROM actors ORDER BY id"):
+    for row in conn.execute("SELECT id,canonical_name,aliases_json,social_handle,avatar_path,profile_source,creator_kind FROM actors ORDER BY id"):
         for name in {row["canonical_name"], row["social_handle"], *_parse_aliases_json(row["aliases_json"])}:
             key = _identity(name or "")
             if key in wanted:
@@ -1890,10 +1974,10 @@ def _profile_actors(conn: sqlite3.Connection, profiles: list[dict[str, Any]], al
     works: dict[int, set[int]] = defaultdict(set)
     linked: set[int] = set()
     if ids:
-        scope, args = _library_scope(allowed)
-        visible = "1" if allowed is None else f"item_id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+        visible, args = _visible_work(allowed, True)
         for aid, iid, permitted in conn.execute(
-            f"SELECT actor_id,item_id,{visible} FROM item_actors WHERE actor_id IN (SELECT value FROM json_each(?))",
+            f"SELECT ia.actor_id,ia.item_id,{visible} FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+            "WHERE ia.actor_id IN (SELECT value FROM json_each(?))",
             (*args, json.dumps(sorted(ids))),
         ):
             linked.add(aid)
@@ -1904,16 +1988,23 @@ def _profile_actors(conn: sqlite3.Connection, profiles: list[dict[str, Any]], al
         if allowed is not None:
             rows = {aid: r for aid, r in rows.items() if works.get(aid)
                     or (aid not in linked and r["profile_source"] == "discover")}
-        preferred = min(rows.values(), key=lambda r: (
-            _identity(r["canonical_name"]) != _identity(p["canonical_name"]), r["id"],
-        ), default=None)
+        if p.get("kind") in CATALOG_KINDS:
+            preferred = strongest((profile_match(p, {
+                "name": r["canonical_name"], "aliases": _parse_aliases_json(r["aliases_json"]),
+                "creator_kind": r["creator_kind"], "social_handle": r["social_handle"],
+            }), r) for r in rows.values())
+            rows = {preferred["id"]: preferred} if preferred else {}
+        else:
+            preferred = min(rows.values(), key=lambda r: (
+                _identity(r["canonical_name"]) != _identity(p["canonical_name"]), r["id"],
+            ), default=None)
         yield p, preferred, {iid for aid in rows for iid in works.get(aid, ())}, set(rows)
 
 
 def _source_options(profiles: list[dict]) -> list[dict]:
     counts = Counter(p["source_kind"] for p in profiles)
     options = [{"key": "all", "label": "全部来源", "count": len(profiles)}]
-    for kind, label in (("curated", "站内精选"), ("plugin", "外部热榜")):
+    for kind, label in (("curated", "内置资料"), ("plugin", "外部热榜")):
         if counts[kind]:
             options.append({"key": kind, "label": label, "count": counts[kind], "kind": kind})
     plugins = Counter(p["source_plugin"] for p in profiles if p["source_plugin"])
@@ -1933,8 +2024,10 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
     posters = {}
     if ids:
         for row in conn.execute(
-            "SELECT id,poster_path,fanart_path,extrafanart_json FROM catalog_items "
-            "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(ids)),),
+            "SELECT ci.id,ci.poster_path,ci.fanart_path,ci.extrafanart_json FROM catalog_items ci "
+            "WHERE ci.id IN (SELECT value FROM json_each(?)) "
+            "AND (SELECT COUNT(*) FROM item_actors ia WHERE ia.item_id=ci.id)=1",
+            (json.dumps(sorted(ids)),),
         ):
             if wall:
                 refs = [*still_refs(row["extrafanart_json"]), row["fanart_path"], row["poster_path"]]
@@ -1972,10 +2065,8 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                         extra.append(ref)
             if len(local) >= 3:
                 break
-        if local:
-            item["preview_images"] = list(dict.fromkeys([*local, *extra]))[:3]
-            if not wall:
-                item["avatar_url"] = item["avatar_url"] or local[0]
+        if wall or local:
+            item["preview_images"] = list(dict.fromkeys([*local, *extra, *item.get("preview_images", [])]))[:3]
 
 
 def discover_popular_creators(
@@ -2041,15 +2132,21 @@ def discover_popular_creators(
         offset, limit = max(0, offset), max(1, limit)
         page = items[offset:offset + limit]
 
-        def cached(url: str) -> bool:
-            return is_asset_url(url) and (not visuals or not hasattr(visuals, "cached_path")
+        def cached(url: str, owner: str) -> bool:
+            return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
 
         for item in page:
             item.pop("_rank")
-            item["avatar_url"] = item.pop("_avatar") or (item["avatar_url"] if cached(item["avatar_url"]) else "")
-            item["preview_images"] = [u for u in item["preview_images"] if cached(u)][:3]
-        _local_previews(conn, page)
+            item["avatar_url"] = item.pop("_avatar") or (item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else "")
+            item["preview_images"] = [u for u in item["preview_images"] if cached(u, item["canonical_key"])][:3]
+        if any(p["_works"] for p in page):
+            from server.media.cloud_guard import get_cloud_mount_scope
+            _, roots = get_cloud_mount_scope(db)
+            _local_previews(conn, page, wall=True, cloud_roots=roots)
+        else:
+            for item in page:
+                item.pop("_works", None)
     if visuals:
         missing = [p["canonical_key"] for p in page if not p["owned_count"] and
                    (not p["avatar_url"] or len(p["preview_images"]) < 2)]
@@ -2068,14 +2165,14 @@ def discover_popular_creators(
 def get_creator_discover_sources(db: DatabaseManager, plugin_manager=None, visuals=None) -> dict:
     with db.user_db() as conn:
         rows = [dict(r) for r in conn.execute(
-            "SELECT source_kind,source_plugin,source_name,last_seen_at,avatar_url "
+            "SELECT canonical_key,source_kind,source_plugin,source_name,last_seen_at,avatar_url "
             "FROM creator_discover_entries WHERE dismissed=0")]
     sources = _source_options(rows)
     return {
         "ok": True, "active_sources": sources, "sources": sources, "total_entries": len(rows),
         "registered_plugins": plugin_manager.list_creator_trend_providers() if plugin_manager else [],
         "last_refresh_at": max((r["last_seen_at"] for r in rows if r["source_kind"] == "plugin"), default=""),
-        "visuals_cached_count": sum(is_asset_url(r["avatar_url"]) and
+        "visuals_cached_count": sum(qualified_image(r["avatar_url"], r["canonical_key"]) and
                                     (not visuals or bool(visuals.cached_path(r["avatar_url"]))) for r in rows),
         "visuals_warming": bool(visuals and visuals.is_warming()),
     }
@@ -2096,11 +2193,14 @@ def discovered_profile(db: DatabaseManager, name: str) -> dict[str, Any] | None:
         exact = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=?", (key,)).fetchone()
         if exact:
             return _discovery_row(exact)
+        found = None
         for row in conn.execute("SELECT * FROM creator_discover_entries WHERE dismissed=0"):
             p = _discovery_row(row)
             if key in _identity_keys(p):
-                return p
-    return None
+                if found is not None:
+                    raise ValueError("这个别名对应多位创作者，请打开具体档案再追更。")
+                found = p
+        return found
 
 
 def ensure_discovered_creator_in_catalog(
@@ -2123,7 +2223,7 @@ def ensure_discovered_creator_in_catalog(
         return list(dict.fromkeys(s.strip() for s in values[:12] if _identity(s)))
 
     aliases, handles = terms("aliases"), terms("handles")
-    profile = {"canonical_name": name, "aliases": aliases, "handles": handles}
+    profile = {"canonical_name": name, "aliases": aliases, "handles": handles, "kind": kind}
     with db.catalog_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _, existing, _, _ = next(_profile_actors(conn, [profile], None))
@@ -2134,6 +2234,8 @@ def ensure_discovered_creator_in_catalog(
                     raise PermissionError("当前账号无法订阅该创作者")
                 existing = visible
             return int(existing["id"])
+        if conn.execute("SELECT 1 FROM actors WHERE canonical_name=? COLLATE NOCASE", (name,)).fetchone():
+            raise ValueError("同名档案的类别或账号不同，请先在片库核对创作者。")
         cursor = conn.execute(
             "INSERT INTO actors(canonical_name,aliases_json,bio_json,social_handle,platform,creator_kind,"
             "auto_match_enabled,profile_source,updated_at) VALUES(?,?,?,?,?,?,1,'discover',?)",

@@ -30,6 +30,7 @@ from PIL import Image
 
 from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.creator_profiles import Directory
 from server.domains.creators import (
     CreatorHubService,
     CreatorMatchIndex,
@@ -878,7 +879,7 @@ class AutoCreatorBootstrapService:
 
     def _parse_local_item(
         self, item_id: int, library_key: str = "", actor_cache: CreatorMatchIndex | None = None,
-        *, preserve_existing: bool = False,
+        *, preserve_existing: bool = False, directory: Directory | None = None,
     ) -> bool:
         with self.db.catalog_db() as conn:
             row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
@@ -905,7 +906,10 @@ class AutoCreatorBootstrapService:
             # Registry searches must compare against existing metadata. Explicit reparse
             # batches may still replace filename heuristics with newer parser results.
             preserve = preserve_existing and ct in ("western", "cn_selfie")
-            metadata["_authoritative"] = preserve or _parse_json_dict(source["media_info_json"]).get("metadata_source") == "nfo"
+            metadata["_credited"] = _parse_json_dict(source["media_info_json"]).get("metadata_source") in {"nfo", "social"}
+            metadata["_authoritative"] = preserve or metadata["_credited"]
+            if ct == "cn_selfie" and directory is None:
+                directory = Directory.read(self.db)
             if not applied:
                 key = metadata.get("cn_code") or fingerprint_key(path, str(source["oshash"] or ""))
                 # Existing FP keys remain stable even when an offline source loses
@@ -915,7 +919,9 @@ class AutoCreatorBootstrapService:
             with self.db.catalog_db() as conn:
                 if "content_type" not in locks and ct != row["content_type"]:
                     conn.execute("UPDATE catalog_items SET content_type=? WHERE id=?", (ct, item_id))
-                apply_local_metadata(conn, item_id, metadata, ct, path, actor_cache=actor_cache)
+                apply_local_metadata(conn, item_id, metadata, ct, path, actor_cache=actor_cache,
+                                     directory=directory if ct == "cn_selfie" else None,
+                                     root=str(source["root_path"] or ""))
                 if "number" not in locks and not (preserve and row["number"]):
                     conn.execute("UPDATE catalog_items SET number=?, is_non_standard=1 WHERE id=?", (metadata.get("cn_code") or Path(path).stem[:64], item_id))
                 conn.execute("UPDATE item_completeness SET tier0_status='complete' WHERE item_id=?", (item_id,))
@@ -932,7 +938,8 @@ class AutoCreatorBootstrapService:
                 (library_key, library_key),
             )]
             actor_cache = CreatorMatchIndex(conn)
-        reparsed = sum(self._parse_local_item(iid, library_key, actor_cache) for iid in ids)
+        directory = Directory.read(self.db)
+        reparsed = sum(self._parse_local_item(iid, library_key, actor_cache, directory=directory) for iid in ids)
         return {"ok": True, "reparsed_items": reparsed, "library_key": library_key}
 
     def _enrich_item_non_jav_online(self, item_id: int) -> dict[str, Any]:

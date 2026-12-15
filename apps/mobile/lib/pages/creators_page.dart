@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
@@ -7,17 +8,26 @@ import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
 
 class _LibCreator {
-  const _LibCreator(
-    this.id,
-    this.name,
-    this.creatorKind,
-    this.itemCount,
-    this.platform,
-    this.previews,
-  );
+  const _LibCreator({
+    required this.id,
+    required this.name,
+    required this.hasRealName,
+    required this.creatorKind,
+    required this.itemCount,
+    required this.platform,
+    required this.bio,
+    required this.styleTags,
+    required this.signatureWorks,
+    required this.profileLabel,
+    required this.aliases,
+    required this.handles,
+    required this.searchTerm,
+    required this.previews,
+  });
   final int id, itemCount;
-  final String name, creatorKind, platform;
-  final List<String> previews;
+  final bool hasRealName;
+  final String name, creatorKind, platform, bio, profileLabel, searchTerm;
+  final List<String> styleTags, signatureWorks, aliases, handles, previews;
 }
 
 class _CreatorWork {
@@ -27,21 +37,31 @@ class _CreatorWork {
 }
 
 class _DiscoverCreator {
-  const _DiscoverCreator(
-    this.key,
-    this.canonicalName,
-    this.displayName,
-    this.platform,
-    this.previews,
-    this.aliases,
-    this.handles,
-    this.kind,
-    this.subscribed,
-    this.trendBadge,
-    this.bio,
-  );
-  final String key, canonicalName, displayName, platform, kind, trendBadge, bio;
-  final List<String> previews, aliases, handles;
+  const _DiscoverCreator({
+    required this.key,
+    required this.canonicalName,
+    required this.displayName,
+    required this.platform,
+    required this.previews,
+    required this.aliases,
+    required this.handles,
+    required this.styleTags,
+    required this.signatureWorks,
+    required this.kind,
+    required this.subscribed,
+    required this.profileLabel,
+    required this.bio,
+    required this.searchTerm,
+  });
+  final String key,
+      canonicalName,
+      displayName,
+      platform,
+      kind,
+      profileLabel,
+      bio,
+      searchTerm;
+  final List<String> previews, aliases, handles, styleTags, signatureWorks;
   final bool subscribed;
 }
 
@@ -116,17 +136,90 @@ String _safeMediaUrl(AveraApiClient api, String raw) {
   return '';
 }
 
-List<String> _collectPreviews(
-  AveraApiClient api,
-  dynamic imgs,
-  dynamic posters,
-  dynamic avatar,
-) {
-  final raw = <String>[
-    ..._strList(imgs, clean: false),
-    ..._strList(posters, clean: false),
-  ];
-  if (avatar is String && avatar.trim().isNotEmpty) raw.add(avatar.trim());
+String _firstNonEmpty(List<String> values) {
+  for (final v in values) {
+    if (v.isNotEmpty) return v;
+  }
+  return '';
+}
+
+List<String> _firstNonEmptyList(List<List<String>> lists) {
+  for (final list in lists) {
+    if (list.isNotEmpty) return list;
+  }
+  return const [];
+}
+
+String _safeSearchCandidate(dynamic raw) {
+  if (raw is! String) return '';
+  final s = raw.trim();
+  if (s.isEmpty) return '';
+  if (_kHttpRe.hasMatch(s) ||
+      _kMagRe.hasMatch(s) ||
+      _kEd2kRe.hasMatch(s) ||
+      _kCredRe.hasMatch(s)) {
+    return '';
+  }
+  return s;
+}
+
+String _pickSearchTerm(
+  Map<String, dynamic> m, {
+  required List<String> handles,
+  required String canonicalName,
+  String fallback = '',
+}) {
+  final q = _safeSearchCandidate(m['search_query']);
+  if (q.isNotEmpty) return q;
+  if (m['search_terms'] is List) {
+    for (final e in m['search_terms'] as List) {
+      final c = _safeSearchCandidate(e);
+      if (c.isNotEmpty) return c;
+    }
+  }
+  for (final h in handles) {
+    final c = _safeSearchCandidate(h);
+    if (c.isNotEmpty) return c;
+  }
+  final cn = _safeSearchCandidate(canonicalName);
+  if (cn.isNotEmpty) return cn;
+  return fallback;
+}
+
+bool _isConfusingProfileLabel(String text) {
+  final s = text.trim();
+  if (s.isEmpty) return true;
+  if (s == '站内精选' || s == '站外未收录' || s == '站外热榜') return true;
+  if (s.contains('站外未收录') && s.contains('站内精选')) return true;
+  return false;
+}
+
+String _normalizeProfileLabel({
+  required String profileLabel,
+  required String sourceKind,
+  required String sourceLabel,
+  required String trendBadge,
+  String fallback = '',
+}) {
+  final kind = sourceKind.trim().toLowerCase();
+  if (kind == 'curated') return '内置资料';
+  if (kind == 'plugin') {
+    for (final cand in [profileLabel, sourceLabel, trendBadge]) {
+      if (cand.isNotEmpty && !_isConfusingProfileLabel(cand)) return cand;
+    }
+    return '外部榜单';
+  }
+  for (final cand in [profileLabel, sourceLabel, trendBadge]) {
+    if (cand.isEmpty) continue;
+    if (cand == '站内精选' || (cand.contains('站外未收录') && cand.contains('站内精选'))) {
+      return '内置资料';
+    }
+    if (!_isConfusingProfileLabel(cand)) return cand;
+  }
+  return fallback;
+}
+
+List<String> _collectSafeUrls(AveraApiClient api, List<String> raw) {
   final out = <String>[];
   for (final entry in raw) {
     final u = _safeMediaUrl(api, entry);
@@ -135,32 +228,121 @@ List<String> _collectPreviews(
   return out;
 }
 
+List<String> _collectLibPreviews(
+  AveraApiClient api,
+  Map<String, dynamic> m, {
+  List<String> fallback = const [],
+}) {
+  if (m['preview_images'] is List) {
+    return _collectSafeUrls(api, _strList(m['preview_images'], clean: false));
+  }
+  final legacy = _collectSafeUrls(api, [
+    ..._strList(m['preview_posters'], clean: false),
+    if (m['avatar_url'] is String &&
+        (m['avatar_url'] as String).trim().isNotEmpty)
+      (m['avatar_url'] as String).trim(),
+  ]);
+  return legacy.isNotEmpty ? legacy : fallback;
+}
+
+List<String> _collectDiscPreviews(AveraApiClient api, Map<String, dynamic> m) {
+  if (m['preview_images'] is List) {
+    return _collectSafeUrls(api, _strList(m['preview_images'], clean: false));
+  }
+  return _collectSafeUrls(api, [
+    if (m['avatar_url'] is String &&
+        (m['avatar_url'] as String).trim().isNotEmpty)
+      (m['avatar_url'] as String).trim(),
+  ]);
+}
+
+_LibCreator? _parseLibCreator(
+  AveraApiClient api,
+  Map<String, dynamic> m, {
+  _LibCreator? fallback,
+}) {
+  final parsedId = _safeInt(m['id']);
+  final id = parsedId > 0 ? parsedId : (fallback?.id ?? 0);
+  if (id <= 0) return null;
+  final rawName = _cleanText(m['name']);
+  final hasRealName = rawName.isNotEmpty || (fallback?.hasRealName ?? false);
+  final name = rawName.isNotEmpty ? rawName : (fallback?.name ?? '创作者 #$id');
+  final rawCnt =
+      m.containsKey('item_count')
+          ? _safeInt(m['item_count'])
+          : (fallback?.itemCount ?? 0);
+  final aliases = _firstNonEmptyList([
+    _strList(m['aliases'], clean: true),
+    fallback?.aliases ?? const [],
+  ]);
+  final handles = _firstNonEmptyList([
+    _strList(m['handles'], clean: true),
+    fallback?.handles ?? const [],
+  ]);
+  return _LibCreator(
+    id: id,
+    name: name,
+    hasRealName: hasRealName,
+    creatorKind: _firstNonEmpty([
+      _cleanText(m['creator_kind']),
+      _cleanText(m['kind']),
+      fallback?.creatorKind ?? '',
+    ]),
+    itemCount: rawCnt < 0 ? 0 : rawCnt,
+    platform: _firstNonEmpty([
+      _cleanText(m['display_platform']),
+      _cleanText(m['platform']),
+      fallback?.platform ?? '',
+    ]),
+    bio: _firstNonEmpty([
+      _cleanText(m['display_bio']),
+      _cleanText(m['bio']),
+      fallback?.bio ?? '',
+    ]),
+    styleTags: _firstNonEmptyList([
+      _strList(m['style_tags'], clean: true),
+      _strList(m['tags'], clean: true),
+      fallback?.styleTags ?? const [],
+    ]),
+    signatureWorks: _firstNonEmptyList([
+      _strList(m['signature_works'], clean: true),
+      fallback?.signatureWorks ?? const [],
+    ]),
+    profileLabel: _normalizeProfileLabel(
+      profileLabel: _cleanText(m['profile_label']),
+      sourceKind: _cleanText(m['source_kind']),
+      sourceLabel: _firstNonEmpty([
+        _cleanText(m['source_label']),
+        _cleanText(m['board_name']),
+        _cleanText(m['source_name']),
+      ]),
+      trendBadge: '',
+      fallback: fallback?.profileLabel ?? '',
+    ),
+    aliases: aliases,
+    handles: handles,
+    searchTerm: _pickSearchTerm(
+      m,
+      handles: handles,
+      canonicalName: rawName.isNotEmpty ? rawName : (hasRealName ? name : ''),
+      fallback: fallback?.searchTerm ?? '',
+    ),
+    previews: _collectLibPreviews(
+      api,
+      m,
+      fallback: fallback?.previews ?? const [],
+    ),
+  );
+}
+
 List<_LibCreator> _parseLib(AveraApiClient api, Map<String, dynamic> obj) {
   final raw = obj['items'];
   if (raw is! List) return const [];
   final out = <_LibCreator>[];
   for (final e in raw) {
     if (e is! Map) continue;
-    final m = Map<String, dynamic>.from(e);
-    final id = _safeInt(m['id']);
-    if (id <= 0) continue;
-    final name = _cleanText(m['name']);
-    final cnt = _safeInt(m['item_count']);
-    out.add(
-      _LibCreator(
-        id,
-        name.isNotEmpty ? name : '创作者 #$id',
-        _cleanText(m['creator_kind']),
-        cnt < 0 ? 0 : cnt,
-        _cleanText(m['platform']),
-        _collectPreviews(
-          api,
-          m['preview_images'],
-          m['preview_posters'],
-          m['avatar_url'],
-        ),
-      ),
-    );
+    final item = _parseLibCreator(api, Map<String, dynamic>.from(e));
+    if (item != null) out.add(item);
   }
   return out;
 }
@@ -205,19 +387,47 @@ List<_DiscoverCreator> _parseDiscover(
     final dname = _cleanText(m['display_name']);
     final name = dname.isNotEmpty ? dname : cname;
     if (name.isEmpty) continue;
+    final canonical = cname.isNotEmpty ? cname : name;
+    final handles = _strList(m['handles'], clean: true);
     out.add(
       _DiscoverCreator(
-        cname.isNotEmpty ? cname : name,
-        cname.isNotEmpty ? cname : name,
-        name,
-        _cleanText(m['platform']),
-        _collectPreviews(api, m['preview_images'], null, m['avatar_url']),
-        _strList(m['aliases'], clean: true),
-        _strList(m['handles'], clean: true),
-        _cleanText(m['kind']),
-        m['subscribed'] == true,
-        _cleanText(m['trend_badge']),
-        _cleanText(m['bio']),
+        key: canonical,
+        canonicalName: canonical,
+        displayName: name,
+        platform: _firstNonEmpty([
+          _cleanText(m['display_platform']),
+          _cleanText(m['platform']),
+        ]),
+        previews: _collectDiscPreviews(api, m),
+        aliases: _strList(m['aliases'], clean: true),
+        handles: handles,
+        styleTags: _firstNonEmptyList([
+          _strList(m['style_tags'], clean: true),
+          _strList(m['tags'], clean: true),
+        ]),
+        signatureWorks: _strList(m['signature_works'], clean: true),
+        kind: _cleanText(m['kind']),
+        subscribed: m['subscribed'] == true,
+        profileLabel: _normalizeProfileLabel(
+          profileLabel: _cleanText(m['profile_label']),
+          sourceKind: _cleanText(m['source_kind']),
+          sourceLabel: _firstNonEmpty([
+            _cleanText(m['source_label']),
+            _cleanText(m['board_name']),
+            _cleanText(m['source_name']),
+            _cleanText(m['source']),
+          ]),
+          trendBadge: _cleanText(m['trend_badge']),
+        ),
+        bio: _firstNonEmpty([
+          _cleanText(m['display_bio']),
+          _cleanText(m['bio']),
+        ]),
+        searchTerm: _pickSearchTerm(
+          m,
+          handles: handles,
+          canonicalName: canonical,
+        ),
       ),
     );
   }
@@ -266,9 +476,14 @@ class _CreatorCollageStage extends StatefulWidget {
     required this.subline,
     required this.badge,
     required this.subBadge,
+    this.subBadgeAccent = true,
+    this.fallbackTags = const [],
+    this.fallbackBio = '',
   });
   final List<String> urls;
-  final String title, subline, badge, subBadge;
+  final String title, subline, badge, subBadge, fallbackBio;
+  final bool subBadgeAccent;
+  final List<String> fallbackTags;
 
   @override
   State<_CreatorCollageStage> createState() => _CreatorCollageStageState();
@@ -309,9 +524,10 @@ class _CreatorCollageStageState extends State<_CreatorCollageStage> {
             .where((u) => u.isNotEmpty && !_failed.contains(u))
             .take(3)
             .toList();
+    final trimmedTitle = widget.title.trim();
     final initial =
-        widget.title.trim().isNotEmpty
-            ? widget.title.trim().substring(0, 1).toUpperCase()
+        trimmedTitle.runes.isNotEmpty
+            ? String.fromCharCode(trimmedTitle.runes.first).toUpperCase()
             : '?';
     Widget stage;
     if (vis.length >= 3) {
@@ -342,8 +558,9 @@ class _CreatorCollageStageState extends State<_CreatorCollageStage> {
     } else if (vis.length == 1) {
       stage = _tile(vis[0]);
     } else {
+      final tags = widget.fallbackTags.take(2).toList();
       stage = Container(
-        padding: const EdgeInsets.only(bottom: 26),
+        padding: const EdgeInsets.fromLTRB(12, 34, 12, 48),
         decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
@@ -352,23 +569,93 @@ class _CreatorCollageStageState extends State<_CreatorCollageStage> {
           ),
         ),
         alignment: Alignment.center,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              initial,
-              style: TextStyle(
-                fontSize: 26,
-                fontWeight: FontWeight.w700,
-                color: pal.ink,
+        child: LayoutBuilder(
+          builder:
+              (_, box) => FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: box.maxWidth > 0 ? box.maxWidth : 240,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        initial,
+                        maxLines: 1,
+                        overflow: TextOverflow.clip,
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          color: pal.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      if (tags.isNotEmpty)
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            for (final tag in tags)
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 112,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: pal.cardHi,
+                                    borderRadius: BorderRadius.circular(
+                                      AveraTokens.rPill,
+                                    ),
+                                    border: Border.all(
+                                      color: AveraTokens.stroke,
+                                      width: 0.6,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    tag,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 10.5,
+                                      color: AveraTokens.textDim,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        )
+                      else if (widget.fallbackBio.isNotEmpty)
+                        Text(
+                          widget.fallbackBio,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AveraTokens.textDim,
+                          ),
+                        )
+                      else
+                        const Text(
+                          '暂无图片',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: AveraTokens.textFaint,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(height: 4),
-            const Text(
-              '暂无预览',
-              style: TextStyle(fontSize: 11, color: AveraTokens.textFaint),
-            ),
-          ],
         ),
       );
     }
@@ -407,52 +694,73 @@ class _CreatorCollageStageState extends State<_CreatorCollageStage> {
                     runSpacing: 4,
                     children: [
                       if (widget.badge.isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AveraTokens.bgRoot.withValues(alpha: 0.72),
-                            borderRadius: BorderRadius.circular(
-                              AveraTokens.rPill,
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 160),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
                             ),
-                            border: Border.all(
-                              color: AveraTokens.stroke,
-                              width: 0.6,
+                            decoration: BoxDecoration(
+                              color: AveraTokens.bgRoot.withValues(alpha: 0.72),
+                              borderRadius: BorderRadius.circular(
+                                AveraTokens.rPill,
+                              ),
+                              border: Border.all(
+                                color: AveraTokens.stroke,
+                                width: 0.6,
+                              ),
                             ),
-                          ),
-                          child: Text(
-                            widget.badge,
-                            style: const TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                              color: AveraTokens.textPrimary,
+                            child: Text(
+                              widget.badge,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                                color: AveraTokens.textPrimary,
+                              ),
                             ),
                           ),
                         ),
                       if (widget.subBadge.isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: pal.accent.withValues(alpha: 0.24),
-                            borderRadius: BorderRadius.circular(
-                              AveraTokens.rPill,
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 160),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
                             ),
-                            border: Border.all(
-                              color: pal.ink.withValues(alpha: 0.45),
-                              width: 0.6,
+                            decoration: BoxDecoration(
+                              color:
+                                  widget.subBadgeAccent
+                                      ? pal.accent.withValues(alpha: 0.24)
+                                      : AveraTokens.bgRoot.withValues(
+                                        alpha: 0.72,
+                                      ),
+                              borderRadius: BorderRadius.circular(
+                                AveraTokens.rPill,
+                              ),
+                              border: Border.all(
+                                color:
+                                    widget.subBadgeAccent
+                                        ? pal.ink.withValues(alpha: 0.45)
+                                        : AveraTokens.stroke,
+                                width: 0.6,
+                              ),
                             ),
-                          ),
-                          child: Text(
-                            widget.subBadge,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                              color: pal.ink,
+                            child: Text(
+                              widget.subBadge,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                                color:
+                                    widget.subBadgeAccent
+                                        ? pal.ink
+                                        : AveraTokens.textDim,
+                              ),
                             ),
                           ),
                         ),
@@ -507,41 +815,38 @@ class CreatorsPage extends StatefulWidget {
 }
 
 class _CreatorsPageState extends State<CreatorsPage> {
+  String _sniffTitle = '', _sniffError = '', _sniffNote = '';
+  bool _sniffOpen = false, _sniffLoading = false;
+  int _sniffSeq = 0;
+  final Set<String> _clueBusyUris = <String>{}, _clueDoneUris = <String>{};
+  List<_SniffItem> _sniffItems = const [];
   String _activeTab = 'library',
       _libError = '',
       _worksError = '',
       _discError = '',
       _expandedDiscKey = '',
       _busyKey = '',
-      _feedbackText = '';
-  String _sniffTitle = '',
-      _sniffError = '',
-      _sniffNote = '',
+      _feedbackText = '',
       _loadedScopeKey = '';
   bool _isAdmin = false,
       _libLoading = false,
       _libLoaded = false,
       _worksLoading = false,
       _discLoading = false,
-      _discLoaded = false,
-      _sniffOpen = false,
-      _sniffLoading = false;
+      _discLoaded = false;
   int _expandedLibId = -1,
       _epoch = 0,
       _tabEpoch = 0,
       _libSeq = 0,
       _discSeq = 0,
       _worksSeq = 0,
-      _sniffSeq = 0,
       _adminSeq = 0;
+  _LibCreator? _expandedLibDetail;
   List<_LibCreator> _libItems = const [];
   List<_CreatorWork> _worksList = const [];
   List<_DiscoverCreator> _discItems = const [];
-  List<_SniffItem> _sniffItems = const [];
   final Set<int> _subscribedIds = <int>{};
-  final Set<String> _subscribedDiscKeys = <String>{},
-      _clueBusyUris = <String>{},
-      _clueDoneUris = <String>{};
+  final Set<String> _subscribedDiscKeys = <String>{};
 
   String _scopeKey(AveraAppState app) =>
       '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
@@ -583,53 +888,6 @@ class _CreatorsPageState extends State<CreatorsPage> {
   }
 
   int _libTotal = 0, _discTotal = 0, _libOffset = 0, _discOffset = 0;
-  void _resetState() {
-    _libTotal = _discTotal = _libOffset = _discOffset = 0;
-    _epoch++;
-    _tabEpoch++;
-    _isAdmin = false;
-    _libItems = const [];
-    _libLoading = false;
-    _libError = '';
-    _libLoaded = false;
-    _subscribedIds.clear();
-    _expandedLibId = -1;
-    _worksList = const [];
-    _worksLoading = false;
-    _worksError = '';
-    _discItems = const [];
-    _subscribedDiscKeys.clear();
-    _discLoading = false;
-    _discError = '';
-    _discLoaded = false;
-    _expandedDiscKey = '';
-    _busyKey = '';
-    _feedbackText = '';
-    _closeSniff(notify: false);
-  }
-
-  void _bootSession() {
-    _confirmAdmin();
-    _loadTab(_activeTab);
-  }
-
-  void _switchTab(String next) {
-    if (_activeTab == next) return;
-    setState(() {
-      _activeTab = next;
-      _tabEpoch++;
-      _feedbackText = '';
-      _libLoading = false;
-      _discLoading = false;
-      _worksLoading = false;
-      _closeSniff(notify: false);
-    });
-    if ((next == 'library' && !_libLoaded) ||
-        (next == 'discover' && !_discLoaded)) {
-      _loadTab(next);
-    }
-  }
-
   void _closeSniff({bool notify = true}) {
     _sniffSeq++;
     void clear() {
@@ -647,6 +905,54 @@ class _CreatorsPageState extends State<CreatorsPage> {
       setState(clear);
     } else {
       clear();
+    }
+  }
+
+  void _resetState() {
+    _closeSniff(notify: false);
+    _libTotal = _discTotal = _libOffset = _discOffset = 0;
+    _epoch++;
+    _tabEpoch++;
+    _isAdmin = false;
+    _libItems = const [];
+    _libLoading = false;
+    _libError = '';
+    _libLoaded = false;
+    _subscribedIds.clear();
+    _expandedLibId = -1;
+    _expandedLibDetail = null;
+    _worksList = const [];
+    _worksLoading = false;
+    _worksError = '';
+    _discItems = const [];
+    _subscribedDiscKeys.clear();
+    _discLoading = false;
+    _discError = '';
+    _discLoaded = false;
+    _expandedDiscKey = '';
+    _busyKey = '';
+    _feedbackText = '';
+  }
+
+  void _bootSession() {
+    _confirmAdmin();
+    _loadTab(_activeTab);
+  }
+
+  void _switchTab(String next) {
+    if (_activeTab == next) return;
+    setState(() {
+      _closeSniff(notify: false);
+      _activeTab = next;
+      _tabEpoch++;
+      _feedbackText = '';
+      _libLoading = false;
+      _discLoading = false;
+      _worksLoading = false;
+    });
+    if ((next == 'library' && !_libLoaded) ||
+        (next == 'discover' && !_discLoaded)) {
+      _loadTab(next);
     }
   }
 
@@ -713,7 +1019,11 @@ class _CreatorsPageState extends State<CreatorsPage> {
           isLib
               ? await app.api.getJson(
                 '/api/v1/creators',
-                query: {'limit': '48', 'offset': '$offset'},
+                query: {
+                  'limit': '48',
+                  'offset': '$offset',
+                  'owned_only': 'true',
+                },
               )
               : await app.api.getJson(
                 '/api/v1/creators/discover',
@@ -742,6 +1052,16 @@ class _CreatorsPageState extends State<CreatorsPage> {
                     ...items.where((item) => !listed.contains(item.id)),
                   ]
                   : items;
+          if (!append &&
+              _expandedLibId != -1 &&
+              !_libItems.any((item) => item.id == _expandedLibId)) {
+            _worksSeq++;
+            _expandedLibId = -1;
+            _expandedLibDetail = null;
+            _worksList = const [];
+            _worksError = '';
+            _worksLoading = false;
+          }
           _libTotal = total;
           _libOffset = consumed;
           _libLoaded = true;
@@ -756,7 +1076,13 @@ class _CreatorsPageState extends State<CreatorsPage> {
                     ...items.where((item) => !listed.contains(item.key)),
                   ]
                   : items;
-          if (!append) _subscribedDiscKeys.clear();
+          if (!append) {
+            _subscribedDiscKeys.clear();
+            if (_expandedDiscKey.isNotEmpty &&
+                !_discItems.any((item) => item.key == _expandedDiscKey)) {
+              _expandedDiscKey = '';
+            }
+          }
           _subscribedDiscKeys.addAll(
             items.where((it) => it.subscribed).map((it) => it.key),
           );
@@ -774,7 +1100,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
       }
       final msg = _safeError(
         err,
-        isLib ? '片库创作者加载失败，请稍后重试。' : '站外热榜加载失败，请稍后重试。',
+        isLib ? '片库创作者加载失败，请稍后重试。' : '未收录创作者加载失败，请稍后重试。',
       );
       setState(() {
         if (isLib) {
@@ -795,6 +1121,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
       _worksSeq++;
       setState(() {
         _expandedLibId = -1;
+        _expandedLibDetail = null;
         _worksList = const [];
         _worksError = '';
         _worksLoading = false;
@@ -806,14 +1133,30 @@ class _CreatorsPageState extends State<CreatorsPage> {
     final e = _epoch, t = _tabEpoch, scope = _scopeKey(app), seq = ++_worksSeq;
     setState(() {
       _expandedLibId = item.id;
+      _expandedLibDetail = item;
       _worksList = const [];
       _worksError = '';
       _worksLoading = true;
     });
     try {
-      final res = await app.api.getJson('/api/v1/creators/${item.id}');
+      final res = await app.api.getJson(
+        '/api/v1/creators/${item.id}',
+        query: const {'owned_only': 'true'},
+      );
       if (!_reqAlive(e, scope) || t != _tabEpoch || seq != _worksSeq) return;
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      final rawCreator = res['creator'];
+      final detailCreator =
+          rawCreator is Map
+              ? _parseLibCreator(
+                curApp.api,
+                Map<String, dynamic>.from(rawCreator),
+                fallback: item,
+              )
+              : item;
       setState(() {
+        _expandedLibDetail = detailCreator ?? item;
         _worksList = _parseWorks(res);
         _worksLoading = false;
       });
@@ -835,6 +1178,19 @@ class _CreatorsPageState extends State<CreatorsPage> {
     Navigator.of(
       context,
     ).push(MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)));
+  }
+
+  Future<void> _copySearchTerm(String term) async {
+    final clean = term.trim();
+    if (clean.isEmpty) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: clean));
+      if (!mounted) return;
+      setState(() => _feedbackText = '已复制搜词「$clean」');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _feedbackText = '复制失败，请稍后重试。');
+    }
   }
 
   bool _isLibSub(int id) => _isAdmin && _subscribedIds.contains(id);
@@ -945,15 +1301,22 @@ class _CreatorsPageState extends State<CreatorsPage> {
   String _subtitleText() =>
       _activeTab == 'library'
           ? (_libLoaded ? '片库 $_libTotal 位' : '片库创作者与作品')
-          : (_discLoaded ? '站外热榜 · 未收录 $_discTotal 位' : '站外热榜与未收录发现');
+          : (_discLoaded ? '未收录 $_discTotal 位' : '发现未收录创作者');
+
+  String _libSubline(_LibCreator item) {
+    if (item.platform.isNotEmpty) return item.platform;
+    if (item.styleTags.isNotEmpty) return item.styleTags.take(2).join(' · ');
+    return '';
+  }
 
   String _discSubline(_DiscoverCreator item) {
     if (item.platform.isNotEmpty && item.handles.isNotEmpty) {
       return '${item.platform} · ${item.handles.first}';
     }
-    return item.platform.isNotEmpty
-        ? item.platform
-        : (item.handles.isNotEmpty ? item.handles.first : '站外未收录');
+    if (item.platform.isNotEmpty) return item.platform;
+    if (item.handles.isNotEmpty) return item.handles.first;
+    if (item.styleTags.isNotEmpty) return item.styleTags.take(2).join(' · ');
+    return '';
   }
 
   Widget _pillBtn(
@@ -965,7 +1328,8 @@ class _CreatorsPageState extends State<CreatorsPage> {
   }) => Opacity(
     opacity: busy ? 0.5 : 1.0,
     child: GestureDetector(
-      onTap: onTap,
+      onTap: busy ? null : onTap,
+      behavior: HitTestBehavior.opaque,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
@@ -979,11 +1343,41 @@ class _CreatorsPageState extends State<CreatorsPage> {
         ),
         child: Text(
           label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 11.5,
             color: active ? pal.ink : AveraTokens.textPrimary,
           ),
         ),
+      ),
+    ),
+  );
+
+  Widget _metaChip(
+    String label,
+    AveraPalette pal, {
+    Color? fillColor,
+    Color? borderColor,
+    Color? textColor,
+    double maxWidth = 180,
+  }) => ConstrainedBox(
+    constraints: BoxConstraints(maxWidth: maxWidth),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: fillColor ?? pal.cardHi,
+        borderRadius: BorderRadius.circular(AveraTokens.rPill),
+        border: Border.all(
+          color: borderColor ?? AveraTokens.stroke,
+          width: 0.6,
+        ),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11, color: textColor ?? AveraTokens.textDim),
       ),
     ),
   );
@@ -1000,7 +1394,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
     required String toggleLabel,
     required bool subbed,
     required bool subBusy,
-    required VoidCallback onSniff,
+    VoidCallback? onSniff,
     required VoidCallback onSub,
     Widget? expandedBody,
   }) => Container(
@@ -1024,25 +1418,26 @@ class _CreatorsPageState extends State<CreatorsPage> {
             children: [
               GestureDetector(
                 onTap: onToggle,
-                child: Text(
-                  toggleLabel,
-                  style: TextStyle(fontSize: 12, color: pal.ink),
+                behavior: HitTestBehavior.opaque,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text(
+                    toggleLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: pal.ink),
+                  ),
                 ),
               ),
+              if (_isAdmin && onSniff != null)
+                _pillBtn('嗅探', pal, onTap: onSniff),
               if (_isAdmin)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _pillBtn('嗅探', pal, onTap: onSniff),
-                    const SizedBox(width: 8),
-                    _pillBtn(
-                      subbed ? '已追更' : '追更',
-                      pal,
-                      active: subbed,
-                      busy: subBusy,
-                      onTap: onSub,
-                    ),
-                  ],
+                _pillBtn(
+                  subbed ? '已追更' : '追更',
+                  pal,
+                  active: subbed,
+                  busy: subBusy,
+                  onTap: onSub,
                 ),
             ],
           ),
@@ -1056,27 +1451,214 @@ class _CreatorsPageState extends State<CreatorsPage> {
     ),
   );
 
+  Widget? _buildProfileBlock(
+    AveraPalette pal, {
+    required bool inLibrary,
+    required int itemCount,
+    required String profileLabel,
+    required String displayName,
+    required String canonicalName,
+    required String platform,
+    required String kind,
+    required List<String> aliases,
+    required List<String> handles,
+    required List<String> styleTags,
+    required List<String> signatureWorks,
+    required String bio,
+    required String searchTerm,
+  }) {
+    final hasCanonical =
+        canonicalName.isNotEmpty && canonicalName != displayName;
+    final hasDetails =
+        hasCanonical ||
+        platform.isNotEmpty ||
+        kind.isNotEmpty ||
+        aliases.isNotEmpty ||
+        handles.isNotEmpty ||
+        styleTags.isNotEmpty ||
+        signatureWorks.isNotEmpty ||
+        bio.isNotEmpty;
+    if (inLibrary &&
+        !hasDetails &&
+        profileLabel.isEmpty &&
+        searchTerm.isEmpty) {
+      return null;
+    }
+    final statusText =
+        inLibrary ? (itemCount > 0 ? '片库 $itemCount 部' : '片库已收录') : '未收录';
+    final platformKindParts = <String>[
+      if (platform.isNotEmpty) '平台：$platform',
+      if (kind.isNotEmpty) '分类：$kind',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _metaChip(
+              statusText,
+              pal,
+              fillColor:
+                  inLibrary
+                      ? pal.accent.withValues(alpha: 0.16)
+                      : AveraTokens.gold.withValues(alpha: 0.14),
+              borderColor:
+                  inLibrary
+                      ? pal.ink.withValues(alpha: 0.40)
+                      : AveraTokens.gold.withValues(alpha: 0.45),
+              textColor: inLibrary ? pal.ink : AveraTokens.gold,
+            ),
+            if (profileLabel.isNotEmpty)
+              _metaChip(profileLabel, pal, maxWidth: 180),
+            if (searchTerm.isNotEmpty)
+              _pillBtn('复制搜词', pal, onTap: () => _copySearchTerm(searchTerm)),
+          ],
+        ),
+        if (styleTags.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final tag in styleTags.take(10))
+                _metaChip(tag, pal, maxWidth: 160),
+            ],
+          ),
+        ],
+        if (bio.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            bio,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AveraTokens.textDim,
+              height: 1.45,
+            ),
+          ),
+        ],
+        if (signatureWorks.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          const Text(
+            '代表作 · 资料参考',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: AveraTokens.textFaint,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final work in signatureWorks.take(8))
+                _metaChip(
+                  work,
+                  pal,
+                  textColor: AveraTokens.textPrimary,
+                  maxWidth: 240,
+                ),
+            ],
+          ),
+        ],
+        if (hasCanonical ||
+            platformKindParts.isNotEmpty ||
+            aliases.isNotEmpty ||
+            handles.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          if (hasCanonical)
+            Text(
+              '规范名：$canonicalName',
+              style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+            ),
+          if (platformKindParts.isNotEmpty)
+            Text(
+              platformKindParts.join(' · '),
+              style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+            ),
+          if (aliases.isNotEmpty)
+            Text(
+              '别名：${aliases.join(' / ')}',
+              style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+            ),
+          if (handles.isNotEmpty)
+            Text(
+              '账号：${handles.join(' · ')}',
+              style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+            ),
+        ],
+        if (!inLibrary && !hasDetails) ...[
+          const SizedBox(height: 8),
+          const Text(
+            '暂无更多公开资料',
+            style: TextStyle(fontSize: 12, color: AveraTokens.textFaint),
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildLibCard(AveraPalette pal, Color danger, _LibCreator item) {
     final expanded = _expandedLibId == item.id, subbed = _isLibSub(item.id);
+    final active =
+        expanded &&
+                _expandedLibDetail != null &&
+                _expandedLibDetail!.id == item.id
+            ? _expandedLibDetail!
+            : item;
+    final profileBlock =
+        !expanded
+            ? null
+            : _buildProfileBlock(
+              pal,
+              inLibrary: true,
+              itemCount: active.itemCount,
+              profileLabel: active.profileLabel,
+              displayName: active.name,
+              canonicalName: active.name,
+              platform: active.platform,
+              kind: active.creatorKind,
+              aliases: active.aliases,
+              handles: active.handles,
+              styleTags: active.styleTags,
+              signatureWorks: active.signatureWorks,
+              bio: active.bio,
+              searchTerm: active.searchTerm,
+            );
     return _cardShell(
       pal,
       stage: _CreatorCollageStage(
-        urls: item.previews,
-        title: item.name,
-        subline: item.platform,
-        badge: '${item.itemCount} 部',
-        subBadge: subbed ? '追更中' : '',
+        urls: active.previews,
+        title: active.name,
+        subline: _libSubline(active),
+        badge: '${active.itemCount} 部',
+        subBadge: subbed ? '追更中' : active.profileLabel,
+        subBadgeAccent: subbed,
+        fallbackTags: active.styleTags,
+        fallbackBio: active.bio,
       ),
       onToggle: () => _toggleLibExpand(item),
       toggleLabel: expanded ? '收起作品 ▴' : '查看作品 ▾',
       subbed: subbed,
-      subBusy: _busyKey == 'ls-${item.id}',
       onSniff:
-          () => _runSniff(
-            item.name,
-            '/api/v1/creators/${item.id}/sniff',
-            const {'limit': 20},
-          ),
+          const {
+                'western_star',
+                'western_performer',
+                'comic_creator',
+                '3d_artist',
+                'fc2_seller',
+                'cn_studio',
+              }.contains(item.creatorKind)
+              ? () => _runSniff(
+                item.name,
+                '/api/v1/creators/${item.id}/sniff',
+                const {'limit': 20},
+              )
+              : null,
+      subBusy: _busyKey == 'ls-${item.id}',
       onSub: () {
         final next = !subbed;
         _postSub(
@@ -1105,8 +1687,14 @@ class _CreatorsPageState extends State<CreatorsPage> {
                     height: 12,
                     thickness: 0.5,
                   ),
+                  if (profileBlock != null) ...[
+                    profileBlock,
+                    const SizedBox(height: 10),
+                  ],
                   Text(
-                    '${item.name} · 片库作品',
+                    '${active.name} · 片库作品',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w500,
@@ -1176,6 +1764,8 @@ class _CreatorsPageState extends State<CreatorsPage> {
                                           w.number != w.title)
                                         Text(
                                           w.number,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
                                           style: const TextStyle(
                                             fontSize: 10.5,
                                             color: AveraTokens.textFaint,
@@ -1204,25 +1794,50 @@ class _CreatorsPageState extends State<CreatorsPage> {
   Widget _buildDiscCard(AveraPalette pal, _DiscoverCreator item) {
     final expanded = _expandedDiscKey == item.key,
         subbed = _isDiscSub(item.key);
+    final profileBlock =
+        !expanded
+            ? null
+            : _buildProfileBlock(
+              pal,
+              inLibrary: false,
+              itemCount: 0,
+              profileLabel: item.profileLabel,
+              displayName: item.displayName,
+              canonicalName: item.canonicalName,
+              platform: item.platform,
+              kind: item.kind,
+              aliases: item.aliases,
+              handles: item.handles,
+              styleTags: item.styleTags,
+              signatureWorks: item.signatureWorks,
+              bio: item.bio,
+              searchTerm: item.searchTerm,
+            );
     return _cardShell(
       pal,
       stage: _CreatorCollageStage(
         urls: item.previews,
         title: item.displayName,
         subline: _discSubline(item),
-        badge: item.trendBadge.isNotEmpty ? item.trendBadge : '站外热榜',
-        subBadge: subbed ? '已追更' : '未收录',
+        badge: item.profileLabel,
+        subBadge: subbed ? '追更中' : '未收录',
+        subBadgeAccent: subbed,
+        fallbackTags: item.styleTags,
+        fallbackBio: item.bio,
       ),
       onToggle:
           () => setState(() => _expandedDiscKey = expanded ? '' : item.key),
-      toggleLabel: expanded ? '收起信息 ▴' : '站外详情 ▾',
+      toggleLabel: expanded ? '收起资料 ▴' : '查看资料 ▾',
       subbed: subbed,
-      subBusy: _busyKey == 'ds-${item.key}',
       onSniff:
-          () => _runSniff(item.displayName, '/api/v1/creators/discover/sniff', {
-            'name': item.canonicalName,
-            'limit': 20,
-          }),
+          item.kind == 'cn_studio'
+              ? () => _runSniff(
+                item.displayName,
+                '/api/v1/creators/discover/sniff',
+                {'name': item.canonicalName, 'limit': 20},
+              )
+              : null,
+      subBusy: _busyKey == 'ds-${item.key}',
       onSub: () {
         final next = !subbed;
         _postSub(
@@ -1247,7 +1862,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
         );
       },
       expandedBody:
-          !expanded
+          profileBlock == null
               ? null
               : Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1257,59 +1872,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
                     height: 12,
                     thickness: 0.5,
                   ),
-                  const Text(
-                    '站外热榜档案 · 尚未收录至片库',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
-                      color: AveraTokens.gold,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  if (item.canonicalName != item.displayName)
-                    Text(
-                      '规范名：${item.canonicalName}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AveraTokens.textDim,
-                      ),
-                    ),
-                  if (item.platform.isNotEmpty || item.kind.isNotEmpty)
-                    Text(
-                      '平台/分类：${item.platform.isNotEmpty ? item.platform : '—'} · ${item.kind.isNotEmpty ? item.kind : '—'}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AveraTokens.textDim,
-                      ),
-                    ),
-                  if (item.aliases.isNotEmpty)
-                    Text(
-                      '别名：${item.aliases.join(' / ')}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AveraTokens.textDim,
-                      ),
-                    ),
-                  if (item.handles.isNotEmpty)
-                    Text(
-                      '账号：${item.handles.join(' · ')}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AveraTokens.textDim,
-                      ),
-                    ),
-                  if (item.bio.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        item.bio,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AveraTokens.textFaint,
-                          height: 1.45,
-                        ),
-                      ),
-                    ),
+                  profileBlock,
                 ],
               ),
     );
@@ -1461,6 +2024,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
     final active = _activeTab == tab;
     return GestureDetector(
       onTap: () => _switchTab(tab),
+      behavior: HitTestBehavior.opaque,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
         decoration: BoxDecoration(
@@ -1474,6 +2038,8 @@ class _CreatorsPageState extends State<CreatorsPage> {
         ),
         child: Text(
           label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 13,
             fontWeight: active ? FontWeight.w700 : FontWeight.w500,
@@ -1516,7 +2082,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
         body = const AveraEmptyState(
           icon: Icons.person_search_rounded,
           title: '片库暂无创作者',
-          subtitle: '可切换至「站外热榜」发现未收录创作者。',
+          subtitle: '可切换至「站外热榜」浏览更多创作者资料。',
         );
       } else {
         body = ListView.separated(
@@ -1539,7 +2105,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
       if (_discLoading && _discItems.isEmpty) {
         body = const Center(
           child: Text(
-            '正在加载站外热榜…',
+            '正在加载创作者资料…',
             style: TextStyle(fontSize: 13, color: AveraTokens.textDim),
           ),
         );
@@ -1554,8 +2120,8 @@ class _CreatorsPageState extends State<CreatorsPage> {
       } else if (_discItems.isEmpty) {
         body = const AveraEmptyState(
           icon: Icons.explore_outlined,
-          title: '暂无站外未收录推荐',
-          subtitle: '请稍后刷新查看最新站外热榜。',
+          title: '暂时没有新的创作者',
+          subtitle: '请稍后刷新查看。',
         );
       } else {
         body = ListView.separated(
@@ -1590,22 +2156,25 @@ class _CreatorsPageState extends State<CreatorsPage> {
                   AveraTokens.pagePad,
                   10,
                 ),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  alignment: WrapAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _tabPill('片库', 'library', pal),
-                        const SizedBox(width: 8),
-                        _tabPill('站外热榜', 'discover', pal),
-                      ],
-                    ),
-                    _pillBtn('刷新', pal, onTap: () => _loadTab(_activeTab)),
-                  ],
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          _tabPill('片库', 'library', pal),
+                          _tabPill('站外热榜', 'discover', pal),
+                        ],
+                      ),
+                      _pillBtn('刷新', pal, onTap: () => _loadTab(_activeTab)),
+                    ],
+                  ),
                 ),
               ),
               if (_feedbackText.isNotEmpty)
@@ -1621,16 +2190,23 @@ class _CreatorsPageState extends State<CreatorsPage> {
                       Expanded(
                         child: Text(
                           _feedbackText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 12, color: pal.ink),
                         ),
                       ),
+                      const SizedBox(width: 8),
                       GestureDetector(
                         onTap: () => setState(() => _feedbackText = ''),
-                        child: const Text(
-                          '✕',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AveraTokens.textFaint,
+                        behavior: HitTestBehavior.opaque,
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Text(
+                            '✕',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AveraTokens.textFaint,
+                            ),
                           ),
                         ),
                       ),

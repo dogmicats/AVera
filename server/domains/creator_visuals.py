@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -39,6 +40,105 @@ _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 
 def is_asset_url(url: str) -> bool:
     return url.startswith(ASSET_PREFIX) and bool(_FILENAME.fullmatch(url[len(ASSET_PREFIX):]))
+
+
+def _owner_prefix(owner: str) -> str:
+    # Version and owner form part of the cache key. The old unqualified URLs
+    # remain readable by previous clients during an upgrade or rollback.
+    return "c3" + hashlib.sha256(owner.encode("utf-8")).hexdigest()[:12]
+
+
+def qualified_image(url: str, owner: str) -> bool:
+    return bool(owner and isinstance(url, str) and is_asset_url(url)
+                and url.startswith(ASSET_PREFIX + _owner_prefix(owner))
+                and len(url) == len(ASSET_PREFIX) + 38 + len(".webp"))
+
+
+class _SearchCards(HTMLParser):
+    """Keep each caption with its own image. Page/search text is not evidence."""
+
+    def __init__(self):
+        super().__init__()
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a" or len(self.items) >= 60:
+            return
+        values = dict(attrs)
+        raw = values.get("m")
+        if not raw or len(raw) > 32_768:
+            return
+        try:
+            meta = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(meta, dict) or not isinstance(meta.get("murl"), str):
+            return
+        caption = " ".join(part[:256] for part in (
+            meta.get("t"), meta.get("desc"), values.get("title"), values.get("aria-label")
+        ) if isinstance(part, str))
+        caption = html.unescape(re.sub(r"<[^>]{1,48}>", "", caption)).strip()
+        if caption:
+            self.items.append((meta["murl"].strip(), caption, meta.get("purl")))
+
+
+def _attributed_candidates(raw, row, directory):
+    from server.domains.creator_profiles import key
+    from server.domains.creators import _alias_matches_text
+
+    owner = row["canonical_key"]
+    # A short, generic word on an unrelated page isn't enough to identify a person.
+    names = {key(s) for s in [row["canonical_name"], *json.loads(row["aliases_json"]),
+                              *json.loads(row["handles_json"])] if isinstance(s, str)}
+    terms = {s for s in names if len(s) >= (5 if s.isascii() else 3)
+             and any(c.isalpha() for c in s) and directory.by_term.get(s) == {owner}}
+    if not terms:
+        return []
+    page = _SearchCards()
+    page.feed(raw.decode("utf-8", "replace"))
+    page.close()
+    result = []
+    for url, caption, source in page.items:
+        if url in result or not url or len(url) > 4096:
+            continue
+        try:
+            locations = [urlsplit(url)]
+            if isinstance(source, str) and source:
+                locations.append(urlsplit(source))
+            if any(loc.scheme not in ("http", "https") or not loc.hostname or loc.username is not None
+                   or any(loc.hostname == d or loc.hostname.endswith("." + d) for d in _JUNK)
+                   for loc in locations):
+                continue
+        except (ValueError, UnicodeError):
+            continue
+        value = key(caption)
+        if not any(_alias_matches_text(s, value) for s in terms):
+            continue
+        if re.search(r"(?:换脸|仿妆|合影|多人|明星合集|撞脸|同框|deepfake|lookalike|face\s*swap)", value):
+            continue
+        if {p["canonical_key"] for p in directory.from_text(value, set())} != {owner}:
+            continue
+        result.append(url)
+        if len(result) == 10:
+            break
+    return result
+
+
+def _single_face(rgb: Image.Image) -> bool:
+    """Reject group shots. A single face does not by itself establish identity."""
+    import numpy as np
+    from server.scraper.cropper import _get_yunet_detector, _YUNET_LOCK
+
+    detector = _get_yunet_detector()
+    if detector is None:
+        return False
+    bgr = np.ascontiguousarray(np.asarray(rgb)[:, :, ::-1])
+    with _YUNET_LOCK:
+        detector.setInputSize(rgb.size)
+        _, boxes = detector.detect(bgr)
+    if boxes is None:
+        return False
+    return sum(1 for f in boxes if float(f[-1]) >= 0.7 and min(f[2], f[3]) >= 24) == 1
 
 
 def _dhash(image: Image.Image) -> int:
@@ -80,8 +180,10 @@ class CreatorVisualsService:
         return path if not path.is_symlink() and path.is_file() else None
 
     def _ready(self, row) -> bool:
-        return bool(self.cached_path(row["avatar_url"]) and
-                    len({u for u in json.loads(row["preview_images_json"]) if self.cached_path(u)}) >= 2)
+        def present(url):
+            return qualified_image(url, row["canonical_key"]) and self.cached_path(url)
+        return bool(present(row["avatar_url"]) and
+                    len({u for u in json.loads(row["preview_images_json"]) if present(u)}) >= 2)
 
     def _fetch(self, url: str, limit: int):
         view = sites(self.db)
@@ -94,7 +196,7 @@ class CreatorVisualsService:
         return self._cache_candidate(url, require_face, set())
 
     def _cache_candidate(self, url: str, require_face: bool, hashes: set[int],
-                         pending: list[str] | None = None) -> tuple[str, float] | None:
+                         pending: list[str] | None = None, *, owner: str = "") -> tuple[str, float] | None:
         try:
             status, headers, raw = self._fetch(url, 5 * 1024 * 1024)
             if status != 200 or not headers.get("content-type", "").lower().startswith("image/"):
@@ -111,13 +213,16 @@ class CreatorVisualsService:
                         return None
                 image.thumbnail((640, 640), Image.Resampling.LANCZOS)
                 rgb = ImageOps.exif_transpose(image).convert("RGB")
+                if owner and require_face and not _single_face(rgb):
+                    return None
                 digest = _dhash(rgb)
                 if any((digest ^ prev).bit_count() <= 2 for prev in hashes):
                     return None
                 buf = io.BytesIO()
                 rgb.save(buf, "WEBP", quality=82)
             data = buf.getvalue()
-            filename = hashlib.sha1(data).hexdigest()[:24] + ".webp"
+            prefix = _owner_prefix(owner) if owner else ""
+            filename = prefix + hashlib.sha1(data).hexdigest()[:24] + ".webp"
             path = self.cache_dir / filename
             with self._cache_lock:
                 if not path.is_file() or path.is_symlink():
@@ -173,27 +278,19 @@ class CreatorVisualsService:
         return False
 
     def _bing_candidates(self, row) -> list[str]:
+        # A company name in a caption can just be a site footer. There is
+        # no subject check for studios, so use only attributed provider art.
+        if row["kind"] == "cn_studio":
+            return []
         aliases = json.loads(row["aliases_json"])
-        hint = "传媒 海报" if row["kind"] == "cn_studio" else (
-            next(iter(aliases), "") or ("网红" if row["kind"] == "cn_selfie" else "写真"))
+        hint = next(iter(aliases), "") or ("网红" if row["kind"] == "cn_selfie" else "写真")
         params = urlencode({"q": f"{row['canonical_name']} {hint}", "count": "14", "adlt": "off"})
         try:
             status, _, raw = self._fetch(sites(self.db).url("bing", "https://www.bing.com/images/async?" + params), 2 << 20)
             if status != 200:
                 return []
-            urls = re.findall(r'&quot;murl&quot;:&quot;(https?://.*?)&quot;', raw.decode("utf-8", "replace"))
-            result = []
-            for url in dict.fromkeys(map(html.unescape, urls)):
-                try:
-                    host = (urlsplit(url).hostname or "").lower()
-                except ValueError:
-                    continue
-                if not host or any(host == d or host.endswith("." + d) for d in _JUNK):
-                    continue
-                result.append(url)
-                if len(result) == 10:
-                    break
-            return result
+            from server.domains.creator_profiles import Directory
+            return _attributed_candidates(raw, row, Directory.read(self.db))
         except (OSError, ValueError, httpx.HTTPError):
             return []
 
@@ -226,6 +323,8 @@ class CreatorVisualsService:
             for url in previous:
                 if len(found) >= 3:
                     break
+                if not qualified_image(url, row["canonical_key"]):
+                    continue
                 path = self.cached_path(url)
                 if not path or url in found:
                     continue
@@ -249,26 +348,34 @@ class CreatorVisualsService:
                 if not url or url in seen:
                     continue
                 seen.add(url)
-                result = self._cache_candidate(url, people, hashes, pending)
+                result = self._cache_candidate(url, people, hashes, pending, owner=row["canonical_key"])
                 if result:
                     found[result[0]] = result[1]
 
         if not force:
             reuse_cached()
         collect([plugin_avatar, *(plugin_previews or [])])
-        if len(found) < 3 and not self._stop.is_set():
+        if people and not plugin_avatar and not plugin_previews and not self._stop.is_set() and len(found) < 3:
             collect(self._bing_candidates(row))
         if force:
             reuse_cached()
-        avatar = max(found, key=found.get, default="")
+        if not found or self._stop.is_set():
+            return {"ok": False, "avatar_url": "", "preview_images": []}
+        avatar = max(found, key=found.get)
         previews = list(found)[:3]
         now = utc_now_iso()
         with self.db.user_db() as conn:
-            conn.execute(
+            saved = conn.execute(
                 "UPDATE creator_discover_entries SET avatar_url=?,preview_images_json=?,visuals_updated_at=?,"
-                "updated_at=? WHERE canonical_key=? AND dismissed=0",
-                (avatar, json.dumps(previews), now, now, row["canonical_key"]),
+                "updated_at=? WHERE canonical_key=? AND dismissed=0 AND kind=? AND canonical_name=? "
+                "AND aliases_json=? AND handles_json=? AND source_plugin=? AND updated_at=? "
+                "AND avatar_url=? AND preview_images_json=?",
+                (avatar, json.dumps(previews), now, now, row["canonical_key"], row["kind"], row["canonical_name"],
+                 row["aliases_json"], row["handles_json"], row["source_plugin"], row["updated_at"],
+                 row["avatar_url"], row["preview_images_json"]),
             )
+            if not saved.rowcount:
+                return {"ok": False, "avatar_url": "", "preview_images": []}
         return {"ok": bool(found), "avatar_url": avatar, "preview_images": previews}
 
     @contextmanager
@@ -300,7 +407,7 @@ class CreatorVisualsService:
         queued = 0
         with self.db.user_db() as conn:
             for row in conn.execute(
-                "SELECT e.canonical_key,e.avatar_url,e.preview_images_json FROM json_each(?) k "
+                "SELECT e.canonical_key,e.kind,e.avatar_url,e.preview_images_json FROM json_each(?) k "
                 "JOIN creator_discover_entries e ON e.canonical_key=k.value WHERE e.dismissed=0 ORDER BY k.key",
                 (json.dumps(keys),),
             ):
@@ -310,6 +417,8 @@ class CreatorVisualsService:
                         self._hints.pop(key, None)
                     continue
                 with self._lock:
+                    if row["kind"] == "cn_studio" and key not in self._hints:
+                        continue
                     if self._stop.is_set() or key in self._inflight or self._retry_after.get(key, 0) > time.monotonic():
                         continue
                     self._inflight.add(key)
