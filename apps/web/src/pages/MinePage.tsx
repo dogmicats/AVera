@@ -1,4 +1,4 @@
-import { MyMemories, useReplayMoment } from '@/components/PersonalMemory';
+import { MyMemories, useMemoryAccess, useReplayMoment } from '@/components/PersonalMemory';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -653,8 +653,27 @@ type Creator = typeof creators[number][0];
 const fieldClass = 'min-w-0 px-3 py-2 rounded-xl bg-[var(--soft)] border border-[var(--stroke)] focus:border-[var(--ink)]';
 const cardGrid = 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3';
 
+function cleanDisplayLabel(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+  const looksLikePath =
+    /^(?:[A-Za-z]:[\\/]|\\\\|\/|~\/|\.\.?\/|file:\/\/)/i.test(text) ||
+    text.includes('\\') ||
+    (/(?:^|\S)\/\S/.test(text) && /\.(?:mp4|mkv|avi|wmv|mov|ts|m2ts|iso|rmvb|flv|webm|m4v|strm|mpg|mpeg)$/i.test(text));
+  if (!looksLikePath) return text;
+  const stripped = text.replace(/^file:\/\//i, '').replace(/[\\/]+$/, '');
+  const parts = stripped.split(/[\\/]+/).filter(Boolean);
+  const base = parts[parts.length - 1] || '';
+  return /^[A-Za-z]:$/.test(base) ? '' : base;
+}
+
+function isQuickSaveMomentList(mp: { quick_save?: unknown }): boolean {
+  return mp.quick_save === true || Number(mp.quick_save) === 1;
+}
+
 function Collections() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { pushToast } = useApp();
   const [creator, setCreator] = useState<Creator | null>(null);
   const [names, setNames] = useState({ folder: '', smart: '', moment: '' });
@@ -665,6 +684,16 @@ function Collections() {
   const [renamingFolderName, setRenamingFolderName] = useState('');
   const [openSmartId, setOpenSmartId] = useState<number | null>(null);
   const [openMomentId, setOpenMomentId] = useState<number | null>(null);
+  const [momentSession, setMomentSession] = useState(0);
+  const [replayingSegKey, setReplayingSegKey] = useState<string | null>(null);
+  const [deletingPlaylistIds, setDeletingPlaylistIds] = useState<Record<number, boolean>>({});
+  const [deletingEntryIds, setDeletingEntryIds] = useState<Record<number, boolean>>({});
+  const replaySeqRef = React.useRef(0);
+  const replayingRef = React.useRef(false);
+  const openMomentIdRef = React.useRef<number | null>(null);
+  openMomentIdRef.current = openMomentId;
+  const deletingPlaylistRef = React.useRef<Set<number>>(new Set());
+  const deletingEntryRef = React.useRef<Set<number>>(new Set());
 
   const folders = useQuery({ queryKey: ['collections'], queryFn: fetchCollections });
   const smart = useQuery({
@@ -677,11 +706,32 @@ function Collections() {
     queryFn: () => fetchSmartCollectionItems(openSmartId!),
     enabled: openSmartId != null && !transport.isDemoMode(),
   });
+  const { enabled: canSeeMemories, scope: memoryScope } = useMemoryAccess();
   const moments = useQuery({
-    queryKey: ['v1-moment-lists'],
+    queryKey: ['v1-moment-lists', memoryScope],
     queryFn: fetchMomentPlaylists,
-    enabled: !transport.isDemoMode(),
+    enabled: canSeeMemories,
+    gcTime: 0,
   });
+
+  const activeMomentPl = openMomentId != null
+    ? (moments.data ?? []).find((m) => Number(m.id) === openMomentId)
+    : undefined;
+  const replayMoment = useReplayMoment(
+    activeMomentPl ? `moment:${openMomentId}:${momentSession}` : `moment:closed:${momentSession}`,
+  );
+
+  const setMomentView = (nextId: number | null) => {
+    replaySeqRef.current += 1;
+    replayingRef.current = false;
+    setReplayingSegKey(null);
+    setOpenMomentId(nextId);
+    setMomentSession((n) => n + 1);
+  };
+
+  const syncPersonalRecords = () => {
+    void qc.invalidateQueries({ queryKey: ['personal-memory', memoryScope] });
+  };
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -956,13 +1006,16 @@ function Collections() {
       </section>
 
       <section className="space-y-3">
-        <SectionHeader title="片段精选" badge={moments.data?.length.toString()} subtitle="点击展开片段列表，一键直达对应秒数连播" />
-        {queryNotice(moments) ?? (moments.data?.length ? (
+        <SectionHeader title="片段精选" badge={moments.data?.length.toString()} subtitle="点击展开收藏的片段与章节，按原版本回看" />
+        {!canSeeMemories ? <p className="text-xs text-[var(--text-dim)]">连接服务并登录后可查看自己的片段精选。</p> : queryNotice(moments) ?? (moments.data?.length ? (
           <div className={cardGrid}>
             {moments.data.map((mp, i) => {
               const pid = Number(mp.id ?? i);
               const segs = Array.isArray(mp.items) ? (mp.items as Array<Record<string, unknown>>) : [];
               const active = openMomentId === pid;
+              const isQuickSave = isQuickSaveMomentList(mp as typeof mp & { quick_save?: unknown });
+              const playlistName = String(mp.name || '').trim() || (isQuickSave ? '收藏的片段与章节' : '');
+              const isDeletingPlaylist = Boolean(deletingPlaylistIds[pid]);
               return (
                 <div
                   key={pid}
@@ -970,24 +1023,48 @@ function Collections() {
                 >
                   <button
                     type="button"
-                    onClick={() => setOpenMomentId(active ? null : pid)}
+                    onClick={() => setMomentView(active ? null : pid)}
                     className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <Play className="size-6 shrink-0 text-[var(--ink)]" />
-                    <span className="font-semibold truncate flex-1">{String(mp.name)}</span>
+                    <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span className="font-semibold truncate">{playlistName}</span>
+                      {isQuickSave ? (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] shrink-0">
+                          自动归集
+                        </span>
+                      ) : null}
+                    </span>
                     <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{segs.length} 段</span>
                   </button>
                   <button
                     type="button"
                     title="删除片段精选"
+                    disabled={isDeletingPlaylist}
+                    aria-busy={isDeletingPlaylist}
                     onClick={async () => {
-                      if (!window.confirm(`确定删除片段精选「${String(mp.name)}」吗？`)) return;
-                      await deleteMomentPlaylist(pid);
-                      if (openMomentId === pid) setOpenMomentId(null);
-                      pushToast('已删除片段精选', 'info');
-                      await moments.refetch();
+                      if (deletingPlaylistRef.current.has(pid)) return;
+                      if (!window.confirm(`确定删除片段精选「${playlistName}」吗？`)) return;
+                      deletingPlaylistRef.current.add(pid);
+                      setDeletingPlaylistIds((prev) => ({ ...prev, [pid]: true }));
+                      try {
+                        await deleteMomentPlaylist(pid);
+                        if (openMomentIdRef.current === pid) setMomentView(null);
+                        pushToast('已删除片段精选', 'info');
+                        syncPersonalRecords();
+                        await moments.refetch();
+                      } catch {
+                        pushToast('删除失败，请检查连接后重试', 'danger');
+                      } finally {
+                        deletingPlaylistRef.current.delete(pid);
+                        setDeletingPlaylistIds((prev) => {
+                          const next = { ...prev };
+                          delete next[pid];
+                          return next;
+                        });
+                      }
                     }}
-                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] enabled:cursor-pointer"
                   >
                     <Trash2 className="size-3.5" />
                   </button>
@@ -995,75 +1072,186 @@ function Collections() {
               );
             })}
           </div>
-        ) : <p className="text-xs text-[var(--text-dim)]">还没有片段精选</p>)}
+        ) : (
+          <p className="text-xs text-[var(--text-dim)]">
+            还没有片段精选。可在播放器「存片段 / 动图」或影片详情「剧情章节」中收藏片段与章节。
+          </p>
+        ))}
 
-        {openMomentId != null ? (() => {
-          const activePl = (moments.data ?? []).find((m) => Number(m.id) === openMomentId);
-          const segs = Array.isArray(activePl?.items) ? (activePl.items as Array<Record<string, unknown>>) : [];
+        {activeMomentPl && openMomentId != null ? (() => {
+          const playlistId = openMomentId;
+          const segs = Array.isArray(activeMomentPl.items) ? (activeMomentPl.items as Array<Record<string, unknown>>) : [];
+          const isActiveQuickSave = isQuickSaveMomentList(activeMomentPl as typeof activeMomentPl & { quick_save?: unknown });
+          const activePlaylistName = String(activeMomentPl.name || '').trim() || (isActiveQuickSave ? '收藏的片段与章节' : '');
+          const isDeletingActivePlaylist = Boolean(deletingPlaylistIds[playlistId]);
           return (
             <div className="glass-card p-4 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">{String(activePl?.name || '')} · {segs.length} 段精选</span>
-                <button type="button" onClick={() => setOpenMomentId(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 min-w-0">
+                  <span className="font-semibold text-white truncate">{activePlaylistName}</span>
+                  {isActiveQuickSave ? (
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] shrink-0">
+                      自动归集
+                    </span>
+                  ) : null}
+                  <span className="text-[var(--text-dim)] tabular-nums shrink-0">· {segs.length} 段精选</span>
+                </span>
+                <button type="button" onClick={() => setMomentView(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer shrink-0">
                   收起
                 </button>
               </div>
               {segs.length === 0 ? (
-                <div className="text-[var(--text-faint)]">该合辑尚未加入片段。</div>
+                <div className="text-[var(--text-faint)]">
+                  该清单尚未加入内容，可在播放器「存片段 / 动图」或影片详情「剧情章节」中收藏。
+                </div>
               ) : (
                 <div className="space-y-2">
                   {segs.map((seg, idx) => {
                     const mid = Number(seg.item_id || 0);
-                    const startMs = Number(seg.start_ms || 0);
-                    const startSec = Math.max(0, Math.floor(startMs / 1000));
+                    const rawStartMs = Number(seg.start_ms);
+                    const startMs = Number.isFinite(rawStartMs) && rawStartMs > 0 ? rawStartMs : 0;
+                    const hasEndMs = seg.end_ms != null && seg.end_ms !== '' && Number.isFinite(Number(seg.end_ms));
+                    const endMs = hasEndMs ? Number(seg.end_ms) : null;
+                    const rangeText = endMs != null && endMs > startMs
+                      ? `${formatMs(startMs)} - ${formatMs(endMs)}`
+                      : formatMs(startMs);
+                    const segKind: 'chapter' | 'segment' = seg.moment_kind === 'chapter' ? 'chapter' : 'segment';
                     const entryId = Number(seg.id || 0);
+                    const rowKey = `${playlistId}:${entryId || idx}`;
                     const segFileKey = typeof seg.file_key === 'string' ? seg.file_key.trim() : '';
                     const segVersionStatus = typeof seg.version_status === 'string' ? seg.version_status : '';
                     const segUnconfirmed =
-                      !segFileKey && (segVersionStatus === 'unassigned' || segVersionStatus === 'unmatched');
-                    const handlePlaySeg = () => {
-                      if (!mid) return;
-                      if (segFileKey) {
-                        navigate(`/play/${mid}?t=${startSec}&key=${encodeURIComponent(segFileKey)}`);
-                        return;
-                      }
+                      segVersionStatus === 'unassigned' || segVersionStatus === 'unmatched';
+                    const segVersionLabel = cleanDisplayLabel(seg.file_label);
+                    const segCode = cleanDisplayLabel(seg.number || seg.canonical_key);
+                    const segWorkTitle = cleanDisplayLabel(seg.title);
+                    const segNote = cleanDisplayLabel(seg.label || seg.quote_text);
+                    const segWorkText = [segCode, segWorkTitle && segWorkTitle !== segCode ? segWorkTitle : '']
+                      .filter(Boolean)
+                      .join(' · ');
+                    const segHeadline =
+                      segNote && segNote !== segWorkText && segNote !== segCode && segNote !== segWorkTitle
+                        ? segNote
+                        : '';
+                    const isChecking = replayingSegKey === rowKey;
+                    const isRemoving = entryId > 0 && Boolean(deletingEntryIds[entryId]);
+                    const handlePlaySeg = async () => {
+                      if (!mid || isRemoving || isDeletingActivePlaylist) return;
                       if (segUnconfirmed) {
-                        pushToast('该片段原版本未确认，请在详情页已有版本中选择', 'info');
+                        replaySeqRef.current += 1;
+                        replayingRef.current = false;
+                        setReplayingSegKey(null);
+                        pushToast(
+                          segKind === 'chapter'
+                            ? '该章节原版本未确认，请在详情页已有版本中选择'
+                            : '该片段原版本未确认，请在详情页已有版本中选择',
+                          'info',
+                        );
                         navigate(`/item/${mid}?tab=files&moment_ms=${startMs}`);
                         return;
                       }
-                      navigate(`/play/${mid}?t=${startSec}`);
+                      if (replayingRef.current || replayingSegKey != null) return;
+                      replayingRef.current = true;
+                      const seq = ++replaySeqRef.current;
+                      setReplayingSegKey(rowKey);
+                      try {
+                        await replayMoment(mid, segKind, entryId, segFileKey || undefined, startMs);
+                      } catch {
+                        if (replaySeqRef.current === seq) {
+                          pushToast('校验回看版本失败，请稍后重试', 'danger');
+                        }
+                      } finally {
+                        if (replaySeqRef.current === seq) {
+                          replayingRef.current = false;
+                          setReplayingSegKey(null);
+                        }
+                      }
+                    };
+                    const handleRemoveSeg = async () => {
+                      if (entryId <= 0 || deletingEntryRef.current.has(entryId) || deletingPlaylistRef.current.has(playlistId)) {
+                        return;
+                      }
+                      deletingEntryRef.current.add(entryId);
+                      setDeletingEntryIds((prev) => ({ ...prev, [entryId]: true }));
+                      try {
+                        await deleteMomentPlaylistItem(playlistId, entryId);
+                        pushToast(segKind === 'chapter' ? '已移出该章节' : '已移出该片段', 'info');
+                        syncPersonalRecords();
+                        await moments.refetch();
+                      } catch {
+                        pushToast('移出失败，请检查连接后重试', 'danger');
+                      } finally {
+                        deletingEntryRef.current.delete(entryId);
+                        setDeletingEntryIds((prev) => {
+                          const next = { ...prev };
+                          delete next[entryId];
+                          return next;
+                        });
+                      }
                     };
                     return (
                       <div key={entryId || idx} className="p-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2">
                         <button
                           type="button"
-                          disabled={!mid}
-                          onClick={handlePlaySeg}
-                          className="min-w-0 flex-1 text-left enabled:cursor-pointer flex items-center gap-2.5"
+                          disabled={!mid || replayingSegKey != null || isRemoving || isDeletingActivePlaylist}
+                          aria-busy={isChecking}
+                          onClick={() => void handlePlaySeg()}
+                          className="min-w-0 flex-1 text-left enabled:cursor-pointer space-y-1"
                         >
-                          <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] font-mono tabular-nums shrink-0">
-                            {formatMs(startMs)}
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded border border-[var(--stroke)] text-[var(--text-dim)] text-[10px] shrink-0">
+                              {segKind === 'chapter' ? '章节' : '片段'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] font-mono tabular-nums shrink-0">
+                              {rangeText}
+                            </span>
+                            {segVersionLabel ? (
+                              <span
+                                title={segVersionLabel}
+                                className="px-1.5 py-0.5 rounded border border-[var(--stroke)] text-[var(--text-dim)] text-[10px] truncate max-w-[12rem] shrink-0"
+                              >
+                                {segVersionLabel}
+                              </span>
+                            ) : null}
+                            {segUnconfirmed ? (
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--gold)] text-[10px] shrink-0">
+                                版本未确认 · 选片源
+                              </span>
+                            ) : null}
+                            {isChecking ? (
+                              <span className="text-[11px] text-[var(--text-dim)] shrink-0">校验中…</span>
+                            ) : null}
                           </span>
-                          <span className="font-semibold text-white truncate">
-                            {String(seg.number || seg.canonical_key || '')} · {String(seg.label || seg.title || '')}
-                          </span>
-                          {segUnconfirmed ? (
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--gold)] text-[10px] shrink-0">
-                              版本未确认 · 选片源
+                          {segHeadline || segWorkText ? (
+                            <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                              {segHeadline ? (
+                                <span className="font-semibold text-white truncate max-w-full" title={segHeadline}>
+                                  {segHeadline}
+                                </span>
+                              ) : null}
+                              {segWorkText ? (
+                                <span
+                                  className={
+                                    segHeadline
+                                      ? 'text-[11px] text-[var(--text-dim)] truncate max-w-full'
+                                      : 'font-semibold text-white truncate max-w-full'
+                                  }
+                                  title={segWorkText}
+                                >
+                                  {segWorkText}
+                                </span>
+                              ) : null}
                             </span>
                           ) : null}
                         </button>
                         {entryId > 0 ? (
                           <button
                             type="button"
-                            title="移出片段"
-                            onClick={async () => {
-                              await deleteMomentPlaylistItem(openMomentId, entryId);
-                              pushToast('已移出该片段', 'info');
-                              await moments.refetch();
-                            }}
-                            className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                            title={segKind === 'chapter' ? '移出章节' : '移出片段'}
+                            disabled={isRemoving || isDeletingActivePlaylist}
+                            aria-busy={isRemoving}
+                            onClick={() => void handleRemoveSeg()}
+                            className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] enabled:cursor-pointer shrink-0"
                           >
                             <Trash2 className="size-3.5" />
                           </button>

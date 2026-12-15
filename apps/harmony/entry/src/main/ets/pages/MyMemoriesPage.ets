@@ -10,6 +10,9 @@ interface MemoryMoment {
   id: number;
   source_id: number;
   ms: number;
+  end_ms: number;
+  playlist_id: number;
+  quick_save: boolean;
   record_key: string;
   body: string;
   at: string;
@@ -68,7 +71,19 @@ function formatDate(at: string): string {
   return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`;
 }
 function momentKey(m: MemoryMoment): string {
-  return `${m.kind}:${m.record_key}:${m.source_id}:${m.ms}:${m.id}`;
+  return `${m.kind}:${m.record_key}:${m.source_id}:${m.ms}:${m.end_ms}:${m.id}`;
+}
+function momentKindText(kind: string): string {
+  if (kind === 'pick') { return '截帧'; }
+  if (kind === 'chapter') { return '章节'; }
+  if (kind === 'segment') { return '片段'; }
+  return '批注';
+}
+function momentTimeText(m: MemoryMoment): string {
+  if ((m.kind === 'chapter' || m.kind === 'segment') && m.end_ms > m.ms) {
+    return `${formatMs(m.ms)} - ${formatMs(m.end_ms)}`;
+  }
+  return formatMs(m.ms);
 }
 function normalizeStatus(raw: string): string {
   if (raw === 'matched' || raw === 'offline' || raw === 'changed' || raw === 'unknown') { return raw; }
@@ -129,16 +144,24 @@ function parseWork(raw: Object | undefined | null): WorkMemory | undefined {
       const m: Record<string, Object> = src[i] as Record<string, Object>;
       if (m === undefined || m === null) { continue; }
       const rawKind: string = asStr(m['kind']);
-      // Picks use (source_id, ms) and record id zero. Annotations have their own id.
+      // Picks use (source_id, ms) and record id zero. Annotations, chapters, and segments have positive id.
+      const isRangeKind: boolean = rawKind === 'chapter' || rawKind === 'segment';
       const validKind: boolean = (rawKind === 'pick' && m['id'] === 0) ||
-        (rawKind === 'annotation' && Number.isSafeInteger(m['id']) && asInt(m['id']) > 0);
+        ((rawKind === 'annotation' || isRangeKind) && Number.isSafeInteger(m['id']) && asInt(m['id']) > 0);
       const validTarget: boolean = Number.isSafeInteger(m['ms']) && asInt(m['ms']) >= 0 &&
         Number.isSafeInteger(m['source_id']) && asInt(m['source_id']) > 0;
+      const safeMs: number = Math.max(0, asInt(m['ms']));
+      const rawEndMs: number = Number.isSafeInteger(m['end_ms']) ? asInt(m['end_ms']) : 0;
+      const safeEndMs: number = isRangeKind && rawEndMs > safeMs ? rawEndMs : 0;
+      const rawPlaylistId: number = Number.isSafeInteger(m['playlist_id']) ? asInt(m['playlist_id']) : 0;
       moments.push({
         kind: validKind ? rawKind : 'annotation',
         id: asInt(m['id']),
         source_id: asInt(m['source_id']),
-        ms: Math.max(0, asInt(m['ms'])),
+        ms: safeMs,
+        end_ms: safeEndMs,
+        playlist_id: rawPlaylistId > 0 ? rawPlaylistId : 0,
+        quick_save: m['quick_save'] === true,
         record_key: asStr(m['record_key']),
         body: asStr(m['body']),
         at: asStr(m['at']),
@@ -396,7 +419,9 @@ struct MyMemoriesPage {
   private async playMoment(itemId: number, m: MemoryMoment): Promise<void> {
     if (!this.hasSession() || this.playingKey.length > 0 || m.status !== 'matched') { return; }
     if (itemId <= 0 || m.source_id <= 0 || m.id < 0 || m.ms < 0) { return; }
-    if (m.kind !== 'pick' && m.kind !== 'annotation') { return; }
+    const isPick: boolean = m.kind === 'pick' && m.id === 0;
+    const isRecord: boolean = (m.kind === 'annotation' || m.kind === 'chapter' || m.kind === 'segment') && m.id > 0;
+    if (!isPick && !isRecord) { return; }
     const e: number = this.epoch; const s: AccountSession = this.boundSession; const seq: number = ++this.playSeq;
     this.playingKey = `${itemId}:${momentKey(m)}`; this.playNotice = ''; this.renderTick++;
     try {
@@ -417,8 +442,14 @@ struct MyMemoriesPage {
       }
     } catch (err) {
       if (!this.reqAlive(e, s) || seq !== this.playSeq || this.expandedItemId !== itemId) { return; }
-      if (err instanceof HttpError && (err.code === 401 || err.code === 403)) {
-        this.playNotice = err.code === 401 ? '登录状态已失效，请重新登录后再试。' : '当前账号无权打开该片段。';
+      if (err instanceof HttpError && (err.code === 401 || err.code === 403 || err.code === 409)) {
+        if (err.code === 401) {
+          this.playNotice = '登录状态已失效，请重新登录后再试。';
+        } else if (err.code === 403) {
+          this.playNotice = '当前账号无权打开该片段。';
+        } else {
+          this.playNotice = '片源版本已变动，请刷新并核对后再试。';
+        }
       } else {
         this.playNotice = playReasonText('');
       }
@@ -449,9 +480,10 @@ struct MyMemoriesPage {
   private firstMomentPreview(w: WorkMemory): string {
     if (w.moments.length === 0) { return ''; }
     const m: MemoryMoment = w.moments[0];
-    const kind: string = m.kind === 'pick' ? '截帧' : '批注';
+    const kind: string = momentKindText(m.kind);
+    const time: string = momentTimeText(m);
     const tail: string = w.match.length === 0 && m.body.length > 0 ? m.body : m.label;
-    return tail.length > 0 ? `${kind} ${formatMs(m.ms)} · ${tail}` : `${kind} ${formatMs(m.ms)}`;
+    return tail.length > 0 ? `${kind} ${time} · ${tail}` : `${kind} ${time}`;
   }
 
   @Builder
@@ -481,24 +513,44 @@ struct MyMemoriesPage {
   MomentItem(itemId: number, m: MemoryMoment) {
     Column({ space: 5 }) {
       Row({ space: 6 }) {
-        Text(m.kind === 'pick' ? '截帧' : '批注').fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
-        Text(formatMs(m.ms)).fontSize(11.5).fontWeight(FontWeight.Bold).fontColor(Theme.ACCENT_INK).fontFeature('"tnum" 1')
-        if (formatDate(m.at).length > 0) { Text(formatDate(m.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT) }
-        if (m.label.length > 0) {
-          Text(m.label).fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        } else { Blank() }
+        Text(momentKindText(m.kind))
+          .fontSize(10.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(m.kind === 'chapter' || m.kind === 'segment' ? Theme.ACCENT_INK : Theme.TEXT)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor(m.kind === 'chapter' || m.kind === 'segment' ? Theme.accentAlpha(0.16) : Theme.CARD_HI)
+          .border({ width: 0.5, color: m.kind === 'chapter' || m.kind === 'segment' ? Theme.inkAlpha(0.36) : Theme.STROKE })
+          .borderRadius(Theme.R_PILL)
+        Text(momentTimeText(m))
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Theme.ACCENT_INK)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
         if (m.status === 'matched') {
           Text(this.playingKey === `${itemId}:${momentKey(m)}` ? '定位中…' : '回到这一幕')
             .fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.ON_ACCENT)
+            .maxLines(1)
             .padding({ left: 10, right: 10, top: 4, bottom: 4 }).borderRadius(Theme.R_PILL)
             .linearGradient(Theme.ctaGradient()).opacity(this.playingKey.length > 0 ? 0.55 : 1)
             .onClick(() => { this.playMoment(itemId, m); })
         } else {
           Text(statusBadgeText(m.status)).fontSize(10.5).fontColor(Theme.TEXT_FAINT)
+            .maxLines(1)
             .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 }).backgroundColor(Theme.CARD)
             .border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
         }
       }.width('100%').alignItems(VerticalAlign.Center)
+      if (m.label.length > 0 || formatDate(m.at).length > 0) {
+        Row({ space: 6 }) {
+          if (m.label.length > 0) {
+            Text(m.label).fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          } else { Blank() }
+          if (formatDate(m.at).length > 0) { Text(formatDate(m.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT) }
+        }.width('100%').alignItems(VerticalAlign.Center)
+      }
       if (m.body.length > 0) { Text(m.body).fontSize(12).fontColor(Theme.TEXT).lineHeight(17) }
       if (m.status !== 'matched') { Text(playReasonText(m.status)).fontSize(11).fontColor(Theme.TEXT_FAINT).lineHeight(16) }
     }.width('100%').padding(10).backgroundColor(Theme.alphaOf(Theme.BG, 0.45))

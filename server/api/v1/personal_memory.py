@@ -40,8 +40,15 @@ class SearchMemories(BaseModel):
     offset: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
+class SaveBookmark(BaseModel):
+    kind: Literal["chapter", "segment"]
+    source_id: Id
+    start_ms: int = Field(strict=True, ge=0, le=2**53 - 1)
+    end_ms: int = Field(strict=True, gt=0, le=2**53 - 1)
+
+
 class RepeatMoment(BaseModel):
-    kind: Literal["pick", "annotation"]
+    kind: Literal["pick", "annotation", "chapter", "segment"]
     id: int = Field(strict=True, ge=0, le=2**53 - 1)
     source_id: Id
     ms: int = Field(strict=True, ge=0, le=2**53 - 1)
@@ -148,6 +155,20 @@ def build_personal_memory_router():
         if personal_memory.verify_edition(ctx.db, item_id, body.source_id, body.ms, "", body.revision):
             return {"ok": True}
         return {"ok": False}
+
+    @router.post("/{item_id}/bookmarks")
+    def save_range(item_id: ItemId, body: SaveBookmark, user: AuthPrincipal = Depends(_private_view),
+                   ctx: AppContext = Depends(get_ctx)):
+        assert_source_allowed(ctx, user, body.source_id)
+        try:
+            return personal_memory.save_bookmark(
+                ctx, user.user_id, resolve_allowed_library_keys(ctx, user), item_id,
+                sid=body.source_id, kind=body.kind, start_ms=body.start_ms, end_ms=body.end_ms,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @router.post("/{item_id}/play")
     def play(item_id: ItemId, body: RepeatMoment, user: AuthPrincipal = Depends(_private_view),

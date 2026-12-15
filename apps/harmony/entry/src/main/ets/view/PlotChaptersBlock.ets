@@ -16,10 +16,13 @@ import {
 @Component
 export struct PlotChaptersBlock {
   @Prop @Watch('onMidChanged') metaId: number = 0;
+  @Prop @Watch('onMidChanged') reloadTick: number = 0;
   @Prop accentColor: string = Theme.ACCENT;
   @Prop glowColor: string = Theme.ACCENT_INK;
   @Prop showStoryEntry: boolean = false;
+  @Prop savingChapterIdx: number = -1;
   onJump: (sec: number) => void = (sec: number) => {};
+  onBookmark: (ch: MediaChapter) => void = (ch: MediaChapter) => {};
   onOpenStory: () => void = () => {};
   onReady: (hasChapters: boolean) => void = (hasChapters: boolean) => {};
   onHScrollTouch: () => void = () => {};
@@ -214,65 +217,84 @@ export struct PlotChaptersBlock {
           Row({ space: 10 }) {
             ForEach(this.visibleChapters(), (ch: MediaChapter) => {
               Column({ space: 5 }) {
-                Stack({ alignContent: Alignment.BottomStart }) {
-                  if (ch.thumb.length > 0) {
-                    Image(Store.I.img(ch.thumb))
-                      .width(146)
-                      .height(82)
-                      .objectFit(ImageFit.Cover)
-                      .borderRadius(10)
-                      .backgroundColor(Theme.BG_RAISED)
-                  } else {
-                    Column()
-                      .width(146)
-                      .height(82)
-                      .borderRadius(10)
-                      .backgroundColor(Theme.BG_RAISED)
-                  }
-                  Row({ space: 4 }) {
-                    Text(formatMs(ch.start_ms))
-                      .fontSize(9.5)
-                      .fontColor('#F5FFFFFF')
-                      .fontFeature('"tnum" 1')
-                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                      .backgroundColor('#99000000')
-                      .borderRadius(6)
-                    if (ch.kind === 'plot') {
-                      Text('剧情')
-                        .fontSize(9)
-                        .fontColor(this.glowColor)
-                        .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-                        .backgroundColor('#B30B0B0F')
-                        .borderRadius(6)
+                Column({ space: 5 }) {
+                  Stack({ alignContent: Alignment.BottomStart }) {
+                    if (ch.thumb.length > 0) {
+                      Image(Store.I.img(ch.thumb))
+                        .width(146)
+                        .height(82)
+                        .objectFit(ImageFit.Cover)
+                        .borderRadius(10)
+                        .backgroundColor(Theme.BG_RAISED)
+                    } else {
+                      Column()
+                        .width(146)
+                        .height(82)
+                        .borderRadius(10)
+                        .backgroundColor(Theme.BG_RAISED)
                     }
+                    Row({ space: 4 }) {
+                      Text(formatMs(ch.start_ms))
+                        .fontSize(9.5)
+                        .fontColor(Theme.TEXT)
+                        .fontFeature('"tnum" 1')
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .backgroundColor(Theme.alphaOf(Theme.BG, 0.60))
+                        .borderRadius(6)
+                      if (ch.kind === 'plot') {
+                        Text('剧情')
+                          .fontSize(9)
+                          .fontColor(this.glowColor)
+                          .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+                          .backgroundColor(Theme.alphaOf(Theme.BG, 0.70))
+                          .borderRadius(6)
+                      }
+                    }
+                    .margin({ left: 6, bottom: 6 })
                   }
-                  .margin({ left: 6, bottom: 6 })
-                }
-                .width(146)
-                .height(82)
-
-                Text(ch.title)
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Theme.TEXT)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width(146)
-                if (ch.quote_text.length > 0) {
-                  Text(`“${ch.quote_text}”`)
-                    .fontSize(10)
-                    .fontColor(Theme.TEXT_FAINT)
+                  .height(82)
+
+                  Text(ch.title)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.TEXT)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width(146)
+                  if (ch.quote_text.length > 0) {
+                    Text(`“${ch.quote_text}”`)
+                      .fontSize(10)
+                      .fontColor(Theme.TEXT_FAINT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width(146)
+                  }
                 }
+                .width(146)
+                .alignItems(HorizontalAlign.Start)
+                .onClick(() => {
+                  this.onJump(ch.start_ms / 1000);
+                })
+
+                Text(this.savingChapterIdx === ch.idx ? '收藏中…' : '收藏本章')
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.glowColor)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .backgroundColor(Theme.alphaOf(this.accentColor, 0.16))
+                  .border({ width: 0.6, color: Theme.alphaOf(this.glowColor, 0.36) })
+                  .borderRadius(9)
+                  .opacity(this.savingChapterIdx >= 0 && this.savingChapterIdx !== ch.idx ? 0.55 : 1)
+                  .onClick(() => {
+                    this.onBookmark(ch);
+                  })
               }
               .width(146)
               .alignItems(HorizontalAlign.Start)
-              .onClick(() => {
-                this.onJump(ch.start_ms / 1000);
-              })
-            }, (ch: MediaChapter) => `ch-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}`)
+            }, (ch: MediaChapter) => `ch-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}-${this.savingChapterIdx === ch.idx ? 2 : (this.savingChapterIdx >= 0 ? 1 : 0)}`)
           }
         }
         .scrollable(ScrollDirection.Horizontal)
@@ -287,41 +309,62 @@ export struct PlotChaptersBlock {
         // 完整文字时间轴默认展开（无需手动点击展开/收起）
         Column({ space: 8 }) {
           ForEach(this.data.chapters, (ch: MediaChapter) => {
-            Row({ space: 10 }) {
-              Text(formatMs(ch.start_ms))
-                .fontSize(11)
-                .fontColor(ch.kind === 'plot' ? this.glowColor : Theme.TEXT_FAINT)
-                .fontFeature('"tnum" 1')
-                .width(44)
-              Column({ space: 3 }) {
-                Row({ space: 6 }) {
-                  Text(ch.title)
-                    .fontSize(12.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Theme.TEXT)
-                    .maxLines(1)
+            Row({ space: 8 }) {
+              Row({ space: 10 }) {
+                Text(formatMs(ch.start_ms))
+                  .fontSize(11)
+                  .fontColor(ch.kind === 'plot' ? this.glowColor : Theme.TEXT_FAINT)
+                  .fontFeature('"tnum" 1')
+                  .width(44)
+                Column({ space: 3 }) {
+                  Row({ space: 6 }) {
+                    Text(ch.title)
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.TEXT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  if (ch.detail.length > 0 && (!ch.spoiler || this.revealSpoiler)) {
+                    Text(ch.detail)
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_DIM)
+                      .lineHeight(16)
+                  }
                 }
-                if (ch.detail.length > 0 && (!ch.spoiler || this.revealSpoiler)) {
-                  Text(ch.detail)
-                    .fontSize(11)
-                    .fontColor(Theme.TEXT_DIM)
-                    .lineHeight(16)
-                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.play_fill'))
+                  .fontSize(11)
+                  .fontColor([this.accentColor])
               }
-              .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.play_fill'))
-                .fontSize(11)
-                .fontColor([this.accentColor])
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                this.onJump(ch.start_ms / 1000);
+              })
+
+              Text(this.savingChapterIdx === ch.idx ? '收藏中…' : '收藏本章')
+                .fontSize(10.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.glowColor)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                .backgroundColor(Theme.alphaOf(this.accentColor, 0.16))
+                .border({ width: 0.6, color: Theme.alphaOf(this.glowColor, 0.36) })
+                .borderRadius(9)
+                .opacity(this.savingChapterIdx >= 0 && this.savingChapterIdx !== ch.idx ? 0.55 : 1)
+                .onClick(() => {
+                  this.onBookmark(ch);
+                })
             }
             .width('100%')
             .padding({ left: 10, right: 10, top: 8, bottom: 8 })
             .backgroundColor(Theme.BG_RAISED)
             .borderRadius(10)
-            .onClick(() => {
-              this.onJump(ch.start_ms / 1000);
-            })
-          }, (ch: MediaChapter) => `tl-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}`)
+            .alignItems(VerticalAlign.Center)
+          }, (ch: MediaChapter) => `tl-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}-${this.savingChapterIdx === ch.idx ? 2 : (this.savingChapterIdx >= 0 ? 1 : 0)}`)
         }
         .width('100%')
         .margin({ top: 4 })

@@ -723,3 +723,31 @@
 05R4-C 已在 NAS 切换并留存。演员动态肖像后台分批执行，预热管理可单独控制五项。新旧版双向启动通过，安卓与鸿蒙包未真机安装。接续 07.05 章节与片段回看，再做分集、STRM、本地保存及发现。
 
 按用户修订，由本用户高额度 Neon 兼前端实现和独立体验巡检，两个用途分开发起。已收 portrait-web2、actor-harmony、actor-flutter、warm-admin、warm-harmony、warm-flutter。初稿回执过滤后不作为交付依据。Codex 接纳分开手动与自动，补齐切身份、跨页、断网和乱序响应的行为并复验。桌面应用更新期间中断的 vision-review 没有收到回执，不作同意。memory-ux01 提议保留快捷键并明确存片段、按版本收藏，纳入 F。strm-ux01 指出定位时的老进度误导，D 核对目标反馈、恢复与中断，保留原手动路线和进度策略。
+
+### 05R4-F · 版本与收藏控制实测
+
+前端已交回网页共享层、详情页、播放器、片段精选和 Flutter 候选。单独追加现有移动端测试，核对单版本原秒、手选多版本、慢响应、离开与账户变化、字幕重拆后的找回、重复与错误反馈，不改播放器内核。现有合成双剪辑按显示顺序与源标识交叉验证，已有回看入口保留，旧版未绑定记录不得默认选一。
+
+- `apps/mobile/test/chapter_target_test.dart`、`apps/mobile/test/my_memories_test.dart`、`apps/mobile/test/saved_range_test.dart`。
+
+### 05R4-D · 08.01 08.04 分段和不同剪辑在浏览与回看时的区分
+
+接前端隔离候选。当前用户高额度 Neon 顺次处理 parts-web、parts-flutter、parts-harmony。按服务端过滤后附加的段号及名称正常展示，保留原文件、清单、播放和续看。暂不加自动连播。P08 实测后复核。Codex 负责服务端、回归及整合。F 独立留存前不将 D 合入。F 手持端清单验证沿用现有用例并预留专用回归文件。
+
+- `apps/web/src/types/amane.ts`、`apps/web/src/pages/DetailPage.tsx`、`apps/web/src/pages/PlayerPage.tsx`。
+- `apps/mobile/lib/core/models.dart`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/player_page.dart`、`apps/mobile/lib/widgets/saved_range.dart`。
+- `apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/common/Safe.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/view/PlayerView.ets`。
+- F `apps/mobile/test/saved_playlists_test.dart`。
+
+### 05R4-D · A01/S01 与 P08 补证
+
+沿原入口选文件夹。便携环境模拟挂载目录，手填含 CloudDrive2 的测试盘符路径被传成物理盘，系统在后台首扫。测试中 STRM 已识别，未触网。检查自动判断、低频与仅含本地占位文件选项及实际回执，留住全局停扫、只读和原有迁入行为。P08 直链在外部限流时一次即停，恢复时须分别显示正在定位的时刻和确实播放过的时刻。手持端未发现同类管理片源新增入口，不扩张管理员权限。Neon 接续 sources-ux01 及隔离实现。
+
+- `apps/web/src/components/admin/CategorySourceConfigPanel.tsx`、`apps/web/src/components/admin/MigrationWizardPanel.tsx`、`apps/web/src/api/averaV1.ts`。
+- `server/api/v1/router.py`、`tests/test_source_parts.py`、`tests/test_source_location.py`。
+
+### 05R4-F · 2026-12-16 03:10:55 · 按原版收藏章节与片段、回看及找回
+
+05R4-F 个人片段与章节已在 NAS 启用并留存。已有跨端包，真机实测未做。接续 08.01、08.04 分段和占位文件，再处理本地保存与发现。
+
+Neon 已交回 memory-detail、memory-player、memory-mine、memory-flutter、memory-harmony、memory-playlists。采纳按版记录及就近选择，Codex 接入校验，补齐错误回执、断网、重复与窄屏验证。实测新入库的版本会暂时无时长，后续分段批次不能因缺少时长藏掉仍在线的文件。

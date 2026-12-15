@@ -16,6 +16,7 @@ import '../core/playback_progress.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/saved_range.dart';
 
 /// Hard Bone #1: Native `media_kit(libmpv)` Fullscreen Player (1:1 from amane-hap PlayerPage/PlayerChrome).
 ///
@@ -113,6 +114,11 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   int? _undoTargetMs;
   Timer? _undoCapsuleTimer;
   DateTime _lastSkipAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Segment & chapter bookmarking state
+  int? _segmentStartMs;
+  bool _bookmarkSaving = false;
+  int _bookmarkSeq = 0;
 
   // External subtitles discovered from server
   List<Map<String, dynamic>> _serverSubs = const [];
@@ -299,6 +305,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
 
   void _onSessionInvalidated() {
     _opGeneration++;
+    _bookmarkSeq++;
+    _segmentStartMs = null;
+    _bookmarkSaving = false;
     _stopAndroidVoProbeLoop();
     _saveProgressTimer?.cancel();
     _screenWatchTimer?.cancel();
@@ -329,6 +338,14 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   @override
   void didUpdateWidget(covariant AveraPlayerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.streamUrl != oldWidget.streamUrl ||
+        widget.fileKey != oldWidget.fileKey ||
+        widget.canonicalKey != oldWidget.canonicalKey ||
+        widget.itemId != oldWidget.itemId) {
+      _bookmarkSeq++;
+      _segmentStartMs = null;
+      _bookmarkSaving = false;
+    }
     final changedMedia = widget.streamUrl != oldWidget.streamUrl ||
         widget.fileKey != oldWidget.fileKey ||
         widget.canonicalKey != oldWidget.canonicalKey;
@@ -902,6 +919,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _exitFinalized = true;
     _exiting = true;
     _opGeneration++;
+    _bookmarkSeq++;
+    _segmentStartMs = null;
+    _bookmarkSaving = false;
     _stopAndroidVoProbeLoop();
     _hideControlsTimer?.cancel();
     _saveProgressTimer?.cancel();
@@ -996,6 +1016,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _exiting = true;
     _exitFinalized = true;
     _opGeneration++;
+    _bookmarkSeq++;
+    _segmentStartMs = null;
+    _bookmarkSaving = false;
     _stopAndroidVoProbeLoop();
     _hideControlsTimer?.cancel();
     _saveProgressTimer?.cancel();
@@ -1039,10 +1062,131 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     }
   }
 
-  void _flashHud(String text) {
+  int? get _confirmedItemId =>
+      (widget.itemId != null && widget.itemId! > 0) ? widget.itemId : null;
+
+  int? get _confirmedSourceId => parseSavedRangeSourceId(widget.fileKey);
+
+  bool get _canConfirmCurrentVersion =>
+      _confirmedItemId != null && _confirmedSourceId != null;
+
+  String get _confirmedVersionLabel {
+    final name = widget.fileName.trim();
+    if (name.isNotEmpty) return name;
+    return widget.fileKey.trim();
+  }
+
+  int _currentBookmarkMs() {
+    final raw = _scrubSec != null
+        ? (_scrubSec! * 1000).round()
+        : _effectivePosition.inMilliseconds;
+    final dur = _duration.inMilliseconds;
+    if (raw < 0) return 0;
+    if (dur > 0 && raw > dur) return dur;
+    return raw;
+  }
+
+  bool _isBookmarkAlive(
+    int seq,
+    int itemId,
+    String fileKey,
+    String canonicalKey,
+  ) {
+    if (!mounted || _disposed || _exiting || _handedOffToFloat) return false;
+    if (seq != _bookmarkSeq) return false;
+    if (!_isBoundSessionValid()) return false;
+    final app = _boundApp;
+    if (app == null || !app.isLoggedIn) return false;
+    if (widget.itemId != itemId ||
+        widget.fileKey != fileKey ||
+        widget.canonicalKey != canonicalKey) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _onTapBookmarkSegment({bool openCustomDirectly = false}) async {
+    _armHideControls();
+    final app = _boundApp ?? AveraAppScope.of(context);
+    if (!app.isLoggedIn || !_isBoundSessionValid()) {
+      _flashHud('登录状态已失效，请重新登录后再试');
+      return;
+    }
+    final itemId = _confirmedItemId;
+    final sourceId = _confirmedSourceId;
+    if (itemId == null || sourceId == null) {
+      _flashHud(
+        '当前播放版本未确认，无法收藏片段',
+        duration: const Duration(milliseconds: 2400),
+      );
+      return;
+    }
+    if (_bookmarkSaving) return;
+
+    final curMs = _currentBookmarkMs();
+    if (_segmentStartMs == null && !openCustomDirectly) {
+      setState(() => _segmentStartMs = curMs);
+      _flashHud('已设起点 ${formatSavedClockMs(curMs)}，再点定终点');
+      return;
+    }
+
+    final startMs = _segmentStartMs ?? curMs;
+    final endMs = curMs;
+    final seq = ++_bookmarkSeq;
+    final fileKey = widget.fileKey;
+    final canonicalKey = widget.canonicalKey;
+
+    final saved = await showSegmentBookmarkSheet(
+      context: context,
+      initialStartMs: startMs,
+      initialEndMs: endMs,
+      durationMs: _duration.inMilliseconds,
+      versionLabel: _confirmedVersionLabel,
+      readCurrentMs: _currentBookmarkMs,
+      isAlive: () => _isBookmarkAlive(seq, itemId, fileKey, canonicalKey),
+      onSubmit: (sMs, eMs) async {
+        if (_bookmarkSaving) return const SavedRangeOutcome.cancelled();
+        setState(() => _bookmarkSaving = true);
+        try {
+          return await saveRangeBookmark(
+            api: app.api,
+            itemId: itemId,
+            kind: 'segment',
+            sourceId: sourceId,
+            startMs: sMs,
+            endMs: eMs,
+            isAlive: () => _isBookmarkAlive(seq, itemId, fileKey, canonicalKey),
+          );
+        } finally {
+          if (mounted && seq == _bookmarkSeq) {
+            setState(() => _bookmarkSaving = false);
+          }
+        }
+      },
+    );
+
+    if (!mounted || !_isBookmarkAlive(seq, itemId, fileKey, canonicalKey)) {
+      return;
+    }
+    if (saved != null) {
+      _didMutateServer = true;
+      setState(() => _segmentStartMs = null);
+      _flashHud(
+        saved.confirmationMessage,
+        duration: const Duration(milliseconds: 3000),
+      );
+    } else if (_segmentStartMs != null) {
+      setState(() => _segmentStartMs = null);
+    }
+  }
+
+  void _flashHud(
+    String text, {
+    Duration duration = const Duration(milliseconds: 1600),
+  }) {
     if (!mounted) return;
     setState(() => _hudText = text);
-    Timer(const Duration(milliseconds: 1600), () {
+    Timer(duration, () {
       if (mounted && _hudText == text) setState(() => _hudText = '');
     });
   }
@@ -1519,6 +1663,46 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (_segmentStartMs != null) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '片段起点 ${formatSavedClockMs(_segmentStartMs!)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: pal.ink,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      GlassCapsule(
+                        label: '自定义',
+                        fontSize: 10.5,
+                        padH: 8,
+                        padV: 3,
+                        onTap: () => _onTapBookmarkSegment(openCustomDirectly: true),
+                      ),
+                      const SizedBox(width: 6),
+                      GlassCapsule(
+                        label: '取消',
+                        dim: true,
+                        fontSize: 10.5,
+                        padH: 8,
+                        padV: 3,
+                        onTap: () {
+                          setState(() => _segmentStartMs = null);
+                          _flashHud('已取消片段收藏');
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 // Color-coded chapter progress track + interactive scrub
                 LayoutBuilder(
                   builder: (ctx, box) {
@@ -1584,31 +1768,58 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                         fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
-                    const Spacer(),
-                    if (widget.chapters.isNotEmpty) ...[
-                      GlassCapsule(
-                        label: '章节 (${widget.chapters.length})',
-                        fontSize: 11,
-                        padH: 9,
-                        padV: 4,
-                        onTap: _openChapterDrawer,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              GlassCapsule(
+                                label: _segmentStartMs == null ? '收藏片段' : '定终点',
+                                icon: _segmentStartMs == null
+                                    ? Icons.bookmark_add_outlined
+                                    : Icons.flag_outlined,
+                                active: _segmentStartMs != null,
+                                dim: !_canConfirmCurrentVersion &&
+                                    _segmentStartMs == null,
+                                fontSize: 11,
+                                padH: 9,
+                                padV: 4,
+                                onTap: () => _onTapBookmarkSegment(),
+                              ),
+                              const SizedBox(width: 6),
+                              if (widget.chapters.isNotEmpty) ...[
+                                GlassCapsule(
+                                  label: '章节 (${widget.chapters.length})',
+                                  fontSize: 11,
+                                  padH: 9,
+                                  padV: 4,
+                                  onTap: _openChapterDrawer,
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                              GlassCapsule(
+                                label: '字幕',
+                                fontSize: 11,
+                                padH: 9,
+                                padV: 4,
+                                onTap: _openSubtitlePanel,
+                              ),
+                              const SizedBox(width: 6),
+                              GlassCapsule(
+                                label: '${_speed}x',
+                                fontSize: 11,
+                                padH: 9,
+                                padV: 4,
+                                onTap: _openSpeedAspectMenu,
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
-                      const SizedBox(width: 6),
-                    ],
-                    GlassCapsule(
-                      label: '字幕',
-                      fontSize: 11,
-                      padH: 9,
-                      padV: 4,
-                      onTap: _openSubtitlePanel,
-                    ),
-                    const SizedBox(width: 6),
-                    GlassCapsule(
-                      label: '${_speed}x',
-                      fontSize: 11,
-                      padH: 9,
-                      padV: 4,
-                      onTap: _openSpeedAspectMenu,
                     ),
                   ],
                 ),
@@ -1624,87 +1835,323 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
+      isScrollControlled: true,
       builder: (ctx) {
-        final pal = AveraThemeScope.paletteOf(ctx);
-        return Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: pal.bgRaised,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const Text(
-                    '剧情与章节时间轴',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
-                  ),
-                  const Spacer(),
-                  GlassCapsule(
-                    label: _plotOnly ? '只看剧情: 已开启' : '开启只看剧情',
-                    active: _plotOnly,
-                    fontSize: 11.5,
-                    onTap: () {
-                      setState(() => _plotOnly = !_plotOnly);
-                      Navigator.of(ctx).pop();
-                    },
-                  ),
-                ],
+        String savingKey = '';
+        String drawerNotice = '';
+        bool drawerNoticeIsError = false;
+        return StatefulBuilder(
+          builder: (ctx, setModal) {
+            final pal = AveraThemeScope.paletteOf(ctx);
+
+            Future<void> saveChapter(PlotChapter ch) async {
+              final app = _boundApp ?? AveraAppScope.of(context);
+              if (!app.isLoggedIn || !_isBoundSessionValid()) {
+                setModal(() {
+                  drawerNotice = '登录状态已失效，请重新登录后再试。';
+                  drawerNoticeIsError = true;
+                });
+                return;
+              }
+              final itemId = _confirmedItemId;
+              final sourceId = _confirmedSourceId;
+              if (itemId == null || sourceId == null) {
+                setModal(() {
+                  drawerNotice = '当前播放版本未确认，无法收藏本章。';
+                  drawerNoticeIsError = true;
+                });
+                return;
+              }
+              if (ch.startMs < 0 || ch.endMs <= ch.startMs) {
+                setModal(() {
+                  drawerNotice = '该章节起止时间不完整，请刷新后核对。';
+                  drawerNoticeIsError = true;
+                });
+                return;
+              }
+              if (savingKey.isNotEmpty || _bookmarkSaving) return;
+
+              final key = '${ch.idx}:${ch.startMs}:${ch.endMs}';
+              final seq = ++_bookmarkSeq;
+              final fileKey = widget.fileKey;
+              final canonicalKey = widget.canonicalKey;
+              _bookmarkSaving = true;
+              setModal(() {
+                savingKey = key;
+                drawerNotice = '';
+                drawerNoticeIsError = false;
+              });
+              try {
+                final outcome = await saveRangeBookmark(
+                  api: app.api,
+                  itemId: itemId,
+                  kind: 'chapter',
+                  sourceId: sourceId,
+                  startMs: ch.startMs,
+                  endMs: ch.endMs,
+                  isAlive: () =>
+                      _isBookmarkAlive(seq, itemId, fileKey, canonicalKey),
+                );
+                if (!mounted ||
+                    !_isBookmarkAlive(seq, itemId, fileKey, canonicalKey)) {
+                  return;
+                }
+                if (outcome.isOk) {
+                  _didMutateServer = true;
+                  final msg = outcome.result!.confirmationMessage;
+                  _flashHud(msg, duration: const Duration(milliseconds: 3000));
+                  if (ctx.mounted) {
+                    setModal(() {
+                      drawerNotice = msg;
+                      drawerNoticeIsError = false;
+                    });
+                  }
+                } else if (!outcome.cancelled && ctx.mounted) {
+                  setModal(() {
+                    drawerNotice = outcome.errorMessage;
+                    drawerNoticeIsError = true;
+                  });
+                }
+              } finally {
+                if (seq == _bookmarkSeq) {
+                  _bookmarkSaving = false;
+                }
+                if (ctx.mounted) {
+                  setModal(() => savingKey = '');
+                }
+              }
+            }
+
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
               ),
-              const SizedBox(height: 10),
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: widget.chapters.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 6),
-                  itemBuilder: (_, i) {
-                    final ch = widget.chapters[i];
-                    return ListTile(
-                      dense: true,
-                      tileColor: pal.card,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      leading: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: (ch.isPlot ? AveraTokens.gold : pal.accent).withValues(alpha: 0.2),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          ch.isPlot ? '剧情' : '正片',
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: ch.isPlot ? AveraTokens.gold : pal.ink,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: pal.bgRaised,
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(18)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            '剧情与章节时间轴',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: AveraTokens.textPrimary,
+                            ),
                           ),
                         ),
+                        const SizedBox(width: 8),
+                        GlassCapsule(
+                          label: _plotOnly ? '只看剧情: 已开启' : '开启只看剧情',
+                          active: _plotOnly,
+                          fontSize: 11.5,
+                          onTap: () {
+                            setState(() => _plotOnly = !_plotOnly);
+                            Navigator.of(ctx).pop();
+                          },
+                        ),
+                      ],
+                    ),
+                    if (_canConfirmCurrentVersion) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '当前版本：$_confirmedVersionLabel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: AveraTokens.textDim,
+                        ),
                       ),
-                      title: Text(
-                        ch.title.isNotEmpty ? ch.title : '第 ${ch.idx} 幕',
-                        style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                    ],
+                    if (drawerNotice.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: pal.card,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: (drawerNoticeIsError
+                                    ? AveraTokens.danger
+                                    : pal.ink)
+                                .withValues(alpha: 0.5),
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                drawerNotice,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  height: 1.4,
+                                  color: drawerNoticeIsError
+                                      ? AveraTokens.danger
+                                      : pal.ink,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap: () => setModal(() => drawerNotice = ''),
+                              child: const Icon(
+                                Icons.close_rounded,
+                                size: 15,
+                                color: AveraTokens.textFaint,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      subtitle: ch.quoteText.isNotEmpty
-                          ? Text(
-                              ch.quoteText,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
-                            )
-                          : null,
-                      trailing: Text(
-                        clock(ch.startMs / 1000),
-                        style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
+                    ],
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: widget.chapters.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 6),
+                        itemBuilder: (_, i) {
+                          final ch = widget.chapters[i];
+                          final key = '${ch.idx}:${ch.startMs}:${ch.endMs}';
+                          final savingThis = savingKey == key;
+                          final hasRange =
+                              ch.startMs >= 0 && ch.endMs > ch.startMs;
+                          return Material(
+                            color: pal.card,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: () {
+                                _seekByUser(Duration(milliseconds: ch.startMs));
+                                Navigator.of(ctx).pop();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 9,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: (ch.isPlot
+                                                ? AveraTokens.gold
+                                                : pal.accent)
+                                            .withValues(alpha: 0.2),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        ch.isPlot ? '剧情' : '正片',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          color: ch.isPlot
+                                              ? AveraTokens.gold
+                                              : pal.ink,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            ch.title.isNotEmpty
+                                                ? ch.title
+                                                : '第 ${ch.idx} 幕',
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              color: AveraTokens.textPrimary,
+                                            ),
+                                          ),
+                                          if (ch.quoteText.isNotEmpty)
+                                            Text(
+                                              ch.quoteText,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 11,
+                                                color: AveraTokens.textDim,
+                                              ),
+                                            ),
+                                          Text(
+                                            hasRange
+                                                ? formatSavedRangeMs(
+                                                    ch.startMs,
+                                                    ch.endMs,
+                                                  )
+                                                : clock(ch.startMs / 1000),
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              color: AveraTokens.textFaint,
+                                              fontFeatures: [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (hasRange) ...[
+                                      const SizedBox(width: 8),
+                                      GlassCapsule(
+                                        label: savingThis ? '收藏中…' : '收藏本章',
+                                        icon: Icons.bookmark_add_outlined,
+                                        active: savingThis,
+                                        dim: !_canConfirmCurrentVersion ||
+                                            (savingKey.isNotEmpty &&
+                                                !savingThis),
+                                        fontSize: 10.5,
+                                        padH: 8,
+                                        padV: 4,
+                                        onTap: () {
+                                          if (savingKey.isEmpty &&
+                                              !_bookmarkSaving) {
+                                            saveChapter(ch);
+                                          }
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                      onTap: () {
-                        _seekByUser(Duration(milliseconds: ch.startMs));
-                        Navigator.of(ctx).pop();
-                      },
-                    );
-                  },
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
+            );
+          },
         );
       },
     );

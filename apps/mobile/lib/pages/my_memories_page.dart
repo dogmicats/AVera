@@ -28,10 +28,14 @@ class _MemMoment {
     this.body,
     this.at,
     this.label,
-    this.status,
-  );
+    this.status, {
+    this.endMs = 0,
+    this.playlistId = 0,
+    this.quickSave = false,
+  });
   final String kind, recordKey, body, at, label, status;
-  final int id, sourceId, ms;
+  final int id, sourceId, ms, endMs, playlistId;
+  final bool quickSave;
 }
 
 class _WorkMem {
@@ -101,7 +105,18 @@ String _formatDate(String at) {
 String _scoreText(double score) =>
     score == score.truncateToDouble() ? '${score.toInt()} / 5' : '$score / 5';
 String _momentKey(_MemMoment m) =>
-    '${m.kind}:${m.recordKey}:${m.sourceId}:${m.ms}:${m.id}';
+    '${m.kind}:${m.recordKey}:${m.sourceId}:${m.ms}:${m.endMs}:${m.id}';
+String _momentKindLabel(String kind) {
+  if (kind == 'pick') return '截帧';
+  if (kind == 'chapter') return '章节';
+  if (kind == 'segment') return '片段';
+  return '批注';
+}
+
+String _momentRangeText(_MemMoment m) =>
+    (m.kind == 'chapter' || m.kind == 'segment') && m.endMs > m.ms
+        ? '${_formatMs(m.ms)} - ${_formatMs(m.endMs)}'
+        : _formatMs(m.ms);
 String _normStatus(String s) =>
     (s == 'matched' || s == 'offline' || s == 'changed' || s == 'unknown')
         ? s
@@ -166,23 +181,33 @@ _WorkMem? _parseWork(dynamic raw) {
     for (final e in r['moments'] as List) {
       if (e is! Map) continue;
       final rawKind = _asStr(e['kind']);
+      final isRangeKind = rawKind == 'chapter' || rawKind == 'segment';
       // Picks are identified by (source_id, ms) and have record id zero.
       final validKind =
           e['id'] is int &&
           ((rawKind == 'pick' && e['id'] == 0) ||
-              (rawKind == 'annotation' && _asInt(e['id']) > 0));
+              ((rawKind == 'annotation' || isRangeKind) &&
+                  _asInt(e['id']) > 0));
       final validTarget =
           e['ms'] is int &&
           _asInt(e['ms']) >= 0 &&
           e['source_id'] is int &&
           _asInt(e['source_id']) > 0;
       final ms = _asInt(e['ms']);
+      final safeMs = ms > 0 ? ms : 0;
+      final rawEnd = e['end_ms'] is int ? e['end_ms'] as int : 0;
+      final endMs = isRangeKind && rawEnd > safeMs ? rawEnd : 0;
+      final playlistId =
+          e['playlist_id'] is int && (e['playlist_id'] as int) > 0
+              ? e['playlist_id'] as int
+              : 0;
+      final quickSave = e['quick_save'] == true;
       moments.add(
         _MemMoment(
           validKind ? rawKind : 'annotation',
           _asInt(e['id']),
           _asInt(e['source_id']),
-          ms > 0 ? ms : 0,
+          safeMs,
           _asStr(e['record_key']),
           _asStr(e['body']),
           _asStr(e['at']),
@@ -190,6 +215,9 @@ _WorkMem? _parseWork(dynamic raw) {
           validKind && (e['status'] != 'matched' || validTarget)
               ? _normStatus(_asStr(e['status']))
               : 'unknown',
+          endMs: endMs,
+          playlistId: playlistId,
+          quickSave: quickSave,
         ),
       );
     }
@@ -597,7 +625,14 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       return;
     }
     if (work.itemId <= 0 || m.sourceId <= 0 || m.id < 0 || m.ms < 0) return;
-    if (m.kind != 'pick' && m.kind != 'annotation') return;
+    if (m.kind != 'pick' &&
+        m.kind != 'annotation' &&
+        m.kind != 'chapter' &&
+        m.kind != 'segment') {
+      return;
+    }
+    if (m.kind == 'pick' && m.id != 0) return;
+    if (m.kind != 'pick' && m.id <= 0) return;
     final e = _epoch, scope = _scopeKey(app), seq = ++_playSeq;
     final key = '${work.itemId}:${_momentKey(m)}';
     setState(() {
@@ -693,11 +728,11 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
 
   String _firstMomentPreview(_WorkMem w) {
     if (w.moments.isEmpty) return '';
-    final m = w.moments.first, kind = m.kind == 'pick' ? '截帧' : '批注';
+    final m = w.moments.first;
+    final kind = _momentKindLabel(m.kind);
+    final time = _momentRangeText(m);
     final tail = w.match.isEmpty && m.body.isNotEmpty ? m.body : m.label;
-    return tail.isNotEmpty
-        ? '$kind ${_formatMs(m.ms)} · $tail'
-        : '$kind ${_formatMs(m.ms)}';
+    return tail.isNotEmpty ? '$kind $time · $tail' : '$kind $time';
   }
 
   Widget _chip(String text, AveraPalette pal, {bool accent = false}) =>
@@ -786,8 +821,37 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: m.kind == 'chapter'
+                      ? AveraTokens.gold.withValues(alpha: 0.2)
+                      : (m.kind == 'segment'
+                          ? pal.accent.withValues(alpha: 0.2)
+                          : pal.cardHi),
+                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                  border: Border.all(
+                    color: m.kind == 'chapter'
+                        ? AveraTokens.gold.withValues(alpha: 0.45)
+                        : (m.kind == 'segment'
+                            ? pal.ink.withValues(alpha: 0.42)
+                            : AveraTokens.stroke),
+                    width: 0.5,
+                  ),
+                ),
+                child: Text(
+                  _momentKindLabel(m.kind),
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: m.kind == 'chapter'
+                        ? AveraTokens.gold
+                        : (m.kind == 'segment' ? pal.ink : AveraTokens.textDim),
+                  ),
+                ),
+              ),
               Text(
-                '${m.kind == 'pick' ? '截帧' : '批注'} · ${_formatMs(m.ms)}',
+                _momentRangeText(m),
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
@@ -795,6 +859,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
+              if (m.quickSave) _chip('速存', pal),
               if (matched)
                 Opacity(
                   opacity: _playingKey.isNotEmpty ? 0.55 : 1.0,

@@ -1,4 +1,5 @@
-import { PersonalMemory, useChapterJump, useReplayMoment } from '@/components/PersonalMemory';
+import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
+import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useEffect, useRef, useState } from 'react';
@@ -7,6 +8,7 @@ import { SourceFinder } from '@/components/SourceFinder';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Bookmark,
   BookOpen,
   Cast,
   Check,
@@ -177,6 +179,24 @@ interface CommentDeleteError {
   message: string;
 }
 
+interface ChapterBookmarkUiState {
+  idx: number;
+  startMs: number;
+  endMs: number;
+  mode: 'checking' | 'pick' | 'notice';
+  message?: string;
+  action?: 'retry' | 'refresh';
+  savingSourceId?: number;
+}
+
+function getErrorStatus(err: unknown): number | undefined {
+  if (err instanceof TransportError) return err.status;
+  if (typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number') {
+    return (err as { status: number }).status;
+  }
+  return undefined;
+}
+
 function isConflictError(err: unknown): boolean {
   return err instanceof TransportError && err.status === 409;
 }
@@ -322,6 +342,31 @@ export const DetailPage: React.FC = () => {
   const tab = detailTabs.find((key) => key === params.get('tab')) ?? 'overview';
   const jumpChapter = useChapterJump(`${metaId}/${tab}`);
   const replay = useReplayMoment(`${metaId}/${tab}`);
+  const { scope: memoryScope } = useMemoryAccess();
+  const bookmarkSave = useSaveBookmark(metaId, `${metaId}/${tab}`);
+  const [chapterBookmarkUi, setChapterBookmarkUi] = useState<ChapterBookmarkUiState | null>(null);
+  const versionRegion = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (chapterBookmarkUi?.mode === 'pick') versionRegion.current?.scrollIntoView({ block: 'center' });
+  }, [chapterBookmarkUi?.idx, chapterBookmarkUi?.mode]);
+  const chapterBookmarkAbortRef = useRef<AbortController | null>(null);
+  const chapterBookmarkSeqRef = useRef(0);
+  const chapterBookmarkBusyRef = useRef(false);
+  const chapterBookmarkLiveRef = useRef({ metaId, tab, memoryScope });
+  chapterBookmarkLiveRef.current = { metaId, tab, memoryScope };
+  useEffect(() => {
+    chapterBookmarkSeqRef.current += 1;
+    chapterBookmarkAbortRef.current?.abort();
+    chapterBookmarkAbortRef.current = null;
+    chapterBookmarkBusyRef.current = false;
+    setChapterBookmarkUi(null);
+    return () => {
+      chapterBookmarkSeqRef.current += 1;
+      chapterBookmarkAbortRef.current?.abort();
+      chapterBookmarkAbortRef.current = null;
+      chapterBookmarkBusyRef.current = false;
+    };
+  }, [metaId, tab, memoryScope]);
   const arrivalId = Number(params.get('arrival') || 0);
   const arrivalNode = useRef<HTMLDivElement | null>(null);
   const rawMomentMs = params.get('moment_ms');
@@ -733,6 +778,204 @@ export const DetailPage: React.FC = () => {
     return transport.resolveAbsolutePlayUrl(detail.id, st?.key || '');
   };
   const absPlayUrl = resolveSignedExternalUrl(preferredStream);
+
+  const versionOrder = [...new Set([
+    ...(detail.sources ?? []).map(s => s.id), ...playableStreams.map(s => s.file_id),
+  ])].sort((a, b) => a - b);
+  const chapterBookmarkVersions = findSource ? [] : playableStreams.flatMap(st => {
+    const sourceId = parseMemorySourceId(st.key);
+    if (!sourceId || (st.file_id > 0 && sourceId !== st.file_id) || !st.available) return [];
+    const file = detail.files?.find(f => f.id === sourceId);
+    const source = detail.sources?.find(s => s.id === sourceId);
+    const { label } = filmSourceDisplay(source, file, false);
+    const position = versionOrder.indexOf(sourceId);
+    const name = position >= 0 ? `版本 ${position + 1}` : '已选片源';
+    return [{
+      sourceId, key: st.key,
+      label: label && label !== '已授权在线片源' ? `${name} · ${label}` : name,
+      duration: Number(st.duration || file?.duration || 0),
+      definition: st.definition || file?.definition || '',
+      library: st.library || '',
+    }];
+  });
+
+  const handleBookmarkChapter = async (ch: { idx: number; start_ms: number; end_ms?: number }) => {
+    if (!detail || bookmarkSave.saving || chapterBookmarkBusyRef.current) return;
+    const targetItemId = detail.id;
+    const startMs = ch.start_ms;
+    const endMs = typeof ch.end_ms === 'number' ? ch.end_ms : -1;
+
+    if (
+      chapterBookmarkUi &&
+      chapterBookmarkUi.idx === ch.idx &&
+      chapterBookmarkUi.startMs === startMs &&
+      chapterBookmarkUi.endMs === endMs &&
+      chapterBookmarkUi.mode === 'pick'
+    ) {
+      setChapterBookmarkUi(null);
+      return;
+    }
+
+    if (transport.isDemoMode()) {
+      setChapterBookmarkUi({
+        idx: ch.idx,
+        startMs,
+        endMs,
+        mode: 'notice',
+        message: '演示模式仅作预览，不会保存真实收藏记录。连接片库并登录后可收藏本章。',
+      });
+      return;
+    }
+
+    if (!bookmarkSave.enabled) {
+      setChapterBookmarkUi({
+        idx: ch.idx,
+        startMs,
+        endMs,
+        mode: 'notice',
+        message: !authUser
+          ? '请先登录账号，再将本章收藏到你的私人回看记录。'
+          : '当前未连接可用服务或已开启隐私隐藏，恢复连接后再收藏本章。',
+      });
+      return;
+    }
+
+    if (
+      !Number.isSafeInteger(startMs) ||
+      !Number.isSafeInteger(endMs) ||
+      startMs < 0 ||
+      startMs >= endMs
+    ) {
+      setChapterBookmarkUi({
+        idx: ch.idx,
+        startMs,
+        endMs,
+        mode: 'notice',
+        message: '该章节缺少有效的起止时间，请刷新章节后确认。',
+        action: 'refresh',
+      });
+      return;
+    }
+
+    chapterBookmarkAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    chapterBookmarkAbortRef.current = ctrl;
+    chapterBookmarkBusyRef.current = true;
+    const seq = ++chapterBookmarkSeqRef.current;
+    const snapScope = chapterBookmarkLiveRef.current.memoryScope;
+    setChapterBookmarkUi({ idx: ch.idx, startMs, endMs, mode: 'checking' });
+
+    const isStillValid = () =>
+      !ctrl.signal.aborted &&
+      seq === chapterBookmarkSeqRef.current &&
+      chapterBookmarkLiveRef.current.metaId === targetItemId &&
+      chapterBookmarkLiveRef.current.tab === 'chapters' &&
+      chapterBookmarkLiveRef.current.memoryScope === snapScope;
+
+    let fileKey = '';
+    try {
+      try {
+        const target = await transport.request<{ file_key?: string }>(
+          `/api/v1/memories/${targetItemId}/chapter-target`,
+          { signal: ctrl.signal },
+        );
+        if (!isStillValid()) return;
+        fileKey = typeof target?.file_key === 'string' ? target.file_key.trim() : '';
+      } catch (err) {
+        if (!isStillValid()) return;
+        const status = getErrorStatus(err);
+        let message = '暂时无法确认影片版本，请稍后重试，或到「文件」页查看可用片源。';
+        let action: ChapterBookmarkUiState['action'] = 'retry';
+        if (status === 401 || status === 403) {
+          message = '当前账号无权收藏本章，请检查登录状态和片库权限。';
+          action = undefined;
+        } else if (status === 404) {
+          message = '影片或章节信息已变化，请刷新章节后确认。';
+          action = 'refresh';
+        } else if (status === 0 || status === 408) {
+          message = '连接服务超时或网络中断，请恢复连接后重试。';
+          action = 'retry';
+        }
+        setChapterBookmarkUi({ idx: ch.idx, startMs, endMs, mode: 'notice', message, action });
+        return;
+      }
+
+      const singleSourceId = parseMemorySourceId(fileKey);
+      if (singleSourceId !== null) {
+        setChapterBookmarkUi({ idx: ch.idx, startMs, endMs, mode: 'checking', savingSourceId: singleSourceId });
+        await bookmarkSave.save({
+          kind: 'chapter',
+          source_id: singleSourceId,
+          start_ms: startMs,
+          end_ms: endMs,
+        });
+        if (!isStillValid()) return;
+        setChapterBookmarkUi(null);
+        return;
+      }
+
+      setChapterBookmarkUi({ idx: ch.idx, startMs, endMs, mode: 'pick' });
+    } finally {
+      if (seq === chapterBookmarkSeqRef.current) {
+        chapterBookmarkBusyRef.current = false;
+        if (chapterBookmarkAbortRef.current === ctrl) chapterBookmarkAbortRef.current = null;
+      }
+    }
+  };
+
+  const handlePickChapterBookmarkVersion = async (
+    ch: { idx: number; start_ms: number; end_ms?: number },
+    sourceId: number,
+  ) => {
+    if (!detail || bookmarkSave.saving || chapterBookmarkBusyRef.current) return;
+    const startMs = ch.start_ms;
+    const endMs = typeof ch.end_ms === 'number' ? ch.end_ms : -1;
+    if (
+      !Number.isSafeInteger(sourceId) || sourceId < 1 ||
+      !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+      startMs < 0 || startMs >= endMs
+    ) {
+      return;
+    }
+    const targetItemId = detail.id;
+    const snapScope = chapterBookmarkLiveRef.current.memoryScope;
+    const seq = ++chapterBookmarkSeqRef.current;
+    chapterBookmarkBusyRef.current = true;
+    setChapterBookmarkUi((cur) =>
+      cur && cur.idx === ch.idx && cur.startMs === startMs && cur.endMs === endMs
+        ? { ...cur, savingSourceId: sourceId }
+        : cur,
+    );
+    try {
+      const saved = await bookmarkSave.save({
+        kind: 'chapter',
+        source_id: sourceId,
+        start_ms: startMs,
+        end_ms: endMs,
+      });
+      if (
+        seq !== chapterBookmarkSeqRef.current ||
+        chapterBookmarkLiveRef.current.metaId !== targetItemId ||
+        chapterBookmarkLiveRef.current.tab !== 'chapters' ||
+        chapterBookmarkLiveRef.current.memoryScope !== snapScope
+      ) {
+        return;
+      }
+      if (saved) {
+        setChapterBookmarkUi(null);
+      } else {
+        setChapterBookmarkUi((cur) =>
+          cur && cur.idx === ch.idx && cur.startMs === startMs && cur.endMs === endMs
+            ? { ...cur, savingSourceId: undefined }
+            : cur,
+        );
+      }
+    } finally {
+      if (seq === chapterBookmarkSeqRef.current) {
+        chapterBookmarkBusyRef.current = false;
+      }
+    }
+  };
 
   const handleAnalyze = async () => {
     setAnalyzing(true);
@@ -1833,49 +2076,248 @@ export const DetailPage: React.FC = () => {
             )
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {chapters.chapters.map((ch) => (
+              {chapters.chapters.map((ch) => {
+                const chEndMs = typeof ch.end_ms === 'number' ? ch.end_ms : -1;
+                const isActiveUi =
+                  chapterBookmarkUi !== null &&
+                  chapterBookmarkUi.idx === ch.idx &&
+                  chapterBookmarkUi.startMs === ch.start_ms &&
+                  chapterBookmarkUi.endMs === chEndMs;
+                const isCheckingThis = isActiveUi && chapterBookmarkUi.mode === 'checking';
+                const isPickerOpen = isActiveUi && chapterBookmarkUi.mode === 'pick';
+                const isNoticeOpen = isActiveUi && chapterBookmarkUi.mode === 'notice';
+                const isBusyAny = bookmarkSave.saving || chapterBookmarkUi?.mode === 'checking';
+                const rangeText =
+                  chEndMs > ch.start_ms
+                    ? `${formatMs(ch.start_ms)} – ${formatMs(chEndMs)}`
+                    : formatMs(ch.start_ms);
+                return (
                   <div
                     key={ch.idx}
                     onClick={() => void jumpChapter(detail.id, ch.start_ms)}
-                    className="glass-card p-4 flex gap-4 cursor-pointer group"
+                    className="glass-card p-4 flex flex-col gap-3 cursor-pointer group"
                   >
-                    <div className="relative w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
-                      {ch.thumb ? (
-                        <img
-                          src={transport.resolveMediaUrl(ch.thumb)}
-                          alt={ch.title}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : null}
-                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white tabular-nums">
-                        {formatMs(ch.start_ms)}
-                      </span>
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={[
-                            'px-1.5 py-0.5 rounded text-[10px] font-semibold',
-                            ch.kind === 'plot'
-                              ? 'bg-[var(--soft)] text-[var(--ink)]'
-                              : 'bg-[rgba(242,193,78,0.16)] text-[var(--gold)]',
-                          ].join(' ')}
-                        >
-                          {ch.kind === 'plot' ? '剧情幕' : '高潮幕'}
-                        </span>
-                        <span className="text-sm font-semibold text-white truncate group-hover:text-[var(--ink)]">
-                          {ch.title}
+                    <div className="flex gap-3 sm:gap-4 min-w-0">
+                      <div className="relative w-28 sm:w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
+                        {ch.thumb ? (
+                          <img
+                            src={transport.resolveMediaUrl(ch.thumb)}
+                            alt={ch.title}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : null}
+                        <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white tabular-nums">
+                          {formatMs(ch.start_ms)}
                         </span>
                       </div>
-                      <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2">
-                        {ch.detail}
-                      </p>
-                      {ch.quote_text ? (
-                        <p className="text-xs text-[var(--gold)] line-clamp-1">{ch.quote_text}</p>
-                      ) : null}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+                          <span
+                            className={[
+                              'px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0',
+                              ch.kind === 'plot'
+                                ? 'bg-[var(--soft)] text-[var(--ink)]'
+                                : 'bg-[rgba(242,193,78,0.16)] text-[var(--gold)]',
+                            ].join(' ')}
+                          >
+                            {ch.kind === 'plot' ? '剧情幕' : '高潮幕'}
+                          </span>
+                          <span className="text-sm font-semibold text-white truncate group-hover:text-[var(--ink)] min-w-0">
+                            {ch.title}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
+                          {ch.detail}
+                        </p>
+                        {ch.quote_text ? (
+                          <p className="text-xs text-[var(--gold)] line-clamp-1 break-words">{ch.quote_text}</p>
+                        ) : null}
+                      </div>
                     </div>
+
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)] cursor-default"
+                    >
+                      <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                        {rangeText}
+                      </span>
+                      <GlassCapsule
+                        type="button"
+                        size="sm"
+                        active={isPickerOpen}
+                        disabled={isBusyAny}
+                        aria-expanded={isPickerOpen}
+                        aria-busy={isCheckingThis}
+                        onClick={() => void handleBookmarkChapter(ch)}
+                      >
+                        {isCheckingThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Bookmark className="w-3.5 h-3.5 text-[var(--ink)]" />
+                        )}
+                        {isCheckingThis
+                          ? chapterBookmarkUi.savingSourceId
+                            ? '收藏中…'
+                            : '确认版本…'
+                          : isPickerOpen
+                            ? '收起版本选择'
+                            : '收藏本章'}
+                      </GlassCapsule>
+                    </div>
+
+                    {isPickerOpen ? (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        role="region"
+                        ref={versionRegion}
+                        aria-label="选择本章对应版本"
+                        className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-3 space-y-2.5 cursor-default text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="font-semibold text-[var(--text-primary)]">选择要收藏的影片版本</div>
+                            <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                              各版剪辑可能不同，请核对 {rangeText} 对应的版本。
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label="关闭版本选择"
+                            disabled={bookmarkSave.saving}
+                            onClick={() => setChapterBookmarkUi(null)}
+                            className="p-1 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {streamsLoading ? (
+                          <div className="flex items-center gap-2 py-2 text-[11px] text-[var(--text-dim)]">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>正在读取可播版本…</span>
+                          </div>
+                        ) : chapterBookmarkVersions.length === 0 ? (
+                          <div className="space-y-2">
+                            <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                              {detail.source_count === 0
+                                ? '当前影片暂无可用文件，匹配到片源后再收藏本章。'
+                                : detail.is_online === false
+                                  ? '当前影片文件处于离线状态，恢复在线后再收藏本章。'
+                                  : '暂未找到明确的可播版本，请到「文件」页确认可用片源。'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <GlassCapsule
+                                type="button"
+                                size="sm"
+                                onClick={() => {
+                                  setChapterBookmarkUi(null);
+                                  setTab('files');
+                                }}
+                              >
+                                {detail.source_count === 0 ? '去查找片源' : '查看文件'}
+                              </GlassCapsule>
+                              <GlassCapsule
+                                type="button"
+                                size="sm"
+                                onClick={() => setChapterBookmarkUi(null)}
+                              >
+                                关闭
+                              </GlassCapsule>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {chapterBookmarkVersions.map((ver) => {
+                              const savingThis =
+                                bookmarkSave.saving && chapterBookmarkUi.savingSourceId === ver.sourceId;
+                              return (
+                                <button
+                                  key={ver.key}
+                                  data-edition={ver.key}
+                                  type="button"
+                                  disabled={bookmarkSave.saving}
+                                  onClick={() => void handlePickChapterBookmarkVersion(ch, ver.sourceId)}
+                                  className="w-full text-left rounded-xl border border-[var(--stroke)] hover:border-[var(--ink)] bg-[color-mix(in_srgb,var(--card)_50%,transparent)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] px-3 py-2 min-h-[44px] flex flex-wrap items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                >
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="text-xs font-medium text-[var(--text-primary)] break-words line-clamp-2" title={ver.label}>
+                                      {ver.label}
+                                    </div>
+                                    <div className="text-[11px] text-[var(--text-dim)] tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                      <span>时长 {ver.duration > 0 ? formatTime(ver.duration) : '未知'}</span>
+                                      {ver.definition ? <span>· {ver.definition}</span> : null}
+                                      {ver.library ? <span>· {ver.library}</span> : null}
+                                    </div>
+                                  </div>
+                                  <span className="shrink-0 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink)]">
+                                    {savingThis ? (
+                                      <>
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        保存中…
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Bookmark className="w-3.5 h-3.5" />
+                                        收藏此版
+                                      </>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+
+                    {isNoticeOpen && chapterBookmarkUi.message ? (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        role="status"
+                        aria-live="polite"
+                        className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 cursor-default text-xs"
+                      >
+                        <span className="text-[var(--text-dim)] leading-relaxed min-w-0 flex-1 break-words">
+                          {chapterBookmarkUi.message}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {chapterBookmarkUi.action === 'retry' ? (
+                            <GlassCapsule
+                              type="button"
+                              size="sm"
+                              disabled={isBusyAny}
+                              onClick={() => void handleBookmarkChapter(ch)}
+                            >
+                              重试
+                            </GlassCapsule>
+                          ) : null}
+                          {chapterBookmarkUi.action === 'refresh' ? (
+                            <GlassCapsule
+                              type="button"
+                              size="sm"
+                              onClick={() => {
+                                setChapterBookmarkUi(null);
+                                void refetchChapters();
+                              }}
+                            >
+                              刷新章节
+                            </GlassCapsule>
+                          ) : null}
+                          <button
+                            type="button"
+                            aria-label="关闭提示"
+                            onClick={() => setChapterBookmarkUi(null)}
+                            className="p-1 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

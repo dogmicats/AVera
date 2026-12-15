@@ -28,6 +28,10 @@ import { BackAudio } from '../common/BackAudio';
 import { PlayHandoff, PlaySession } from '../common/PlaySession';
 import { PlayerChrome } from '../view/PlayerChrome';
 import { MediaChapter, ChaptersPayload, fetchChapters, formatMs } from '../common/ChaptersApi';
+import {
+  RANGE_KIND_CHAPTER, RANGE_KIND_SEGMENT, SaveBookmarkOutcome, formatRangeClock,
+  hasSavedRangeSession, isValidRange, parseClockToMs, parseSourceId, saveMemoryBookmark
+} from '../common/SavedRange';
 
 
 const SPEEDS: number[] = [0.75, 1.0, 1.25, 1.5, 2.0];
@@ -477,6 +481,19 @@ export struct PlayerView {
   @Local skipBackSec: number = -1;
   private skipDisabledIdx: number = -1;
   private skipToastTimer: number = -1;
+  @Local clipStartMs: number = -1;
+  @Local clipEndMs: number = -1;
+  @Local showClipPanel: boolean = false;
+  @Local clipCustomMode: boolean = false;
+  @Local clipStartInput: string = '';
+  @Local clipEndInput: string = '';
+  @Local clipBusy: boolean = false;
+  @Local clipError: string = '';
+  @Local clipNeedRefresh: boolean = false;
+  @Local chapterBookmarkIdx: number = -1;
+  @Local chapterBookmarkNotice: string = '';
+  private clipSourceId: number = 0;
+  private clipSeq: number = 0;
   @Local palAccent: string = Theme.ACCENT;
   private stylePanelDown: boolean = false;
   @Local subLabels: string[] = [];
@@ -623,6 +640,7 @@ export struct PlayerView {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.resetClipDraft();
     if (this.win !== undefined && this.visibilityListener !== undefined) {
       this.win.off('windowVisibilityChange', this.visibilityListener);
       this.visibilityListener = undefined;
@@ -1612,6 +1630,8 @@ export struct PlayerView {
       this.showPanel = false;
       this.showPicker = false;
       this.subStyleOpen = false;
+      this.showClipPanel = false;
+      this.showChaptersDrawer = false;
       this.flashLockUi();
       this.toast('已锁定屏幕');
     } else {
@@ -2106,6 +2126,7 @@ export struct PlayerView {
     this.completed = false;
     this.lastSavedPos = -1;
     this.errorText = '';
+    this.resetClipDraft(this.clipStartMs >= 0 || this.showClipPanel ? '已切换版本，旧起点已清除' : '');
     this.startPos = 0;
     this.fileKey = cleanKey;
     this.fileName = targetName;
@@ -2345,6 +2366,7 @@ export struct PlayerView {
       return;
     }
     this.saveProgress(true);
+    this.resetClipDraft();
     this.showPicker = false;
     const p: PlayerParams = {
       id: s.id,
@@ -3280,13 +3302,228 @@ export struct PlayerView {
     }
   }
 
-  private toast(text: string): void {
+  private toast(text: string, durationMs: number = 1200): void {
     this.hint = text;
     setTimeout(() => {
       if (this.hint === text) {
         this.hint = '';
       }
-    }, 1200);
+    }, durationMs);
+  }
+
+  private confirmedSourceId(): number {
+    if (this.disposed || this.switching || this.openFailed || this.activePlayKey.length === 0) {
+      return 0;
+    }
+    return parseSourceId(this.activePlayKey);
+  }
+
+  private resetClipDraft(notice: string = ''): void {
+    this.clipSeq++;
+    this.clipStartMs = -1;
+    this.clipEndMs = -1;
+    this.clipSourceId = 0;
+    this.clipBusy = false;
+    this.showClipPanel = false;
+    this.clipCustomMode = false;
+    this.clipStartInput = '';
+    this.clipEndInput = '';
+    this.clipError = '';
+    this.clipNeedRefresh = false;
+    this.chapterBookmarkIdx = -1;
+    this.chapterBookmarkNotice = '';
+    if (notice.length > 0 && !this.disposed) {
+      this.toast(notice, 2000);
+    }
+  }
+
+  private unconfirmedVersionTip(): string {
+    if (this.switching) {
+      return '正在切换版本，请加载完成后再收藏';
+    }
+    if (this.openFailed) {
+      return '当前版本播放异常，暂无法收藏';
+    }
+    return '当前播放版本未确认，暂无法收藏';
+  }
+
+  private handleClipTap(): void {
+    if (this.clipBusy) {
+      return;
+    }
+    if (!hasSavedRangeSession() || !Store.I.isSessionCurrent(this.authSession)) {
+      this.toast('请先登录有效账号后再收藏', 2200);
+      return;
+    }
+    const srcId: number = this.confirmedSourceId();
+    if (srcId <= 0) {
+      this.toast(this.unconfirmedVersionTip(), 2200);
+      return;
+    }
+    const nowMs: number = Math.max(0, Math.round(this.pos * 1000));
+    if (this.clipStartMs < 0) {
+      this.clipStartMs = nowMs;
+      this.clipEndMs = -1;
+      this.clipSourceId = srcId;
+      this.clipError = '';
+      this.clipNeedRefresh = false;
+      this.toast(`已设起点 ${formatRangeClock(nowMs)}，再点定终点`, 2000);
+      return;
+    }
+    if (this.clipSourceId > 0 && this.clipSourceId !== srcId) {
+      this.resetClipDraft('播放版本已变化，旧起点已清除');
+      return;
+    }
+    this.clipEndMs = nowMs;
+    this.clipStartInput = formatRangeClock(this.clipStartMs);
+    this.clipEndInput = formatRangeClock(nowMs);
+    this.clipNeedRefresh = false;
+    this.clipCustomMode = nowMs <= this.clipStartMs;
+    this.clipError = nowMs <= this.clipStartMs ? '终点须晚于起点，可继续播放或调整自定义区间。' : '';
+    this.showPanel = false;
+    this.showPicker = false;
+    this.showAnnoInput = false;
+    this.showChaptersDrawer = false;
+    this.showClipPanel = true;
+  }
+
+  private openClipCustom(): void {
+    if (this.clipBusy) {
+      return;
+    }
+    if (!hasSavedRangeSession() || !Store.I.isSessionCurrent(this.authSession)) {
+      this.toast('请先登录有效账号后再收藏', 2200);
+      return;
+    }
+    const srcId: number = this.confirmedSourceId();
+    if (srcId <= 0) {
+      this.toast(this.unconfirmedVersionTip(), 2200);
+      return;
+    }
+    if (this.clipSourceId > 0 && this.clipSourceId !== srcId) {
+      this.resetClipDraft('播放版本已变化，旧起点已清除');
+      return;
+    }
+    const nowMs: number = Math.max(0, Math.round(this.pos * 1000));
+    const startMs: number = this.clipStartMs >= 0 ? this.clipStartMs : nowMs;
+    const proposed: number = this.clipEndMs > startMs ? this.clipEndMs : Math.max(startMs + 15000, nowMs);
+    const endMs: number = this.duration > 0 ? Math.min(Math.floor(this.duration * 1000), proposed) : proposed;
+    this.clipStartMs = startMs;
+    this.clipSourceId = srcId;
+    this.clipStartInput = formatRangeClock(startMs);
+    this.clipEndInput = formatRangeClock(endMs);
+    this.clipCustomMode = true;
+    this.clipError = '';
+    this.clipNeedRefresh = false;
+    this.showPanel = false;
+    this.showPicker = false;
+    this.showAnnoInput = false;
+    this.showChaptersDrawer = false;
+    this.showClipPanel = true;
+  }
+
+  private async submitClipBookmark(): Promise<void> {
+    if (this.clipBusy || this.chapterBookmarkIdx >= 0 || this.metaId <= 0) {
+      return;
+    }
+    if (!hasSavedRangeSession() || !Store.I.isSessionCurrent(this.authSession)) {
+      this.clipError = '登录状态已失效，请重新登录后再试。';
+      return;
+    }
+    const srcId: number = this.confirmedSourceId();
+    if (srcId <= 0) {
+      this.clipError = this.unconfirmedVersionTip();
+      return;
+    }
+    if (this.clipSourceId > 0 && this.clipSourceId !== srcId) {
+      this.resetClipDraft('播放版本已变化，旧起点已清除');
+      return;
+    }
+    let startMs: number = this.clipStartMs;
+    let endMs: number = this.clipEndMs;
+    if (this.clipCustomMode) {
+      startMs = parseClockToMs(this.clipStartInput);
+      endMs = parseClockToMs(this.clipEndInput);
+      if (startMs < 0 || endMs < 0) {
+        this.clipError = '请按 分:秒 或 时:分:秒 输入起止时刻（如 01:20）。';
+        return;
+      }
+    }
+    if (!isValidRange(startMs, endMs)) {
+      this.clipError = '起止时刻无效，终点须晚于起点。';
+      return;
+    }
+    if (this.duration > 0 && endMs > Math.round(this.duration * 1000)) {
+      this.clipError = '终点超出了影片时长，请调整后再收藏。';
+      return;
+    }
+    const seq: number = ++this.clipSeq;
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
+    this.clipBusy = true;
+    this.clipError = '';
+    this.clipNeedRefresh = false;
+    const res: SaveBookmarkOutcome = await saveMemoryBookmark(
+      mid, RANGE_KIND_SEGMENT, srcId, startMs, endMs, session
+    );
+    if (!this.disposed && seq === this.clipSeq) this.clipBusy = false;
+    if (this.disposed || seq !== this.clipSeq || mid !== this.metaId ||
+      !Store.I.isSessionCurrent(this.authSession) || !Store.I.isSessionCurrent(session) ||
+      this.confirmedSourceId() !== srcId || res.aborted) {
+      return;
+    }
+    if (res.ok) {
+      this.clipStartMs = -1;
+      this.clipEndMs = -1;
+      this.clipSourceId = 0;
+      this.showClipPanel = false;
+      this.clipCustomMode = false;
+      this.clipError = '';
+      this.clipNeedRefresh = false;
+      this.toast(res.message, 2800);
+      return;
+    }
+    this.clipError = res.message;
+    this.clipNeedRefresh = res.needRefresh;
+  }
+
+  private async bookmarkPlayerChapter(ch: MediaChapter): Promise<void> {
+    if (this.clipBusy || this.chapterBookmarkIdx >= 0 || this.metaId <= 0) {
+      return;
+    }
+    if (!hasSavedRangeSession() || !Store.I.isSessionCurrent(this.authSession)) {
+      this.chapterBookmarkNotice = '登录状态已失效，请重新登录后再试。';
+      return;
+    }
+    const srcId: number = this.confirmedSourceId();
+    if (srcId <= 0) {
+      this.chapterBookmarkNotice = this.unconfirmedVersionTip();
+      return;
+    }
+    if (!isValidRange(ch.start_ms, ch.end_ms)) {
+      this.chapterBookmarkNotice = '该章节起止时间无效，请刷新页面核对后再试。';
+      return;
+    }
+    const seq: number = ++this.clipSeq;
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
+    this.chapterBookmarkIdx = ch.idx;
+    this.chapterBookmarkNotice = '';
+    const res: SaveBookmarkOutcome = await saveMemoryBookmark(
+      mid, RANGE_KIND_CHAPTER, srcId, ch.start_ms, ch.end_ms, session
+    );
+    if (!this.disposed && seq === this.clipSeq) this.chapterBookmarkIdx = -1;
+    if (this.disposed || seq !== this.clipSeq || mid !== this.metaId ||
+      !Store.I.isSessionCurrent(this.authSession) || !Store.I.isSessionCurrent(session) ||
+      this.confirmedSourceId() !== srcId || res.aborted) {
+      return;
+    }
+    if (res.ok) {
+      this.chapterBookmarkNotice = '';
+      this.toast(res.message, 2800);
+      return;
+    }
+    this.chapterBookmarkNotice = res.message;
   }
 
   /** 一眼分辨「请求没成功」和「带宽不够」：码率长期高于链路能力就会反复缓冲。 */
@@ -3668,6 +3905,8 @@ export struct PlayerView {
           chapters: this.chapters,
           plotOnly: this.plotOnly,
           accentColor: this.palAccent,
+          clipStartMs: this.clipStartMs,
+          clipBusy: this.clipBusy,
           onBack: () => {
             this.onExited();
           },
@@ -3735,12 +3974,22 @@ export struct PlayerView {
             this.panelKind = 'audio';
           },
           onChapters: () => {
+            this.chapterBookmarkNotice = '';
             this.showChaptersDrawer = !this.showChaptersDrawer;
           },
           onMute: () => {
             this.volume = this.volume > 0 ? 0 : 100;
             this.applyVolume(this.volume);
             this.toast(this.volume > 0 ? `音量 ${this.volume}%` : '已静音');
+          },
+          onClipTap: () => {
+            this.handleClipTap();
+          },
+          onClipCustom: () => {
+            this.openClipCustom();
+          },
+          onClipCancel: () => {
+            this.resetClipDraft('已取消收藏片段');
           }
         })
       }
@@ -4935,6 +5184,187 @@ export struct PlayerView {
         .position({ x: 14, y: 54 })
       }
 
+      // 收藏片段确认 / 自定义区间面板（就地显示两时刻或手填起止，操作中可取消）
+      if (this.showClipPanel) {
+        Column() {
+          Blank()
+          Scroll() {
+            Column({ space: 8 }) {
+              Row({ space: 8 }) {
+                Text('收藏片段')
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(Theme.TEXT)
+                if (this.fileName.length > 0 || this.activePlayKey.length > 0) {
+                  Text(this.fileName.length > 0 ? this.fileName : this.activePlayKey)
+                    .fontSize(10.5)
+                    .fontColor(Theme.TEXT_FAINT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                } else {
+                  Blank()
+                }
+                Stack({ alignContent: Alignment.Center }) {
+                  SymbolGlyph($r('sys.symbol.xmark'))
+                    .fontSize(11)
+                    .fontColor([Theme.TEXT_DIM])
+                }
+                .width(24)
+                .height(24)
+                .borderRadius(12)
+                .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+                .onClick(() => {
+                  this.resetClipDraft();
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if (!this.clipCustomMode) {
+                Row({ space: 8 }) {
+                  Text(`${formatRangeClock(this.clipStartMs)}  —  ${formatRangeClock(this.clipEndMs)}`)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Theme.ACCENT_INK)
+                    .fontFeature('"tnum" 1')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  Text('自定义')
+                    .fontSize(11)
+                    .fontColor(Theme.TEXT)
+                    .maxLines(1)
+                    .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                    .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+                    .border({ width: 0.6, color: Theme.alphaOf(Theme.TEXT, 0.18) })
+                    .borderRadius(10)
+                    .onClick(() => {
+                      this.clipCustomMode = true;
+                      this.clipError = '';
+                    })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+              } else {
+                Row({ space: 6 }) {
+                  TextInput({ text: this.clipStartInput, placeholder: '起点 00:00' })
+                    .layoutWeight(1)
+                    .height(32)
+                    .fontSize(11.5)
+                    .fontColor(Theme.TEXT)
+                    .placeholderColor(Theme.TEXT_FAINT)
+                    .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+                    .border({ width: 0.6, color: Theme.alphaOf(Theme.TEXT, 0.18) })
+                    .borderRadius(10)
+                    .onChange((v: string) => {
+                      this.clipStartInput = v;
+                    })
+                  Text('—')
+                    .fontSize(11)
+                    .fontColor(Theme.TEXT_FAINT)
+                  TextInput({ text: this.clipEndInput, placeholder: '终点 01:00' })
+                    .layoutWeight(1)
+                    .height(32)
+                    .fontSize(11.5)
+                    .fontColor(Theme.TEXT)
+                    .placeholderColor(Theme.TEXT_FAINT)
+                    .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+                    .border({ width: 0.6, color: Theme.alphaOf(Theme.TEXT, 0.18) })
+                    .borderRadius(10)
+                    .onChange((v: string) => {
+                      this.clipEndInput = v;
+                    })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+              }
+
+              if (this.clipError.length > 0) {
+                Text(this.clipError)
+                  .fontSize(11)
+                  .fontColor(Theme.DANGER)
+                  .lineHeight(15)
+                  .maxLines(2)
+                  .width('100%')
+              }
+
+              Row({ space: 8 }) {
+                Text('取消')
+                  .fontSize(11.5)
+                  .fontColor(Theme.TEXT)
+                  .maxLines(1)
+                  .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                  .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+                  .border({ width: 0.6, color: Theme.alphaOf(Theme.TEXT, 0.18) })
+                  .borderRadius(14)
+                  .onClick(() => {
+                    this.resetClipDraft();
+                  })
+                Text('重设')
+                  .fontSize(11.5)
+                  .fontColor(Theme.TEXT_DIM)
+                  .maxLines(1)
+                  .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                  .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.09))
+                  .border({ width: 0.6, color: Theme.alphaOf(Theme.TEXT, 0.14) })
+                  .borderRadius(14)
+                  .onClick(() => {
+                    if (this.clipBusy) {
+                      return;
+                    }
+                    this.showClipPanel = false;
+                    this.clipEndMs = -1;
+                    this.clipError = '';
+                    this.clipNeedRefresh = false;
+                    this.toast('请继续播放后再点定终点', 1800);
+                  })
+                Blank()
+                if (!this.clipNeedRefresh) {
+                  Text(this.clipBusy ? '收藏中…' : (this.clipError.length > 0 ? '重试' : '确认收藏'))
+                    .fontSize(11.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.ON_ACCENT)
+                    .maxLines(1)
+                    .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+                    .linearGradient(Theme.ctaGradient())
+                    .borderRadius(14)
+                    .opacity(this.clipBusy ? 0.55 : 1)
+                    .onClick(() => {
+                      this.submitClipBookmark();
+                    })
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+          }
+          .scrollBar(BarState.Off)
+          .width(this.viewMode === 'portrait' ? '95%' : '62%')
+          .constraintSize({
+            maxWidth: 460,
+            maxHeight: this.viewMode === 'portrait' ? Math.max(120, this.videoH() - 16) : 280
+          })
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .backgroundColor(Theme.alphaOf(Theme.BG, 0.85))
+          .backdropBlur(28)
+          .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.20) })
+          .borderRadius(18)
+          .shadow({ radius: 24, color: Theme.alphaOf(Theme.BG, 0.50), offsetY: 8 })
+          .margin({ bottom: this.viewMode === 'portrait' ? 8 : 16 })
+          .onClick(() => {
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(Theme.alphaOf(Theme.BG, 0.40))
+        .onClick(() => {
+          this.resetClipDraft();
+        })
+      }
+
       // Phase 2b：章节半屏抽屉（完整播放 | 只看剧情 + 可点击章节列表）
       if (this.showChaptersDrawer && this.chapters.length > 0) {
         Column() {
@@ -4972,60 +5402,102 @@ export struct PlayerView {
                 .fontColor(['#B3FFFFFF'])
                 .padding(4)
                 .onClick(() => {
+                  this.chapterBookmarkNotice = '';
                   this.showChaptersDrawer = false;
                 })
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
+            if (this.chapterBookmarkNotice.length > 0) {
+              Row({ space: 8 }) {
+                Text(this.chapterBookmarkNotice)
+                  .fontSize(11)
+                  .fontColor(Theme.DANGER)
+                  .lineHeight(15)
+                  .layoutWeight(1)
+                Text('✕')
+                  .fontSize(11)
+                  .fontColor(Theme.TEXT_FAINT)
+                  .onClick(() => {
+                    this.chapterBookmarkNotice = '';
+                  })
+              }
+              .width('100%')
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .backgroundColor(Theme.alphaOf(Theme.TEXT, 0.12))
+              .borderRadius(10)
+            }
+
             Scroll() {
               Column({ space: 6 }) {
                 ForEach(this.chapters, (ch: MediaChapter) => {
-                  Row({ space: 10 }) {
-                    Text(formatMs(ch.start_ms))
-                      .fontSize(11)
-                      .fontColor(ch.kind === 'plot' ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
-                      .fontFeature('"tnum" 1')
-                      .width(44)
-                    Column({ space: 2 }) {
-                      Text(ch.title)
-                        .fontSize(12.5)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.isCurrentChapter(ch) ? this.palAccent : '#F2FFFFFF')
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      if (ch.quote_text.length > 0) {
-                        Text(`“${ch.quote_text}”`)
-                          .fontSize(10.5)
-                          .fontColor('#8CFFFFFF')
+                  Row({ space: 8 }) {
+                    Row({ space: 10 }) {
+                      Text(formatMs(ch.start_ms))
+                        .fontSize(11)
+                        .fontColor(ch.kind === 'plot' ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+                        .fontFeature('"tnum" 1')
+                        .width(44)
+                      Column({ space: 2 }) {
+                        Text(ch.title)
+                          .fontSize(12.5)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.isCurrentChapter(ch) ? this.palAccent : '#F2FFFFFF')
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (ch.quote_text.length > 0) {
+                          Text(`“${ch.quote_text}”`)
+                            .fontSize(10.5)
+                            .fontColor(Theme.TEXT_FAINT)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
                       }
-                    }
-                    .alignItems(HorizontalAlign.Start)
-                    .layoutWeight(1)
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
 
-                    Text(ch.kind === 'plot' ? '剧情' : '互动')
-                      .fontSize(9.5)
-                      .fontColor(ch.kind === 'plot' ? Theme.ACCENT_INK : '#80FFFFFF')
-                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                      .backgroundColor(ch.kind === 'plot' ? Theme.alphaOf(this.palAccent, 0.2) : '#18FFFFFF')
-                      .borderRadius(6)
+                      Text(ch.kind === 'plot' ? '剧情' : '互动')
+                        .fontSize(9.5)
+                        .fontColor(ch.kind === 'plot' ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .backgroundColor(ch.kind === 'plot' ? Theme.alphaOf(this.palAccent, 0.2) : Theme.alphaOf(Theme.TEXT, 0.09))
+                        .borderRadius(6)
+                    }
+                    .layoutWeight(1)
+                    .alignItems(VerticalAlign.Center)
+                    .onClick(() => {
+                      this.skipDisabledIdx = ch.kind === 'nsfw' ? ch.idx : -1;
+                      this.seekTo(Math.floor(ch.start_ms / 1000));
+                      this.showChaptersDrawer = false;
+                    })
+
+                    Text(this.chapterBookmarkIdx === ch.idx ? '收藏中…' : '收藏本章')
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .maxLines(1)
+                      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.accentAlpha(0.45) })
+                      .borderRadius(9)
+                      .opacity(this.chapterBookmarkIdx >= 0 && this.chapterBookmarkIdx !== ch.idx ? 0.55 : 1)
+                      .onClick(() => {
+                        this.bookmarkPlayerChapter(ch);
+                      })
                   }
                   .width('100%')
                   .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                   .backgroundColor(this.isCurrentChapter(ch) ? Theme.alphaOf(this.palAccent, 0.16) : '#14FFFFFF')
                   .borderRadius(10)
-                  .onClick(() => {
-                    this.skipDisabledIdx = ch.kind === 'nsfw' ? ch.idx : -1;
-                    this.seekTo(Math.floor(ch.start_ms / 1000));
-                    this.showChaptersDrawer = false;
-                  })
+                  .alignItems(VerticalAlign.Center)
                 }, (ch: MediaChapter) => `pch-${ch.idx}-${this.plotOnly ? 1 : 0}`)
               }
               .width('100%')
             }
-            .constraintSize({ maxHeight: 240 })
+            .constraintSize({
+              maxHeight: this.viewMode === 'portrait' ? Math.max(90, this.videoH() - 88) : 240
+            })
             .scrollBar(BarState.Off)
           }
           .width('100%')
@@ -5041,6 +5513,7 @@ export struct PlayerView {
         .justifyContent(FlexAlign.End)
         .backgroundColor('#66000000')
         .onClick(() => {
+          this.chapterBookmarkNotice = '';
           this.showChaptersDrawer = false;
         })
       }

@@ -3,6 +3,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
+  Bookmark,
   Camera,
   Download,
   ExternalLink,
@@ -57,6 +58,7 @@ import {
 import { fetchLocalCopies, type CopySource } from '@/api/localCopies';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
+import { useSaveBookmark } from '../components/PersonalMemory';
 import type { MediaChapter } from '@/types/amane';
 
 const RATES = [0.75, 1, 1.25, 1.5, 2];
@@ -114,6 +116,48 @@ function matchesSourceKey(source: { id?: number } | undefined, key: string): boo
 function getSourceFileKey(source: { id?: number } | undefined): string {
   const id = source?.id;
   return typeof id === 'number' && Number.isFinite(id) && id > 0 ? `f${id}` : '';
+}
+
+function parseSourceIdFromFileKey(key: string): number | null {
+  const match = /^f([1-9]\d*)$/.exec(key.trim());
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parseTimeInputToSec(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isSafeInteger(secs) && secs >= 0 ? secs : null;
+  }
+  const parts = trimmed.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (!parts.every((p) => /^\d{1,3}$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (parts.length === 2) {
+    const [m, s] = nums;
+    if (s >= 60) return null;
+    const total = m * 60 + s;
+    return Number.isSafeInteger(total) && total >= 0 ? total : null;
+  }
+  const [h, m, s] = nums;
+  if (m >= 60 || s >= 60) return null;
+  const total = h * 3600 + m * 60 + s;
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+}
+
+function formatSpanLabel(spanSec: number): string {
+  const secs = Math.max(0, Math.floor(spanSec));
+  if (secs < 60) return `${secs} 秒`;
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const rem = secs % 60;
+  if (h > 0) {
+    return rem > 0 ? `${h} 小时 ${m} 分 ${rem} 秒` : m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  }
+  return rem > 0 ? `${m} 分 ${rem} 秒` : `${m} 分`;
 }
 
 function createEmptyPlaybackSession(
@@ -184,6 +228,12 @@ export const PlayerPage: React.FC = () => {
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
   const [clipStartSec, setClipStartSec] = useState(0);
   const [clipDurSec, setClipDurSec] = useState<3 | 5>(3);
+  const [bookmarkEndSec, setBookmarkEndSec] = useState(0);
+  const [clipStartText, setClipStartText] = useState(() => formatTime(0));
+  const [bookmarkEndText, setBookmarkEndText] = useState(() => formatTime(0));
+  const [bookmarkBusyKey, setBookmarkBusyKey] = useState('');
+  const bookmarkSubmitLockRef = useRef(false);
+  const bookmarkSubmitReqIdRef = useRef(0);
   const [clipBusy, setClipBusy] = useState('');
   const [clipActorId, setClipActorId] = useState<number>(0);
   const [exportedGif, setExportedGif] = useState<{ url: string; downloadUrl: string; filename: string; sizeKb: number } | null>(null);
@@ -225,7 +275,7 @@ export const PlayerPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const { data: savedStreamKey = '' } = useQuery({
+  const { data: savedStreamKey = '', isLoading: savedStreamLoading } = useQuery({
     queryKey: ['stream-choice', metaId],
     queryFn: () => fetchStreamChoice(metaId),
     enabled: metaId > 0 && !fileKey,
@@ -581,6 +631,212 @@ export const PlayerPage: React.FC = () => {
   };
 
   const routeKey = `${metaId}|${fileKey}|${validStartSec}`;
+  const resolvedPlayingSource = effectiveKey
+    ? matchedSource
+    : !savedStreamLoading
+      ? v1Sources[0]
+      : undefined;
+  const resolvedPlayingFileKey = getSourceFileKey(resolvedPlayingSource);
+  const parsedPlayingSourceId = parseSourceIdFromFileKey(resolvedPlayingFileKey);
+  const expectedPlayingToken = useNativeMpv
+    ? absPlayUrl && resolvedPlayingFileKey
+      ? `mpv:${metaId}:${resolvedPlayingFileKey}:${absPlayUrl}`
+      : ''
+    : streamUrl && resolvedPlayingFileKey
+      ? `web:${metaId}:${resolvedPlayingFileKey}:${streamUrl}`
+      : '';
+  const hasLoadedPlaybackSource = Boolean(
+    metaId > 0 &&
+    !transport.isDemoMode() &&
+    streamReady &&
+    !requestedSourceMissing &&
+    !detailLoading &&
+    !(canonicalKey && v1Loading) &&
+    !(!fileKey && !activeKeyOverride && savedStreamLoading) &&
+    !playError &&
+    parsedPlayingSourceId !== null &&
+    resolvedPlayingSource?.id === parsedPlayingSourceId &&
+    activeSourceToken &&
+    activeSourceToken === expectedPlayingToken,
+  );
+  const bookmarkSourceId = hasLoadedPlaybackSource ? parsedPlayingSourceId : null;
+  const bookmarkFileKey = hasLoadedPlaybackSource ? resolvedPlayingFileKey : '';
+  const bookmarkVersionIdx =
+    hasLoadedPlaybackSource && resolvedPlayingSource?.id
+      ? v1Sources.findIndex((s) => s.id === resolvedPlayingSource.id)
+      : -1;
+  const bookmarkVersionLabel =
+    hasLoadedPlaybackSource && resolvedPlayingSource
+      ? formatVersionLabel(
+          resolvedPlayingSource,
+          bookmarkVersionIdx >= 0 ? bookmarkVersionIdx : 0,
+          bookmarkSourceId ? copySourceById.get(bookmarkSourceId) : undefined,
+        )
+      : '当前版本未就绪';
+  const bookmarkScopeKey = `${routeKey}|${bookmarkFileKey || 'none'}|${activeSourceToken || 'idle'}`;
+  const {
+    enabled: bookmarkEnabled,
+    saving: bookmarkSaving,
+    save: saveBookmark,
+  } = useSaveBookmark(metaId, bookmarkScopeKey);
+
+  const knownDurationSec = totalSec > 0 && Number.isFinite(totalSec) ? totalSec : 0;
+  const knownDurationMs = knownDurationSec > 0 ? Math.floor(knownDurationSec * 1000) : 0;
+  const maxDurationWholeSec = knownDurationSec > 0 ? Math.floor(knownDurationSec) : 0;
+
+  const parsedClipStartSec = parseTimeInputToSec(clipStartText);
+  const parsedBookmarkEndSec = parseTimeInputToSec(bookmarkEndText);
+  const validClipStart = parsedClipStartSec !== null && parsedClipStartSec === clipStartSec &&
+    (knownDurationSec <= 0 || parsedClipStartSec < knownDurationSec);
+  const segmentStartMs = parsedClipStartSec !== null ? parsedClipStartSec * 1000 : null;
+  const segmentEndMs = parsedBookmarkEndSec !== null ? parsedBookmarkEndSec * 1000 : null;
+  const segmentSpanSec =
+    parsedClipStartSec !== null && parsedBookmarkEndSec !== null && parsedBookmarkEndSec > parsedClipStartSec
+      ? parsedBookmarkEndSec - parsedClipStartSec
+      : 0;
+  let segmentValidationError = '';
+  if (parsedClipStartSec === null) {
+    segmentValidationError = '请输入有效起点时间（如 01:20 或 80）';
+  } else if (parsedBookmarkEndSec === null) {
+    segmentValidationError = '请输入有效终点时间（如 02:30 或 150）';
+  } else if (segmentStartMs === null || segmentEndMs === null || segmentStartMs < 0) {
+    segmentValidationError = '起点不能早于 00:00';
+  } else if (segmentEndMs <= segmentStartMs) {
+    segmentValidationError = '终点须晚于起点';
+  } else if (knownDurationMs > 0 && segmentEndMs > knownDurationMs) {
+    segmentValidationError = `终点不能超过当前视频总时长（${formatTime(knownDurationSec)}）`;
+  }
+  const canSaveSegment = Boolean(
+    bookmarkEnabled &&
+    bookmarkSourceId !== null &&
+    !bookmarkSaving &&
+    !bookmarkBusyKey &&
+    !segmentValidationError &&
+    segmentStartMs !== null &&
+    segmentEndMs !== null,
+  );
+
+  const prevBookmarkScopeRef = useRef(bookmarkScopeKey);
+  useEffect(() => {
+    if (prevBookmarkScopeRef.current === bookmarkScopeKey) return;
+    prevBookmarkScopeRef.current = bookmarkScopeKey;
+    bookmarkSubmitReqIdRef.current += 1;
+    bookmarkSubmitLockRef.current = false;
+    setClipPanelOpen(false);
+    setClipStartSec(0);
+    setBookmarkEndSec(0);
+    setClipStartText(formatTime(0));
+    setBookmarkEndText(formatTime(0));
+    setExportedGif(null);
+    setBookmarkBusyKey('');
+  }, [bookmarkScopeKey]);
+
+  const openClipPanel = () => {
+    const rawNow = Number.isFinite(currentTime) && currentTime > 0 ? Math.floor(currentTime) : 0;
+    const initStart =
+      maxDurationWholeSec > 0 ? Math.min(rawNow, Math.max(0, maxDurationWholeSec - 1)) : rawNow;
+    const initEnd =
+      maxDurationWholeSec > 0 ? Math.min(maxDurationWholeSec, initStart + 15) : initStart + 15;
+    setClipStartSec(initStart);
+    setBookmarkEndSec(initEnd);
+    setClipStartText(formatTime(initStart));
+    setBookmarkEndText(formatTime(initEnd));
+    setExportedGif(null);
+    setChromeVisible(true);
+    setClipPanelOpen(true);
+  };
+
+  const toggleClipPanel = () => {
+    if (clipPanelOpen) {
+      setClipPanelOpen(false);
+    } else {
+      openClipPanel();
+    }
+  };
+
+  const syncClipStartToCurrent = () => {
+    const rawNow = Number.isFinite(currentTime) && currentTime > 0 ? Math.floor(currentTime) : 0;
+    const nextStart = maxDurationWholeSec > 0 ? Math.min(rawNow, maxDurationWholeSec) : rawNow;
+    setClipStartSec(nextStart);
+    setClipStartText(formatTime(nextStart));
+    const curEnd = parsedBookmarkEndSec ?? bookmarkEndSec;
+    if (curEnd <= nextStart) {
+      const nextEnd =
+        maxDurationWholeSec > 0 ? Math.min(maxDurationWholeSec, nextStart + 15) : nextStart + 15;
+      setBookmarkEndSec(nextEnd);
+      setBookmarkEndText(formatTime(nextEnd));
+    }
+  };
+
+  const syncBookmarkEndToCurrent = () => {
+    const rawNow = Number.isFinite(currentTime) && currentTime > 0 ? Math.floor(currentTime) : 0;
+    const nextEnd = maxDurationWholeSec > 0 ? Math.min(rawNow, maxDurationWholeSec) : rawNow;
+    setBookmarkEndSec(nextEnd);
+    setBookmarkEndText(formatTime(nextEnd));
+  };
+
+  const applySegmentPresetSec = (deltaSec: number) => {
+    const baseStart = parsedClipStartSec ?? clipStartSec;
+    const candidate = baseStart + deltaSec;
+    const nextEnd = maxDurationWholeSec > 0 ? Math.min(maxDurationWholeSec, candidate) : candidate;
+    setBookmarkEndSec(nextEnd);
+    setBookmarkEndText(formatTime(nextEnd));
+  };
+
+  const handleSaveBookmark = async (
+    kind: 'chapter' | 'segment',
+    startMs: number,
+    endMs: number,
+    busyKey: string,
+  ) => {
+    if (!bookmarkEnabled || bookmarkSaving || bookmarkSubmitLockRef.current) return;
+    const sourceIdAtClick = bookmarkSourceId;
+    const fileKeyAtClick = bookmarkFileKey;
+    const tokenAtClick = activeSourceToken;
+    const streamUrlAtClick = streamUrl;
+    const waitForVersion = () => pushToast('正在确认播放位置，请等画面就绪后再收藏。', 'info');
+    if (!sourceIdAtClick || !fileKeyAtClick || !tokenAtClick) return waitForVersion();
+    if (
+      !Number.isInteger(startMs) ||
+      !Number.isInteger(endMs) ||
+      startMs < 0 ||
+      startMs >= endMs
+    ) {
+      return;
+    }
+    if (kind === 'segment' && knownDurationMs > 0 && endMs > knownDurationMs) {
+      return;
+    }
+    if (!useNativeMpv) {
+      const v = videoRef.current;
+      if (!v || !streamUrlAtClick || v.getAttribute('src') !== streamUrlAtClick || v.seeking || v.readyState < 2) {
+        return waitForVersion();
+      }
+    }
+    const session = playbackSessionRef.current;
+    if (session.sourceToken !== tokenAtClick || session.fileKey !== fileKeyAtClick) return waitForVersion();
+
+    const reqId = ++bookmarkSubmitReqIdRef.current;
+    bookmarkSubmitLockRef.current = true;
+    setBookmarkBusyKey(busyKey);
+    try {
+      await saveBookmark({
+        kind,
+        source_id: sourceIdAtClick,
+        start_ms: startMs,
+        end_ms: endMs,
+      });
+    } catch {
+      // Save error feedback is handled by useSaveBookmark.
+    } finally {
+      if (bookmarkSubmitReqIdRef.current === reqId) {
+        bookmarkSubmitLockRef.current = false;
+        if (!unmountedRef.current) {
+          setBookmarkBusyKey('');
+        }
+      }
+    }
+  };
   const prevRouteKeyRef = useRef(routeKey);
   useEffect(() => {
     if (prevRouteKeyRef.current === routeKey) return;
@@ -951,7 +1207,14 @@ export const PlayerPage: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
@@ -971,12 +1234,16 @@ export const PlayerPage: React.FC = () => {
         e.preventDefault();
         void handleSnap();
       } else if (e.key === 'Escape') {
-        navigate(-1);
+        if (clipPanelOpen) {
+          setClipPanelOpen(false);
+        } else {
+          navigate(-1);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv]);
+  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv, clipPanelOpen]);
 
   const activeChapter = useMemo(() => {
     const ms = currentTime * 1000;
@@ -1731,198 +1998,11 @@ export const PlayerPage: React.FC = () => {
                 <GlassCapsule
                   size="sm"
                   active={clipPanelOpen}
-                  onClick={() => {
-                    if (!clipPanelOpen) {
-                      setClipStartSec(Math.max(0, Math.floor(currentTime)));
-                      setExportedGif(null);
-                    }
-                    setClipPanelOpen((v) => !v);
-                  }}
-                  title="截取当前画面为高清 GIF、动态封面、演员动态肖像或高光片段"
+                  onClick={toggleClipPanel}
+                  title="收藏私人回看片段，或截取 GIF、动态封面、演员动态肖像与高光片段"
                 >
-                  <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 截动图
+                  <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 存片段 / 动图
                 </GlassCapsule>
-
-                {clipPanelOpen ? (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-full mb-1 left-2.5 right-2.5 w-auto max-w-[20rem] mx-auto max-h-[calc(100vh-8rem)] overflow-y-auto md:bottom-11 md:mb-0 md:left-auto md:right-0 md:w-80 md:max-w-none md:mx-0 md:max-h-none md:overflow-visible rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-3.5 md:p-4 shadow-2xl space-y-3 text-xs z-40"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="font-semibold text-white flex items-center gap-1.5">
-                        <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 截取动图 · {formatTime(clipStartSec)}
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setClipStartSec(Math.max(0, Math.floor(currentTime)))}
-                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
-                        >
-                          同步当前秒
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setClipPanelOpen(false)}
-                          className="p-0.5 text-white/60 hover:text-white cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--text-dim)]">片段时长</span>
-                      <div className="flex items-center gap-1.5">
-                        {([3, 5] as const).map((sec) => (
-                          <GlassCapsule key={sec} size="sm" active={clipDurSec === sec} onClick={() => setClipDurSec(sec)}>
-                            {sec} 秒
-                          </GlassCapsule>
-                        ))}
-                      </div>
-                    </div>
-
-                    {Array.isArray(detail?.actor_details) && detail.actor_details.length > 1 ? (
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[var(--text-dim)] shrink-0">目标演员</span>
-                        <select
-                          value={clipActorId}
-                          onChange={(e) => setClipActorId(Number(e.target.value) || 0)}
-                          className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
-                        >
-                          <option value={0} className="bg-[#161215]">默认主演（自动识别）</option>
-                          {detail.actor_details.map((a) => (
-                            <option key={a.id} value={a.id} className="bg-[#161215]">{a.name}</option>
-                          ))}
-                        </select>
-                      </div>
-                    ) : null}
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <GlassCapsule
-                        size="sm"
-                        disabled={Boolean(clipBusy)}
-                        onClick={async () => {
-                          setClipBusy('gif');
-                          try {
-                            const res = await exportClipGif(metaId, {
-                              start_sec: clipStartSec,
-                              duration_sec: clipDurSec,
-                              height: 720,
-                              source_id: primarySource?.id || 0,
-                            });
-                            const previewUrl = transport.resolveMediaUrl(res.url);
-                            const downloadUrl = transport.resolveMediaUrl(res.download_url);
-                            setExportedGif({
-                              url: previewUrl,
-                              downloadUrl,
-                              filename: res.filename,
-                              sizeKb: Math.round((res.size_bytes || 0) / 1024),
-                            });
-                            const a = document.createElement('a');
-                            a.href = downloadUrl;
-                            a.download = res.filename;
-                            document.body.appendChild(a);
-                            a.click();
-                            a.remove();
-                            pushToast(`已导出 ${clipDurSec}s 高清 GIF (${Math.round((res.size_bytes || 0) / 1024)} KB)`, 'accent');
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '导出 GIF 失败', 'danger');
-                          } finally {
-                            setClipBusy('');
-                          }
-                        }}
-                      >
-                        <Download className="w-3.5 h-3.5 text-[var(--ink)]" />
-                        {clipBusy === 'gif' ? '导出中…' : '下载 GIF'}
-                      </GlassCapsule>
-
-                      <GlassCapsule
-                        size="sm"
-                        disabled={Boolean(clipBusy)}
-                        onClick={async () => {
-                          setClipBusy('cover');
-                          try {
-                            await applyClipAction(metaId, {
-                              target: 'item_cover',
-                              start_sec: clipStartSec,
-                              duration_sec: clipDurSec,
-                              source_id: primarySource?.id || 0,
-                            });
-                            pushToast('已设为本片动态封面（首页横幅与悬停预览生效）', 'accent');
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '设置动态封面失败', 'danger');
-                          } finally {
-                            setClipBusy('');
-                          }
-                        }}
-                      >
-                        <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)]" />
-                        {clipBusy === 'cover' ? '生成中…' : '本片动态封面'}
-                      </GlassCapsule>
-
-                      <GlassCapsule
-                        size="sm"
-                        disabled={Boolean(clipBusy)}
-                        onClick={async () => {
-                          setClipBusy('actor');
-                          try {
-                            await applyClipAction(metaId, {
-                              target: 'actor_portrait',
-                              start_sec: clipStartSec,
-                              duration_sec: Math.min(3, clipDurSec),
-                              actor_id: clipActorId || undefined,
-                              source_id: primarySource?.id || 0,
-                            });
-                            pushToast('已更新演员动态肖像', 'accent');
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '更新演员动态肖像失败', 'danger');
-                          } finally {
-                            setClipBusy('');
-                          }
-                        }}
-                      >
-                        <UserCheck className="w-3.5 h-3.5 text-[var(--ink)]" />
-                        {clipBusy === 'actor' ? '生成中…' : '演员动态肖像'}
-                      </GlassCapsule>
-
-                      <GlassCapsule
-                        size="sm"
-                        disabled={Boolean(clipBusy)}
-                        onClick={async () => {
-                          setClipBusy('highlight');
-                          try {
-                            await applyClipAction(metaId, {
-                              target: 'highlight',
-                              start_sec: clipStartSec,
-                              duration_sec: Math.min(3, clipDurSec),
-                              source_id: primarySource?.id || 0,
-                            });
-                            pushToast('已存入高光片段墙（含悬停动图）', 'accent');
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '存入高光片段墙失败', 'danger');
-                          } finally {
-                            setClipBusy('');
-                          }
-                        }}
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-                        {clipBusy === 'highlight' ? '保存中…' : '存入高光墙'}
-                      </GlassCapsule>
-                    </div>
-
-                    {exportedGif ? (
-                      <div className="rounded-xl overflow-hidden border border-white/15 bg-black/50 space-y-1.5 p-2">
-                        <img src={exportedGif.url} alt={exportedGif.filename} className="w-full rounded-lg object-cover max-h-36" />
-                        <div className="flex items-center justify-between text-[11px] text-[var(--text-dim)]">
-                          <span>{exportedGif.sizeKb} KB</span>
-                          <a href={exportedGif.downloadUrl} download={exportedGif.filename} className="text-[var(--ink)] hover:underline">
-                            重新下载
-                          </a>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
               </div>
 
               {caps.supportsPip ? (
@@ -1942,28 +2022,48 @@ export const PlayerPage: React.FC = () => {
       {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记 */}
       {drawerOpen ? (
         <aside className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto">
-          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
-            <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">章节与字幕</span>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => void handleSnap()}
-                title="截取当前画面"
-                aria-label="截取当前画面"
-                className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-[var(--soft)] hover:bg-white/15 border border-[var(--stroke-hi)] text-xs font-medium text-white/95 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
-              >
-                <Camera className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 截帧
-              </button>
-              <button
-                type="button"
-                onClick={() => setDrawerOpen(false)}
-                title="收起章节与字幕侧栏"
-                aria-label="收起章节与字幕侧栏"
-                className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-[var(--stroke)] text-xs text-white/90 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5 shrink-0" /> 收起
-              </button>
+          <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">章节与字幕</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleSnap()}
+                  title="截取当前画面"
+                  aria-label="截取当前画面"
+                  className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-[var(--soft)] hover:bg-white/15 border border-[var(--stroke-hi)] text-xs font-medium text-white/95 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 截帧
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  title="收起章节与字幕侧栏"
+                  aria-label="收起章节与字幕侧栏"
+                  className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-[var(--stroke)] text-xs text-white/90 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5 shrink-0" /> 收起
+                </button>
+              </div>
             </div>
+            <button
+              type="button"
+              aria-expanded={clipPanelOpen}
+              onClick={toggleClipPanel}
+              title="直接打开收藏片段与动图面板"
+              className={[
+                'w-full inline-flex items-center justify-between gap-2 min-h-9 px-3 py-1.5 rounded-xl border text-xs font-medium whitespace-nowrap touch-manipulation cursor-pointer transition-colors',
+                clipPanelOpen
+                  ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)]'
+                  : 'bg-white/[0.06] hover:bg-white/10 border-[var(--stroke)] text-white/95',
+              ].join(' ')}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <Bookmark className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                <span className="truncate">存片段 / 动图</span>
+              </span>
+              <span className="text-[11px] text-[var(--text-dim)] tabular-nums shrink-0">{formatTime(currentTime)}</span>
+            </button>
           </div>
           <div className="flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto md:contents">
           {/* 1. 字幕轨 + 偏移 + 样式 */}
@@ -2127,26 +2227,66 @@ export const PlayerPage: React.FC = () => {
               <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
                 {chapters.map((ch) => {
                   const isCur = activeChapter?.idx === ch.idx;
+                  const chapterKey = `chapter:${ch.idx}`;
+                  const chapterRangeValid =
+                    typeof ch.start_ms === 'number' &&
+                    typeof ch.end_ms === 'number' &&
+                    Number.isInteger(ch.start_ms) &&
+                    Number.isInteger(ch.end_ms) &&
+                    ch.start_ms >= 0 &&
+                    ch.start_ms < ch.end_ms;
+                  const canSaveChapter = Boolean(
+                    bookmarkEnabled &&
+                    bookmarkSourceId !== null &&
+                    chapterRangeValid &&
+                    !bookmarkSaving &&
+                    !bookmarkBusyKey,
+                  );
+                  const chapterDisabledHint = !bookmarkEnabled
+                    ? '当前账号或隐私设置暂不支持收藏'
+                    : bookmarkSourceId === null
+                      ? '等待当前播放版本就绪后可收藏'
+                      : !chapterRangeValid
+                        ? '本章起止时间无效'
+                        : `收藏本章回看区间（${formatMs(ch.start_ms)} - ${formatMs(ch.end_ms)}）`;
                   return (
-                    <button
+                    <div
                       key={ch.idx}
-                      type="button"
-                      onClick={() => seekTo(ch.start_ms / 1000)}
                       className={[
-                        'w-full p-2.5 rounded-xl text-left transition-colors cursor-pointer space-y-1 border',
+                        'w-full rounded-xl transition-colors border flex items-center gap-1.5',
                         isCur
                           ? 'bg-[rgba(var(--accent-rgb),0.2)] border-[rgba(var(--ink-rgb),0.55)]'
                           : 'bg-white/[0.04] border-transparent hover:bg-white/[0.08]',
                       ].join(' ')}
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
-                          {ch.kind === 'plot' ? '剧情' : '高潮'}
-                        </span>
-                        <span className="text-[var(--text-dim)] tabular-nums">{formatMs(ch.start_ms)}</span>
-                      </div>
-                      <div className="text-xs font-medium text-white line-clamp-1">{ch.title}</div>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => seekTo(ch.start_ms / 1000)}
+                        className="min-w-0 flex-1 p-2.5 text-left cursor-pointer space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
+                            {ch.kind === 'plot' ? '剧情' : '高潮'}
+                          </span>
+                          <span className="text-[var(--text-dim)] tabular-nums">{formatMs(ch.start_ms)}</span>
+                        </div>
+                        <div className="text-xs font-medium text-white line-clamp-1">{ch.title}</div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canSaveChapter}
+                        onClick={() => {
+                          if (!chapterRangeValid) return;
+                          void handleSaveBookmark('chapter', ch.start_ms, ch.end_ms, chapterKey);
+                        }}
+                        title={chapterDisabledHint}
+                        aria-label={`收藏本章 ${ch.title}`}
+                        className="mr-2 px-2 py-1.5 min-h-8 rounded-lg bg-white/10 hover:bg-white/20 border border-[var(--stroke)] text-[11px] font-medium text-white/90 inline-flex items-center gap-1 shrink-0 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
+                      >
+                        <Bookmark className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                        {bookmarkBusyKey === chapterKey ? '保存中…' : '收藏本章'}
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -2195,6 +2335,356 @@ export const PlayerPage: React.FC = () => {
           </div>
           </div>
         </aside>
+      ) : null}
+
+      {clipPanelOpen ? (
+        <div
+          className="fixed inset-0 z-40 flex items-end justify-center p-3 bg-black/50 md:bg-transparent md:pointer-events-none md:block"
+          onClick={() => setClipPanelOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-label="存片段 / 动图"
+            onClick={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            className={[
+              'pointer-events-auto w-full max-w-[22rem] max-h-[calc(100dvh-2.5rem)] flex flex-col rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] shadow-2xl text-xs overflow-hidden',
+              'md:fixed md:bottom-20 md:w-80 md:max-w-none md:max-h-[calc(100vh-6.5rem)]',
+              drawerOpen ? 'md:right-[21.25rem]' : 'md:right-5',
+            ].join(' ')}
+          >
+            <div className="shrink-0 px-3.5 py-2.5 md:px-4 md:py-3 border-b border-[var(--stroke)] flex items-center justify-between gap-2">
+              <div className="font-semibold text-white flex items-center gap-1.5 min-w-0">
+                <Bookmark className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                <span className="truncate">存片段 / 动图</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                  当前 {formatTime(currentTime)}
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭存片段与动图面板"
+                  onClick={() => setClipPanelOpen(false)}
+                  className="p-1 rounded-lg text-white/60 hover:text-white hover:bg-white/10 cursor-pointer touch-manipulation"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 md:p-4 space-y-3">
+              {/* 主操作区：私人回看片段收藏 */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.08] border border-white/15 text-[10px] text-white/85 truncate max-w-[11rem]">
+                    {bookmarkVersionLabel}
+                  </span>
+                  {knownDurationSec > 0 ? (
+                    <span className="text-[11px] text-[var(--text-dim)] tabular-nums shrink-0">
+                      总长 {formatTime(knownDurationSec)}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[var(--text-dim)]">私人回看区间</span>
+                    <span className="font-semibold text-white tabular-nums">
+                      {parsedClipStartSec !== null && parsedBookmarkEndSec !== null
+                        ? `${formatTime(parsedClipStartSec)} — ${formatTime(parsedBookmarkEndSec)}`
+                        : '待确认'}
+                      {segmentSpanSec > 0 ? (
+                        <span className="ml-1 text-[var(--ink)] font-normal">· {formatSpanLabel(segmentSpanSec)}</span>
+                      ) : null}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="player-bookmark-start" className="text-[11px] text-[var(--text-dim)] shrink-0">
+                      起点
+                    </label>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        id="player-bookmark-start"
+                        type="text"
+                        inputMode="numeric"
+                        value={clipStartText}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setClipStartText(val);
+                          const parsed = parseTimeInputToSec(val);
+                          if (parsed !== null) setClipStartSec(parsed);
+                        }}
+                        onBlur={() => {
+                          const parsed = parseTimeInputToSec(clipStartText);
+                          if (parsed !== null) setClipStartText(formatTime(parsed));
+                        }}
+                        placeholder="00:00"
+                        className="w-24 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-xs text-white tabular-nums focus:outline-none focus:border-[var(--ink)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={syncClipStartToCurrent}
+                        title="将当前播放秒设为起点"
+                        aria-label="起点同步当前秒"
+                        className="text-[11px] text-[var(--ink)] hover:underline whitespace-nowrap cursor-pointer touch-manipulation"
+                      >
+                        同步当前秒
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="player-bookmark-end" className="text-[11px] text-[var(--text-dim)] shrink-0">
+                      终点
+                    </label>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        id="player-bookmark-end"
+                        type="text"
+                        inputMode="numeric"
+                        value={bookmarkEndText}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setBookmarkEndText(val);
+                          const parsed = parseTimeInputToSec(val);
+                          if (parsed !== null) setBookmarkEndSec(parsed);
+                        }}
+                        onBlur={() => {
+                          const parsed = parseTimeInputToSec(bookmarkEndText);
+                          if (parsed !== null) setBookmarkEndText(formatTime(parsed));
+                        }}
+                        placeholder="00:15"
+                        className="w-24 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-xs text-white tabular-nums focus:outline-none focus:border-[var(--ink)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={syncBookmarkEndToCurrent}
+                        title="将当前播放秒设为终点"
+                        aria-label="终点同步当前秒"
+                        className="text-[11px] text-[var(--ink)] hover:underline whitespace-nowrap cursor-pointer touch-manipulation"
+                      >
+                        同步当前秒
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                    <span className="text-[11px] text-[var(--text-dim)] shrink-0">片段时长</span>
+                    <div className="flex flex-wrap items-center justify-end gap-1">
+                      {[
+                        { sec: 15, label: '15秒' },
+                        { sec: 30, label: '30秒' },
+                        { sec: 60, label: '1分' },
+                        { sec: 180, label: '3分' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.sec}
+                          type="button"
+                          disabled={!validClipStart}
+                          aria-pressed={segmentSpanSec === preset.sec}
+                          onClick={() => applySegmentPresetSec(preset.sec)}
+                          className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 aria-pressed:bg-[var(--ink)] aria-pressed:text-[var(--bg-root)] disabled:opacity-45 text-[11px] text-white/90 tabular-nums cursor-pointer touch-manipulation"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {!bookmarkEnabled ? (
+                  <p className="text-[11px] text-[var(--gold)]">当前账号或隐私设置暂不可收藏回看片段</p>
+                ) : bookmarkSourceId === null ? (
+                  <p className="text-[11px] text-[var(--gold)]">等待当前播放版本加载就绪后可收藏</p>
+                ) : segmentValidationError ? (
+                  <p className="text-[11px] text-[var(--gold)]">{segmentValidationError}</p>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-faint)]">只记下位置，回看时打开原版</p>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!canSaveSegment}
+                  onClick={() => {
+                    if (segmentStartMs === null || segmentEndMs === null) return;
+                    void handleSaveBookmark('segment', segmentStartMs, segmentEndMs, 'segment');
+                  }}
+                  className="w-full min-h-9 px-3 py-2 rounded-xl cta-gem text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
+                >
+                  <Bookmark className="w-3.5 h-3.5 shrink-0" />
+                  {bookmarkBusyKey === 'segment' ? '保存中…' : '收藏片段'}
+                </button>
+              </div>
+
+              {/* 次操作区：原有动图 / 动态封面 / 肖像 / 高光墙 */}
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-white flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                    <span>截取动图{validClipStart ? ` · ${formatTime(clipStartSec)} 起 ${clipDurSec} 秒` : ''}</span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-faint)]">
+                    {validClipStart ? '动图与封面沿用上方起点，时长单独设置' : '请先在上方填入有效的起点'}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--text-dim)]">动图时长</span>
+                  <div className="flex items-center gap-1.5">
+                    {([3, 5] as const).map((sec) => (
+                      <GlassCapsule key={sec} size="sm" active={clipDurSec === sec} onClick={() => setClipDurSec(sec)}>
+                        {sec} 秒
+                      </GlassCapsule>
+                    ))}
+                  </div>
+                </div>
+
+                {Array.isArray(detail?.actor_details) && detail.actor_details.length > 1 ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-dim)] shrink-0">目标演员</span>
+                    <select
+                      value={clipActorId}
+                      onChange={(e) => setClipActorId(Number(e.target.value) || 0)}
+                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
+                    >
+                      <option value={0} className="bg-[#161215]">默认主演（自动识别）</option>
+                      {detail.actor_details.map((a) => (
+                        <option key={a.id} value={a.id} className="bg-[#161215]">{a.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <GlassCapsule
+                    size="sm"
+                    disabled={Boolean(clipBusy) || !validClipStart}
+                    onClick={async () => {
+                      setClipBusy('gif');
+                      try {
+                        const res = await exportClipGif(metaId, {
+                          start_sec: clipStartSec,
+                          duration_sec: clipDurSec,
+                          height: 720,
+                          source_id: primarySource?.id || 0,
+                        });
+                        const previewUrl = transport.resolveMediaUrl(res.url);
+                        const downloadUrl = transport.resolveMediaUrl(res.download_url);
+                        setExportedGif({
+                          url: previewUrl,
+                          downloadUrl,
+                          filename: res.filename,
+                          sizeKb: Math.round((res.size_bytes || 0) / 1024),
+                        });
+                        const a = document.createElement('a');
+                        a.href = downloadUrl;
+                        a.download = res.filename;
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                        pushToast(`已导出 ${clipDurSec}s 高清 GIF (${Math.round((res.size_bytes || 0) / 1024)} KB)`, 'accent');
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '导出 GIF 失败', 'danger');
+                      } finally {
+                        setClipBusy('');
+                      }
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5 text-[var(--ink)]" />
+                    {clipBusy === 'gif' ? '导出中…' : '下载 GIF'}
+                  </GlassCapsule>
+
+                  <GlassCapsule
+                    size="sm"
+                    disabled={Boolean(clipBusy) || !validClipStart}
+                    onClick={async () => {
+                      setClipBusy('cover');
+                      try {
+                        await applyClipAction(metaId, {
+                          target: 'item_cover',
+                          start_sec: clipStartSec,
+                          duration_sec: clipDurSec,
+                          source_id: primarySource?.id || 0,
+                        });
+                        pushToast('已设为本片动态封面（首页横幅与悬停预览生效）', 'accent');
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '设置动态封面失败', 'danger');
+                      } finally {
+                        setClipBusy('');
+                      }
+                    }}
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)]" />
+                    {clipBusy === 'cover' ? '生成中…' : '本片动态封面'}
+                  </GlassCapsule>
+
+                  <GlassCapsule
+                    size="sm"
+                    disabled={Boolean(clipBusy) || !validClipStart}
+                    onClick={async () => {
+                      setClipBusy('actor');
+                      try {
+                        await applyClipAction(metaId, {
+                          target: 'actor_portrait',
+                          start_sec: clipStartSec,
+                          duration_sec: Math.min(3, clipDurSec),
+                          actor_id: clipActorId || undefined,
+                          source_id: primarySource?.id || 0,
+                        });
+                        pushToast('已更新演员动态肖像', 'accent');
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '更新演员动态肖像失败', 'danger');
+                      } finally {
+                        setClipBusy('');
+                      }
+                    }}
+                  >
+                    <UserCheck className="w-3.5 h-3.5 text-[var(--ink)]" />
+                    {clipBusy === 'actor' ? '生成中…' : '演员动态肖像'}
+                  </GlassCapsule>
+
+                  <GlassCapsule
+                    size="sm"
+                    disabled={Boolean(clipBusy) || !validClipStart}
+                    onClick={async () => {
+                      setClipBusy('highlight');
+                      try {
+                        await applyClipAction(metaId, {
+                          target: 'highlight',
+                          start_sec: clipStartSec,
+                          duration_sec: Math.min(3, clipDurSec),
+                          source_id: primarySource?.id || 0,
+                        });
+                        pushToast('已存入高光片段墙（含悬停动图）', 'accent');
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '存入高光片段墙失败', 'danger');
+                      } finally {
+                        setClipBusy('');
+                      }
+                    }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+                    {clipBusy === 'highlight' ? '保存中…' : '存入高光墙'}
+                  </GlassCapsule>
+                </div>
+
+                {exportedGif ? (
+                  <div className="rounded-xl overflow-hidden border border-white/15 bg-black/50 space-y-1.5 p-2">
+                    <img src={exportedGif.url} alt={exportedGif.filename} className="w-full rounded-lg object-cover max-h-36" />
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-dim)]">
+                      <span>{exportedGif.sizeKb} KB</span>
+                      <a href={exportedGif.downloadUrl} download={exportedGif.filename} className="text-[var(--ink)] hover:underline">
+                        重新下载
+                      </a>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );

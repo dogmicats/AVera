@@ -16,6 +16,7 @@ import '../widgets/glass_kit.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/personal_tags.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/saved_range.dart';
 import '../widgets/stills_wall.dart';
 import 'image_viewer_page.dart';
 import 'library_page.dart';
@@ -68,6 +69,9 @@ class _DetailPageState extends State<DetailPage> {
   int _loadSeq = 0;
   int _jumpRequest = 0;
   int _progressRefreshSeq = 0;
+  int _bookmarkSeq = 0;
+  String _bookmarkBusyKey = '';
+  bool _bookmarkSheetOpen = false;
   String _loadedScopeKey = '';
   final Object _focusToken = Object();
   bool _focusRegistered = false;
@@ -119,6 +123,10 @@ class _DetailPageState extends State<DetailPage> {
     _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     if (!_routeCurrent) {
       _jumpRequest++;
+      if (!_bookmarkSheetOpen) {
+        _bookmarkSeq++;
+        _bookmarkBusyKey = '';
+      }
       if (widget.focusSourceId > 0) _autoPlayConsumed = true;
     }
     final app = AveraAppScope.of(context);
@@ -131,6 +139,8 @@ class _DetailPageState extends State<DetailPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _jumpRequest++;
+      _bookmarkSeq++;
+      _bookmarkBusyKey = '';
       _autoPlayConsumed = true;
       _startAt = -1;
       _loadSeq++;
@@ -159,6 +169,8 @@ class _DetailPageState extends State<DetailPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.canonicalKey != oldWidget.canonicalKey) {
       _jumpRequest++;
+      _bookmarkSeq++;
+      _bookmarkBusyKey = '';
       _loadSeq++;
       _progressRefreshSeq++;
       _detail = null;
@@ -184,6 +196,7 @@ class _DetailPageState extends State<DetailPage> {
 
   @override
   void dispose() {
+    _bookmarkSeq++;
     if (_focusRegistered) {
       ExperienceFocusCoordinator.instance.clearDetailFocus(_focusToken);
       _focusRegistered = false;
@@ -348,6 +361,189 @@ class _DetailPageState extends State<DetailPage> {
       notice: '原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。',
       chapterStart: sec,
     );
+  }
+
+  String _chapterBusyKey(PlotChapter ch) =>
+      '${ch.idx}:${ch.startMs}:${ch.endMs}';
+
+  Future<void> _bookmarkChapter(PlotChapter ch) async {
+    final app = AveraAppScope.of(context);
+    final d = _detail;
+    if (!app.isLoggedIn) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先登录后再收藏章节。')),
+      );
+      return;
+    }
+    if (d == null || d.item.id <= 0 || _loadedScopeKey != _scopeKey(app)) {
+      return;
+    }
+    if (_bookmarkBusyKey.isNotEmpty) return;
+    if (ch.startMs < 0 || ch.endMs <= ch.startMs) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该章节起止时间不完整，请刷新页面并核对后再试。')),
+      );
+      return;
+    }
+
+    final busyKey = _chapterBusyKey(ch);
+    final seq = ++_bookmarkSeq;
+    final scope = _scopeKey(app);
+    final itemId = d.item.id;
+    final canonicalKey = widget.canonicalKey;
+
+    bool isAlive({bool allowSheet = false}) {
+      if (!mounted || seq != _bookmarkSeq) return false;
+      if (!allowSheet) {
+        final route = ModalRoute.of(context);
+        if (route != null && !route.isCurrent) return false;
+      }
+      if (!identical(d, _detail) || widget.canonicalKey != canonicalKey) {
+        return false;
+      }
+      final cur = AveraAppScope.of(context);
+      return cur.isLoggedIn && _scopeKey(cur) == scope;
+    }
+
+    setState(() => _bookmarkBusyKey = busyKey);
+    String? nextAction;
+    try {
+      final lookup = await fetchChapterTargetSourceId(
+        api: app.api,
+        itemId: itemId,
+        isAlive: () => isAlive(),
+      );
+      if (!mounted || lookup.stale || !isAlive()) return;
+
+      int? sourceId = lookup.sourceId;
+      if (lookup.hasError) {
+        _bookmarkSheetOpen = true;
+        try {
+          nextAction = await showSavedRangeNoticeSheet(
+            context: context,
+            title: lookup.isAuthError
+                ? '暂无法收藏本章'
+                : (lookup.isConflict ? '章节或版本已变动' : '暂时无法确认章节版本'),
+            message: lookup.errorMessage,
+            primaryLabel: lookup.isAuthError
+                ? null
+                : (lookup.isConflict ? '刷新页面' : '重试'),
+            primaryAction: lookup.isAuthError
+                ? null
+                : (lookup.isConflict ? 'refresh' : 'retry'),
+            secondaryLabel:
+                lookup.isConflict || lookup.isAuthError ? null : '刷新页面',
+            secondaryAction:
+                lookup.isConflict || lookup.isAuthError ? null : 'refresh',
+          );
+        } finally {
+          _bookmarkSheetOpen = false;
+        }
+        return;
+      }
+
+      if (sourceId == null) {
+        final options = <SavedRangeSourceOption>[];
+        for (final src in d.sources) {
+          final sid = verifiedSourceIdFor(src);
+          if (sid == null) continue;
+          if (!_isSourcePlayable(app, d, src)) continue;
+          final off = app.findOfflineTask(d.item.canonicalKey, src.fileKey);
+          final cached = off != null &&
+              off.status == 'done' &&
+              off.localPath.isNotEmpty;
+          options.add(
+            SavedRangeSourceOption(
+              source: src,
+              sourceId: sid,
+              isCached: cached,
+            ),
+          );
+        }
+        if (options.isEmpty) {
+          _bookmarkSheetOpen = true;
+          try {
+            nextAction = await showSavedRangeNoticeSheet(
+              context: context,
+              title: '暂无可用版本',
+              message: '这部影片当前没有可播放的版本文件，无法直接收藏本章。请检查存储连接或刷新页面后重试。',
+              primaryLabel: '刷新页面',
+              primaryAction: 'refresh',
+            );
+          } finally {
+            _bookmarkSheetOpen = false;
+          }
+          return;
+        }
+        _bookmarkSheetOpen = true;
+        SavedRangeSourceOption? picked;
+        try {
+          picked = await showChapterVersionPickerSheet(
+            context: context,
+            chapterTitle: ch.title,
+            startMs: ch.startMs,
+            endMs: ch.endMs,
+            options: options,
+            isAlive: () => isAlive(allowSheet: true),
+          );
+        } finally {
+          _bookmarkSheetOpen = false;
+        }
+        if (picked == null || !isAlive(allowSheet: true)) return;
+        sourceId = picked.sourceId;
+      }
+
+      final outcome = await saveRangeBookmark(
+        api: app.api,
+        itemId: itemId,
+        kind: 'chapter',
+        sourceId: sourceId,
+        startMs: ch.startMs,
+        endMs: ch.endMs,
+        isAlive: () => isAlive(),
+      );
+      if (!mounted || outcome.cancelled || !isAlive()) return;
+      if (outcome.isOk) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(outcome.result!.confirmationMessage)),
+        );
+        return;
+      }
+      _bookmarkSheetOpen = true;
+      try {
+        nextAction = await showSavedRangeNoticeSheet(
+          context: context,
+          title: outcome.isConflict
+              ? '请刷新并核对'
+              : (outcome.isAuthError ? '无权限或登录已失效' : '收藏本章失败'),
+          message: outcome.errorMessage,
+          primaryLabel: outcome.isAuthError
+              ? null
+              : (outcome.isConflict ? '刷新页面' : '重试'),
+          primaryAction: outcome.isAuthError
+              ? null
+              : (outcome.isConflict ? 'refresh' : 'retry'),
+          secondaryLabel:
+              outcome.isConflict || outcome.isAuthError ? null : '刷新页面',
+          secondaryAction:
+              outcome.isConflict || outcome.isAuthError ? null : 'refresh',
+        );
+      } finally {
+        _bookmarkSheetOpen = false;
+      }
+    } finally {
+      if (mounted && seq == _bookmarkSeq && _bookmarkBusyKey == busyKey) {
+        setState(() => _bookmarkBusyKey = '');
+        // Early lookup and empty-edition notices return through this path too.
+        if (nextAction != null && isAlive()) {
+          if (nextAction == 'refresh') {
+            unawaited(_load());
+          } else if (nextAction == 'retry') {
+            unawaited(_bookmarkChapter(ch));
+          }
+        }
+      }
+    }
   }
 
   void _playExplicitTarget({double? sec, String fileKey = ''}) {
@@ -1385,81 +1581,124 @@ class _DetailPageState extends State<DetailPage> {
                                   ),
                                   const SizedBox(height: 8),
                                   for (final ch in _chapters)
-                                    GestureDetector(
-                                      onTap: () => _playAt(ch.startMs / 1000.0),
-                                      child: Container(
-                                        margin: const EdgeInsets.only(bottom: 8),
-                                        padding: const EdgeInsets.all(12),
-                                        decoration: BoxDecoration(
-                                          color: pal.card,
-                                          borderRadius: BorderRadius.circular(12),
-                                          border: Border.all(color: AveraTokens.stroke),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Row(
+                                    Builder(
+                                      builder: (_) {
+                                        final busyKey = _chapterBusyKey(ch);
+                                        final savingThis =
+                                            _bookmarkBusyKey == busyKey;
+                                        final hasRange =
+                                            ch.startMs >= 0 && ch.endMs > ch.startMs;
+                                        return GestureDetector(
+                                          onTap: () => _playAt(ch.startMs / 1000.0),
+                                          child: Container(
+                                            margin: const EdgeInsets.only(bottom: 8),
+                                            padding: const EdgeInsets.all(12),
+                                            decoration: BoxDecoration(
+                                              color: pal.card,
+                                              borderRadius: BorderRadius.circular(12),
+                                              border: Border.all(color: AveraTokens.stroke),
+                                            ),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
                                               children: [
-                                                Container(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                  decoration: BoxDecoration(
-                                                    color: (ch.isPlot ? AveraTokens.gold : pal.accent)
-                                                        .withValues(alpha: 0.2),
-                                                    borderRadius: BorderRadius.circular(5),
-                                                  ),
-                                                  child: Text(
-                                                    ch.isPlot ? '剧情' : '正片',
-                                                    style: TextStyle(
-                                                      fontSize: 10,
-                                                      color: ch.isPlot ? AveraTokens.gold : pal.ink,
+                                                Row(
+                                                  children: [
+                                                    Container(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                      decoration: BoxDecoration(
+                                                        color: (ch.isPlot ? AveraTokens.gold : pal.accent)
+                                                            .withValues(alpha: 0.2),
+                                                        borderRadius: BorderRadius.circular(5),
+                                                      ),
+                                                      child: Text(
+                                                        ch.isPlot ? '剧情' : '正片',
+                                                        style: TextStyle(
+                                                          fontSize: 10,
+                                                          color: ch.isPlot ? AveraTokens.gold : pal.ink,
+                                                        ),
+                                                      ),
                                                     ),
-                                                  ),
+                                                    const SizedBox(width: 8),
+                                                    Expanded(
+                                                      child: Text(
+                                                        ch.title,
+                                                        style: const TextStyle(
+                                                          fontSize: 13,
+                                                          fontWeight: FontWeight.w600,
+                                                          color: AveraTokens.textPrimary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                    Text(
+                                                      clock(ch.startMs / 1000.0),
+                                                      style: const TextStyle(
+                                                        fontSize: 11,
+                                                        color: AveraTokens.textFaint,
+                                                        fontFeatures: [FontFeature.tabularFigures()],
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                                const SizedBox(width: 8),
-                                                Expanded(
-                                                  child: Text(
-                                                    ch.title,
+                                                if (ch.detail.isNotEmpty) ...[
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    ch.detail,
                                                     style: const TextStyle(
-                                                      fontSize: 13,
-                                                      fontWeight: FontWeight.w600,
-                                                      color: AveraTokens.textPrimary,
+                                                      fontSize: 12,
+                                                      color: AveraTokens.textDim,
+                                                      height: 1.4,
                                                     ),
                                                   ),
-                                                ),
-                                                Text(
-                                                  clock(ch.startMs / 1000.0),
-                                                  style: const TextStyle(
-                                                    fontSize: 11,
-                                                    color: AveraTokens.textFaint,
+                                                ],
+                                                if (ch.quoteText.isNotEmpty) ...[
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    '“${ch.quoteText}”',
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      fontStyle: FontStyle.italic,
+                                                      color: pal.ink,
+                                                    ),
                                                   ),
-                                                ),
+                                                ],
+                                                if (d != null && d.item.id > 0 && hasRange) ...[
+                                                  const SizedBox(height: 8),
+                                                  Wrap(
+                                                    spacing: 8,
+                                                    runSpacing: 6,
+                                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                                    children: [
+                                                      Text(
+                                                        formatSavedRangeMs(ch.startMs, ch.endMs),
+                                                        style: const TextStyle(
+                                                          fontSize: 10.5,
+                                                          color: AveraTokens.textFaint,
+                                                          fontFeatures: [FontFeature.tabularFigures()],
+                                                        ),
+                                                      ),
+                                                      GlassCapsule(
+                                                        label: savingThis ? '收藏中…' : '收藏本章',
+                                                        icon: Icons.bookmark_add_outlined,
+                                                        active: savingThis,
+                                                        dim: _bookmarkBusyKey.isNotEmpty && !savingThis,
+                                                        fontSize: 11,
+                                                        padH: 9,
+                                                        padV: 4,
+                                                        onTap: () {
+                                                          if (_bookmarkBusyKey.isEmpty) {
+                                                            _bookmarkChapter(ch);
+                                                          }
+                                                        },
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ],
                                               ],
                                             ),
-                                            if (ch.detail.isNotEmpty) ...[
-                                              const SizedBox(height: 4),
-                                              Text(
-                                                ch.detail,
-                                                style: const TextStyle(
-                                                  fontSize: 12,
-                                                  color: AveraTokens.textDim,
-                                                  height: 1.4,
-                                                ),
-                                              ),
-                                            ],
-                                            if (ch.quoteText.isNotEmpty) ...[
-                                              const SizedBox(height: 4),
-                                              Text(
-                                                '“${ch.quoteText}”',
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontStyle: FontStyle.italic,
-                                                  color: pal.ink,
-                                                ),
-                                              ),
-                                            ],
-                                          ],
-                                        ),
-                                      ),
+                                          ),
+                                        );
+                                      },
                                     ),
                                 ],
 

@@ -1,10 +1,13 @@
 import { transport } from '@/adapters/transport';
 
 export type MemoryMomentStatus = 'matched' | 'offline' | 'unknown' | 'changed';
+export type MemoryMomentKind = 'pick' | 'annotation' | 'segment' | 'chapter';
+export type BookmarkKind = 'chapter' | 'segment';
 export interface MemoryCollection { id: number; name: string }
 export interface MemoryComment { id: number; body: string; at: string }
 export interface MemoryMoment {
-  kind: 'pick' | 'annotation'; id: number; source_id: number; ms: number;
+  kind: MemoryMomentKind; id: number; source_id: number; ms: number;
+  end_ms?: number; playlist_id?: number; quick_save?: boolean;
   record_key: string; body: string; url: string; at: string; label: string; status: MemoryMomentStatus;
 }
 export interface WorkMemory {
@@ -14,8 +17,13 @@ export interface WorkMemory {
 }
 export interface WorkMemoryResponse { item: WorkMemory | null }
 export interface WorkMemoriesListResponse { items: WorkMemory[]; total: number; next_offset: number | null }
-export interface PlayMemoryPayload { kind: 'pick' | 'annotation'; id: number; source_id: number; ms: number }
+export interface PlayMemoryPayload { kind: MemoryMomentKind; id: number; source_id: number; ms: number }
 export interface PlayMemoryResponse { ok: boolean; source_id?: number; ms?: number; reason?: string }
+export interface SaveBookmarkPayload { kind: BookmarkKind; source_id: number; start_ms: number; end_ms: number }
+export interface SaveBookmarkResult {
+  ok: true; created: boolean; id: number; playlist_id: number; name: string;
+  kind: BookmarkKind; source_id: number; ms: number; end_ms: number;
+}
 
 export const PERSONAL_MEMORY_PAGE_SIZE = 12;
 export const personalMemoryItemKey = (scope: string, itemId: number) => ['personal-memory', scope, 'item', itemId] as const;
@@ -48,5 +56,26 @@ export const fetchWorkMemory = (itemId: number, signal?: AbortSignal) =>
   requestJson<WorkMemoryResponse>('GET', `/api/v1/memories/${itemId}`, undefined, signal);
 export const fetchWorkMemories = (q: string, offset: number, signal?: AbortSignal) =>
   requestJson<WorkMemoriesListResponse>('POST', '/api/v1/memories/search', { q: q.trim(), offset }, signal);
+export function parseMemorySourceId(key?: string | null): number | null {
+  if (!key || !/^f[1-9]\d*$/.test(key)) return null;
+  const id = Number(key.slice(1));
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 export const verifyMemoryPlay = (itemId: number, payload: PlayMemoryPayload, signal?: AbortSignal) =>
   requestJson<PlayMemoryResponse>('POST', `/api/v1/memories/${itemId}/play`, payload, signal);
+export function saveBookmark(itemId: number, payload: SaveBookmarkPayload, signal?: AbortSignal): Promise<SaveBookmarkResult> {
+  if (!Number.isSafeInteger(itemId) || itemId < 1) {
+    return Promise.reject(new Error('无效的影片标识'));
+  }
+  const { kind, source_id, start_ms, end_ms } = payload;
+  if (
+    (kind !== 'chapter' && kind !== 'segment') ||
+    !Number.isSafeInteger(source_id) || source_id < 1 ||
+    !Number.isSafeInteger(start_ms) || !Number.isSafeInteger(end_ms) ||
+    start_ms < 0 || start_ms >= end_ms
+  ) {
+    return Promise.reject(new Error('无效的收藏版本或时间区间'));
+  }
+  return requestJson<SaveBookmarkResult>('POST', `/api/v1/memories/${itemId}/bookmarks`, { kind, source_id, start_ms, end_ms }, signal);
+}

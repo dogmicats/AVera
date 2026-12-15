@@ -59,12 +59,26 @@ import {
   ChapterTargetResp, fetchChapterTarget, fetchChapters, formatMs
 } from '../common/ChaptersApi';
 import {
+  RANGE_KIND_CHAPTER, SaveBookmarkOutcome, formatRangeSpan, hasSavedRangeSession,
+  isAuthError, isRefreshError, isValidRange, mapChapterTargetError, parseSourceId,
+  saveMemoryBookmark
+} from '../common/SavedRange';
+import {
   ExperienceCapabilities, ExperienceFocus, canShowStoryEntry,
   emptyExperienceCapabilities, fetchExperienceCapabilities
 } from '../common/ExperienceFocus';
 
 /** `/api/user/stream-choice` 的回包（2.6.1.14）。 */
 import { PendingDecide, PickRow, StillParams, StreamChoiceResult, WARM_AT, emptyDetail } from './detail/DetailTypes';
+
+interface BookmarkVersionOption {
+  sourceId: number;
+  key: string;
+  name: string;
+  duration: number;
+  definition: string;
+  library: string;
+}
 
 @Entry
 @Component
@@ -179,6 +193,23 @@ export struct DetailPage {
   @State hasChapters: boolean = false;
   @State overviewChapters: MediaChapter[] = [];
   @State overviewPlotTags: PlotTagItem[] = [];
+  @State chaptersReloadTick: number = 0;
+  @State bookmarkBusy: boolean = false;
+  @State bookmarkSavingIdx: number = -1;
+  @State showBookmarkSheet: boolean = false;
+  @State bookmarkChapter: MediaChapter | undefined = undefined;
+  @State bookmarkSheetTitle: string = '';
+  @State bookmarkSheetNotice: string = '';
+  @State bookmarkSheetError: string = '';
+  @State bookmarkCanPick: boolean = false;
+  @State bookmarkNeedRefresh: boolean = false;
+  @State bookmarkCanRetry: boolean = false;
+  @State bookmarkRetrySourceId: number = 0;
+  @State bookmarkOptions: BookmarkVersionOption[] = [];
+  @State bookmarkLoadingOptions: boolean = false;
+  private detailActive: boolean = false;
+  private bookmarkSeq: number = 0;
+  private streamsLoadFailed: boolean = false;
   @State expCap: ExperienceCapabilities = emptyExperienceCapabilities();
   private overviewChapMid: number = 0;
   private expCapMid: number = 0;
@@ -255,6 +286,7 @@ export struct DetailPage {
   private startAt: number = -1;
 
   aboutToAppear(): void {
+    this.detailActive = true;
     // 播放器点「画中画」时由它发起交接，落地在这里（停内嵌 + 开浮窗）
     this.myHandoff = () => {
       this.handoffToFloat();
@@ -403,6 +435,8 @@ export struct DetailPage {
   }
 
   aboutToDisappear(): void {
+    this.detailActive = false;
+    this.cancelBookmarkFlow();
     this.clearDetailFocus();
     this.focusKey = '';
     if (this.warmTimer >= 0) {
@@ -1078,6 +1112,8 @@ export struct DetailPage {
    * 现在什么都不做：页面销毁时页内播放器自己停，声音跟着停，不留浮层。
    */
   onPageHide(): void {
+    this.detailActive = false;
+    this.cancelBookmarkFlow();
     this.clearDetailFocus();
   }
 
@@ -1086,6 +1122,7 @@ export struct DetailPage {
    * （用户上一轮第 3 条：提示改成高亮，别用弹窗打断）。
    */
   onPageShow(): void {
+    this.detailActive = true;
     if (!this.embedded) {
       setPageFullScreen(getContext(this), true);
     }
@@ -1133,6 +1170,10 @@ export struct DetailPage {
    * 下面露出来的就是详情，正好符合「退出全屏就该看到详情」。
    */
   onBackPress(): boolean {
+    if (this.showBookmarkSheet) {
+      this.cancelBookmarkFlow();
+      return true;
+    }
     if (this.playerOn && this.pMode !== 'portrait') {
       this.pExitSig = this.pExitSig + 1;
       return true;
@@ -1775,6 +1816,289 @@ export struct DetailPage {
     this.openVersions(`原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。`, sec);
   }
 
+  private cancelBookmarkFlow(): void {
+    this.bookmarkSeq++;
+    this.bookmarkBusy = false;
+    this.bookmarkSavingIdx = -1;
+    this.showBookmarkSheet = false;
+    this.bookmarkLoadingOptions = false;
+    this.bookmarkChapter = undefined;
+    this.bookmarkSheetTitle = '';
+    this.bookmarkSheetNotice = '';
+    this.bookmarkSheetError = '';
+    this.bookmarkCanPick = false;
+    this.bookmarkNeedRefresh = false;
+    this.bookmarkCanRetry = false;
+    this.bookmarkRetrySourceId = 0;
+    this.bookmarkOptions = [];
+  }
+
+  private flashBookmark(msg: string): void {
+    this.toast = msg;
+    setTimeout(() => {
+      if (this.toast === msg) {
+        this.toast = '';
+      }
+    }, 2800);
+  }
+
+  private openBookmarkIssue(
+    ch: MediaChapter,
+    title: string,
+    errorMsg: string,
+    needRefresh: boolean,
+    canRetry: boolean,
+    retrySourceId: number
+  ): void {
+    this.bookmarkChapter = ch;
+    this.bookmarkSheetTitle = title;
+    this.bookmarkSheetNotice = '';
+    this.bookmarkSheetError = errorMsg;
+    this.bookmarkCanPick = false;
+    this.bookmarkNeedRefresh = needRefresh;
+    this.bookmarkCanRetry = canRetry;
+    this.bookmarkRetrySourceId = retrySourceId;
+    this.bookmarkOptions = [];
+    this.bookmarkLoadingOptions = false;
+    this.showBookmarkSheet = true;
+  }
+
+  private collectBookmarkVersionOptions(): BookmarkVersionOption[] {
+    const out: BookmarkVersionOption[] = [];
+    const seen: number[] = [];
+    for (let i: number = 0; i < this.streams.length; i++) {
+      const s: StreamItem = this.streams[i];
+      const sid: number = parseSourceId(s.key);
+      if (sid <= 0 || seen.indexOf(sid) >= 0 || !this.isKeyPlayable(s.key)) {
+        continue;
+      }
+      const mf: MediaFile | undefined = findMediaFile(this.detail.files, s.key);
+      const name: string = s.name.trim().length > 0
+        ? s.name.trim() : (mf !== undefined ? fileBaseName(mf.path).trim() : '');
+      const dur: number = s.duration > 0 ? s.duration : (mf !== undefined && mf.duration > 0 ? mf.duration : 0);
+      if (name.length === 0 || dur <= 0) {
+        continue;
+      }
+      seen.push(sid);
+      const opt: BookmarkVersionOption = {
+        sourceId: sid,
+        key: s.key,
+        name: name,
+        duration: dur,
+        definition: s.definition,
+        library: s.library
+      };
+      out.push(opt);
+    }
+    if (out.length === 0 && !this.streamsLoadFailed) {
+      for (let i: number = 0; i < this.detail.files.length; i++) {
+        const f: MediaFile = this.detail.files[i];
+        const key: string = fileKeyOfId(f.id);
+        const sid: number = parseSourceId(key);
+        if (sid <= 0 || seen.indexOf(sid) >= 0 || !this.isKeyPlayable(key)) {
+          continue;
+        }
+        const name: string = fileBaseName(f.path).trim();
+        const dur: number = f.duration > 0 ? f.duration : 0;
+        if (name.length === 0 || dur <= 0) {
+          continue;
+        }
+        seen.push(sid);
+        const opt: BookmarkVersionOption = {
+          sourceId: sid,
+          key: key,
+          name: name,
+          duration: dur,
+          definition: f.definition,
+          library: this.libraryName(f.library_id)
+        };
+        out.push(opt);
+      }
+    }
+    return out;
+  }
+
+  private async bookmarkChapterTap(ch: MediaChapter): Promise<void> {
+    if (this.bookmarkBusy || this.metaId <= 0) {
+      return;
+    }
+    if (!hasSavedRangeSession()) {
+      this.openBookmarkIssue(ch, '请先登录账号', '登录有效账号后才能收藏本章。', false, false, 0);
+      return;
+    }
+    if (!isValidRange(ch.start_ms, ch.end_ms)) {
+      this.openBookmarkIssue(ch, '章节时间异常', '当前章节起止时刻无效，请刷新页面并核对后再试。', true, false, 0);
+      return;
+    }
+    const seq: number = ++this.bookmarkSeq;
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
+    this.bookmarkBusy = true;
+    this.bookmarkSavingIdx = ch.idx;
+    let target: ChapterTargetResp | undefined = undefined;
+    try {
+      target = await fetchChapterTarget(mid);
+    } catch (err) {
+      if (!this.detailActive || seq !== this.bookmarkSeq || mid !== this.metaId || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
+      this.bookmarkBusy = false;
+      this.bookmarkSavingIdx = -1;
+      this.openBookmarkIssue(
+        ch,
+        '无法确认原版本',
+        mapChapterTargetError(err as Object),
+        isRefreshError(err as Object),
+        !isAuthError(err as Object),
+        0
+      );
+      return;
+    }
+    if (!this.detailActive || seq !== this.bookmarkSeq || mid !== this.metaId || !Store.I.isSessionCurrent(session)) {
+      return;
+    }
+    const rawKey: string = target !== undefined && target.file_key !== undefined ? target.file_key : '';
+    const sourceId: number = parseSourceId(rawKey);
+    if (sourceId > 0) {
+      await this.submitChapterBookmark(ch, sourceId, seq, mid, session);
+      return;
+    }
+    this.bookmarkBusy = false;
+    this.bookmarkSavingIdx = -1;
+    this.bookmarkChapter = ch;
+    this.bookmarkSheetTitle = '选择要收藏的版本';
+    this.bookmarkSheetNotice = '未能唯一确认本章对应版本，请从以下明确可播版本中选择。';
+    this.bookmarkSheetError = '';
+    this.bookmarkCanPick = true;
+    this.bookmarkNeedRefresh = false;
+    this.bookmarkCanRetry = false;
+    this.bookmarkRetrySourceId = 0;
+    this.bookmarkOptions = [];
+    this.showBookmarkSheet = true;
+    if (this.streams.length === 0) {
+      this.bookmarkLoadingOptions = true;
+      await this.loadStreams();
+      if (!this.detailActive || seq !== this.bookmarkSeq || mid !== this.metaId || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
+      this.bookmarkLoadingOptions = false;
+    }
+    const opts: BookmarkVersionOption[] = this.collectBookmarkVersionOptions();
+    this.bookmarkOptions = opts;
+    if (opts.length === 0) {
+      this.bookmarkNeedRefresh = true;
+      if (this.streamsLoadFailed) {
+        this.bookmarkSheetError = '版本列表加载失败，请重试或刷新页面后再试。';
+        this.bookmarkCanRetry = true;
+      } else {
+        this.bookmarkSheetError = '没有可用的在线版本（需具备版本名与时长），请刷新核对影片文件。';
+      }
+    }
+  }
+
+  private async pickBookmarkVersion(opt: BookmarkVersionOption): Promise<void> {
+    if (this.bookmarkBusy || this.metaId <= 0) {
+      return;
+    }
+    const ch: MediaChapter | undefined = this.bookmarkChapter;
+    if (ch === undefined || !isValidRange(ch.start_ms, ch.end_ms)) {
+      return;
+    }
+    if (!hasSavedRangeSession()) {
+      this.bookmarkSheetError = '登录状态已失效，请重新登录后再试。';
+      this.bookmarkCanRetry = false;
+      return;
+    }
+    const seq: number = ++this.bookmarkSeq;
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
+    this.bookmarkBusy = true;
+    this.bookmarkSavingIdx = ch.idx;
+    this.bookmarkSheetError = '';
+    await this.submitChapterBookmark(ch, opt.sourceId, seq, mid, session);
+  }
+
+  private async submitChapterBookmark(
+    ch: MediaChapter,
+    sourceId: number,
+    seq: number,
+    mid: number,
+    session: AccountSession
+  ): Promise<void> {
+    const res: SaveBookmarkOutcome = await saveMemoryBookmark(
+      mid, RANGE_KIND_CHAPTER, sourceId, ch.start_ms, ch.end_ms, session
+    );
+    if (!this.detailActive || seq !== this.bookmarkSeq || mid !== this.metaId ||
+      !Store.I.isSessionCurrent(session) || res.aborted) {
+      return;
+    }
+    this.bookmarkBusy = false;
+    this.bookmarkSavingIdx = -1;
+    if (res.ok) {
+      this.showBookmarkSheet = false;
+      this.bookmarkChapter = undefined;
+      Haptics.tap();
+      this.flashBookmark(res.message);
+      return;
+    }
+    this.bookmarkChapter = ch;
+    this.bookmarkSheetTitle = res.needRefresh ? '请刷新并核对' : '收藏未完成';
+    this.bookmarkSheetError = res.message;
+    this.bookmarkNeedRefresh = res.needRefresh;
+    this.bookmarkCanRetry = res.canRetry;
+    this.bookmarkRetrySourceId = res.canRetry ? sourceId : 0;
+    if (res.needRefresh) {
+      this.bookmarkCanPick = false;
+      this.bookmarkOptions = [];
+    }
+    this.showBookmarkSheet = true;
+  }
+
+  private async retryBookmarkAction(): Promise<void> {
+    if (this.bookmarkBusy || this.metaId <= 0) {
+      return;
+    }
+    const ch: MediaChapter | undefined = this.bookmarkChapter;
+    if (ch === undefined) {
+      return;
+    }
+    if (this.bookmarkRetrySourceId > 0) {
+      const seq: number = ++this.bookmarkSeq;
+      const mid: number = this.metaId;
+      const sid: number = this.bookmarkRetrySourceId;
+      const session: AccountSession = Store.I.captureSession();
+      this.bookmarkBusy = true;
+      this.bookmarkSavingIdx = ch.idx;
+      this.bookmarkSheetError = '';
+      await this.submitChapterBookmark(ch, sid, seq, mid, session);
+      return;
+    }
+    await this.bookmarkChapterTap(ch);
+  }
+
+  private refreshAndCheckBookmark(): void {
+    this.cancelBookmarkFlow();
+    this.streams = [];
+    this.streamsLoadFailed = false;
+    this.overviewChapMid = 0;
+    this.chaptersReloadTick = this.chaptersReloadTick + 1;
+    this.load(true);
+    this.flash('正在刷新影片与版本信息…');
+  }
+
+  private bookmarkChapterRangeText(): string {
+    const ch: MediaChapter | undefined = this.bookmarkChapter;
+    if (ch === undefined) {
+      return '';
+    }
+    return formatRangeSpan(ch.start_ms, ch.end_ms);
+  }
+
+  private bookmarkChapterTitleText(): string {
+    const ch: MediaChapter | undefined = this.bookmarkChapter;
+    return ch === undefined ? '' : ch.title;
+  }
+
   private play(fromStart: boolean): void {
     this.jumpRequest++;
     this.startAt = fromStart ? 0 : -1;
@@ -2176,6 +2500,7 @@ export struct DetailPage {
       return;
     }
     this.versionsLoading = true;
+    this.streamsLoadFailed = false;
     const reqMid: number = this.metaId;
     const reqSess: AccountSession = Store.I.captureSession();
     try {
@@ -2183,11 +2508,13 @@ export struct DetailPage {
         `${Store.I.user}/api/user/streams/${Store.I.playbackSource}/${reqMid}`, Store.I.token);
       if (this.metaId === reqMid && Store.I.isSessionCurrent(reqSess)) {
         this.streams = safeStreams(JSON.parse(text) as StreamList);
+        this.streamsLoadFailed = false;
       }
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] streams: ${e.code}`);
       if (this.metaId === reqMid && Store.I.isSessionCurrent(reqSess)) {
+        this.streamsLoadFailed = true;
         this.flash('版本列表加载失败');
       }
     }
@@ -2513,6 +2840,204 @@ export struct DetailPage {
       this.showVersions = false;
       this.startAt = -1;
       this.versionHint = '';
+    })
+  }
+
+  @Builder
+  BookmarkSheet() {
+    Column() {
+      Column({ space: 12 }) {
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text(this.bookmarkSheetTitle.length > 0 ? this.bookmarkSheetTitle : '收藏本章')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(Theme.TEXT)
+            if (this.bookmarkChapterTitleText().length > 0 || this.bookmarkChapterRangeText().length > 0) {
+              Text(this.bookmarkChapterTitleText().length > 0
+                ? `${this.bookmarkChapterTitleText()} · ${this.bookmarkChapterRangeText()}`
+                : this.bookmarkChapterRangeText())
+                .fontSize(11)
+                .fontColor(Theme.ACCENT_INK)
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text('✕')
+            .fontSize(14)
+            .fontColor(Theme.TEXT_DIM)
+            .width(30)
+            .height(30)
+            .textAlign(TextAlign.Center)
+            .onClick(() => {
+              this.cancelBookmarkFlow();
+            })
+        }
+        .width('100%')
+
+        if (this.bookmarkSheetNotice.length > 0) {
+          Text(this.bookmarkSheetNotice)
+            .fontSize(11.5)
+            .fontColor(Theme.TEXT_DIM)
+            .lineHeight(17)
+            .width('100%')
+        }
+
+        if (this.bookmarkSheetError.length > 0) {
+          Text(this.bookmarkSheetError)
+            .fontSize(12)
+            .fontColor(Theme.DANGER)
+            .lineHeight(18)
+            .width('100%')
+        }
+
+        if (this.bookmarkLoadingOptions) {
+          Column() {
+            LoadingProgress()
+              .width(24)
+              .height(24)
+              .color(Theme.ACCENT)
+          }
+          .width('100%')
+          .height(72)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.bookmarkCanPick && this.bookmarkOptions.length > 0) {
+          Scroll() {
+            Column({ space: 8 }) {
+              ForEach(this.bookmarkOptions, (opt: BookmarkVersionOption) => {
+                Row({ space: 10 }) {
+                  Column({ space: 3 }) {
+                    Text(opt.name)
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT)
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Row({ space: 6 }) {
+                      Text(clock(opt.duration))
+                        .fontSize(10)
+                        .fontColor(Theme.ACCENT_INK)
+                        .fontFeature('"tnum" 1')
+                      if (opt.definition.length > 0) {
+                        Text(opt.definition)
+                          .fontSize(9.5)
+                          .fontColor(Theme.TEXT_DIM)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .backgroundColor(Theme.accentAlpha(0.16))
+                          .borderRadius(4)
+                      }
+                      if (opt.library.length > 0) {
+                        Text(opt.library)
+                          .fontSize(10)
+                          .fontColor(Theme.TEXT_FAINT)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                      }
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Text(this.bookmarkBusy ? '收藏中…' : '选此版')
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.ON_ACCENT)
+                    .maxLines(1)
+                    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                    .borderRadius(Theme.R_PILL)
+                    .linearGradient(Theme.ctaGradient())
+                    .opacity(this.bookmarkBusy ? 0.55 : 1)
+                }
+                .width('100%')
+                .padding(11)
+                .backgroundColor(Theme.CARD)
+                .border({ width: 0.5, color: Theme.STROKE })
+                .borderRadius(10)
+                .alignItems(VerticalAlign.Center)
+                .onClick(() => {
+                  this.pickBookmarkVersion(opt);
+                })
+              }, (opt: BookmarkVersionOption) => `bmk-ver-${opt.sourceId}-${this.bookmarkBusy ? 1 : 0}`)
+            }
+            .width('100%')
+          }
+          .scrollable(ScrollDirection.Vertical)
+          .scrollBar(BarState.Off)
+          .constraintSize({ maxHeight: 280 })
+          .width('100%')
+        }
+
+        Row({ space: 8 }) {
+          Text('取消')
+            .fontSize(12.5)
+            .fontColor(Theme.TEXT_DIM)
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+            .padding({ top: 9, bottom: 9 })
+            .backgroundColor(Theme.CARD)
+            .border({ width: 0.6, color: Theme.STROKE })
+            .borderRadius(Theme.R_PILL)
+            .onClick(() => {
+              this.cancelBookmarkFlow();
+            })
+
+          if (this.bookmarkNeedRefresh) {
+            Text('刷新核对')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ON_ACCENT)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Center)
+              .padding({ top: 9, bottom: 9 })
+              .linearGradient(Theme.ctaGradient())
+              .borderRadius(Theme.R_PILL)
+              .onClick(() => {
+                this.refreshAndCheckBookmark();
+              })
+          }
+
+          if (this.bookmarkCanRetry) {
+            Text(this.bookmarkBusy ? '处理中…' : '重试')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.bookmarkNeedRefresh ? Theme.ACCENT_INK : Theme.ON_ACCENT)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Center)
+              .padding({ top: 9, bottom: 9 })
+              .backgroundColor(this.bookmarkNeedRefresh ? Theme.accentAlpha(0.18) : Theme.ACCENT)
+              .border({
+                width: this.bookmarkNeedRefresh ? 0.6 : 0,
+                color: Theme.inkAlpha(0.42)
+              })
+              .borderRadius(Theme.R_PILL)
+              .opacity(this.bookmarkBusy ? 0.55 : 1)
+              .onClick(() => {
+                this.retryBookmarkAction();
+              })
+          }
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 16, bottom: 22 })
+      .backgroundColor(Theme.BG_RAISED)
+      .borderRadius({ topLeft: 18, topRight: 18 })
+      .onClick(() => {
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.End)
+    .backgroundColor(Theme.alphaOf(Theme.BG, 0.60))
+    .onClick(() => {
+      this.cancelBookmarkFlow();
     })
   }
 
@@ -3260,11 +3785,16 @@ export struct DetailPage {
                 Column() {
                   PlotChaptersBlock({
                     metaId: this.metaId,
+                    reloadTick: this.chaptersReloadTick,
                     accentColor: this.tintColor(),
                     glowColor: this.palGlowColor(),
                     showStoryEntry: this.showStoryEntry(),
+                    savingChapterIdx: this.bookmarkSavingIdx,
                     onJump: (sec: number) => {
                       this.playChapter(Math.max(0, sec));
+                    },
+                    onBookmark: (ch: MediaChapter) => {
+                      this.bookmarkChapterTap(ch);
                     },
                     onOpenStory: () => {
                       const sp: StoryModeParams = {
@@ -3336,67 +3866,96 @@ export struct DetailPage {
                     Scroll() {
                       Row({ space: 10 }) {
                         ForEach(this.overviewChapters, (ch: MediaChapter) => {
-                          Stack({ alignContent: Alignment.BottomStart }) {
-                            if (ch.thumb.length > 0) {
-                              Image(Store.I.img(ch.thumb))
-                                .width(176)
-                                .height(102)
-                                .objectFit(ImageFit.Cover)
-                                .borderRadius(10)
-                                .backgroundColor(Theme.CARD)
-                            } else {
+                          Column({ space: 4 }) {
+                            Stack({ alignContent: Alignment.BottomStart }) {
+                              if (ch.thumb.length > 0) {
+                                Image(Store.I.img(ch.thumb))
+                                  .width(176)
+                                  .height(102)
+                                  .objectFit(ImageFit.Cover)
+                                  .borderRadius(10)
+                                  .backgroundColor(Theme.CARD)
+                              } else {
+                                Column()
+                                  .width(176)
+                                  .height(102)
+                                  .borderRadius(10)
+                                  .backgroundColor(Theme.CARD_HI)
+                              }
                               Column()
                                 .width(176)
                                 .height(102)
                                 .borderRadius(10)
-                                .backgroundColor(Theme.CARD_HI)
-                            }
-                            Column()
-                              .width(176)
-                              .height(102)
-                              .borderRadius(10)
-                              .linearGradient({
-                                angle: 180,
-                                colors: [['#00000000', 0.25], ['#D80B0B10', 1.0]]
-                              })
-                            Row({ space: 4 }) {
-                              Text(formatMs(ch.start_ms))
-                                .fontSize(9.5)
-                                .fontWeight(FontWeight.Medium)
-                                .fontColor('#F2FFFFFF')
-                                .fontFeature('"tnum" 1')
-                                .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-                                .backgroundColor('#8A0B0B10')
-                                .borderRadius(5)
-                              if (ch.kind === 'nsfw') {
-                                Text('高能')
-                                  .fontSize(9)
+                                .linearGradient({
+                                  angle: 180,
+                                  colors: [[Color.Transparent, 0.25], [Theme.alphaOf(Theme.BG, 0.85), 1.0]]
+                                })
+                              Row({ space: 4 }) {
+                                Text(formatMs(ch.start_ms))
+                                  .fontSize(9.5)
                                   .fontWeight(FontWeight.Medium)
-                                  .fontColor('#FF9EBC')
+                                  .fontColor(Theme.TEXT)
+                                  .fontFeature('"tnum" 1')
                                   .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-                                  .backgroundColor('#80380B1C')
+                                  .backgroundColor(Theme.alphaOf(Theme.BG, 0.54))
                                   .borderRadius(5)
+                                if (ch.kind === 'nsfw') {
+                                  Text('高能')
+                                    .fontSize(9)
+                                    .fontWeight(FontWeight.Medium)
+                                    .fontColor(Theme.ACCENT_INK)
+                                    .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+                                    .backgroundColor(Theme.accentAlpha(0.25))
+                                    .borderRadius(5)
+                                }
                               }
+                              .position({ left: 7, top: 7 })
+                              Text(ch.title)
+                                .fontSize(11.5)
+                                .fontWeight(FontWeight.Medium)
+                                .fontColor(Theme.TEXT)
+                                .maxLines(1)
+                                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                .width(160)
+                                .padding({ left: 8, right: 8, bottom: 7 })
                             }
-                            .position({ left: 7, top: 7 })
-                            Text(ch.title)
-                              .fontSize(11.5)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor('#FFFFFF')
-                              .maxLines(1)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                              .width(160)
-                              .padding({ left: 8, right: 8, bottom: 7 })
+                            .width(176)
+                            .height(102)
+                            .border({ width: 0.5, color: Theme.alphaOf(Theme.TEXT, 0.14) })
+                            .borderRadius(10)
+                            .clip(true)
+                            .onClick(() => {
+                              this.playChapter(Math.max(0, ch.start_ms / 1000));
+                            })
+
+                            Row({ space: 6 }) {
+                              Text(formatRangeSpan(ch.start_ms, ch.end_ms))
+                                .fontSize(9.5)
+                                .fontColor(Theme.TEXT_FAINT)
+                                .fontFeature('"tnum" 1')
+                                .maxLines(1)
+                                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                .layoutWeight(1)
+                              Text(this.bookmarkSavingIdx === ch.idx ? '收藏中…' : '收藏本章')
+                                .fontSize(10)
+                                .fontWeight(FontWeight.Medium)
+                                .fontColor(this.palGlowColor())
+                                .maxLines(1)
+                                .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 })
+                                .backgroundColor(Theme.alphaOf(this.tintColor(), 0.16))
+                                .border({ width: 0.5, color: Theme.alphaOf(this.palGlowColor(), 0.36) })
+                                .borderRadius(8)
+                                .opacity(this.bookmarkSavingIdx >= 0 && this.bookmarkSavingIdx !== ch.idx ? 0.55 : 1)
+                                .onClick(() => {
+                                  this.bookmarkChapterTap(ch);
+                                })
+                            }
+                            .width(176)
+                            .alignItems(VerticalAlign.Center)
                           }
                           .width(176)
-                          .height(102)
-                          .border({ width: 0.5, color: '#24FFFFFF' })
-                          .borderRadius(10)
-                          .clip(true)
-                          .onClick(() => {
-                            this.playChapter(Math.max(0, ch.start_ms / 1000));
-                          })
-                        }, (ch: MediaChapter) => `ovc-${this.metaId}-${ch.idx}`)
+                          .alignItems(HorizontalAlign.Start)
+                        }, (ch: MediaChapter) => `ovc-${this.metaId}-${ch.idx}-${this.bookmarkSavingIdx === ch.idx ? 2 : (this.bookmarkSavingIdx >= 0 ? 1 : 0)}`)
                       }
                     }
                     .scrollable(ScrollDirection.Horizontal)
@@ -4193,6 +4752,10 @@ export struct DetailPage {
 
         if (this.showVersions) {
           this.VersionSheet()
+        }
+
+        if (this.showBookmarkSheet) {
+          this.BookmarkSheet()
         }
 
         if (this.showCollections) {

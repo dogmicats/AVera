@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import json
+from pathlib import Path
 from typing import Any
 
 from server.domains import playback_history
@@ -64,8 +65,17 @@ def _record_rows(db, uid, *, key=None, page=None, query=""):
     for kind, table, date, rid, text, file_key, position, stamp, rev, extra in tables:
         selects.append(
             f"SELECT canonical_key,'{kind}' AS kind,{date} AS at,{rid} AS id,{text} AS body,"
-            f"{file_key} AS fk,{position} AS ms,{stamp} AS stamp,{rev} AS revision FROM {table} r" + clause + extra
+            f"{file_key} AS fk,{position} AS ms,{stamp} AS stamp,{rev} AS revision,"
+            f"0 AS end_ms,0 AS playlist_id,0 AS quick_save FROM {table} r" + clause + extra
         )
+    selects.append(
+        "SELECT canonical_key, r.moment_kind AS kind, r.created_at AS at, r.id, "
+        "CASE WHEN :query!='' THEN trim(coalesce(r.label,'') || ' ' || coalesce(r.quote_text,'') || ' ' || p.name) "
+        "ELSE coalesce(nullif(trim(r.label),''),nullif(trim(r.quote_text),''),p.name) END AS body, "
+        "r.file_key AS fk,r.start_ms AS ms,r.source_stamp AS stamp,r.file_revision AS revision,"
+        "r.end_ms,r.playlist_id,p.quick_save FROM moment_playlist_items r "
+        "JOIN moment_playlists p ON p.id=r.playlist_id" + clause
+    )
     sql = " UNION ALL ".join(selects)
     if page is None and key is None:
         sql = (
@@ -187,9 +197,132 @@ def _assemble(ctx, allowed, works, records, *, compact):
                 item["moments"].append({
                     "kind": kind, "id": r["id"], "source_id": sid, "record_key": r["fk"], "ms": r["ms"], "body": r["body"],
                     "url": image, "at": r["at"], "label": label, "status": status,
+                    **({"end_ms": r["end_ms"], "playlist_id": r["playlist_id"], "quick_save": bool(r["quick_save"])}
+                       if kind in ("segment", "chapter") else {}),
                 })
         results.append(item)
     return results
+
+
+def _stale_bookmark_source(db, row):
+    # In-place replacements may leave the directory timestamp untouched. Mark
+    # this directory for the next regular scan without probing any other file.
+    from server.providers.base import canonical_source_path
+
+    parent = canonical_source_path(Path(row["file_path"]).parent)
+    with db.user_db() as conn:
+        conn.execute(
+            "DELETE FROM library_dir_mtimes WHERE library_key=? AND dir_path=?",
+            (row["library_key"], parent),
+        )
+    raise ValueError("文件与库中的版本不一致，请重新扫描这个片库，再确认收藏位置。")
+
+
+def _new_bookmark_source(db, iid: int, sid: int, allowed, start_ms: int, end_ms: int):
+    from server.media.live_portrait import resolve_local_item_video
+
+    works = _works(db, allowed, iid=iid)
+    if not works:
+        raise FileNotFoundError("这部影片暂时不可用，原有收藏仍然保留。")
+    ck = next(iter(works))
+    key, stamp = playback_history.check_source(db, ck, f"f{sid}", allowed)
+    with db.catalog_db() as conn:
+        row = conn.execute(
+            "SELECT cs.*,l.provider AS library_provider FROM catalog_sources cs "
+            "LEFT JOIN libraries l ON l.library_key=cs.library_key WHERE cs.id=? AND cs.item_id=? AND cs.is_online=1",
+            (sid, iid),
+        ).fetchone()
+    if not row:
+        raise FileNotFoundError("这个版本暂时不在线，请在影片的文件里选一个可播放的版本。")
+    if row["duration_sec"] and (start_ms >= row["duration_sec"] * 1000 or end_ms > (row["duration_sec"] + 1) * 1000):
+        raise ValueError("这段时间超出了所选版本，换到当时播放的文件再收藏。")
+    revision = ""
+    if potentially_local(row, get_cloud_mount_scope(db)):
+        selected = resolve_local_item_video(db, iid, sid, exact=True)
+        if not selected or selected[0] != sid:
+            raise FileNotFoundError("本地文件暂时不可读，请确认文件在线后重试。")
+        try:
+            path = selected[1]
+            revision = local_revision(sid, path)
+            size = path.stat().st_size
+            if not size:
+                raise FileNotFoundError
+            if row["file_size"] and size != row["file_size"]:
+                _stale_bookmark_source(db, row)
+            if stamp:
+                from server.media.fingerprint import compute_oshash
+
+                digest = compute_oshash(path)
+                if not digest:
+                    raise FileNotFoundError
+                if f"{digest}:{size}" != stamp or local_revision(sid, path) != revision:
+                    _stale_bookmark_source(db, row)
+        except OSError:
+            raise FileNotFoundError("本地文件暂时不可读，请确认文件在线后重试。") from None
+    return ck, key, stamp, revision
+
+
+def save_bookmark(ctx, uid: int, allowed, iid: int, *, sid: int, kind: str, start_ms: int, end_ms: int):
+    """Anchor the selected edition and range. No media export, whole-film favorite or AI call."""
+    from server.db.connection import utc_now_iso
+
+    if kind not in ("chapter", "segment") or not 0 <= start_ms < end_ms:
+        raise ValueError("请在播放进度里选择一段有效的时间。")
+    ck, key, stamp, revision = _new_bookmark_source(ctx.db, iid, sid, allowed, start_ms, end_ms)
+    now = utc_now_iso()
+    with ctx.db.user_db() as conn:
+        # Duplicate taps and two devices must converge, including the first save.
+        conn.execute("BEGIN IMMEDIATE")
+        label, quote = "收藏的片段", ""
+        if kind == "chapter":
+            current = conn.execute(
+                "SELECT chapters_json,status FROM media_chapters WHERE canonical_key=? ORDER BY updated_at DESC LIMIT 1",
+                (ck,),
+            ).fetchone()
+            try:
+                chapters = json.loads(current[0]) if current and current[1] == "ok" else []
+                hits = [
+                    ch for ch in chapters
+                    if isinstance(ch, dict) and type(ch.get("start_ms")) is int and ch["start_ms"] == start_ms
+                    and type(ch.get("end_ms")) is int and ch["end_ms"] == end_ms
+                ]
+            except (TypeError, ValueError):
+                hits = []
+            if len(hits) != 1:
+                raise ValueError("章节已变化，请刷新章节列表后再收藏。")
+            label = str(hits[0].get("title") or "").strip()[:180] or "收藏的章节"
+            quote = str(hits[0].get("quote_text") or "").strip()[:500]
+        pl = conn.execute(
+            "SELECT id,name FROM moment_playlists WHERE user_id=? AND quick_save=1", (uid,),
+        ).fetchone()
+        if pl:
+            pid, name = pl
+        else:
+            name = "收藏的片段与章节"
+            pid = conn.execute(
+                "INSERT INTO moment_playlists(user_id,name,created_at,updated_at,quick_save) VALUES(?,?,?,?,1)",
+                (uid, name, now, now),
+            ).lastrowid
+        edition = (pid, ck, key, start_ms, end_ms, kind)
+        existing = conn.execute(
+            "SELECT id,file_revision,source_stamp FROM moment_playlist_items WHERE playlist_id=? "
+            "AND canonical_key=? AND file_key=? AND start_ms=? AND end_ms=? AND moment_kind=?",
+            edition,
+        ).fetchall()
+        for entry, rev, previous_stamp in existing:
+            if (stamp and previous_stamp and stamp == previous_stamp) or (
+                not (stamp and previous_stamp) and rev == revision
+            ):
+                return {"ok": True, "created": False, "id": entry, "playlist_id": pid, "name": name,
+                        "kind": kind, "source_id": sid, "ms": start_ms, "end_ms": end_ms}
+        entry = conn.execute(
+            "INSERT INTO moment_playlist_items(playlist_id,canonical_key,file_key,start_ms,end_ms,moment_kind,"
+            "label,quote_text,created_at,source_stamp,file_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (*edition, label, quote, now, stamp, revision),
+        ).lastrowid
+        conn.execute("UPDATE moment_playlists SET updated_at=? WHERE id=?", (now, pid))
+    return {"ok": True, "created": True, "id": entry, "playlist_id": pid, "name": name,
+            "kind": kind, "source_id": sid, "ms": start_ms, "end_ms": end_ms}
 
 
 def verified_play(ctx, uid, allowed, iid, *, kind, record_id, source_id, ms):

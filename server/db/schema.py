@@ -1689,6 +1689,17 @@ CREATE UNIQUE INDEX chapter_voice_pick
 ON story_chapter_voices(canonical_key, style, revision, user_id, position) WHERE selected = 1;
 """
 
+USER_SCHEMA_V22 = """
+-- Saved ranges remain regular moment playlist entries. A renamed collection
+-- is identified by its role, never by its localized user-facing name.
+ALTER TABLE moment_playlists ADD COLUMN quick_save INTEGER NOT NULL DEFAULT 0 CHECK (quick_save IN (0,1));
+CREATE UNIQUE INDEX one_quick_collection ON moment_playlists(user_id) WHERE quick_save = 1;
+ALTER TABLE moment_playlist_items ADD COLUMN moment_kind TEXT NOT NULL DEFAULT 'segment'
+    CHECK (moment_kind IN ('chapter','segment'));
+ALTER TABLE moment_playlist_items ADD COLUMN file_revision TEXT NOT NULL DEFAULT '';
+CREATE INDEX moment_edition_range ON moment_playlist_items(playlist_id,canonical_key,file_key,start_ms,end_ms);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1711,4 +1722,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (19, "Public short drama directories and per-account verified episodes", USER_SCHEMA_V19),
     (20, "Resumable subtitle batches with per-item progress", USER_SCHEMA_V20),
     (21, "Reader-owned chapter perspectives bound to a saved manuscript", USER_SCHEMA_V21),
+    (22, "Save chapters and video ranges with their exact edition", USER_SCHEMA_V22),
 ]

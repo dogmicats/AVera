@@ -227,15 +227,15 @@ class BackupManager:
             ]
             moment_playlists = []
             for pl in uconn.execute(
-                "SELECT id, name, description, created_at, updated_at FROM moment_playlists WHERE user_id = ?",
+                "SELECT id, name, description, created_at, updated_at, quick_save FROM moment_playlists WHERE user_id = ?",
                 (user_id,),
             ).fetchall():
                 pl_d = dict(pl)
                 pl_d["items"] = [
                     dict(x)
                     for x in uconn.execute(
-                        "SELECT canonical_key, label, start_ms, end_ms, quote_text, sort_order, created_at, file_key, source_stamp "
-                        "FROM moment_playlist_items WHERE playlist_id = ? ORDER BY sort_order ASC, id ASC",
+                        "SELECT canonical_key, label, start_ms, end_ms, quote_text, sort_order, created_at, file_key, "
+                        "source_stamp, moment_kind, file_revision FROM moment_playlist_items WHERE playlist_id = ? ORDER BY sort_order ASC, id ASC",
                         (pl["id"],),
                     ).fetchall()
                 ]
@@ -763,44 +763,58 @@ class BackupManager:
 
             if on("moment_playlists"):
                 lists: dict[tuple[str, str], list[int]] = {}
+                quick_pid = None
                 if mode == "merge":
                     for row in uconn.execute(
-                        "SELECT id,name,created_at FROM moment_playlists WHERE user_id=? ORDER BY id", (user_id,),
+                        "SELECT id,name,created_at,quick_save FROM moment_playlists WHERE user_id=? ORDER BY id",
+                        (user_id,),
                     ):
-                        lists.setdefault((row["name"], row["created_at"]), []).append(row["id"])
+                        if row["quick_save"]:
+                            quick_pid = row["id"]
+                        else:
+                            lists.setdefault((row["name"], row["created_at"]), []).append(row["id"])
                 for mp in payload.get("moment_playlists") or []:
                     nm = str(mp.get("name") or "").strip()
                     if not nm:
                         continue
                     created = str(mp.get("created_at") or payload.get("exported_at") or now)
+                    quick = int(mp.get("quick_save") == 1)
                     candidates = lists.get((nm, created), [])
-                    pid = candidates.pop(0) if candidates else None
+                    pid = quick_pid if quick else (candidates.pop(0) if candidates else None)
                     existing = Counter()
                     if pid is not None:
                         existing.update(tuple(row) for row in uconn.execute(
-                            "SELECT canonical_key,label,start_ms,end_ms,quote_text,sort_order,created_at,file_key,source_stamp "
-                            "FROM moment_playlist_items WHERE playlist_id=?", (pid,),
+                            "SELECT canonical_key,label,start_ms,end_ms,quote_text,sort_order,created_at,file_key,"
+                            "source_stamp,moment_kind,file_revision FROM moment_playlist_items WHERE playlist_id=?", (pid,),
                         ))
                     elif not dry_run:
                         cur = uconn.execute(
-                            "INSERT INTO moment_playlists(user_id,name,description,created_at,updated_at) VALUES(?,?,?,?,?)",
-                            (user_id, nm, str(mp.get("description") or ""), created, str(mp.get("updated_at") or now)),
+                            "INSERT INTO moment_playlists(user_id,name,description,created_at,updated_at,quick_save) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (user_id, nm, str(mp.get("description") or ""), created, str(mp.get("updated_at") or now), quick),
                         )
                         pid = int(cur.lastrowid)
+                        if quick:
+                            quick_pid = pid
                     for mi in mp.get("items") or []:
                         ck = str(mi.get("canonical_key") or "")
                         mapped = remap(ck, mi)
+                        rev = str(mi.get("file_revision") or "")
+                        if not re.fullmatch("[0-9a-f]{24}", rev):
+                            rev = ""
                         values = (
                             ck, str(mi.get("label") or ""), int(mi.get("start_ms") or 0), int(mi.get("end_ms") or 0),
                             str(mi.get("quote_text") or ""), int(mi.get("sort_order") or 0),
                             str(mi.get("created_at") or created), mapped["file_key"], mapped["source_stamp"],
+                            "chapter" if mi.get("moment_kind") == "chapter" else "segment", rev,
                         )
                         if existing[values]:
                             existing[values] -= 1
                         elif not dry_run:
                             uconn.execute(
                                 "INSERT INTO moment_playlist_items(playlist_id,canonical_key,label,start_ms,end_ms,"
-                                "quote_text,sort_order,created_at,file_key,source_stamp) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                "quote_text,sort_order,created_at,file_key,source_stamp,moment_kind,file_revision) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (pid, *values),
                             )
                     applied["moment_playlists"] += 1

@@ -1,6 +1,7 @@
 import { Theme } from '../common/Theme';
 import { clock } from '../common/Util';
 import { MediaChapter } from '../common/ChaptersApi';
+import { formatRangeClock } from '../common/SavedRange';
 
 interface AspectOpt {
   k: string;
@@ -54,6 +55,8 @@ export struct PlayerChrome {
   @Param chapters: MediaChapter[] = [];
   @Param plotOnly: boolean = false;
   @Param accentColor: string = Theme.ACCENT;
+  @Param clipStartMs: number = -1;
+  @Param clipBusy: boolean = false;
 
   @Event onBack: () => void = () => {};
   @Event onPlayPause: () => void = () => {};
@@ -75,6 +78,9 @@ export struct PlayerChrome {
   @Event onAudio: () => void = () => {};
   @Event onChapters: () => void = () => {};
   @Event onMute: () => void = () => {};
+  @Event onClipTap: () => void = () => {};
+  @Event onClipCustom: () => void = () => {};
+  @Event onClipCancel: () => void = () => {};
 
   @Local speedOpen: boolean = false;
 
@@ -424,36 +430,107 @@ export struct PlayerChrome {
   }
 
   @Builder
-  CompactTools() {
-    Row({ space: 8 }) {
-      this.ToolIcon($r('app.media.ic_subtitle'), 18, 34, () => {
-        this.onSubs();
-      })
-      if (this.chapters.length > 0) {
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph($r('sys.symbol.list_bullet'))
-            .fontSize(16)
-            .fontColor([this.plotOnly ? this.accentColor : '#FFFFFF'])
-        }
-        .width(34)
-        .height(34)
-        .borderRadius(17)
-        .backgroundColor(this.plotOnly ? Theme.alphaOf(this.accentColor, 0.24) : '#7A100D11')
-        .backdropBlur(18)
-        .border({ width: 0.75, color: this.plotOnly ? Theme.alphaOf(this.accentColor, 0.55) : '#38FFFFFF' })
-        .onClick(() => {
-          this.onChapters();
-        })
+  ClipControls(compact: boolean) {
+    Row({ space: 6 }) {
+      if (this.clipStartMs < 0) {
+        Text(this.clipBusy ? '收藏中…' : '收藏片段')
+          .fontSize(compact ? 10.5 : 11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 10, right: 10, top: compact ? 7 : 6, bottom: compact ? 7 : 6 })
+          .backgroundColor(Theme.alphaOf(Theme.BG, 0.52))
+          .backdropBlur(18)
+          .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.22) })
+          .borderRadius(17)
+          .opacity(this.clipBusy ? 0.55 : 1)
+          .onClick(() => {
+            this.onClipTap();
+          })
+      } else {
+        Text(`定终点 · ${formatRangeClock(this.clipStartMs)}`)
+          .fontSize(compact ? 10.5 : 11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.ACCENT_INK)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 10, right: 10, top: compact ? 7 : 6, bottom: compact ? 7 : 6 })
+          .backgroundColor(Theme.accentAlpha(0.24))
+          .backdropBlur(18)
+          .border({ width: 0.75, color: Theme.accentAlpha(0.55) })
+          .borderRadius(17)
+          .onClick(() => {
+            this.onClipTap();
+          })
+
+        Text('自定义')
+          .fontSize(compact ? 10.5 : 11)
+          .fontColor(Theme.TEXT)
+          .maxLines(1)
+          .padding({ left: 9, right: 9, top: compact ? 7 : 6, bottom: compact ? 7 : 6 })
+          .backgroundColor(Theme.alphaOf(Theme.BG, 0.52))
+          .backdropBlur(18)
+          .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.22) })
+          .borderRadius(17)
+          .onClick(() => {
+            this.onClipCustom();
+          })
+
+        Text('取消')
+          .fontSize(compact ? 10.5 : 11)
+          .fontColor(Theme.TEXT_DIM)
+          .maxLines(1)
+          .padding({ left: 9, right: 9, top: compact ? 7 : 6, bottom: compact ? 7 : 6 })
+          .backgroundColor(Theme.alphaOf(Theme.BG, 0.52))
+          .backdropBlur(18)
+          .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.18) })
+          .borderRadius(17)
+          .onClick(() => {
+            this.onClipCancel();
+          })
       }
-      this.ToolIcon($r('app.media.ic_snap'), 18, 34, () => {
-        this.onSnap();
-      })
-      this.ToolIcon($r('app.media.ic_danmaku'), 18, 34, () => {
-        this.onAnno();
-      })
     }
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  CompactTools() {
+    Scroll() {
+      Row({ space: 8 }) {
+        this.ToolIcon($r('app.media.ic_subtitle'), 18, 34, () => {
+          this.onSubs();
+        })
+        if (this.chapters.length > 0) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph($r('sys.symbol.list_bullet'))
+              .fontSize(16)
+              .fontColor([this.plotOnly ? this.accentColor : '#FFFFFF'])
+          }
+          .width(34)
+          .height(34)
+          .borderRadius(17)
+          .backgroundColor(this.plotOnly ? Theme.alphaOf(this.accentColor, 0.24) : Theme.alphaOf(Theme.BG, 0.48))
+          .backdropBlur(18)
+          .border({ width: 0.75, color: this.plotOnly ? Theme.alphaOf(this.accentColor, 0.55) : Theme.alphaOf(Theme.TEXT, 0.22) })
+          .onClick(() => {
+            this.onChapters();
+          })
+        }
+        this.ToolIcon($r('app.media.ic_snap'), 18, 34, () => {
+          this.onSnap();
+        })
+        this.ToolIcon($r('app.media.ic_danmaku'), 18, 34, () => {
+          this.onAnno();
+        })
+        this.ClipControls(true)
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
     .width('96%')
-    .justifyContent(FlexAlign.Start)
     .margin({ bottom: 6 })
   }
 
@@ -900,6 +977,21 @@ export struct PlayerChrome {
               .maxLines(2)
               .width('86%')
               .margin({ bottom: 6 })
+          }
+
+          if (!this.isCompact() && !this.collapsed) {
+            Row() {
+              Scroll() {
+                this.ClipControls(false)
+              }
+              .constraintSize({ maxWidth: '100%' })
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
+            }
+            .width(this.layout === 'portraitFull' ? '94%' : '90%')
+            .constraintSize({ maxWidth: 800 })
+            .justifyContent(FlexAlign.End)
+            .margin({ bottom: 6 })
           }
 
           Row() {

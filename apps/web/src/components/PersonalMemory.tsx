@@ -1,5 +1,5 @@
 import { MemoryImage } from './MemoryImage';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate, useNavigationType } from 'react-router-dom';
@@ -8,7 +8,8 @@ import { getAccountSessionKey, useApp } from '@/state/appStore';
 import {
   fetchWorkMemories, fetchWorkMemory, formatMemoryDate, formatMemoryMs, hasWorkMemory,
   mapPlayFailureReason, momentKey, PERSONAL_MEMORY_PAGE_SIZE, personalMemoryItemKey, personalMemoryListKey,
-  verifyMemoryPlay, type MemoryMoment, type MemoryMomentStatus, type WorkMemory,
+  saveBookmark, verifyMemoryPlay, type MemoryMoment, type MemoryMomentKind, type MemoryMomentStatus,
+  type SaveBookmarkPayload, type SaveBookmarkResult, type WorkMemory,
 } from '@/api/personalMemory';
 
 export interface PersonalMemoryProps { itemId: number; onLists?: () => void; onNotes?: () => void; onHighlights?: () => void; initialOpen?: boolean }
@@ -19,6 +20,15 @@ const FOCUS = 'focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 const LINK = `text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] px-2 py-1 rounded-lg hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] transition-colors ${FOCUS}`;
 const BTN_PAGE = `inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--stroke)] disabled:opacity-40 ${FOCUS}`;
 const STATUS_TEXT: Record<MemoryMomentStatus, string> = { matched: '回到这一幕', offline: '原文件离线', unknown: '版本不明', changed: '原版已变' };
+const MOMENT_KIND_LABEL: Record<MemoryMomentKind, string> = { pick: '截帧', annotation: '批注', segment: '片段', chapter: '章节' };
+
+function getErrorStatus(err: unknown): number | undefined {
+  if (err instanceof TransportError) return err.status;
+  if (typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number') {
+    return (err as { status: number }).status;
+  }
+  return undefined;
+}
 
 export function useMemoryAccess() {
   const { authUser, connected, bossMode, transportCfg } = useApp();
@@ -97,6 +107,135 @@ export function useChapterJump(context: string) {
   };
 }
 
+export function useSaveBookmark(itemId: number, context: string) {
+  const { enabled, scope } = useMemoryAccess();
+  const { pushToast } = useApp();
+  const qc = useQueryClient();
+  const location = useLocation();
+  const canSave = enabled && Number.isSafeInteger(itemId) && itemId > 0;
+  const [saving, setSaving] = useState(false);
+  const inFlightRef = useRef(false);
+  const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const liveRef = useRef({ enabled: canSave, scope, itemId, context, locKey: location.key });
+  liveRef.current = { enabled: canSave, scope, itemId, context, locKey: location.key };
+
+  useEffect(() => {
+    seqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    inFlightRef.current = false;
+    setSaving(false);
+    return () => {
+      seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      inFlightRef.current = false;
+    };
+  }, [canSave, scope, itemId, context, location.key]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const save = useCallback(async (payload: SaveBookmarkPayload): Promise<SaveBookmarkResult | null> => {
+    if (inFlightRef.current) return null;
+    const snap = liveRef.current;
+    if (transport.isDemoMode()) {
+      pushToast('演示模式暂不支持保存真实收藏记录。', 'info');
+      return null;
+    }
+    if (!snap.enabled) {
+      pushToast('当前账号暂无法保存收藏记录，请确认已登录并连接服务。', 'info');
+      return null;
+    }
+    if (
+      (payload.kind !== 'chapter' && payload.kind !== 'segment') ||
+      !Number.isSafeInteger(payload.source_id) || payload.source_id < 1 ||
+      !Number.isSafeInteger(payload.start_ms) || !Number.isSafeInteger(payload.end_ms) ||
+      payload.start_ms < 0 || payload.start_ms >= payload.end_ms
+    ) {
+      pushToast('未确定有效的版本或时间区间，暂无法收藏。', 'info');
+      return null;
+    }
+
+    inFlightRef.current = true;
+    const seq = ++seqRef.current;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setSaving(true);
+    const isCurrent = () =>
+      mountedRef.current &&
+      !ctrl.signal.aborted &&
+      seq === seqRef.current &&
+      liveRef.current.enabled &&
+      liveRef.current.scope === snap.scope &&
+      liveRef.current.itemId === snap.itemId &&
+      liveRef.current.context === snap.context &&
+      liveRef.current.locKey === snap.locKey;
+
+    try {
+      const res = await saveBookmark(snap.itemId, payload, ctrl.signal);
+      if (!isCurrent()) return null;
+      if (!res || res.ok !== true || typeof res.created !== 'boolean' ||
+          !Number.isSafeInteger(res.id) || res.id < 1 ||
+          !Number.isSafeInteger(res.playlist_id) || res.playlist_id < 1 ||
+          res.kind !== payload.kind || res.source_id !== payload.source_id ||
+          res.ms !== payload.start_ms || res.end_ms !== payload.end_ms) {
+        pushToast('未能确认收藏结果，请在「片段精选」查看或重新收藏。', 'info');
+        return null;
+      }
+      const listName = typeof res.name === 'string' && res.name.trim() ? res.name.trim() : '收藏的片段与章节';
+      const rangeText = `${formatMemoryMs(res.ms)}–${formatMemoryMs(res.end_ms)}`;
+      const kindLabel = res.kind === 'chapter' ? '章节' : '片段';
+      void qc.invalidateQueries({ queryKey: ['personal-memory', snap.scope] });
+      void qc.invalidateQueries({ queryKey: ['v1-moment-lists', snap.scope] });
+      if (res.created) {
+        pushToast(`已收藏${kindLabel}（${rangeText}）到「${listName}」`, 'accent');
+      } else {
+        pushToast(`已在「${listName}」中收藏过该区间（${rangeText}）`, 'info');
+      }
+      return res;
+    } catch (err) {
+      if (!isCurrent()) return null;
+      const status = getErrorStatus(err);
+      if (status === 409 && err instanceof TransportError && err.message.includes('文件与库中的版本不一致')) {
+        pushToast('文件已变化，请在「管理片源」重新扫描片库，再确认收藏位置。', 'info');
+      } else if (status === 409 && err instanceof TransportError && err.message.includes('超出了所选版本')) {
+        pushToast('这段时间超出了当前版本，请确认文件和终点后再收藏。', 'info');
+      } else if (status === 409) {
+        pushToast(
+          payload.kind === 'chapter'
+            ? '章节或版本已变化，请刷新确认后再收藏。'
+            : '影片版本已变化，请刷新确认后再收藏。',
+          'info',
+        );
+      } else if (status === 401 || status === 403) {
+        pushToast('当前账号无权保存收藏记录，请检查登录状态。', 'danger');
+      } else if (status === 404) {
+        pushToast('未找到对应的版本或章节，请刷新页面后确认。', 'info');
+      } else if (status === 400 || status === 422) {
+        pushToast('收藏参数无效，请确认版本和时间区间后重试。', 'info');
+      } else if (status === 0 || status === 408) {
+        pushToast('没有收到收藏结果，请在「片段精选」查看或重新收藏。', 'danger');
+      } else {
+        pushToast('收藏失败，请稍后重试。', 'danger');
+      }
+      return null;
+    } finally {
+      if (seq === seqRef.current) {
+        inFlightRef.current = false;
+        if (abortRef.current === ctrl) abortRef.current = null;
+        if (mountedRef.current) setSaving(false);
+      }
+    }
+  }, [pushToast, qc]);
+
+  return { enabled: canSave, saving, save };
+}
+
 export function useReplayMoment(context: string) {
   const { enabled, scope } = useMemoryAccess();
   const { pushToast } = useApp();
@@ -104,7 +243,7 @@ export function useReplayMoment(context: string) {
   const current = useRef<AbortController | null>(null);
   useEffect(() => () => current.current?.abort(), [context, enabled, scope]);
   return useCallback(async (
-    itemId: number, kind: 'annotation' | 'pick', id: number, key: string | undefined, ms: number,
+    itemId: number, kind: MemoryMomentKind, id: number, key: string | undefined, ms: number,
     onReady?: () => void,
   ) => {
     current.current?.abort();
@@ -128,14 +267,20 @@ export function useReplayMoment(context: string) {
         navigate(`/play/${itemId}?key=f${source_id}&t=${ms / 1000}`);
         return;
       }
+      pushToast(mapPlayFailureReason(res?.reason), 'info');
+      return;
     } catch { /* leave the original control usable */ }
     if (!controller.signal.aborted) pushToast(mapPlayFailureReason(), 'info');
   }, [navigate, pushToast, enabled, scope]);
 }
 
 function MomentRow({ itemId, moment, pending, onPlay }: { itemId: number; moment: MemoryMoment; pending: boolean; onPlay: (id: number, m: MemoryMoment) => void }) {
-  const matched = moment.status === 'matched', kindLabel = moment.kind === 'pick' ? '截帧' : '批注';
-  const timeText = formatMemoryMs(moment.ms), dateText = formatMemoryDate(moment.at);
+  const matched = moment.status === 'matched';
+  const kindLabel = MOMENT_KIND_LABEL[moment.kind] ?? '标记';
+  const hasRange = (moment.kind === 'chapter' || moment.kind === 'segment') &&
+    typeof moment.end_ms === 'number' && Number.isFinite(moment.end_ms) && moment.end_ms > moment.ms;
+  const timeText = hasRange ? `${formatMemoryMs(moment.ms)}–${formatMemoryMs(moment.end_ms!)}` : formatMemoryMs(moment.ms);
+  const dateText = formatMemoryDate(moment.at);
   const inner = (
     <div className="flex items-center gap-2.5 w-full min-w-0">
       {moment.url && <MemoryImage loading="lazy" decoding="async" url={moment.url} alt={`${kindLabel} ${timeText}`} className="w-16 h-10 rounded-lg shrink-0 object-cover" />}
@@ -262,7 +407,9 @@ export function PersonalMemory({ itemId, onLists, onNotes, onHighlights, initial
       {item.moments.length > 0 && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[var(--text-dim)]">标记与截帧（{item.moment_count || item.moments.length}）</span>
+            <span className="text-xs font-medium text-[var(--text-dim)]">
+              {item.moments.some((m) => m.kind === 'chapter' || m.kind === 'segment') ? '片段、章节与标记' : '标记与截帧'}（{item.moment_count || item.moments.length}）
+            </span>
             {onHighlights && item.moments.some(m => m.kind === "pick") && <button type="button" onClick={onHighlights} className={LINK}>查看高光</button>}
           </div>
           {visibleMoments.map((m) => <MomentRow key={momentKey(m)} itemId={item.item_id} moment={m} pending={pendingKey === `${item.item_id}:${momentKey(m)}`} onPlay={triggerPlay} />)}

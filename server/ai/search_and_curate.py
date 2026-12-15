@@ -960,9 +960,13 @@ class SearchAndCurateService:
                 if not film and (allowed_library_keys is not None or private_hidden_ids):
                     continue
                 item.update(film or {"item_id": 0, "number": "", "title": "", "poster": ""})
+                editions = versions[item["canonical_key"]]
+                if allowed_library_keys is not None and item["file_key"] and item["file_key"] not in editions:
+                    continue
                 fk, status, label = playback_history.match_source(
-                    item["file_key"], item.pop("source_stamp"), versions[item["canonical_key"]],
+                    item["file_key"], item.pop("source_stamp"), editions,
                 )
+                item.pop("file_revision", None)
                 item.update(file_key=fk, version_status=status, file_label=label)
                 visible.append(item)
             pl["items"] = visible

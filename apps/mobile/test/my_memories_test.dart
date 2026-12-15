@@ -29,7 +29,7 @@ void main() {
           'source_id': 34,
           'ms': 18800,
         };
-        const entry = {
+        final entry = {
           'item_id': 17,
           'canonical_key': 'CIN-112',
           'title': '晨风',
@@ -63,6 +63,19 @@ void main() {
               'body': '再听一遍',
               'at': '2026-06-05T16:22:00Z',
             },
+            for (final kind in ['segment', 'chapter'])
+              {
+                'id': kind == 'segment' ? 32 : 88,
+                'kind': kind,
+                'ms': 10125,
+                'end_ms': kind == 'segment' ? 18000 : 32000,
+                'status': 'changed',
+                'source_id': 0,
+                'playlist_id': 7,
+                'label': '原剪辑已变化',
+                'body': kind == 'segment' ? '寄信人' : '在下一站',
+                'at': '2026-06-05T16:22:00Z',
+              },
             {
               'id': 0,
               'kind': 'pick',
@@ -202,6 +215,10 @@ void main() {
         expect(find.textContaining('命中'), findsNothing);
         expect(find.textContaining('忽然下雨'), findsOneWidget);
         expect(find.text('再听一遍'), findsOneWidget);
+        expect(find.text('章节'), findsOneWidget);
+        expect(find.text('片段'), findsOneWidget);
+        expect(find.text('00:10 - 00:32'), findsOneWidget);
+        expect(find.text('00:10 - 00:18'), findsOneWidget);
         expect(find.text('回到这一幕'), findsOneWidget);
         expect(find.text('原文件离线'), findsOneWidget);
         await press(find.text('回到这一幕'));
