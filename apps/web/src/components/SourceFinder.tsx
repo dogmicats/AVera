@@ -1,49 +1,128 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, FileSearch, Magnet } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
 import { assignLibraryFile, findLibraryFiles, sniffLinksForItem, type FileCandidate, type SniffSource } from '@/api/averaV1';
+import { assignRadarShelfFile, findRadarShelfFiles } from '@/api/radarShelf';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import type { MediaItem } from '@/types/amane';
 import { copyToClipboard } from '@/utils/clipboard';
 
-function LibraryMatch({ item, scope }: { item: MediaItem; scope: string }) {
+export interface ShelfFileTarget {
+  number: string;
+  title?: string;
+}
+
+type LibraryMatchProps =
+  | {
+      item: MediaItem;
+      shelf?: undefined;
+      scope: string;
+      onAssigned?: (result: { item_id: number; old_item_id: number }) => void;
+    }
+  | {
+      item?: undefined;
+      shelf: ShelfFileTarget;
+      scope: string;
+      onAssigned?: (result: { item_id: number; old_item_id: number }) => void;
+    };
+
+export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchProps) {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const { pushToast } = useApp();
+  const { authUser, pushToast } = useApp();
+  const isShelf = Boolean(shelf);
+  const current = useRef(false);
+  useLayoutEffect(() => {
+    current.current = true;
+    return () => { current.current = false; };
+  }, [scope]);
+  const canUseShelf = Boolean(authUser && authUser.role === 'admin' && !transport.isDemoMode());
+  const shelfNumber = shelf?.number.trim() ?? '';
+  const itemId = item?.id ?? 0;
+  const targetNumber = shelf ? shelfNumber : (item?.number || '');
+  const targetTitle = shelf ? (shelf.title || '') : (item?.title || '');
   const [open, setOpen] = useState(false);
-  const [input, setInput] = useState(item.number || '');
+  const [input, setInput] = useState(targetNumber);
   const [term, setTerm] = useState('');
   const [page, setPage] = useState(0);
   const [pick, setPick] = useState<FileCandidate | null>(null);
   const files = useQuery({
-    queryKey: ['local-file-matches', scope, item.id, term, page],
-    queryFn: () => findLibraryFiles(item.id, term, page * 20), staleTime: 0, retry: false,
+    queryKey: isShelf
+      ? ['radar-shelf-files', scope, shelfNumber, term, page]
+      : ['local-file-matches', scope, itemId, term, page],
+    queryFn: () =>
+      isShelf
+        ? findRadarShelfFiles(shelfNumber, term, page * 20)
+        : findLibraryFiles(itemId, term, page * 20),
+    enabled: isShelf ? open && canUseShelf && Boolean(shelfNumber) : itemId > 0,
+    staleTime: 0,
+    retry: false,
   });
   const pair = useMutation({
     mutationFn: ({ file, target }: { file: FileCandidate; target: string }) =>
-      assignLibraryFile(item.id, target, file, file.assigned),
-    onSuccess: async (result, { file }) => {
+      isShelf
+        ? assignRadarShelfFile(shelfNumber, target, file, file.assigned)
+        : assignLibraryFile(itemId, target, file, file.assigned),
+    onSuccess: (result, { file }) => {
+      // A late response must never pull another account or a different page into this title.
+      if (!current.current) {
+        void qc.invalidateQueries({ queryKey: ['radar-shelf-list', scope], refetchType: 'none' });
+        void qc.invalidateQueries({ queryKey: ['radar-shelf-detail', scope], refetchType: 'none' });
+        return;
+      }
       setPick(null);
       setOpen(false);
       setTerm('');
-      pushToast(file.assigned ? '已恢复原归属' : '已关联，可在文件页撤销', 'accent');
-      await Promise.all([
-        ...[result.item_id, result.old_item_id].flatMap(id =>
-          ['item', 'streams', 'stream-choice', 'chapters'].map(k => qc.invalidateQueries({ queryKey: [k, id] }))),
-        ...['local-file-matches', 'browse', 'home', 'client-config', 'local-copies', 'smart-groups', 'tonight', 'actors']
-          .map(k => qc.invalidateQueries({ queryKey: [k] })),
+      pushToast(
+        isShelf
+          ? '已加入共享片库并指定文件，可在片库详情页撤销'
+          : file.assigned
+            ? '已恢复原归属'
+            : '已关联，可在文件页撤销',
+        'accent',
+      );
+      void Promise.all([
+        ...[result.item_id, result.old_item_id]
+          .filter((id) => id > 0)
+          .flatMap((id) =>
+            ['item', 'streams', 'stream-choice', 'chapters'].map((k) => qc.invalidateQueries({ queryKey: [k, id] })),
+          ),
+        ...[
+          'local-file-matches',
+          'radar-shelf-files',
+          'radar-shelf-list',
+          'radar-shelf-detail',
+          'browse',
+          'home',
+          'client-config',
+          'local-copies',
+          'smart-groups',
+          'tonight',
+          'actors',
+        ].map((k) => qc.invalidateQueries({ queryKey: [k] })),
       ]);
+      onAssigned?.(result);
+      if (isShelf && result.item_id > 0) {
+        navigate(`/item/${result.item_id}`);
+      }
     },
-    onError: () => { setPick(null); void files.refetch(); },
+    onError: () => {
+      if (!current.current) return;
+      setPick(null);
+      if (!isShelf || open) void files.refetch();
+    },
   });
+  if (isShelf && !canUseShelf) return null;
   const search = () => { setTerm(input.trim()); setPage(0); setPick(null); pair.reset(); };
+  const fromLabel = pick ? [pick.number, pick.title].filter(Boolean).join(' ') : '';
+  const toLabel = [targetNumber, targetTitle].filter(Boolean).join(' ');
   return (
     <div className="space-y-2 min-w-0">
-      {files.data?.assigned.map(f => (
+      {!isShelf && files.data?.assigned.map(f => (
         <div className="flex flex-wrap gap-2 items-center" key={f.id}>
           <span className="break-all">已指定 · {f.file}</span>
           <GlassCapsule size="sm" disabled={pair.isPending} onClick={() => setPick(f)}>撤销指定</GlassCapsule>
@@ -65,15 +144,17 @@ function LibraryMatch({ item, scope }: { item: MediaItem; scope: string }) {
             <button className="cursor-pointer px-2 py-2 text-[var(--ink)]" type="submit">查找</button>
           </form>
           {files.isFetching ? <p>正在查找…</p> : files.isError ? (
-            <GlassCapsule onClick={() => void files.refetch()}>暂时无法查看，请核对片库后重试</GlassCapsule>
-          ) : term && !files.data?.items.length ? <p>没在其他条目中找到在线文件。试试原文件名中的几个字。</p> : null}
+            <GlassCapsule onClick={() => void files.refetch()}>
+              {isShelf ? '暂时无法查看，请核对片库或权限后重试' : '暂时无法查看，请核对片库后重试'}
+            </GlassCapsule>
+          ) : (isShelf || term) && files.data && !files.data.items.length ? <p>没在其他条目中找到在线文件。试试原文件名中的几个字。</p> : null}
           {files.data?.items.map(f => (
             <div key={f.id} className="flex items-center gap-2 p-3 rounded-xl bg-[var(--card-hi)]">
               <div className="min-w-0 grow">
                 <p className="break-all text-[var(--text-primary)]">{f.file}</p>
                 <p className="break-all my-1">{[f.library, f.is_strm ? 'STRM' : '', f.duration ? Math.round(f.duration / 60) + ' 分钟' : '',
                   f.size ? (f.size / 1048576).toFixed(1) + ' MB' : ''].filter(Boolean).join(' · ')}</p>
-                <button className="text-left text-[var(--ink)] cursor-pointer break-all" onClick={() => navigate(`/item/${f.owner_id}`)}>
+                <button type="button" className="text-left text-[var(--ink)] cursor-pointer break-all" onClick={() => navigate(`/item/${f.owner_id}`)}>
                   当前归属 · {f.number} {f.title}
                 </button>
               </div>
@@ -81,19 +162,36 @@ function LibraryMatch({ item, scope }: { item: MediaItem; scope: string }) {
                 <GlassCapsule size="sm" onClick={() => setPick(f)}>选择</GlassCapsule>}
             </div>
           ))}
-          {page > 0 && <GlassCapsule size="sm" onClick={() => setPage(page - 1)}>上一页</GlassCapsule>}
-          {files.data?.more && <GlassCapsule size="sm" onClick={() => setPage(page + 1)}>下一页</GlassCapsule>}
+          {(page > 0 || files.data?.more) && (
+            <div className="flex flex-wrap gap-2">
+              {page > 0 && <GlassCapsule size="sm" onClick={() => setPage(page - 1)}>上一页</GlassCapsule>}
+              {files.data?.more && <GlassCapsule size="sm" onClick={() => setPage(page + 1)}>下一页</GlassCapsule>}
+            </div>
+          )}
         </div>
       )}
       {pick && (
         <div className="space-y-2 p-3 rounded-xl bg-[var(--card-hi)]" role="group" aria-label="核对文件归属">
           <p className="text-[var(--text-primary)] break-all">{pick.file}</p>
-          <p className="break-words">{pick.assigned ? '将这个文件还给原条目？' : `从「${pick.number} ${pick.title}」改到「${item.number} ${item.title}」？`}</p>
-          <p>仅更改这一个文件的归属。原件、其他版本、两边的收藏和观看记录都保留。</p>
+          {isShelf ? (
+            <>
+              <p className="break-words text-[var(--text-primary)]">
+                将现有文件从「{fromLabel}」指定到「{toLabel}」？
+              </p>
+              <p className="leading-relaxed">
+                确认后，这部作品会加入共享片库。只改这一个文件的归属，原文件保留在原处。可在详情的「文件」页撤销指定，作品资料会保留。
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="break-words">{pick.assigned ? '将这个文件还给原条目？' : `从「${pick.number} ${pick.title}」改到「${item!.number} ${item!.title}」？`}</p>
+              <p>仅更改这一个文件的归属。原件、其他版本、两边的收藏和观看记录都保留。</p>
+            </>
+          )}
           <div className="flex flex-wrap gap-2">
             <PrimaryCta size="sm" disabled={pair.isPending || !files.data}
               onClick={() => pair.mutate({ file: pick, target: files.data!.target })}>
-              {pair.isPending ? '正在更新…' : pick.assigned ? '确认撤销' : '确认指定'}
+              {pair.isPending ? '正在更新…' : isShelf ? '确认加入片库并指定' : pick.assigned ? '确认撤销' : '确认指定'}
             </PrimaryCta>
             <GlassCapsule size="sm" disabled={pair.isPending} onClick={() => setPick(null)}>取消</GlassCapsule>
           </div>

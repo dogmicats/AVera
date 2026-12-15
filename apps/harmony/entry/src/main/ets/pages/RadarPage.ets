@@ -5,6 +5,7 @@ import { httpGet, httpPost } from '../common/Http';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { GlassBack, PageTitle } from '../view/GlassKit';
+import { RadarShelf } from './RadarShelf';
 
 interface RadarFollow {
   actor_id: number;
@@ -123,6 +124,9 @@ struct RadarPage {
   @State noiseCount: number = 0;
   @State showNoise: boolean = false;
   @State previewItem: RadarItem | undefined = undefined;
+  @State showShelf: boolean = false;
+  @State shelfBackTick: number = 0;
+  @State shelfHostActive: boolean = false;
   @State toast: string = '';
   @StorageProp('amaneTopInset') topInset: number = 30;
   @StorageProp('averaUserName') @Watch('onAccountChanged') storeUserName: string = '';
@@ -136,6 +140,7 @@ struct RadarPage {
   aboutToAppear(): void {
     setPageFullScreen(getContext(this), true);
     this.pageActive = true;
+    this.shelfHostActive = true;
     this.hiddenByLifecycle = false;
     this.syncSession(true);
   }
@@ -144,19 +149,42 @@ struct RadarPage {
     const wasHidden: boolean = this.hiddenByLifecycle;
     this.hiddenByLifecycle = false;
     this.pageActive = true;
+    this.shelfHostActive = true;
     if (this.syncSession(true) && wasHidden && (this.syncing || this.loading)) { this.load(); }
   }
 
   onPageHide(): void {
     this.hiddenByLifecycle = true;
     this.pageActive = false;
+    this.shelfHostActive = false;
     this.stopPoll();
     if (this.toastTimer >= 0) { clearTimeout(this.toastTimer); this.toastTimer = -1; }
     this.reqSeq++;
   }
 
-  aboutToDisappear(): void { this.pageActive = false; this.resetState(true, false); }
+  onBackPress(): boolean {
+    if (this.showShelf) {
+      this.shelfBackTick++;
+      return true;
+    }
+    if (this.previewItem !== undefined) {
+      this.previewItem = undefined;
+      return true;
+    }
+    return false;
+  }
+
+  aboutToDisappear(): void { this.pageActive = false; this.shelfHostActive = false; this.resetState(true, false); }
   private onAccountChanged(): void { this.syncSession(true); }
+
+  private openShelf(): void {
+    this.previewItem = undefined;
+    this.showShelf = true;
+  }
+
+  private closeShelf(): void {
+    this.showShelf = false;
+  }
 
   private hasAccount(): boolean {
     const b: string = Store.I.user.trim();
@@ -797,8 +825,14 @@ struct RadarPage {
             PageTitle({ text: '发售雷达', fs: 18 })
           }.alignItems(VerticalAlign.Center).margin({ top: 2, bottom: 2 })
 
-          if (!this.unauthenticated && !this.loadError && this.follows.length > 0) {
-            Row({ space: 6 }) {
+          Row({ space: 6 }) {
+            if (!this.unauthenticated && this.hasAccount()) {
+              Text('订阅资料').fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM).maxLines(1)
+                .padding({ left: 8, right: 8, top: 6, bottom: 6 }).backgroundColor(Theme.STROKE)
+                .border({ width: 0.6, color: Theme.STROKE_HI }).borderRadius(14)
+                .onClick(() => { this.openShelf(); })
+            }
+            if (!this.unauthenticated && !this.loadError && this.follows.length > 0) {
               if (!this.syncing && !this.isUnlinkedSelected()) {
                 Text('全量').fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1)
                   .padding({ left: 9, right: 9, top: 6, bottom: 6 }).backgroundColor(Theme.STROKE)
@@ -815,8 +849,8 @@ struct RadarPage {
               .backgroundColor(this.isUnlinkedSelected() && !this.syncing ? Theme.STROKE : Theme.accentAlpha(0.18))
               .border({ width: 0.6, color: this.isUnlinkedSelected() && !this.syncing ? Theme.STROKE : Theme.inkAlpha(0.38) })
               .onClick(() => { this.triggerSync('incremental'); })
-            }.alignItems(VerticalAlign.Center).margin({ top: 2, bottom: 2 })
-          }
+            }
+          }.alignItems(VerticalAlign.Center).margin({ top: 2, bottom: 2 })
         }.width('100%').padding({ left: 14, right: 14, top: this.topInset + 8, bottom: 6 })
 
         // 关注演员进度卡横滑带
@@ -1077,6 +1111,14 @@ struct RadarPage {
           .backgroundColor('#E614141C')
           .borderRadius(18)
           .margin({ bottom: 30 })
+      }
+
+      if (this.showShelf) {
+        RadarShelf({
+          hostActive: this.shelfHostActive,
+          backSignal: this.shelfBackTick,
+          onClose: (): void => { this.closeShelf(); }
+        })
       }
     }
     .width('100%')

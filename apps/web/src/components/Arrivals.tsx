@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   Bell,
+  BookOpen,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { isShelfNumber } from '@/api/radarShelf';
 import {
   EmptyGlassState,
   GlassCapsule,
@@ -566,6 +568,23 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
     navigate(`/item/${itemId}?tab=files${source ? '&arrival=' + source : ''}`);
   };
 
+  const handleOpenShelfDetail = (number: string) => {
+    const cleaned = number.trim();
+    if (!available || demoMode || !cleaned || !isShelfNumber(cleaned)) return;
+    navigatingOutRef.current = true;
+    saveResumeSnapshot({
+      accountKey,
+      pathname: location.pathname,
+      locationKey: location.key,
+      period,
+      cursorStack,
+      scrollTop: listRef.current?.scrollTop ?? 0,
+      ts: Date.now(),
+    });
+    setOpen(false);
+    navigate(`/radar/shelf?number=${encodeURIComponent(cleaned)}`);
+  };
+
   const handleGoRadar = () => {
     navigatingOutRef.current = true;
     clearResumeSnapshot();
@@ -941,6 +960,14 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
                           const displayTitle = row.title || row.number || '未命名条目';
                           const showSeparateNumber = Boolean(row.number && row.number !== displayTitle);
                           const isRowWanting = wantingId === row.id;
+                          const shelfNumber = String(row.number || '').trim();
+                          const canViewShelf =
+                            available &&
+                            !demoMode &&
+                            row.kind === 'follow' &&
+                            !hasItemFile &&
+                            Boolean(shelfNumber) &&
+                            isShelfNumber(shelfNumber);
 
                           return (
                             <li
@@ -1042,6 +1069,15 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
                                       {isRowWanting ? '提交中…' : '想看'}
                                     </PrimaryCta>
                                   )
+                                ) : null}
+                                {canViewShelf ? (
+                                  <GlassCapsule
+                                    size="sm"
+                                    disabled={actionBusy}
+                                    onClick={() => handleOpenShelfDetail(shelfNumber)}
+                                  >
+                                    <BookOpen className="size-3.5" /> 看资料
+                                  </GlassCapsule>
                                 ) : null}
                                 {!hasItemFile ? (
                                   <GlassCapsule

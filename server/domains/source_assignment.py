@@ -57,10 +57,10 @@ def _target(conn, target_id):
     return item["canonical_key"]
 
 
-def files_for(ctx, target_id, allowed, search, offset):
+def files_for(ctx, target_id, allowed, search, offset, *, pending_key=""):
     term = search.strip().casefold()
     with ctx.db.catalog_db() as conn:
-        key = _target(conn, target_id)
+        key = pending_key or _target(conn, target_id)
         assigned = [_card(r) for r in _rows(conn, allowed, "AND cs.item_id=?", (target_id,)) if _manual(r)]
         rows = []
         if term:
@@ -77,7 +77,7 @@ def files_for(ctx, target_id, allowed, search, offset):
     return {"items": rows[:20], "more": len(rows) > 20, "assigned": assigned, "target": key}
 
 
-def assign(ctx, user_id, allowed, target_id, *, source_id, version, target, undo=False):
+def assign(ctx, user_id, allowed, target_id, *, source_id, version, target, undo=False, create_item=None):
     from server.ingest.local_copies import ACTIVE
 
     stale = "文件或归属已变化，请刷新后重新核对。"
@@ -89,6 +89,11 @@ def assign(ctx, user_id, allowed, target_id, *, source_id, version, target, undo
             raise ValueError("此文件正在保存到本地库，等完成后再修改归属。")
     with ctx.db.catalog_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if create_item is not None:
+            # A preview has no catalog id. The new item and the move commit (or roll back) together.
+            if target_id or undo:
+                raise ValueError(stale)
+            target_id = create_item(conn)
         if _target(conn, target_id) != target:
             raise ValueError(stale)
         row = _rows(conn, allowed, "AND cs.id=?", (source_id,)).fetchone()

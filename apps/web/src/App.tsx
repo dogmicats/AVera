@@ -11,6 +11,7 @@ import { ActorsPage } from '@/pages/ActorsPage';
 import { ActorDetailPage } from '@/pages/ActorDetailPage';
 import { DiscoverPage } from '@/pages/DiscoverPage';
 import { RadarPage } from '@/pages/RadarPage';
+import { RadarShelf } from '@/components/RadarShelf';
 import { ShortsPage } from '@/pages/ShortsPage';
 import { MinePage } from '@/pages/MinePage';
 import { DetailPage } from '@/pages/DetailPage';
@@ -44,6 +45,7 @@ export const App: React.FC = () => (
               <Route path="/actors/:id" element={<ActorDetailPage />} />
               <Route path="/discover" element={<DiscoverPage />} />
               <Route path="/radar" element={<RadarPage />} />
+              <Route path="/radar/shelf" element={<RadarShelf />} />
               <Route path="/shorts" element={<ShortsPage />} />
               <Route path="/mine" element={<MinePage />} />
               <Route path="/item/:id" element={<DetailPage />} />

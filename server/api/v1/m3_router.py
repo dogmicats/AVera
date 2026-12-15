@@ -11,6 +11,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Qu
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.api.v1.groups_router import FileAssignment
+from server.domains import radar_shelf
 from server.api.v1.m2_router import LLMConfigPayload, LLM_PRESETS, update_llm_config
 from server.api.v1.router import get_ctx, require_admin, require_admin_or_curate, require_user
 from server.db.connection import utc_now_iso
@@ -1026,6 +1028,44 @@ def build_m3_router() -> APIRouter:
             actors=payload.actors,
             tags=payload.tags,
         )
+
+    def shelf_call(fn, ctx, principal, *args, **kwargs):
+        if principal.auth_mode in ("scoped_token", "cast"):
+            raise HTTPException(403, "请使用自己的账号查看订阅资料。")
+        try:
+            return fn(ctx, principal.user_id, resolve_allowed_library_keys(ctx, principal), *args, **kwargs)
+        except radar_shelf.ShelfUnavailable as exc:
+            raise HTTPException(404, "这部作品已不在你的订阅资料中，请刷新。") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.get("/radar/shelf")
+    def radar_shelf_list(
+        section: Literal["missing", "folded", "wanted", "owned"] = "missing",
+        q: str = Query("", max_length=120), offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=60),
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ):
+        return shelf_call(radar_shelf.list_shelf, ctx, principal, section=section, q=q, offset=offset, limit=limit)
+
+    @router.get("/radar/shelf/{number}")
+    def radar_shelf_detail(number: str, principal: AuthPrincipal = Depends(require_user),
+                           ctx: AppContext = Depends(get_ctx)):
+        return shelf_call(radar_shelf.detail, ctx, principal, number)
+
+    @router.post("/radar/shelf/{number}/refresh")
+    def radar_shelf_refresh(number: str, principal: AuthPrincipal = Depends(require_admin),
+                            ctx: AppContext = Depends(get_ctx)):
+        return shelf_call(radar_shelf.supplement, ctx, principal, number)
+
+    @router.get("/radar/shelf/{number}/files")
+    def radar_shelf_files(number: str, q: str = Query("", max_length=128), offset: int = Query(0, ge=0),
+                          principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return shelf_call(radar_shelf.file_choices, ctx, principal, number, q, offset)
+
+    @router.post("/radar/shelf/{number}/files")
+    def radar_shelf_match(number: str, payload: FileAssignment, principal: AuthPrincipal = Depends(require_admin),
+                          ctx: AppContext = Depends(get_ctx)):
+        return shelf_call(radar_shelf.match_file, ctx, principal, number, payload)
 
     @router.get("/radar/subscriptions")
     def list_5d_radar_subscriptions(

@@ -836,3 +836,24 @@ Neon 高额度单账号交付 parts-web、parts-flutter、parts-harmony、buffer
 NAS 8780 已运行追更修订，局域网和公网 20/0，新旧成品与冷备核过。单项失败不改另外五项。移动端签名留存，未装机。下一批 T 订阅资料。
 
 单账号 Neon 交回 radar-ux01、radar-web、radar-compact、radar-flutter 与 radar-harmony。采纳分项结果和折叠诊断，Codex 补查避免误称已排队，验证较窄两列、持久化和更新范围。
+
+### 05R4-T · 真实交互复查
+
+- 在便携独立库导入两段合成影片和 36 条订阅，浏览分页未增条目。一次确认才增加一部。文件页撤销后，文件主键、归属和内容均还原。390px 上封面失败留了近半屏，搜索同时出现三处清除，剧情被操作分隔挤到下方。Web 交回单账号 Neon 再压缩。Flutter 实测已移出订阅仍能补资料，反馈也会被上滚遮住，已调整并加回归。新增按空格分词、无连字号番号查询与晚到结果检查。
+
+### 05R4-G · 共用创作者资料与可信图片
+
+- 先对用户 03.01、03.03、03.04 在旧路径重放，范围包括 `server/domains/{creators.py,creator_visuals.py,creator_enrichment.py,cn_creators_seed.json}`、`server/providers/local_dir.py`、`server/api/v1/{m3_router.py,creators_router.py}`、`tests/test_creator_profiles.py` 与创作者已有相关测试。核查匹配、个人或插件补录、代表作、自动关联和跨库权限。老缓存保留、来源不明不拿来认人。不向外发媒体、人脸或私有记录。仅从创作者处收起嗅探，保留以前保存的内容、接口和追更习惯。
+- 前端暂登记 `apps/web/src/components/media/{CreatorDiscoverView,CreatorWallView}.tsx`、`apps/web/src/pages/DiscoverPage.tsx`、`apps/mobile/lib/pages/creators_page.dart`、`apps/mobile/test/creator_cards_test.dart`、`apps/harmony/entry/src/main/ets/pages/CreatorsPage.ets`。当前用户单账号 Neon 顺次做前端独立评估与局部补丁。Codex 整合，与 T 分批交付。
+
+### 05R4-G · 资料契约和旧路径对照
+
+- 复现站外列表来源重复、资料页保留空图及单头像，个人动作与来源分散。另登记 `apps/web/src/api/averaV1.ts` 的 CreatorV1 只读扩展和 `server/domains/creator_profiles.py`。原始字段保留编辑用途，显示层按已确认资料合并。其他演员页、厂牌、影片级搜链与下载不在本次取缔范围。
+
+05R4-G 补登记　开发整合兼后端。`server/api/v1/creators_router.py` 为片库墙增加按有片源筛选，沿用现有管理列表和旧客户端默认值。发现、片库和资料视图都要处理私密分组与无权限边界。
+
+### 05R4-T · 2026-12-16 05:52:36 · 订阅资料与片源归属
+
+已备份切换，内网和公网同版。保留 Windows、NAS、Android、HarmonyOS 成品和 14 张隔离实测图，未装真机。旧资料不在后台整批补抓。
+
+Neon 本机单账号独立意见 shelf-ux01、shelf-entry，实作 shelf-web、shelf-compact、shelf-flutter、shelf-harmony。整合时采用四区、轻量入口，实际窄屏试用后压缩占位；不增加浏览写入和自动补抓。

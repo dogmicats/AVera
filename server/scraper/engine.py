@@ -123,10 +123,11 @@ class ScraperEngine:
         *,
         tiers: tuple[int, ...] = (0, 1, 2),
         use_cache: bool = True,
+        cache_results: bool = True,
         only_sources: list[str] | None = None,
     ) -> tuple[dict[str, ScrapedRawRecord], dict[str, str]]:
         records, errors, _telemetry = self.fetch_sources_with_telemetry(
-            canonical_key, tiers=tiers, use_cache=use_cache, only_sources=only_sources
+            canonical_key, tiers=tiers, use_cache=use_cache, cache_results=cache_results, only_sources=only_sources
         )
         return records, errors
 
@@ -136,6 +137,7 @@ class ScraperEngine:
         *,
         tiers: tuple[int, ...] = (0, 1, 2),
         use_cache: bool = True,
+        cache_results: bool = True,
         only_sources: list[str] | None = None,
     ) -> tuple[dict[str, ScrapedRawRecord], dict[str, str], list[dict[str, Any]]]:
         """Query enabled, healthy adapters respecting circuit breaker & brand routing with live telemetry."""
@@ -206,7 +208,8 @@ class ScraperEngine:
             if exc is None:
                 if rec is not None:
                     self.breaker.record_success(src_id)
-                    self._save_cached_raw(rec)
+                    if cache_results:
+                        self._save_cached_raw(rec)
                     records[src_id] = rec
                     telemetry.append({
                         "source_id": src_id,

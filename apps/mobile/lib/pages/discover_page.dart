@@ -10,6 +10,7 @@ import '../widgets/contrast_flip_card.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/plot_wall.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/radar_shelf.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
 import 'library_page.dart';
@@ -1789,7 +1790,20 @@ class _DiscoverPageState extends State<DiscoverPage> {
     return dt.year == DateTime.now().year ? md : '${dt.year}-$md';
   }
 
+  void _openRadarShelf() {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const RadarShelfPage()),
+    );
+  }
+
   Widget _buildRadarFollowsSection(AveraPalette pal) {
+    final app = AveraAppScope.of(context);
+    final canOpenShelf =
+        app.isLoggedIn && app.api.hasAuth && app.role.trim().toLowerCase() != 'demo';
     const kinds = {'actor': '演员', 'keyword': '关键词', 'series': '系列', 'studio': '片商', 'creator': '创作者', 'director': '导演', 'anime': '动画'};
     final total = _radarFollows.length;
     final canFold = !_radarUnavailable && total > 3;
@@ -1801,15 +1815,65 @@ class _DiscoverPageState extends State<DiscoverPage> {
           child: Text(text, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: color)),
         );
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      SectionHead(
-        title: '追更关注',
-        count: _radarUnavailable ? '' : '$total 项',
-        trailing: _radarUnavailable
-            ? GlassCapsule(label: '刷新', fontSize: 11, padH: 9, padV: 4, onTap: _loadPoolAndRadar)
-            : canFold
-                ? GlassCapsule(label: _radarLimit > 3 ? '收起' : '展开', fontSize: 11, padH: 9, padV: 4,
-                    onTap: () => setState(() => _radarLimit = _radarLimit > 3 ? 3 : 15))
-                : null,
+      SizedBox(
+        width: double.infinity,
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '追更关注',
+                  style: TextStyle(
+                    fontSize: AveraTokens.tTitle - 1,
+                    fontWeight: FontWeight.bold,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+                if (!_radarUnavailable) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '$total 项',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (canOpenShelf)
+                  GlassCapsule(
+                    label: '订阅资料',
+                    icon: Icons.collections_bookmark_outlined,
+                    fontSize: 11,
+                    padH: 9,
+                    padV: 4,
+                    onTap: _openRadarShelf,
+                  ),
+                if (_radarUnavailable)
+                  GlassCapsule(label: '刷新', fontSize: 11, padH: 9, padV: 4, onTap: _loadPoolAndRadar)
+                else if (canFold)
+                  GlassCapsule(
+                    label: _radarLimit > 3 ? '收起' : '展开',
+                    fontSize: 11,
+                    padH: 9,
+                    padV: 4,
+                    onTap: () => setState(() => _radarLimit = _radarLimit > 3 ? 3 : 15),
+                  ),
+              ],
+            ),
+          ],
+        ),
       ),
       const SizedBox(height: 6),
       if (_radarUnavailable)

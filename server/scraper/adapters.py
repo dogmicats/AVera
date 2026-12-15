@@ -344,6 +344,10 @@ class R18DevAdapter(BaseScraperAdapter):
             except Exception:
                 pass
 
+        return self.from_detail(canonical_key, data, self._source_url(url))
+
+    @classmethod
+    def from_detail(cls, canonical_key: str, data: dict[str, Any], source_url: str = "") -> ScrapedRawRecord | None:
         if not (data.get("title_ja") or data.get("title_en") or data.get("title")):
             return None
         actors = [
@@ -364,7 +368,7 @@ class R18DevAdapter(BaseScraperAdapter):
         trailers = [str(data["sample_url"])] if data.get("sample_url") else []
         runtime_min = int(data.get("runtime_mins") or 0)
         return ScrapedRawRecord(
-            source_id=self.source_id,
+            source_id=cls.source_id,
             canonical_key=canonical_key,
             number=str(data.get("dvd_id") or canonical_key),
             title=str(data.get("title") or data.get("title_ja") or data.get("title_en") or ""),
@@ -383,7 +387,7 @@ class R18DevAdapter(BaseScraperAdapter):
             extrafanart=gallery,
             community_score=float(data.get("score") or 0.0),
             trailer_urls=trailers,
-            source_url=self._source_url(url),
+            source_url=source_url,
         )
 
 
@@ -749,6 +753,10 @@ class AVBaseAdapter(BaseScraperAdapter):
         if not isinstance(work, dict):
             return None
 
+        return self.from_work(canonical_key, work, self._source_url(url))
+
+    @classmethod
+    def from_work(cls, canonical_key: str, work: dict[str, Any], source_url: str = "") -> ScrapedRawRecord | None:
         products = [p for p in work.get("products") or [] if isinstance(p, dict)]
         product = next((p for p in products if p.get("source") == "DMM"), None)
         if product is None:
@@ -765,7 +773,7 @@ class AVBaseAdapter(BaseScraperAdapter):
             if isinstance(image, str) and image:
                 stills.append(image)
         return ScrapedRawRecord(
-            source_id=self.source_id,
+            source_id=cls.source_id,
             canonical_key=canonical_key,
             number=str(work.get("work_id") or canonical_key),
             title=title,
@@ -779,14 +787,14 @@ class AVBaseAdapter(BaseScraperAdapter):
             studio=str((product.get("maker") or {}).get("name") or ""),
             publisher=str((product.get("label") or {}).get("name") or ""),
             series=str((product.get("series") or {}).get("name") or ""),
-            director=self._director(info.get("director")),
-            release_date=self._release_date(work.get("min_date") or product.get("date")),
+            director=cls._director(info.get("director")),
+            release_date=cls._release_date(work.get("min_date") or product.get("date")),
             runtime_sec=int(minutes.group()) * 60 if minutes else 0,
             poster_url=str(product.get("thumbnail_url") or product.get("image_url") or ""),
             fanart_url=str(product.get("image_url") or product.get("thumbnail_url") or ""),
             extrafanart=stills,
             trailer_urls=[str(product["sample_movie_url"])] if product.get("sample_movie_url") else [],
-            source_url=self._source_url(url),
+            source_url=source_url,
         )
 
 

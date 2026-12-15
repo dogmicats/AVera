@@ -5,6 +5,15 @@ User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
 ## [0.3.5-m3.5.1] - 2026-12-15 07:14:53
 
+> 影响前序版本：追更雷达、片库和今日动态可以通往订阅资料，首页未读与原有浏览默认不变。网页管理员可在资料中单片补齐或手动关联库内文件。动画、短剧、其他私有频道和目录写入策略不变。
+
+**2026-12-16 05:52:36 · 连续交付 05R4-T · 订阅资料与片源归属**
+
+- 复现 02.01、04.01、P03/P04 · 旧追更卡片到手后无独立详情，样本 305 条均有封面引用，297 条带剧照，未保留演员表、简介。`server/scraper/adapters.py:350,759` 和 `server/ai/search_and_curate.py:1176,1333,1445,2080` 留下同一响应的可用字段，关注命中不冒充演职员。`server/domains/radar_shelf.py:98,138,196,237,280` 限本人有效追更、想看，过滤忽略、私密与无权限，按番号和真实片源分区，无新增常驻抓取。
+- `server/api/v1/m3_router.py:1032`、`server/domains/radar_shelf.py:307,342`、`server/scraper/engine.py:126,211` 对明确选择的单片补资料，不启用模型与公共缓存，校验番号、撤销与变更。`server/domains/source_assignment.py:78` 复用已验收的文件归属和撤回，先确认，保留旧状态和原文件。
+- `apps/web/src/components/RadarShelf.tsx:302,418,455,913,1165`、`SourceFinder.tsx:33,69,180` 与 `pages/RadarPage.tsx:1951`、`LibraryPage.tsx:1279`、`components/Arrivals.tsx:571,1077` 打通入口。390px 首版缺图留空近一屏，收紧缺图布局、去冗余清空入口，履行显式标记。`apps/mobile/lib/widgets/radar_shelf.dart` 与 `apps/harmony/entry/src/main/ets/pages/RadarShelf.ets` 接资料查阅、翻页、按权限补齐与复制，文件指定沿用网页管理入口。
+- Windows 真实程序与 NAS 隔离成品使用 2 个样片和 36 条动态，未读入口进出仍为 1，手动关联确认前无新片、确认后 +1，撤回核对原编号与文件一致，超时保留资料。宽 1300、390、320，14 张实测图。服务回归 65/0，Flutter 103/0，ArkTS 5 个场景，签名包未装机。NAS 镜像 157/0，导出重载及新旧镜像回退演练，入口 20/0。线上 17636 作品、14483 片源、2911 人物、15 库重启对账无差，管理员可见的追更候选 305，具片源依据 51。双媒体卷可写。
+
 > 影响前序版本：追更雷达保存不再等待远端别名，诊断收起后在每项显示检查结果，更新按钮标明范围。保留以前的关注、检查时机、筛选和待审内容。
 
 **2026-12-16 05:16:36 · 连续交付 05R4-R · 关注先保存，能看懂每次检查的结果与范围**

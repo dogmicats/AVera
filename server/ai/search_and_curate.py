@@ -1140,6 +1140,8 @@ class SearchAndCurateService:
                 if not works:
                     interrupted = covered < total_reported
                     break
+                from server.domains.radar_shelf import credits
+
                 page_new = 0
                 numbers = []
                 for w in works:
@@ -1176,6 +1178,7 @@ class SearchAndCurateService:
                     cast_cnt = len(casts) if isinstance(casts, list) and len(casts) > 0 else 1
                     items.append({
                         "number": num, "title": title, "release_date": rdate,
+                        "credits": credits("avbase", num, w),
                         "cover": cover, "stills": stills, "runtime": runtime,
                         "tags": tags, "cast_count": cast_cnt, "source": "avbase",
                     })
@@ -1328,6 +1331,10 @@ class SearchAndCurateService:
             return
         try:
             data = json.loads(body)
+            from server.domains.radar_shelf import credits
+            if data.get("dvd_id") and _norm_number(data["dvd_id"]) != num:
+                return
+            item["credits"] = {**credits("r18dev", num, data), **(item.get("credits") or {})}
             if data.get("runtime_mins"):
                 item["runtime"] = int(data["runtime_mins"])
             if data.get("release_date") and not item.get("release_date"):
@@ -1418,6 +1425,7 @@ class SearchAndCurateService:
         external_id: str = "",
         stills: list[str] | None = None,
         cast_count: int = 0,
+        credits: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         is_comp, reason = self.classify_compilation_noise(
             canonical_key, title, runtime_sec=runtime_sec, actors=actors, tags=tags
@@ -1435,6 +1443,11 @@ class SearchAndCurateService:
             "search_query": search_query,
             "external_id": external_id,
         }
+        if credits is not None:
+            # Do not turn a followed name or keyword into verified credits.
+            meta.update({k: v for k, v in credits.items() if v and not meta.get(k)})
+        elif actors:
+            meta["actors"] = actors
         with self.db.user_db() as uconn:
             return self._store_radar(uconn, actor_key, canonical_key, source, meta, now, user_id=user_id, kind=kind)
 
@@ -2065,7 +2078,7 @@ class SearchAndCurateService:
                     studio=str(cand.get("studio") or ""),
                     cover_url=str(cand.get("cover_url") or cand.get("cover") or ""),
                     search_query=str(cand.get("search_query") or ""),
-                    external_id=ext_id,
+                    external_id=ext_id, credits=cand.get("credits") or {"actors": cand.get("actors") or []},
                 )
                 ingested += 1
                 if res["is_compilation"]:

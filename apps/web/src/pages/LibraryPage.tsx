@@ -9,6 +9,7 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   ChevronDown,
   ChevronUp,
   BookmarkPlus,
@@ -142,7 +143,7 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected } = useApp();
   const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
   const prevPersonalTagScopeRef = useRef(memoryAccess.scope);
@@ -201,6 +202,13 @@ export const LibraryPage: React.FC = () => {
     : contentType === 'western' && westernViewMode === 'actors' ? 'western_performer' : null;
   const studioWallActive = contentType === 'western' && westernViewMode === 'studios';
   const customWallActive = Boolean(creatorKind || studioWallActive);
+  const showShelfEntry =
+    Boolean(authUser) &&
+    !transport.isDemoMode() &&
+    connected !== false &&
+    !customWallActive &&
+    !activeGroupKey &&
+    (!contentType || contentType === 'jav');
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
@@ -1267,6 +1275,17 @@ export const LibraryPage: React.FC = () => {
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
                 {total} {seriesCollapse ? '个系列' : '部'}
               </span>
+            ) : null}
+            {showShelfEntry ? (
+              <GlassCapsule
+                size="sm"
+                dim
+                title="查看追更订阅资料"
+                onClick={() => navigate('/radar/shelf')}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>订阅资料</span>
+              </GlassCapsule>
             ) : null}
             {activeGroupKey ? (
               <GlassCapsule size="sm" onClick={exitGroup}>

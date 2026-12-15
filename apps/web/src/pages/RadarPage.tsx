@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ClipboardCopy,
@@ -27,6 +28,7 @@ import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/types/amane';
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
+import { isShelfNumber } from '@/api/radarShelf';
 import {
   batchDecidePoolItems,
   createRadarSubscription,
@@ -106,6 +108,7 @@ const KIND_HINTS: Record<CreatableRadarKind, string> = {
   anime: '按动画系列全名匹配单集；仅保存订阅，不会立即检查。',
 };
 const FULL_NAME_KINDS = new Set<string>(['studio', 'series', 'director', 'anime']);
+const NON_JAV_RADAR_KINDS = new Set<string>(['anime', 'creator']);
 const inputClass = 'rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-[var(--text-primary)]';
 
 function kindLabel(kind?: string): string {
@@ -937,7 +940,8 @@ const pageSize = 36;
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { pushToast, authUser, transportCfg, openLightbox } = useApp();
+  const { pushToast, authUser, connected, transportCfg, openLightbox } = useApp();
+  const canOpenShelf = Boolean(authUser) && !transport.isDemoMode() && connected !== false;
   const isAdmin = !authUser || authUser.role === 'admin';
   const authKey = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
   const authKeyRef = React.useRef(authKey);
@@ -1686,6 +1690,17 @@ export const RadarPage: React.FC = () => {
       ? activeJustSaved.initialMeta
       : (justSavedLiveEntry?.meta ?? activeJustSaved?.initialMeta);
   const previewAttribution = preview ? getItemAttribution(preview) : null;
+  const previewMatches = preview ? normalizeMatches(preview) : [];
+  const previewIsNonJav = Boolean(
+    preview && (
+      (preview.kind && NON_JAV_RADAR_KINDS.has(preview.kind)) ||
+      (previewMatches.length > 0 && previewMatches.every(m => NON_JAV_RADAR_KINDS.has(m.kind)))
+    ),
+  );
+  const previewShelfNumber = preview ? String(preview.number || preview.canonical_key || '').trim() : '';
+  const canOpenPreviewShelf = Boolean(
+    canOpenShelf && preview && !previewIsNonJav && previewShelfNumber && isShelfNumber(previewShelfNumber),
+  );
   const gridProps = {
     busy: updateItem.isPending || transport.isDemoMode(),
     change: (item: RadarItem, action: RadarAction) => updateItem.mutate({ item, action }),
@@ -1933,6 +1948,11 @@ export const RadarPage: React.FC = () => {
             </GlassCapsule>
           </nav>
           <ArrivalsEntry variant="radar" />
+          {canOpenShelf && (
+            <GlassCapsule size="sm" title="查看追更订阅资料" onClick={() => navigate('/radar/shelf')}>
+              <BookOpen className="size-3.5" /> 订阅资料
+            </GlassCapsule>
+          )}
         </div>
         <div className="flex max-w-full flex-wrap items-center gap-1.5 py-1 [&>button]:shrink-0">
           <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
@@ -2922,6 +2942,17 @@ export const RadarPage: React.FC = () => {
                   <GlassCapsule size="lg" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
                     <Magnet className="size-4" /> {sniffing === preview.number ? '嗅探中…' : '嗅探磁力'}
                   </GlassCapsule>
+                  {canOpenPreviewShelf && (
+                    <GlassCapsule
+                      size="lg"
+                      onClick={() => {
+                        setPreview(null);
+                        navigate(`/radar/shelf?number=${encodeURIComponent(previewShelfNumber)}`);
+                      }}
+                    >
+                      <BookOpen className="size-4" /> 订阅资料
+                    </GlassCapsule>
+                  )}
                   {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}
                 </div>
                 {sniffNotice(preview.number)}
