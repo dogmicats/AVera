@@ -32,9 +32,11 @@ class _MemMoment {
     this.endMs = 0,
     this.playlistId = 0,
     this.quickSave = false,
+    this.matchedText = '',
+    this.playlistCount = 0,
   });
-  final String kind, recordKey, body, at, label, status;
-  final int id, sourceId, ms, endMs, playlistId;
+  final String kind, recordKey, body, at, label, status, matchedText;
+  final int id, sourceId, ms, endMs, playlistId, playlistCount;
   final bool quickSave;
 }
 
@@ -53,10 +55,12 @@ class _WorkMem {
     this.momentCount,
     this.commentCount,
     this.updatedAt,
-    this.match,
-  );
-  final int itemId, momentCount, commentCount;
-  final String canonicalKey, number, title, poster, updatedAt, match;
+    this.match, {
+    this.matchKind = '',
+    this.matchId = 0,
+  });
+  final int itemId, momentCount, commentCount, matchId;
+  final String canonicalKey, number, title, poster, updatedAt, match, matchKind;
   final bool favorite;
   final double score;
   final List<_MemCol> collections;
@@ -117,6 +121,105 @@ String _momentRangeText(_MemMoment m) =>
     (m.kind == 'chapter' || m.kind == 'segment') && m.endMs > m.ms
         ? '${_formatMs(m.ms)} - ${_formatMs(m.endMs)}'
         : _formatMs(m.ms);
+String _normMatchKind(String s) =>
+    (s == 'comment' ||
+            s == 'list' ||
+            s == 'annotation' ||
+            s == 'chapter' ||
+            s == 'segment')
+        ? s
+        : '';
+bool _isMomentMatchKind(String kind) =>
+    kind == 'annotation' || kind == 'chapter' || kind == 'segment';
+String _matchKindLabel(String kind) {
+  if (kind == 'comment') return '作品评价';
+  if (kind == 'list') return '作品清单';
+  if (kind == 'annotation') return '时点批注';
+  if (kind == 'chapter') return '章节';
+  if (kind == 'segment') return '片段';
+  return '';
+}
+
+String _playlistCountText(int count) => count > 1 ? '已入 $count 个片单' : '';
+final RegExp _kEllipsisEdgeRe = RegExp(r'^[…\.]+|[…\.]+$');
+bool _sameText(String a, String b) {
+  final na = a.trim().toLowerCase(), nb = b.trim().toLowerCase();
+  return na.isNotEmpty && na == nb;
+}
+
+bool _bodyContainsMatch(String body, String match) {
+  final nb = body.trim().toLowerCase(), nm = match.trim().toLowerCase();
+  if (nb.isEmpty || nm.isEmpty) return false;
+  if (nb == nm || nb.contains(nm)) return true;
+  final stripped = nm.replaceAll(_kEllipsisEdgeRe, '').trim();
+  return stripped.isNotEmpty && nb.contains(stripped);
+}
+
+bool _sameMomentIdentity(_MemMoment a, _MemMoment b) {
+  if (a.kind != b.kind) return false;
+  if (a.kind == 'pick') {
+    if (a.recordKey.isNotEmpty && b.recordKey.isNotEmpty) {
+      if (a.recordKey != b.recordKey) return false;
+      if (a.sourceId > 0 && b.sourceId > 0 && a.sourceId != b.sourceId) {
+        return false;
+      }
+      return a.ms == b.ms;
+    }
+    return a.sourceId > 0 && a.sourceId == b.sourceId && a.ms == b.ms;
+  }
+  return a.id > 0 &&
+      a.id == b.id &&
+      a.recordKey == b.recordKey &&
+      a.ms == b.ms &&
+      a.endMs == b.endMs &&
+      a.playlistId == b.playlistId;
+}
+
+List<_MemMoment> _dedupeMoments(List<_MemMoment> list) {
+  final out = <_MemMoment>[];
+  for (final m in list) {
+    if (out.any((e) => _sameMomentIdentity(e, m))) continue;
+    out.add(m);
+  }
+  return out;
+}
+
+bool _isCompactMomentHit(_MemMoment m) => m.matchedText.isNotEmpty;
+
+bool _compactMomentCoversMatch(_MemMoment m, String match) {
+  if (match.isEmpty) return false;
+  final text = m.matchedText.isNotEmpty ? m.matchedText : m.body;
+  return text.isNotEmpty && _bodyContainsMatch(text, match);
+}
+
+_MemMoment _mergeHitMeta(_MemMoment dm, _MemMoment cm) {
+  final mt = dm.matchedText.isNotEmpty ? dm.matchedText : cm.matchedText;
+  final pc =
+      dm.playlistCount > 1
+          ? dm.playlistCount
+          : (cm.playlistCount > 1 ? cm.playlistCount : 0);
+  final lbl = dm.label.isNotEmpty ? dm.label : cm.label;
+  if (mt == dm.matchedText && pc == dm.playlistCount && lbl == dm.label) {
+    return dm;
+  }
+  return _MemMoment(
+    dm.kind,
+    dm.id,
+    dm.sourceId,
+    dm.ms,
+    dm.recordKey,
+    dm.body,
+    dm.at,
+    lbl,
+    dm.status,
+    endMs: dm.endMs,
+    playlistId: dm.playlistId,
+    quickSave: dm.quickSave,
+    matchedText: mt,
+    playlistCount: pc,
+  );
+}
+
 String _normStatus(String s) =>
     (s == 'matched' || s == 'offline' || s == 'changed' || s == 'unknown')
         ? s
@@ -202,6 +305,9 @@ _WorkMem? _parseWork(dynamic raw) {
               ? e['playlist_id'] as int
               : 0;
       final quickSave = e['quick_save'] == true;
+      final matchedText = _asStr(e['matched_text']);
+      final rawPlCount = _asInt(e['playlist_count']);
+      final playlistCount = rawPlCount > 1 ? rawPlCount : 0;
       moments.add(
         _MemMoment(
           validKind ? rawKind : 'annotation',
@@ -218,6 +324,8 @@ _WorkMem? _parseWork(dynamic raw) {
           endMs: endMs,
           playlistId: playlistId,
           quickSave: quickSave,
+          matchedText: matchedText,
+          playlistCount: playlistCount,
         ),
       );
     }
@@ -239,6 +347,8 @@ _WorkMem? _parseWork(dynamic raw) {
     cc > comments.length ? cc : comments.length,
     _asStr(r['updated_at']),
     _asStr(r['match']),
+    matchKind: _normMatchKind(_asStr(r['match_kind'])),
+    matchId: _asInt(r['match_id']),
   );
 }
 
@@ -726,38 +836,262 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     return p.join(' · ');
   }
 
-  String _firstMomentPreview(_WorkMem w) {
-    if (w.moments.isEmpty) return '';
-    final m = w.moments.first;
-    final kind = _momentKindLabel(m.kind);
-    final time = _momentRangeText(m);
-    final tail = w.match.isEmpty && m.body.isNotEmpty ? m.body : m.label;
-    return tail.isNotEmpty ? '$kind $time · $tail' : '$kind $time';
+  Widget _kindPill(String kind, AveraPalette pal) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    decoration: BoxDecoration(
+      color:
+          kind == 'chapter'
+              ? AveraTokens.gold.withValues(alpha: 0.2)
+              : (kind == 'segment'
+                  ? pal.accent.withValues(alpha: 0.2)
+                  : pal.cardHi),
+      borderRadius: BorderRadius.circular(AveraTokens.rPill),
+      border: Border.all(
+        color:
+            kind == 'chapter'
+                ? AveraTokens.gold.withValues(alpha: 0.45)
+                : (kind == 'segment'
+                    ? pal.ink.withValues(alpha: 0.42)
+                    : AveraTokens.stroke),
+        width: 0.5,
+      ),
+    ),
+    child: Text(
+      _momentKindLabel(kind),
+      style: TextStyle(
+        fontSize: 10.5,
+        fontWeight: FontWeight.w600,
+        color:
+            kind == 'chapter'
+                ? AveraTokens.gold
+                : (kind == 'segment' ? pal.ink : AveraTokens.textDim),
+      ),
+    ),
+  );
+
+  Widget _statusPill(String status, AveraPalette pal) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+    decoration: BoxDecoration(
+      color: pal.card,
+      borderRadius: BorderRadius.circular(AveraTokens.rPill),
+      border: Border.all(color: AveraTokens.stroke, width: 0.5),
+    ),
+    child: Text(
+      _statusBadge(status),
+      style: const TextStyle(fontSize: 10.5, color: AveraTokens.textFaint),
+    ),
+  );
+
+  Widget _matchBanner(
+    String kind,
+    String text,
+    AveraPalette pal, {
+    int? maxLines = 3,
+  }) {
+    final kindLabel = _matchKindLabel(kind);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: AveraTokens.bgRoot.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(AveraTokens.rImg),
+        border: Border.all(color: pal.ink.withValues(alpha: 0.35), width: 0.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _chip(kindLabel.isNotEmpty ? kindLabel : '命中', pal, accent: true),
+              if (kindLabel.isNotEmpty)
+                const Text(
+                  '命中',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textDim,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            text,
+            maxLines: maxLines,
+            overflow: maxLines == null ? null : TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12, color: pal.ink, height: 1.4),
+          ),
+        ],
+      ),
+    );
   }
 
-  Widget _chip(String text, AveraPalette pal, {bool accent = false}) =>
+  Widget _compactMomentRow(
+    _MemMoment m,
+    AveraPalette pal, {
+    required bool isHit,
+    String suppressText = '',
+  }) {
+    final rawText = m.matchedText.isNotEmpty ? m.matchedText : m.body;
+    final showText =
+        rawText.isNotEmpty &&
+                !(suppressText.isNotEmpty &&
+                    _bodyContainsMatch(suppressText, rawText))
+            ? rawText
+            : '';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+      decoration: BoxDecoration(
+        color: AveraTokens.bgRoot.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(AveraTokens.rImg),
+        border: Border.all(
+          color: isHit ? pal.ink.withValues(alpha: 0.38) : AveraTokens.stroke,
+          width: 0.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _kindPill(m.kind, pal),
+              Text(
+                _momentRangeText(m),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: isHit ? pal.ink : AveraTokens.textPrimary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              if (isHit) _chip('命中', pal, accent: true),
+              if (m.playlistCount > 1)
+                _chip(_playlistCountText(m.playlistCount), pal),
+              if (m.quickSave) _chip('速存', pal),
+              if (m.status != 'matched') _statusPill(m.status, pal),
+            ],
+          ),
+          if (m.label.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              m.label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                color: AveraTokens.textDim,
+                height: 1.35,
+              ),
+            ),
+          ],
+          if (showText.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              showText,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: isHit ? pal.ink : AveraTokens.textPrimary,
+                height: 1.4,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _commentCard(_MemComment c, AveraPalette pal, {bool isHit = false}) =>
       Container(
-        constraints: const BoxConstraints(maxWidth: 140),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
-          color: accent ? pal.accent.withValues(alpha: 0.18) : pal.cardHi,
-          borderRadius: BorderRadius.circular(AveraTokens.rPill),
+          color: AveraTokens.bgRoot.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(AveraTokens.rImg),
           border: Border.all(
-            color:
-                accent ? pal.ink.withValues(alpha: 0.42) : AveraTokens.stroke,
-            width: 0.5,
+            color: isHit ? pal.ink.withValues(alpha: 0.42) : AveraTokens.stroke,
+            width: isHit ? 0.65 : 0.5,
           ),
         ),
-        child: Text(
-          text,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11,
-            color: accent ? pal.ink : AveraTokens.textDim,
-          ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (isHit) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  _chip('作品评价', pal, accent: true),
+                  const Text(
+                    '命中',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textDim,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+            ],
+            Text(
+              c.body,
+              style: TextStyle(
+                fontSize: 12,
+                color: isHit ? pal.ink : AveraTokens.textPrimary,
+                height: 1.45,
+              ),
+            ),
+            if (_formatDate(c.at).isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                _formatDate(c.at),
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  color: AveraTokens.textFaint,
+                ),
+              ),
+            ],
+          ],
         ),
       );
+
+  Widget _chip(
+    String text,
+    AveraPalette pal, {
+    bool accent = false,
+    double? maxWidth = 140,
+  }) => Container(
+    constraints: maxWidth == null ? null : BoxConstraints(maxWidth: maxWidth),
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+    decoration: BoxDecoration(
+      color: accent ? pal.accent.withValues(alpha: 0.18) : pal.cardHi,
+      borderRadius: BorderRadius.circular(AveraTokens.rPill),
+      border: Border.all(
+        color: accent ? pal.ink.withValues(alpha: 0.42) : AveraTokens.stroke,
+        width: 0.5,
+      ),
+    ),
+    child: Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 11,
+        color: accent ? pal.ink : AveraTokens.textDim,
+      ),
+    ),
+  );
 
   Widget _pillBtn(
     String label,
@@ -801,17 +1135,27 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     _WorkMem work,
     _MemMoment m,
     AveraPalette pal,
-    LinearGradient ctaGrad,
-  ) {
+    LinearGradient ctaGrad, {
+    bool isHit = false,
+  }) {
     final matched = m.status == 'matched', date = _formatDate(m.at);
     final pending = _playingKey == '${work.itemId}:${_momentKey(m)}';
+    final hasMatchedText = m.matchedText.isNotEmpty;
+    final hasBody = m.body.isNotEmpty;
+    final bodyCoversMatched =
+        hasMatchedText && hasBody && _bodyContainsMatch(m.body, m.matchedText);
+    final sameBodyAndMatched =
+        hasMatchedText && hasBody && _sameText(m.body, m.matchedText);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: AveraTokens.bgRoot.withValues(alpha: 0.45),
         borderRadius: BorderRadius.circular(AveraTokens.rImg),
-        border: Border.all(color: AveraTokens.stroke, width: 0.5),
+        border: Border.all(
+          color: isHit ? pal.ink.withValues(alpha: 0.42) : AveraTokens.stroke,
+          width: isHit ? 0.65 : 0.5,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -821,35 +1165,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: m.kind == 'chapter'
-                      ? AveraTokens.gold.withValues(alpha: 0.2)
-                      : (m.kind == 'segment'
-                          ? pal.accent.withValues(alpha: 0.2)
-                          : pal.cardHi),
-                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
-                  border: Border.all(
-                    color: m.kind == 'chapter'
-                        ? AveraTokens.gold.withValues(alpha: 0.45)
-                        : (m.kind == 'segment'
-                            ? pal.ink.withValues(alpha: 0.42)
-                            : AveraTokens.stroke),
-                    width: 0.5,
-                  ),
-                ),
-                child: Text(
-                  _momentKindLabel(m.kind),
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
-                    color: m.kind == 'chapter'
-                        ? AveraTokens.gold
-                        : (m.kind == 'segment' ? pal.ink : AveraTokens.textDim),
-                  ),
-                ),
-              ),
+              _kindPill(m.kind, pal),
               Text(
                 _momentRangeText(m),
                 style: TextStyle(
@@ -859,6 +1175,9 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
+              if (isHit) _chip('命中', pal, accent: true),
+              if (m.playlistCount > 1)
+                _chip(_playlistCountText(m.playlistCount), pal),
               if (m.quickSave) _chip('速存', pal),
               if (matched)
                 Opacity(
@@ -886,24 +1205,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                   ),
                 )
               else
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: pal.card,
-                    borderRadius: BorderRadius.circular(AveraTokens.rPill),
-                    border: Border.all(color: AveraTokens.stroke, width: 0.5),
-                  ),
-                  child: Text(
-                    _statusBadge(m.status),
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      color: AveraTokens.textFaint,
-                    ),
-                  ),
-                ),
+                _statusPill(m.status, pal),
             ],
           ),
           if (m.label.isNotEmpty || date.isNotEmpty)
@@ -920,13 +1222,23 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                 ),
               ),
             ),
-          if (m.body.isNotEmpty) ...[
+          if (hasMatchedText && !bodyCoversMatched) ...[
             const SizedBox(height: 5),
             Text(
+              m.matchedText,
+              style: TextStyle(fontSize: 12, color: pal.ink, height: 1.4),
+            ),
+          ],
+          if (hasBody) ...[
+            SizedBox(height: hasMatchedText && !bodyCoversMatched ? 4 : 5),
+            Text(
               m.body,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
-                color: AveraTokens.textPrimary,
+                color:
+                    (isHit && sameBodyAndMatched)
+                        ? pal.ink
+                        : AveraTokens.textPrimary,
                 height: 1.4,
               ),
             ),
@@ -954,6 +1266,56 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     Color danger,
   ) {
     final detail = _expandedItem;
+    final hasCommentHit = w.matchKind == 'comment' && w.match.isNotEmpty;
+    final hasListHit = w.matchKind == 'list' && w.match.isNotEmpty;
+    final compactMomentHits = _dedupeMoments([
+      for (final m in w.moments)
+        if (_isCompactMomentHit(m)) m,
+    ]);
+
+    final matchedCols = <_MemCol>[];
+    final otherCols = <_MemCol>[];
+    final matchedComments = <_MemComment>[];
+    final otherComments = <_MemComment>[];
+    final matchedMoments = <_MemMoment>[];
+    final otherMoments = <_MemMoment>[];
+
+    if (detail != null) {
+      // Full records may have changed since the search. Never attach the clue to
+      // another record just because the two share a time or a word.
+      for (final c in detail.collections) {
+        final hit =
+            hasListHit &&
+            (w.matchId <= 0 || w.matchId == c.id) &&
+            _bodyContainsMatch(c.name, w.match);
+        (hit ? matchedCols : otherCols).add(c);
+      }
+      for (final c in detail.comments) {
+        final hit =
+            hasCommentHit &&
+            (w.matchId <= 0 || w.matchId == c.id) &&
+            _bodyContainsMatch(c.body, w.match);
+        (hit ? matchedComments : otherComments).add(c);
+      }
+      final remaining = detail.moments.toList();
+      for (final compact in compactMomentHits) {
+        final index = remaining.indexWhere(
+          (m) =>
+              _sameMomentIdentity(compact, m) &&
+              (m.kind != 'annotation' ||
+                  _bodyContainsMatch(m.body, compact.matchedText)),
+        );
+        if (index >= 0) {
+          matchedMoments.add(_mergeHitMeta(remaining.removeAt(index), compact));
+        }
+      }
+      otherMoments.addAll(remaining);
+    }
+    final changed =
+        hasCommentHit && matchedComments.isEmpty ||
+        hasListHit && matchedCols.isEmpty ||
+        compactMomentHits.length > matchedMoments.length;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -982,7 +1344,34 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
             ],
           )
         else if (detail != null) ...[
-          if (detail.collections.length > 2) ...[
+          if (changed) ...[
+            const Text(
+              '记录已变化，可重新搜索。',
+              style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (hasListHit && matchedCols.isNotEmpty) ...[
+            const Text(
+              '作品清单 · 命中',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: AveraTokens.textDim,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Wrap(
+              spacing: 6,
+              runSpacing: 5,
+              children: [
+                for (final c in matchedCols)
+                  _chip(c.name, pal, accent: true, maxWidth: null),
+                for (final c in otherCols) _chip(c.name, pal),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ] else if (detail.collections.length > 2) ...[
             Wrap(
               spacing: 6,
               runSpacing: 5,
@@ -1001,43 +1390,41 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               ),
             ),
             const SizedBox(height: 6),
-            for (final c in detail.comments) ...[
-              Container(
-                width: double.infinity,
-                margin: const EdgeInsets.only(bottom: 6),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: AveraTokens.bgRoot.withValues(alpha: 0.45),
-                  borderRadius: BorderRadius.circular(AveraTokens.rImg),
-                  border: Border.all(color: AveraTokens.stroke, width: 0.5),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      c.body,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AveraTokens.textPrimary,
-                        height: 1.45,
-                      ),
-                    ),
-                    if (_formatDate(c.at).isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        _formatDate(c.at),
-                        style: const TextStyle(
-                          fontSize: 10.5,
-                          color: AveraTokens.textFaint,
-                        ),
-                      ),
-                    ],
-                  ],
+            for (final c in matchedComments) _commentCard(c, pal, isHit: true),
+            for (final c in otherComments) _commentCard(c, pal),
+          ],
+          if (matchedMoments.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              '本次命中（${matchedMoments.length}）',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: pal.ink,
+              ),
+            ),
+            const SizedBox(height: 6),
+            for (final m in matchedMoments) ...[
+              _momentRow(w, m, pal, ctaGrad, isHit: true),
+              const SizedBox(height: 6),
+            ],
+            if (otherMoments.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                '其余标记与片段（${otherMoments.length}）',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AveraTokens.textDim,
                 ),
               ),
+              const SizedBox(height: 6),
+              for (final m in otherMoments) ...[
+                _momentRow(w, m, pal, ctaGrad),
+                const SizedBox(height: 6),
+              ],
             ],
-          ],
-          if (detail.moments.isNotEmpty) ...[
+          ] else if (detail.moments.isNotEmpty) ...[
             const SizedBox(height: 4),
             Text(
               '全部标记与片段（${detail.moments.length}）',
@@ -1122,6 +1509,15 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     Color danger,
   ) {
     final expanded = _expandedItemId == w.itemId;
+    final currentDetail =
+        expanded &&
+                !_detailLoading &&
+                _detailError.isEmpty &&
+                _expandedItem != null &&
+                _expandedItem!.itemId == w.itemId
+            ? _expandedItem
+            : null;
+    final header = currentDetail ?? w;
     final posterUrl =
         _failedPosters.contains(w.itemId)
             ? ''
@@ -1130,7 +1526,24 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
         w.title.isNotEmpty
             ? w.title
             : (w.number.isNotEmpty ? w.number : '未命名作品');
-    final preview = _firstMomentPreview(w), meta = _summaryMeta(w);
+    final meta = _summaryMeta(header);
+    final compactMoments = _dedupeMoments(w.moments).take(2).toList();
+    final hasAnyCompactMomentHit = compactMoments.any(
+      (m) => _isCompactMomentHit(m),
+    );
+    final showTopMatch =
+        w.match.isNotEmpty &&
+        (!_isMomentMatchKind(w.matchKind) ||
+            compactMoments.isEmpty ||
+            !compactMoments.any((m) => _compactMomentCoversMatch(m, w.match)));
+    final suppressMomentText =
+        showTopMatch && (_isMomentMatchKind(w.matchKind) || w.matchKind.isEmpty)
+            ? w.match
+            : '';
+    final showRecentMomentsLabel =
+        compactMoments.isNotEmpty &&
+        !hasAnyCompactMomentHit &&
+        (w.matchKind == 'comment' || w.matchKind == 'list');
     final canOpen =
         w.canonicalKey.isNotEmpty ||
         (expanded && (_expandedItem?.canonicalKey.isNotEmpty ?? false));
@@ -1204,21 +1617,26 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                           ),
                         ),
                       ],
-                      if (w.favorite ||
-                          w.score > 0 ||
-                          w.collections.isNotEmpty) ...[
+                      if (header.favorite ||
+                          header.score > 0 ||
+                          header.collections.isNotEmpty) ...[
                         const SizedBox(height: 5),
                         Wrap(
                           spacing: 6,
                           runSpacing: 5,
                           children: [
-                            if (w.favorite) _chip('已收藏', pal, accent: true),
-                            if (w.score > 0)
-                              _chip(_scoreText(w.score), pal, accent: true),
-                            for (final c in w.collections.take(2))
+                            if (header.favorite)
+                              _chip('已收藏', pal, accent: true),
+                            if (header.score > 0)
+                              _chip(
+                                _scoreText(header.score),
+                                pal,
+                                accent: true,
+                              ),
+                            for (final c in header.collections.take(2))
                               _chip(c.name, pal),
-                            if (w.collections.length > 2)
-                              _chip('+${w.collections.length - 2}', pal),
+                            if (header.collections.length > 2)
+                              _chip('+${header.collections.length - 2}', pal),
                           ],
                         ),
                       ],
@@ -1237,14 +1655,9 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               ],
             ),
           ),
-          if (!expanded && w.match.isNotEmpty) ...[
+          if (!expanded && showTopMatch) ...[
             const SizedBox(height: 7),
-            Text(
-              '命中：${w.match}',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: pal.ink, height: 1.4),
-            ),
+            _matchBanner(w.matchKind, w.match, pal),
           ],
           if (!expanded && w.match.isEmpty && w.comments.isNotEmpty) ...[
             const SizedBox(height: 6),
@@ -1259,17 +1672,28 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               ),
             ),
           ],
-          if (!expanded && preview.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text(
-              preview,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 11.5,
+          if (!expanded && showRecentMomentsLabel) ...[
+            const SizedBox(height: 7),
+            const Text(
+              '近期记录',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
                 color: AveraTokens.textFaint,
               ),
             ),
+          ],
+          if (!expanded && compactMoments.isNotEmpty) ...[
+            SizedBox(height: showRecentMomentsLabel ? 4 : 6),
+            for (var i = 0; i < compactMoments.length; i++) ...[
+              _compactMomentRow(
+                compactMoments[i],
+                pal,
+                isHit: _isCompactMomentHit(compactMoments[i]),
+                suppressText: suppressMomentText,
+              ),
+              if (i < compactMoments.length - 1) const SizedBox(height: 5),
+            ],
           ],
           const SizedBox(height: 8),
           if (meta.isNotEmpty)

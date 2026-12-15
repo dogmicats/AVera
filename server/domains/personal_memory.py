@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from itertools import islice
 import json
 from pathlib import Path
 from typing import Any
@@ -66,21 +67,26 @@ def _record_rows(db, uid, *, key=None, page=None, query=""):
         selects.append(
             f"SELECT canonical_key,'{kind}' AS kind,{date} AS at,{rid} AS id,{text} AS body,"
             f"{file_key} AS fk,{position} AS ms,{stamp} AS stamp,{rev} AS revision,"
-            f"0 AS end_ms,0 AS playlist_id,0 AS quick_save FROM {table} r" + clause + extra
+            f"0 AS end_ms,0 AS playlist_id,0 AS quick_save,NULL AS search_body FROM {table} r" + clause + extra
         )
     selects.append(
         "SELECT canonical_key, r.moment_kind AS kind, r.created_at AS at, r.id, "
-        "CASE WHEN :query!='' THEN trim(coalesce(r.label,'') || ' ' || coalesce(r.quote_text,'') || ' ' || p.name) "
-        "ELSE coalesce(nullif(trim(r.label),''),nullif(trim(r.quote_text),''),p.name) END AS body, "
+        "coalesce(nullif(trim(r.label),''),nullif(trim(r.quote_text),''),p.name) AS body, "
         "r.file_key AS fk,r.start_ms AS ms,r.source_stamp AS stamp,r.file_revision AS revision,"
-        "r.end_ms,r.playlist_id,p.quick_save FROM moment_playlist_items r "
+        "r.end_ms,r.playlist_id,p.quick_save,"
+        # Search fields separately. A fragment of a label joined to a playlist name isn't a quote.
+        "CASE WHEN :query!='' THEN CASE "
+        "WHEN instr(lower(r.quote_text),lower(:query))>0 THEN r.quote_text "
+        "WHEN instr(lower(r.label),lower(:query))>0 THEN r.label "
+        "WHEN instr(lower(p.name),lower(:query))>0 THEN p.name END "
+        "END AS search_body FROM moment_playlist_items r "
         "JOIN moment_playlists p ON p.id=r.playlist_id" + clause
     )
     sql = " UNION ALL ".join(selects)
     if page is None and key is None:
         sql = (
-            "SELECT canonical_key,kind,at,fk,CASE WHEN :query!='' AND instr(lower(body),lower(:query))>0 "
-            "THEN body ELSE '' END AS body FROM (" + sql + ") WHERE body IS NOT NULL"
+            "SELECT canonical_key,kind,at,fk,CASE WHEN :query!='' AND instr(lower(coalesce(search_body,body)),lower(:query))>0 "
+            "THEN coalesce(search_body,body) ELSE '' END AS body FROM (" + sql + ") WHERE body IS NOT NULL"
         )
     with db.user_db() as conn:
         return conn.execute(sql + " ORDER BY at DESC,canonical_key", params).fetchall()
@@ -94,9 +100,15 @@ def _visible(row, allowed, versions):
 
 def browse(ctx, uid: int, allowed, query: str, offset: int):
     rows = _record_rows(ctx.db, uid, query=query)
+    if not rows:
+        return {"items": [], "total": 0, "next_offset": None}
     candidates = _works(ctx.db, allowed, keys={r["canonical_key"] for r in rows})
+    # The personal search surface follows the same private-group rule as catalog search.
+    # Direct access to an authorized work from its own group still shows its full record.
+    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+    candidates = {key: work for key, work in candidates.items() if work["id"] not in hidden}
     versions = playback_history.sources_for(ctx.db, candidates, allowed) if allowed is not None else {}
-    ordered, hits = {}, {}
+    ordered, hits = {}, set()
     needle = query.casefold()
     for row in rows:
         ck = row["canonical_key"]
@@ -105,7 +117,7 @@ def browse(ctx, uid: int, allowed, query: str, offset: int):
             continue
         ordered.setdefault(ck, work)
         if needle and row["body"]:
-            hits.setdefault(ck, row["body"])
+            hits.add(ck)
     selected = [ck for ck, work in ordered.items() if not needle or ck in hits or any(
         needle in str(val or "").casefold() for val in (ck, work["number"], work["title"])
     )]
@@ -113,13 +125,8 @@ def browse(ctx, uid: int, allowed, query: str, offset: int):
     items = []
     if page:
         subset = {ck: ordered[ck] for ck in page}
-        details = _record_rows(ctx.db, uid, page=page)
-        items = _assemble(ctx, allowed, subset, details, compact=True)
-        for item in items:
-            match = hits.get(item["canonical_key"], "")
-            if match:
-                start = max(0, match.casefold().find(needle) - 24)
-                item["match"] = ("…" if start else "") + match[start:start + 100]
+        details = _record_rows(ctx.db, uid, page=page, query=query)
+        items = _assemble(ctx, allowed, subset, details, compact=True, query=query)
     return {"items": items, "total": len(selected),
             "next_offset": offset + PAGE_SIZE if offset + PAGE_SIZE < len(selected) else None}
 
@@ -154,7 +161,49 @@ def locate(row, versions):
     return int(matched[1:]), "matched", label
 
 
-def _assemble(ctx, allowed, works, records, *, compact):
+def _snippet(text, needle):
+    """Keep the actual phrase, including queries longer than the usual excerpt."""
+    start = max(0, text.casefold().find(needle) - 24)
+    end = start + max(100, len(needle) + 48)
+    return ("…" if start else "") + text[start:end] + ("…" if len(text) > end else "")
+
+
+def _preview_rows(item, related, moments, query):
+    """Pick actual hits before clipping. Full lists keep every independently editable copy."""
+    needle = query.casefold()
+    if needle:
+        # A work-level note is evidence about the work, never about a particular edit.
+        for row in related:
+            if row["kind"] in ("comment", "list") and needle in row["body"].casefold():
+                item.update(match=_snippet(row["body"], needle), match_kind=row["kind"], match_id=row["id"])
+                break
+
+    recent, hits = {}, {}
+    playlists = defaultdict(set)
+    for i, row in enumerate(moments):
+        group = i
+        if row["kind"] in ("chapter", "segment") and row["fk"] and row["end_ms"] > row["ms"]:
+            # Keep different cuts, unknown cuts, ranges, and replacement files apart.
+            group = (row["kind"], row["fk"], row["stamp"] or row["revision"], row["ms"], row["end_ms"])
+            playlists[group].add(row["playlist_id"])
+        recent.setdefault(group, row)
+        text = row["search_body"] or row["body"]
+        if needle and needle in text.casefold():
+            hits.setdefault(group, row)
+
+    for group, row in islice((hits or recent).items(), 2):
+        extra = {}
+        if len(playlists.get(group, ())) > 1:
+            extra["playlist_count"] = len(playlists[group])
+        if hits:
+            snippet = _snippet(row["search_body"] or row["body"], needle)
+            extra["matched_text"] = snippet
+            if "match" not in item:
+                item.update(match=snippet, match_kind=row["kind"])
+        yield row, extra
+
+
+def _assemble(ctx, allowed, works, records, *, compact, query=""):
     versions = playback_history.sources_for(ctx.db, works, allowed)
     by_key = defaultdict(list)
     for r in records:
@@ -172,6 +221,7 @@ def _assemble(ctx, allowed, works, records, *, compact):
             "favorite": False, "score": 0, "collections": [], "comments": [], "moments": [],
             "moment_count": 0, "comment_count": 0, "updated_at": related[0]["at"],
         }
+        moments = []
         for r in related:
             kind = r["kind"]
             if kind == "favorite":
@@ -185,21 +235,23 @@ def _assemble(ctx, allowed, works, records, *, compact):
                 if not compact or not item["comments"]:
                     item["comments"].append({"id": r["id"], "body": r["body"], "at": r["at"]})
             else:
-                item["moment_count"] += 1
-                if compact and len(item["moments"]) >= 2:
-                    continue
-                sid, status, label = locate(r, versions[ck])
-                image = ""
-                if kind == "pick" and r["fk"] and r["fk"] in versions[ck]:
-                    fid = int(r["fk"][1:])
-                    if (ctx.media_exp.picks_dir / str(fid) / f'{r["ms"]}.jpg').is_file():
-                        image = pick_url(fid, r["ms"])
-                item["moments"].append({
-                    "kind": kind, "id": r["id"], "source_id": sid, "record_key": r["fk"], "ms": r["ms"], "body": r["body"],
-                    "url": image, "at": r["at"], "label": label, "status": status,
-                    **({"end_ms": r["end_ms"], "playlist_id": r["playlist_id"], "quick_save": bool(r["quick_save"])}
-                       if kind in ("segment", "chapter") else {}),
-                })
+                moments.append(r)
+        item["moment_count"] = len(moments)
+        visible = _preview_rows(item, related, moments, query) if compact else ((r, {}) for r in moments)
+        for r, extra in visible:
+            kind = r["kind"]
+            sid, status, label = locate(r, versions[ck])
+            image = ""
+            if kind == "pick" and r["fk"] and r["fk"] in versions[ck]:
+                fid = int(r["fk"][1:])
+                if (ctx.media_exp.picks_dir / str(fid) / f'{r["ms"]}.jpg').is_file():
+                    image = pick_url(fid, r["ms"])
+            item["moments"].append({
+                **extra, "kind": kind, "id": r["id"], "source_id": sid, "record_key": r["fk"], "ms": r["ms"], "body": r["body"],
+                "url": image, "at": r["at"], "label": label, "status": status,
+                **({"end_ms": r["end_ms"], "playlist_id": r["playlist_id"], "quick_save": bool(r["quick_save"])}
+                   if kind in ("segment", "chapter") else {}),
+            })
         results.append(item)
     return results
 

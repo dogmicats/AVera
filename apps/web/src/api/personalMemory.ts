@@ -2,18 +2,20 @@ import { transport } from '@/adapters/transport';
 
 export type MemoryMomentStatus = 'matched' | 'offline' | 'unknown' | 'changed';
 export type MemoryMomentKind = 'pick' | 'annotation' | 'segment' | 'chapter';
+export type WorkMemoryMatchKind = 'comment' | 'list' | 'annotation' | 'chapter' | 'segment';
 export type BookmarkKind = 'chapter' | 'segment';
 export interface MemoryCollection { id: number; name: string }
 export interface MemoryComment { id: number; body: string; at: string }
 export interface MemoryMoment {
   kind: MemoryMomentKind; id: number; source_id: number; ms: number;
   end_ms?: number; playlist_id?: number; quick_save?: boolean;
+  matched_text?: string; playlist_count?: number;
   record_key: string; body: string; url: string; at: string; label: string; status: MemoryMomentStatus;
 }
 export interface WorkMemory {
   item_id: number; number: string; title: string; poster: string; favorite: boolean; score: number;
   collections: MemoryCollection[]; comments: MemoryComment[]; moments: MemoryMoment[];
-  moment_count: number; comment_count: number; updated_at: string; match?: string;
+  moment_count: number; comment_count: number; updated_at: string; match?: string; match_kind?: WorkMemoryMatchKind; match_id?: number;
 }
 export interface WorkMemoryResponse { item: WorkMemory | null }
 export interface WorkMemoriesListResponse { items: WorkMemory[]; total: number; next_offset: number | null }

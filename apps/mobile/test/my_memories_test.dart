@@ -251,5 +251,200 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+    testWidgets(
+      'A matching quote stays with its precise cut and playlist entry at $scale',
+      (tester) async {
+        const clue = '雪停的那一分钟';
+        const clip = {
+          'id': 88,
+          'kind': 'segment',
+          'record_key': 'f52',
+          'body': '山间列车',
+          'at': '2026-05-19',
+          'ms': 31000,
+          'end_ms': 44000,
+          'playlist_id': 7,
+          'source_id': 52,
+          'status': 'matched',
+          'label': '版本 2',
+        };
+        const other = {
+          'id': 89,
+          'kind': 'segment',
+          'record_key': 'f23',
+          'body': '车窗',
+          'ms': 12000,
+          'end_ms': 27000,
+          'source_id': 23,
+          'playlist_id': 8,
+          'status': 'offline',
+          'label': '版本 1',
+        };
+        var change = false;
+        var calls = 0;
+        final client = MockClient((req) async {
+          expect(req.url.query, isNot(contains('雪停')));
+          const base = '/api/v1/memories';
+          final result = {
+            'title': '海边纪行',
+            'number': 'TRIP-456',
+            'canonical_key': 'TRIP-456',
+            'item_id': 9,
+            'score': 4,
+            'favorite': true,
+            'moment_count': 4,
+            'collections': [],
+            'comments': [],
+          };
+          Object content;
+          if (req.url.path == base) {
+            content = {
+              'items': [result],
+              'total': 1,
+            };
+          } else if (req.url.path == '$base/search') {
+            expect(req.method, 'POST');
+            expect(jsonDecode(utf8.decode(req.bodyBytes)), {
+              'q': clue,
+              'offset': 0,
+            });
+            content = {
+              'total': 1,
+              'items': [
+                {
+                  ...result,
+                  'match': clue,
+                  'match_kind': 'segment',
+                  'moments': [
+                    {...clip, 'playlist_count': 3, 'matched_text': clue},
+                  ],
+                },
+              ],
+            };
+          } else if (req.url.path == '$base/9') {
+            content = {
+              'item': {
+                ...result,
+                if (change) ...{
+                  'score': 2,
+                  'favorite': false,
+                  'moment_count': 2,
+                  'collections': [
+                    {'id': 17, 'name': '改后的清单'},
+                  ],
+                },
+                'moments': [
+                  other,
+                  if (change) {...clip, 'id': 99, 'body': '同一秒的新片段'} else clip,
+                ],
+              },
+            };
+          } else if (req.url.path == '$base/9/play') {
+            calls++;
+            expect(jsonDecode(utf8.decode(req.bodyBytes)), {
+              'kind': 'segment',
+              'id': 88,
+              'source_id': 52,
+              'ms': 31000,
+            });
+            content = {'ok': false};
+          } else {
+            fail('Unexpected request');
+          }
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(content)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        SharedPreferences.setMockInitialValues({});
+        FlutterSecureStorage.setMockInitialValues({});
+        final storage = AveraStorage();
+        await storage.init();
+        final api =
+            AveraApiClient(httpClient: client)
+              ..lanUrl = 'http://fixture.invalid'
+              ..activeBase = 'http://fixture.invalid'
+              ..token = 'fixture';
+        final theme = AveraThemeController(initialKey: 'rose');
+        final app =
+            AveraAppState(storage: storage, api: api, theme: theme)
+              ..initialized = true
+              ..connected = true
+              ..username = 'fixture';
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(320, 1024);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        Future<void> pump(double scale) async {
+          await tester.pumpWidget(
+            AveraAppScope(
+              state: app,
+              child: AveraThemeScope(
+                controller: theme,
+                child: MaterialApp(
+                  theme: theme.buildThemeData(),
+                  home: MediaQuery(
+                    data: MediaQueryData(
+                      size: tester.view.physicalSize,
+                      textScaler: TextScaler.linear(scale),
+                    ),
+                    child: const MyMemoriesPage(),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> press(Finder finder) async {
+          await tester.ensureVisible(finder);
+          await tester.pumpAndSettle();
+          await tester.tap(finder);
+          await tester.pumpAndSettle();
+        }
+
+        await pump(scale);
+        await tester.enterText(find.byType(TextField), clue);
+        await press(find.text('搜索'));
+        expect(find.text('版本 2'), findsOneWidget);
+        expect(find.text('00:31 - 00:44'), findsOneWidget);
+        expect(find.text('已入 3 个片单'), findsOneWidget);
+        expect(find.text('版本 1'), findsNothing);
+        expect(calls, 0);
+        await press(find.text('完整记录'));
+        expect(find.text('本次命中（1）'), findsOneWidget);
+        expect(find.text('已入 3 个片单'), findsOneWidget);
+        expect(find.text('版本 1'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('00:31 - 00:44')).dy,
+          lessThan(tester.getTopLeft(find.text('00:12 - 00:27')).dy),
+        );
+        await press(find.text('回到这一幕'));
+        expect(calls, 1);
+        expect(find.byType(DetailPage), findsNothing);
+        await press(find.text('收起记录'));
+        change = true;
+        await press(find.text('完整记录'));
+        expect(find.text('本次命中（1）'), findsNothing);
+        expect(find.text('记录已变化，可重新搜索。'), findsOneWidget);
+        expect(find.text('已入 3 个片单'), findsNothing);
+        expect(find.text('同一秒的新片段'), findsOneWidget);
+        expect(find.text('2 处片段'), findsOneWidget);
+        expect(find.text('4 处片段'), findsNothing);
+        expect(find.text('已收藏'), findsNothing);
+        expect(find.text('改后的清单'), findsOneWidget);
+        expect(calls, 1);
+        await tester.pumpWidget(const SizedBox.shrink());
+        ExperienceFocusCoordinator.instance.syncSession(
+          api: api,
+          loggedIn: false,
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }

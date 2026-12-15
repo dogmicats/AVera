@@ -1,7 +1,7 @@
 import { MyMemories, useMemoryAccess, useReplayMoment } from '@/components/PersonalMemory';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
   BarChart3,
@@ -193,24 +193,63 @@ function watchTotals(stats?: StatsOverview) {
   return { hours, days };
 }
 
-function MyRatings() {
-  const [sort, setSort] = React.useState('rated_at');
-  const [page, setPage] = React.useState(0);
+function MyRatings({ onOpenMemories }: { onOpenMemories: () => void }) {
   const limit = 48;
+  const { enabled: canOpenMemories, scope: memoryScope } = useMemoryAccess();
+  const { authUser, connected, bossMode } = useApp();
+  const client = useQueryClient();
+  const locationKey = useLocation().key;
+  const navigation = useNavigationType();
+  const [saved] = React.useState(() => navigation === 'POP' && canOpenMemories
+    ? client.getQueryData<{ sort: string; page: number }>(['ratings-return', memoryScope, locationKey]) : undefined);
+  const [sort, setSort] = React.useState(saved?.sort ?? 'rated_at');
+  const [page, setPage] = React.useState(saved?.page ?? 0);
+  React.useEffect(() => {
+    client.removeQueries({ queryKey: ['ratings-return', memoryScope, locationKey], exact: true });
+  }, [client, memoryScope, locationKey]);
+  const [memoryNotice, setMemoryNotice] = React.useState('');
+  React.useEffect(() => {
+    setMemoryNotice('');
+  }, [canOpenMemories, memoryScope]);
   const ratings = useQuery({
-    queryKey: ['my-ratings', sort, page],
+    queryKey: ['my-ratings', memoryScope, sort, page],
     queryFn: () => fetchBrowse({ minRating: 1, sort, order: 'desc', limit, offset: page * limit }),
     staleTime: 0,
   });
   const { total = 0, items = [] } = ratings.data ?? {};
+  const handleOpenMemories = () => {
+    // An isolated LAN can reach AVera while the browser reports no internet.
+    if (!canOpenMemories) {
+      const msg = transport.isDemoMode()
+        ? '演示模式暂不支持搜索观影记录。'
+        : bossMode
+          ? '当前模式暂不可查看观影记录。'
+          : authUser === null
+            ? '请先登录后再搜索我的观影记录。'
+            : !connected
+              ? '当前处于离线或未连接状态，联网后可搜索我的观影记录。'
+              : '当前暂无法查看观影记录，请稍后再试。';
+      setMemoryNotice(msg);
+      return;
+    }
+    setMemoryNotice('');
+    client.setQueryData(['ratings-return', memoryScope, locationKey], { sort, page });
+    onOpenMemories();
+  };
   return (
     <section className="space-y-4" aria-label="我的评分记录">
       <div className="flex items-center gap-2 flex-wrap">
         {([['rated_at', '最近评分'], ['myrating', '高分在前']] as const).map(([key, label]) => (
           <GlassCapsule key={key} size="sm" active={key === sort} onClick={() => { setSort(key); setPage(0); }}>{label}</GlassCapsule>
         ))}
+        <GlassCapsule size="sm" onClick={handleOpenMemories}>搜观影记录</GlassCapsule>
         {ratings.data && <span className="ml-auto text-xs text-[var(--text-dim)]">{total} 部</span>}
       </div>
+      {memoryNotice && (
+        <p role="status" className="text-xs text-[var(--text-dim)] break-words">
+          {memoryNotice}
+        </p>
+      )}
       {queryNotice(ratings) ?? (items.length ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {items.map((item) => (
@@ -247,7 +286,11 @@ export const MinePage: React.FC = () => {
     bar.scrollLeft = active.offsetLeft - (bar.clientWidth - active.offsetWidth) / 2;
   }, [route.tab]);
 
-  const go = (tab: Pillar, sub?: string) => {
+  const [memoryFocusToken, setMemoryFocusToken] = useState(0);
+  const clearMemoryFocus = React.useCallback(() => setMemoryFocusToken(0), []);
+  const go = (tab: Pillar, sub?: string, focusMemories = false) => {
+    if (focusMemories) setMemoryFocusToken((n) => n + 1);
+    else setMemoryFocusToken(0);
     const next = new URLSearchParams(params);
     next.set('tab', tab);
     if (sub) next.set('sub', sub);
@@ -315,6 +358,8 @@ export const MinePage: React.FC = () => {
           onChange={(sub) => go('favorites', sub)}
           movies={favorites}
           count={favoriteCount}
+          memoryFocusToken={memoryFocusToken}
+          onMemoryFocusHandled={clearMemoryFocus}
         />
       )}
       {route.tab === 'collections' && <Collections />}
@@ -322,7 +367,7 @@ export const MinePage: React.FC = () => {
         <>
           <SubPills label="足迹" options={footprintTabs} active={route.sub} onChange={(sub) => go('footprint', sub)} />
           {route.sub === 'history' && <WatchHistoryView />}
-          {route.sub === 'ratings' && <MyRatings />}
+          {route.sub === 'ratings' && <MyRatings onOpenMemories={() => go('favorites', undefined, true)} />}
           {route.sub === 'watch_later' && (queryNotice(watchLater) ?? (
             <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在今晚候选里点「留到以后」，下次还能回来继续看。" />
           ))}
@@ -541,11 +586,13 @@ function useFavoriteFacets(kind: 'tag' | 'series' | 'director') {
   });
 }
 
-function Favorites({ active, onChange, movies, count }: {
+function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemoryFocusHandled }: {
   active: FavoriteTab;
   onChange: (tab: FavoriteTab) => void;
   movies: UseQueryResult<MediaItem[]>;
   count?: number;
+  memoryFocusToken?: number;
+  onMemoryFocusHandled?: () => void;
 }) {
   const navigate = useNavigate();
   const { openLightbox } = useApp();
@@ -579,7 +626,7 @@ function Favorites({ active, onChange, movies, count }: {
 
   return (
     <div className="space-y-4">
-      <MyMemories />
+      <MyMemories autoFocusToken={memoryFocusToken} onAutoFocusHandled={onMemoryFocusHandled} />
       <SubPills label="收藏" options={favoriteTabs} active={active} onChange={onChange} counts={counts} />
       {queryNotice(queries[active]) ?? (
         active === 'movies' ? (

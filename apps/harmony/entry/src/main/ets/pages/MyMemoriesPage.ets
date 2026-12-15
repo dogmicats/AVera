@@ -18,6 +18,8 @@ interface MemoryMoment {
   at: string;
   label: string;
   status: string;
+  matched_text: string;
+  playlist_count: number;
 }
 interface WorkMemory {
   item_id: number;
@@ -34,6 +36,18 @@ interface WorkMemory {
   comment_count: number;
   updated_at: string;
   match: string;
+  match_kind: string;
+  match_id: number;
+}
+interface DisplayMoment {
+  moment: MemoryMoment;
+  isHit: boolean;
+  matchedText: string;
+  playlistCount: number;
+}
+interface DisplayComment {
+  comment: MemoryComment;
+  isHit: boolean;
 }
 interface MemoriesListResult { items: WorkMemory[]; total: number; next_offset: number; }
 interface SearchMemoriesBody { q: string; offset: number; }
@@ -88,6 +102,123 @@ function momentTimeText(m: MemoryMoment): string {
 function normalizeStatus(raw: string): string {
   if (raw === 'matched' || raw === 'offline' || raw === 'changed' || raw === 'unknown') { return raw; }
   return 'unknown';
+}
+function normalizeMatchKind(raw: string): string {
+  if (raw === 'comment' || raw === 'list' || raw === 'annotation' || raw === 'chapter' || raw === 'segment') {
+    return raw;
+  }
+  return '';
+}
+function matchKindLabel(kind: string): string {
+  if (kind === 'comment') { return '作品评价'; }
+  if (kind === 'list') { return '作品清单'; }
+  if (kind === 'annotation') { return '时点批注'; }
+  if (kind === 'chapter') { return '章节'; }
+  if (kind === 'segment') { return '片段'; }
+  return '命中';
+}
+function normText(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+function stripEllipsis(s: string): string {
+  return s.trim().replace(/^(\.{3}|…)+/, '').replace(/(\.{3}|…)+$/, '').trim();
+}
+function sameText(a: string, b: string): boolean {
+  const na: string = normText(a);
+  const nb: string = normText(b);
+  return na.length > 0 && na === nb;
+}
+function textContains(haystack: string, needle: string): boolean {
+  const h: string = normText(haystack);
+  const n: string = normText(needle);
+  return h.length > 0 && n.length > 0 && h.indexOf(n) >= 0;
+}
+function textMatchesSnippet(fullText: string, snippet: string): boolean {
+  if (sameText(fullText, snippet)) { return true; }
+  const needle: string = stripEllipsis(snippet);
+  return needle.length > 0 && textContains(fullText, needle);
+}
+function formatSummaryMeta(commentCount: number, momentCount: number): string {
+  const parts: string[] = [];
+  if (commentCount > 0) { parts.push(`${commentCount} 条笔记`); }
+  if (momentCount > 0) { parts.push(`${momentCount} 处片段`); }
+  return parts.join(' · ');
+}
+function hasLiveCollectionMatch(cols: MemoryCollection[], matchText: string, matchId: number): boolean {
+  if (matchText.length === 0) { return false; }
+  for (let i: number = 0; i < cols.length; i++) {
+    const c: MemoryCollection = cols[i];
+    if (matchId > 0 && c.id !== matchId) { continue; }
+    if (textMatchesSnippet(c.name, matchText)) { return true; }
+  }
+  return false;
+}
+function hasLiveCommentMatch(comments: MemoryComment[], matchText: string, matchId: number): boolean {
+  if (matchText.length === 0) { return false; }
+  for (let i: number = 0; i < comments.length; i++) {
+    const c: MemoryComment = comments[i];
+    if (matchId > 0 && c.id !== matchId) { continue; }
+    if (textMatchesSnippet(c.body, matchText)) { return true; }
+  }
+  return false;
+}
+function hasLiveMomentMatch(moments: MemoryMoment[], matchKind: string, matchText: string, matchId: number): boolean {
+  if (matchText.length === 0) { return false; }
+  for (let i: number = 0; i < moments.length; i++) {
+    const m: MemoryMoment = moments[i];
+    if (matchKind.length > 0 && m.kind !== matchKind) { continue; }
+    if (matchId > 0 && m.id !== matchId) { continue; }
+    if (textMatchesSnippet(m.body, matchText)) { return true; }
+    if (m.kind !== 'annotation' && textMatchesSnippet(m.label, matchText)) { return true; }
+  }
+  return false;
+}
+function hasCompactMomentHitForMatch(moments: MemoryMoment[], matchText: string): boolean {
+  if (matchText.length === 0) { return false; }
+  for (let i: number = 0; i < moments.length; i++) {
+    const m: MemoryMoment = moments[i];
+    if (!isCompactMomentHit(m)) { continue; }
+    if (textMatchesSnippet(m.matched_text, matchText) || textMatchesSnippet(m.body, matchText)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isCompactMomentHit(m: MemoryMoment): boolean {
+  return m.matched_text.trim().length > 0;
+}
+function exactMomentMatch(a: MemoryMoment, b: MemoryMoment): boolean {
+  // A file key can be shared by different notes, edits and lists.
+  if (a.kind !== b.kind || a.ms !== b.ms || a.record_key !== b.record_key) { return false; }
+  if (a.source_id > 0 && b.source_id > 0 && a.source_id !== b.source_id) { return false; }
+  if (a.kind === 'pick') { return a.record_key.length > 0 || a.source_id > 0 && a.source_id === b.source_id; }
+  if (a.id <= 0 || a.id !== b.id || a.end_ms !== b.end_ms || a.playlist_id !== b.playlist_id) { return false; }
+  if (a.kind === 'annotation') { return textMatchesSnippet(b.body, a.matched_text); }
+  if (a.kind === 'chapter' || a.kind === 'segment') {
+    if (textMatchesSnippet(a.body, a.matched_text) || textMatchesSnippet(a.label, a.matched_text)) {
+      return textMatchesSnippet(b.body, a.matched_text) || textMatchesSnippet(b.label, a.matched_text);
+    }
+  }
+  return true;
+}
+function momentPrimaryMatchText(d: DisplayMoment): string {
+  if (d.matchedText.length === 0) { return ''; }
+  const body: string = d.moment.body;
+  if (body.length > 0 && !sameText(d.matchedText, body)) {
+    const cleanMatch: string = stripEllipsis(d.matchedText);
+    if (cleanMatch.length > 0 && textContains(body, cleanMatch) && body.length <= 90) {
+      return body;
+    }
+  }
+  return d.matchedText;
+}
+function momentSecondaryBodyText(d: DisplayMoment): string {
+  const body: string = d.moment.body;
+  if (body.length === 0) { return ''; }
+  const primary: string = momentPrimaryMatchText(d);
+  if (primary.length === 0) { return body; }
+  if (sameText(primary, body) || textContains(primary, body)) { return ''; }
+  return body;
 }
 function statusBadgeText(status: string): string {
   if (status === 'matched') { return '回到这一幕'; }
@@ -154,6 +285,7 @@ function parseWork(raw: Object | undefined | null): WorkMemory | undefined {
       const rawEndMs: number = Number.isSafeInteger(m['end_ms']) ? asInt(m['end_ms']) : 0;
       const safeEndMs: number = isRangeKind && rawEndMs > safeMs ? rawEndMs : 0;
       const rawPlaylistId: number = Number.isSafeInteger(m['playlist_id']) ? asInt(m['playlist_id']) : 0;
+      const rawPlaylistCount: number = Number.isSafeInteger(m['playlist_count']) ? asInt(m['playlist_count']) : 0;
       moments.push({
         kind: validKind ? rawKind : 'annotation',
         id: asInt(m['id']),
@@ -166,7 +298,9 @@ function parseWork(raw: Object | undefined | null): WorkMemory | undefined {
         body: asStr(m['body']),
         at: asStr(m['at']),
         label: asStr(m['label']),
-        status: validKind && (m['status'] !== 'matched' || validTarget) ? normalizeStatus(asStr(m['status'])) : 'unknown'
+        status: validKind && (m['status'] !== 'matched' || validTarget) ? normalizeStatus(asStr(m['status'])) : 'unknown',
+        matched_text: asStr(m['matched_text']),
+        playlist_count: rawPlaylistCount > 1 ? rawPlaylistCount : 0
       });
     }
   }
@@ -185,7 +319,9 @@ function parseWork(raw: Object | undefined | null): WorkMemory | undefined {
     moment_count: Math.max(moments.length, asInt(r['moment_count'])),
     comment_count: Math.max(comments.length, asInt(r['comment_count'])),
     updated_at: asStr(r['updated_at']),
-    match: asStr(r['match'])
+    match: asStr(r['match']),
+    match_kind: normalizeMatchKind(asStr(r['match_kind'])),
+    match_id: Number.isSafeInteger(r['match_id']) ? Math.max(0, asInt(r['match_id'])) : 0
   };
 }
 function parseList(rawText: string, curOffset: number): MemoriesListResult {
@@ -244,12 +380,15 @@ struct MyMemoriesPage {
   @State expandedItemId: number = 0;
   @State expandedReady: boolean = false;
   @State expandedCols: MemoryCollection[] = [];
+  @State expandedFavorite: boolean = false;
+  @State expandedScore: number = 0;
   @State expandedComments: MemoryComment[] = [];
   @State expandedMoments: MemoryMoment[] = [];
   @State detailLoading: boolean = false;
   @State detailError: string = '';
   @State playingKey: string = '';
   @State playNotice: string = '';
+  @State playNoticeItemId: number = 0;
   @State failedPosterIds: number[] = [];
   @State renderTick: number = 0;
 
@@ -278,6 +417,7 @@ struct MyMemoriesPage {
     if (this.detailLoading) {
       this.detailLoading = false; this.expandedItemId = 0; this.expandedReady = false;
       this.expandedCols = []; this.expandedComments = []; this.expandedMoments = [];
+      this.expandedFavorite = false; this.expandedScore = 0;
     }
     this.renderTick++;
   }
@@ -298,8 +438,9 @@ struct MyMemoriesPage {
     this.detailSeq++; this.playSeq++;
     this.expandedItemId = 0; this.expandedReady = false;
     this.expandedCols = []; this.expandedComments = []; this.expandedMoments = [];
+    this.expandedFavorite = false; this.expandedScore = 0;
     this.detailLoading = false; this.detailError = '';
-    this.playingKey = ''; this.playNotice = '';
+    this.playingKey = ''; this.playNotice = ''; this.playNoticeItemId = 0;
     this.renderTick++;
   }
   private resetForSession(): void {
@@ -310,8 +451,9 @@ struct MyMemoriesPage {
     this.items = []; this.loaded = false; this.loading = false; this.error = '';
     this.expandedItemId = 0; this.expandedReady = false;
     this.expandedCols = []; this.expandedComments = []; this.expandedMoments = [];
+    this.expandedFavorite = false; this.expandedScore = 0;
     this.detailLoading = false; this.detailError = '';
-    this.playingKey = ''; this.playNotice = ''; this.failedPosterIds = []; this.renderTick++;
+    this.playingKey = ''; this.playNotice = ''; this.playNoticeItemId = 0; this.failedPosterIds = []; this.renderTick++;
     if (!this.hasSession()) { this.loggedOut = true; return; }
     this.loggedOut = false;
     this.loadList('', 0);
@@ -382,9 +524,10 @@ struct MyMemoriesPage {
   private toggleExpand(itemId: number): void {
     this.getUIContext().getFocusController().clearFocus();
     if (this.expandedItemId === itemId) { this.clearExpand(); return; }
-    this.playSeq++; this.playingKey = ''; this.playNotice = '';
+    this.playSeq++; this.playingKey = ''; this.playNotice = ''; this.playNoticeItemId = 0;
     this.expandedItemId = itemId; this.expandedReady = false;
     this.expandedCols = []; this.expandedComments = []; this.expandedMoments = [];
+    this.expandedFavorite = false; this.expandedScore = 0;
     this.detailError = ''; this.renderTick++;
     this.loadItemDetail(itemId);
   }
@@ -398,6 +541,8 @@ struct MyMemoriesPage {
       const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
       const parsed: WorkMemory | undefined = obj !== undefined && obj !== null ? parseWork(obj['item']) : undefined;
       if (parsed !== undefined && parsed.item_id === itemId) {
+        this.expandedFavorite = parsed.favorite;
+        this.expandedScore = parsed.score;
         this.expandedCols = parsed.collections;
         this.expandedComments = parsed.comments;
         this.expandedMoments = parsed.moments;
@@ -423,25 +568,26 @@ struct MyMemoriesPage {
     const isRecord: boolean = (m.kind === 'annotation' || m.kind === 'chapter' || m.kind === 'segment') && m.id > 0;
     if (!isPick && !isRecord) { return; }
     const e: number = this.epoch; const s: AccountSession = this.boundSession; const seq: number = ++this.playSeq;
-    this.playingKey = `${itemId}:${momentKey(m)}`; this.playNotice = ''; this.renderTick++;
+    this.playingKey = `${itemId}:${momentKey(m)}`; this.playNotice = ''; this.playNoticeItemId = 0; this.renderTick++;
     try {
       const body: PlayMemoryBody = { kind: m.kind, id: m.id, source_id: m.source_id, ms: m.ms };
       const raw: string = await httpPost(`${Store.I.user}/api/v1/memories/${itemId}/play`, Store.I.token, JSON.stringify(body));
-      if (!this.reqAlive(e, s) || seq !== this.playSeq || this.expandedItemId !== itemId) { return; }
+      if (!this.reqAlive(e, s) || seq !== this.playSeq) { return; }
       const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
       const ok: boolean = obj !== undefined && obj !== null && obj['ok'] === true
         && typeof obj['source_id'] === 'number' && (obj['source_id'] as number) === m.source_id
         && typeof obj['ms'] === 'number' && (obj['ms'] as number) === m.ms;
       if (ok) {
-        this.playSeq++; this.playingKey = ''; this.renderTick++;
+        this.playSeq++; this.playingKey = ''; this.playNotice = ''; this.playNoticeItemId = 0; this.renderTick++;
         const params: MemoryPlayRouteParams = { id: itemId, fileKey: `f${m.source_id}`, autoplay: true, position: m.ms / 1000 };
         router.pushUrl({ url: 'pages/DetailPage', params: params });
       } else {
         this.playNotice = playReasonText(obj !== undefined && obj !== null ? asStr(obj['reason']) : '');
+        this.playNoticeItemId = itemId;
         this.renderTick++;
       }
     } catch (err) {
-      if (!this.reqAlive(e, s) || seq !== this.playSeq || this.expandedItemId !== itemId) { return; }
+      if (!this.reqAlive(e, s) || seq !== this.playSeq) { return; }
       if (err instanceof HttpError && (err.code === 401 || err.code === 403 || err.code === 409)) {
         if (err.code === 401) {
           this.playNotice = '登录状态已失效，请重新登录后再试。';
@@ -453,6 +599,7 @@ struct MyMemoriesPage {
       } else {
         this.playNotice = playReasonText('');
       }
+      this.playNoticeItemId = itemId;
       this.renderTick++;
     } finally {
       if (this.reqAlive(e, s) && seq === this.playSeq) { this.playingKey = ''; this.renderTick++; }
@@ -471,19 +618,142 @@ struct MyMemoriesPage {
       this.renderTick++;
     }
   }
-  private summaryMeta(w: WorkMemory): string {
-    const parts: string[] = [];
-    if (w.comment_count > 0) { parts.push(`${w.comment_count} 条笔记`); }
-    if (w.moment_count > 0) { parts.push(`${w.moment_count} 处片段`); }
-    return parts.join(' · ');
+  private isLiveExpanded(itemId: number): boolean {
+    return this.expandedItemId === itemId && this.expandedReady && !this.detailLoading && this.detailError.length === 0;
   }
-  private firstMomentPreview(w: WorkMemory): string {
-    if (w.moments.length === 0) { return ''; }
-    const m: MemoryMoment = w.moments[0];
-    const kind: string = momentKindText(m.kind);
-    const time: string = momentTimeText(m);
-    const tail: string = w.match.length === 0 && m.body.length > 0 ? m.body : m.label;
-    return tail.length > 0 ? `${kind} ${time} · ${tail}` : `${kind} ${time}`;
+  private displayFavoriteFor(w: WorkMemory): boolean {
+    return this.isLiveExpanded(w.item_id) ? this.expandedFavorite : w.favorite;
+  }
+  private displayScoreFor(w: WorkMemory): number {
+    return this.isLiveExpanded(w.item_id) ? this.expandedScore : w.score;
+  }
+  private displayCollectionsFor(w: WorkMemory): MemoryCollection[] {
+    return this.isLiveExpanded(w.item_id) ? this.expandedCols : w.collections;
+  }
+  private summaryMeta(w: WorkMemory): string {
+    if (this.isLiveExpanded(w.item_id)) {
+      return formatSummaryMeta(this.expandedComments.length, this.expandedMoments.length);
+    }
+    return formatSummaryMeta(w.comment_count, w.moment_count);
+  }
+  private compactMomentsFor(w: WorkMemory): DisplayMoment[] {
+    const out: DisplayMoment[] = [];
+    const limit: number = Math.min(2, w.moments.length);
+    for (let i: number = 0; i < limit; i++) {
+      const m: MemoryMoment = w.moments[i];
+      out.push({
+        moment: m,
+        isHit: isCompactMomentHit(m),
+        matchedText: m.matched_text,
+        playlistCount: m.playlist_count > 1 ? m.playlist_count : 0
+      });
+    }
+    return out;
+  }
+  private compactHitMomentsFor(w: WorkMemory): DisplayMoment[] {
+    const out: DisplayMoment[] = [];
+    const list: DisplayMoment[] = this.compactMomentsFor(w);
+    for (let i: number = 0; i < list.length; i++) {
+      if (list[i].isHit) { out.push(list[i]); }
+    }
+    return out;
+  }
+  private hasCompactMomentHit(w: WorkMemory): boolean {
+    return this.compactHitMomentsFor(w).length > 0;
+  }
+  private compactSectionTitle(w: WorkMemory): string {
+    if (this.hasCompactMomentHit(w)) { return '命中时点'; }
+    if (w.match.length > 0) { return '最近记录'; }
+    return '';
+  }
+  private expandedMomentsFor(w: WorkMemory): DisplayMoment[] {
+    const compactHits: MemoryMoment[] = [];
+    for (let i: number = 0; i < w.moments.length; i++) {
+      if (isCompactMomentHit(w.moments[i])) {
+        compactHits.push(w.moments[i]);
+      }
+    }
+    // Use the current detail as the source of truth if an entry was edited or removed.
+    const hitList: DisplayMoment[] = [];
+    const restList: DisplayMoment[] = [];
+    for (let i: number = 0; i < this.expandedMoments.length; i++) {
+      const em: MemoryMoment = this.expandedMoments[i];
+      const hIdx: number = compactHits.findIndex((hit: MemoryMoment) => exactMomentMatch(hit, em));
+      if (hIdx >= 0) {
+        const cm: MemoryMoment = compactHits[hIdx];
+        const hitText: string = em.matched_text.length > 0 ? em.matched_text : cm.matched_text;
+        const pCount: number = Math.max(em.playlist_count, cm.playlist_count);
+        hitList.push({
+          moment: em,
+          isHit: true,
+          matchedText: hitText,
+          playlistCount: pCount > 1 ? pCount : 0
+        });
+      } else {
+        restList.push({
+          moment: em,
+          isHit: em.matched_text.length > 0,
+          matchedText: em.matched_text,
+          playlistCount: em.playlist_count > 1 ? em.playlist_count : 0
+        });
+      }
+    }
+    return hitList.concat(restList);
+  }
+  private expandedCommentsFor(w: WorkMemory): DisplayComment[] {
+    const wantCommentHit: boolean = w.match_kind === 'comment' && w.match.length > 0;
+    const hitList: DisplayComment[] = [];
+    const restList: DisplayComment[] = [];
+    for (let i: number = 0; i < this.expandedComments.length; i++) {
+      const c: MemoryComment = this.expandedComments[i];
+      const isHit: boolean = wantCommentHit && (w.match_id <= 0 || w.match_id === c.id) &&
+        textMatchesSnippet(c.body, w.match);
+      if (isHit) {
+        hitList.push({ comment: c, isHit: true });
+      } else {
+        restList.push({ comment: c, isHit: false });
+      }
+    }
+    return hitList.concat(restList);
+  }
+  private hasMomentCoveringMatch(list: DisplayMoment[], matchText: string): boolean {
+    if (matchText.length === 0) { return false; }
+    for (let i: number = 0; i < list.length; i++) {
+      const d: DisplayMoment = list[i];
+      if (!d.isHit) { continue; }
+      const primary: string = momentPrimaryMatchText(d);
+      if (textMatchesSnippet(primary, matchText) || textMatchesSnippet(d.moment.body, matchText)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private shouldShowTopMatch(w: WorkMemory, expanded: boolean): boolean {
+    if (w.match.length === 0) { return false; }
+    if (!expanded) {
+      if (w.match_kind === 'comment' || w.match_kind === 'list') {
+        return true;
+      }
+      return !this.hasMomentCoveringMatch(this.compactMomentsFor(w), w.match);
+    }
+    if (w.match_kind === 'comment') {
+      return false;
+    }
+    if (w.match_kind === 'list') {
+      return hasLiveCollectionMatch(this.expandedCols, w.match, w.match_id);
+    }
+    if (this.hasMomentCoveringMatch(this.expandedMomentsFor(w), w.match)) {
+      return false;
+    }
+    if (hasCompactMomentHitForMatch(w.moments, w.match)) {
+      return false;
+    }
+    if (w.match_kind === 'annotation' || w.match_kind === 'chapter' || w.match_kind === 'segment') {
+      return hasLiveMomentMatch(this.expandedMoments, w.match_kind, w.match, w.match_id);
+    }
+    return hasLiveCommentMatch(this.expandedComments, w.match, w.match_id) ||
+      hasLiveCollectionMatch(this.expandedCols, w.match, w.match_id) ||
+      hasLiveMomentMatch(this.expandedMoments, '', w.match, w.match_id);
   }
 
   @Builder
@@ -510,51 +780,132 @@ struct MyMemoriesPage {
   }
 
   @Builder
-  MomentItem(itemId: number, m: MemoryMoment) {
+  MatchBanner(kind: string, text: string) {
+    Column({ space: 4 }) {
+      Row({ space: 6 }) {
+        Text(matchKindLabel(kind))
+          .fontSize(10.5).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor(Theme.accentAlpha(0.18))
+          .border({ width: 0.5, color: Theme.inkAlpha(0.42) })
+          .borderRadius(Theme.R_PILL)
+        if (kind === 'comment' || kind === 'list') {
+          Text('命中线索').fontSize(10.5).fontColor(Theme.TEXT_FAINT)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Text(text).fontSize(12).fontColor(Theme.TEXT).lineHeight(17)
+        .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 })
+      .backgroundColor(Theme.accentAlpha(0.08))
+      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+      .borderRadius(Theme.R_IMG).alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  PlayNoticeBanner() {
+    Row({ space: 8 }) {
+      Text(this.playNotice).fontSize(11.5).fontColor(Theme.TEXT_DIM).layoutWeight(1)
+      Text('✕').fontSize(11.5).fontColor(Theme.TEXT_FAINT).onClick(() => {
+        this.playNotice = '';
+        this.playNoticeItemId = 0;
+        this.renderTick++;
+      })
+    }.width('100%').padding({ left: 10, right: 10, top: 7, bottom: 7 })
+      .backgroundColor(Theme.CARD_HI).border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_IMG)
+  }
+
+  @Builder
+  MomentItem(itemId: number, d: DisplayMoment, compact: boolean) {
     Column({ space: 5 }) {
       Row({ space: 6 }) {
-        Text(momentKindText(m.kind))
+        Text(momentKindText(d.moment.kind))
           .fontSize(10.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(m.kind === 'chapter' || m.kind === 'segment' ? Theme.ACCENT_INK : Theme.TEXT)
+          .fontColor(d.moment.kind === 'chapter' || d.moment.kind === 'segment' ? Theme.ACCENT_INK : Theme.TEXT)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .backgroundColor(m.kind === 'chapter' || m.kind === 'segment' ? Theme.accentAlpha(0.16) : Theme.CARD_HI)
-          .border({ width: 0.5, color: m.kind === 'chapter' || m.kind === 'segment' ? Theme.inkAlpha(0.36) : Theme.STROKE })
+          .backgroundColor(d.moment.kind === 'chapter' || d.moment.kind === 'segment' ? Theme.accentAlpha(0.16) : Theme.CARD_HI)
+          .border({ width: 0.5, color: d.moment.kind === 'chapter' || d.moment.kind === 'segment' ? Theme.inkAlpha(0.36) : Theme.STROKE })
           .borderRadius(Theme.R_PILL)
-        Text(momentTimeText(m))
+          .flexShrink(0)
+        Text(momentTimeText(d.moment))
           .fontSize(11.5)
           .fontWeight(FontWeight.Bold)
           .fontColor(Theme.ACCENT_INK)
           .fontFeature('"tnum" 1')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .maxLines(2)
           .layoutWeight(1)
-        if (m.status === 'matched') {
-          Text(this.playingKey === `${itemId}:${momentKey(m)}` ? '定位中…' : '回到这一幕')
+        if (d.moment.status === 'matched') {
+          Text(this.playingKey === `${itemId}:${momentKey(d.moment)}` ? '定位中…' : '回到这一幕')
             .fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.ON_ACCENT)
-            .maxLines(1)
+            .maxLines(1).flexShrink(0)
             .padding({ left: 10, right: 10, top: 4, bottom: 4 }).borderRadius(Theme.R_PILL)
             .linearGradient(Theme.ctaGradient()).opacity(this.playingKey.length > 0 ? 0.55 : 1)
-            .onClick(() => { this.playMoment(itemId, m); })
+            .onClick(() => { this.playMoment(itemId, d.moment); })
         } else {
-          Text(statusBadgeText(m.status)).fontSize(10.5).fontColor(Theme.TEXT_FAINT)
-            .maxLines(1)
+          Text(statusBadgeText(d.moment.status)).fontSize(10.5).fontColor(Theme.TEXT_FAINT)
+            .maxLines(1).flexShrink(0)
             .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 }).backgroundColor(Theme.CARD)
             .border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
         }
       }.width('100%').alignItems(VerticalAlign.Center)
-      if (m.label.length > 0 || formatDate(m.at).length > 0) {
+      if (d.isHit || d.playlistCount > 1) {
+        if (d.moment.label.length > 0) {
+          Text(d.moment.label).fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(16)
+        }
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          if (d.isHit) {
+            Text('命中').fontSize(10).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+              .backgroundColor(Theme.accentAlpha(0.18))
+              .border({ width: 0.5, color: Theme.inkAlpha(0.42) })
+              .borderRadius(Theme.R_PILL).margin({ right: 6, bottom: 2 })
+          }
+          if (d.playlistCount > 1) {
+            Text(`已入 ${d.playlistCount} 个片单`).fontSize(10).fontColor(Theme.TEXT_DIM)
+              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+              .backgroundColor(Theme.CARD_HI)
+              .border({ width: 0.5, color: Theme.STROKE })
+              .borderRadius(Theme.R_PILL).margin({ right: 6, bottom: 2 })
+          }
+          if (formatDate(d.moment.at).length > 0) {
+            Text(formatDate(d.moment.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT).margin({ bottom: 2 })
+          }
+        }.width('100%')
+      } else if (d.moment.label.length > 0 || formatDate(d.moment.at).length > 0) {
         Row({ space: 6 }) {
-          if (m.label.length > 0) {
-            Text(m.label).fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          if (d.moment.label.length > 0) {
+            Text(d.moment.label).fontSize(11).fontColor(Theme.TEXT_DIM)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(15).layoutWeight(1)
           } else { Blank() }
-          if (formatDate(m.at).length > 0) { Text(formatDate(m.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT) }
+          if (formatDate(d.moment.at).length > 0) {
+            Text(formatDate(d.moment.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT).flexShrink(0)
+          }
         }.width('100%').alignItems(VerticalAlign.Center)
       }
-      if (m.body.length > 0) { Text(m.body).fontSize(12).fontColor(Theme.TEXT).lineHeight(17) }
-      if (m.status !== 'matched') { Text(playReasonText(m.status)).fontSize(11).fontColor(Theme.TEXT_FAINT).lineHeight(16) }
-    }.width('100%').padding(10).backgroundColor(Theme.alphaOf(Theme.BG, 0.45))
-      .border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_IMG).alignItems(HorizontalAlign.Start)
+      if (momentPrimaryMatchText(d).length > 0) {
+        if (compact) {
+          Text(momentPrimaryMatchText(d)).fontSize(12).fontColor(Theme.ACCENT_INK)
+            .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
+        } else {
+          Text(momentPrimaryMatchText(d)).fontSize(12).fontColor(Theme.ACCENT_INK).lineHeight(17)
+        }
+      }
+      if (momentSecondaryBodyText(d).length > 0) {
+        if (compact) {
+          Text(momentSecondaryBodyText(d)).fontSize(12).fontColor(Theme.TEXT)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
+        } else {
+          Text(momentSecondaryBodyText(d)).fontSize(12).fontColor(Theme.TEXT).lineHeight(17)
+        }
+      }
+      if (d.moment.status !== 'matched') {
+        Text(playReasonText(d.moment.status)).fontSize(11).fontColor(Theme.TEXT_FAINT).lineHeight(16)
+      }
+    }.width('100%').padding(10)
+      .backgroundColor(d.isHit ? Theme.accentAlpha(0.08) : Theme.alphaOf(Theme.BG, 0.45))
+      .border({ width: d.isHit ? 0.8 : 0.5, color: d.isHit ? Theme.inkAlpha(0.45) : Theme.STROKE })
+      .borderRadius(Theme.R_IMG).alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -562,8 +913,28 @@ struct MyMemoriesPage {
     Column({ space: 10 }) {
       Divider().color(Theme.STROKE).strokeWidth(0.5)
       if (this.detailLoading) {
-        Text('正在读取完整记录…').fontSize(12).fontColor(Theme.TEXT_DIM).padding({ top: 6, bottom: 6 })
+        if (this.shouldShowTopMatch(w, false)) {
+          this.MatchBanner(w.match_kind, w.match)
+        }
+        if (this.compactHitMomentsFor(w).length > 0) {
+          Column({ space: 6 }) {
+            Text('命中时点').fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
+            ForEach(this.compactHitMomentsFor(w), (d: DisplayMoment) => { this.MomentItem(w.item_id, d, false) },
+              (d: DisplayMoment, idx: number) => `lm-${w.item_id}-${idx}-${momentKey(d.moment)}-${this.renderTick}`)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        Text('正在读取完整记录…').fontSize(12).fontColor(Theme.TEXT_DIM).padding({ top: 4, bottom: 4 })
       } else if (this.detailError.length > 0) {
+        if (this.shouldShowTopMatch(w, false)) {
+          this.MatchBanner(w.match_kind, w.match)
+        }
+        if (this.compactHitMomentsFor(w).length > 0) {
+          Column({ space: 6 }) {
+            Text('命中时点').fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
+            ForEach(this.compactHitMomentsFor(w), (d: DisplayMoment) => { this.MomentItem(w.item_id, d, false) },
+              (d: DisplayMoment, idx: number) => `emerr-${w.item_id}-${idx}-${momentKey(d.moment)}-${this.renderTick}`)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
         Row({ space: 8 }) {
           Text(this.detailError).fontSize(12).fontColor(Theme.DANGER).layoutWeight(1)
           Text('重试').fontSize(11.5).fontColor(Theme.TEXT).padding({ left: 10, right: 10, top: 4, bottom: 4 })
@@ -571,41 +942,52 @@ struct MyMemoriesPage {
             .onClick(() => { this.loadItemDetail(w.item_id); })
         }.width('100%')
       } else if (this.expandedReady) {
+        if (this.shouldShowTopMatch(w, true)) {
+          this.MatchBanner(w.match_kind, w.match)
+        }
         if (this.expandedCols.length > 2) {
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(this.expandedCols, (c: MemoryCollection) => { this.Chip(c.name, false) },
-              (c: MemoryCollection, idx: number) => `ec-${c.id}-${idx}`)
+              (c: MemoryCollection, idx: number) => `ec-${c.id}-${c.name}-${idx}`)
           }.width('100%')
         }
         if (this.expandedComments.length > 0) {
           Column({ space: 6 }) {
             Text(`全部笔记（${this.expandedComments.length}）`).fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
-            ForEach(this.expandedComments, (c: MemoryComment) => {
-              Column({ space: 3 }) {
-                Text(c.body).fontSize(12).fontColor(Theme.TEXT).lineHeight(18)
-                if (formatDate(c.at).length > 0) { Text(formatDate(c.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT) }
-              }.width('100%').padding(10).backgroundColor(Theme.alphaOf(Theme.BG, 0.45))
-                .border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_IMG).alignItems(HorizontalAlign.Start)
-            }, (c: MemoryComment, idx: number) => `c-${c.id}-${idx}`)
+            ForEach(this.expandedCommentsFor(w), (dc: DisplayComment) => {
+              Column({ space: 4 }) {
+                if (dc.isHit) {
+                  Text('作品评价 · 命中')
+                    .fontSize(10).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+                    .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                    .backgroundColor(Theme.accentAlpha(0.18))
+                    .border({ width: 0.5, color: Theme.inkAlpha(0.42) })
+                    .borderRadius(Theme.R_PILL)
+                }
+                Text(dc.comment.body).fontSize(12).fontColor(Theme.TEXT).lineHeight(18)
+                if (formatDate(dc.comment.at).length > 0) {
+                  Text(formatDate(dc.comment.at)).fontSize(10.5).fontColor(Theme.TEXT_FAINT)
+                }
+              }.width('100%').padding(10)
+                .backgroundColor(dc.isHit ? Theme.accentAlpha(0.08) : Theme.alphaOf(Theme.BG, 0.45))
+                .border({ width: dc.isHit ? 0.8 : 0.5, color: dc.isHit ? Theme.inkAlpha(0.45) : Theme.STROKE })
+                .borderRadius(Theme.R_IMG).alignItems(HorizontalAlign.Start)
+            }, (dc: DisplayComment, idx: number) => `c-${dc.comment.id}-${idx}-${dc.isHit ? 1 : 0}`)
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
-        if (this.expandedMoments.length > 0) {
+        if (this.expandedMomentsFor(w).length > 0) {
           Column({ space: 6 }) {
-            Text(`全部标记与片段（${this.expandedMoments.length}）`).fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
-            ForEach(this.expandedMoments, (m: MemoryMoment) => { this.MomentItem(w.item_id, m) },
-              (m: MemoryMoment) => `m-${momentKey(m)}-${this.renderTick}`)
+            Text(`全部标记与片段（${this.expandedMomentsFor(w).length}）`).fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_DIM)
+            ForEach(this.expandedMomentsFor(w), (d: DisplayMoment) => { this.MomentItem(w.item_id, d, false) },
+              (d: DisplayMoment, idx: number) => `m-${w.item_id}-${idx}-${momentKey(d.moment)}-${d.isHit ? 1 : 0}-${this.renderTick}`)
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
-        if (this.expandedComments.length === 0 && this.expandedMoments.length === 0) {
+        if (this.expandedComments.length === 0 && this.expandedMomentsFor(w).length === 0) {
           Text('仅保留收藏、评分或清单归类，暂无文字笔记与片段。').fontSize(12).fontColor(Theme.TEXT_FAINT)
         }
       }
-      if (this.playNotice.length > 0) {
-        Row({ space: 8 }) {
-          Text(this.playNotice).fontSize(11.5).fontColor(Theme.TEXT_DIM).layoutWeight(1)
-          Text('✕').fontSize(11.5).fontColor(Theme.TEXT_FAINT).onClick(() => { this.playNotice = ''; this.renderTick++; })
-        }.width('100%').padding({ left: 10, right: 10, top: 7, bottom: 7 })
-          .backgroundColor(Theme.CARD_HI).border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_IMG)
+      if (this.playNotice.length > 0 && this.playNoticeItemId === w.item_id) {
+        this.PlayNoticeBanner()
       }
       Row() {
         Text('仅展示本人主动留下的记录').fontSize(11).fontColor(Theme.TEXT_FAINT)
@@ -632,36 +1014,49 @@ struct MyMemoriesPage {
             Text(w.number).fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           Flex({ wrap: FlexWrap.Wrap }) {
-            if (w.favorite) { this.Chip('已收藏', true) }
-            if (w.score > 0) { this.Chip(`${w.score} / 5`, true) }
-            ForEach(w.collections.slice(0, 2), (c: MemoryCollection) => { this.Chip(c.name, false) },
-              (c: MemoryCollection, idx: number) => `col-${w.item_id}-${c.id}-${idx}`)
-            if (w.collections.length > 2) { this.Chip(`+${w.collections.length - 2}`, false) }
+            if (this.displayFavoriteFor(w)) { this.Chip('已收藏', true) }
+            if (this.displayScoreFor(w) > 0) { this.Chip(`${this.displayScoreFor(w)} / 5`, true) }
+            ForEach(this.displayCollectionsFor(w).slice(0, 2), (c: MemoryCollection) => { this.Chip(c.name, false) },
+              (c: MemoryCollection, idx: number) => `col-${w.item_id}-${c.id}-${c.name}-${idx}`)
+            if (this.displayCollectionsFor(w).length > 2) { this.Chip(`+${this.displayCollectionsFor(w).length - 2}`, false) }
           }.width('100%')
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Text('›').fontSize(18).fontColor(Theme.TEXT_FAINT).padding({ left: 4 })
       }.width('100%').alignItems(VerticalAlign.Top).onClick(() => { this.openDetail(w.item_id); })
 
-      if (this.expandedItemId !== w.item_id && w.match.length > 0) {
-        Text(`命中：${w.match}`).fontSize(12).fontColor(Theme.ACCENT_INK).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
-      }
       if (this.expandedItemId !== w.item_id) {
+        if (this.shouldShowTopMatch(w, false)) {
+          this.MatchBanner(w.match_kind, w.match)
+        }
         if (w.match.length === 0 && w.comments.length > 0) {
           Text(w.comments[0].body).fontSize(12).fontColor(Theme.TEXT_DIM).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
         }
-        if (this.firstMomentPreview(w).length > 0) {
-          Text(this.firstMomentPreview(w)).fontSize(11.5).fontColor(Theme.TEXT_FAINT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.compactMomentsFor(w).length > 0) {
+          Column({ space: 6 }) {
+            if (this.compactSectionTitle(w).length > 0) {
+              Text(this.compactSectionTitle(w)).fontSize(11).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_FAINT)
+            }
+            ForEach(this.compactMomentsFor(w), (d: DisplayMoment) => { this.MomentItem(w.item_id, d, true) },
+              (d: DisplayMoment, idx: number) => `cm-${w.item_id}-${idx}-${momentKey(d.moment)}-${this.renderTick}`)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        if (this.playNotice.length > 0 && this.playNoticeItemId === w.item_id) {
+          this.PlayNoticeBanner()
         }
       }
       Row({ space: 8 }) {
-        if (this.summaryMeta(w).length > 0) { Text(this.summaryMeta(w)).fontSize(11).fontColor(Theme.TEXT_FAINT) }
-        Blank()
-        Text('作品详情').fontSize(11.5).fontColor(Theme.TEXT_DIM)
+        if (this.summaryMeta(w).length > 0) {
+          Text(this.summaryMeta(w)).fontSize(11).fontColor(Theme.TEXT_FAINT)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        } else {
+          Blank()
+        }
+        Text('作品详情').fontSize(11.5).fontColor(Theme.TEXT_DIM).maxLines(1).flexShrink(0)
           .padding({ left: 10, right: 10, top: 5, bottom: 5 }).backgroundColor(Theme.CARD_HI)
           .border({ width: 0.5, color: Theme.STROKE }).borderRadius(Theme.R_PILL)
           .onClick(() => { this.openDetail(w.item_id); })
         Text(this.expandedItemId === w.item_id ? '收起记录' : '完整记录')
-          .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK)
+          .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT_INK).maxLines(1).flexShrink(0)
           .padding({ left: 10, right: 10, top: 5, bottom: 5 }).backgroundColor(Theme.accentAlpha(0.18))
           .border({ width: 0.6, color: Theme.inkAlpha(0.45) }).borderRadius(Theme.R_PILL)
           .onClick(() => { this.toggleExpand(w.item_id); })

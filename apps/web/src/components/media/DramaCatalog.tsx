@@ -284,7 +284,15 @@ export function SeriesRow({
             {statusText && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="text-[var(--text-dim)] truncate max-w-full">{statusText}</span>
+                <span
+                  className={
+                    expanded
+                      ? 'text-[var(--text-dim)] min-w-0 max-w-full break-words leading-snug'
+                      : 'text-[var(--text-dim)] truncate max-w-full'
+                  }
+                >
+                  {statusText}
+                </span>
               </>
             )}
             {isRef && (
