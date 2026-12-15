@@ -179,7 +179,7 @@ class AppContext:
         )
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.pool.sniffer = self.sniffer
-        self.drama_tracker = DramaTracker(self.db, self.proxy_router)
+        self.drama_tracker = DramaTracker(self.db, self.proxy_router, assets_dir=settings.assets_dir)
         self.feed_repair = FeedRepair()
         self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)
         self.plugins = PluginManager(

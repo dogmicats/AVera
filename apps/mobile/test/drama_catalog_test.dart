@@ -26,6 +26,7 @@ void main() {
         bool following = true;
         bool newEpisode = true;
         bool active = true;
+        bool inventory = false;
         final client = MockClient((request) async {
           expect(request.url.host, 'fixture.invalid');
           final path = request.url.path;
@@ -172,6 +173,45 @@ void main() {
                         'reference': true,
                         'source_name': '推荐榜',
                         'status': '全 5 集',
+                        if (inventory) ...{
+                          'poster_url': 'https://other.invalid/image.png',
+                          'library': {
+                            'state': 'ready',
+                            'summary': '本地 1 集',
+                            'missing': '本地缺第 2 集',
+                            'note': '按已列出的分集核对',
+                            'episodes': [
+                              {
+                                'number': 1,
+                                'season': 2,
+                                'label': '第 2 季 第 1 集',
+                                'listed': true,
+                                'versions': [
+                                  for (final id in [7, 8, 9])
+                                    {
+                                      'item_id': 3,
+                                      'canonical_key': 'DRAMA-1',
+                                      'source_id': id,
+                                      'file_key': id == 9 ? 'f3' : 'f$id',
+                                      'label':
+                                          id == 9
+                                              ? '错位版本'
+                                              : id == 7
+                                              ? '高清版'
+                                              : '珍藏版',
+                                      'online': id != 8,
+                                    },
+                                ],
+                              },
+                              {
+                                'number': 2,
+                                'season': 2,
+                                'listed': true,
+                                'versions': [],
+                              },
+                            ],
+                          },
+                        },
                       },
                     ],
                   };
@@ -233,34 +273,36 @@ void main() {
         await build(const ArrivalsPage());
         await press('查看追更');
         expect(mutations, isEmpty);
-        expect(find.text('银河来信'), findsOneWidget);
+        expect(find.text('银河来信'), findsNWidgets(2)); // 海报上的剧名与卡片标题
         expect(find.text('雨过天晴'), findsNothing);
         await press('查看分集');
-        expect(find.text('第2集 · 新'), findsOneWidget);
-        expect(find.text('第3集'), findsNothing);
-        expect(find.text('第4集'), findsNothing);
-        expect(find.text('第5集'), findsNothing);
-        expect(find.text('第6集'), findsNothing);
-        expect(find.text('第7集'), findsNothing);
-        expect(find.text('第8集'), findsNothing);
+        expect(find.text('第 2 集 · 新提醒'), findsOneWidget);
+        expect(find.text('已列分集（8 集）'), findsOneWidget);
+        for (var n = 3; n <= 8; n++) {
+          expect(find.text('第 $n 集'), findsOneWidget);
+        }
+        expect(find.textContaining('http'), findsNothing);
+        expect(find.textContaining('javascript:'), findsNothing);
+        expect(find.textContaining('↗'), findsNothing);
         expect(find.text('原站 ↗'), findsNothing);
         if (repair) {
-          expect(find.text('另一个站 ↗'), findsOneWidget);
+          expect(find.text('另一个站 ↗'), findsNothing);
+          expect(find.textContaining('其他来源另有同名条目'), findsOneWidget);
           expect(find.text('未验证 ↗'), findsNothing);
-          expect(find.text('重新找链接'), admin ? findsOneWidget : findsNothing);
+          expect(find.text('重新核对'), admin ? findsOneWidget : findsNothing);
           if (admin) {
-            await press('重新找链接');
+            await press('重新核对');
             expect(find.text('已更新 1 个分集链接。'), findsOneWidget);
-            expect(find.text('第2集 · 新'), findsOneWidget);
+            expect(find.text('第 2 集 · 新提醒'), findsOneWidget);
           }
         } else {
           expect(find.text('重新核对'), admin ? findsOneWidget : findsNothing);
         }
         await press('标记这次已读');
-        expect(find.text('第2集'), findsOneWidget);
+        expect(find.text('第 2 集'), findsOneWidget);
         await press('取消追更');
         await press('黄果榜单');
-        expect(find.textContaining('雨过天晴'), findsOneWidget);
+        expect(find.textContaining('雨过天晴'), findsNWidgets(2));
         expect(find.text('追更'), findsNothing);
         expect(find.text('查看分集'), findsNothing);
         await press('站外新剧');
@@ -307,8 +349,21 @@ void main() {
           if (admin) '/more',
           if (admin) '/setting',
         ]);
+        inventory = true;
         await build(const ShortDramaPage(browse: true));
         expect(mutations.where((e) => e == '/visit').length, admin ? 1 : 0);
+        final before = [...mutations];
+        await press('黄果榜单');
+        expect(find.text('本地 1 集'), findsOneWidget);
+        expect(find.textContaining('错位版本'), findsNothing);
+        await press('查看本地与分集');
+        expect(find.textContaining('第 2 季 第 1 集'), findsOneWidget);
+        expect(find.textContaining('本地缺第 2 集'), findsOneWidget);
+        expect(find.text('播放 · 高清版'), findsOneWidget);
+        expect(find.text('珍藏版 · 离线详情'), findsOneWidget);
+        expect(find.textContaining('错位版本'), findsNothing);
+        expect(find.textContaining('↗'), findsNothing);
+        expect(mutations, before);
       },
     );
   }

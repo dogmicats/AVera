@@ -13,6 +13,7 @@ from functools import wraps
 
 from server.db.connection import utc_now_iso
 from server.ingest import drama_catalog as catalog
+from server.ingest.drama_art import DramaArt
 from server.ingest.short_dramas import DramaError
 from server.plugins.site_adapters import sites
 
@@ -98,7 +99,8 @@ def _episode_status(series, episodes):
         available = {ep["number"] for ep in episodes}
         gaps = [n for n in range(1, last) if n not in available]
         label = "、".join(map(str, gaps[:4]))
-        return f"到第 {last} 集 · 缺第 {label} 集" + ("等" if len(gaps) > 4 else "")
+        head = f"来源标注 {n} 集 · " if n > last else ""
+        return head + f"列到第 {last} 集 · 来源缺第 {label} 集" + ("等" if len(gaps) > 4 else "")
     if n > last:
         return f"列出 {len(episodes)} 集 · 来源标注 {n} 集"
     return f"已列出 {last} 集" + (" · 已完结" if series["complete"] and last == n else "")
@@ -109,7 +111,7 @@ def _merge(previous, incoming):
     older = {x["number"] for x in previous}
     newer = {x["number"] for x in incoming}
     if not older.issubset(newer):
-        raise catalog.Unavailable("这次选集少于上次，已保留原记录。可到来源页核对。")
+        raise catalog.Unavailable("来源这次列出的集数变少了，已保留上次记录。稍后可重新核对。")
     return newer - older
 
 
@@ -125,9 +127,11 @@ def _consistent(fn):
 class DramaTracker:
     """A single server owns the shared board cache. Reading it never starts a network request."""
 
-    def __init__(self, db, proxy_router):
+    def __init__(self, db, proxy_router, *, assets_dir=None):
         self.db = db
         self.router = proxy_router
+        self.art = DramaArt(assets_dir, proxy_router) if assets_dir is not None else None
+        self._art_checked = set()
         plugins = getattr(proxy_router, "site_rules", None)
         self._lock = plugins.lock if plugins else threading.RLock()
         self._sources = {}
@@ -145,6 +149,9 @@ class DramaTracker:
         source = site[6:]
         # Revocation also covers an A -> B -> A transition during a single fetch.
         with self._lock:
+            self._art_checked.discard(source)
+            if self.art:
+                self.art.revoke(source)
             for key in [k for k, v in self._sources.items() if v == source]:
                 self._jobs.pop(key, None)
                 self._repairs.pop(key, None)
@@ -154,6 +161,8 @@ class DramaTracker:
         with self._lock:
             self._closed = True
             self._jobs.clear()
+        if self.art:
+            self.art.close()
         self._workers.shutdown(wait=True, cancel_futures=True)
 
     def _manual_check(self, key):
@@ -199,6 +208,8 @@ class DramaTracker:
                             else:
                                 return
                         # Only acknowledge committed results while this request still owns the slot.
+                        if self.art and key[0] == "board" and receipt:
+                            self.art.queue(key[1], catalog.boards().get(key[1]), getattr(rows, "covers", None))
                         if repair:
                             self._repairs[key] = (time.monotonic(), receipt or "")
                         elif key in self._repairs:
@@ -348,10 +359,10 @@ class DramaTracker:
                 old = {ep["number"]: ep["page_url"] for ep in previous}
                 changed = sum(ep["number"] in old and ep["page_url"] != old[ep["number"]] for ep in episodes)
                 if changed:
-                    return f"已更新 {changed} 个分集链接。播放情况以原站为准。"
+                    return f"已更新 {changed} 个分集的资料。"
                 if additions:
-                    return f"已找到 {len(additions)} 个分集链接。播放情况以原站为准。"
-                return "原站列出的链接未变。仍打不开时，可去原站核对。"
+                    return f"已找到 {len(additions)} 个分集的资料。"
+                return "已核对，分集资料链接未变。"
 
         job = ("show", uid, key)
         ticket = object()
@@ -360,8 +371,17 @@ class DramaTracker:
     def _queue_boards(self, conn, force=False):
         rows, _ = _current(conn)
         now = int(time.time())
-        return sum(self._board(source) for source in catalog.boards()
-                   if _due(rows.get(source), now=now, interval=BOARD_INTERVAL, force=force))
+        queued = 0
+        for source in catalog.boards():
+            state = rows.get(source)
+            # Upgrade cold directories on a deliberate admin visit, never on a GET or server start.
+            cold = (self.art and state and not state["warning"] and source not in self._art_checked
+                    and not any(self.art.path(x["key"]) for x in json.loads(state["items_json"])))
+            if (_due(state, now=now, interval=BOARD_INTERVAL, force=force or cold)
+                    and self._board(source)):
+                self._art_checked.add(source)
+                queued += 1
+        return queued
 
     @_consistent
     def visit(self, user, *, refresh=False, enabled=None):
@@ -380,6 +400,8 @@ class DramaTracker:
                 )
             if not active:
                 self._jobs.clear()
+                if self.art:
+                    self.art.revoke()
                 self._repairs.clear()
                 return "站外更新已暂停，保留上次结果和个人追更。" if enabled is False else ""
             queued = self._queue_boards(conn, force=refresh or enabled is True)
@@ -550,7 +572,19 @@ class DramaTracker:
                 warning=warning, notice="" if disabled else receipts.get(("show", uid, key), ""),
                 revision=state["revision"] if state else 0,
             ))
-        visible.sort(key=lambda it: (not bool(it["new_numbers"]), not it["following"], it["reference"]))
+        # Keep reminders, follows and reference charts in their existing order. Mix only the
+        # ordinary directory so a single slow or broken source cannot occupy the first screen.
+        offsets = {}
+
+        def order(item):
+            position = 0
+            if not item["reference"] and not item["following"] and not item["new_numbers"]:
+                source = item["source"]
+                position = offsets.get(source, 0)
+                offsets[source] = position + 1
+            return (not bool(item["new_numbers"]), not item["following"], item["reference"], position)
+
+        visible.sort(key=order)
         # A title match is navigation, never a substitute for a follow or an episode mapping.
         by_title = {}
         for it in visible:
@@ -562,6 +596,7 @@ class DramaTracker:
                     it["title"].casefold(), {}).items() if source != it["source"]]
         return dict(items=visible, boards=boards, can_fetch=user.is_admin, active=active, supports_repair=True, supports_site_rules=True,
                     checking=any(x["checking"] for x in boards + visible),
+                    covers_pending=bool(self.art and self.art.pending),
                     pending=pending, more=any(row["next_page"] > 0 and src in catalog.boards()
                                               and catalog.boards()[src].next_path for src, row in rows.items()),
                     unread=sum(bool(x["new_numbers"]) for x in visible), message=message)

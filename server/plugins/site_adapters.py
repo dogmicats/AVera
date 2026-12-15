@@ -67,6 +67,11 @@ def _board(board):
     layout = board.get("layout")
     expect(layout in ("slug", "recent", "category", "column", "calendar", "charts"))
     fields = {"layout", "path", "card", "title", "progress"}
+    if "cover_origins" in board:
+        fields.add("cover_origins")
+        origins = board["cover_origins"]
+        expect(isinstance(origins, list) and len(origins) <= 4 and all(map(origin_allowed, origins))
+               and len(set(origins)) == len(origins), "封面来源只接受最多四个不重复的公开 HTTPS 域名。")
     selectors = {"card", "title", "progress"}
     if layout in ("slug", "recent", "category", "column"):
         fields.update({"grid", "heading", "detail", "episode", "category"})

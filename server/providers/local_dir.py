@@ -41,6 +41,8 @@ from server.media.classifier import (
     normalize_content_type,
     parse_episode_details,
     parse_episode_info,
+    parse_short_episode,
+    short_drama_folder,
 )
 from server.media.fingerprint import compute_oshash, compute_rel_path, probe_video_meta
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
@@ -1049,6 +1051,15 @@ class LocalDirProvider:
                 ep_sort_num = float(epd["episode_sort_num"] or ep_sort_num)
                 ep_studio = epd["detected_studio"] or ep_studio
 
+            short_ep = None
+            if cls.content_type == "comic_3d" and (lib_default_ct == "comic_3d" or short_drama_folder(str(file_path.parent))):
+                short_ep = parse_short_episode(file_path.name, str(file_path.parent))
+                if short_ep:
+                    ep_series_title = short_ep["series_title"]
+                    ep_no = short_ep["episode_no"]
+                    ep_group_key = short_ep["episode_group_key"]
+                    ep_sort_num = short_ep["episode_sort_num"]
+
             offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type in ("cn", "cn_studio") and cn_code) else ""
             if previous and existing_source and existing_source["canonical_key"] != eff_ck:
                 # A replacement with conflicting companion identity requires reconciliation.
@@ -1144,6 +1155,8 @@ class LocalDirProvider:
                     media_info["watermark_penalty"] = 1
 
                 fallback_title = ugc_clean.get("clean_title") or file_path.stem
+                if short_ep and short_drama_folder(str(file_path.parent)) and ep_series_title not in file_path.stem:
+                    fallback_title = f"{ep_series_title} {file_path.stem}"
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else fallback_title
                 )

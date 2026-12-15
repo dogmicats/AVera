@@ -17,7 +17,10 @@
       "heading": "AI成人短剧",
       "category": "div.meta",
       "label": "成人短剧",
-      "next": "/biaoqian/aichengrenduanju/page/{page}/"
+      "next": "/biaoqian/aichengrenduanju/page/{page}/",
+      "cover_origins": [
+        "https://pic.hfdqcn.cn"
+      ]
     }
   },
   "drama.recent": {
@@ -38,7 +41,13 @@
       "heading": "最近更新",
       "category": "p.wk-wide-m",
       "anchor": "a",
-      "label": "AI短"
+      "label": "AI短",
+      "cover_origins": [
+        "https://98jpg1.vip",
+        "https://jp98jpg2.bar",
+        "https://jp98jpg1.bar",
+        "https://snzypic.vip"
+      ]
     }
   },
   "drama.net": {
@@ -59,7 +68,12 @@
       "heading": "NetflavAI成人短剧",
       "category": "div.film-meta",
       "anchor": "a",
-      "next": "/vod/show/id/2/page/{page}.html"
+      "next": "/vod/show/id/2/page/{page}.html",
+      "cover_origins": [
+        "https://98jpg1.vip",
+        "https://jp98jpg2.bar",
+        "https://jp98jpg1.bar"
+      ]
     }
   },
   "drama.happ": {
@@ -80,7 +94,12 @@
       "heading": "红果AI成人短剧",
       "category": "span.drama-tags",
       "label": "AI短",
-      "next": "/vod/show/id/25/page/{page}.html"
+      "next": "/vod/show/id/25/page/{page}.html",
+      "cover_origins": [
+        "https://98jpg1.vip",
+        "https://jp98jpg2.bar",
+        "https://jp98jpg1.bar"
+      ]
     }
   },
   "drama.calendar": {

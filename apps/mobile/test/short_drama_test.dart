@@ -182,8 +182,9 @@ void main() {
         await press(find.text('展开分集 ▾').last);
         expect(find.text('+ 留在订阅池'), findsNothing);
         expect(find.textContaining('javascript:'), findsNothing);
-        expect(find.text('暂无来源页'), findsNWidgets(2));
-        expect(find.text('来源页 ↗'), findsOneWidget);
+        expect(find.text('仅记录'), findsNWidgets(3));
+        expect(find.textContaining('http'), findsNothing);
+        expect(find.text('来源页 ↗'), findsNothing);
         await pump(1.8);
         expect(tester.takeException(), isNull);
         await pump(1);
@@ -191,7 +192,7 @@ void main() {
           await press(find.text('手动嗅探'));
           expect(writes.last, 'sniff');
           expect(find.textContaining('已保留现有列表'), findsOneWidget);
-          expect(find.text('雨过天晴'), findsOneWidget);
+          expect(find.text('雨过天晴'), findsNWidgets(2));
         }
         await press(find.text('管理来源 ▾'));
         await pump(1.8);

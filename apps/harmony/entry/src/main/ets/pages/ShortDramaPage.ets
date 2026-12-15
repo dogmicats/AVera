@@ -1,9 +1,21 @@
-import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { httpGet, httpPost, HttpError } from '../common/Http';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { DramaCatalog } from './DramaCatalog';
+import {
+  DramaEpisodePanel,
+  DramaLibraryBadges,
+  DramaLibraryInfo,
+  DramaLibraryVersion,
+  DramaPoster,
+  computeLibraryStats,
+  libraryFingerprint,
+  openDramaVersion,
+  parseDramaLibrary,
+  safeDramaPosterUrl,
+  safeDramaText
+} from './DramaLibrary';
 
 interface ShortDramaFeed {
   id: number;
@@ -22,7 +34,6 @@ interface ShortDramaEpisode {
   kind: string;
   size_text: string;
   saved: boolean;
-  pageUrl: string;
 }
 
 interface ShortDramaItem {
@@ -35,6 +46,8 @@ interface ShortDramaItem {
   episode_count: number;
   sources: string[];
   episodes: ShortDramaEpisode[];
+  poster_url: string;
+  library?: DramaLibraryInfo;
 }
 
 interface FeedAction {
@@ -81,14 +94,7 @@ interface SelectionPayload {
 interface EmptyPayload {}
 
 function sanitizeNotice(raw: Object | undefined | null): string {
-  if (typeof raw !== 'string') {
-    return '';
-  }
-  const s: string = (raw as string)
-    .replace(/https?:\/\/\S+/gi, '外部来源')
-    .replace(/[a-z0-9._%+-]+:[^@\s]+@/gi, '')
-    .trim();
-  return s;
+  return safeDramaText(raw, 240);
 }
 
 function normalizeMode(raw: Object | undefined | null): string {
@@ -115,16 +121,6 @@ function normalizeKind(raw: Object | undefined | null): string {
   return 'page';
 }
 
-// Never treat non-browser schemes or credentials as a drama source.
-function sourcePage(raw: Object | undefined): string {
-  if (typeof raw !== 'string') { return ''; }
-  const page: string = (raw as string).trim();
-  if (page.length > 1800 || /[\\\s<>"#]/.test(page)) { return ''; }
-  const match = /^https?:\/\/([^\/?]+)(?:[?\/]|$)/i.exec(page);
-  if (match === null || match[1].indexOf('.') < 1 || /[@%]/.test(match[1])) { return ''; }
-  return page;
-}
-
 function kindLabel(kind: string): string {
   if (kind === 'magnet') {
     return '磁力';
@@ -132,7 +128,7 @@ function kindLabel(kind: string): string {
   if (kind === 'ed2k') {
     return '电驴';
   }
-  return '网页';
+  return '资料';
 }
 
 function toSafeNum(raw: Object | undefined | null): number {
@@ -231,8 +227,7 @@ function parseState(rawText: string): ShortDramaState {
             sources: normalizeStringList(ep['sources']),
             kind: normalizeKind(ep['kind']),
             size_text: sanitizeNotice(ep['size_text']),
-            saved: Boolean(ep['saved']),
-            pageUrl: sourcePage(ep['page_url'])
+            saved: Boolean(ep['saved'])
           });
         }
       }
@@ -245,7 +240,9 @@ function parseState(rawText: string): ShortDramaState {
         rank_source: sanitizeNotice(it['rank_source']),
         episode_count: Math.max(0, Math.trunc(toSafeNum(it['episode_count']))),
         sources: normalizeStringList(it['sources']),
-        episodes: episodes
+        episodes: episodes,
+        poster_url: safeDramaPosterUrl(it['poster_url']),
+        library: parseDramaLibrary(it['library'])
       });
     }
   }
@@ -328,6 +325,8 @@ struct ShortDramaPage {
   @StorageProp('amaneTopInset') topInset: number = 30;
   @StorageProp('averaUserName') @Watch('onAccountChange') userName: string = '';
   @StorageProp('averaUserRole') @Watch('onAccountChange') userRole: string = '';
+  @StorageProp('averaIsAdmin') @Watch('onAccountChange') storageAdmin: boolean = false;
+  @State sessionEpoch: number = 0;
 
   @State state: ShortDramaState | undefined = undefined;
   @State loading: boolean = false;
@@ -387,6 +386,7 @@ struct ShortDramaPage {
 
   private resetForSession(): void {
     this.epoch++;
+    this.sessionEpoch++;
     this.latestSeq = 0;
     this.appliedSeq = 0;
     this.boundSession = Store.I.captureSession();
@@ -662,17 +662,11 @@ struct ShortDramaPage {
     );
   }
 
-  private async openSource(page: string): Promise<void> {
-    if (sourcePage(page).length === 0) { return; }
-    const session: AccountSession = Store.I.captureSession();
-    try {
-      const ctx = getContext(this) as common.UIAbilityContext;
-      await ctx.openLink(page, { appLinkingOnly: false });
-    } catch (_) {
-      if (!Store.I.isSessionCurrent(session)) { return; }
-      this.errorCanRetrySniff = false;
-      this.errorText = '暂时打不开来源页，请检查默认浏览器后再试。';
+  private openLocalVersion(ver: DramaLibraryVersion): void {
+    if (!this.alive || !this.hasActiveSession() || !Store.I.isSessionCurrent(this.boundSession)) {
+      return;
     }
+    openDramaVersion(ver);
   }
 
   private handleKeep(ep: ShortDramaEpisode): void {
@@ -804,7 +798,7 @@ struct ShortDramaPage {
           .fontColor(Theme.TEXT)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.state?.catalog_available ? '成人 AI 短剧 · 站外查新与个人追更' : this.summarySubtitle())
+        Text(this.state?.catalog_available ? '剧目更新 · 追更与本地片源' : this.summarySubtitle())
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_FAINT)
           .maxLines(1)
@@ -1044,155 +1038,192 @@ struct ShortDramaPage {
   }
 
   @Builder
+  LibrarySummaryRow(lib: DramaLibraryInfo) {
+    DramaLibraryBadges({
+      state: lib.state,
+      summary: lib.summary,
+      missing: lib.missing,
+      localCount: computeLibraryStats(lib).localCount,
+      onlineCount: computeLibraryStats(lib).onlineCount,
+      offlineCount: computeLibraryStats(lib).offlineCount,
+      missingCount: computeLibraryStats(lib).missingCount
+    })
+  }
+
+  private hasLibraryPanelContent(item: ShortDramaItem): boolean {
+    return item.library !== undefined &&
+      (item.library.episodes.length > 0 || item.library.note.length > 0 || item.episodes.length === 0);
+  }
+
+  private itemSourceSummary(item: ShortDramaItem): string {
+    const parts: string[] = [];
+    if (item.ranked && item.rank > 0) {
+      parts.push(`${item.rank_source.length > 0 ? item.rank_source : '来源榜'} · 第 ${item.rank} 名`);
+    }
+    if (item.episode_count > 0) {
+      parts.push(`${item.episode_count} 集`);
+    }
+    if (item.episodes.length > 0 && item.episodes.length !== item.episode_count) {
+      parts.push(`${item.episodes.length} 条线索`);
+    }
+    if (item.sources.length > 0) {
+      const shown: string = item.sources.slice(0, 2).join(' · ');
+      parts.push(item.sources.length > 2 ? `${shown} +${item.sources.length - 2}` : shown);
+    }
+    return parts.join(' · ');
+  }
+
+  @Builder
   DramaCard(item: ShortDramaItem) {
     Column() {
       // 剧目摘要区
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-            if (item.ranked && item.rank > 0) {
-              Text(`${item.rank_source.length > 0 ? item.rank_source : '来源榜'} · 第 ${item.rank} 名`)
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(item.rank <= 3 ? Theme.GOLD : Theme.ACCENT_INK)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(item.rank <= 3 ? Theme.alphaOf(Theme.GOLD, 0.16) : Theme.accentAlpha(0.18))
-                .border({
-                  width: 0.6,
-                  color: item.rank <= 3 ? Theme.alphaOf(Theme.GOLD, 0.42) : Theme.inkAlpha(0.38)
-                })
-                .borderRadius(Theme.R_PILL)
-                .margin({ right: 6, bottom: 4 })
-            } else {
-              Text(item.sources.length > 1 ? '多源收录' : '已收录')
-                .fontSize(11)
+      Column({ space: 8 }) {
+        Row({ space: 10 }) {
+          DramaPoster({
+            url: item.poster_url,
+            title: item.title,
+            rank: item.ranked ? item.rank : 0,
+            posterWidth: 72,
+            posterHeight: 102
+          })
+
+          Column({ space: 5 }) {
+            Text(item.title)
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(Theme.TEXT)
+              .lineHeight(21)
+              .maxLines(this.isExpanded(item.key) ? 4 : 2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+
+            if (this.itemSourceSummary(item).length > 0) {
+              Text(this.itemSourceSummary(item))
+                .fontSize(12)
                 .fontColor(Theme.TEXT_DIM)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(Theme.CARD_HI)
-                .border({ width: 0.6, color: Theme.STROKE })
-                .borderRadius(Theme.R_PILL)
-                .margin({ right: 6, bottom: 4 })
+                .lineHeight(17)
+                .width('100%')
             }
 
-            if (item.ranked && item.sources.length > 1) {
-              Text(`${item.sources.length} 个来源`)
-                .fontSize(11)
-                .fontColor(Theme.TEXT_DIM)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(Theme.CARD_HI)
-                .border({ width: 0.5, color: Theme.STROKE })
-                .borderRadius(Theme.R_PILL)
-                .margin({ right: 6, bottom: 4 })
+            if (item.library !== undefined) {
+              this.LibrarySummaryRow(item.library)
             }
 
-            if (item.episode_count > 0 || item.episodes.length > 0) {
-              Text(
-                (item.episode_count > 0 ? `${item.episode_count} 集` : '') +
-                (item.episode_count !== item.episodes.length
-                  ? `${item.episode_count > 0 ? ' · ' : ''}${item.episodes.length} 条线索`
-                  : '')
-              )
-                .fontSize(11)
-                .fontColor(Theme.TEXT_DIM)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(Theme.CARD_HI)
-                .border({ width: 0.5, color: Theme.STROKE })
-                .borderRadius(Theme.R_PILL)
-                .margin({ right: 6, bottom: 4 })
-            }
-
-            if (this.savedEpisodeCount(item) > 0) {
-              Text(`${this.savedEpisodeCount(item)} 条已留在订阅池`)
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Theme.ACCENT_INK)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(Theme.accentAlpha(0.16))
-                .borderRadius(Theme.R_PILL)
-                .margin({ bottom: 4 })
+            if (item.following || this.savedEpisodeCount(item) > 0) {
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                if (item.following) {
+                  Text('已追更')
+                    .fontSize(10.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.ACCENT_INK)
+                    .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 })
+                    .backgroundColor(Theme.accentAlpha(0.16))
+                    .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                    .borderRadius(Theme.R_PILL)
+                    .margin({ right: 6, bottom: 4 })
+                }
+                if (this.savedEpisodeCount(item) > 0) {
+                  Text(`${this.savedEpisodeCount(item)} 条已留在订阅池`)
+                    .fontSize(10.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.ACCENT_INK)
+                    .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
+                    .backgroundColor(Theme.accentAlpha(0.16))
+                    .borderRadius(Theme.R_PILL)
+                    .constraintSize({ maxWidth: '100%' })
+                    .margin({ right: 6, bottom: 4 })
+                }
+              }
+              .width('100%')
             }
           }
+          .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Top)
+        .onClick(() => {
+          this.toggleExpand(item.key);
+        })
+
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          Text(this.isExpanded(item.key) ? '收起分集 ▴' : '展开分集 ▾')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .textAlign(TextAlign.Center)
+            .constraintSize({ minHeight: 38, maxWidth: '100%' })
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(Theme.CARD_HI)
+            .border({ width: 0.75, color: Theme.STROKE })
+            .borderRadius(Theme.R_PILL)
+            .margin({ right: 6, bottom: 4 })
+            .onClick(() => {
+              this.toggleExpand(item.key);
+            })
 
           Text(
             this.busyType === 'follow' && this.busyTarget === item.key
               ? '处理中…'
-              : (item.following ? '已追更' : '追更')
+              : (item.following ? '取消追更' : '追更')
           )
-            .fontSize(11.5)
-            .fontWeight(item.following ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(item.following ? Theme.ACCENT_INK : Theme.TEXT)
-            .padding({ left: 11, right: 11, top: 5, bottom: 5 })
-            .backgroundColor(item.following ? Theme.accentAlpha(0.20) : Theme.CARD_HI)
+            .fontSize(12)
+            .fontWeight(item.following ? FontWeight.Normal : FontWeight.Medium)
+            .fontColor(item.following ? Theme.TEXT : Theme.ACCENT_INK)
+            .textAlign(TextAlign.Center)
+            .constraintSize({ minHeight: 38, maxWidth: '100%' })
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(item.following ? Theme.CARD_HI : Theme.ACCENT_SOFT)
             .border({
               width: 0.75,
-              color: item.following ? Theme.inkAlpha(0.46) : Theme.STROKE
+              color: item.following ? Theme.STROKE : Theme.STROKE_HI
             })
             .borderRadius(Theme.R_PILL)
+            .margin({ right: 6, bottom: 4 })
             .opacity(this.isBusy() ? 0.5 : 1)
             .onClick(() => {
               this.handleFollow(item);
             })
         }
         .width('100%')
-        .alignItems(VerticalAlign.Top)
-
-        Text(item.title)
-          .fontSize(15.5)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(Theme.TEXT)
-          .lineHeight(22)
-          .width('100%')
-
-        Row({ space: 8 }) {
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-            ForEach(item.sources.slice(0, 3), (src: string, sIdx: number) => {
-              Text(src)
-                .fontSize(11)
-                .fontColor(Theme.TEXT_DIM)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .backgroundColor(Theme.CARD_HI)
-                .border({ width: 0.5, color: Theme.STROKE })
-                .borderRadius(Theme.R_PILL)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .margin({ right: 5, bottom: 4 })
-            }, (src: string, sIdx: number) => `${item.key}-s-${sIdx}-${src}`)
-            if (item.sources.length > 3) {
-              Text(`+${item.sources.length - 3}`)
-                .fontSize(11)
-                .fontColor(Theme.TEXT_FAINT)
-                .margin({ bottom: 4 })
-            }
-          }
-          .layoutWeight(1)
-
-          Text(this.isExpanded(item.key) ? '收起分集 ▴' : '展开分集 ▾')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Theme.ACCENT_INK)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding(14)
-      .onClick(() => {
-        this.toggleExpand(item.key);
-      })
+      .padding(12)
 
       // 展开的分集与来源列表
       if (this.isExpanded(item.key)) {
         Column({ space: 8 }) {
           Divider().color(Theme.STROKE).strokeWidth(0.5)
-          if (item.episodes.length === 0) {
+
+          if (this.hasLibraryPanelContent(item)) {
+            DramaEpisodePanel({
+              library: item.library,
+              legacyNumbers: [],
+              newNumbers: [],
+              sourceDisabled: false,
+              emptyHint: item.episodes.length === 0 ? '当前暂无匹配的本地分集。' : '',
+              onOpenVersion: (ver: DramaLibraryVersion) => {
+                this.openLocalVersion(ver);
+              }
+            })
+          }
+
+          if (item.episodes.length === 0 && item.library === undefined) {
             Text('当前来源暂未列出具体分集')
               .fontSize(12)
               .fontColor(Theme.TEXT_DIM)
               .width('100%')
               .textAlign(TextAlign.Center)
               .padding({ top: 8, bottom: 8 })
-          } else {
+          } else if (item.episodes.length > 0) {
+            if (this.hasLibraryPanelContent(item)) {
+              Divider().color(Theme.STROKE).strokeWidth(0.5)
+              Text(`来源线索（${item.episodes.length}）`)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.TEXT_DIM)
+                .width('100%')
+            }
             ForEach(item.episodes, (ep: ShortDramaEpisode, epIdx: number) => {
               Column({ space: 8 }) {
                 Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
@@ -1228,22 +1259,22 @@ struct ShortDramaPage {
                     .width('100%')
                 }
 
-                Row({ space: 8 }) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
                   Text(ep.sources.length > 0 ? `来源：${ep.sources.join(' · ')}` : '来源：未标注')
                     .fontSize(11)
                     .fontColor(Theme.TEXT_FAINT)
                     .lineHeight(16)
-                    .layoutWeight(1)
+                    .margin({ right: 8, bottom: 4 })
 
                   if (ep.kind === 'page') {
-                    Text(ep.pageUrl.length > 0 ? '来源页 ↗' : '暂无来源页')
+                    Text('仅资料记录')
                       .fontSize(11)
-                      .fontColor(ep.pageUrl.length > 0 ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
-                      .onClick(() => { this.openSource(ep.pageUrl); })
+                      .fontColor(Theme.TEXT_FAINT)
                       .padding({ left: 9, right: 9, top: 5, bottom: 5 })
                       .backgroundColor(Theme.CARD)
                       .border({ width: 0.5, color: Theme.STROKE })
                       .borderRadius(Theme.R_PILL)
+                      .margin({ bottom: 4 })
                   } else if (ep.saved) {
                     Text('✓ 已在订阅池')
                       .fontSize(11.5)
@@ -1253,6 +1284,7 @@ struct ShortDramaPage {
                       .backgroundColor(Theme.accentAlpha(0.18))
                       .border({ width: 0.6, color: Theme.inkAlpha(0.42) })
                       .borderRadius(Theme.R_PILL)
+                      .margin({ bottom: 4 })
                   } else {
                     Text(
                       this.busyType === 'keep' && this.busyTarget === `${ep.id}`
@@ -1262,17 +1294,19 @@ struct ShortDramaPage {
                       .fontSize(11.5)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(Theme.ON_ACCENT)
-                      .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                      .constraintSize({ minHeight: 36, maxWidth: '100%' })
+                      .textAlign(TextAlign.Center)
+                      .padding({ left: 11, right: 11, top: 7, bottom: 7 })
                       .linearGradient(Theme.ctaGradient())
                       .borderRadius(Theme.R_PILL)
                       .opacity(this.isBusy() ? 0.45 : 1)
+                      .margin({ bottom: 4 })
                       .onClick(() => {
                         this.handleKeep(ep);
                       })
                   }
                 }
                 .width('100%')
-                .alignItems(VerticalAlign.Center)
               }
               .width('100%')
               .padding(11)
@@ -1326,9 +1360,9 @@ struct ShortDramaPage {
       } else if (this.state?.catalog_available) {
         DramaCatalog({
           manual: $manual,
+          sessionEpoch: this.sessionEpoch,
           admin: this.canFetchNow(),
-          firstSession: this.epoch === 1,
-          openSource: (url: string) => { this.openSource(url); }
+          firstSession: this.epoch === 1
         })
       }
       if (!this.loggedOut && (!this.state?.catalog_available || this.manual)) {
@@ -1348,8 +1382,8 @@ struct ShortDramaPage {
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Theme.ON_ACCENT)
                     }
-                    .height(34)
-                    .padding({ left: 14, right: 14 })
+                    .constraintSize({ minHeight: 36, maxWidth: '100%' })
+                    .padding({ left: 14, right: 14, top: 7, bottom: 7 })
                     .borderRadius(Theme.R_PILL)
                     .linearGradient(Theme.ctaGradient())
                     .opacity(this.isBusy() || this.loading ? 0.45 : 1)
@@ -1376,8 +1410,8 @@ struct ShortDramaPage {
                           .borderRadius(Theme.R_PILL)
                       }
                     }
-                    .height(34)
-                    .padding({ left: 12, right: 12 })
+                    .constraintSize({ minHeight: 36, maxWidth: '100%' })
+                    .padding({ left: 12, right: 12, top: 7, bottom: 7 })
                     .backgroundColor(Theme.CARD)
                     .border({ width: 0.75, color: this.sourcesOpen ? Theme.inkAlpha(0.45) : Theme.STROKE })
                     .borderRadius(Theme.R_PILL)
@@ -1392,8 +1426,8 @@ struct ShortDramaPage {
                       .fontSize(12)
                       .fontWeight(this.onlyFollowing ? FontWeight.Medium : FontWeight.Normal)
                       .fontColor(this.onlyFollowing ? Theme.ACCENT_INK : Theme.TEXT_DIM)
-                      .height(34)
-                      .padding({ left: 12, right: 12 })
+                      .constraintSize({ minHeight: 36, maxWidth: '100%' })
+                      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
                       .textAlign(TextAlign.Center)
                       .backgroundColor(this.onlyFollowing ? Theme.accentAlpha(0.20) : Theme.CARD)
                       .border({
@@ -1675,7 +1709,7 @@ struct ShortDramaPage {
               } else {
                 ForEach(this.visibleItems(), (item: ShortDramaItem) => {
                   this.DramaCard(item)
-                }, (item: ShortDramaItem) => `${item.key}-${item.following ? 1 : 0}-${item.ranked ? 1 : 0}-${item.rank}-${item.episodes.length}-${this.savedEpisodeCount(item)}`)
+                }, (item: ShortDramaItem) => `${item.key}-${item.following ? 1 : 0}-${item.ranked ? 1 : 0}-${item.rank}-${item.episodes.length}-${this.savedEpisodeCount(item)}-${item.poster_url}-${libraryFingerprint(item.library)}-${this.sessionEpoch}`)
               }
             }
           }

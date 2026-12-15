@@ -98,6 +98,9 @@ def _summary(candidate, state):
     for k, label in [("path", "目录"), ("detail", "详情"), ("episode", "分集"), ("next", "翻页")]:
         if p.get("board", {}).get(k) != old.get("board", {}).get(k):
             changed.append(label)
+    covers = p.get("board", {}).get("cover_origins", [])
+    if covers != old.get("board", {}).get("cover_origins", []):
+        changed.append("封面来源 " + ("、".join(v[8:] for v in covers) or "仅本站"))
     if p.get("board") != old.get("board"):
         changed.append("页面识别")
     if p.get("routes", {}) != old.get("routes", {}):

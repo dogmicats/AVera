@@ -11,6 +11,7 @@ from server.api.v1.router import get_ctx
 from server.auth import AuthPrincipal
 from server.context import AppContext
 from server.ingest import short_dramas as dramas
+from server.ingest.drama_library import enrich
 
 
 class SourceInput(BaseModel):
@@ -63,11 +64,11 @@ def build_short_drama_router():
             raise HTTPException(403, "只有管理员可拉取外部榜单。你可以直接粘贴剧名和链接。") from exc
         except dramas.DramaError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return dramas.read(ctx, user, message)
+        return enrich(ctx, user, dramas.read(ctx, user, message))
 
     @router.get("")
     def browse(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
-        return dramas.read(ctx, user)
+        return enrich(ctx, user, dramas.read(ctx, user))
 
     @router.post("/import")
     def add(body: SourceInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
@@ -80,7 +81,7 @@ def build_short_drama_router():
     @router.post("/feed")
     def repair(body: FeedAction, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         try:
-            return ctx.feed_repair.run(ctx, user, **body.model_dump())
+            return enrich(ctx, user, ctx.feed_repair.run(ctx, user, **body.model_dump()))
         except PermissionError as exc:
             raise HTTPException(403, "只有管理员可以重查或更换榜单地址。") from exc
         except dramas.DramaError as exc:
@@ -105,11 +106,11 @@ def build_short_drama_router():
             raise HTTPException(403, "只有管理员能管理站外查新。") from exc
         except dramas.DramaError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return ctx.drama_tracker.read(user, message=message)
+        return enrich(ctx, user, ctx.drama_tracker.read(user, message=message))
 
     @router.get("/catalog")
     def catalog(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
-        return ctx.drama_tracker.read(user)
+        return enrich(ctx, user, ctx.drama_tracker.read(user))
 
     @router.post("/catalog/visit")
     def visit(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

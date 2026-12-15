@@ -871,3 +871,13 @@ Neon 本机单账号独立意见 shelf-ux01、shelf-entry，实作 shelf-web、s
 网黄档案、片源范围和图片归属已在 NAS 8780 更新，内外入口通过，回退点可用。手机包已留存，真机待验。
 
 单一登录 Neon 独立复核 creator-ux01 和实作 creator-discover、creator-wall、creator-flutter、creator-harmony。保留拼图，避免“仅本地”混淆，改用“内置资料”。整合时补回厂牌与其他类别入口，增加权限、冲突与实际重扫验证。
+
+05R4-K 登记　按 07.02、07.05 与 D01/D02 反查。基线已复现搜索旧台词时，命中文本与下方两个最近回看按钮分属不同剪辑，同一片段在多清单又挤掉了其余结果。范围 `server/domains/personal_memory.py`、`tests/test_personal_memory.py`、`tests/test_memory_recall.py`，Web `pages/MinePage.tsx`、`components/PersonalMemory.tsx`、对应记忆类型、`components/media/DramaCatalog.tsx`（补展开态 320 像素宽度的完整来源进度），移动端与鸿蒙对应已有记忆入口按需另登。保留原片单和逐项编辑/删除，保留原播放决策，评价不绑定假时点，不增遥测，不重开弹幕。高额度单一 Neon 负责前端。E 正在倒换演练，K 在独立最小副本上准备。
+
+05R4-K 补登记　Web 记忆类型 `api/personalMemory.ts`。手机已存在「我的观影记录」，对应 `apps/mobile/lib/pages/my_memories_page.dart`、`apps/mobile/test/my_memories_test.dart` 和 `apps/harmony/entry/src/main/ets/pages/MyMemoriesPage.ets` 一并对照，保留既有展开和逐项回看。
+
+### 05R4-E · 2026-12-16 07:18:46 · 热门短剧先看进度和本地缺集，点开播放自己选的版本
+
+热门短剧和本地分集在 NAS 8780 已更新，87 条核对，55 张公开海报已补。内外入口通过，回退点已验，手机留包未上机。
+
+单一高额度 Neon 负责 serial-ux02 复核及 serial-web-main、serial-web-feeds、serial-flutter、serial-harmony、serial-polish。采纳站点资料与本地分开展示。整合时增加逐季核对、合集标识与显式文件键回看，保留缺目录的管理指引，图片不参与分集匹配。

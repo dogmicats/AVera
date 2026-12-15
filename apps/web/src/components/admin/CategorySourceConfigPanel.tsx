@@ -53,7 +53,7 @@ const DEFAULT_CATEGORIES: CategorySlot[] = [
   { id: 'cn', title: '国产厂牌（麻豆 / 糖心等）', primaryType: 'cn', matchTypes: ['cn', 'cn_studio'] },
   { id: 'western', title: '欧美影片', primaryType: 'western', matchTypes: ['western'] },
   { id: 'anime', title: '里番动漫', primaryType: 'anime', matchTypes: ['anime'] },
-  { id: 'comic_3d', title: 'AI 漫剧 / 3D', primaryType: 'comic_3d', matchTypes: ['comic_3d'] },
+  { id: 'comic_3d', title: 'AI 漫剧 / 短剧 / 3D', primaryType: 'comic_3d', matchTypes: ['comic_3d'] },
   { id: 'mixed', title: '小视频 / 其他混合', primaryType: '', matchTypes: ['', 'clip'] },
 ];
 
@@ -76,7 +76,7 @@ function inferCategoryId(lib: AveraLibrary, customIds: Set<string>): string {
     if (hit) return hit.id;
   }
   const hay = `${lib.name || ''} ${lib.root_path || ''}`.toLowerCase();
-  if (/(漫剧|ai短剧|3d|mmd|sfm|vam|comic_3d|dlsite)/.test(hay)) return 'comic_3d';
+  if (/(漫剧|短剧|短劇|3d|mmd|sfm|vam|comic_3d|dlsite)/.test(hay)) return 'comic_3d';
   if (/(里番|anime|hentai|ova)/.test(hay)) return 'anime';
   if (/(fc2)/.test(hay)) return 'fc2';
   if (/(欧美|western|onlyfans|brazzers|vixen|blacked)/.test(hay)) return 'western';
@@ -1107,7 +1107,7 @@ export const CategorySourceConfigPanel: React.FC<{
             <input
               value={embyUrl}
               onChange={(e) => setEmbyUrl(e.target.value)}
-              placeholder="服务地址，如 http://192.168.1.10:8096"
+              placeholder="服务地址，如 http://192.0.2.10:8096"
               className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
             />
             <input

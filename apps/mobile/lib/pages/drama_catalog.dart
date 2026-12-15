@@ -5,56 +5,6 @@ typedef _Record = Map<String, dynamic>;
 List<_Record> _rows(dynamic values) =>
     values is List ? values.whereType<_Record>().toList() : [];
 
-Uri? _detailLink(String source, dynamic url, dynamic approved) {
-  final uri = _sourcePage(url);
-  if (uri == null ||
-      uri.hasPort ||
-      uri.scheme != 'https' ||
-      uri.hasQuery ||
-      uri.hasFragment) {
-    return null;
-  }
-  if (approved != null) {
-    if (approved is! String ||
-        approved.length > 261 ||
-        url is! String ||
-        !RegExp(
-          r'^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$',
-        ).hasMatch(approved) ||
-        RegExp(
-          r'\.(?:local|lan|home|internal|localhost|onion|arpa)$',
-        ).hasMatch(approved) ||
-        !url.startsWith('$approved/') ||
-        uri.origin != approved) {
-      return null;
-    }
-    final path = url.substring(approved.length);
-    if (!RegExp(r'^/[a-zA-Z0-9._~/-]{1,420}$').hasMatch(path) ||
-        path.contains('//') ||
-        path.split('/').any((part) => part == '.' || part == '..')) {
-      return null;
-    }
-    return uri;
-  }
-  if (source == 'ai' &&
-      uri.host == 'www.ysttv.com' &&
-      RegExp(r'^/duanju/[1-9]\d*-[\w-]+/(?:[1-9]\d*/)?$').hasMatch(uri.path)) {
-    return uri;
-  }
-  const hosts = {
-    'recent': 'hongguopian.com',
-    'net': 'appnetflav.com',
-    'happ': 'apphongguo.com',
-  };
-  if (uri.host == hosts[source] &&
-      RegExp(
-        r'^/vod/(?:detail/id/[1-9]\d*|play/id/[1-9]\d*/sid/1/nid/[1-9]\d*)\.html$',
-      ).hasMatch(uri.path)) {
-    return uri;
-  }
-  return null;
-}
-
 String _stamp(dynamic raw) {
   final date = raw is String ? DateTime.tryParse(raw)?.toLocal() : null;
   if (date == null) return '';
@@ -68,11 +18,9 @@ class _DramaCatalog extends StatefulWidget {
     required this.admin,
     required this.following,
     required this.browse,
-    required this.open,
     required this.own,
   });
   final bool admin, following, browse;
-  final Future<void> Function(Uri) open;
   final Widget own;
 
   @override
@@ -86,7 +34,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
   final _scroll = ScrollController();
   Timer? _poll;
   late int _tab;
-  String _expanded = '', _error = '', _feedback = '';
+  String _expanded = '', _error = '', _feedback = '', _loadedScopeKey = '';
   int _seq = 0;
   bool _busy = false, _settings = false;
   _Record? _data;
@@ -97,6 +45,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
   bool get _active => _data?['active'] == true;
   bool get _checking => _data?['checking'] == true;
 
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+
   @override
   void initState() {
     super.initState();
@@ -104,6 +55,37 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _load(widget.admin && widget.browse ? '/visit' : '');
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _seq++;
+      _poll?.cancel();
+      _data = null;
+      _items = const [];
+      _boards = const [];
+      _expanded = '';
+      _explained = '';
+      _error = '';
+      _feedback = '';
+      _busy = false;
+      _settings = false;
+      _filter.clear();
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
   }
 
   @override
@@ -120,12 +102,16 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
     final seq = ++_seq;
+    final reqScope = _scopeKey(app);
     final session = app.api.sessionKey;
-    bool current() =>
-        mounted &&
-        seq == _seq &&
-        app.isLoggedIn &&
-        session == app.api.sessionKey;
+    bool current() {
+      if (!mounted || seq != _seq) return false;
+      final cur = AveraAppScope.of(context);
+      return cur.isLoggedIn &&
+          session == cur.api.sessionKey &&
+          _scopeKey(cur) == reqScope;
+    }
+
     _poll?.cancel();
     setState(() {
       _error = '';
@@ -149,18 +135,30 @@ class _DramaCatalogState extends State<_DramaCatalog> {
         _busy = false;
       });
       final waiting = _active && _toSafeInt(data['pending']) > 0;
-      if ((_checking || waiting) && _tab != 3) {
-        _poll = Timer(Duration(milliseconds: _checking ? 1200 : 10000), () {
-          if (current()) _load();
-        });
+      final covers = data['covers_pending'] == true;
+      if ((_checking || covers || waiting) && _tab != 3) {
+        _poll = Timer(
+          Duration(
+            milliseconds:
+                _checking
+                    ? 1200
+                    : covers
+                    ? 3000
+                    : 10000,
+          ),
+          () {
+            if (current()) _load();
+          },
+        );
       }
     } catch (e) {
       if (!current()) return;
       setState(() {
         if (e is ApiException && [401, 403].contains(e.statusCode)) {
-          _items = [];
-          _boards = [];
+          _items = const [];
+          _boards = const [];
           _data = null;
+          _expanded = '';
         }
         _error = _toSafeError(e, '暂时读不到短剧目录，稍后可重试或查看「我的来源」。');
         _busy = false;
@@ -190,11 +188,13 @@ class _DramaCatalogState extends State<_DramaCatalog> {
       style: TextButton.styleFrom(
         foregroundColor: lit ? pal.ink : AveraTokens.textPrimary,
         backgroundColor: lit ? pal.soft : pal.card,
-        minimumSize: const Size(0, 38),
+        minimumSize: const Size(0, 36),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AveraTokens.rCapsule),
-          side: const BorderSide(color: AveraTokens.stroke),
+          side: BorderSide(
+            color: lit ? pal.ink.withValues(alpha: 0.42) : AveraTokens.stroke,
+          ),
         ),
       ),
       child: Text(label, style: const TextStyle(fontSize: 12)),
@@ -221,33 +221,26 @@ class _DramaCatalogState extends State<_DramaCatalog> {
   String _explained = '';
   bool get _supportsRepair => _data?['supports_repair'] == true;
 
-  List<Widget> _sameTitleLinks(_Record item) {
+  List<String> _sameTitleSourceNames(_Record item) {
     final keys = item['same_title'];
-    if (keys is! List || keys.isEmpty) return [];
-    final links = <Widget>[];
+    if (keys is! List || keys.isEmpty) return const [];
+    final names = <String>[];
     for (final other in _items) {
-      final source = _sanitizeNotice(other['source']);
-      if (source == item['source'] ||
-          other['disabled'] == true ||
-          !keys.contains(other['key'])) {
+      if (other['source'] == item['source'] || !keys.contains(other['key'])) {
         continue;
       }
-      final url = _detailLink(source, other['page_url'], other['site_origin']);
-      if (url != null) {
-        links.add(
-          _button(
-            '${_sanitizeNotice(other['source_name'])} ↗',
-            () => widget.open(url),
-          ),
-        );
+      final name = _sanitizeSingleLine(other['source_name']);
+      if (name.isNotEmpty && !names.contains(name)) {
+        names.add(name);
       }
     }
-    return links;
+    return names;
   }
 
   Future<void> _siteRules([String? source]) async {
     if (!_manage || _busy) return;
-    final session = AveraAppScope.of(context).api.sessionKey;
+    final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder:
@@ -257,7 +250,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
             ),
       ),
     );
-    if (mounted && session == AveraAppScope.of(context).api.sessionKey) {
+    if (!mounted) return;
+    final cur = AveraAppScope.of(context);
+    if (cur.isLoggedIn && _scopeKey(cur) == reqScope) {
       await _load();
     }
   }
@@ -268,73 +263,69 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final more = b['retry'] == 'more';
     final checking = b['checking'] == true;
     final issue = _sanitizeNotice(b['issue']);
-    final name = _sanitizeNotice(b['name']);
+    final name = _sanitizeSingleLine(b['name']);
     final open = b['source'] == _explained;
     final retry = _active && _manage && (more || b['retry'] == 'board');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Flexible(
-              child:
-                  checking || issue.isEmpty
-                      ? _line(
-                        '$name · ${checking
-                            ? "正在核对…"
-                            : warning.isNotEmpty
-                            ? warning
-                            : notice}',
-                      )
-                      : Semantics(
-                        button: true,
-                        expanded: open,
-                        child: InkWell(
-                          onTap:
-                              () => setState(
-                                () =>
-                                    _explained =
-                                        open
-                                            ? ''
-                                            : _sanitizeNotice(b['source']),
-                              ),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 38),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(
-                                  Icons.circle,
-                                  size: 6,
-                                  color: AveraTokens.gold,
-                                ),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: _line(
-                                    '$name · $issue',
-                                    color: AveraTokens.textPrimary,
-                                  ),
-                                ),
-                                Icon(
-                                  open ? Icons.expand_less : Icons.expand_more,
-                                  color: AveraTokens.textDim,
-                                  size: 15,
-                                ),
-                              ],
+            checking || issue.isEmpty
+                ? _line(
+                  '$name · ${checking
+                      ? "正在核对…"
+                      : warning.isNotEmpty
+                      ? warning
+                      : notice}',
+                )
+                : Semantics(
+                  button: true,
+                  expanded: open,
+                  child: InkWell(
+                    onTap:
+                        () => setState(
+                          () =>
+                              _explained =
+                                  open ? '' : _sanitizeSingleLine(b['source']),
+                        ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 36),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.circle,
+                            size: 6,
+                            color: AveraTokens.gold,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: _line(
+                              '$name · $issue',
+                              color: AveraTokens.textPrimary,
                             ),
                           ),
-                        ),
+                          Icon(
+                            open ? Icons.expand_less : Icons.expand_more,
+                            color: AveraTokens.textDim,
+                            size: 15,
+                          ),
+                        ],
                       ),
-            ),
-            if (retry) ...[
-              const SizedBox(width: 8),
+                    ),
+                  ),
+                ),
+            if (retry)
               _button(
                 more ? '重试这一页' : '重试此来源',
                 _busy || checking
                     ? null
                     : () => _load('/retry', {'source': b['source']}),
               ),
-            ],
           ],
         ),
         if (issue.isNotEmpty && open && !checking) ...[
@@ -342,16 +333,22 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           if (_manage && _data?['supports_site_rules'] == true)
             _button(
               '修复站点',
-              _busy ? null : () => _siteRules(_sanitizeNotice(b['source'])),
+              _busy ? null : () => _siteRules(_sanitizeSingleLine(b['source'])),
             ),
         ],
       ],
     );
   }
 
-  Widget _card(_Record it, AveraPalette pal) {
-    final key = _sanitizeNotice(it['key']);
-    final source = _sanitizeNotice(it['source']);
+  Widget _card(_Record it, AveraPalette pal, AveraApiClient api, int index) {
+    final apiKey = it['key'];
+    final rawKey = apiKey is String ? apiKey.trim() : '';
+    final source = _sanitizeSingleLine(it['source']);
+    final key = rawKey.isNotEmpty ? rawKey : 'series-$source-$index';
+    final title = _sanitizeSingleLine(it['title']);
+    final displayTitle = title.isNotEmpty ? title : '未命名剧目';
+    final sourceName = _sanitizeSingleLine(it['source_name']);
+    final progress = _formatSourceProgress(it);
     final reference = it['reference'] == true;
     final following = it['following'] == true;
     final checking = it['checking'] == true;
@@ -359,34 +356,43 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final warning = _sanitizeNotice(it['warning']);
     final disabled = it['disabled'] == true;
     final notice = _sanitizeNotice(it['notice']);
-    final alternatives =
-        opened && !reference ? _sameTitleLinks(it) : <Widget>[];
     final rank = _toSafeInt(it['rank']);
-    final fresh =
-        it['new_numbers'] is List
-            ? (it['new_numbers'] as List)
-                .whereType<int>()
-                .where((n) => n > 0)
-                .toSet()
-            : <int>{};
-    final page = _detailLink(source, it['page_url'], it['site_origin']);
+    final posterUrl = _safeDramaPosterUrl(api, it['poster_url']);
+    final library = _parseDramaLibrary(it['library']);
+    final legacyEpNumbers = _extractEpisodeNumbers(it['episodes']);
+    final freshList = _sortedFreshNumbers(it['new_numbers']);
+    final freshSet = freshList.toSet();
     final checked = _stamp(it['checked_at']);
-    final links = <Widget>[];
-    if (opened && !reference && !disabled) {
-      for (final ep in _rows(it['episodes'])) {
-        final url = _detailLink(source, ep['page_url'], it['site_origin']);
-        final n = _toSafeInt(ep['number']);
-        if (url != null && n > 0) {
-          links.add(
-            _button(
-              '第$n集${fresh.contains(n) ? " · 新" : ""}',
-              () => widget.open(url),
-              lit: fresh.contains(n),
-            ),
-          );
-        }
+    final hasSameTitle =
+        it['same_title'] is List && (it['same_title'] as List).isNotEmpty;
+    final sameTitleNames =
+        opened ? _sameTitleSourceNames(it) : const <String>[];
+    final canExpand =
+        !reference ||
+        library != null ||
+        legacyEpNumbers.isNotEmpty ||
+        hasSameTitle;
+
+    void toggleExpand() {
+      if (!canExpand) return;
+      if (_busy && !opened) return;
+      setState(() => _expanded = opened ? '' : key);
+      if (!opened &&
+          !reference &&
+          _manage &&
+          _active &&
+          !checking &&
+          !disabled &&
+          rawKey.isNotEmpty) {
+        _load('/episodes', {'key': apiKey});
       }
     }
+
+    final sourceLine = [
+      if (sourceName.isNotEmpty) sourceName,
+      if (progress.isNotEmpty) progress,
+    ].join(' · ');
+
     return Container(
       key: ValueKey(key),
       margin: const EdgeInsets.only(bottom: 10),
@@ -395,117 +401,215 @@ class _DramaCatalogState extends State<_DramaCatalog> {
         color: pal.card,
         borderRadius: BorderRadius.circular(AveraTokens.rCard),
         border: Border.all(
-          color: fresh.isNotEmpty ? pal.ink : AveraTokens.stroke,
+          color:
+              freshList.isNotEmpty
+                  ? pal.ink
+                  : opened
+                  ? pal.ink.withValues(alpha: 0.45)
+                  : AveraTokens.stroke,
         ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _line(
-            '${rank > 0 ? "#$rank  " : ""}${_sanitizeNotice(it['title'])}',
-            color: AveraTokens.textPrimary,
-            strong: true,
-          ),
-          _line(
-            '${_sanitizeNotice(it['source_name'])} · ${_sanitizeNotice(it['status'])}',
-          ),
-          if (fresh.isNotEmpty)
-            _line(
-              '新到第 ${fresh.take(8).join("、")} 集${fresh.length > 8 ? " 等" : ""}',
-              color: pal.ink,
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: canExpand ? toggleExpand : null,
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final narrow = box.maxWidth < 310;
+                final posterW = narrow ? 64.0 : 74.0;
+                final posterH = narrow ? 90.0 : 104.0;
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _DramaPoster(
+                      url: posterUrl,
+                      title: displayTitle,
+                      width: posterW,
+                      height: posterH,
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            displayTitle,
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              height: 1.35,
+                              color: AveraTokens.textPrimary,
+                            ),
+                          ),
+                          if (rank > 0 ||
+                              sourceLine.isNotEmpty ||
+                              disabled) ...[
+                            const SizedBox(height: 5),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                if (rank > 0)
+                                  _DramaBadge(
+                                    label: '#$rank',
+                                    fillColor:
+                                        rank <= 3
+                                            ? AveraTokens.gold.withValues(
+                                              alpha: 0.14,
+                                            )
+                                            : pal.cardHi,
+                                    borderColor:
+                                        rank <= 3
+                                            ? AveraTokens.gold.withValues(
+                                              alpha: 0.42,
+                                            )
+                                            : AveraTokens.stroke,
+                                    textColor:
+                                        rank <= 3
+                                            ? AveraTokens.gold
+                                            : AveraTokens.textDim,
+                                    bold: rank <= 3,
+                                  ),
+                                if (sourceLine.isNotEmpty)
+                                  Text(
+                                    sourceLine,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      height: 1.35,
+                                      color: AveraTokens.textDim,
+                                    ),
+                                  ),
+                                if (disabled)
+                                  _DramaBadge(
+                                    label: '来源已停用',
+                                    fillColor: AveraTokens.gold.withValues(
+                                      alpha: 0.12,
+                                    ),
+                                    borderColor: AveraTokens.gold.withValues(
+                                      alpha: 0.40,
+                                    ),
+                                    textColor: AveraTokens.gold,
+                                  ),
+                              ],
+                            ),
+                          ],
+                          if (warning.isNotEmpty)
+                            _line(warning, color: AveraTokens.gold),
+                          if (notice.isNotEmpty && warning.isEmpty && !checking)
+                            _line(notice, color: AveraTokens.textDim),
+                          _DramaStatusSummary(
+                            pal: pal,
+                            library: library,
+                            following: following,
+                            freshNumbers: freshList,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
-          if (warning.isNotEmpty) _line(warning, color: AveraTokens.gold),
-          if (notice.isNotEmpty && warning.isEmpty && !checking)
-            _line(notice, color: pal.ink),
-          if (!reference)
+          ),
+          if (canExpand || !reference) ...[
+            const SizedBox(height: 10),
             Wrap(
               spacing: 8,
+              runSpacing: 6,
               children: [
-                _button(
-                  opened
-                      ? '收起'
-                      : disabled
-                      ? '查看记录'
-                      : '查看分集',
-                  _busy && !opened
-                      ? null
-                      : () {
-                        setState(() => _expanded = opened ? '' : key);
-                        if (!opened &&
-                            _manage &&
-                            _active &&
-                            !checking &&
-                            !disabled) {
-                          _load('/episodes', {'key': key});
-                        }
-                      },
-                ),
-                _button(
-                  following ? '取消追更' : '追更',
-                  _busy || ((!_active || disabled) && !following)
-                      ? null
-                      : () =>
-                          _load('/follow', {'key': key, 'enabled': !following}),
-                  lit: !following && _active,
-                ),
-              ],
-            ),
-          if (!reference && opened) ...[
-            const Divider(color: AveraTokens.stroke),
-            _line(checked.isEmpty ? '分集在原站打开' : '上次核对 $checked'),
-            if (disabled)
-              _line(
-                _rows(it['episodes']).isEmpty
-                    ? '没有可用的旧链接。'
-                    : '上次列出 ${_rows(it["episodes"]).length} 集，已停用旧链接。',
-              )
-            else if (links.isNotEmpty)
-              Wrap(spacing: 6, children: links)
-            else
-              _line(
-                checking
-                    ? '正在核对最新分集…'
-                    : !_active
-                    ? '已暂停站外核对'
-                    : !_manage
-                    ? (following ? '服务器将定时核对这部剧。' : '可到原站选集，或追更后由服务器核对。')
-                    : '暂无可直达的公开分集',
-              ),
-            Wrap(
-              spacing: 6,
-              children: [
-                if (fresh.isNotEmpty)
+                if (canExpand)
                   _button(
-                    '标记这次已读',
-                    _busy || checking
+                    opened
+                        ? '收起'
+                        : disabled
+                        ? '查看记录'
+                        : reference
+                        ? '查看本地与分集'
+                        : '查看分集',
+                    _busy && !opened ? null : toggleExpand,
+                  ),
+                if (!reference)
+                  _button(
+                    following ? '取消追更' : '追更',
+                    _busy || ((!_active || disabled) && !following)
                         ? null
-                        : () => _load('/seen', {
-                          'key': key,
-                          'revision': it['revision'],
+                        : () => _load('/follow', {
+                          'key': apiKey,
+                          'enabled': !following,
                         }),
-                    lit: true,
+                    lit: !following && _active && !disabled,
                   ),
-                if (_manage && _active && !disabled)
-                  _button(
-                    checking
-                        ? '核对中'
-                        : _supportsRepair
-                        ? '重新找链接'
-                        : '重新核对',
-                    _busy || checking
-                        ? null
-                        : _supportsRepair
-                        ? () => _load('/repair', {'key': key})
-                        : () =>
-                            _load('/episodes', {'key': key, 'refresh': true}),
-                  ),
-                if (!disabled && page != null)
-                  _button('原站 ↗', () => widget.open(page)),
               ],
             ),
-            if (alternatives.isNotEmpty) ...[
-              _line('其他来源有同名剧，请核对版本'),
-              Wrap(spacing: 6, children: alternatives),
+          ],
+          if (canExpand && opened) ...[
+            const Divider(color: AveraTokens.stroke, height: 18),
+            _DramaLibraryPanel(
+              key: ValueKey('cat-lib-$key'),
+              pal: pal,
+              library: library,
+              legacyEpisodeNumbers: legacyEpNumbers,
+              freshNumbers: freshSet,
+              checkedAt: checked,
+              disabled: disabled,
+              checking: checking,
+              active: _active,
+              manage: _manage,
+              following: following,
+              reference: reference,
+              onOpenVersion: (v) => _openDramaVersion(context, v),
+            ),
+            if (!reference &&
+                (freshList.isNotEmpty ||
+                    (_manage && _active && !disabled))) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (freshList.isNotEmpty) ...[
+                    _button(
+                      '标记这次已读',
+                      _busy || checking
+                          ? null
+                          : () => _load('/seen', {
+                            'key': apiKey,
+                            'revision': it['revision'],
+                          }),
+                      lit: true,
+                    ),
+                    const Text(
+                      '只清除本次提醒，观看记录不变',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AveraTokens.textFaint,
+                      ),
+                    ),
+                  ],
+                  if (_manage && _active && !disabled)
+                    _button(
+                      checking ? '核对中' : '重新核对',
+                      _busy || checking
+                          ? null
+                          : _supportsRepair
+                          ? () => _load('/repair', {'key': apiKey})
+                          : () => _load('/episodes', {
+                            'key': apiKey,
+                            'refresh': true,
+                          }),
+                    ),
+                ],
+              ),
+            ],
+            if (sameTitleNames.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              _line('其他来源另有同名条目：${sameTitleNames.join("、")}（各条目独立，不混片）'),
             ],
           ],
         ],
@@ -515,6 +619,8 @@ class _DramaCatalogState extends State<_DramaCatalog> {
 
   @override
   Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return const SizedBox.shrink();
     final pal = AveraThemeScope.of(context).palette;
     final more = _tab == 0 && _manage && _active && _data?['more'] == true;
     final fresh = _toSafeInt(_data?['unread']);
@@ -564,6 +670,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           if (_manage)
             Wrap(
               spacing: 6,
+              runSpacing: 6,
               children: [
                 if (_active)
                   _button(
@@ -581,10 +688,13 @@ class _DramaCatalogState extends State<_DramaCatalog> {
                   ? ""
                   : _data?["active"] == null
                   ? "还没有查询站外目录。"
-                  : "站外更新已暂停，保留上次结果。"}${_manage ? "服务器访问公开目录和选集页，仅追更后约每 4 小时核对。开关影响全服，个人追更各自可见。" : "请管理员开启站外更新。"}',
+                  : "站外更新已暂停，保留上次结果。"}${_manage ? "自动核对公开目录与更新进度，追更后定时查新。开关影响全服，个人追更各自可见。" : "请管理员开启站外更新。"}',
             ),
             if (_manage && _settings && _data?['supports_site_rules'] == true)
-              _button('站点规则', _busy ? null : () => _siteRules()),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: _button('站点规则', _busy ? null : () => _siteRules()),
+              ),
             if (_manage)
               _button(
                 _active
@@ -603,17 +713,17 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           ],
           _line(
             _tab == 2
-                ? '黄果仅列推荐及更新进度，没有逐集入口。排名不代表实时播放量。'
+                ? '黄果仅列推荐与更新进度，排名不代表实时播放量。'
                 : _tab == 1
-                ? '新集优先。补上的缺集也会提醒，标记已读不影响观看记录。'
-                : '追更之后，新集会出现在个人动态。分集在原站打开。',
+                ? '新集提醒优先显示。标为已读只清除提醒。'
+                : '追更后有新集会自动提醒，本地已有片源的分集可直接播放。',
           ),
           if (_tab == 0 && !details && loaded.isNotEmpty)
             _line('${loaded.length} 个来源 · $total 条$status'),
           if (details)
             for (final b in boards) ...[
               _line(
-                '${_sanitizeNotice(b["name"])} · ${_toSafeInt(b["count"])} 条  ${b["checking"] == true ? "查询中…" : _stamp(b["checked_at"])}',
+                '${_sanitizeSingleLine(b["name"])} · ${_toSafeInt(b["count"])} 条  ${b["checking"] == true ? "查询中…" : _stamp(b["checked_at"])}',
               ),
               if (!_supportsRepair && _sanitizeNotice(b['warning']).isNotEmpty)
                 _line(_sanitizeNotice(b['warning']), color: AveraTokens.gold),
@@ -654,9 +764,15 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AveraTokens.gS),
+          padding: const EdgeInsets.fromLTRB(
+            AveraTokens.gS,
+            0,
+            AveraTokens.gS,
+            6,
+          ),
           child: Wrap(
             spacing: 5,
+            runSpacing: 6,
             children: [
               for (int i = 0; i < _tabs.length; i++)
                 _button(
@@ -682,7 +798,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
                     itemCount: items.length + (more ? 2 : 1),
                     itemBuilder: (ctx, i) {
                       if (i == 0) return summary;
-                      if (i <= items.length) return _card(items[i - 1], pal);
+                      if (i <= items.length) {
+                        return _card(items[i - 1], pal, app.api, i - 1);
+                      }
                       final working = boards.any(
                         (board) => board['checking'] == true,
                       );

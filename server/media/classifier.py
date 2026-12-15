@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -408,6 +409,8 @@ def normalize_content_type(raw: str | None) -> str:
         "3d": "comic_3d",
         "mmd": "comic_3d",
         "漫剧": "comic_3d",
+        "短剧": "comic_3d",
+        "短劇": "comic_3d",
         "comic": "comic_3d",
         "short": "clip",
         "shorts": "clip",
@@ -435,6 +438,8 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
     hay = f"{name} {path}".strip()
     if not hay:
         return ""
+    if short_drama_folder(hay):
+        return "comic_3d"
     if _ANIME_KW_RE.search(hay):
         return "anime"
     if _COMIC_3D_RE.search(hay):
@@ -590,6 +595,115 @@ def parse_episode_details(filename: str, parent_dir: str = "") -> dict[str, Any]
     }
 
 
+_SHORT_FOLDER = re.compile(r"短[剧劇]|漫[剧劇]|(?:^|[/\\ _-])short[ ._-]?dramas?(?:$|[/\\ _-])", re.I)
+_SEASON = re.compile(
+    r"(?:第\s*([零〇一二两兩三四五六七八九十百\d]{1,5})\s*季|(?<![a-z])(?:season[._ -]*|S)(\d{1,3}))$", re.I
+)
+_SHORT_QUALITY = re.compile(
+    r"(?:^|[\s._\-【\[(（])(?:[248]k|(?:2160|1440|1080|720|480)p?|x26[45]|hevc|webrip|原画|高清|中字|字幕|无水印|完整版|未删减|完结|修复版|v\d)(?:[】\])）])?$", re.I
+)
+_SHORT_SKIP = re.compile(
+    r"合集|全集|"
+    r"(?:第|EP?|S\d+E)\s*\d+\.\d+(?![a-z0-9])|(?:第|EP?)?\d+\s*[-~～至到]\s*(?:第|EP?)?\d+(?:集|话|話|$)", re.I
+)
+
+
+def short_drama_folder(value: str) -> bool:
+    return bool(_SHORT_FOLDER.search(value))
+
+
+def short_series_parts(value: str) -> tuple[str, int]:
+    """Keep sequels distinct. Only an explicit season suffix may be detached."""
+    title = unicodedata.normalize("NFKC", value).strip(" ._-《》")
+    m = _SEASON.search(title)
+    if m:
+        season = int(_cn_num_to_float(m[1] or m[2]))
+        return title[:m.start()].strip(" ._-《》"), season
+    return title, 0
+
+
+def parse_short_episode(filename: str, parent_dir: str = "") -> dict[str, Any] | None:
+    """Refine the existing series parser for files in a short-drama library only."""
+    stem = unicodedata.normalize("NFKC", Path(filename).stem).strip()
+    while stem and (match := _SHORT_QUALITY.search(stem)):
+        stem = stem[:match.start()].rstrip(" ._-")
+    if not stem or short_series_extra(stem) or _SHORT_SKIP.search(stem) or _EP_COMPILATION_RANGE_RE.search(stem):
+        return None
+    folders = [s for s in parent_dir.replace("\\", "/").split("/") if s]
+    parent, folder_season = short_series_parts(folders[-1] if folders else "")
+    if not parent and folder_season and len(folders) >= 2:
+        parent = folders[-2]
+    # The general parser supports fractional specials and part numbers. Neither is a numbered episode here.
+    marker = re.search(r"(?i)(?:(?<![a-z])(?:S\d{1,3}[ ._-]*E|EP?(?:isode)?[ ._-]*)|第\s*)(\d{1,4}|[零一二三四五六七八九十百两兩]{1,5})(?:\s*[话話集回])?(?=$|[\s._\-【\[(（])", stem)
+    raw = re.sub(r"(?<=\D)\.(\d{1,3})$", r" \1", stem)
+    if marker:
+        if re.search(r"(?:第\s*\d+\s*集|[Ee][Pp]?\d+)", stem[marker.end():]):
+            return None
+        first, digits = marker[0], marker[1]
+        number = int(_cn_num_to_float(digits))
+        if not 0 < number <= 999:
+            return None
+        prefix = stem[:marker.start()].rstrip(" ._-")
+        explicit = re.match(r"[Ss](\d+)", first)
+        if explicit:
+            prefix += " S" + explicit[1]
+        raw = f"{prefix} 第{number}集".strip()
+    parsed = parse_episode_details(raw + ".mp4", parent)
+    m = re.fullmatch(r"E(\d{1,3})", parsed["episode_no"])
+    if not m or not 0 < int(m[1]) <= 999:
+        return None
+    episode = int(m[1])
+    title, season = short_series_parts(parsed["series_title"])
+    if not title:
+        title = parent
+    if not title or (season and folder_season and season != folder_season):
+        return None
+    if re.fullmatch(r"(?i)(?:AI|成人|热门|国产)?(?:短[剧劇]|漫[剧劇])|season|short[ ._-]?dramas?", title):
+        return None
+    season = season or folder_season
+    if season > 999 or (not marker and (episode in (480, 720) or re.search(r"\d{4}$", stem))):
+        return None
+    norm = re.sub(r"[\s._\-]+", "", title).lower()
+    parsed.update(series_title=title, episode_no=(f"S{season:02d}" if season else "") + f"E{episode:02d}",
+                  episode_sort_num=float(season * 1000 + episode),
+                  episode_group_key=f"EP-{hashlib.sha1(norm.encode('utf-8')).hexdigest()[:10]}")
+    return parsed
+
+
+def short_series_span(filename: str, parent_dir: str) -> tuple[str, int, tuple[int, ...]] | None:
+    """A range must be written on the file. Never expand a season count, trailer or a guessed gap."""
+    stem = unicodedata.normalize("NFKC", Path(filename).stem)
+    if short_series_extra(stem):
+        return None
+    span = _EP_COMPILATION_RANGE_RE.search(stem)
+    if span:
+        if not (span["r1"] or span["er1"]):
+            return None
+        first = int(span["r1"] or span["er1"])
+        last = int(span["r2"] or span["er2"])
+        if not 0 < first < last <= 999 or last - first >= 500:
+            return None
+        parsed = parse_short_episode(f"{stem[:span.start()]} 第{first}集.mp4", parent_dir)
+        if not parsed:
+            return None
+        numbers = tuple(range(first, last + 1))
+    else:
+        parsed = parse_short_episode(filename, parent_dir)
+        if not parsed:
+            return None
+        numbers = (int(parsed["episode_no"].split("E")[-1]),)
+    season = int(parsed["episode_sort_num"]) // 1000
+    return parsed["series_title"], season, numbers
+
+
+def short_series_extra(stem: str) -> bool:
+    return bool(re.search(
+        r"预告|預告|花絮|片段|混剪|番外|特辑|特輯|先导|精[选選]|试看|試看|"
+        r"(?:^|[._ \-])(?:teaser|preview|trailer|sample|extra|special|ova|sp)(?:[._ \-\d]|$)",
+        stem, re.I,
+    ))
+
+
 def parse_episode_info(filename: str, parent_dir: str = "") -> tuple[str, str, str]:
     """Backward-compatible wrapper returning `(series_title, episode_no, episode_group_key)`."""
     d = parse_episode_details(filename, parent_dir)
@@ -729,6 +843,9 @@ def classify_media_item(
 
     if _WESTERN_DATE_RE.match(fname) or _WESTERN_KW_RE.search(combined):
         return _with_ep("western", "high", "western_pattern", scrape_jav=False, triage=False, meta_exp=True)
+
+    if short_drama_folder(parent_str):
+        return _with_ep("comic_3d", "high", "short_series_folder", scrape_jav=False, triage=False, meta_exp=False)
 
     # Standard JAV code (parsed cleanly by canonical.py!)
     if not is_non_standard and number:

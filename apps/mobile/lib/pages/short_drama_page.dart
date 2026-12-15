@@ -1,15 +1,16 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
+import 'detail_page.dart';
 import 'site_rules.dart';
 
 part 'drama_catalog.dart';
+part 'drama_library.dart';
 
 class _ShortDramaFeed {
   const _ShortDramaFeed({
@@ -38,7 +39,6 @@ class _ShortDramaEpisode {
     required this.kind,
     required this.sizeText,
     required this.saved,
-    required this.pageUrl,
   });
 
   final int id;
@@ -48,7 +48,6 @@ class _ShortDramaEpisode {
   final String kind;
   final String sizeText;
   final bool saved;
-  final Uri? pageUrl;
 }
 
 class _ShortDramaItem {
@@ -62,6 +61,8 @@ class _ShortDramaItem {
     required this.episodeCount,
     required this.sources,
     required this.episodes,
+    this.posterUrl = '',
+    this.library,
   });
 
   final String key;
@@ -73,6 +74,8 @@ class _ShortDramaItem {
   final int episodeCount;
   final List<String> sources;
   final List<_ShortDramaEpisode> episodes;
+  final String posterUrl;
+  final _DramaLibrary? library;
 
   int get savedCount =>
       episodes.where((ep) => ep.kind != 'page' && ep.saved).length;
@@ -101,15 +104,24 @@ class _ShortDramaState {
 }
 
 final RegExp _kUrlRe = RegExp(r'https?://\S+', caseSensitive: false);
+final RegExp _kMagRe = RegExp(r'magnet:\S+', caseSensitive: false);
+final RegExp _kEd2kRe = RegExp(r'ed2k:\S+', caseSensitive: false);
 final RegExp _kCredRe = RegExp(
   r'[a-z0-9._%+-]+:[^@\s]+@',
   caseSensitive: false,
 );
+final RegExp _kCtrlRe = RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]');
 final RegExp _kSafeZhRe = RegExp(r'^[\u4e00-\u9fff][^<>\r\n]{1,110}$');
 
 String _sanitizeNotice(dynamic raw) {
   if (raw is! String) return '';
-  return raw.replaceAll(_kUrlRe, '外部来源').replaceAll(_kCredRe, '').trim();
+  return raw
+      .replaceAll(_kCtrlRe, '')
+      .replaceAll(_kUrlRe, '外部来源')
+      .replaceAll(_kMagRe, '磁力线索')
+      .replaceAll(_kEd2kRe, '电驴线索')
+      .replaceAll(_kCredRe, '')
+      .trim();
 }
 
 String _normalizeMode(dynamic raw) {
@@ -128,28 +140,10 @@ String _normalizeKind(dynamic raw) {
   return 'page';
 }
 
-Uri? _sourcePage(Object? raw) {
-  if (raw is! String ||
-      raw.length > 1800 ||
-      RegExp(r'[\\\s<>"#]').hasMatch(raw)) {
-    return null;
-  }
-  final page = Uri.tryParse(raw);
-  if (page == null ||
-      (page.scheme != 'https' && page.scheme != 'http') ||
-      page.userInfo.isNotEmpty ||
-      page.authority.contains('@') ||
-      !page.host.contains('.') ||
-      page.host.contains('%')) {
-    return null;
-  }
-  return page;
-}
-
 String _kindLabel(String kind) {
   if (kind == 'magnet') return '磁力';
   if (kind == 'ed2k') return '电驴';
-  return '网页';
+  return '记录';
 }
 
 int _toSafeInt(dynamic raw) {
@@ -184,14 +178,14 @@ String _formatUpdatedAt(String raw) {
   return '$mm-$dd $hh:$min';
 }
 
-_ShortDramaState _parseState(Map<String, dynamic> obj) {
+_ShortDramaState _parseState(AveraApiClient api, Map<String, dynamic> obj) {
   final feeds = <_ShortDramaFeed>[];
   final rawFeeds = obj['feeds'];
   if (rawFeeds is List) {
     for (final entry in rawFeeds) {
       if (entry is! Map) continue;
       final f = Map<String, dynamic>.from(entry);
-      final name = _sanitizeNotice(f['name']);
+      final name = _sanitizeSingleLine(f['name']);
       final id = _toSafeInt(f['id']);
       final count = _toSafeInt(f['count']);
       feeds.add(
@@ -219,7 +213,7 @@ _ShortDramaState _parseState(Map<String, dynamic> obj) {
           (rawKey is String && rawKey.trim().isNotEmpty)
               ? rawKey.trim()
               : 'drama-$i';
-      final title = _sanitizeNotice(it['title']);
+      final title = _sanitizeSingleLine(it['title']);
       final rank = _toSafeInt(it['rank']);
       final epCount = _toSafeInt(it['episode_count']);
 
@@ -230,17 +224,16 @@ _ShortDramaState _parseState(Map<String, dynamic> obj) {
           if (epEntry is! Map) continue;
           final ep = Map<String, dynamic>.from(epEntry);
           final epId = _toSafeInt(ep['id']);
-          final label = _sanitizeNotice(ep['label']);
+          final label = _sanitizeSingleLine(ep['label']);
           episodes.add(
             _ShortDramaEpisode(
               id: epId < 0 ? 0 : epId,
               label: label.isNotEmpty ? label : '分集',
-              title: _sanitizeNotice(ep['title']),
+              title: _sanitizeSingleLine(ep['title']),
               sources: _normalizeStringList(ep['sources']),
               kind: _normalizeKind(ep['kind']),
-              sizeText: _sanitizeNotice(ep['size_text']),
+              sizeText: _sanitizeSingleLine(ep['size_text']),
               saved: ep['saved'] == true,
-              pageUrl: _sourcePage(ep['page_url']),
             ),
           );
         }
@@ -253,10 +246,12 @@ _ShortDramaState _parseState(Map<String, dynamic> obj) {
           following: it['following'] == true,
           rank: rank < 0 ? 0 : rank,
           ranked: it['ranked'] == true,
-          rankSource: _sanitizeNotice(it['rank_source']),
+          rankSource: _sanitizeSingleLine(it['rank_source']),
           episodeCount: epCount < 0 ? 0 : epCount,
           sources: _normalizeStringList(it['sources']),
           episodes: episodes,
+          posterUrl: _safeDramaPosterUrl(api, it['poster_url']),
+          library: _parseDramaLibrary(it['library']),
         ),
       );
     }
@@ -421,7 +416,7 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
         return;
       }
       _appliedSeq = seq;
-      final next = _parseState(raw);
+      final next = _parseState(curApp.api, raw);
       setState(() {
         _state = next;
         _feedbackText = next.message;
@@ -486,7 +481,7 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
         return;
       }
       _appliedSeq = seq;
-      final next = _parseState(raw);
+      final next = _parseState(curApp.api, raw);
       setState(() {
         _state = next;
         _feedbackText = next.message;
@@ -559,19 +554,6 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
       item.key,
       '更新追更状态失败，请稍后重试。',
     );
-  }
-
-  Future<void> _openSource(Uri page) async {
-    final epoch = _epoch;
-    try {
-      if (await launchUrl(page, mode: LaunchMode.externalApplication)) return;
-    } catch (_) {
-      // Platform may have no handler. Never log the page or auto-copy it.
-    }
-    if (!mounted || epoch != _epoch) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('暂时打不开来源页，请检查默认浏览器后再试。')));
   }
 
   void _handleKeep(_ShortDramaEpisode ep) {
@@ -839,11 +821,10 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                     )
                     : st != null && st.catalogAvailable
                     ? _DramaCatalog(
-                      key: ValueKey(_epoch),
+                      key: ValueKey('catalog-$_epoch-$_loadedScopeKey'),
                       admin: st.canFetch,
                       browse: widget.browse && _epoch == 0,
                       following: widget.following,
-                      open: _openSource,
                       own: library,
                     )
                     : library,
@@ -881,8 +862,11 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                   child: GestureDetector(
                     onTap: _handleSniff,
                     child: Container(
-                      height: 34,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      constraints: const BoxConstraints(minHeight: 34),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 7,
+                      ),
                       decoration: BoxDecoration(
                         gradient: ctaGradient,
                         borderRadius: BorderRadius.circular(AveraTokens.rPill),
@@ -913,8 +897,11 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                 GestureDetector(
                   onTap: () => setState(() => _sourcesOpen = !_sourcesOpen),
                   child: Container(
-                    height: 34,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    constraints: const BoxConstraints(minHeight: 34),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
                     decoration: BoxDecoration(
                       color: pal.cardHi,
                       borderRadius: BorderRadius.circular(AveraTokens.rPill),
@@ -965,9 +952,11 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                 GestureDetector(
                   onTap: () => setState(() => _onlyFollowing = !_onlyFollowing),
                   child: Container(
-                    height: 34,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    alignment: Alignment.center,
+                    constraints: const BoxConstraints(minHeight: 34),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
                     decoration: BoxDecoration(
                       color:
                           _onlyFollowing
@@ -1370,23 +1359,26 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
             ),
           ),
           const SizedBox(height: 12),
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const Expanded(
-                child: Text(
-                  '同名摘录会替换原列表，已留在订阅池的内容不受影响。',
-                  style: TextStyle(fontSize: 11, color: AveraTokens.textFaint),
-                ),
+              const Text(
+                '同名摘录会替换原列表，已留在订阅池的内容不受影响。',
+                style: TextStyle(fontSize: 11, color: AveraTokens.textFaint),
               ),
-              const SizedBox(width: 10),
               Opacity(
                 opacity: canSubmit ? 1.0 : 0.45,
                 child: GestureDetector(
                   onTap: canSubmit ? _handleImport : null,
                   child: Container(
-                    height: 36,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    alignment: Alignment.center,
+                    constraints: const BoxConstraints(minHeight: 36),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
                     decoration: BoxDecoration(
                       gradient: ctaGradient,
                       borderRadius: BorderRadius.circular(AveraTokens.rPill),
@@ -1622,6 +1614,10 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
     final expanded = _expandedKeys.contains(item.key);
     final followBusy = _busyType == 'follow' && _busyTarget == item.key;
     final savedCount = item.savedCount;
+    final clues =
+        item.library?.episodes.isNotEmpty == true
+            ? item.episodes.where((ep) => ep.kind != 'page').toList()
+            : item.episodes;
     final epMeta =
         (item.episodeCount > 0 ? '${item.episodeCount} 集' : '') +
         (item.episodeCount != item.episodes.length
@@ -1649,220 +1645,125 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 5,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            if (item.ranked && item.rank > 0)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color:
-                                      item.rank <= 3
-                                          ? AveraTokens.gold.withValues(
-                                            alpha: 0.16,
-                                          )
-                                          : pal.accent.withValues(alpha: 0.18),
-                                  borderRadius: BorderRadius.circular(
-                                    AveraTokens.rPill,
-                                  ),
-                                  border: Border.all(
-                                    color:
-                                        item.rank <= 3
-                                            ? AveraTokens.gold.withValues(
-                                              alpha: 0.42,
-                                            )
-                                            : pal.ink.withValues(alpha: 0.38),
-                                    width: 0.6,
-                                  ),
-                                ),
-                                child: Text(
-                                  '${item.rankSource.isNotEmpty ? item.rankSource : '来源榜'} · 第 ${item.rank} 名',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color:
-                                        item.rank <= 3
-                                            ? AveraTokens.gold
-                                            : pal.ink,
-                                  ),
-                                ),
-                              )
-                            else
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: pal.cardHi,
-                                  borderRadius: BorderRadius.circular(
-                                    AveraTokens.rPill,
-                                  ),
-                                  border: Border.all(
-                                    color: AveraTokens.stroke,
-                                    width: 0.6,
-                                  ),
-                                ),
-                                child: Text(
-                                  item.sources.length > 1 ? '多源收录' : '已收录',
+                  LayoutBuilder(
+                    builder: (_, box) {
+                      final narrow = box.maxWidth < 310;
+                      final posterW = narrow ? 64.0 : 74.0;
+                      final posterH = narrow ? 90.0 : 104.0;
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _DramaPoster(
+                            url: item.posterUrl,
+                            title: item.title,
+                            width: posterW,
+                            height: posterH,
+                          ),
+                          const SizedBox(width: 11),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.title,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 11,
-                                    color: AveraTokens.textDim,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: AveraTokens.textPrimary,
+                                    height: 1.35,
                                   ),
                                 ),
-                              ),
-                            if (item.ranked && item.sources.length > 1)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
+                                const SizedBox(height: 5),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    if (item.ranked && item.rank > 0)
+                                      _DramaBadge(
+                                        label:
+                                            '${item.rankSource.isNotEmpty ? item.rankSource : '来源榜'} · 第 ${item.rank} 名',
+                                        fillColor:
+                                            item.rank <= 3
+                                                ? AveraTokens.gold.withValues(
+                                                  alpha: 0.16,
+                                                )
+                                                : pal.accent.withValues(
+                                                  alpha: 0.18,
+                                                ),
+                                        borderColor:
+                                            item.rank <= 3
+                                                ? AveraTokens.gold.withValues(
+                                                  alpha: 0.42,
+                                                )
+                                                : pal.ink.withValues(
+                                                  alpha: 0.38,
+                                                ),
+                                        textColor:
+                                            item.rank <= 3
+                                                ? AveraTokens.gold
+                                                : pal.ink,
+                                        bold: true,
+                                      )
+                                    else
+                                      _DramaBadge(
+                                        label:
+                                            item.sources.length > 1
+                                                ? '${item.sources.length} 个来源'
+                                                : item.sources.isNotEmpty
+                                                ? item.sources.first
+                                                : '已收录',
+                                        fillColor: pal.cardHi,
+                                        borderColor: AveraTokens.stroke,
+                                        textColor: AveraTokens.textDim,
+                                      ),
+                                    if (item.ranked && item.sources.length > 1)
+                                      _DramaBadge(
+                                        label: '${item.sources.length} 个来源',
+                                        fillColor: pal.cardHi,
+                                        borderColor: AveraTokens.stroke,
+                                        textColor: AveraTokens.textDim,
+                                      ),
+                                    if (epMeta.isNotEmpty)
+                                      _DramaBadge(
+                                        label: epMeta,
+                                        fillColor: pal.cardHi,
+                                        borderColor: AveraTokens.stroke,
+                                        textColor: AveraTokens.textDim,
+                                      ),
+                                  ],
                                 ),
-                                decoration: BoxDecoration(
-                                  color: pal.cardHi,
-                                  borderRadius: BorderRadius.circular(
-                                    AveraTokens.rPill,
-                                  ),
-                                  border: Border.all(
-                                    color: AveraTokens.stroke,
-                                    width: 0.5,
-                                  ),
+                                _DramaStatusSummary(
+                                  pal: pal,
+                                  library: item.library,
+                                  following: item.following,
+                                  savedPoolCount: savedCount,
                                 ),
-                                child: Text(
-                                  '${item.sources.length} 个来源',
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: AveraTokens.textDim,
-                                  ),
-                                ),
-                              ),
-                            if (epMeta.isNotEmpty)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: pal.cardHi,
-                                  borderRadius: BorderRadius.circular(
-                                    AveraTokens.rPill,
-                                  ),
-                                  border: Border.all(
-                                    color: AveraTokens.stroke,
-                                    width: 0.5,
-                                  ),
-                                ),
-                                child: Text(
-                                  epMeta,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: AveraTokens.textDim,
-                                  ),
-                                ),
-                              ),
-                            if (savedCount > 0)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: pal.accent.withValues(alpha: 0.16),
-                                  borderRadius: BorderRadius.circular(
-                                    AveraTokens.rPill,
-                                  ),
-                                ),
-                                child: Text(
-                                  '$savedCount 条已留在订阅池',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w500,
-                                    color: pal.ink,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Opacity(
-                        opacity: _isBusy ? 0.5 : 1.0,
-                        child: GestureDetector(
-                          onTap: () => _handleFollow(item),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 11,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color:
-                                  item.following
-                                      ? pal.accent.withValues(alpha: 0.20)
-                                      : pal.cardHi,
-                              borderRadius: BorderRadius.circular(
-                                AveraTokens.rPill,
-                              ),
-                              border: Border.all(
-                                color:
-                                    item.following
-                                        ? pal.ink.withValues(alpha: 0.46)
-                                        : AveraTokens.stroke,
-                                width: 0.75,
-                              ),
-                            ),
-                            child: Text(
-                              followBusy
-                                  ? '处理中…'
-                                  : (item.following ? '已追更' : '追更'),
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight:
-                                    item.following
-                                        ? FontWeight.w600
-                                        : FontWeight.normal,
-                                color:
-                                    item.following
-                                        ? pal.ink
-                                        : AveraTokens.textPrimary,
-                              ),
+                              ],
                             ),
                           ),
-                        ),
-                      ),
-                    ],
+                        ],
+                      );
+                    },
                   ),
                   const SizedBox(height: 10),
-                  Text(
-                    item.title,
-                    style: const TextStyle(
-                      fontSize: 15.5,
-                      fontWeight: FontWeight.w700,
-                      color: AveraTokens.textPrimary,
-                      height: 1.4,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Expanded(
-                        child: Wrap(
-                          spacing: 5,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            for (final src in item.sources.take(3))
-                              Container(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 140,
-                                ),
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          for (final src in item.sources.take(3))
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 140),
+                              child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 7,
                                   vertical: 2,
@@ -1887,25 +1788,75 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                                   ),
                                 ),
                               ),
-                            if (item.sources.length > 3)
-                              Text(
-                                '+${item.sources.length - 3}',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: AveraTokens.textFaint,
+                            ),
+                          if (item.sources.length > 3)
+                            Text(
+                              '+${item.sources.length - 3}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: AveraTokens.textFaint,
+                              ),
+                            ),
+                        ],
+                      ),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Opacity(
+                            opacity: _isBusy ? 0.5 : 1.0,
+                            child: GestureDetector(
+                              onTap: () => _handleFollow(item),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      item.following
+                                          ? pal.accent.withValues(alpha: 0.20)
+                                          : pal.cardHi,
+                                  borderRadius: BorderRadius.circular(
+                                    AveraTokens.rPill,
+                                  ),
+                                  border: Border.all(
+                                    color:
+                                        item.following
+                                            ? pal.ink.withValues(alpha: 0.46)
+                                            : AveraTokens.stroke,
+                                    width: 0.75,
+                                  ),
+                                ),
+                                child: Text(
+                                  followBusy
+                                      ? '处理中…'
+                                      : (item.following ? '已追更' : '追更'),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight:
+                                        item.following
+                                            ? FontWeight.w600
+                                            : FontWeight.normal,
+                                    color:
+                                        item.following
+                                            ? pal.ink
+                                            : AveraTokens.textPrimary,
+                                  ),
                                 ),
                               ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        expanded ? '收起分集 ▴' : '展开分集 ▾',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          color: pal.ink,
-                        ),
+                            ),
+                          ),
+                          Text(
+                            expanded ? '收起分集 ▴' : '展开分集 ▾',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: pal.ink,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -1917,43 +1868,79 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
             const Divider(color: AveraTokens.stroke, height: 1, thickness: 0.5),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-              child:
-                  item.episodes.isEmpty
-                      ? const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 8),
-                        child: Text(
-                          '当前来源暂未列出具体分集',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AveraTokens.textDim,
-                          ),
-                        ),
-                      )
-                      : Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < item.episodes.length; i++) ...[
-                            _buildEpisodeRow(
-                              ctaGradient,
-                              pal,
-                              item.episodes[i],
-                            ),
-                            if (i + 1 < item.episodes.length)
-                              const SizedBox(height: 8),
-                          ],
-                          if (item.hasKeepableEpisodes) ...[
-                            const SizedBox(height: 8),
-                            const Text(
-                              '留在订阅池的剧集不会自动下载。',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: AveraTokens.textFaint,
-                              ),
-                            ),
-                          ],
-                        ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (item.library != null &&
+                      (item.library!.episodes.isNotEmpty ||
+                          item.library!.note.isNotEmpty)) ...[
+                    _DramaLibraryPanel(
+                      key: ValueKey('own-lib-${item.key}'),
+                      pal: pal,
+                      library: item.library,
+                      legacyEpisodeNumbers: const [],
+                      freshNumbers: const <int>{},
+                      checkedAt: '',
+                      disabled: false,
+                      checking: false,
+                      active: true,
+                      manage: _canFetchNow,
+                      following: item.following,
+                      reference: false,
+                      onOpenVersion: (v) => _openDramaVersion(context, v),
+                    ),
+                    if (clues.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      const Divider(
+                        color: AveraTokens.stroke,
+                        height: 1,
+                        thickness: 0.5,
                       ),
+                      const SizedBox(height: 10),
+                      Text(
+                        '来源线索（${clues.length} 条）',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: AveraTokens.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ],
+                  if (clues.isEmpty &&
+                      (item.library == null ||
+                          (item.library!.episodes.isEmpty &&
+                              item.library!.note.isEmpty)))
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        '当前来源暂未列出具体分集',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AveraTokens.textDim,
+                        ),
+                      ),
+                    )
+                  else if (clues.isNotEmpty) ...[
+                    for (var i = 0; i < clues.length; i++) ...[
+                      _buildEpisodeRow(ctaGradient, pal, clues[i]),
+                      if (i + 1 < clues.length) const SizedBox(height: 8),
+                    ],
+                    if (item.hasKeepableEpisodes) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        '留在订阅池的剧集不会自动下载。',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: AveraTokens.textFaint,
+                        ),
+                      ),
+                    ],
+                  ],
+                ],
+              ),
             ),
           ],
         ],
@@ -2033,35 +2020,28 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
             ),
           ],
           const SizedBox(height: 8),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  ep.sources.isNotEmpty
-                      ? '来源：${ep.sources.join(' · ')}'
-                      : '来源：未标注',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: AveraTokens.textFaint,
-                    height: 1.4,
-                  ),
+              Text(
+                ep.sources.isNotEmpty
+                    ? '来源：${ep.sources.join(' · ')}'
+                    : '来源：未标注',
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AveraTokens.textFaint,
+                  height: 1.4,
                 ),
               ),
-              const SizedBox(width: 8),
               if (ep.kind == 'page')
-                TextButton(
-                  onPressed:
-                      ep.pageUrl == null
-                          ? null
-                          : () => _openSource(ep.pageUrl!),
-                  child: Text(
-                    ep.pageUrl == null ? '暂无来源页' : '来源页 ↗',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color:
-                          ep.pageUrl == null ? AveraTokens.textFaint : pal.ink,
-                    ),
-                  ),
+                _DramaBadge(
+                  label: '仅记录',
+                  fillColor: pal.card,
+                  borderColor: AveraTokens.stroke,
+                  textColor: AveraTokens.textFaint,
                 )
               else if (ep.saved)
                 Container(

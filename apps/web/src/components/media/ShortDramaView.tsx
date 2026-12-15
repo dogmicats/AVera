@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   Clapperboard,
-  ExternalLink,
   Flame,
   Layers,
   Lock,
@@ -20,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { DramaCatalog } from './DramaCatalog';
+import { DramaPoster, LocalEpisodes, normalizeInventory, type DramaInventory } from './DramaLibrary';
 import { transport } from '@/adapters/transport';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 
@@ -53,6 +53,9 @@ export interface ShortDramaItem {
   episode_count: number;
   sources: string[];
   episodes: ShortDramaEpisode[];
+  poster_url?: string;
+  library?: DramaInventory;
+  new_numbers?: number[];
 }
 
 export interface ShortDramaState {
@@ -89,31 +92,32 @@ const MODE_LABELS: Record<ShortDramaFeed['mode'], string> = {
 const KIND_LABELS: Record<ShortDramaEpisode['kind'], string> = {
   magnet: '磁力',
   ed2k: '电驴',
-  page: '网页',
+  page: '目录',
 };
 
 function sanitizeTextNotice(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
     .replace(/https?:\/\/\S+/gi, '外部来源')
     .replace(/[a-z0-9._%+-]+:[^@\s]+@/gi, '')
     .trim();
   return cleaned;
 }
 
-function getSafeHttpUrl(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
+function normalizeLocalPosterUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.href;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  if (!trimmed || !/^\/(?!\/)[^\s"'<>]+$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function normalizePositiveNumbers(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const nums = raw
+    .map((entry) => Math.floor(Number(entry)))
+    .filter((num) => Number.isFinite(num) && num > 0);
+  return nums.length > 0 ? nums : undefined;
 }
 
 function formatUpdatedAt(raw: string): string {
@@ -185,9 +189,12 @@ function normalizeState(raw: unknown): ShortDramaState {
                   kind: normalizeEpisodeKind(ep.kind),
                   size_text: sanitizeTextNotice(ep.size_text),
                   saved: Boolean(ep.saved),
-                  page_url: typeof ep.page_url === 'string' ? ep.page_url : '',
+                  page_url: '',
                 }))
             : [],
+          poster_url: normalizeLocalPosterUrl(it.poster_url),
+          library: normalizeInventory(it.library) ?? undefined,
+          new_numbers: normalizePositiveNumbers(it.new_numbers),
         }))
     : [];
 
@@ -560,6 +567,9 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
       if (!q) return true;
       if (item.title.toLowerCase().includes(q)) return true;
       if (item.sources.some((s) => s.toLowerCase().includes(q))) return true;
+      if (item.library?.summary.toLowerCase().includes(q)) return true;
+      if (item.library?.missing.toLowerCase().includes(q)) return true;
+      if (item.library?.episodes.some((ep) => ep.label.toLowerCase().includes(q))) return true;
       return item.episodes.some(
         (ep) =>
           ep.label.toLowerCase().includes(q) ||
@@ -811,7 +821,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
               ) : null}
             </div>
             <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              同剧分集查看。关注后排在前面，选中的剧集才会留进订阅池。
+              展开查看本地分集。关注后优先显示，选中的线索才会留进订阅池。
             </p>
           </div>
 
@@ -822,7 +832,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
               disabled={!canFetch || busyAction !== null || loading}
               onClick={handleSniff}
               title={canFetch ? '同时拉取已配置的公开来源' : '拉取公开榜单需要管理员权限'}
-              className="h-9 px-4 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-opacity"
+              className="min-h-9 px-4 py-1.5 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-opacity"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSniffing ? 'animate-spin' : ''}`} />
               {isSniffing ? '嗅探更新中…' : '嗅探更新'}
@@ -832,8 +842,9 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
               <button
                 type="button"
                 data-testid="short-drama-sources-toggle"
+                aria-expanded={sourcesOpen}
                 onClick={() => setSourcesOpen((open) => !open)}
-                className="h-9 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="min-h-9 px-3.5 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" />
                 <span>来源管理</span>
@@ -890,7 +901,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="space-y-0.5 min-w-0">
               <div className="font-semibold">
-                部分来源更新异常，已保留现有结果（{warningFeeds.length} 个来源）
+                部分来源更新异常，已保留现有列表与本地剧集（{warningFeeds.length} 个来源）
               </div>
               <div className="text-[11px] text-white/80 space-y-0.5">
                 {warningFeeds.slice(0, 3).map((wf) => (
@@ -966,7 +977,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
 
       {/* 首次加载中 */}
       {loading && !state ? (
-        <section className="rounded-3xl glass-card edge-light p-8 text-center space-y-2.5">
+        <section role="status" className="rounded-3xl glass-card edge-light p-8 text-center space-y-2.5">
           <RefreshCw className="w-5 h-5 mx-auto text-[var(--ink)] animate-spin" />
           <div className="text-sm font-semibold text-white">正在加载热门短剧…</div>
           <div className="text-xs text-[var(--text-dim)]">不会自动联网嗅探，只读取已保存的短剧列表</div>
@@ -975,7 +986,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
 
       {/* 首次加载失败（无旧结果） */}
       {!loading && !state && errorText ? (
-        <section className="rounded-3xl glass-card edge-light p-8 text-center space-y-3">
+        <section role="alert" className="rounded-3xl glass-card edge-light p-8 text-center space-y-3">
           <div className="w-11 h-11 mx-auto rounded-2xl bg-white/[0.06] border border-[var(--stroke)] flex items-center justify-center text-[var(--danger)]">
             <AlertTriangle className="w-5 h-5" />
           </div>
@@ -1039,12 +1050,13 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
               <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
+                aria-label="搜索短剧、分集或来源"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="搜剧名、分集或来源…"
-                className="w-full h-9 pl-8 pr-8 rounded-full bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--stroke-hi)] focus:outline-none text-xs text-white placeholder:text-[var(--text-faint)]"
+                className="w-full min-h-9 py-1.5 pl-8 pr-8 rounded-full bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--stroke-hi)] focus:outline-none text-xs text-white placeholder:text-[var(--text-faint)]"
               />
               {searchQuery ? (
                 <button
@@ -1061,8 +1073,9 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
               <button
                 type="button"
+                aria-pressed={onlyFollowing}
                 onClick={() => setOnlyFollowing((v) => !v)}
-                className={`h-9 px-3.5 rounded-full border text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                className={`min-h-9 px-3.5 py-1.5 rounded-full border text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                   onlyFollowing
                     ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
                     : 'bg-white/[0.05] hover:bg-white/[0.10] border-[var(--stroke)] text-white/85'
@@ -1096,7 +1109,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                   <button
                     type="button"
                     onClick={() => setSearchQuery('')}
-                    className="h-8 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+                    className="min-h-8 px-3.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white cursor-pointer"
                   >
                     清空搜索
                   </button>
@@ -1105,7 +1118,7 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                   <button
                     type="button"
                     onClick={() => setOnlyFollowing(false)}
-                    className="h-8 px-3.5 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-xs text-[var(--ink)] font-semibold cursor-pointer"
+                    className="min-h-8 px-3.5 py-1 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-xs text-[var(--ink)] font-semibold cursor-pointer"
                   >
                     查看全部剧目
                   </button>
@@ -1114,11 +1127,43 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
             </section>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
-              {filteredItems.map((item) => {
+              {filteredItems.map((item, idx) => {
                 const isExpanded = Boolean(expandedKeys[item.key]);
                 const isFollowingBusy = busyAction?.type === 'follow' && busyAction.key === item.key;
-                const savedCount = item.episodes.filter((ep) => ep.kind !== 'page' && ep.saved).length;
-                const hasNonPageEpisodes = item.episodes.some((ep) => ep.kind !== 'page');
+                const nonPageEpisodes = item.episodes.filter((ep) => ep.kind !== 'page');
+                const savedCount = nonPageEpisodes.filter((ep) => ep.saved).length;
+                const hasNonPageEpisodes = nonPageEpisodes.length > 0;
+                const inv = item.library;
+                const isLibraryReady = inv?.state === 'ready';
+                const localEpisodeCount = inv
+                  ? inv.episodes.filter((ep) => ep.versions.length > 0).length
+                  : 0;
+                const librarySummary = inv
+                  ? inv.summary ||
+                    (inv.state === 'ready'
+                      ? localEpisodeCount > 0
+                        ? `本地 ${localEpisodeCount} 集`
+                        : '本地暂未收录'
+                      : inv.state === 'unconfigured'
+                        ? '尚未添加短剧目录'
+                        : inv.state === 'ambiguous'
+                          ? '同名待确认'
+                          : '本地核对中')
+                  : '';
+                const libraryMissing = isLibraryReady ? inv.missing : '';
+                const newNoticeCount = item.new_numbers?.length ?? 0;
+                const libraryHasEpisodes = Boolean(inv && inv.episodes.length > 0);
+                const visibleSourceEpisodes = libraryHasEpisodes ? nonPageEpisodes : item.episodes;
+                const sourceProgressText =
+                  item.episode_count > 0
+                    ? hasNonPageEpisodes
+                      ? `更新至 ${item.episode_count} 集 · ${nonPageEpisodes.length} 条线索`
+                      : `更新至 ${item.episode_count} 集`
+                    : item.episodes.length > 0
+                      ? `${item.episodes.length} 条线索`
+                      : '';
+                const hasPersonalStrip = Boolean(librarySummary || libraryMissing || newNoticeCount > 0 || savedCount > 0);
+                const panelId = `short-drama-panel-${idx}`;
 
                 return (
                   <article
@@ -1128,102 +1173,157 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                       isExpanded ? 'border-[var(--stroke-hi)]' : 'border-[var(--stroke)]'
                     }`}
                   >
-                    {/* 剧目摘要区（偏剧目而非资源列表） */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleExpand(item.key)}
-                      onKeyDown={(e) => {
-                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault();
-                          toggleExpand(item.key);
-                        }
-                      }}
-                      className="p-4 space-y-3 cursor-pointer hover:bg-white/[0.02] transition-colors"
-                    >
-                      {/* 顶部行：真实热度依据（来源榜位或来源数）+ 关注按钮 */}
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          {item.ranked && item.rank > 0 ? (
-                            <span
-                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums inline-flex items-center gap-1 border"
-                              style={
-                                item.rank <= 3
-                                  ? {
-                                      backgroundColor: 'color-mix(in srgb, var(--gold) 16%, transparent)',
-                                      borderColor: 'color-mix(in srgb, var(--gold) 38%, transparent)',
-                                      color: 'var(--gold)',
-                                    }
-                                  : {
-                                      backgroundColor: 'var(--soft)',
-                                      borderColor: 'var(--stroke)',
-                                      color: 'var(--ink)',
-                                    }
-                              }
-                            >
-                              <Flame className="w-3 h-3 shrink-0" />
-                              <span className="max-w-[8rem] truncate">{item.rank_source || '来源榜'}</span> #{item.rank}
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums inline-flex items-center gap-1">
-                              <Layers className="w-3 h-3 text-[var(--ink)] shrink-0" />
-                              {item.sources.length > 1
-                                ? `${item.sources.length} 个来源汇总`
-                                : '当前列表'}
-                            </span>
-                          )}
-
-                          {item.ranked && item.sources.length > 1 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums">
-                              {item.sources.length} 个来源
-                            </span>
-                          ) : null}
-
-                          <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-white/80 tabular-nums">
-                            {item.episode_count ? String(item.episode_count) + ' 集' : ''}
-                            {item.episode_count !== item.episodes.length
-                              ? (item.episode_count ? ' · ' : '') + item.episodes.length + ' 条线索'
-                              : ''}
-                          </span>
-
-                          {savedCount > 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums">
-                              {savedCount} 条已留在订阅池
-                            </span>
-                          ) : null}
+                    {/* 剧目摘要区：封面 + 剧名与关注 + 独立的来源状态/本地个人状态 */}
+                    <div className="p-3.5 sm:p-4 space-y-3">
+                      <div className="flex items-start gap-3 sm:gap-3.5">
+                        <div
+                          onClick={() => toggleExpand(item.key)}
+                          className="shrink-0 cursor-pointer"
+                        >
+                          <DramaPoster
+                            url={item.poster_url}
+                            title={item.title}
+                            className="w-16 sm:w-20 aspect-[2/3] rounded-2xl shrink-0"
+                          />
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          title="关注后下次嗅探优先看"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleFollow(item);
-                          }}
-                          className={`h-7 px-2.5 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors ${
-                            item.following
-                              ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
-                              : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'
-                          }`}
-                        >
-                          {isFollowingBusy ? (
-                            <RefreshCw className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Bookmark className={`w-3 h-3 ${item.following ? 'fill-current' : ''}`} />
-                          )}
-                          {item.following ? '已关注' : '关注'}
-                        </button>
+                        <div className="flex-1 min-w-0 space-y-2">
+                          {/* 剧名 + 个人关注操作 */}
+                          <div className="flex items-start justify-between gap-2">
+                            <h3 className="min-w-0 flex-1 text-[15px] sm:text-base font-bold text-white leading-snug break-words">
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                aria-controls={panelId}
+                                onClick={() => toggleExpand(item.key)}
+                                className="text-left hover:text-[var(--ink)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)] rounded-md"
+                              >
+                                {item.title}
+                              </button>
+                            </h3>
+
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              aria-pressed={item.following}
+                              title="关注后下次嗅探优先看"
+                              onClick={() => handleToggleFollow(item)}
+                              className={`min-h-8 px-2.5 py-1 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)] ${
+                                item.following
+                                  ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+                                  : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'
+                              }`}
+                            >
+                              {isFollowingBusy ? (
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Bookmark className={`w-3 h-3 ${item.following ? 'fill-current' : ''}`} />
+                              )}
+                              {item.following ? '已关注' : '关注'}
+                            </button>
+                          </div>
+
+                          {/* 来源状态组：榜位、更新集数 */}
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            {item.ranked && item.rank > 0 ? (
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums inline-flex items-center gap-1 border"
+                                style={
+                                  item.rank <= 3
+                                    ? {
+                                        backgroundColor: 'color-mix(in srgb, var(--gold) 16%, transparent)',
+                                        borderColor: 'color-mix(in srgb, var(--gold) 38%, transparent)',
+                                        color: 'var(--gold)',
+                                      }
+                                    : {
+                                        backgroundColor: 'var(--soft)',
+                                        borderColor: 'var(--stroke)',
+                                        color: 'var(--ink)',
+                                      }
+                                }
+                              >
+                                <Flame className="w-3 h-3 shrink-0" />
+                                <span className="max-w-[7.5rem] truncate">{item.rank_source || '来源榜'}</span> #{item.rank}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums inline-flex items-center gap-1">
+                                <Layers className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                                {item.sources.length > 1
+                                  ? `${item.sources.length} 个来源汇总`
+                                  : '当前列表'}
+                              </span>
+                            )}
+
+                            {item.ranked && item.sources.length > 1 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums">
+                                {item.sources.length} 个来源
+                              </span>
+                            ) : null}
+
+                            {sourceProgressText ? (
+                              <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-white/90 tabular-nums">
+                                {sourceProgressText}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {/* 本地与个人状态组（与来源状态视觉独立） */}
+                          {hasPersonalStrip ? (
+                            <div className="rounded-2xl bg-white/[0.03] border border-[var(--stroke)] px-2.5 py-2 flex flex-wrap items-center gap-1.5">
+                              {librarySummary ? (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                                    isLibraryReady
+                                      ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)]'
+                                      : inv?.state === 'ambiguous'
+                                        ? ''
+                                        : 'bg-white/[0.05] border-[var(--stroke)] text-[var(--text-dim)]'
+                                  }`}
+                                  style={
+                                    inv?.state === 'ambiguous'
+                                      ? {
+                                          backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
+                                          borderColor: 'color-mix(in srgb, var(--gold) 36%, transparent)',
+                                          color: 'var(--gold)',
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {librarySummary}
+                                </span>
+                              ) : null}
+
+                              {libraryMissing ? (
+                                <span
+                                  className="px-2 py-0.5 rounded-full text-[11px] font-medium border break-words"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
+                                    borderColor: 'color-mix(in srgb, var(--gold) 36%, transparent)',
+                                    color: 'var(--gold)',
+                                  }}
+                                >
+                                  {libraryMissing}
+                                </span>
+                              ) : null}
+
+                              {newNoticeCount > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[var(--ink)] text-[11px] font-semibold tabular-nums">
+                                  新集提醒 · {newNoticeCount} 集
+                                </span>
+                              ) : null}
+
+                              {savedCount > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-white/85 text-[11px] font-medium tabular-nums">
+                                  {savedCount} 条已留订阅池
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
                       </div>
 
-                      {/* 剧目主标题 */}
-                      <h3 className="text-[15px] sm:text-base font-bold text-white leading-snug break-words">
-                        {item.title}
-                      </h3>
-
                       {/* 来源标签 + 展开分集入口 */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           {item.sources.slice(0, 3).map((src) => (
                             <span
@@ -1240,30 +1340,46 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                           ) : null}
                         </div>
 
-                        <span className="text-[11px] font-medium text-[var(--ink)] inline-flex items-center gap-1 shrink-0">
-                          {isExpanded ? '收起分集' : '查看分集与来源'}
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          aria-controls={panelId}
+                          onClick={() => toggleExpand(item.key)}
+                          className="min-h-8 px-2.5 py-1 rounded-full bg-white/[0.04] hover:bg-white/[0.10] border border-[var(--stroke)] text-[11px] font-medium text-[var(--ink)] inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
+                        >
+                          {isExpanded ? '收起分集' : inv ? '查看分集与本地' : '查看分集'}
                           {isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5" />
                           ) : (
                             <ChevronDown className="w-3.5 h-3.5" />
                           )}
-                        </span>
+                        </button>
                       </div>
                     </div>
 
-                    {/* 展开的分集与来源列表 */}
+                    {/* 展开的分集与本地状态（不重复渲染两份分集，无外站跳转） */}
                     {isExpanded ? (
-                      <div className="border-t border-[var(--stroke)] bg-black/25 px-3.5 py-3 space-y-2.5">
-                        {item.episodes.length === 0 ? (
-                          <div className="py-3 text-center text-xs text-[var(--text-dim)]">
-                            当前来源暂未列出具体分集
-                          </div>
-                        ) : (
-                          <>
+                      <div
+                        id={panelId}
+                        className="border-t border-[var(--stroke)] bg-black/25 px-3.5 py-3 space-y-3"
+                      >
+                        {inv ? (
+                          <LocalEpisodes library={inv} newNumbers={item.new_numbers} />
+                        ) : null}
+
+                        {visibleSourceEpisodes.length > 0 ? (
+                          <div className={inv ? 'border-t border-[var(--stroke)] pt-2.5 space-y-2' : 'space-y-2'}>
+                            {inv ? (
+                              <div className="text-[11px] font-semibold text-[var(--text-dim)]">
+                                {libraryHasEpisodes
+                                  ? `可留存线索（${visibleSourceEpisodes.length}）`
+                                  : `来源条目（${visibleSourceEpisodes.length}）`}
+                              </div>
+                            ) : null}
+
                             <div className="space-y-2">
-                              {item.episodes.map((ep, epIdx) => {
+                              {visibleSourceEpisodes.map((ep, epIdx) => {
                                 const isKeeping = busyAction?.type === 'keep' && busyAction.id === ep.id;
-                                const safePageUrl = ep.kind === 'page' ? getSafeHttpUrl(ep.page_url) : null;
                                 const showEpTitle = Boolean(ep.title && ep.title !== ep.label);
 
                                 return (
@@ -1276,9 +1392,11 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                                         <span className="px-2 py-0.5 rounded-lg bg-[var(--soft)] text-[var(--ink)] text-[11px] font-mono font-semibold shrink-0">
                                           {ep.label}
                                         </span>
-                                        <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)] shrink-0">
-                                          {KIND_LABELS[ep.kind]}
-                                        </span>
+                                        {ep.kind !== 'page' ? (
+                                          <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)] shrink-0">
+                                            {KIND_LABELS[ep.kind]}
+                                          </span>
+                                        ) : null}
                                         {ep.size_text ? (
                                           <span className="text-[11px] text-[var(--text-faint)] tabular-nums shrink-0">
                                             {ep.size_text}
@@ -1300,43 +1418,29 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                                       ) : null}
                                     </div>
 
-                                    <div className="flex items-center justify-end shrink-0">
-                                      {ep.kind === 'page' ? (
-                                        safePageUrl ? (
-                                          <a
-                                            href={safePageUrl}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            title="在新标签页打开来源页"
-                                            className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.14] border border-[var(--stroke)] text-[11px] font-medium text-white inline-flex items-center gap-1 transition-colors"
-                                          >
-                                            来源页 <ExternalLink className="w-3 h-3 text-[var(--ink)]" />
-                                          </a>
-                                        ) : (
-                                          <span className="text-[11px] text-[var(--text-faint)]">
-                                            暂无可用来源页
+                                    {ep.kind !== 'page' ? (
+                                      <div className="flex items-center justify-end shrink-0">
+                                        {ep.saved ? (
+                                          <span className="min-h-8 px-3 py-1 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[11px] font-semibold text-[var(--ink)] inline-flex items-center gap-1">
+                                            <Check className="w-3.5 h-3.5" /> 已在订阅池
                                           </span>
-                                        )
-                                      ) : ep.saved ? (
-                                        <span className="h-8 px-3 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[11px] font-semibold text-[var(--ink)] inline-flex items-center gap-1">
-                                          <Check className="w-3.5 h-3.5" /> 已在订阅池
-                                        </span>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          disabled={busyAction !== null}
-                                          onClick={() => handleKeepEpisode(ep)}
-                                          className="h-8 px-3 rounded-full cta-gem text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 transition-opacity"
-                                        >
-                                          {isKeeping ? (
-                                            <RefreshCw className="w-3 h-3 animate-spin" />
-                                          ) : (
-                                            <Plus className="w-3.5 h-3.5" />
-                                          )}
-                                          {isKeeping ? '留存中…' : '留在订阅池'}
-                                        </button>
-                                      )}
-                                    </div>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled={busyAction !== null}
+                                            onClick={() => handleKeepEpisode(ep)}
+                                            className="min-h-8 px-3 py-1 rounded-full cta-gem text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 transition-opacity"
+                                          >
+                                            {isKeeping ? (
+                                              <RefreshCw className="w-3 h-3 animate-spin" />
+                                            ) : (
+                                              <Plus className="w-3.5 h-3.5" />
+                                            )}
+                                            {isKeeping ? '留存中…' : '留在订阅池'}
+                                          </button>
+                                        )}
+                                      </div>
+                                    ) : null}
                                   </div>
                                 );
                               })}
@@ -1347,8 +1451,12 @@ const ScopedShortDrama: React.FC<ShortDramaViewProps> = ({ isAdmin = false, brow
                                 仅点选「留在订阅池」的分集才会保留在订阅池里，不会自动下载。
                               </p>
                             ) : null}
-                          </>
-                        )}
+                          </div>
+                        ) : !inv ? (
+                          <div className="py-3 text-center text-xs text-[var(--text-dim)]">
+                            当前来源暂未列出具体分集
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </article>

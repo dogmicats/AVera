@@ -1104,11 +1104,19 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 视觉卡 4：热门短剧（多来源按剧目聚合，自主留池不自动下载） */}
+              {/* 视觉卡 4：热门短剧（追更集数、本地已收与缺集） */}
               <div
                 data-testid="discover-portal-dramas"
+                role="button"
+                tabIndex={0}
                 onClick={() => switchView('dramas')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[var(--card)] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    switchView('dramas');
+                  }
+                }}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)] min-h-[212px] bg-[var(--card)] flex flex-col justify-between gap-4 p-5 cursor-pointer transition-all shadow-xl"
               >
                 <div
                   className="absolute inset-0 opacity-80 pointer-events-none"
@@ -1118,8 +1126,9 @@ export const DiscoverPage: React.FC = () => {
                   }}
                 />
                 <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] text-[11px] font-semibold inline-flex items-center gap-1">
-                    <Flame className="w-3 h-3" /> 多源嗅探 · 独立专区
+                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] text-[11px] font-semibold inline-flex items-center gap-1 min-w-0">
+                    <Flame className="w-3 h-3 shrink-0" />
+                    <span className="truncate">追更提醒 · 本地缺集</span>
                   </span>
                   <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
                     <ArrowUpRight className="w-4 h-4" />
@@ -1129,14 +1138,16 @@ export const DiscoverPage: React.FC = () => {
                 <div className="relative z-10 space-y-2.5">
                   <div>
                     <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 热门短剧
+                      <Clapperboard className="w-4 h-4 text-[var(--ink)] shrink-0" /> 热门短剧
                     </h3>
-                    <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                      {isAdmin ? '打开时由服务器查询成人 AI 短剧目录，点追更后有新集就提醒' : '浏览热门成人 AI 短剧，追更后在个人动态查看新集'}
+                    <p className="text-xs text-[var(--text-dim)] mt-0.5 leading-relaxed">
+                      {isAdmin
+                        ? '看热门短剧更新到几集，展开即查本地已收与缺集，点追更后有新集就提醒'
+                        : '看热门短剧更新到几集，展开即查本地已收与缺集，追更后在个人动态看新集'}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {['公开选集', '黄果榜单', '我的来源'].map((lbl) => (
+                    {['更新集数', '本地缺集', '我的来源'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"

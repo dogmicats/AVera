@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
-import { Bell, Check, ChevronDown, ChevronUp, ExternalLink, RefreshCw, CheckCheck } from 'lucide-react';
+import { Bell, Check, ChevronDown, ChevronUp, RefreshCw, CheckCheck } from 'lucide-react';
+import { DramaPoster, LocalEpisodes, normalizeInventory, type DramaInventory } from './DramaLibrary';
 
 export interface Series {
   key: string;
@@ -15,8 +16,8 @@ export interface Series {
   complete: boolean;
   reference: boolean;
   rank: number;
-  page_url: string;
-  episodes: { number: number; page_url: string }[];
+  page_url?: string;
+  episodes: { number: number; page_url?: string }[];
   following: boolean;
   checking: boolean;
   new_numbers: number[];
@@ -27,6 +28,8 @@ export interface Series {
   disabled?: boolean;
   notice?: string;
   same_title?: string[];
+  poster_url?: string;
+  library?: DramaInventory;
 }
 
 interface Props {
@@ -35,33 +38,31 @@ interface Props {
   busy: boolean;
   pending: boolean;
   canFetch: boolean;
-  repair?: boolean;
   alternatives: Series[];
   active: boolean;
+  sourceDegraded?: boolean;
+  boardWarning?: string;
+  boardBannerVisible?: boolean;
+  cardRef?: (node: HTMLElement | null) => void;
   onExpand: () => void;
   onFollow: () => void;
   onCheck: () => void;
   onSeen: () => void;
+  onSelectAlternative?: (key: string) => void;
 }
 
-function safeUrl(raw: string, source: string, originHint?: string) {
-  // New servers bind every generated URL to the selected site. Keep the old allow-list for older servers.
-  if (originHint !== undefined) {
-    if (!originHint || originHint.length > 261 ||
-        !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/.test(originHint) ||
-        /\.(?:local|lan|home|internal|localhost|onion|arpa)$/.test(originHint) ||
-        !raw?.startsWith(originHint + '/')) return '';
-    const path = raw.slice(originHint.length);
-    return /^\/[a-zA-Z0-9._~/-]{1,420}$/.test(path) && !path.includes('//') &&
-      !path.split('/').some(part => part === '..' || part === '.') ? raw : '';
-  }
-  if (source === 'ai') {
-    return /^https:\/\/www\.ysttv\.com\/duanju\/[1-9]\d*-[\w-]+\/(?:[1-9]\d*\/)?$/.test(raw) ? raw : '';
-  }
-  const origin = source === 'recent' ? 'https://hongguopian.com'
-    : source === 'net' ? 'https://appnetflav.com' : source === 'happ' ? 'https://apphongguo.com' : '';
-  return origin && raw.startsWith(origin) &&
-    /^\/vod\/(?:detail\/id\/[1-9]\d*|play\/id\/[1-9]\d*\/sid\/1\/nid\/[1-9]\d*)\.html$/.test(raw.slice(origin.length)) ? raw : '';
+const LEGACY_EPISODE_LIMIT = 24;
+
+function safeText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+function safeNotice(raw: unknown): string {
+  return safeText(raw)
+    .replace(/https?:\/\/\S+/gi, '外部来源')
+    .replace(/[a-z0-9._%+-]+:[^@\s]+@/gi, '')
+    .trim();
 }
 
 function when(stamp: string) {
@@ -71,73 +72,435 @@ function when(stamp: string) {
   }) : '';
 }
 
-export function SeriesRow({ item, expanded, busy, pending, canFetch, repair, alternatives, active, onExpand, onFollow, onCheck, onSeen }: Props) {
-  const isRef = item.reference;
-  const unreadSet = new Set(isRef ? [] : item.new_numbers);
-  const episodes = isRef ? [] : item.episodes.map((ep) => ({ number: ep.number, url: safeUrl(ep.page_url, item.source, item.site_origin) })).filter((ep) => ep.url);
-  const siteUrl = !isRef ? safeUrl(item.page_url, item.source, item.site_origin) : '';
-  const warn = item.warning;
-  const matches = alternatives.map(other => ({ ...other, url: safeUrl(other.page_url, other.source, other.site_origin) }))
-    .filter(other => other.url && !other.disabled && other.source !== item.source);
+export function SeriesRow({
+  item,
+  expanded,
+  busy,
+  pending,
+  canFetch,
+  alternatives,
+  active,
+  sourceDegraded = false,
+  boardWarning = '',
+  boardBannerVisible = true,
+  cardRef,
+  onExpand,
+  onFollow,
+  onCheck,
+  onSeen,
+  onSelectAlternative,
+}: Props) {
+  const [showAllLegacy, setShowAllLegacy] = useState(false);
+
+  const isRef = Boolean(item.reference);
+  const title = safeText(item.title) || '未命名剧目';
+  const sourceLabel = safeText(item.source_name) || safeText(item.source);
+  const statusText = safeText(item.status) || (item.reported > 0 ? `${item.complete ? '全' : '更新至'} ${item.reported} 集` : '');
+  const unreadList = isRef || !Array.isArray(item.new_numbers)
+    ? []
+    : Array.from(new Set(item.new_numbers.filter((n) => Number.isInteger(n) && n > 0)));
+  const unreadSet = new Set(unreadList);
+
+  const inventory = normalizeInventory(item.library);
+  const hasLocalLibrary = Boolean(inventory);
+  const localCount = inventory ? inventory.episodes.filter((ep) => ep.versions.length > 0).length : 0;
+  const playableCount = inventory
+    ? inventory.episodes.filter((ep) => ep.versions.some((v) => v.online)).length
+    : 0;
+  const canExpand = !isRef || hasLocalLibrary;
+
+  const collapsedLocalText = inventory && !expanded
+    ? inventory.state === 'ready' && localCount > 0
+      ? inventory.summary ||
+        (playableCount > 0
+          ? playableCount < localCount
+            ? `本地已收 ${localCount} 集 · ${playableCount} 集可播`
+            : `本地可播 ${playableCount} 集`
+          : `本地已收 ${localCount} 集（离线）`)
+      : inventory.state === 'ambiguous'
+        ? inventory.summary || '同名待确认'
+        : ''
+    : '';
+  const collapsedMissingText = inventory && !expanded && inventory.state === 'ready' ? inventory.missing : '';
+  const hasCollapsedLocal = Boolean(collapsedLocalText || collapsedMissingText);
+
+  const legacyNumbers = isRef || !Array.isArray(item.episodes)
+    ? []
+    : Array.from(
+        new Set(
+          item.episodes
+            .map((ep) => Number(ep?.number))
+            .filter((n) => Number.isInteger(n) && n > 0),
+        ),
+      );
+  const visibleLegacy = showAllLegacy || legacyNumbers.length <= LEGACY_EPISODE_LIMIT
+    ? legacyNumbers
+    : legacyNumbers.slice(0, LEGACY_EPISODE_LIMIT);
+
+  const warn = safeNotice(item.warning);
+  const notice = safeNotice(item.notice);
+  const normalizedBoardWarn = safeNotice(boardWarning);
+  const sameAsBoardWarning = Boolean(
+    warn &&
+      normalizedBoardWarn &&
+      (warn === normalizedBoardWarn || warn.includes(normalizedBoardWarn) || normalizedBoardWarn.includes(warn)),
+  );
+  const showCollapsedWarn = Boolean(warn) && !sourceDegraded && !sameAsBoardWarning;
+  const showExpandedWarn = Boolean(warn) && (!boardBannerVisible || !sameAsBoardWarning);
+
+  const matches = alternatives.filter((other) => Boolean(other) && other.key !== item.key && other.source !== item.source);
   const writeDisabled = busy || pending;
-  const btn = 'min-h-9 px-3 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
-  const subBtn = 'min-h-9 px-2 rounded-full border text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors';
+  const btn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] whitespace-nowrap inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
+  const subBtn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors';
+
+  const actionButtons = (canExpand || !isRef) ? (
+    <div className={expanded ? 'flex flex-wrap items-center gap-1.5 pt-0.5' : 'flex items-center gap-1.5 mt-auto sm:px-3 sm:pb-3'}>
+      {canExpand && (
+        <button
+          type="button"
+          onClick={onExpand}
+          disabled={busy && !expanded}
+          aria-expanded={expanded}
+          className={`${btn} ${expanded ? '' : 'flex-1 min-w-0'} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/85`}
+        >
+          {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          {expanded ? '收起' : item.disabled ? '查看记录' : '查看分集'}
+        </button>
+      )}
+      {!isRef && (
+        <button
+          type="button"
+          disabled={busy || ((!active || item.disabled) && !item.following)}
+          title={item.following ? '取消追更' : '追更这部剧'}
+          onClick={onFollow}
+          className={`${btn} ${
+            item.following
+              ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+              : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'
+          }`}
+        >
+          {pending && !expanded ? <RefreshCw className="w-3 h-3 animate-spin" /> : item.following ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
+          {item.following ? '取消追更' : '追更'}
+        </button>
+      )}
+    </div>
+  ) : null;
 
   return (
-    <article data-testid="drama-series" aria-busy={pending} className={`rounded-xl border px-3 py-2.5 flex flex-col gap-2 min-w-0 transition-colors ${unreadSet.size > 0 ? 'border-[var(--stroke-hi)] bg-white/[0.05]' : 'border-[var(--stroke)] bg-white/[0.03]'}`}>
-      <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
-        <div className="min-w-[min(100%,180px)] flex-1">
-          <div className="flex flex-wrap items-baseline gap-1.5 min-w-0">
-            {item.rank > 0 && <span className="text-[11px] font-semibold text-[var(--ink)] shrink-0">#{item.rank}</span>}
-            <h3 className="text-sm min-w-0 max-w-full font-semibold text-white leading-snug [overflow-wrap:anywhere]">{item.title}</h3>
+    <article
+      ref={cardRef}
+      data-testid="drama-series"
+      aria-busy={pending}
+      className={`rounded-2xl border min-w-0 scroll-mt-20 scroll-mb-24 transition-colors flex flex-col overflow-hidden ${
+        expanded
+          ? 'col-span-full p-3 sm:p-4 gap-3 border-[var(--stroke-hi)] bg-white/[0.05]'
+          : `p-2.5 sm:p-0 gap-2.5 sm:gap-0 ${
+              unreadSet.size > 0 ? 'border-[var(--stroke-hi)] bg-white/[0.05]' : 'border-[var(--stroke)] bg-white/[0.03]'
+            }`
+      }`}
+    >
+      <div
+        className={
+          expanded
+            ? 'flex items-start gap-3 sm:gap-4 min-w-0'
+            : 'flex items-start gap-3 sm:flex-col sm:gap-0 min-w-0 flex-1'
+        }
+      >
+        <button
+          type="button"
+          className={
+            expanded
+              ? 'relative shrink-0 rounded-xl text-left disabled:cursor-default enabled:cursor-pointer'
+              : 'relative shrink-0 rounded-xl sm:w-full sm:rounded-none text-left disabled:cursor-default enabled:cursor-pointer'
+          }
+          onClick={onExpand}
+          aria-label={`${expanded ? '收起' : '展开'}《${title}》分集`}
+          aria-expanded={expanded}
+          disabled={!canExpand || (busy && !expanded)}
+        >
+          <DramaPoster
+            url={item.poster_url}
+            title={title}
+            size={expanded ? 'sm' : 'md'}
+            className={
+              expanded
+                ? 'w-[76px] sm:w-[96px] aspect-[3/4] rounded-xl'
+                : 'w-[76px] sm:w-full aspect-[3/4] rounded-xl sm:rounded-none sm:border-x-0 sm:border-t-0'
+            }
+          />
+          {!expanded && item.rank > 0 && (
+            <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/15 text-[11px] font-semibold text-[var(--ink)] tabular-nums absolute top-2 left-2 z-[2] pointer-events-none">
+              #{item.rank}
+            </span>
+          )}
+          {!expanded && unreadSet.size > 0 && (
+            <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-black/75 backdrop-blur-sm border border-[var(--stroke-hi)] text-[10px] font-semibold text-[var(--ink)] tabular-nums absolute top-2 right-2 z-[2] pointer-events-none">
+              新 +{unreadSet.size}
+            </span>
+          )}
+        </button>
+
+        <div
+          className={
+            expanded
+              ? 'min-w-0 flex-1 flex flex-col gap-2'
+              : 'min-w-0 flex-1 sm:w-full sm:px-3 sm:pt-3 sm:pb-2.5 flex flex-col gap-1.5'
+          }
+        >
+          <div className="flex items-baseline gap-1.5 min-w-0">
+            {item.rank > 0 && (
+              <span
+                className={`text-[11px] font-semibold text-[var(--ink)] shrink-0 tabular-nums ${
+                  expanded ? '' : 'sm:hidden'
+                }`}
+              >
+                #{item.rank}
+              </span>
+            )}
+            <h3
+              className={`min-w-0 max-w-full font-semibold text-white leading-snug [overflow-wrap:anywhere] ${
+                expanded ? 'text-sm sm:text-base' : 'text-[13.5px] sm:text-sm line-clamp-2'
+              }`}
+            >
+              {canExpand ? (
+                <button
+                  type="button"
+                  className="text-left cursor-pointer hover:text-[var(--ink)] transition-colors [overflow-wrap:anywhere]"
+                  onClick={onExpand}
+                  aria-expanded={expanded}
+                  disabled={busy && !expanded}
+                >
+                  {title}
+                </button>
+              ) : (
+                title
+              )}
+            </h3>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)] min-w-0">
-            <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-[var(--stroke)] max-w-[130px] truncate">{item.source_name || item.source}</span>
-            {isRef && <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-white/75">仅榜单参考</span>}
-            {item.status && <span className="break-words">{item.status}</span>}
-            {expanded && unreadSet.size > 0 && <span className="px-1.5 py-0.5 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[var(--ink)] font-semibold shrink-0">新到 {unreadSet.size} 集</span>}
+
+          {/* 来源与更新进度（简练纯排版，不堆小胶囊） */}
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
+            <span className="max-w-[140px] truncate">{sourceLabel}</span>
+            {statusText && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[var(--text-dim)] truncate max-w-full">{statusText}</span>
+              </>
+            )}
+            {isRef && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-white/75 shrink-0">仅榜单参考</span>
+              </>
+            )}
+            {item.disabled && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="shrink-0">已停用</span>
+              </>
+            )}
           </div>
+
+          {/* 收起态本地收录/离线状态（仅在有本地记录或同名待确认时展示，区分已收与可播） */}
+          {hasCollapsedLocal && (
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] min-w-0 leading-snug">
+              {collapsedLocalText && (
+                <span
+                  className={`max-w-full break-words ${
+                    inventory?.state === 'ambiguous'
+                      ? 'text-[var(--gold)]'
+                      : playableCount > 0
+                        ? 'text-white/95 font-medium'
+                        : 'text-[var(--text-dim)]'
+                  }`}
+                >
+                  {collapsedLocalText}
+                </span>
+              )}
+              {collapsedMissingText && (
+                <span className="text-[var(--gold)] max-w-full break-words">
+                  {collapsedLocalText ? '· ' : ''}
+                  {collapsedMissingText}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 个人新集提醒 */}
+          {unreadSet.size > 0 && (
+            expanded ? (
+              <span className="self-start px-2 py-0.5 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[11px] text-[var(--ink)] font-semibold">
+                提醒 · 新到 {unreadSet.size} 集
+              </span>
+            ) : (
+              <p className="text-[11px] text-[var(--ink)] leading-snug truncate">
+                新到第 {unreadList.slice(0, 4).join('、')} 集{unreadList.length > 4 ? ' 等' : ''}
+              </p>
+            )
+          )}
+
+          {!expanded && showCollapsedWarn && (
+            <p className="text-[11px] text-[var(--gold)] leading-snug line-clamp-2 break-words">{warn}</p>
+          )}
+          {!expanded && notice && !pending && !warn && (
+            <p role="status" className="text-[11px] text-[var(--ink)] leading-snug line-clamp-2 break-words">{notice}</p>
+          )}
+
+          {expanded && actionButtons}
         </div>
-        {!isRef && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button type="button" onClick={onExpand} disabled={busy && !expanded} aria-expanded={expanded} className={`${btn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/85`}>
-              {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              {expanded ? '收起' : item.disabled ? '查看记录' : '查看分集'}
-            </button>
-            <button type="button" disabled={busy || ((!active || item.disabled) && !item.following)} title={item.following ? '取消追更' : '追更这部剧'} onClick={onFollow} className={`${btn} ${item.following ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'}`}>
-              {pending && !expanded ? <RefreshCw className="w-3 h-3 animate-spin" /> : item.following ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
-              {item.following ? '取消追更' : '追更'}
-            </button>
-          </div>
-        )}
       </div>
-      {unreadSet.size > 0 && !expanded && <p className="text-xs text-[var(--ink)]">
-        新到第 {item.new_numbers.slice(0, 8).join('、')} 集{unreadSet.size > 8 ? ' 等' : ''}
-      </p>}
-      {warn && <p className="text-[11px] text-[var(--gold)] leading-snug break-words">{warn}</p>}
-      {item.notice && !pending && !warn && <p role="status" className="text-xs text-[var(--ink)]">{item.notice}</p>}
-      {!isRef && expanded && (
-        <div className="pt-2 border-t border-[var(--stroke)] flex flex-col gap-2 min-w-0">
+
+      {!expanded && actionButtons}
+
+      {expanded && showExpandedWarn && <p className="text-[11px] text-[var(--gold)] leading-snug break-words">{warn}</p>}
+      {expanded && notice && !pending && !warn && <p role="status" className="text-xs text-[var(--ink)] break-words">{notice}</p>}
+
+      {canExpand && expanded && (
+        <div className="pt-2.5 border-t border-[var(--stroke)] flex flex-col gap-2.5 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--text-dim)]">
-            <span className="truncate">{item.checked_at ? `上次核对 ${when(item.checked_at)}` : '分集在原站打开'}</span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {unreadSet.size > 0 && <button type="button" disabled={writeDisabled} onClick={onSeen} className={`${subBtn} border-[var(--stroke-hi)] bg-[var(--soft)] text-[var(--ink)]`}><CheckCheck className="w-3 h-3" />标记这次已读</button>}
-              {canFetch && !item.disabled && <button type="button" disabled={writeDisabled} onClick={onCheck} className={`${subBtn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/80`}><RefreshCw className={`w-3 h-3 ${pending ? 'animate-spin' : ''}`} />{pending ? '核对中' : repair ? '重新找链接' : '重新核对'}</button>}
-              {siteUrl && <a href={siteUrl} target="_blank" rel="noopener noreferrer" className={`${subBtn} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.12] text-white/75`}>原站<ExternalLink className="w-3 h-3" /></a>}
-            </div>
+            <span className="min-w-0 break-words">
+              {item.checked_at
+                ? `上次核对 ${when(item.checked_at)}`
+                : isRef
+                  ? '榜单参考'
+                  : item.disabled
+                    ? '来源已停用'
+                    : '等待核对更新'}
+            </span>
+            {!isRef && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {unreadSet.size > 0 && (
+                  <button
+                    type="button"
+                    disabled={writeDisabled}
+                    onClick={onSeen}
+                    title="仅清除本次新集提醒，不影响观看记录"
+                    className={`${subBtn} border-[var(--stroke-hi)] bg-[var(--soft)] text-[var(--ink)]`}
+                  >
+                    <CheckCheck className="w-3 h-3" />标记这次已读
+                  </button>
+                )}
+                {canFetch && !item.disabled && (
+                  <button
+                    type="button"
+                    disabled={writeDisabled}
+                    onClick={onCheck}
+                    className={`${subBtn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/80`}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${pending ? 'animate-spin' : ''}`} />
+                    {pending ? '核对中' : '重新核对分集'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
-          {item.disabled ? <p className="text-xs text-[var(--text-dim)]">{item.episodes.length
-            ? `上次列出 ${item.episodes.length} 集，已停用旧链接。` : '没有可用的旧链接。'}</p> : episodes.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {episodes.map((ep) => <a key={`${ep.number}-${ep.url}`} href={ep.url} target="_blank" rel="noopener noreferrer" className={`min-h-9 px-3 rounded-lg border text-xs inline-flex items-center gap-1 transition-colors ${unreadSet.has(ep.number) ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.04] hover:bg-white/[0.12] border-[var(--stroke)] text-white/85'}`}>第{ep.number}集{unreadSet.has(ep.number) && <span className="text-[10px]">新</span>}</a>)}
+
+          {item.disabled && (
+            <p className="text-[11px] text-[var(--text-dim)] leading-snug">
+              该来源已停用，已有记录与本地剧集仍可查看。
+            </p>
+          )}
+
+          {inventory ? (
+            <>
+              <LocalEpisodes library={inventory} newNumbers={unreadList} />
+              {inventory.episodes.length === 0 && !inventory.note && !isRef && (
+                <p className="text-xs text-[var(--text-dim)]">
+                  {pending
+                    ? '正在核对最新分集…'
+                    : !active
+                      ? '已暂停站外核对'
+                      : !canFetch
+                        ? (item.following ? '服务器将定时核对你追的剧。' : '追更后由服务器定时核对。')
+                        : '暂未列出具体分集'}
+                </p>
+              )}
+            </>
+          ) : visibleLegacy.length > 0 ? (
+            <div className="flex flex-col gap-2 min-w-0">
+              <div
+                className={`flex flex-wrap gap-1.5 min-w-0 ${
+                  visibleLegacy.length > 16 ? 'max-h-56 sm:max-h-72 overflow-y-auto overscroll-contain pr-1' : ''
+                }`}
+              >
+                {visibleLegacy.map((num) => (
+                  <span
+                    key={num}
+                    className={`min-h-8 sm:min-h-9 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg border text-[11px] sm:text-xs inline-flex items-center gap-1 ${
+                      unreadSet.has(num)
+                        ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+                        : 'bg-white/[0.03] border-[var(--stroke)] text-white/80'
+                    }`}
+                  >
+                    第{num}集
+                    {unreadSet.has(num) && <span className="text-[10px]">新</span>}
+                  </span>
+                ))}
+              </div>
+              {legacyNumbers.length > LEGACY_EPISODE_LIMIT && (
+                <div className="flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllLegacy((prev) => !prev)}
+                    className="min-h-8 px-3 py-1 rounded-full border border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.10] text-[11px] text-white/80 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    {showAllLegacy ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" />
+                        <span>收起部分分集</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5" />
+                        <span>展开其余 {legacyNumbers.length - visibleLegacy.length} 集（共 {legacyNumbers.length} 集）</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
-          ) : <p className="text-xs text-[var(--text-dim)]">{pending ? '正在核对最新分集…' : !active ? '已暂停站外核对' : !canFetch ? (item.following ? '服务器将定时核对你追的剧。' : '追更后由服务器定时核对，也可以到原站选集。') : '暂无可直达的公开分集'}</p>}
-          {matches.length > 0 && <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
-            <span>其他来源有同名剧，请核对版本</span>
-            {matches.map(other => <a key={other.key} href={other.url} target="_blank" rel="noopener noreferrer"
-              className={`${subBtn} border-[var(--stroke)] text-white/80 hover:bg-white/[0.12]`}>
-              {other.source_name}<ExternalLink className="w-3 h-3" /></a>)}
-          </div>}
+          ) : (
+            <p className="text-xs text-[var(--text-dim)]">
+              {pending
+                ? '正在核对最新分集…'
+                : item.disabled
+                  ? '没有已保存的分集记录。'
+                  : !active
+                    ? '已暂停站外核对'
+                    : !canFetch
+                      ? (item.following ? '服务器将定时核对你追的剧。' : '追更后由服务器定时核对。')
+                      : '暂未列出具体分集'}
+            </p>
+          )}
+
+          {matches.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--stroke)] text-[11px] text-[var(--text-dim)]">
+              <span>其他来源有同名剧，请核对版本</span>
+              {matches.map((other) => {
+                const otherSource = safeText(other.source_name) || safeText(other.source);
+                const otherStatus = safeText(other.status);
+                return onSelectAlternative ? (
+                  <button
+                    key={other.key}
+                    type="button"
+                    onClick={() => onSelectAlternative(other.key)}
+                    className={`${subBtn} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.12] text-white/85`}
+                  >
+                    <span>查看 {otherSource}</span>
+                    {otherStatus && <span className="text-[var(--text-dim)]">· {otherStatus}</span>}
+                  </button>
+                ) : (
+                  <span
+                    key={other.key}
+                    className="px-2 py-0.5 rounded-full border border-[var(--stroke)] bg-white/[0.04] text-white/75"
+                  >
+                    {otherSource}
+                    {otherStatus ? ` · ${otherStatus}` : ''}
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </article>
@@ -147,13 +510,24 @@ export function SeriesRow({ item, expanded, busy, pending, canFetch, repair, alt
 interface Directory {
   items: Series[];
   supports_site_rules?: boolean;
-  boards: { reference?: boolean; source: string; name: string; checked_at: string; checking: boolean; warning: string; count: number;
-    retry?: '' | 'board' | 'more'; issue?: string; notice?: string }[];
+  boards: {
+    reference?: boolean;
+    source: string;
+    name: string;
+    checked_at: string;
+    checking: boolean;
+    warning: string;
+    count: number;
+    retry?: '' | 'board' | 'more';
+    issue?: string;
+    notice?: string;
+  }[];
   supports_repair?: boolean;
   active: boolean | null;
   more: boolean;
   pending: number;
   checking: boolean;
+  covers_pending?: boolean;
   can_fetch: boolean;
   unread: number;
   message: string;
@@ -187,12 +561,17 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const inflight = useRef<AbortController | null>(null);
   const writing = useRef(false);
   const initial = useRef(true);
+  const epochRef = useRef(0);
+  const prevScopeRef = useRef(scope);
+  const cardNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const scrollIntentRef = useRef<{ key: string; mode: 'expand' | 'collapse' } | null>(null);
 
   const request = useCallback(async (path = '', body: object = {}) => {
     if (writing.current) return;
     inflight.current?.abort();
     const ac = new AbortController();
     inflight.current = ac;
+    const reqEpoch = epochRef.current;
     writing.current = !!path;
     if (path) {
       setBusy(true);
@@ -205,17 +584,21 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
         ...(path ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
         signal: ac.signal,
       });
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || reqEpoch !== epochRef.current) return;
       if (!Array.isArray(raw?.boards) || !Array.isArray(raw?.items)) throw new Error();
       setData(raw);
-      if (path) setMessage(raw.message);
+      if (path) setMessage(safeNotice(raw.message));
       void qc.invalidateQueries({ queryKey: ['discovery-updates', scope], refetchType: 'none' });
     } catch (e) {
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || reqEpoch !== epochRef.current) return;
       const status = (e as { status?: number })?.status;
-      if (status === 401 || status === 403) setData(undefined);
+      if (status === 401 || status === 403) {
+        setData(undefined);
+        setExpanded('');
+        setMessage('');
+      }
       setError(status === 409 && e instanceof Error && /^[\u4e00-\u9fff][^<>\n]{1,130}$/.test(e.message)
-        ? e.message : status === 401 ? '登录已失效，请重新登录。' : status === 403
+        ? safeNotice(e.message) : status === 401 ? '登录已失效，请重新登录。' : status === 403
           ? '当前账号无法执行此操作，请重新读取。' : '短剧目录暂时没有响应。可重试或先看「我的来源」。');
     } finally {
       if (inflight.current === ac) {
@@ -227,14 +610,32 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   }, [scope, qc]);
 
   useEffect(() => {
+    epochRef.current += 1;
+    inflight.current?.abort();
+    inflight.current = null;
+    writing.current = false;
+    setBusy(false);
+    if (prevScopeRef.current !== scope) {
+      prevScopeRef.current = scope;
+      initial.current = true;
+      setData(undefined);
+      setExpanded('');
+      setTerm('');
+      setError('');
+      setMessage('');
+      setSettings(false);
+      setRepairSite('');
+      setExplained('');
+    }
     // A direct link, restored page or ordinary login must not activate a server-wide setting.
     void request(admin && browse ? '/visit' : '');
     return () => {
+      epochRef.current += 1;
       inflight.current?.abort();
       inflight.current = null;
       writing.current = false;
     };
-  }, [request, admin, browse]);
+  }, [request, scope, admin, browse]);
 
   useEffect(() => {
     if (!data || busy || error || tab === 'own') return;
@@ -247,8 +648,8 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     }
     // Only read the local server while a worker is busy or a member waits for a first check.
     const waiting = data.active && data.pending > 0;
-    if (!data.checking && !waiting) return;
-    const id = window.setTimeout(() => void request(), data.checking ? 1200 : 10000);
+    if (!data.checking && !data.covers_pending && !waiting) return;
+    const id = window.setTimeout(() => void request(), data.checking ? 1200 : data.covers_pending ? 3000 : 10000);
     return () => window.clearTimeout(id);
   }, [request, data, busy, error, tab, admin, browse]);
 
@@ -257,6 +658,36 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     const id = window.setTimeout(() => setMessage(''), 5500);
     return () => window.clearTimeout(id);
   }, [message]);
+
+  useEffect(() => {
+    const intent = scrollIntentRef.current;
+    if (!intent) return;
+    scrollIntentRef.current = null;
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = cardNodesRef.current.get(intent.key);
+      if (!el || typeof el.getBoundingClientRect !== 'function' || typeof window.scrollTo !== 'function') return;
+      const rect = el.getBoundingClientRect();
+      const topSafe = 72;
+      const bottomSafe = window.innerWidth < 640 ? 96 : 40;
+      const usableBottom = window.innerHeight - bottomSafe;
+      if (intent.mode === 'expand') {
+        if (rect.top < topSafe || rect.top > usableBottom - 100) {
+          window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - topSafe), behavior: 'smooth' });
+        } else if (rect.bottom > usableBottom) {
+          const available = Math.max(160, usableBottom - topSafe);
+          const nextTop =
+            rect.height <= available
+              ? window.scrollY + (rect.bottom - usableBottom)
+              : window.scrollY + rect.top - topSafe;
+          window.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+        }
+      } else if (rect.top < topSafe || rect.bottom > usableBottom) {
+        window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - 96), behavior: 'smooth' });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [expanded, tab]);
 
   function show(next: Tab) {
     const updated = new URLSearchParams(params);
@@ -275,18 +706,50 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const follows = data?.items.filter(it => it.following).length ?? 0;
   const list = data?.items.filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
   const q = term.trim().toLocaleLowerCase();
-  const visible = q ? list.filter(it => (it.title + ' ' + it.source_name).toLocaleLowerCase().includes(q)) : list;
+  const visible = q ? list.filter(it => (safeText(it.title) + ' ' + safeText(it.source_name)).toLocaleLowerCase().includes(q)) : list;
   const boards = data?.boards.filter(it => (it.reference ?? ['charts', 'calendar'].includes(it.source)) === (tab === 'charts')) || [];
+  const degradedSources = new Set(
+    boards
+      .filter(b => Boolean(safeNotice(b.warning) || safeNotice(b.issue)))
+      .map(b => b.source),
+  );
+  const boardWarningBySource = new Map(
+    boards.map(b => [b.source, safeNotice(b.warning) || safeNotice(b.issue)]),
+  );
   const byKey = new Map(data?.items.map(it => [it.key, it]));
   const checking = boards.some(b => b.checking);
   const details = tab === 'charts' || (tab === 'list' && (settings || (enabled && !list.length && !checking)));
-  const action = 'min-h-9 rounded-full px-3 border border-[var(--stroke)] hover:bg-white/[0.07] disabled:opacity-60 cursor-pointer';
+  const action = 'min-h-9 py-1.5 rounded-full px-3 border border-[var(--stroke)] hover:bg-white/[0.07] disabled:opacity-60 cursor-pointer';
+
+  function selectAlternative(targetKey: string) {
+    const target = byKey.get(targetKey);
+    if (!target) return;
+    const nextTab: Tab = target.reference
+      ? 'charts'
+      : tab === 'following' && target.following
+        ? 'following'
+        : 'list';
+    if (nextTab !== tab) {
+      const updated = new URLSearchParams(params);
+      updated.set('series', nextTab);
+      setParams(updated, { replace: true });
+    }
+    if (q && !(safeText(target.title) + ' ' + safeText(target.source_name)).toLocaleLowerCase().includes(q)) {
+      setTerm('');
+    }
+    scrollIntentRef.current = { key: target.key, mode: 'expand' };
+    setExpanded(target.key);
+    if (!target.reference && manage && enabled && !target.disabled && !target.checking) {
+      void request('/episodes', { key: target.key });
+    }
+  }
+
   return (
-    <section data-testid="drama-catalog" className="min-w-0 space-y-4 text-xs">
+    <section data-testid="drama-catalog" className="min-w-0 space-y-4 pb-24 sm:pb-6 text-xs">
       <nav className="flex flex-wrap gap-2" aria-label="短剧来源">
         {(Object.keys(tabs) as Tab[]).map(t => (
           <button key={t} type="button" aria-pressed={tab === t} onClick={() => show(t)}
-            className={`${action} ${tab === t ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            className={`${action} ${tab === t ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold' : 'text-[var(--text-dim)]'}`}>
             {tabs[t]}
             {t === 'own' && own > 0 && ` · ${own}`}
             {t === 'following' && follows > 0 && (data?.unread ? ` · ${data.unread} 部有新集` : ` · ${follows}`)}
@@ -301,14 +764,14 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
               {tab === 'charts' ? '黄果更新表与推荐榜' : tab === 'following' ? '我追的短剧' : '成人 AI 短剧'}
             </h2>
             {list.length > 0 && <input type="search" aria-label="筛选当前短剧" value={term} onChange={e => setTerm(e.target.value)}
-              placeholder="找剧名、来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-24 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />}
+              placeholder="找剧名、来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-28 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />}
             {manage && enabled && <button type="button" className={action} disabled={busy || checking}
               onClick={() => void request('/refresh')}>查新</button>}
             {manage && <button type="button" className={action} aria-expanded={settings} onClick={() => { setRepairSite(''); setSettings(!settings); }}>站外设置</button>}
           </div>
-          {(settings || !enabled) && <div className="space-y-2 rounded-xl border border-[var(--stroke)] p-3 text-[var(--text-secondary)]">
-            <p>{data.active === null ? '还没有查询站外目录。' : !enabled ? '站外更新已暂停，已有记录仍可查看。' : ''}
-              {manage ? '由服务器访问公开目录和选集页。只有追更的剧会定时核对，约每 4 小时一次。此开关影响全服，个人追更各自可见。' :
+          {(settings || !enabled) && <div className="space-y-2 rounded-xl border border-[var(--stroke)] p-3 text-[var(--text-dim)]">
+            <p>{data.active === null ? '还没有查询站外目录。' : !enabled ? '站外更新已暂停，已有记录与本地剧集仍可查看。' : ''}
+              {manage ? '由服务器采集公开目录与更新进度。只有追更的剧会定时核对，约每 4 小时一次。此开关影响全服，个人追更各自可见。' :
                 '请管理员开启站外更新。'}</p>
             {manage && <button type="button" className={action} disabled={busy} onClick={() => {
               setSettings(false);
@@ -316,36 +779,40 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
             }}>{enabled ? '暂停全服站外更新' : data.active === null ? '查看站外新剧' : '恢复全服站外更新'}</button>}
           </div>}
           <div className="space-y-1.5 text-[var(--text-dim)] leading-relaxed">
-            <p>{tab === 'charts' ? '黄果仅列推荐及更新进度，没有可核对的逐集入口。榜单排名不代表实时播放量。'
-              : tab === 'following' ? '新集优先。补上的缺集也会提醒，标记已读不影响观看记录。'
-              : '追更之后，新集会出现在个人动态。分集在原站打开。'}</p>
+            <p>{tab === 'charts' ? '黄果仅列推荐及更新进度，没有可核对的逐集目录；本地已有剧集可直接展开播放。'
+              : tab === 'following' ? '新集提醒优先展示。补上的缺集也会提醒，标记已读仅清提醒，不影响观看记录。'
+              : '追更后有新集会出现在个人动态。展开可查看更新进度并播放本地已有剧集。'}</p>
             {tab === 'list' && !details && list.length > 0 && <p>
               {boards.filter(b => b.count > 0).length} 个来源 · {boards.reduce((n, b) => n + b.count, 0)} 条
               {checking ? ' · 正在查新…' : ''}
             </p>}
             {details && <div className="flex flex-wrap gap-x-4 gap-y-1">
-              {boards.map(b => <span key={b.source}>{b.name} · {b.count} 条 {b.checking ? ' · 查询中…' : b.checked_at && ` · ${when(b.checked_at)}`}</span>)}
+              {boards.map(b => <span key={b.source}>{safeText(b.name)} · {b.count} 条 {b.checking ? ' · 查询中…' : b.checked_at && ` · ${when(b.checked_at)}`}</span>)}
             </div>}
             {(tab !== 'following' || settings) && boards.map(b => {
-              if (!b.warning && !b.notice) return null;
+              const bWarning = safeNotice(b.warning);
+              const bNotice = safeNotice(b.notice);
+              const bIssue = safeNotice(b.issue);
+              const bName = safeText(b.name);
+              if (!bWarning && !bNotice) return null;
               const open = explained === b.source;
               return <div key={b.source} data-testid="drama-source-status">
-                <div className="flex items-center gap-2">
-                  {b.issue && !b.checking ? <button type="button" aria-expanded={open}
-                    className="inline-flex items-center gap-1.5 min-h-9 text-left text-[var(--text-secondary)] cursor-pointer hover:text-white"
+                <div className="flex flex-wrap items-center gap-2">
+                  {bIssue && !b.checking ? <button type="button" aria-expanded={open}
+                    className="inline-flex items-center gap-1.5 min-h-9 text-left text-[var(--text-dim)] cursor-pointer hover:text-white"
                     onClick={() => setExplained(open ? '' : b.source)}>
                     <span className="size-1.5 shrink-0 rounded-full bg-[var(--gold)]" />
-                    <span>{b.name} · {b.issue}</span>
+                    <span>{bName} · {bIssue}</span>
                     {open ? <ChevronUp className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0" />}
-                  </button> : <span role="status">{b.name} · {b.checking ? '正在核对…' : b.warning || b.notice}</span>}
+                  </button> : <span role="status">{bName} · {b.checking ? '正在核对…' : bWarning || bNotice}</span>}
                   {b.retry && enabled && manage && <button type="button" disabled={busy || b.checking}
-                    className={`${action} shrink-0 text-white/90`} aria-label={`重试${b.name}${b.retry === 'more' ? '的较早一页' : ''}`}
+                    className={`${action} shrink-0 text-white/90`} aria-label={`重试${bName}${b.retry === 'more' ? '的较早一页' : ''}`}
                     onClick={() => void request('/retry', { source: b.source })}>
                     {b.retry === 'more' ? '重试这一页' : '重试此来源'}
                   </button>}
                 </div>
-                {b.issue && open && !b.checking && <div className="pl-3 pb-1 flex flex-wrap items-center gap-2">
-                  <span>{b.warning}</span>
+                {bIssue && open && !b.checking && <div className="pl-3 pb-1 flex flex-wrap items-center gap-2">
+                  <span className="break-words">{bWarning}</span>
                   {manage && data.supports_site_rules && <button type="button" className={action}
                     aria-expanded={repairSite === b.source} onClick={() => setRepairSite(repairSite === b.source ? '' : b.source)}>
                     {repairSite === b.source ? '收起修复' : '修复站点'}
@@ -357,21 +824,30 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
             <div role="status" aria-live="polite" className="text-[var(--ink)]">{message}</div>
           </div>
           {manage && data.supports_site_rules && (settings || repairSite) &&
-            <SiteRulesPanel compact focus={repairSite && 'drama.' + repairSite} onChanged={() => void request()}/>}
-          {visible.length > 0 ? <div className="grid items-start gap-2.5 lg:grid-cols-2">
+            <SiteRulesPanel compact focus={repairSite && 'drama.' + repairSite} onChanged={() => void request()} />}
+          {visible.length > 0 ? <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 grid-flow-dense items-stretch gap-3">
             {visible.map(it => <SeriesRow key={it.key} item={it} expanded={expanded === it.key} busy={busy}
-              pending={it.checking} canFetch={!!manage && enabled} active={enabled} repair={data.supports_repair}
-              alternatives={expanded === it.key ? (it.same_title ?? []).map(k => byKey.get(k)).filter((x): x is Series => !!x) : []}
+              pending={it.checking} canFetch={!!manage && enabled} active={enabled}
+              sourceDegraded={degradedSources.has(it.source)}
+              boardWarning={boardWarningBySource.get(it.source) || ''}
+              boardBannerVisible={tab !== 'following' || settings}
+              cardRef={(node) => {
+                if (node) cardNodesRef.current.set(it.key, node);
+                else cardNodesRef.current.delete(it.key);
+              }}
+              alternatives={expanded === it.key && Array.isArray(it.same_title) ? it.same_title.map(k => byKey.get(k)).filter((x): x is Series => !!x) : []}
               onExpand={() => {
                 const opening = expanded !== it.key;
+                scrollIntentRef.current = { key: it.key, mode: opening ? 'expand' : 'collapse' };
                 setExpanded(opening ? it.key : '');
-                if (opening && manage && enabled && !it.disabled && !it.checking) void request('/episodes', { key: it.key });
+                if (opening && !it.reference && manage && enabled && !it.disabled && !it.checking) void request('/episodes', { key: it.key });
               }}
               onFollow={() => void request('/follow', { key: it.key, enabled: !it.following })}
               onCheck={() => void (data.supports_repair ? request('/repair', { key: it.key }) : request('/episodes', { key: it.key, refresh: true }))}
               onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
+              onSelectAlternative={selectAlternative}
             />)}
-          </div> : <div className="py-8 text-center text-sm text-[var(--text-secondary)]">
+          </div> : <div className="py-8 text-center text-sm text-[var(--text-dim)]">
             {q ? '当前列表没有匹配的短剧' : tab === 'following' ? <>还没追剧。<button type="button" className={action} onClick={() => show('list')}>去挑一部</button></>
               : data.checking ? '正在读取公开目录，找到的剧会陆续出现…' : enabled ? '暂时没有可显示的剧目，稍后可再查。' : null}
           </div>}

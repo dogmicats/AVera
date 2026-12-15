@@ -1,4 +1,4 @@
-"""Public series metadata. Never execute page scripts, infer a player URL or fetch media."""
+"""Public series metadata. Never execute scripts, infer a player URL or request video."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,7 @@ import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from html.parser import HTMLParser
 
 from server.ai.vision import public_fetch
@@ -117,11 +117,14 @@ class _Listing(HTMLParser):
         self.count = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in _VOID:
+        if tag in _VOID and tag != "img":
             return
         self.count += 1
         if self.count > 14000 or len(self.stack) >= 60:
             raise Unavailable("来源页面过大，稍后再试。")
+        if tag == "img":
+            self.stack[-1].children.append(_Node(tag, ((k, v or "") for k, v in attrs if k in ("data-src", "src"))))
+            return
         node = _Node(tag, ((k, v or "") for k, v in attrs if k in ("href", "title", "class")))
         if tag not in _SKIP:
             self.stack[-1].children.append(node)
@@ -188,6 +191,25 @@ def _select(element, rule, field):
     return element.first(*_node(secondary)) if found is None and secondary else found
 
 
+def _cover(board, card):
+    # Only images in this exact card are candidates. An expiring query stays in memory.
+    allowed = (board.origin, *board.rule.get("cover_origins", ()))
+    for image in card.find("img"):
+        for attr in ("data-src", "src"):
+            raw = image.attrs.get(attr, "").strip()
+            if not raw or len(raw) > 2048 or re.search(r"[\\\s\x00-\x1f\x7f]", raw):
+                continue
+            try:
+                url = urlsplit(urljoin(board.origin + board.path, raw))
+            except ValueError:
+                continue
+            if (url.scheme == "https" and "https://" + url.netloc in allowed
+                    and not url.fragment and re.search(r"\.(?:jpe?g|png|webp)$", url.path, re.I)
+                    and not re.search(r"(?:^|/)(?:logo|icon|placeholder|loading|default|no[-_]?image)\.", url.path, re.I)):
+                return url.geturl()
+    return ""
+
+
 def _cards(doc, source):
     board = boards()[source]
     r = board.rule
@@ -207,10 +229,10 @@ def _cards(doc, source):
             if layout == "charts":
                 rank = el.label(*_node(r["rank"]))
                 if re.fullmatch(r"\d{1,3}", rank):
-                    yield title.text(), "", progress, int(rank)
+                    yield title.text(), "", progress, int(rank), el
                 continue
             if layout == "calendar":
-                yield title.text(), "", progress, 0
+                yield title.text(), "", progress, 0, el
                 continue
             meta = el.first(*_node(r["category"]))
             if not meta:
@@ -231,14 +253,15 @@ def _cards(doc, source):
                 continue
             anchor = title.first(*_node(r["anchor"])) if "anchor" in r else el
             if anchor:
-                yield (anchor.text() if "anchor" in r else title.text()), _href(board, anchor), progress, 0
+                yield (anchor.text() if "anchor" in r else title.text()), _href(board, anchor), progress, 0, el
 
 
 class DirectoryPage(list):
     """Only a verified next-page link may extend the fixed public directory."""
-    def __init__(self, records, next_page):
+    def __init__(self, records, next_page, covers=None):
         super().__init__(records)
         self.next_page = next_page
+        self.covers = covers or {}  # list serialization deliberately excludes temporary URLs
 
 
 def _older_path(source, page):
@@ -252,7 +275,8 @@ def parse_board(source, data, *, page=1):
     board = boards()[source]
     items = {}
     doc = _page(data)
-    for name, path, progress, rank in _cards(doc, source):
+    covers = {}
+    for name, path, progress, rank, card in _cards(doc, source):
         title = _name(name)
         if not title or len(title) > 96 or _UNSUITABLE.search(title):
             continue
@@ -269,6 +293,8 @@ def parse_board(source, data, *, page=1):
             continue
         items.setdefault(key, dict(key=key, source=source, title=title, path=path, reported=count,
                                    rank=rank, complete=bool(re.search(r"已完结|全\s*\d+\s*集|全集", progress))))
+        if key not in covers and (image := _cover(board, card)):
+            covers[key] = image
         if len(items) == MAX_PER_BOARD:
             break
     if not items:
@@ -278,7 +304,7 @@ def parse_board(source, data, *, page=1):
         expected = _older_path(source, page + 1)
         if any(_href(board, el) == expected and "下一页" in el.text() for el in doc.find("a")):
             next_page = page + 1
-    return DirectoryPage((remember(item) for item in items.values()), next_page)
+    return DirectoryPage((remember(item) for item in items.values()), next_page, covers)
 
 
 def fetch_older(router, source, page):
@@ -371,7 +397,7 @@ def parse_episodes(series, data):
         raise Unavailable("这个来源只提供榜单。")
     doc = _page(data)
     if _name(doc.label("h1")).casefold() != _name(series["title"]).casefold():
-        raise Unavailable("剧目名称有变化，暂不合并，请到来源页核对。")
+        raise Unavailable("剧目名称有变化，已保留上次记录。稍后可重新核对。")
     grid = _select(doc, board.rule, "grid")
     numbered = {}
     paths = set()
@@ -391,7 +417,7 @@ def parse_episodes(series, data):
             if number in numbered and numbered[number] == href:
                 continue
             if number in numbered or href in paths or len(numbered) >= MAX_EPISODES:
-                raise Unavailable("分集标记不完整，请到来源页核对。")
+                raise Unavailable("分集标记有冲突，已保留上次记录。稍后可重新核对。")
             numbered[number] = href
             paths.add(href)
     if not numbered:
