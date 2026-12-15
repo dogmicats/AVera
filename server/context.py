@@ -239,6 +239,8 @@ class AppContext:
         from server.media.image_proxy import is_allowed_local_image
         self.vision.local_image_allowed = lambda path: is_allowed_local_image(path, self)
         self.vision.actor_photos = self.discovery.local_actor_photos
+        self.discovery.warmup.is_playing = self.ingest_pipeline.playback_active
+        self.creator_visuals.warmup = self.discovery.warmup
         self.media_exp = MediaExperienceDomainService(
             self.db,
             settings.assets_dir,

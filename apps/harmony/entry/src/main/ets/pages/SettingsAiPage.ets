@@ -2,6 +2,7 @@ import { router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { httpGet, httpPost } from '../common/Http';
 import { Store } from '../common/Store';
+import { MediaWarmup } from './MediaWarmup';
 import { Theme } from '../common/Theme';
 import { DetailParams } from '../common/Types';
 import { GlassBack, PageTitle } from '../view/GlassKit';
@@ -1256,6 +1257,7 @@ struct SettingsAiPage {
               // 从画廊/搜索首次引导跳入时置顶高亮语义视觉引擎决策卡，零滚动即可决定下载或保持轻量
               if (this.focusVision) {
                 this.VisionEngineCard()
+                MediaWarmup()
               }
 
               // 紧急暂停与预算总览卡
@@ -1782,6 +1784,7 @@ struct SettingsAiPage {
               // 2.5 内置语义视觉引擎（模型权重 + 语义产出双块管理；focusVision 时已置顶）
               if (!this.focusVision) {
                 this.VisionEngineCard()
+                MediaWarmup()
               }
 
               // 3. 高级可选端点（ASR / 雷达代理）

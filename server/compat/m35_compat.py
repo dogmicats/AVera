@@ -1124,7 +1124,70 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         body = payload or {}
         check_local_portrait(aid, _user, ctx)
+        if body.get("background") is True:
+            try:
+                ctx.discovery._actor_row(aid)
+            except FileNotFoundError:
+                raise HTTPException(404, "演员资料已变动，请刷新演员列表。") from None
+            job = ctx.discovery.warmup.enqueue(aid, regenerate=bool(body.get("regenerate")))
+            return {"ok": job["state"] not in ("full", "error"), **job}
         return ctx.discovery.generate_live_portrait(aid, regenerate=bool(body.get("regenerate")))
+
+    @router.get("/actors/{aid}/live-portrait/task")
+    def actor_portrait_task(
+        aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ):
+        check_local_portrait(aid, principal, ctx)
+        return {"ok": True, **ctx.discovery.warmup.get(aid)}
+
+    @router.post("/actors/{aid}/live-portrait/task")
+    def actor_portrait_task_control(
+        aid: int, payload: dict[str, Any], principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ):
+        check_local_portrait(aid, principal, ctx)
+        action = payload.get("action")
+        if action not in ("pause", "resume", "stop"):
+            raise HTTPException(400, "请选择暂停、继续或停止本次制作。")
+        return {"ok": True, **ctx.discovery.warmup.control(aid, action)}
+
+    @router.get("/warmup")
+    def media_warmup(
+        principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ):
+        overview = ctx.discovery.warmup.overview()
+        jobs = overview["jobs"]
+        if jobs:
+            from server.media.live_portrait import allowed_portrait_ids
+            allowed = allowed_portrait_ids(ctx.db, [r["actor_id"] for r in jobs],
+                                           resolve_allowed_library_keys(ctx, principal))
+            with ctx.db.catalog_db() as conn:
+                names = dict(conn.execute(
+                    "SELECT id, canonical_name FROM actors WHERE id IN (SELECT value FROM json_each(?))",
+                    (_json.dumps(sorted(allowed)),),
+                ))
+            overview["jobs"] = [dict(r, name=names[r["actor_id"]]) for r in jobs if r["actor_id"] in names]
+        lanes = overview["lanes"]
+        lanes["creators"]["pending"] = ctx.creator_visuals.warming_count()
+        lanes["vision"] = ctx.vision.warmup_status()
+        policy = ctx.subtitles.get_chapters_policy()
+        overview["chapters"] = {k: policy.get(k) for k in ("warm_mode", "offpeak_only")}
+        return {"ok": True, **overview}
+
+    @router.post("/warmup")
+    def media_warmup_control(
+        payload: dict[str, Any], principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ):
+        from server.domains.actor_warmup import LANES
+
+        lane, paused = payload.get("lane"), payload.get("paused")
+        if lane not in (*LANES, "vision") or type(paused) is not bool:
+            raise HTTPException(400, "请选择一种预热任务及暂停或开启。")
+        if lane == "vision":
+            ctx.vision.set_vision_engine_settings(idle_warmup=not paused)
+        else:
+            ctx.discovery.warmup.set_paused(lane, paused)
+        return media_warmup(principal, ctx)
 
     @router.delete("/actors/{aid}/live-portrait")
     def compat_actor_live_portrait_del(
@@ -1386,6 +1449,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                         actor_id = int(arow["id"])
             if actor_id <= 0:
                 raise HTTPException(status_code=400, detail="本片暂无关联演员，请先刮削或指定演员。")
+            check_local_portrait(actor_id, principal, ctx)
+            with ctx.db.catalog_db() as conn:
+                if not conn.execute(
+                    "SELECT 1 FROM item_actors WHERE item_id=? AND actor_id=?", (cid, actor_id),
+                ).fetchone():
+                    raise HTTPException(400, "请在这部影片的参演名单里选择演员。")
             res = generate_actor_live_portrait_at(
                 ctx.db,
                 ctx.discovery.assets_dir,
@@ -1397,6 +1466,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             )
             if not res.get("ok"):
                 raise HTTPException(status_code=400, detail=str(res.get("error") or "设为演员动态肖像失败"))
+            ctx.discovery.protect_portrait(actor_id)
             lp = get_live_portrait_path(ctx.discovery.assets_dir, actor_id)
             v_lp = int(lp.stat().st_mtime) if lp else 1
             return {

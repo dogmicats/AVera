@@ -1102,7 +1102,7 @@ class VisionIntelligenceService:
                 and self.get_vision_engine_settings()["idle_warmup"]):
             self._auto_backfill_kicked = True
             try:
-                self.start_vision_backfill(limit=60)
+                self.start_vision_backfill(limit=60, automatic=True)
             except Exception:
                 pass
 
@@ -2184,6 +2184,12 @@ class VisionIntelligenceService:
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                 (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
             )
+        if idle_warmup is False:
+            with self._vision_start_lock:
+                if (getattr(self, "_vision_bf_running", False)
+                        and self._vision_bf_state.get("automatic")):
+                    self._vision_bf_stop.set()
+            self._auto_backfill_kicked = False
         if enabled is False:
             self.local_encoder.store.stop()
             self.local_encoder.unload()
@@ -2277,7 +2283,16 @@ class VisionIntelligenceService:
             "backfill": {**bf, "target": bf.get("total", 0)},
         }
 
-    def start_vision_backfill(self, *, limit: int = 50, stop: bool = False) -> dict[str, Any]:
+    def warmup_status(self) -> dict[str, Any]:
+        batch = getattr(self, "_vision_bf_state", {}) or {}
+        return {
+            "paused": not self.get_vision_engine_settings()["idle_warmup"],
+            "running": bool(batch.get("running")), "automatic": bool(batch.get("automatic")),
+            "done": int(batch.get("done", 0)), "total": int(batch.get("total", 0)),
+        }
+
+    def start_vision_backfill(self, *, limit: int = 50, stop: bool = False,
+                              automatic: bool = False) -> dict[str, Any]:
         import threading
 
         if stop:
@@ -2288,9 +2303,11 @@ class VisionIntelligenceService:
         with self._vision_start_lock:
             if getattr(self, "_vision_bf_running", False):
                 return {"ok": True, "already_running": True, **self.vision_status()}
-            return self._start_vision_batch(limit)
+            if automatic and not self.get_vision_engine_settings()["idle_warmup"]:
+                return {"ok": True, "scheduled": 0, "paused": True}
+            return self._start_vision_batch(limit, automatic=automatic)
 
-    def _start_vision_batch(self, limit: int) -> dict[str, Any]:
+    def _start_vision_batch(self, limit: int, *, automatic: bool = False) -> dict[str, Any]:
 
         self._vision_bf_stop = threading.Event()
         batch: dict[str, Any] = {
@@ -2344,6 +2361,7 @@ class VisionIntelligenceService:
             if len(targets) >= lim:
                 break
         batch["total"] = len(targets)
+        batch["automatic"] = automatic
         batch["skipped_cloud"] = skipped_cloud
 
         # A second check often follows a just-completed automatic warmup.

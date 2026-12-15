@@ -1,0 +1,343 @@
+"""One durable, bounded queue for explicit portrait requests and idle suggestions.
+
+No media paths, picture data or model inputs in the queue. The sampler resolves
+each work against the current local library and the cloud guard on every turn.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+
+from server.media.live_portrait import cleanup_interrupted_encodes, get_live_portrait_path
+
+_LOG = logging.getLogger(__name__)
+_KEY = "actor_preview_queue_v1"
+LANES = ("covers", "portraits", "photos", "creators")
+OPEN = {"pending", "running", "paused"}
+MAX_JOBS = 48
+RECENT = 24
+
+
+def revision(assets: Path, aid: int) -> int:
+    try:
+        p = get_live_portrait_path(assets, aid)
+        return p.stat().st_mtime_ns if p else 0
+    except OSError:
+        return 0
+
+
+def message(job):
+    n = len(job.get("visited", ()))
+    count = f"已查看 {n} 部本地作品" if n else "正在准备本地画面"
+    if job.get("frames"):
+        count += f" · {job['frames']} 个画面"
+    state = job["state"]
+    if state == "running":
+        return count + "，可以离开页面。"
+    if state == "pending":
+        if job.get("busy"):
+            return (count + "。" if n else "") + "正在为播放或其他任务让路，空闲后自动继续。"
+        if job.get("tried") or job.get("round"):
+            return count + "，会自动换一批画面继续找。"
+        return "已加入制作队列，可以离开页面。"
+    if state == "paused":
+        return "已暂停，继续时保留已检查的进度。"
+    if state == "ready":
+        return "动态肖像已就绪。"
+    if state == "changed":
+        return "已经有更新的肖像，已保留你的选择。"
+    if state == "stopped":
+        return "本次制作已停止，原头像保留。"
+    if state == "miss":
+        if not n:
+            return "暂时读不到可用画面。可以先播放本地作品，或继续用原头像。"
+        return count + "，仍没有足够把握。保留原头像，也可以播放时自行选取。"
+    return job.get("error") or "暂时无法制作，原头像保留。可稍后重试。"
+
+
+class ActorWarmup:
+    def __init__(self, db, assets: Path, generate, *, interval: float = 2.):
+        self.db, self.assets, self.generate = db, assets, generate
+        self.interval = interval
+        cleanup_interrupted_encodes(assets)
+        self._gate = threading.Condition()
+        self._thread: threading.Thread | None = None
+        self._active = 0
+        self._cancel = threading.Event()
+        self._closed = False
+        self._lanes = {key: threading.Event() for key in LANES}
+        self._jobs: dict[int, dict] = {}
+        self._activity: dict[str, dict] = {}
+        self._disabled = False
+        self.is_playing = lambda: False
+        with db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (_KEY,)).fetchone()
+        if row:
+            try:
+                data = json.loads(row[0])
+                for lane in data.get("paused", []):
+                    if lane in self._lanes:
+                        self._lanes[lane].set()
+                for j in data.get("jobs", [])[:MAX_JOBS+RECENT]:
+                    if not isinstance(j, dict) or not isinstance(j.get("actor_id"), int) or j["actor_id"] <= 0:
+                        continue
+                    if not all(isinstance(j.get(k), (int, float)) for k in
+                               ("updated", "before", "ready_at", "frames", "round", "errors")):
+                        continue
+                    if not all(isinstance(j.get(k), list) and all(type(v) is int for v in j[k])
+                               for k in ("tried", "visited")) or not all(
+                            type(j.get(k)) is bool for k in ("auto", "regenerate")):
+                        continue
+                    if j.get("state") not in OPEN | {"ready", "stopped", "changed", "miss", "error"}:
+                        continue
+                    if j["state"] == "running":
+                        j["state"] = "pending"
+                    j["ready_at"] = min(time.time()+60., j["ready_at"])
+                    if j["state"] in OPEN and sum(k["state"] in OPEN for k in self._jobs.values()) >= MAX_JOBS:
+                        continue
+                    j["visited"] = j["visited"][:500]
+                    j["tried"] = j["tried"][:500]
+                    self._jobs[j["actor_id"]] = j
+            except (TypeError, ValueError, AttributeError, KeyError):
+                _LOG.warning("无法完整读取肖像制作进度，已保留原头像。")
+
+    def _save(self) -> None:
+        active = [r for r in self._jobs.values() if r["state"] in OPEN]
+        finished = sorted((r for r in self._jobs.values() if r["state"] not in OPEN),
+                          key=lambda r: r["updated"], reverse=True)[:RECENT]
+        for old in finished:
+            old["tried"] = []
+            if len(old["visited"]) > 500:
+                old["visited"] = old["visited"][:500]
+        self._jobs = {j["actor_id"]: j for j in active+finished}
+        state = dict(jobs=list(self._jobs.values()), paused=[k for k, flag in self._lanes.items() if flag.is_set()])
+        with self.db.user_db() as conn:
+            conn.execute(
+                "INSERT INTO app_settings(key,value_json,updated_at) VALUES (?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now')) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                (_KEY, json.dumps(state, ensure_ascii=False, separators=(',', ':'))),
+            )
+
+    def lane_stop(self, lane):
+        return self._lanes[lane]
+
+    def paused(self, lane: str) -> bool:
+        return self._lanes[lane].is_set()
+
+    def set_paused(self, lane: str, paused: bool) -> None:
+        with self._gate:
+            flag = self._lanes[lane]
+            flag.set() if paused else flag.clear()
+            if lane == "portraits" and self._jobs.get(self._active, {}).get("auto") and paused:
+                self._cancel.set()
+            self._save()
+            self.start()
+
+    def activity(self, lane: str, **state) -> None:
+        with self._gate:
+            self._activity[lane] = dict(state, updated=int(time.time()))
+
+    def _public(self, job):
+        if not job:
+            return {"state": "idle", "message": ""}
+        data = {k: job[k] for k in ("actor_id", "state", "updated", "auto", "frames")}
+        if data["state"] == "ready" and not revision(self.assets, data["actor_id"]):
+            return {"state": "idle", "message": ""}
+        if data["auto"] and (self.paused("portraits") or self._disabled) and data["state"] in OPEN:
+            data["state"] = "paused"
+        return dict(data, checked=len(job["visited"]), message=message({**job, **data}))
+
+    def get(self, aid: int):
+        with self._gate:
+            return self._public(self._jobs.get(aid))
+
+    def recent(self, since):
+        with self._gate:
+            return {aid for aid, j in self._jobs.items() if j["updated"] >= since or j["state"] in OPEN}
+
+    def forget(self, aid):
+        with self._gate:
+            if self._active == aid:
+                self._cancel.set()
+            if self._jobs.pop(aid, None) is not None:
+                self._save()
+
+    def overview(self):
+        with self._gate:
+            jobs = sorted(self._jobs.values(), key=lambda j: (j["state"] not in OPEN, j["auto"], -j["updated"]))
+            return dict(lanes={lane: dict(**self._activity.get(lane, {}), paused=self.paused(lane))
+                               for lane in LANES}, jobs=[p for j in jobs if (p := self._public(j))["state"] != "idle"],
+                        scheduled=not self._disabled)
+
+    def enqueue(self, aid: int, *, regenerate=False, automatic=False):
+        with self._gate:
+            if self._closed:
+                return dict(state="error", message="服务正在重启，原头像已保留，请稍后重试。")
+            job = self._jobs.get(aid)
+            if job and job["state"] in OPEN:
+                if not automatic:
+                    job.update(auto=False, ready_at=time.time(), busy=False, regenerate=bool(regenerate or job["regenerate"]))
+                    if job["state"] == "paused":
+                        job["state"] = "pending"
+                    self._save()
+                    self.start()
+                return self._public(job)
+            if automatic and (self._disabled or self.paused("portraits") or (job and time.time()-job["updated"] < 86400)):
+                return self._public(job)
+            open_jobs = [j for j in self._jobs.values() if j["state"] in OPEN]
+            if len(open_jobs) >= (MAX_JOBS // 2 if automatic else MAX_JOBS):
+                return dict(state="full", message="制作队列已满。可先在预热管理里处理排队的任务。")
+            now = time.time()
+            job = dict(actor_id=aid, state="pending", auto=automatic, updated=now, ready_at=now,
+                       regenerate=bool(regenerate), before=revision(self.assets, aid), frames=0, visited=[],
+                       tried=[], round=0, busy=False, errors=0)
+            self._jobs[aid] = job
+            self._save()
+            self.start()
+            return self._public(job)
+
+    def control(self, aid: int, action: str):
+        with self._gate:
+            job = self._jobs.get(aid)
+            if job and job["state"] in OPEN:
+                if action in ("pause", "stop"):
+                    job["state"] = "paused" if action == "pause" else "stopped"
+                    if self._active == aid:
+                        self._cancel.set()
+                elif action == "resume" and job["state"] != "running":
+                    job.update(state="pending", ready_at=time.time(), auto=False, busy=False)
+                job["updated"] = time.time()
+                self._save()
+                self.start()
+            return self._public(job)
+
+    def resume(self, *, allow_automatic: bool):
+        with self._gate:
+            self._closed = False
+            self._disabled = not allow_automatic
+            self.start()
+
+    def start(self):
+        with self._gate:
+            if not self._closed and any(j["state"] == "pending" for j in self._jobs.values()):
+                if self._thread is None or not self._thread.is_alive():
+                    self._thread = threading.Thread(target=self._run, name="avera-portraits", daemon=True)
+                    self._thread.start()
+            self._gate.notify_all()
+
+    def close(self):
+        with self._gate:
+            self._closed = True
+            self._cancel.set()
+            self._gate.notify_all()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=6.)
+
+    def _run(self):
+        while True:
+            with self._gate:
+                if self._closed:
+                    return
+                pending = [j for j in self._jobs.values() if j["state"] == "pending" and
+                           not (j["auto"] and (self.paused("portraits") or self._disabled))]
+                if not pending:
+                    self._thread = None
+                    return
+                now = time.time()
+                ready = [j for j in pending if j["ready_at"] <= now]
+                if not ready:
+                    self._gate.wait(timeout=min(30., min(j["ready_at"] for j in pending)-now))
+                    continue
+                job = min(ready, key=lambda j: (j["auto"], j["ready_at"]))
+                aid = job["actor_id"]
+                self._active = aid
+                self._cancel = threading.Event()
+                job.update(state="running", busy=False, updated=now)
+                self._save()
+            try:
+                self._step(aid, job, self._cancel)
+            except Exception:
+                _LOG.warning("肖像预热暂未完成，保留已有结果。")
+                with self._gate:
+                    if job["state"] == "running":
+                        job["errors"] += 1
+                        job.update(state="pending" if job["errors"] < 3 else "error",
+                                   ready_at=time.time()+max(self.interval, 5.))
+            finally:
+                with self._gate:
+                    self._active = 0
+                    if job["state"] == "running":
+                        job["state"] = "pending"
+                    job["updated"] = time.time()
+                    self._save()
+                    if not self._closed:
+                        self._gate.wait(timeout=self.interval)
+
+    def _step(self, aid, job, cancel):
+        def sampled(iid, decoded):
+            with self._gate:
+                if self._jobs.get(aid) is not job or cancel.is_set():
+                    return
+                fresh = iid not in job["tried"]
+                if fresh and len(job["tried"]) < 500:
+                    job["tried"].append(iid)
+                if decoded:
+                    job["frames"] += 1
+                    if iid not in job["visited"] and len(job["visited"]) < 500:
+                        job["visited"].append(iid)
+                if fresh or (decoded and job["frames"] % 4 == 0):
+                    self._save()
+
+        previous_n = len(job["tried"])
+        if self.is_playing():
+            result = {"busy": True}
+        elif revision(self.assets, aid) != job["before"]:
+            result = {"reason": "changed"}
+        else:
+            result = self.generate(aid, regenerate=job["regenerate"], exclude=set(job["tried"]),
+                                   sampled=sampled, stop=cancel, expected=job["before"],
+                                   yielding=self.is_playing)
+        with self._gate:
+            if self._jobs.get(aid) is not job:
+                return
+            why = result.get("reason")
+            if job["state"] != "running":
+                return
+            if result.get("ok"):
+                job["state"] = "ready"
+            elif cancel.is_set():
+                return
+            elif why == "changed":
+                job["state"] = "changed"
+            elif result.get("busy"):
+                # An encoder may become busy after it found a good frame.
+                # Give the interrupted titles another chance, same seed.
+                del job["tried"][previous_n:]
+                job.update(busy=True, ready_at=time.time()+max(10., self.interval))
+            elif why in ("exhausted", "no_motion", "no_match", "no_frames"):
+                if why != "exhausted" and len(job["tried"]) == previous_n:
+                    job["errors"] += 1
+                    if job["errors"] >= 3:
+                        job["state"] = "miss"
+                        return
+                else:
+                    job["errors"] = 0
+                if why == "exhausted" or len(job["tried"]) >= 500:
+                    if job["round"] == 0 and job["tried"]:
+                        job.update(round=1, tried=[])
+                    else:
+                        job["state"] = "miss"
+                job["ready_at"] = time.time()+self.interval
+            else:
+                reason = {
+                    "storage": "自动肖像的空间已满，已保留你手选的片段。可在播放器里手动替换。",
+                    "ffmpeg_missing": "服务器缺少视频工具。请在管理页检查安装，原头像已保留。",
+                    "detector_unavailable": "人脸检测暂不可用。请在管理页检查安装，原头像已保留。",
+                    "no_files": "暂时读不到本地作品，原头像已保留。可在作品入库后再试。",
+                    "no_reference": "缺少可核对身份的头像，先保留原图。可以在播放时手选。",
+                    "gone": "这位演员的资料已经变动，请刷新列表。",
+                }.get(why, "暂时无法制作，原头像已保留。请检查影片能否播放后再试。")
+                job.update(state="error", error=reason)

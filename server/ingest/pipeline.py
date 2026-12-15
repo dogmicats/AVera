@@ -615,13 +615,15 @@ class AutoIngestPipeline:
         active, visible, nearby = self._browse_groups()
         return active, visible + nearby
 
+    def playback_active(self) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            return any(v.playing and v.expires > now for v in self._focus.values())
+
     def yield_to_playback(self) -> None:
         # Leave a bounded I/O gap between background reads. Never block a player,
         # a database transaction or manual controls, even if a tab disconnects.
-        with self._lock:
-            now = time.monotonic()
-            playing = any(v.playing and v.expires > now for v in self._focus.values())
-        if playing:
+        if self.playback_active():
             self._stop.wait(0.25)
 
     def process_next_pending(self, *, force_night: bool = False) -> bool:

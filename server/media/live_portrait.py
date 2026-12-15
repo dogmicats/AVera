@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from io import BytesIO
+import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -42,6 +44,29 @@ _ffmpeg = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protoco
 
 def live_portrait_dir(assets_dir: Path) -> Path:
     return assets_dir / "live_portraits"
+
+
+def cleanup_interrupted_encodes(assets_dir: Path, *, age: float = 3600.) -> int:
+    """Only abandoned tempfile output under the three private encoder directories."""
+    cutoff = time.time() - max(300., age)
+    removed = 0
+    for root in (live_portrait_dir(assets_dir), live_cover_dir(assets_dir), live_highlight_dir(assets_dir)):
+        try:
+            if root.is_symlink() or not root.is_dir() or root.resolve().parent != assets_dir.resolve():
+                continue
+            for p in root.glob(".encode-*.webp"):
+                if not re.fullmatch(r"\.encode-[a-z0-9_]{8}\.webp", p.name):
+                    continue
+                try:
+                    if p.is_symlink() or not p.is_file() or p.stat().st_mtime >= cutoff:
+                        continue
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return removed
 
 
 def _destination(assets_dir: Path, actor_id: int) -> Path:
@@ -133,7 +158,28 @@ def allowed_portrait_ids(db, actor_ids: list[int], libraries: set[str] | None) -
     return allowed - hidden
 
 
-def enforce_live_portrait_budget(lp_dir: Path) -> int:
+def _portrait_exclusions(db, dest: Path, size: int) -> set[Path] | None:
+    """Reserve space for the new candidate without evicting handpicked clips."""
+    keep = {dest}
+    if db is not None:
+        with db.user_db() as conn:
+            record = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key='actor_live_portrait_rotation'"
+            ).fetchone()
+        try:
+            choices = json.loads(record[0]) if record else {}
+            for k, v in choices.items():
+                if k.isdigit() and v.get("protected"):
+                    p = _destination(dest.parent.parent, int(k))
+                    if p != dest and p.is_file():
+                        keep.add(p)
+                        size += p.stat().st_size
+        except (AttributeError, ValueError, TypeError, OSError):
+            return None
+    return keep if size <= LIVE_PORTRAIT_MAX_BYTES and len(keep) <= LIVE_PORTRAIT_MAX_FILES else None
+
+
+def enforce_live_portrait_budget(lp_dir: Path, *, keep: set[Path] | None = None) -> int:
     with _cache_lock:
         files = []
         for path in lp_dir.glob("*.webp"):
@@ -149,6 +195,8 @@ def enforce_live_portrait_budget(lp_dir: Path) -> int:
         for _, path, size in sorted(files):
             if len(files) - removed <= LIVE_PORTRAIT_MAX_FILES and total <= LIVE_PORTRAIT_MAX_BYTES:
                 break
+            if keep and path in keep:
+                continue
             try:
                 path.unlink()
             except OSError:
@@ -167,7 +215,8 @@ def delete_actor_live_portrait(assets_dir: Path, actor_id: int) -> bool:
             return False
 
 
-def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0) -> list[tuple[int, Path, int]]:
+def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
+                      *, exclude: set[int] | None = None, solo_only: bool = False) -> list[tuple[int, Path, int]]:
     """Check library metadata and overlapping cloud roots before touching any file."""
     try:
         cloud_keys, cloud_roots = get_cloud_mount_scope(db)
@@ -180,9 +229,13 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0) -> list
             "JOIN libraries l ON l.library_key=s.library_key "
             "WHERE ia.actor_id=? AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
             "AND s.provider IN ('local','legacy_amane') AND l.provider IN ('local','legacy_amane') "
+            "AND (?=0 OR NOT EXISTS (SELECT 1 FROM item_actors co WHERE co.item_id=ia.item_id "
+            "AND co.actor_id!=ia.actor_id)) "
             "ORDER BY (SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id), "
-            "s.duration_sec DESC, s.id", (actor_id,),
+            "s.duration_sec DESC, s.id", (actor_id, int(solo_only)),
         ).fetchall()
+    if exclude:
+        rows = [r for r in rows if r[0] not in exclude]
     if batch and limit > 0 and len(rows) > limit:
         # Rotate by work, not by file. One work can have several versions and
         # cloud-only titles must not consume slots or cause any filesystem I/O.
@@ -285,7 +338,7 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
     if cv2.Laplacian(gray, cv2.CV_64F).var() < 30:
         return None
     match, sim = verify_actor_identity(ref_features or [], bgr, info["all_faces"], assets_dir, min_cos=.28)
-    if not match:
+    if not match or (ref_features and sim < 0):
         return None
     score = info["max_face_score"] * min(info["max_face_ratio"], .25) * (1 + max(0., sim))
     return score, _crop(info["best_face"], bgr.shape[1], bgr.shape[0])
@@ -293,10 +346,18 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
 
 def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  ref_features: list[Any] | None = None, seed_offset: int = 0,
-                                 max_films: int = 12) -> dict[str, Any]:
-    films = local_actor_films(db, actor_id, max_films, seed_offset)
+                                 max_films: int = 12, exclude: set[int] | None = None,
+                                 sampled=None, stop: threading.Event | None = None,
+                                 expected: int | None = None, yielding=None) -> dict[str, Any]:
+    films = (local_actor_films(db, actor_id, max_films, 0, exclude=exclude,
+                               solo_only=not ref_features) if exclude is not None
+             else local_actor_films(db, actor_id, max_films, seed_offset))
+    if not films and exclude:
+        return {"ok": False, "reason": "exhausted"}
+    if not films and sampled is not None and not ref_features:
+        return {"ok": False, "reason": "no_reference"}
     if not films:
-        return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
+        return {"ok": False, "reason": "no_files", "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
     # A retry should sample other moments, not re-sort the same first five shots.
     # Bound the read budget independently of the number of local works.
     deadline = time.monotonic() + 14
@@ -309,6 +370,10 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     visited: set[int] = set()
     limit_cv2_threads()
     while todo and attempted < 24 and len(candidates) < 3 and busy < 2:
+        if yielding is not None and yielding():
+            return {"ok": False, "busy": True, "reason": "busy"}
+        if stop is not None and stop.is_set():
+            return {"ok": False, "reason": "stopped"}
         remaining = deadline - time.monotonic()
         if remaining < .2:
             break
@@ -337,13 +402,19 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             busy += 1
             continue
         except (OSError, subprocess.SubprocessError):
+            if sampled:
+                sampled(iid, False)
             continue
         if not jpg:
+            if sampled:
+                sampled(iid, False)
             continue
         info = inspect_portrait_bytes(jpg, video_frame=True)
         if info["reject_reason"] == "detector_unavailable":
             return {"ok": False, "reason": "detector_unavailable",
                     "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
+        if sampled:
+            sampled(iid, info["reject_reason"] != "invalid_image")
         if info["reject_reason"] == "invalid_image":
             continue
         visited.add(iid)
@@ -355,6 +426,8 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     if not candidates:
         if busy:
             return {"ok": False, "busy": True, "reason": "busy", "error": "正在处理其他视频，请稍后重试。"}
+        if not attempted and sampled is not None:
+            return {"ok": False, "busy": True, "reason": "busy"}
         if not decoded:
             return {"ok": False, "reason": "no_frames", "error": "未能读取本地画面。请确认影片能正常播放，再试一次。"}
         return {"ok": False, "reason": "no_match", "sampled_films": len(visited), "sampled_frames": decoded,
@@ -371,6 +444,10 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             tmp = Path(f.name)
         try:
             for _, iid, path, ts, crop in candidates[first:] + candidates[:first]:
+                if yielding is not None and yielding():
+                    return {"ok": False, "busy": True, "reason": "busy"}
+                if stop is not None and stop.is_set():
+                    return {"ok": False, "reason": "stopped"}
                 remaining = encode_deadline - time.monotonic()
                 if remaining < .2:
                     return {"ok": False, "busy": True, "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
@@ -392,11 +469,22 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                 return {"ok": False, "reason": "no_motion",
                         "error": "这次没选到能动起来的片段，原图已保留。可以换一批画面再试。"}
             with _cache_lock:
+                if yielding is not None and yielding():
+                    return {"ok": False, "busy": True, "reason": "busy"}
+                if stop is not None and stop.is_set():
+                    return {"ok": False, "reason": "stopped"}
+                if expected is not None:
+                    old = get_live_portrait_path(assets_dir, actor_id)
+                    if (old.stat().st_mtime_ns if old else 0) != expected:
+                        return {"ok": False, "reason": "changed"}
                 if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
                     stamp = int(dest.stat().st_mtime) + 1
                     os.utime(tmp, (stamp, stamp))
+                keep = _portrait_exclusions(db, dest, size)
+                if keep is None:
+                    return {"ok": False, "reason": "storage", "error": "肖像存储空间不足，原头像已保留。"}
                 tmp.replace(dest)
-                enforce_live_portrait_budget(dest.parent)
+                enforce_live_portrait_budget(dest.parent, keep=keep)
         finally:
             tmp.unlink(missing_ok=True)
     except FFmpegBusyError:
@@ -634,6 +722,7 @@ def _encode_webp_atomic(
     single_play: bool = False,
     timeout_sec: int = 25,
     wait_timeout: float = 1.5,
+    portrait_db=None,
 ) -> tuple[bool, int, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
@@ -679,8 +768,15 @@ def _encode_webp_atomic(
             if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
                 stamp = int(dest.stat().st_mtime) + 1
                 os.utime(tmp, (stamp, stamp))
-            tmp.replace(dest)
-            _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes)
+            if portrait_db is not None:
+                keep = _portrait_exclusions(portrait_db, dest, size)
+                if keep is None:
+                    return False, 0, "肖像存储空间不足，原头像已保留。"
+                tmp.replace(dest)
+                enforce_live_portrait_budget(dest.parent, keep=keep)
+            else:
+                tmp.replace(dest)
+                _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes)
         return True, size, ""
     except FFmpegBusyError:
         return False, 0, "busy"
@@ -888,6 +984,7 @@ def generate_actor_live_portrait_at(
         vf=vf,
         max_files=LIVE_PORTRAIT_MAX_FILES,
         max_bytes=LIVE_PORTRAIT_MAX_BYTES,
+        portrait_db=db,
         quality=68,
     )
     if not ok:
@@ -939,6 +1036,8 @@ def prewarm_local_live_covers(
     include_wide_top: int = 3,
     stop_event: threading.Event | None = None,
     cooldown_sec: float = 3.0,
+    pause_event: threading.Event | None = None,
+    yielding=None,
 ) -> dict[str, Any]:
     """Background pre-warmer: generates head-safe Living Covers for top priority local films (never touches cloud)."""
     try:
@@ -1001,9 +1100,9 @@ def prewarm_local_live_covers(
     for iid in prioritized_ids:
         if generated >= max(1, int(limit)):
             break
-        if stop_event is not None and stop_event.is_set():
+        if (stop_event and stop_event.is_set()) or (pause_event and pause_event.is_set()):
             break
-        if is_heavy_ffmpeg_busy():
+        if is_heavy_ffmpeg_busy() or (yielding is not None and yielding()):
             break
         want_wide = generated < max(0, int(include_wide_top))
         has_p = get_live_cover_path(assets_dir, iid, wide=False) is not None

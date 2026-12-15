@@ -18,7 +18,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import { fetchActorStillsV1, fetchPlugins } from '@/api/averaV1';
 import { ActorPluginBatchModal } from '@/components/plugins/ActorPluginBatchModal';
 import {
@@ -28,7 +28,6 @@ import {
   fetchActorGalleryState,
   fetchActorMediaPage,
   fetchActorSeries,
-  generateActorLivePortrait,
   setActorRating,
   updateActorGallery,
   type GalleryPhoto,
@@ -38,6 +37,14 @@ import {
   toggleActorFavorite,
   toggleRadarFollow,
 } from '@/api/client';
+import {
+  controlPortraitTask,
+  getPortraitTask,
+  startPortraitTask,
+  type PortraitTask,
+  type PortraitTaskAction,
+  type PortraitTaskState,
+} from '@/api/warmup';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
@@ -474,12 +481,32 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
   );
 };
 
+const PORTRAIT_POLL_MS = 4000;
+
+const PORTRAIT_STATE_FALLBACK: Record<Exclude<PortraitTaskState, 'idle'>, string> = {
+  pending: '动态肖像任务已排队',
+  running: '正在从本地作品挑选动态肖像…',
+  paused: '动态肖像任务已暂停',
+  stopped: '动态肖像任务已停止',
+  changed: '制作期间已更换头像',
+  miss: '暂未从本地作品找到合适片段',
+  error: '动态肖像生成失败',
+  full: '后台任务队列已满，请稍后重试',
+  ready: '动态肖像已就绪',
+};
+
+function isPermissionError(err: unknown): boolean {
+  return err instanceof TransportError && (err.status === 401 || err.status === 403);
+}
+
 export const ActorDetailPage: React.FC = () => {
   const { id } = useParams();
   const actorId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, openLightbox, lightbox } = useApp();
+  const { pushToast, openLightbox, lightbox, authUser } = useApp();
+  const authScopeKey = `${authUser?.local_scope ?? authUser?.id ?? authUser?.user_id ?? authUser?.username ?? 'guest'}:${authUser?.role ?? ''}:${Boolean(authUser?.can_edit_meta)}`;
+  const portraitScopeKey = `${authScopeKey}:${actorId}`;
   const [outfit, setOutfit] = useState('');
   const [aliasesExpanded, setAliasesExpanded] = useState(false);
   const [workQ, setWorkQ] = useState('');
@@ -575,36 +602,37 @@ export const ActorDetailPage: React.FC = () => {
     return out;
   }, [pluginsRes]);
 
-  const saveLiveMotion = (enabled: boolean) => {
+  const saveLiveMotion = React.useCallback((enabled: boolean) => {
     setLiveMotion(enabled);
     try { window.localStorage.setItem('avera.livePortrait.enabled', enabled ? '1' : '0'); } catch {}
-  };
-  const livePortraitMut = useMutation({
-    mutationKey: ['live-portrait', actorId],
-    mutationFn: (regenerate: boolean) => generateActorLivePortrait(actorId, regenerate),
-    // Always refresh the original actor. Only the submitting page may change
-    // its controls, show a toast or enable motion when the result arrives.
-    onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['actor', actorId] }),
-        qc.invalidateQueries({ queryKey: ['actors'] }),
-      ]);
-    },
+  }, []);
+
+  const [isPageVisible, setIsPageVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
+  React.useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => setIsPageVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  const requestScope = React.useRef<{ key: string; pending: boolean; manual: boolean; refreshed: string }>({
+    key: portraitScopeKey, pending: false, manual: false, refreshed: '',
   });
-  const changePortrait = (regenerate: boolean) => {
-    livePortraitMut.mutate(regenerate, {
-      onSuccess: () => {
-        setBrokenLiveKey(null);
-        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-          setManualLiveActorKey(String(actorId));
-        } else {
-          saveLiveMotion(true);
-        }
-        pushToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成', 'accent');
-      },
-      onError: (err) => pushToast(err instanceof Error ? err.message : '动态肖像生成失败', 'danger'),
-    });
-  };
+  const [busyScope, setBusyScope] = useState('');
+  const [deniedScope, setDeniedScope] = useState('');
+  const [localPortraitError, setLocalPortraitError] = useState<{ scopeKey: string; message: string } | null>(null);
+  const isPortraitOpPending = busyScope === portraitScopeKey;
+  const portraitForbidden = deniedScope === portraitScopeKey;
+  React.useLayoutEffect(() => {
+    const current = { key: portraitScopeKey, pending: false, manual: false, refreshed: '' };
+    requestScope.current = current;
+    setBusyScope('');
+    setDeniedScope('');
+    setLocalPortraitError(null);
+    return () => { current.key = ''; };
+  }, [portraitScopeKey]);
 
   const { data: actor, isLoading } = useQuery({
     queryKey: ['actor', actorId],
@@ -612,8 +640,105 @@ export const ActorDetailPage: React.FC = () => {
     enabled: actorId > 0,
   });
 
+  const canManageLivePortrait = Boolean(actor?.can_generate_live_portrait) && !transport.isDemoMode();
+  const portraitTaskKey = ['actor-live-portrait-task', actorId, authScopeKey] as const;
+  const portraitTaskQuery = useQuery<PortraitTask>({
+    queryKey: portraitTaskKey,
+    queryFn: async ({ signal }) => {
+      const task = await getPortraitTask(actorId);
+      if (signal.aborted || (task.actor_id != null && task.actor_id !== actorId)) {
+        throw new Error('未取得该演员的动态肖像进度');
+      }
+      return task;
+    },
+    enabled: actorId > 0 && canManageLivePortrait && !portraitForbidden && !isPortraitOpPending && isPageVisible,
+    staleTime: 0,
+    retry: false,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchIntervalInBackground: false,
+    refetchInterval: ({ state }) => {
+      if (state.error || !isPageVisible || portraitForbidden || isPortraitOpPending) return false;
+      return state.data?.state === 'pending' || state.data?.state === 'running' ? PORTRAIT_POLL_MS : false;
+    },
+  });
+  const portraitTask = canManageLivePortrait && !portraitForbidden ? portraitTaskQuery.data : undefined;
+  React.useEffect(() => {
+    if (isPermissionError(portraitTaskQuery.error)) setDeniedScope(portraitScopeKey);
+  }, [portraitTaskQuery.error, portraitScopeKey]);
+
+  React.useEffect(() => {
+    if (!portraitTask || portraitTaskQuery.isError || isPortraitOpPending) return;
+    const view = requestScope.current;
+    if (view.key !== portraitScopeKey) return;
+    if (portraitTask.state === 'pending' || portraitTask.state === 'running') {
+      view.refreshed = '';
+      return;
+    }
+    const ownRequest = view.manual;
+    if (portraitTask.state !== 'paused') view.manual = false;
+    if (portraitTask.state !== 'ready' && portraitTask.state !== 'changed') return;
+    const revision = `${portraitTask.state}:${portraitTask.updated ?? ''}`;
+    if (view.refreshed === revision) return;
+    view.refreshed = revision;
+    void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+    void qc.invalidateQueries({ queryKey: ['actors'] });
+    setBrokenLiveKey(null);
+    setLoadedLiveToken(null);
+    setLiveRetryNonce((n) => n + 1);
+    if (portraitTask.state === 'ready' && !portraitTask.auto && ownRequest) {
+      if (prefersReducedMotion) setManualLiveActorKey(String(actorId));
+      else saveLiveMotion(true);
+    }
+  }, [portraitTask, portraitTaskQuery.isError, isPortraitOpPending, portraitScopeKey, actorId, qc,
+      prefersReducedMotion, saveLiveMotion]);
+
+  const runPortraitAction = async (kind: 'start' | PortraitTaskAction, regenerate?: boolean) => {
+    const view = requestScope.current;
+    const current = () => requestScope.current === view && view.key === portraitScopeKey;
+    if (!current() || view.pending || !canManageLivePortrait || portraitForbidden) return;
+    view.pending = true;
+    setBusyScope(portraitScopeKey);
+    setLocalPortraitError(null);
+    try {
+      // A pre-action GET can finish after the POST. Cancel its cache update
+      // and keep this query suspended until the action has actually settled.
+      await qc.cancelQueries({ queryKey: portraitTaskKey });
+      if (!current()) return;
+      const result = kind === 'start'
+        ? await startPortraitTask(actorId, Boolean(regenerate))
+        : await controlPortraitTask(actorId, kind);
+      if (!current() || (result.actor_id != null && result.actor_id !== actorId)) return;
+      if (kind === 'start') {
+        view.manual = result.ok;
+        view.refreshed = '';
+      }
+      // Queue saturation isn't persisted by the server. Keep that explanation
+      // visible even when the next GET correctly returns an old task or idle.
+      if (!result.ok) {
+        setLocalPortraitError({ scopeKey: portraitScopeKey, message: result.message || '目前无法开始，请稍后再试。' });
+      } else {
+        qc.setQueryData(portraitTaskKey, result);
+      }
+    } catch (err) {
+      if (!current()) return;
+      if (isPermissionError(err)) setDeniedScope(portraitScopeKey);
+      else setLocalPortraitError({ scopeKey: portraitScopeKey, message: '暂时没能确认操作结果，请刷新进度。' });
+    } finally {
+      if (current()) {
+        view.pending = false;
+        setBusyScope('');
+      }
+    }
+  };
+
   const {
     data: mediaPages,
+    isPending: worksPending,
+    isFetching: worksFetching,
+    isError: worksError,
+    refetch: refetchWorks,
     fetchNextPage: fetchMoreWorks,
     hasNextPage: hasMoreWorks,
     isFetchingNextPage: loadingMoreWorks,
@@ -637,7 +762,10 @@ export const ActorDetailPage: React.FC = () => {
     enabled: actorId > 0,
   });
   const media = useMemo(() => (mediaPages?.pages ?? []).flatMap((p) => p.items), [mediaPages]);
-  const worksTotal = mediaPages?.pages?.[0]?.total ?? media.length;
+  const hasWorksResponse = Boolean(mediaPages && mediaPages.pages.length > 0);
+  const worksTotal = hasWorksResponse ? (mediaPages?.pages?.[0]?.total ?? media.length) : null;
+  const worksLoadingInitial = actorId > 0 && !hasWorksResponse && (worksPending || worksFetching);
+  const hasActiveWorkFilter = Boolean(workQ.trim() || workMark || workCoActor);
 
   const { data: actorSeries = [] } = useQuery({
     queryKey: ['actor-series', actorId],
@@ -786,6 +914,47 @@ export const ActorDetailPage: React.FC = () => {
   const measurements = actor.measurements || [actor.bust && `B${actor.bust}`, actor.waist && `W${actor.waist}`, actor.hip && `H${actor.hip}`].filter(Boolean).join('-');
   const selected = wardrobe.find(w => w.name === outfit);
   const overview = actor.overview || actor.bio;
+  const canOpenAvatar = Boolean((hasStaticAvatar && staticPhoto) || (showLiveHero && actor.live_portrait));
+  const openHeroAvatar = () => {
+    const items: Array<{ url: string; title: string }> = [];
+    const seen = new Set<string>();
+    const pushUrl = (u?: string) => {
+      if (!u) return;
+      const resolved = transport.resolveMediaUrl(u);
+      if (!resolved || seen.has(resolved)) return;
+      seen.add(resolved);
+      items.push({ url: u, title: actor.name });
+    };
+    if (showLiveHero && actor.live_portrait) pushUrl(actor.live_portrait);
+    if (hasStaticAvatar && staticPhoto) pushUrl(staticPhoto);
+    if (items.length > 0) openLightbox(items, 0);
+  };
+  const portraitTaskState = portraitTask?.state;
+  const isPortraitActive = portraitTaskState === 'pending' || portraitTaskState === 'running';
+  const isManualPortraitActive = Boolean(isPortraitActive && !portraitTask?.auto);
+  const activeLocalPortraitError =
+    localPortraitError?.scopeKey === portraitScopeKey ? localPortraitError.message : '';
+  const portraitPollErrorMessage =
+    canManageLivePortrait &&
+    !portraitForbidden &&
+    portraitTaskQuery.isError &&
+    !isPermissionError(portraitTaskQuery.error)
+      ? '未能取得最新进度，请检查连接后重试。'
+      : '';
+  const portraitTaskMessage =
+    portraitTaskState && portraitTaskState !== 'idle'
+      ? portraitTask?.message?.trim() || PORTRAIT_STATE_FALLBACK[portraitTaskState]
+      : '';
+  const portraitErrorNote = activeLocalPortraitError || portraitPollErrorMessage;
+  const showPortraitStatus =
+    canManageLivePortrait &&
+    !portraitForbidden &&
+    Boolean(portraitTaskMessage || portraitErrorNote);
+  const canRetryPortraitTask =
+    portraitTaskState === 'stopped' ||
+    portraitTaskState === 'miss' ||
+    portraitTaskState === 'error' ||
+    portraitTaskState === 'full';
 
   return (
     <div className="space-y-9">
@@ -794,14 +963,43 @@ export const ActorDetailPage: React.FC = () => {
       {/* 演员头部档案卡 */}
       <div className="glass-card p-6 md:p-8 flex flex-col md:flex-row items-start md:items-center gap-6 relative overflow-hidden">
         <div className="group/hero relative w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 shadow-2xl bg-black/40">
-          {hasStaticAvatar ? (
-            <img
-              key={avatarKey}
-              src={avatar}
-              alt={actor.name}
-              onError={() => setBrokenAvatarKey(avatarKey)}
-              className="w-full h-full object-cover object-top"
-            />
+          {canOpenAvatar ? (
+            <button
+              type="button"
+              onClick={openHeroAvatar}
+              aria-label={`查看 ${actor.name} 头像大图`}
+              className="absolute inset-0 w-full h-full cursor-zoom-in text-left"
+            >
+              {hasStaticAvatar ? (
+                <img
+                  key={avatarKey}
+                  src={avatar}
+                  alt={actor.name}
+                  onError={() => setBrokenAvatarKey(avatarKey)}
+                  className="w-full h-full object-cover object-top"
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="w-full h-full flex items-center justify-center bg-white/[0.04] text-3xl md:text-5xl font-semibold text-[var(--text-faint)] select-none"
+                >
+                  {avatarInitial}
+                </div>
+              )}
+              {showLiveHero ? (
+                <img
+                  key={liveLoadToken}
+                  src={livePortrait}
+                  alt={actor.name}
+                  onLoad={() => setLoadedLiveToken(liveLoadToken)}
+                  onError={() => {
+                    setLoadedLiveToken((prev) => (prev === liveLoadToken ? null : prev));
+                    setBrokenLiveKey(liveKey);
+                  }}
+                  className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 motion-reduce:transition-none ${liveReady ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+                />
+              ) : null}
+            </button>
           ) : (
             <div
               aria-hidden="true"
@@ -810,19 +1008,6 @@ export const ActorDetailPage: React.FC = () => {
               {avatarInitial}
             </div>
           )}
-          {showLiveHero ? (
-            <img
-              key={liveLoadToken}
-              src={livePortrait}
-              alt={actor.name}
-              onLoad={() => setLoadedLiveToken(liveLoadToken)}
-              onError={() => {
-                setLoadedLiveToken((prev) => (prev === liveLoadToken ? null : prev));
-                setBrokenLiveKey(liveKey);
-              }}
-              className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 motion-reduce:transition-none ${liveReady ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
-            />
-          ) : null}
           {livePortrait ? (
             <div className="absolute inset-x-1.5 md:inset-x-2 bottom-2 z-10 flex items-center justify-between gap-1">
               <button
@@ -834,30 +1019,30 @@ export const ActorDetailPage: React.FC = () => {
                 {showLiveHero ? <Pause className="w-2.5 h-2.5 shrink-0 text-[var(--accent)]" /> : <Play className="w-2.5 h-2.5 shrink-0 text-[var(--accent)]" />}
                 {showLiveHero ? '动态' : '静态'}
               </button>
-              {actor.can_generate_live_portrait && !transport.isDemoMode() ? (
+              {canManageLivePortrait && !portraitForbidden ? (
                 <button
                   type="button"
-                  disabled={livePortraitMut.isPending}
-                  onClick={() => changePortrait(true)}
+                  disabled={isPortraitOpPending || isManualPortraitActive}
+                  onClick={() => void runPortraitAction('start', true)}
                   title="从本地作品重选清晰正脸片段"
                   aria-label="换一帧"
                   className="relative px-1.5 py-1 md:px-2 md:py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/90 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:bg-black/80 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-60"
                 >
-                  <RefreshCw className={`w-2.5 h-2.5 shrink-0 ${livePortraitMut.isPending ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-2.5 h-2.5 shrink-0 ${isPortraitOpPending || isPortraitActive ? 'animate-spin motion-reduce:animate-none' : ''}`} />
                   <span className="sr-only md:not-sr-only md:whitespace-nowrap">换一帧</span>
                 </button>
               ) : null}
             </div>
-          ) : actor.can_generate_live_portrait && !transport.isDemoMode() ? (
+          ) : canManageLivePortrait && !portraitForbidden ? (
             <button
               type="button"
-              disabled={livePortraitMut.isPending}
-              onClick={() => changePortrait(false)}
+              disabled={isPortraitOpPending || isManualPortraitActive}
+              onClick={() => void runPortraitAction('start', false)}
               title="从本地作品生成 2.4 秒高清无声动态肖像"
-              className={`absolute inset-x-2 bottom-2 z-10 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer hover:bg-black/85 transition-opacity disabled:opacity-80 ${hasStaticAvatar ? 'md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100' : ''}`}
+              className={`absolute inset-x-2 bottom-2 z-10 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer hover:bg-black/85 transition-opacity disabled:opacity-80 ${hasStaticAvatar && !isPortraitActive ? 'md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100' : ''}`}
             >
-              {livePortraitMut.isPending ? <RefreshCw className="w-3 h-3 shrink-0 animate-spin text-[var(--accent)]" /> : <Sparkles className="w-3 h-3 shrink-0 text-[var(--accent)]" />}
-              {livePortraitMut.isPending ? '生成中…' : '动态肖像'}
+              {isPortraitOpPending || isPortraitActive ? <RefreshCw className="w-3 h-3 shrink-0 animate-spin motion-reduce:animate-none text-[var(--accent)]" /> : <Sparkles className="w-3 h-3 shrink-0 text-[var(--accent)]" />}
+              {isPortraitOpPending ? '提交中…' : portraitTaskState === 'pending' ? '排队中…' : portraitTaskState === 'running' ? '生成中…' : '动态肖像'}
             </button>
           ) : null}
         </div>
@@ -882,7 +1067,7 @@ export const ActorDetailPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-dim)]">
-            <span>库内 {actor?.count ?? worksTotal} 部</span>
+            {actor?.count != null || worksTotal !== null ? <span>库内 {actor?.count ?? worksTotal} 部</span> : null}
             {actor?.birthday ? <span>生日 {actor.birthday}</span> : null}
             {actor.birthplace && <span>出生地 {actor.birthplace}</span>}
             {actor?.height ? <span>身高 {actor.height} cm</span> : null}
@@ -984,6 +1169,90 @@ export const ActorDetailPage: React.FC = () => {
             <ActorSocials key={actorId} id={actorId} links={sns.length ? sns : actor.sns || []} />
             {snsError && <GlassCapsule size="sm" onClick={() => void reloadSns()}>官号加载失败，重试</GlassCapsule>}
           </div>
+
+          {showPortraitStatus ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-2xl border border-[var(--stroke)] bg-white/[0.04] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                {isPortraitActive ? (
+                  <RefreshCw className="w-3.5 h-3.5 mt-0.5 shrink-0 animate-spin motion-reduce:animate-none text-[var(--accent)]" />
+                ) : portraitTaskState === 'paused' ? (
+                  <Pause className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--ink)]" />
+                ) : portraitTaskState === 'ready' ? (
+                  <Sparkles className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--accent)]" />
+                ) : (
+                  <span aria-hidden="true" className="w-1.5 h-1.5 mt-1.5 rounded-full shrink-0 bg-[var(--ink)]" />
+                )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  {portraitTaskMessage ? (
+                    <p className="text-white/90 break-words leading-relaxed">{portraitTaskMessage}</p>
+                  ) : null}
+                  {portraitErrorNote ? (
+                    <p className="text-[var(--text-dim)] break-words leading-relaxed">{portraitErrorNote}</p>
+                  ) : null}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {portraitErrorNote ? (
+                  <GlassCapsule
+                    size="sm"
+                    disabled={portraitTaskQuery.isFetching || isPortraitOpPending}
+                    onClick={() => { setLocalPortraitError(null); void portraitTaskQuery.refetch(); }}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${portraitTaskQuery.isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+                    刷新进度
+                  </GlassCapsule>
+                ) : null}
+                {isPortraitActive ? (
+                  <>
+                    <GlassCapsule
+                      size="sm"
+                      disabled={isPortraitOpPending}
+                      onClick={() => void runPortraitAction('pause')}
+                    >
+                      <Pause className="w-3 h-3" /> 暂停
+                    </GlassCapsule>
+                    <GlassCapsule
+                      size="sm"
+                      disabled={isPortraitOpPending}
+                      onClick={() => void runPortraitAction('stop')}
+                    >
+                      停止
+                    </GlassCapsule>
+                  </>
+                ) : portraitTaskState === 'paused' ? (
+                  <>
+                    <GlassCapsule
+                      size="sm"
+                      disabled={isPortraitOpPending}
+                      onClick={() => void runPortraitAction('resume')}
+                    >
+                      <Play className="w-3 h-3" /> {portraitTask?.auto ? '单独继续' : '继续'}
+                    </GlassCapsule>
+                    <GlassCapsule
+                      size="sm"
+                      disabled={isPortraitOpPending}
+                      onClick={() => void runPortraitAction('stop')}
+                    >
+                      停止
+                    </GlassCapsule>
+                  </>
+                ) : canRetryPortraitTask ? (
+                  <GlassCapsule
+                    size="sm"
+                    disabled={isPortraitOpPending}
+                    onClick={() => void runPortraitAction('start', Boolean(livePortrait))}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isPortraitOpPending ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+                    重试
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -1155,7 +1424,7 @@ export const ActorDetailPage: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <SectionHeader
             title="参演作品"
-            badge={`${worksTotal} 部`}
+            badge={worksTotal !== null ? `${worksTotal} 部` : worksLoadingInitial ? '加载中…' : undefined}
           />
           <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0 max-w-full">
             <div className="relative min-w-0 max-w-full">
@@ -1198,18 +1467,67 @@ export const ActorDetailPage: React.FC = () => {
             </button>
           </div>
         ) : null}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-          {media.map((item) => (
-            <PosterCard key={item.id} item={item} list={media} />
-          ))}
-        </div>
-        {hasMoreWorks ? (
-          <div className="flex justify-center pt-2">
-            <GlassCapsule onClick={() => void fetchMoreWorks()} disabled={loadingMoreWorks}>
-              {loadingMoreWorks ? '加载中…' : `加载更多作品 (${media.length} / ${worksTotal})`}
+        {worksLoadingInitial ? (
+          <div
+            aria-busy="true"
+            aria-label="正在加载参演作品"
+            className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
+          >
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="space-y-2">
+                <SkeletonBlock className="aspect-[2/3] rounded-2xl" />
+                <SkeletonBlock className="h-3.5 w-4/5" />
+              </div>
+            ))}
+          </div>
+        ) : worksError && !hasWorksResponse ? (
+          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
+            <p className="text-xs text-[var(--text-dim)]">参演作品暂未加载成功，请检查连接后重试</p>
+            <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
+              <RefreshCw className="w-3.5 h-3.5" /> 重新加载
             </GlassCapsule>
           </div>
-        ) : null}
+        ) : media.length > 0 ? (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              {media.map((item) => (
+                <PosterCard key={item.id} item={item} list={media} />
+              ))}
+            </div>
+            {worksError ? (
+              <div className="flex justify-center pt-1">
+                <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
+                  <RefreshCw className="w-3.5 h-3.5" /> 作品列表更新失败，点击重试
+                </GlassCapsule>
+              </div>
+            ) : null}
+            {hasMoreWorks ? (
+              <div className="flex justify-center pt-2">
+                <GlassCapsule onClick={() => void fetchMoreWorks()} disabled={loadingMoreWorks}>
+                  {loadingMoreWorks ? '加载中…' : `加载更多作品 (${media.length} / ${worksTotal ?? media.length})`}
+                </GlassCapsule>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
+            <p className="text-xs text-[var(--text-dim)]">
+              {hasActiveWorkFilter ? '当前筛选条件下暂无匹配作品' : '库内暂无该演员的参演作品'}
+            </p>
+            {hasActiveWorkFilter ? (
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setWorkQ('');
+                  setWorkMark('');
+                  setWorkCoActor(null);
+                }}
+              >
+                重置筛选
+              </GlassCapsule>
+            ) : null}
+          </div>
+        )}
       </section>
 
       {/* 4. 常合作共演 */}

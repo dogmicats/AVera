@@ -31,15 +31,37 @@ const STILL_COUNT: number = 10;
 /** 一次抓一批存本地：换一批先轮换这批，不用等网络（服务端上限 36）。 */
 const STILL_POOL: number = 30;
 const PREF_REDUCE_MOTION: string = 'reduce_motion';
-const LIVE_PORTRAIT_TIMEOUT_MS: number = 90000;
+const LIVE_PORTRAIT_POLL_MS: number = 3000;
+
+type LivePortraitTaskState =
+  'idle' | 'pending' | 'running' | 'paused' | 'stopped' | 'changed' | 'miss' | 'error' | 'full' | 'ready';
+
+type LivePortraitTaskAction = 'pause' | 'resume' | 'stop';
+
+type LiveTaskTrigger = 'initial' | 'poll' | 'resume_show' | 'manual' | 'start' | 'control';
+
+interface LivePortraitStartBody {
+  background: boolean;
+  regenerate: boolean;
+}
+
+interface LivePortraitTaskActionBody {
+  action: LivePortraitTaskAction;
+}
 
 interface LivePortraitResp {
   ok?: boolean;
+  state?: string;
+  message?: string;
+  actor_id?: number;
+  updated?: number;
+  auto?: boolean;
+  checked?: number;
+  frames?: number;
   live_portrait?: string;
   avatar?: string;
   error?: string;
   detail?: string;
-  message?: string;
   reason?: string;
 }
 
@@ -186,7 +208,15 @@ struct ActorDetailPage {
   @State private prefReduceMotion: boolean = false;
   @State private pageActive: boolean = true;
   @State private livePortraitEnabled: boolean = false;
-  @State private livePortraitBusy: boolean = false;
+  @State private liveTaskBusy: boolean = false;
+  @State private liveTaskChecking: boolean = false;
+  @State private liveTaskState: LivePortraitTaskState = 'idle';
+  @State private liveTaskMessage: string = '';
+  @State private liveTaskNotice: string = '';
+  @State private liveTaskCompletedInSession: boolean = false;
+  @State private liveTaskStartFailed: boolean = false;
+  @State private liveTaskChecked: number = 0;
+  @State private liveTaskFrames: number = 0;
   @State private livePortraitBrokenUrl: string = '';
   @State private livePortraitReadyUrl: string = '';
   @State private avatarBrokenUrl: string = '';
@@ -195,6 +225,16 @@ struct ActorDetailPage {
   private stillRequest: number = 0;
   private detailRequest: number = 0;
   private livePortraitRequest: number = 0;
+  private liveTaskRequest: number = 0;
+  private liveRefreshRequest: number = 0;
+  private livePollTimer: number = -1;
+  private liveTaskInFlight: boolean = false;
+  private liveTaskUserRequested: boolean = false;
+  private liveTaskRegenerate: boolean = false;
+  private liveTaskInitKey: string = '';
+  private liveTaskSyncedKey: string = '';
+  private liveTaskSession: AccountSession | undefined = undefined;
+  private livePageWasHidden: boolean = false;
   private destroyed: boolean = false;
   private toastTimer: number = -1;
   private wallTimer: number = -1;
@@ -208,13 +248,31 @@ struct ActorDetailPage {
     this.destroyed = false;
     this.pageActive = true;
     this.livePortraitEnabled = false;
-    this.livePortraitBusy = false;
+    this.liveTaskBusy = false;
+    this.liveTaskChecking = false;
+    this.liveTaskState = 'idle';
+    this.liveTaskMessage = '';
+    this.liveTaskNotice = '';
+    this.liveTaskCompletedInSession = false;
+    this.liveTaskStartFailed = false;
     this.livePortraitBrokenUrl = '';
     this.livePortraitReadyUrl = '';
     this.avatarBrokenUrl = '';
     this.heroVisible = true;
     this.detailRequest++;
     this.livePortraitRequest++;
+    this.liveTaskRequest++;
+    this.liveRefreshRequest++;
+    this.stopLivePoll();
+    this.liveTaskInFlight = false;
+    this.liveTaskChecked = 0;
+    this.liveTaskFrames = 0;
+    this.liveTaskUserRequested = false;
+    this.liveTaskRegenerate = false;
+    this.liveTaskInitKey = '';
+    this.liveTaskSyncedKey = '';
+    this.liveTaskSession = undefined;
+    this.livePageWasHidden = false;
     this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
     const p = router.getParams() as ActorParams;
     if (p !== undefined && p !== null) {
@@ -237,8 +295,14 @@ struct ActorDetailPage {
     this.stillRequest++;
     this.detailRequest++;
     this.livePortraitRequest++;
+    this.liveTaskRequest++;
+    this.liveRefreshRequest++;
     this.pageActive = false;
     this.stopWallMotion();
+    this.stopLivePoll();
+    this.liveTaskInFlight = false;
+    this.liveTaskBusy = false;
+    this.liveTaskChecking = false;
     this.livePortraitReadyUrl = '';
     if (this.toastTimer >= 0) {
       clearTimeout(this.toastTimer);
@@ -296,6 +360,16 @@ struct ActorDetailPage {
       this.fav = this.data.isFavorite;
       this.myStars = this.data.myRating === undefined ? 0 : this.data.myRating;
       cachePut(key, JSON.stringify(next), 1800000);
+      this.liveTaskSession = session;
+      if (this.canGenerateLivePortrait()) {
+        const initKey: string = `${targetActorId}:${session.serverId}:${session.userId}:${session.tokenHash}`;
+        if (this.liveTaskInitKey !== initKey) {
+          this.liveTaskInitKey = initKey;
+          this.queryLivePortraitTask('initial');
+        }
+      } else {
+        this.resetLiveTaskState();
+      }
     } catch (err) {
       if (this.destroyed || requestId !== this.detailRequest ||
         targetActorId !== this.actorId || !Store.I.isSessionCurrent(session)) {
@@ -473,9 +547,217 @@ struct ActorDetailPage {
       !this.zoomOn;
   }
 
+  private isLiveTaskActiveState(state: LivePortraitTaskState): boolean {
+    return state === 'pending' || state === 'running';
+  }
+
+  private isLiveTaskActive(): boolean {
+    return this.isLiveTaskActiveState(this.liveTaskState);
+  }
+
+  private normalizeLiveTaskState(raw: string | undefined): LivePortraitTaskState | undefined {
+    if (typeof raw !== 'string') {
+      return undefined;
+    }
+    const s: string = raw.trim().toLowerCase();
+    if (s === 'idle') {
+      return 'idle';
+    }
+    if (s === 'pending') {
+      return 'pending';
+    }
+    if (s === 'running') {
+      return 'running';
+    }
+    if (s === 'paused') {
+      return 'paused';
+    }
+    if (s === 'stopped') {
+      return 'stopped';
+    }
+    if (s === 'changed') {
+      return 'changed';
+    }
+    if (s === 'miss') {
+      return 'miss';
+    }
+    if (s === 'error') {
+      return 'error';
+    }
+    if (s === 'full') {
+      return 'full';
+    }
+    if (s === 'ready') {
+      return 'ready';
+    }
+    return undefined;
+  }
+
+  private stopLivePoll(): void {
+    if (this.livePollTimer >= 0) {
+      clearTimeout(this.livePollTimer);
+      this.livePollTimer = -1;
+    }
+  }
+
+  private resetLiveTaskState(): void {
+    this.stopLivePoll();
+    this.liveTaskRequest++;
+    this.liveRefreshRequest++;
+    this.liveTaskInFlight = false;
+    this.liveTaskBusy = false;
+    this.liveTaskChecking = false;
+    this.liveTaskState = 'idle';
+    this.liveTaskMessage = '';
+    this.liveTaskNotice = '';
+    this.liveTaskCompletedInSession = false;
+    this.liveTaskStartFailed = false;
+    this.liveTaskChecked = 0;
+    this.liveTaskFrames = 0;
+    this.liveTaskUserRequested = false;
+    this.liveTaskRegenerate = false;
+    this.liveTaskInitKey = '';
+    this.liveTaskSyncedKey = '';
+  }
+
+  private scheduleLivePoll(): void {
+    this.stopLivePoll();
+    if (this.destroyed || !this.pageActive || !this.canGenerateLivePortrait() || !this.isLiveTaskActive()) {
+      return;
+    }
+    this.livePollTimer = setTimeout(() => {
+      this.livePollTimer = -1;
+      if (this.destroyed || !this.pageActive || !this.canGenerateLivePortrait() || !this.isLiveTaskActive()) {
+        return;
+      }
+      this.queryLivePortraitTask('poll');
+    }, LIVE_PORTRAIT_POLL_MS);
+  }
+
+  private liveTaskDefaultMessage(state: LivePortraitTaskState): string {
+    if (state === 'pending') {
+      return '已加入后台队列，等待开始制作动态肖像…';
+    }
+    if (state === 'running') {
+      return '正在后台从本地作品中挑选画面，请稍候…';
+    }
+    if (state === 'paused') {
+      return '动态肖像制作已暂停，可随时继续或停止。';
+    }
+    if (state === 'stopped') {
+      return '动态肖像制作已停止，可点击重试重新开始。';
+    }
+    if (state === 'changed') {
+      return '制作期间已手动更换头像，已保留当前选择。';
+    }
+    if (state === 'miss') {
+      return '已遍历多轮本地作品，暂未找到合适的动态画面，可稍后重试。';
+    }
+    if (state === 'error') {
+      return '动态肖像制作未能完成，可点击重试。';
+    }
+    if (state === 'full') {
+      return '后台队列已满，暂未入队，请稍后重试。';
+    }
+    if (state === 'ready') {
+      return '动态肖像已制作完成。';
+    }
+    return '';
+  }
+
+  private liveTaskDisplayMessage(): string {
+    if (this.liveTaskMessage.length > 0) {
+      return this.liveTaskMessage;
+    }
+    const base: string = this.liveTaskDefaultMessage(this.liveTaskState);
+    if (base.length > 0 && (this.liveTaskChecked > 0 || this.liveTaskFrames > 0)) {
+      return `${base}（已检查 ${this.liveTaskChecked} 部作品，采样 ${this.liveTaskFrames} 帧）`;
+    }
+    return base;
+  }
+
+  private liveTaskBadgeLabel(): string {
+    if (this.liveTaskState === 'pending') {
+      return '排队中';
+    }
+    if (this.liveTaskState === 'running') {
+      return '制作中';
+    }
+    if (this.liveTaskState === 'paused') {
+      return '已暂停';
+    }
+    if (this.liveTaskState === 'stopped') {
+      return '已停止';
+    }
+    if (this.liveTaskState === 'changed') {
+      return '已手选';
+    }
+    if (this.liveTaskState === 'miss') {
+      return '未命中';
+    }
+    if (this.liveTaskState === 'error') {
+      return '制作失败';
+    }
+    if (this.liveTaskState === 'full') {
+      return '队列已满';
+    }
+    if (this.liveTaskState === 'ready') {
+      return '已完成';
+    }
+    return '动态肖像';
+  }
+
+  private shouldShowLiveTaskBar(): boolean {
+    if (!this.canGenerateLivePortrait()) {
+      return false;
+    }
+    if (this.liveTaskNotice.length > 0) {
+      return true;
+    }
+    if (this.liveTaskState === 'idle') {
+      return false;
+    }
+    if (this.liveTaskState === 'ready') {
+      return this.liveTaskCompletedInSession;
+    }
+    return true;
+  }
+
+  private canPauseLiveTask(): boolean {
+    return this.isLiveTaskActive();
+  }
+
+  private canResumeLiveTask(): boolean {
+    return this.liveTaskState === 'paused';
+  }
+
+  private canStopLiveTask(): boolean {
+    return this.isLiveTaskActive() || this.liveTaskState === 'paused';
+  }
+
+  private canRetryLiveTask(): boolean {
+    return this.liveTaskState === 'stopped' ||
+      this.liveTaskState === 'changed' ||
+      this.liveTaskState === 'miss' ||
+      this.liveTaskState === 'error' ||
+      this.liveTaskState === 'full' ||
+      (this.liveTaskState === 'idle' && this.liveTaskStartFailed);
+  }
+
   private livePortraitChipLabel(): string {
-    if (this.livePortraitBusy) {
-      return '生成中…';
+    if (this.liveTaskBusy) {
+      return '处理中…';
+    }
+    if (this.canGenerateLivePortrait()) {
+      if (this.liveTaskState === 'pending') {
+        return '排队中…';
+      }
+      if (this.liveTaskState === 'running') {
+        return '生成中…';
+      }
+      if (this.liveTaskState === 'paused') {
+        return '已暂停';
+      }
     }
     if (this.shouldShowLivePortrait()) {
       return '动态中';
@@ -520,15 +802,45 @@ struct ActorDetailPage {
       Store.I.isSessionCurrent(session);
   }
 
+  private isLiveTaskQueryCurrent(pollId: number, targetActorId: number, session: AccountSession): boolean {
+    return !this.destroyed &&
+      pollId === this.liveTaskRequest &&
+      targetActorId === this.actorId &&
+      Store.I.isSessionCurrent(session);
+  }
+
+  private isLiveRefreshCurrent(refreshId: number, targetActorId: number, session: AccountSession): boolean {
+    return !this.destroyed &&
+      refreshId === this.liveRefreshRequest &&
+      targetActorId === this.actorId &&
+      Store.I.isSessionCurrent(session);
+  }
+
+  private parseLiveTaskResp(text: string): LivePortraitResp | undefined {
+    const trimmed: string = text.trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    try {
+      const parsed: LivePortraitResp = JSON.parse(trimmed) as LivePortraitResp;
+      if (parsed === undefined || parsed === null) {
+        return undefined;
+      }
+      return parsed;
+    } catch (_e) {
+      return undefined;
+    }
+  }
+
   private pickRespMessage(resp: LivePortraitResp, fallback: string): string {
+    if (typeof resp.message === 'string' && resp.message.trim().length > 0) {
+      return resp.message.trim();
+    }
     if (typeof resp.error === 'string' && resp.error.trim().length > 0) {
       return resp.error.trim();
     }
     if (typeof resp.detail === 'string' && resp.detail.trim().length > 0) {
       return resp.detail.trim();
-    }
-    if (typeof resp.message === 'string' && resp.message.trim().length > 0) {
-      return resp.message.trim();
     }
     return fallback;
   }
@@ -536,10 +848,13 @@ struct ActorDetailPage {
   private extractLiveError(err: Object, fallback: string): string {
     if (err instanceof HttpError) {
       if (err.code === -1) {
-        return '连接超时，请检查与服务器的连接后再试。';
+        return '连接超时，已保留当前资料与状态，请检查与服务器的连接后再试。';
       }
       if (err.code === 401 || err.code === 403) {
         return '当前账号无法使用这些本地作品，请检查登录状态和片库权限。';
+      }
+      if (err.code === 404) {
+        return '当前服务端暂不支持后台动态肖像任务。';
       }
     }
     return fallback;
@@ -569,10 +884,6 @@ struct ActorDetailPage {
     }
     const hasLive: boolean = this.livePortraitUrl().length > 0;
     const canGen: boolean = this.canGenerateLivePortrait();
-    if (this.livePortraitBusy && !hasLive) {
-      this.showTimedToast('正在从本地作品生成动态肖像，请稍候…');
-      return;
-    }
     const showingLive: boolean = this.shouldShowLivePortrait();
     const sheets: SheetInfo[] = [];
     const id: number = this.actorId;
@@ -588,22 +899,84 @@ struct ActorDetailPage {
         }
       });
     }
-    if (canGen && !this.livePortraitBusy) {
-      sheets.push({
-        title: hasLive ? '使用本地作品换一帧' : '使用本地作品生成动态肖像',
-        action: () => {
-          if (this.isLiveRequestCurrent(request, id, session)) {
-            this.generateLivePortrait();
+    if (canGen && !this.liveTaskBusy) {
+      if (this.isLiveTaskActive()) {
+        sheets.push({
+          title: '暂停制作',
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.controlLivePortraitTask('pause');
+            }
           }
+        });
+        sheets.push({
+          title: '停止制作',
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.controlLivePortraitTask('stop');
+            }
+          }
+        });
+        sheets.push({
+          title: '刷新进度',
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.queryLivePortraitTask('manual');
+            }
+          }
+        });
+      } else if (this.liveTaskState === 'paused') {
+        sheets.push({
+          title: '继续制作',
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.controlLivePortraitTask('resume');
+            }
+          }
+        });
+        sheets.push({
+          title: '停止制作',
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.controlLivePortraitTask('stop');
+            }
+          }
+        });
+      } else {
+        const retryLabel: string = this.canRetryLiveTask()
+          ? (hasLive ? '重试换一帧' : '重试生成动态肖像')
+          : (hasLive ? '使用本地作品换一帧' : '使用本地作品生成动态肖像');
+        sheets.push({
+          title: retryLabel,
+          action: () => {
+            if (this.isLiveRequestCurrent(request, id, session)) {
+              this.startLivePortraitTask(hasLive);
+            }
+          }
+        });
+        if (this.liveTaskNotice.length > 0) {
+          sheets.push({
+            title: '重试查询状态',
+            action: () => {
+              if (this.isLiveRequestCurrent(request, id, session)) {
+                this.queryLivePortraitTask('manual');
+              }
+            }
+          });
         }
-      });
+      }
     }
     if (sheets.length === 0) {
+      if (this.liveTaskBusy) {
+        this.showTimedToast('正在提交动态肖像操作，请稍候…');
+      }
       return;
     }
     let msg: string = '选择动态肖像操作';
-    if (this.livePortraitBusy) {
-      msg = '正在从本地作品生成动态肖像，请稍候…';
+    if (this.liveTaskNotice.length > 0) {
+      msg = this.liveTaskNotice;
+    } else if (this.shouldShowLiveTaskBar() && this.liveTaskDisplayMessage().length > 0) {
+      msg = this.liveTaskDisplayMessage();
     } else if (hasLive && this.isReducedMotion()) {
       msg = '系统已开启减弱动态，当前保持静态展示';
     }
@@ -622,88 +995,326 @@ struct ActorDetailPage {
   private async refreshPortraitFields(
     targetActorId: number,
     session: AccountSession,
-    requestId: number,
-    liveUrl: string
+    refreshId: number,
+    activateLive: boolean,
+    regenerateHint: boolean,
+    fromReady: boolean
   ): Promise<void> {
     const detailUrl: string = `${Store.I.user}/api/user/actors/${targetActorId}`;
     try {
       const text: string = await httpGet(detailUrl, Store.I.token);
-      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+      if (!this.isLiveRefreshCurrent(refreshId, targetActorId, session)) {
         return;
       }
       const fresh: ActorDetail = safeActorDetail(JSON.parse(text) as ActorDetail);
+      const prevAvatar: string = this.data.avatar;
+      const prevLive: string = this.livePortraitUrl();
+      const prevCanGen: boolean = this.canGenerateLivePortrait();
+      const wasShowingLive: boolean = this.shouldShowLivePortrait();
+      const nextLive: string = typeof fresh.live_portrait === 'string' ? fresh.live_portrait.trim() : '';
       const freshAvatar: string = fresh.avatar.trim();
-      const nextAvatar: string = freshAvatar.length > 0 && freshAvatar !== liveUrl
-        ? freshAvatar : this.data.avatar;
+      const nextAvatar: string = freshAvatar.length > 0 && freshAvatar !== nextLive
+        ? freshAvatar : prevAvatar;
       const nextCanGen: boolean = fresh.can_generate_live_portrait === true;
-      if (nextAvatar !== this.data.avatar) {
+      const avatarChanged: boolean = nextAvatar !== prevAvatar;
+      const liveChanged: boolean = nextLive !== prevLive;
+      const canGenChanged: boolean = nextCanGen !== prevCanGen;
+      if (avatarChanged) {
         this.avatarBrokenUrl = '';
         portraitChanged(targetActorId, nextAvatar);
       }
-      this.data = this.cloneDetailPortrait(this.data, nextAvatar, liveUrl, nextCanGen);
-      cachePut(this.detailCacheKey(targetActorId, session), JSON.stringify(this.data), 1800000);
+      if (liveChanged) {
+        this.livePortraitBrokenUrl = '';
+        this.livePortraitReadyUrl = '';
+        if (nextLive.length === 0) {
+          this.livePortraitEnabled = false;
+        }
+      }
+      if (avatarChanged || liveChanged || canGenChanged) {
+        this.data = this.cloneDetailPortrait(this.data, nextAvatar, nextLive, nextCanGen);
+        cachePut(this.detailCacheKey(targetActorId, session), JSON.stringify(this.data), 1800000);
+      }
+      if (!nextCanGen) {
+        this.resetLiveTaskState();
+        return;
+      }
+      if (activateLive) {
+        if (nextLive.length > 0) {
+          this.liveTaskNotice = '';
+          this.livePortraitBrokenUrl = '';
+          if (liveChanged || !wasShowingLive) {
+            this.livePortraitReadyUrl = '';
+          }
+          this.livePortraitEnabled = true;
+          if (this.isReducedMotion()) {
+            this.showTimedToast(regenerateHint
+              ? '已换一帧（减弱动态已开启，保持静态显示）'
+              : '动态肖像已生成（减弱动态已开启，保持静态显示）');
+          } else {
+            this.showTimedToast(regenerateHint ? '已换取新的动态肖像片段' : '动态肖像已生成');
+          }
+        } else if (fromReady) {
+          this.liveTaskSyncedKey = '';
+          this.liveTaskNotice = '后台任务已结束，但暂未获取到新的动态肖像，请稍后重试查询。';
+        }
+      } else {
+        this.liveTaskNotice = '';
+      }
     } catch (_ignored) {
-      // 仅补刷头像首帧，失败保留已拿到的动态肖像与原头像
+      if (!this.isLiveRefreshCurrent(refreshId, targetActorId, session)) {
+        return;
+      }
+      this.liveTaskSyncedKey = '';
+      if (activateLive) {
+        this.liveTaskUserRequested = true;
+      }
+      if (fromReady || activateLive) {
+        this.liveTaskNotice = '动态肖像已就绪，但暂时未能刷新最新画面，已保留当前头像，可点击重试查询。';
+      } else {
+        this.liveTaskNotice = '头像状态已更新，但暂时未能刷新最新资料，已保留当前头像，可点击重试查询。';
+      }
     }
   }
 
-  private async generateLivePortrait(): Promise<void> {
-    if (this.actorId <= 0 || !this.canGenerateLivePortrait() || this.livePortraitBusy) {
+  private applyLiveTaskResponse(
+    resp: LivePortraitResp,
+    targetActorId: number,
+    session: AccountSession,
+    trigger: LiveTaskTrigger,
+    regenerateHint: boolean,
+    controlAction: LivePortraitTaskAction | undefined
+  ): void {
+    if (typeof resp.actor_id === 'number' && isFinite(resp.actor_id)) {
+      const respActorId: number = Math.trunc(resp.actor_id);
+      if (respActorId > 0 && respActorId !== targetActorId) {
+        return;
+      }
+    }
+    // The synchronous service predates the status route. A non-empty returned
+    // portrait is evidence of completion. Never repeat the POST.
+    const immediate: boolean = trigger === 'start' && !resp.state && resp.ok === true &&
+      typeof resp.live_portrait === 'string' && resp.live_portrait.trim().length > 0;
+    const nextState: LivePortraitTaskState | undefined = immediate ? 'ready' : this.normalizeLiveTaskState(resp.state);
+    if (nextState === undefined) {
+      this.stopLivePoll();
+      if (trigger !== 'initial') {
+        this.liveTaskNotice = this.pickRespMessage(resp, '暂时无法识别最新进度，已保留当前状态，请稍后重试。');
+      }
       return;
     }
+    const prevState: LivePortraitTaskState = this.liveTaskState;
+    const respOk: boolean = resp.ok === true;
+    const msg: string = typeof resp.message === 'string' ? resp.message.trim() : '';
+    const nextUpdated: number = typeof resp.updated === 'number' && isFinite(resp.updated)
+      ? Math.trunc(resp.updated) : 0;
+    const nextAuto: boolean = resp.auto === true;
+    const nextChecked: number = typeof resp.checked === 'number' && isFinite(resp.checked)
+      ? Math.max(0, Math.trunc(resp.checked)) : 0;
+    const nextFrames: number = typeof resp.frames === 'number' && isFinite(resp.frames)
+      ? Math.max(0, Math.trunc(resp.frames)) : 0;
+
+    this.liveTaskState = nextState;
+    this.liveTaskMessage = msg;
+    this.liveTaskChecked = nextChecked;
+    this.liveTaskFrames = nextFrames;
+    this.liveTaskNotice = '';
+    this.liveTaskStartFailed = false;
+
+    if (trigger === 'start') {
+      if (respOk && !nextAuto && (nextState === 'pending' || nextState === 'running' || nextState === 'ready')) {
+        this.liveTaskUserRequested = true;
+        this.liveTaskRegenerate = regenerateHint;
+        this.liveTaskCompletedInSession = false;
+      } else {
+        this.liveTaskUserRequested = false;
+      }
+    } else if (trigger === 'control') {
+      if (controlAction === 'resume' && respOk && !nextAuto &&
+        (nextState === 'pending' || nextState === 'running' || nextState === 'ready')) {
+        this.liveTaskCompletedInSession = false;
+      } else if (controlAction === 'stop' || nextState === 'idle' || nextState === 'stopped' ||
+        nextState === 'changed' || nextState === 'miss' || nextState === 'error' || nextState === 'full') {
+        this.liveTaskUserRequested = false;
+      }
+    } else if (nextState === 'idle' || nextState === 'stopped' || nextState === 'changed' ||
+      nextState === 'miss' || nextState === 'error' || nextState === 'full') {
+      this.liveTaskUserRequested = false;
+    }
+
+    if (this.isLiveTaskActiveState(nextState)) {
+      this.liveTaskCompletedInSession = false;
+      this.scheduleLivePoll();
+      return;
+    }
+
+    this.stopLivePoll();
+
+    if (nextState === 'ready' || nextState === 'changed') {
+      const syncKey: string = `${nextState}:${nextUpdated}:${targetActorId}`;
+      const transitionedFromActive: boolean = this.isLiveTaskActiveState(prevState);
+      const isMyReady: boolean = nextState === 'ready' && this.liveTaskUserRequested && !nextAuto;
+      const regenForToast: boolean = this.liveTaskRegenerate;
+      if (isMyReady || (nextState === 'ready' && transitionedFromActive)) {
+        this.liveTaskCompletedInSession = true;
+      }
+      this.liveTaskUserRequested = false;
+      if (trigger === 'initial') {
+        this.liveTaskSyncedKey = syncKey;
+        if (nextState === 'ready' && this.livePortraitUrl().length === 0) {
+          const refreshId: number = ++this.liveRefreshRequest;
+          this.refreshPortraitFields(targetActorId, session, refreshId, false, false, true);
+        }
+      } else if (syncKey !== this.liveTaskSyncedKey || transitionedFromActive || isMyReady || trigger === 'manual') {
+        this.liveTaskSyncedKey = syncKey;
+        const refreshId: number = ++this.liveRefreshRequest;
+        this.refreshPortraitFields(
+          targetActorId, session, refreshId, isMyReady, regenForToast, nextState === 'ready'
+        );
+      }
+      return;
+    }
+
+    if (nextState === 'idle') {
+      if (!respOk && (trigger === 'start' || trigger === 'control')) {
+        if (trigger === 'start') {
+          this.liveTaskStartFailed = true;
+        }
+        this.liveTaskNotice = msg.length > 0 ? msg : '操作未能完成，请稍后重试。';
+      } else if (trigger === 'control' && controlAction === 'stop' && respOk) {
+        this.showTimedToast(msg.length > 0 ? msg : '已停止动态肖像制作');
+      }
+    }
+  }
+
+  private async queryLivePortraitTask(trigger: LiveTaskTrigger): Promise<void> {
+    if (this.destroyed || this.actorId <= 0 || !this.canGenerateLivePortrait()) {
+      return;
+    }
+    if (this.liveTaskInFlight || this.liveTaskBusy) {
+      return;
+    }
+    if (trigger === 'poll' && (!this.pageActive || !this.isLiveTaskActive())) {
+      return;
+    }
+    this.stopLivePoll();
+    const targetActorId: number = this.actorId;
+    const session: AccountSession = Store.I.captureSession();
+    const pollId: number = ++this.liveTaskRequest;
+    this.liveTaskInFlight = true;
+    this.liveTaskChecking = true;
+    try {
+      const url: string = `${Store.I.user}/api/user/actors/${targetActorId}/live-portrait/task`;
+      const text: string = await httpGet(url, Store.I.token);
+      if (!this.isLiveTaskQueryCurrent(pollId, targetActorId, session)) {
+        return;
+      }
+      const resp: LivePortraitResp | undefined = this.parseLiveTaskResp(text);
+      if (resp === undefined) {
+        if (trigger !== 'initial') {
+          this.liveTaskNotice = '暂时无法获取最新进度，已保留之前状态，可点击重试查询。';
+        }
+        return;
+      }
+      this.applyLiveTaskResponse(resp, targetActorId, session, trigger, this.liveTaskRegenerate, undefined);
+    } catch (err) {
+      if (!this.isLiveTaskQueryCurrent(pollId, targetActorId, session)) {
+        return;
+      }
+      this.stopLivePoll();
+      const e: Object = err as Object;
+      if (trigger === 'initial' && e instanceof HttpError && e.code === 404) {
+        return;
+      }
+      this.liveTaskNotice = this.extractLiveError(e, '暂时无法获取最新进度，已保留当前头像与状态，可点击重试查询。');
+    } finally {
+      if (!this.destroyed && pollId === this.liveTaskRequest) {
+        this.liveTaskInFlight = false;
+        this.liveTaskChecking = false;
+      }
+    }
+  }
+
+  private async startLivePortraitTask(regenerate: boolean): Promise<void> {
+    if (this.destroyed || this.actorId <= 0 || !this.canGenerateLivePortrait() || this.liveTaskBusy) {
+      return;
+    }
+    this.stopLivePoll();
     const targetActorId: number = this.actorId;
     const session: AccountSession = Store.I.captureSession();
     const requestId: number = ++this.livePortraitRequest;
-    const regenerate: boolean = this.livePortraitUrl().length > 0;
-    const prevAvatar: string = this.data.avatar;
-    this.livePortraitBusy = true;
+    this.liveTaskRequest++;
+    this.liveRefreshRequest++;
+    this.liveTaskInFlight = false;
+    this.liveTaskChecking = false;
+    this.liveTaskBusy = true;
+    this.liveTaskNotice = '';
+    this.liveTaskStartFailed = false;
     try {
       const url: string = `${Store.I.user}/api/user/actors/${targetActorId}/live-portrait`;
-      const text: string = await httpPost(
-        url,
-        Store.I.token,
-        JSON.stringify({ regenerate: regenerate }),
-        LIVE_PORTRAIT_TIMEOUT_MS
-      );
+      const body: LivePortraitStartBody = { background: true, regenerate: regenerate };
+      const text: string = await httpPost(url, Store.I.token, JSON.stringify(body));
       if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
         return;
       }
-      let resp: LivePortraitResp = {};
-      if (text.trim().length > 0) {
-        resp = JSON.parse(text) as LivePortraitResp;
-      }
-      const nextLive: string = typeof resp.live_portrait === 'string' ? resp.live_portrait.trim() : '';
-      if (resp.ok !== true || nextLive.length === 0) {
-        this.showTimedToast(this.pickRespMessage(resp, '动态肖像生成失败'));
+      const resp: LivePortraitResp | undefined = this.parseLiveTaskResp(text);
+      if (resp === undefined) {
+        this.liveTaskStartFailed = true;
+        this.liveTaskNotice = '暂时未能启动动态肖像制作，已保留当前头像与状态，请稍后重试。';
         return;
       }
-      const respAvatar: string = typeof resp.avatar === 'string' ? resp.avatar.trim() : '';
-      const nextAvatar: string = respAvatar.length > 0 && respAvatar !== nextLive ? respAvatar : prevAvatar;
-      if (nextAvatar !== prevAvatar) {
-        this.avatarBrokenUrl = '';
-        portraitChanged(targetActorId, nextAvatar);
-      }
-      this.data = this.cloneDetailPortrait(this.data, nextAvatar, nextLive, this.canGenerateLivePortrait());
-      this.livePortraitBrokenUrl = '';
-      this.livePortraitReadyUrl = '';
-      this.livePortraitEnabled = true;
-      cachePut(this.detailCacheKey(targetActorId, session), JSON.stringify(this.data), 1800000);
-      if (this.isReducedMotion()) {
-        this.showTimedToast(regenerate ? '已换一帧（减弱动态已开启，保持静态显示）' : '动态肖像已生成（减弱动态已开启，保持静态显示）');
-      } else {
-        this.showTimedToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成');
-      }
-      if (respAvatar.length === 0 && (prevAvatar.length === 0 || regenerate)) {
-        this.refreshPortraitFields(targetActorId, session, requestId, nextLive);
-      }
+      this.applyLiveTaskResponse(resp, targetActorId, session, 'start', regenerate, undefined);
     } catch (err) {
       if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
         return;
       }
-      this.showTimedToast(this.extractLiveError(err as Object, '动态肖像生成失败'));
+      this.liveTaskStartFailed = true;
+      this.liveTaskNotice = this.extractLiveError(
+        err as Object, '暂时未能启动动态肖像制作，已保留当前头像与状态，请稍后重试。'
+      );
     } finally {
       if (!this.destroyed && requestId === this.livePortraitRequest) {
-        this.livePortraitBusy = false;
+        this.liveTaskBusy = false;
+      }
+    }
+  }
+
+  private async controlLivePortraitTask(action: LivePortraitTaskAction): Promise<void> {
+    if (this.destroyed || this.actorId <= 0 || !this.canGenerateLivePortrait() || this.liveTaskBusy) {
+      return;
+    }
+    this.stopLivePoll();
+    const targetActorId: number = this.actorId;
+    const session: AccountSession = Store.I.captureSession();
+    const requestId: number = ++this.livePortraitRequest;
+    this.liveTaskRequest++;
+    this.liveTaskInFlight = false;
+    this.liveTaskChecking = false;
+    this.liveTaskBusy = true;
+    this.liveTaskNotice = '';
+    this.liveTaskStartFailed = false;
+    try {
+      const url: string = `${Store.I.user}/api/user/actors/${targetActorId}/live-portrait/task`;
+      const body: LivePortraitTaskActionBody = { action: action };
+      const text: string = await httpPost(url, Store.I.token, JSON.stringify(body));
+      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+        return;
+      }
+      const resp: LivePortraitResp | undefined = this.parseLiveTaskResp(text);
+      if (resp === undefined) {
+        this.liveTaskNotice = '操作暂时未能确认，已保留当前状态，可点击重试查询。';
+        return;
+      }
+      this.applyLiveTaskResponse(resp, targetActorId, session, 'control', this.liveTaskRegenerate, action);
+    } catch (err) {
+      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+        return;
+      }
+      this.liveTaskNotice = this.extractLiveError(
+        err as Object, '操作未能送达服务器，已保留当前状态，可点击重试查询。'
+      );
+    } finally {
+      if (!this.destroyed && requestId === this.livePortraitRequest) {
+        this.liveTaskBusy = false;
       }
     }
   }
@@ -1233,11 +1844,23 @@ struct ActorDetailPage {
     this.pageActive = true;
     this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
     this.syncWallMotion();
+    if (this.livePageWasHidden) {
+      this.livePageWasHidden = false;
+      if (this.liveTaskSession !== undefined && !Store.I.isSessionCurrent(this.liveTaskSession)) {
+        this.resetLiveTaskState();
+      } else if (!this.destroyed && !this.loading && this.actorId > 0 && this.canGenerateLivePortrait()) {
+        if (this.isLiveTaskActive() || this.liveTaskUserRequested || this.liveTaskState === 'paused') {
+          this.queryLivePortraitTask('resume_show');
+        }
+      }
+    }
   }
 
   onPageHide(): void {
     this.pageActive = false;
+    this.livePageWasHidden = true;
     this.stopWallMotion();
+    this.stopLivePoll();
     this.livePortraitReadyUrl = '';
   }
 
@@ -1826,6 +2449,164 @@ struct ActorDetailPage {
     })
   }
 
+  @Builder
+  LivePortraitTaskBar() {
+    Column() {
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text(this.liveTaskBadgeLabel())
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.isLiveTaskActive() ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .backgroundColor(this.isLiveTaskActive() ? Theme.ACCENT : Theme.accentAlpha(0.20))
+            .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+            .borderRadius(9)
+          Text('动态肖像')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+          if ((this.isLiveTaskActive() && this.liveTaskNotice.length === 0) ||
+            this.liveTaskBusy || this.liveTaskChecking) {
+            LoadingProgress()
+              .width(14)
+              .height(14)
+              .color(Theme.ACCENT)
+          }
+          Blank()
+        }
+        .width('100%')
+
+        if (this.liveTaskDisplayMessage().length > 0) {
+          Text(this.liveTaskDisplayMessage())
+            .fontSize(11.5)
+            .fontColor(Theme.TEXT_DIM)
+            .lineHeight(17)
+            .width('100%')
+        }
+
+        if (this.liveTaskNotice.length > 0 && this.liveTaskNotice !== this.liveTaskDisplayMessage()) {
+          Text(this.liveTaskNotice)
+            .fontSize(11)
+            .fontColor(Theme.ACCENT_INK)
+            .lineHeight(16)
+            .width('100%')
+        }
+
+        Flex({ wrap: FlexWrap.Wrap }) {
+          if (this.canPauseLiveTask()) {
+            Text('暂停')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.CARD_HI)
+              .border({ width: 0.5, color: Theme.STROKE_HI })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy) {
+                  this.controlLivePortraitTask('pause');
+                }
+              })
+          }
+          if (this.canResumeLiveTask()) {
+            Text('继续')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.accentAlpha(0.22))
+              .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy) {
+                  this.controlLivePortraitTask('resume');
+                }
+              })
+          }
+          if (this.canStopLiveTask()) {
+            Text('停止')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.CARD_HI)
+              .border({ width: 0.5, color: Theme.STROKE_HI })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy) {
+                  this.controlLivePortraitTask('stop');
+                }
+              })
+          }
+          if (this.canRetryLiveTask()) {
+            Text('重试')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.accentAlpha(0.22))
+              .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy) {
+                  this.startLivePortraitTask(this.livePortraitUrl().length > 0);
+                }
+              })
+          }
+          if (this.liveTaskState === 'ready' && this.liveTaskCompletedInSession && this.liveTaskNotice.length === 0) {
+            Text('换一帧')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.accentAlpha(0.22))
+              .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy) {
+                  this.startLivePortraitTask(true);
+                }
+              })
+          }
+          if (this.liveTaskNotice.length > 0) {
+            Text('刷新进度')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+              .backgroundColor(Theme.CARD_HI)
+              .border({ width: 0.5, color: Theme.STROKE_HI })
+              .borderRadius(11)
+              .opacity(this.liveTaskBusy || this.liveTaskChecking ? 0.55 : 1)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                if (!this.liveTaskBusy && !this.liveTaskChecking) {
+                  this.queryLivePortraitTask('manual');
+                }
+              })
+          }
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor(Theme.CARD)
+      .borderRadius(Theme.RADIUS)
+      .border({ width: 0.5, color: Theme.STROKE })
+    }
+    .width('100%')
+    .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 10 })
+  }
+
   /**
    * 头部下方的操作条。
    * 之前把「＋」放在图片右上角，实际被图片和渐变盖住、点不到；
@@ -1991,6 +2772,9 @@ struct ActorDetailPage {
           ListItem() {
             Column() {
               this.Header()
+              if (this.shouldShowLiveTaskBar()) {
+                this.LivePortraitTaskBar()
+              }
               if (this.showGallery()) {
                 this.ActorActions()
               }

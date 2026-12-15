@@ -83,8 +83,9 @@ import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
+import { WarmupPanel } from '@/components/admin/WarmupPanel';
 
-type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'ai' | 'subtitles' | 'plugins' | 'system';
+type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -98,6 +99,7 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   scraper: 'scraper',
   logs: 'logs',
   tasks: 'logs',
+  warmup: 'warmup',
   triage: 'scraper',
   ingest: 'scraper',
   ai: 'ai',
@@ -116,6 +118,7 @@ const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.Componen
   { key: 'cleanup', label: '洗版清理', icon: HardDrive },
   { key: 'scraper', label: '刮削', icon: Sparkles },
   { key: 'logs', label: '任务日志', icon: ScrollText },
+  { key: 'warmup', label: '预热管理', icon: Zap },
   { key: 'ai', label: 'AI 模型', icon: Cpu },
   { key: 'subtitles', label: '字幕', icon: Subtitles },
   { key: 'plugins', label: '插件与连接', icon: Puzzle },
@@ -186,6 +189,7 @@ export const AdminConsolePage: React.FC = () => {
           onGoLibrary={() => switchTab('sources')}
           onGoCleanup={() => switchTab('cleanup')}
           onGoScraper={() => switchTab('scraper', 'triage')}
+          onGoWarmup={() => switchTab('warmup')}
           onOpenMigration={() => setMigrationDrawerOpen(true)}
         />
       ) : null}
@@ -194,6 +198,12 @@ export const AdminConsolePage: React.FC = () => {
       ) : null}
       {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
       {tab === 'logs' ? <TaskLogsPanel /> : null}
+      {tab === 'warmup' ? (
+        <WarmupPanel
+          onBack={() => switchTab('overview')}
+          onGoChapters={() => switchTab('ai')}
+        />
+      ) : null}
       {tab === 'ai' ? <AiModelsTab /> : null}
       {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
       {tab === 'plugins' ? <PluginsAndMcpPanel /> : null}
@@ -257,10 +267,17 @@ const ScraperWorkbenchTab: React.FC = () => {
 /* =========================================================================
  * 总览
  * ========================================================================= */
-const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; onGoScraper: () => void; onOpenMigration: () => void }> = ({
+const OverviewTab: React.FC<{
+  onGoLibrary: () => void;
+  onGoCleanup: () => void;
+  onGoScraper: () => void;
+  onGoWarmup: () => void;
+  onOpenMigration: () => void;
+}> = ({
   onGoLibrary,
   onGoCleanup,
   onGoScraper,
+  onGoWarmup,
   onOpenMigration,
 }) => {
   const qc = useQueryClient();
@@ -312,9 +329,14 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
               : `有 ${todoCount} 类待办建议处理（下方一键直达）`}
           </div>
         </div>
-        <GlassCapsule size="sm" onClick={() => void refetch()}>
-          <RefreshCw className="w-3.5 h-3.5" /> 刷新状态
-        </GlassCapsule>
+        <div className="flex flex-wrap items-center gap-2">
+          <GlassCapsule size="sm" onClick={onGoWarmup}>
+            <Zap className="w-3.5 h-3.5 text-[var(--ink)]" /> 预热管理
+          </GlassCapsule>
+          <GlassCapsule size="sm" onClick={() => void refetch()}>
+            <RefreshCw className="w-3.5 h-3.5" /> 刷新状态
+          </GlassCapsule>
+        </div>
       </div>
 
       {/* 首次空片库引导：按服务端环境给出准确引导 */}

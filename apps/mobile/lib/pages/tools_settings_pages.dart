@@ -6,6 +6,7 @@ import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
+import '../widgets/media_warmup.dart';
 import '../widgets/vision_engine.dart';
 import '../widgets/glass_kit.dart';
 import 'player_page.dart';
@@ -623,6 +624,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   if (app.isAdmin) ...[
                     const SizedBox(height: 18),
                     const VisionEngineCard(),
+                    const SizedBox(height: 12),
+                    const MediaWarmupCard(),
                   ],
 
                   // 6. Dual-Track User Changelog

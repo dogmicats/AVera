@@ -62,6 +62,7 @@ class CreatorVisualsService:
         self._pending_files: Counter[str] = Counter()
         self._batch = threading.local()
         self._stop = threading.Event()
+        self.warmup = None
         self._retry_after: dict[str, float] = {}
         self._hints: dict[str, tuple[str, list[str]]] = {}
         self._prune_cache()
@@ -290,7 +291,7 @@ class CreatorVisualsService:
         if hasattr(self._batch, "keys"):
             self._batch.keys.extend(canonical_keys)
             return 0
-        if limit <= 0 or not canonical_keys or self._stop.is_set():
+        if limit <= 0 or not canonical_keys or self._stop.is_set() or (self.warmup and self.warmup.paused("creators")):
             return 0
         keys = list(dict.fromkeys(canonical_keys))
         with self._lock:
@@ -320,6 +321,9 @@ class CreatorVisualsService:
 
     def _warm(self, key: str) -> None:
         with self._lock:
+            if self.warmup and self.warmup.paused("creators"):
+                self._inflight.discard(key)
+                return
             avatar, previews = self._hints.pop(key, ("", []))
         complete = False
         try:
@@ -336,6 +340,10 @@ class CreatorVisualsService:
                     self._retry_after[key] = time.monotonic() + 600
                 else:
                     self._retry_after.pop(key, None)
+
+    def warming_count(self) -> int:
+        with self._lock:
+            return len(self._inflight)
 
     def is_warming(self) -> bool:
         with self._lock:

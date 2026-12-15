@@ -11,6 +11,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import logging
 import random
 import re
 import zlib
@@ -30,6 +31,7 @@ from server.domains import playback_history
 from server.cache import TTLCache
 from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
+from server.domains.actor_warmup import ActorWarmup
 from server.media.live_portrait import (
     LIVE_PORTRAIT_VERSION, PORTRAIT_STILL_VERSION, allowed_portrait_ids, portrait_image_ids,
     delete_actor_live_portrait, generate_actor_live_portrait,
@@ -420,6 +422,8 @@ class DiscoveryDomainService:
         self._ref_lock = threading.Lock()
         self._live_seeds: Counter[int] = Counter()
         self._live_lock = threading.Lock()
+        self._rotation_lock = threading.RLock()
+        self.warmup = ActorWarmup(self.db, self.assets_dir, self.generate_live_portrait)
         self.image_url_fn: Callable[[str], str] | None = None
         self._ensure_photo_fp_table()
 
@@ -2214,6 +2218,8 @@ class DiscoveryDomainService:
         with self._gallery_autofill_lock:
             if actor_id in self._gallery_autofill_inflight:
                 return True
+            if self.warmup.paused("photos"):
+                return False
             if (now_ts - self._gallery_autofill_at.get(actor_id, 0.0)) < 21600.0:
                 return False
             self._gallery_autofill_inflight.add(actor_id)
@@ -2224,6 +2230,12 @@ class DiscoveryDomainService:
             try:
                 self._gallery_autofill_sem.acquire()
                 acquired = True
+                # Another request can pause automatic photo enrichment while
+                # this worker is waiting for one of the two free slots.
+                if self.warmup.paused("photos"):
+                    with self._gallery_autofill_lock:
+                        self._gallery_autofill_at.pop(actor_id, None)
+                    return
                 self.gallery_fetch(actor_id, limit=36, user_id=user_id)
             except Exception:
                 pass
@@ -2317,7 +2329,8 @@ class DiscoveryDomainService:
             and "PYTEST_CURRENT_TEST" not in os.environ
         ):
             warming = self._kick_gallery_autofill(actor_id, user_id)
-        elif need_bg_fp and self.vision._transport is None and "PYTEST_CURRENT_TEST" not in os.environ:
+        elif (need_bg_fp and not self.warmup.paused("photos")
+              and self.vision._transport is None and "PYTEST_CURRENT_TEST" not in os.environ):
             now_ts = time.time()
             if actor_id not in self._gallery_bg_inflight and (now_ts - self._gallery_bg_at.get(actor_id, 0.0)) > 180.0:
                 self._gallery_bg_inflight.add(actor_id)
@@ -2373,7 +2386,7 @@ class DiscoveryDomainService:
         for r in rows:
             aid = int(r["id"])
             nm = str(r["canonical_name"] or "").strip()
-            if not nm or aid in recent_ids:
+            if not nm or aid in recent_ids or str(r["gender"] or "").strip().lower() in ("male", "m", "男"):
                 continue
             have = local_counts.get(nm, 0) + local_counts.get(str(aid), 0)
             if have >= 18:
@@ -2413,20 +2426,28 @@ class DiscoveryDomainService:
             pass
         return {}
 
-    def _save_live_rotation_entry(self, actor_id: int, seed: int, *, made: bool) -> None:
+    def _save_live_rotation_entry(self, actor_id: int, seed: int, *, made: bool, protect: bool = False) -> None:
+        with self._rotation_lock:
+            self._update_live_rotation(actor_id, seed, made=made, protect=protect)
+
+    def _update_live_rotation(self, actor_id: int, seed: int, *, made: bool, protect: bool) -> None:
         try:
             state = self._load_live_rotation_state()
             previous = state.get(str(actor_id)) or {}
             state[str(actor_id)] = {
                 "seed": int(seed), "attempted_at": time.time(),
+                "protected": protect or (not made and bool(previous.get("protected"))),
                 "rotated_at": time.time() if made else previous.get("rotated_at", 0.0),
             }
-            # Keep bounded to recent 1500 actors
+            # Explicit choices and opt-outs are user preferences, not cache entries.
             if len(state) > 1500:
-                ordered = sorted(state.items(), key=lambda kv: float(
-                    (kv[1] or {}).get("attempted_at") or (kv[1] or {}).get("rotated_at") or 0.0
-                ), reverse=True)
-                state = dict(ordered[:1500])
+                pinned = {k: r for k, r in state.items() if r.get("protected")}
+                recent = sorted(
+                    ((k, r) for k, r in state.items() if k not in pinned),
+                    key=lambda pair: float(pair[1].get("attempted_at") or pair[1].get("rotated_at") or 0.),
+                    reverse=True,
+                )
+                state = {**pinned, **dict(recent[:1500])}
             with self.db.user_db() as conn:
                 conn.execute(
                     "INSERT INTO app_settings(key, value_json, updated_at) VALUES('actor_live_portrait_rotation', ?, ?) "
@@ -2434,32 +2455,37 @@ class DiscoveryDomainService:
                     (json.dumps(state, ensure_ascii=False), utc_now_iso()),
                 )
         except Exception:
-            pass
+            logging.getLogger(__name__).warning("无法保存肖像轮换记录，保留当前头像。")
 
-    def generate_live_portrait(self, actor_id: int, regenerate: bool = False) -> dict[str, Any]:
+    def protect_portrait(self, actor_id: int) -> None:
+        self.warmup.forget(actor_id)
+        old = self._load_live_rotation_state().get(str(actor_id)) or {}
+        self._save_live_rotation_entry(actor_id, old.get("seed", 0), made=False, protect=True)
+
+    def generate_live_portrait(self, actor_id: int, regenerate: bool = False, **sampling) -> dict[str, Any]:
         try:
             actor = self._actor_row(actor_id)
         except FileNotFoundError:
-            return {"ok": False, "error": "演员不存在，请刷新演员列表。"}
+            return {"ok": False, "reason": "gone", "error": "演员不存在，请刷新演员列表。"}
         if not self._live_lock.acquire(blocking=False):
-            return {"ok": False, "error": "正在制作另一张动态肖像，请稍后再试。"}
+            return {"ok": False, "busy": True, "error": "正在制作另一张动态肖像，请稍后再试。"}
         try:
             if not regenerate and get_live_portrait_path(self.assets_dir, actor_id):
                 url, src = self._live_portrait(actor_id, "")
                 return {"ok": True, "source": src or "local_video", "cached": True, "live_portrait": url}
             if not local_actor_films(self.db, actor_id):
-                return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
+                return {"ok": False, "reason": "no_files", "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
             if actor_id not in self._live_seeds:
                 saved = self._load_live_rotation_state().get(str(actor_id)) or {}
                 # Store the last actual attempt, not the moment of a busy/failed request.
                 self._live_seeds[actor_id] = int(saved["seed"]) + 1 if "seed" in saved else int(regenerate)
             result = generate_actor_live_portrait(
                 self.db, self.assets_dir, actor_id, ref_features=self._get_actor_ref_features(actor, actor_id),
-                seed_offset=self._live_seeds[actor_id],
+                seed_offset=self._live_seeds[actor_id], **sampling,
             )
             result.pop("path", None)  # Never expose server disk paths.
             made = bool(result.get("ok"))
-            if made or result.get("reason") in ("no_match", "no_frames", "no_motion"):
+            if made or result.get("reason") in ("no_match", "no_frames", "no_motion", "no_reference"):
                 self._save_live_rotation_entry(actor_id, self._live_seeds[actor_id], made=made)
                 self._live_seeds[actor_id] += 1
             if made:
@@ -2470,6 +2496,7 @@ class DiscoveryDomainService:
 
     def delete_live_portrait(self, actor_id: int) -> dict[str, Any]:
         try:
+            self.protect_portrait(actor_id)
             removed = delete_actor_live_portrait(self.assets_dir, actor_id)
         except OSError:
             return {"ok": False, "error": "肖像暂时无法删除，请稍后重试。"}
@@ -2481,6 +2508,7 @@ class DiscoveryDomainService:
         *,
         max_age_days: float | None = None,
         max_rotate: int = 4,
+        background: bool = False,
     ) -> dict[str, Any]:
         """Periodically refresh cached actor animated WebPs older than `max_age_days` (default 7d) for freshness."""
         days = float(
@@ -2506,7 +2534,10 @@ class DiscoveryDomainService:
                 mtime = float(p.stat().st_mtime)
             except OSError:
                 continue
-            recorded = float((saved_state.get(str(aid)) or {}).get("rotated_at") or 0.0)
+            entry = saved_state.get(str(aid)) or {}
+            recorded = float(entry.get("rotated_at") or 0.0)
+            if entry.get("protected") or (background and (not recorded or mtime > recorded+2.)):
+                continue
             last_ts = min(mtime, recorded) if recorded > 0 else mtime
             age = now - last_ts
             if age >= max_age_sec:
@@ -2518,12 +2549,22 @@ class DiscoveryDomainService:
                 break
             if not local_actor_films(self.db, aid):
                 continue
-            res = self.generate_live_portrait(aid, regenerate=True)
-            if res.get("ok"):
+            if background:
+                if self.warmup.paused("portraits") or self.warmup.is_playing():
+                    break
+                res = self.warmup.enqueue(aid, regenerate=True, automatic=True)
+            else:
+                res = self.generate_live_portrait(aid, regenerate=True)
+            if res.get("ok") or (res.get("auto") and res["state"] in ("pending", "running")):
                 rotated += 1
         return {"ok": True, "rotated": rotated, "checked": checked, "stale_candidates": len(stale)}
 
     def _prewarm_live_portraits(self) -> None:
+        from server.media.cloud_guard import get_cloud_mount_scope
+
+        if self.warmup.paused("portraits"):
+            return
+        cloud, _ = get_cloud_mount_scope(self.db)
         with self.db.user_db() as conn:
             preferred = {r[0] for r in conn.execute(
                 "SELECT actor_key FROM actor_favorites UNION "
@@ -2535,32 +2576,54 @@ class DiscoveryDomainService:
         with self.db.catalog_db() as conn:
             rows = conn.execute(
                 "SELECT a.id,a.canonical_name FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
-                "WHERE lower(a.gender)='female' GROUP BY a.id ORDER BY COUNT(*) DESC,a.id"
+                "JOIN catalog_sources s ON s.item_id=ia.item_id JOIN libraries l ON l.library_key=s.library_key "
+                "WHERE lower(a.gender)='female' AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
+                "AND s.provider IN ('local','legacy_amane') AND l.provider IN ('local','legacy_amane') "
+                "AND s.library_key NOT IN (SELECT value FROM json_each(?)) "
+                "GROUP BY a.id ORDER BY COUNT(DISTINCT ia.item_id) DESC,a.id", (json.dumps(sorted(cloud)),),
             ).fetchall()
-        candidates = [(aid, name) for i, (aid, name) in enumerate(rows)
-                      if i < 24 or name in preferred or str(aid) in preferred]
-        candidates.sort(key=lambda pair: pair[1] not in preferred and str(pair[0]) not in preferred)
-        attempted = 0
-        for aid, name in candidates:
-            if attempted >= 3 or self._prewarm_stop.is_set() or self._gallery_autofill_inflight:
+        state = self._load_live_rotation_state()
+        now = time.time()
+        active = self.warmup.recent(now-86400)
+        # Rank all locally eligible actors. A failed start must not consume
+        # one of the first slots on every subsequent cycle.
+        candidates = []
+        for aid, name in rows:
+            record = state.get(str(aid)) or {}
+            if aid in active or record.get("protected"):
+                continue
+            last = float(record.get("attempted_at", 0))
+            if last and now-last < 86400:
+                continue
+            candidates.append((name not in preferred and str(aid) not in preferred, last, aid, name))
+        candidates.sort(key=lambda row: row[:2])
+        enqueued = 0
+        for _, _, aid, name in candidates:
+            if enqueued >= 8 or self._prewarm_stop.is_set() or self.warmup.paused("portraits"):
+                break
+            if self._gallery_autofill_inflight or self.warmup.is_playing():
                 break
             if self._live_portrait(aid, gifs.get(name) or gifs.get(str(aid), ""))[0]:
                 continue
             if local_actor_films(self.db, aid):
-                attempted += 1
-                self.generate_live_portrait(aid)
-                if self._prewarm_stop.wait(3.0):
-                    return
+                result = self.warmup.enqueue(aid, automatic=True)
+                if result["state"] == "full":
+                    break
+                if result.get("auto") and result["state"] in ("pending", "running"):
+                    enqueued += 1
         if not self._prewarm_stop.is_set() and not self._gallery_autofill_inflight:
-            self.rotate_stale_live_portraits(max_rotate=2)
+            self.rotate_stale_live_portraits(max_rotate=2, background=True)
+
+    def background_allowed(self) -> bool:
+        return (
+            self.vision._transport is None
+            and "PYTEST_CURRENT_TEST" not in os.environ
+            and os.environ.get("AVERA_DISABLE_BG_PREWARM", "").strip().lower() not in ("1", "true", "yes")
+        )
 
     def start_gallery_prewarm(self) -> None:
-        """启动低优先级演员写真后台预热守护线程（仅生产运行态启用，不阻塞启动，遇用户主动访问自动让路）。"""
-        if (
-            self.vision._transport is not None
-            or "PYTEST_CURRENT_TEST" in os.environ
-            or os.environ.get("AVERA_DISABLE_BG_PREWARM", "").strip().lower() in ("1", "true", "yes")
-        ):
+        """Low-priority: give startup, direct requests and playback precedence."""
+        if not self.background_allowed():
             return
         if self._prewarm_thread and self._prewarm_thread.is_alive():
             return
@@ -2571,43 +2634,64 @@ class DiscoveryDomainService:
             if self._prewarm_stop.wait(60.0):
                 return
             while not self._prewarm_stop.is_set():
+                # Portraits have an independent one-at-a-time worker. Never
+                # leave them behind a large batch of external photo lookups.
                 try:
-                    # 温和预热首页/最新/高热本地影片的防砍头动态封面（绝不碰网盘，单并发 + 3 秒冷却）
+                    self._prewarm_live_portraits()
+                    self.warmup.activity("portraits", failed=False)
+                except Exception:
+                    self.warmup.activity("portraits", failed=True)
+                if not self.warmup.paused("covers") and not self.warmup.is_playing():
                     from server.media.live_portrait import prewarm_local_live_covers
 
-                    prewarm_local_live_covers(
-                        self.db,
-                        self.assets_dir,
-                        limit=6,
-                        include_wide_top=3,
-                        stop_event=self._prewarm_stop,
-                        cooldown_sec=3.0,
-                    )
-                    # 先后台热身 gfriends 索引
-                    self._gf_index(blocking=True)
-                    queue = self._pick_prewarm_actor_ids(max_actors=80)
-                    for aid in queue:
-                        if self._prewarm_stop.is_set():
-                            break
-                        # 用户正在主动查看某演员补图时，后台预热立即礼让
-                        while self._gallery_autofill_inflight and not self._prewarm_stop.is_set():
-                            if self._prewarm_stop.wait(2.0):
+                    self.warmup.activity("covers", running=True)
+                    try:
+                        report = prewarm_local_live_covers(
+                            self.db, self.assets_dir, limit=6, include_wide_top=3, stop_event=self._prewarm_stop,
+                            pause_event=self.warmup.lane_stop("covers"), cooldown_sec=3.0,
+                            yielding=self.warmup.is_playing,
+                        )
+                        self.warmup.activity("covers", running=False, done=report.get("generated", 0),
+                                             failed=bool(report.get("errors")))
+                    except Exception:
+                        self.warmup.activity("covers", running=False, failed=True)
+                if not self.warmup.paused("photos") and not self._prewarm_stop.is_set():
+                    done = 0
+                    failed = False
+                    try:
+                        self.warmup.activity("photos", running=True)
+                        self._gf_index(blocking=True)
+                        queue = self._pick_prewarm_actor_ids(max_actors=80)
+                        for aid in queue:
+                            if self._prewarm_stop.is_set() or self.warmup.paused("photos"):
+                                break
+                            while self._gallery_autofill_inflight or self.warmup.is_playing():
+                                if self._prewarm_stop.wait(2.0):
+                                    return
+                                if self.warmup.paused("photos"):
+                                    break
+                            if self.warmup.paused("photos"):
+                                break
+                            if not self._gallery_autofill_sem.acquire(timeout=2.0):
+                                continue
+                            try:
+                                if self._prewarm_stop.is_set() or self.warmup.paused("photos"):
+                                    break
+                                self.warmup.activity("photos", running=True, done=done, total=len(queue))
+                                res = self.gallery_fetch(aid, limit=32, user_id=1)
+                                self._record_prewarm(aid, len(res.get("photos") or []))
+                                done += 1
+                            except Exception:
+                                self._record_prewarm(aid, 0)
+                                failed = True
+                            finally:
+                                self._gallery_autofill_sem.release()
+                            if self._prewarm_stop.wait(2.5):
                                 return
-                        acquired = self._gallery_autofill_sem.acquire(timeout=2.0)
-                        if not acquired:
-                            continue
-                        try:
-                            res = self.gallery_fetch(aid, limit=32, user_id=1)
-                            self._record_prewarm(aid, len(res.get("photos") or []))
-                        except Exception:
-                            self._record_prewarm(aid, 0)
-                        finally:
-                            self._gallery_autofill_sem.release()
-                        if self._prewarm_stop.wait(2.5):
-                            return
-                    self._prewarm_live_portraits()
-                except Exception:
-                    pass
+                    except Exception:
+                        failed = True
+                    finally:
+                        self.warmup.activity("photos", running=False, done=done, failed=failed)
                 # 每 45 分钟巡检一轮新收藏/新追更/新入库热门演员
                 if self._prewarm_stop.wait(2700.0):
                     return

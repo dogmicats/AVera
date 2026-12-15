@@ -638,3 +638,88 @@
 ### 05R4-V · 2026-12-16 00:43:46 · 恢复本地语义换挡，让找相似、沿图探索和演员墙使用正在看的画面
 
 视觉换挡与按当前画面探索已留存。三端包已保留，移动端没有真机安装。由 Codex 代办，待 Neon 复核。后续核对肖像预热、手选与收藏。
+
+### 05R4-C · 预热与肖像制作
+
+按问题汇总 05.03、05.04 处理。先复现后台只处理高频演员、慢盘卡在少数作品及单次提示消失，再做可离开、可恢复的肖像选择，手选和原图优先，统一查看和暂停预热。Codex 开发后端与验收；前端由当前登录的高额度 Neon 恢复后在隔离副本实作，按同一账号接续原额外体验巡检。分类与播放参数维持现状。
+
+- `server/domains/discovery.py`、`server/domains/actor_warmup.py`、`server/domains/creator_visuals.py`。
+- `server/media/live_portrait.py`。
+- `server/app.py`、`server/context.py`。
+- `server/compat/m35_compat.py`。
+- `server/ai/vision.py`。
+- `apps/web/src/components/admin/WarmupPanel.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`、`apps/web/src/pages/ActorDetailPage.tsx`、`apps/web/src/api/warmup.ts`。
+- `apps/mobile/lib/pages/actors_page.dart`。
+- `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`。
+- `tests/test_actor_warmup.py`。
+- `server/ingest/pipeline.py`。
+
+### 05R4-F 候选 · 07.05
+
+在 C 的前端交接准备期间，先于只含已提交源码的临时副本核对章节、片段收藏及还原。旧 self 的 PlayerView.snapFrame 与 highlights/server_ext.py 已实读。延续截帧用途，复用现有片段精选和个人记录，区分版本，不代用户裁剪或收藏整部，不改播放内核。待 C 留存后单独集成与验收。
+
+- `server/db/schema.py`、`server/db/backup.py`。
+- `server/api/v1/personal_memory.py`。
+- `server/domains/personal_memory.py`。
+- `server/ai/search_and_curate.py`。
+- `tests/test_saved_ranges.py`。
+
+### 05R4-D 候选 · 08.01 分集
+
+以旧 self 246cb61 的 common/Parts.ets、pages/DetailPage.ets 与现有 canonical.py、quality.py 为基线。先在隔离源码验证相同可见作品的分集展示、历史、标注与权限，保留原文件标识、播放参数、洗版算法与数据。单独批次集成。
+
+- `server/domains/source_parts.py`、`server/domains/playback_history.py`、`server/domains/media_experience.py`。
+- `server/compat/router.py`。
+- `server/api/v1/router.py`。
+- `tests/test_source_parts.py`。
+
+### 单账号前端工作登记 · 首轮实测
+
+- 05R4-C｜原演员详情短提示及作品初载，管理台缺少统一入口｜actor-web、warm-admin、actor-harmony、actor-flutter｜慢盘一轮没找到就结束，未显示中间进度，保留手选与原头像。后端独立 EXE 用 13 部无脸测试视频，在检查 2 部后暂停，退出、重开、继续，到 13 部 62 帧。高额度账号实际可用后按文件分别实作。Codex 复测。
+- 05R4-V｜沿图探索、演员墙动效和肖像可用性｜vision-review｜已留存的宽窄屏动图上限及关闭回退实测，移动真机待验。独立复核，不让评审方签自己的补丁。
+- P03/P04 · 05R4-V｜演员或关键词关注后的下一步｜radar-ux01｜新建未查、部分成功和失败文案重复，动作范围不同。保存后观察到单次提交，服务独立调度。首轮只给脱敏现象，保留自动访问时机。
+- D01/D02 · 05R4-V｜截帧、片段、章节｜memory-ux01｜1380 宽“截动图”中藏有“存入高光墙”。390 宽首次点击被章节抽屉拦截，收起后实测能展开。章节没有独立收藏。保留 S 键、原来所有截取用途与播放内核，分开做体验复核和正式开发。
+- 08.01｜对应作品里分段与整片的区别｜旧 common/Parts、详情、当前合成多剪辑与可见权限｜隔离候选以文件名判断，保留单片历史，固定分段序。真实片库只读汇总发现段号也会出现在片名中间，已追加正反例，不能只核对末尾编号。仍需跨端实测与旧数据复核，无用户数据写入。
+
+### 05R4-C · 手持端管理员入口
+
+沿用设备现有设置和权限，演员任务管理不要求用户另外打开浏览器。现有引擎入口和策略不动。当前登录单账号高额度 Neon 负责在隔离副本实作，Codex 核查差异与签名构建。不安装真机。
+
+- `apps/mobile/lib/widgets/media_warmup.dart`、`apps/mobile/lib/pages/tools_settings_pages.dart`。
+- `apps/harmony/entry/src/main/ets/pages/SettingsAiPage.ets`、`apps/harmony/entry/src/main/ets/pages/MediaWarmup.ets`。
+
+### 05R4-O 候选 · 08.06 保存到本地及管理
+
+开发批次继续，已完整重读 DESIGN_STRM S01–S04、T01–T08 及旧 self 246cb61 IngestCard、Downloader、DetailPage、server_ext、ingest_worker 的对应入口和上下游。旧任务中断复核到此前 14:55:02 站点规则换版漏查本地复制，14:55:03 任务转暂停。只读核对旧目标下两种任务目录均不存在，不代用户启动。后续交付沿用切换前单查所有复制中的任务，补明确暂停、可校验的挂载分块续传、受限容量清理、按演员筛选与明确版本的批量保存。先在临时源码与非用户合成样本验证，不改变观看和收藏行为。
+
+- `server/ingest/local_copies.py`、`server/ingest/copy_files.py`、`server/ingest/copy_queue.py`。
+- `server/api/v1/local_copies.py`。
+- `tests/test_copy_queue.py`。
+
+### 05R4-C · 移动端异步和兼容回归（开发整合）
+
+接续同批登记。Neon 交回网页工作台和演员三端候选。保留旧版同步服务的用户主动生成、减弱动画、切账号与换演员防串页断言，在移动端另验异步任务页、五类开关和断网回退。只用合成样本，不安装到设备。
+
+- `apps/mobile/test/actor_task_test.dart`、`apps/mobile/test/warmup_board_test.dart`。
+
+### 05R4-F · 私人回看，前端候选与体验复核
+
+按 07.05 用户反馈及 D01/D02 原体验复核，单账号高额度 Neon 在独立干净副本提交前端候选，Codex 主线整合复验。先保存明确的章节和时间段，区分版本，保留一键截帧、GIF 制作和原有快捷入口。只增控制与服务调用，不动解码、代理、探测、播放参数、进度策略。沿用片段精选和个人记录，不在 C 成品里提前写入。未提交的网页实验保留。
+
+- `apps/web/src/api/personalMemory.ts`。
+- `apps/web/src/components/PersonalMemory.tsx`。
+- `apps/web/src/pages/DetailPage.tsx`、`apps/web/src/pages/PlayerPage.tsx`、`apps/web/src/pages/MinePage.tsx`。
+- `apps/mobile/lib/pages/my_memories_page.dart`、`apps/mobile/lib/pages/collections_tier_stats_pages.dart`、`apps/mobile/lib/pages/player_page.dart`、`apps/mobile/lib/pages/detail_page.dart`。
+- `apps/mobile/lib/widgets/saved_range.dart`。
+- `apps/harmony/entry/src/main/ets/pages/MyMemoriesPage.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`。
+- `apps/harmony/entry/src/main/ets/view/PlotChaptersBlock.ets`、`apps/harmony/entry/src/main/ets/view/PlayerChrome.ets`、`apps/harmony/entry/src/main/ets/view/PlayerView.ets`。
+- `apps/harmony/entry/src/main/ets/common/SavedRange.ets`。
+
+- 05R4-C 候选｜P08 · strm-ux01｜Windows 留存便携环境的隔离副本启动正式网页，使用本机合成 STRM。三个页面与换行、等长更换、原子替换、空白恢复之前均未请求远端视频，拖动约 8 秒后恢复能继续，等待时仍显示旧时刻。再打开时模拟远端限流，仅收 1 次请求。未在任何用户链接测试。单独核对挂载中断，保留旧选项，不能让浏览器显示未经证实的限流原因。
+- P03/P04｜radar-ux01 已收，Neon 建议分开未检查、部分失败、已保存、正在检查，说明更新全部或单人。Codex 认可区分，但未主动发布“已排队”或估算延误来自哪一步。需复核聚合计数以及旧版别名同步和单人更新的行为。
+
+### 05R4-C · 2026-12-16 02:36:19 · 演员肖像持续选取与预热管理
+
+05R4-C 已在 NAS 切换并留存。演员动态肖像后台分批执行，预热管理可单独控制五项。新旧版双向启动通过，安卓与鸿蒙包未真机安装。接续 07.05 章节与片段回看，再做分集、STRM、本地保存及发现。
+
+按用户修订，由本用户高额度 Neon 兼前端实现和独立体验巡检，两个用途分开发起。已收 portrait-web2、actor-harmony、actor-flutter、warm-admin、warm-harmony、warm-flutter。初稿回执过滤后不作为交付依据。Codex 接纳分开手动与自动，补齐切身份、跨页、断网和乱序响应的行为并复验。桌面应用更新期间中断的 vision-review 没有收到回执，不作同意。memory-ux01 提议保留快捷键并明确存片段、按版本收藏，纳入 F。strm-ux01 指出定位时的老进度误导，D 核对目标反馈、恢复与中断，保留原手动路线和进度策略。
