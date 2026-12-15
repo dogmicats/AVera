@@ -1672,6 +1672,23 @@ CREATE TABLE IF NOT EXISTS subtitle_auto_plans (
 );
 """
 
+USER_SCHEMA_V21 = """
+-- Immutable alternatives belong to the reader and one revision, not to a film segment.
+CREATE TABLE story_chapter_voices (
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    style         TEXT NOT NULL,
+    revision      TEXT NOT NULL,
+    position      INTEGER NOT NULL CHECK (position > 0),
+    pov           TEXT NOT NULL CHECK (pov IN ('male', 'female', 'third')),
+    narration     TEXT NOT NULL CHECK (length(narration) BETWEEN 1 AND 4800),
+    selected      INTEGER NOT NULL DEFAULT 0 CHECK (selected IN (0, 1)),
+    PRIMARY KEY (canonical_key, style, revision, user_id, position, pov)
+);
+CREATE UNIQUE INDEX chapter_voice_pick
+ON story_chapter_voices(canonical_key, style, revision, user_id, position) WHERE selected = 1;
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1693,4 +1710,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (18, "Personal short series sources and follows", USER_SCHEMA_V18),
     (19, "Public short drama directories and per-account verified episodes", USER_SCHEMA_V19),
     (20, "Resumable subtitle batches with per-item progress", USER_SCHEMA_V20),
+    (21, "Reader-owned chapter perspectives bound to a saved manuscript", USER_SCHEMA_V21),
 ]

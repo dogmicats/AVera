@@ -50,7 +50,7 @@ class StoryJobs:
                 return job.status()
         return {"ok": False, "detail": "写作进度已失效。请重新打开查看已保存的小说，没有自动重试。"}
 
-    def start(self, key: str, style: str, owner: int, write: Write) -> dict:
+    def start(self, key: str, style: str, owner: int, write: Write, *, one_per_reader: bool = False) -> dict:
         with self._lock:
             self._prune()
             running = [v for v in self._jobs.values() if v.finished is None]
@@ -59,6 +59,8 @@ class StoryJobs:
                     if job.owner == owner:
                         return job.status()
                     return {"ok": False, "detail": "这一版正在写作，完成后请重新打开阅读。"}
+                if one_per_reader and (job.key, job.owner) == (key, owner):
+                    return {"ok": False, "detail": "正在写这一稿的另一章，等它写完再切换。"}
             if len(running) >= 4:
                 return {"ok": False, "detail": "正在写其他小说。请稍后再试，本次尚未开始。"}
             new_job = _Job(key, style, owner)

@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
-from server.ai import story_shelf
+from server.ai import chapter_voice, story_shelf
 from server.auth import AuthPrincipal
 from server.config import VERSION
 from server.context import AppContext
@@ -519,6 +519,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         auto: int = 0,
         previous: bool = False,
         alongside: bool = False,
+        voices: bool = False,
         read_only: bool = False,
         revision: str = "",
         deferred: bool = False,
@@ -562,6 +563,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "error": str(res.get("detail") or "暂无可用视觉轻小说章节"),
                 "llm_configured": ctx.llm.is_configured("story"),
             }
+        if voices and not previous:
+            chapter_voice.decorate(ctx.db, res, principal.user_id)
         raw_pages = list(res.get("pages") or [])
         norm_pages: list[dict[str, Any]] = []
         story_title = str(res.get("story_title") or "")
@@ -602,7 +605,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "title": story_title,
             "story_title": story_title,
             "epigraph": epigraph,
-            "word_count": int(res.get("word_count") or 0),
+            "word_count": (sum(len("".join(str(p.get("narration") or "").split())) for p in norm_pages)
+                           if res.get("voice_revision") else int(res.get("word_count") or 0)),
+            **({"voice_revision": res["voice_revision"]} if res.get("voice_revision") else {}),
             "novelized": bool(res.get("novelized", True)),
             **({"warning": res["warning"]} if res.get("warning") else {}),
             "available_styles": list(res.get("available_styles") or []),
@@ -617,6 +622,38 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "updated_at": str(res.get("updated_at") or ""),
             "llm_configured": ctx.llm.is_configured("story"),
         }
+
+    @router.post("/story/{item_id}/voice")
+    def compat_chapter_voice(
+        item_id: int, body: dict[str, Any], principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        position = body.get("position")
+        if type(position) is not int or not 1 <= position <= 10000:
+            raise HTTPException(status_code=400, detail="请从正在阅读的章节选择视角。")
+        reader = chapter_voice.Reading(principal.user_id, ck, str(body.get("style")), str(body.get("revision")))
+        try:
+            return chapter_voice.change(
+                ctx.subtitles, reader, position, str(body.get("pov")), str(body.get("voice_revision")),
+                write=body.get("write") is True, permit=lambda: assert_can_use_ai(ctx, principal),
+            )
+        except chapter_voice.Changed as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except chapter_voice.Missing as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/story/{item_id}/voice")
+    def compat_chapter_progress(
+        item_id: int, wait_for: str, principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        return ctx.subtitles.story_jobs.poll(wait_for, "@voice/" + ck, principal.user_id)
 
     @router.post("/story/{item_id}/swap")
     def compat_story_swap(
@@ -641,6 +678,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         plot_only: int = 0,
         previous: bool = False,
         revision: str = "",
+        voice_revision: str = "",
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
@@ -654,8 +692,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 plot_only=bool(plot_only),
                 previous=previous,
                 revision=revision,
+                voice_revision=voice_revision,
                 user_id=principal.user_id,
             )
+        except chapter_voice.Changed as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return Response(

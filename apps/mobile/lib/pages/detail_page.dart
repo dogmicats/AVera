@@ -1745,45 +1745,94 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
 
   String _name(String key) => _styleLabels[key] ?? '已存版本';
 
+  String _voiceRevision = '';
+  int? _changingChapter;
+  static const _voices = {'female': '女主视角', 'male': '男主视角', 'third': '第三人称'};
+
+  bool _hasVoice(_StoryPageItem page) => !_previous && _voiceRevision.isNotEmpty &&
+      page.voice['position'] is int && (_canWrite || page.saved.isNotEmpty);
+
   Future<void> _choices(_StoryPageItem page, AveraPalette pal) async {
-    final options = page.readings;
-    if (options.isEmpty) return;
-    int selected = 0;
+    if (!_hasVoice(page) || _changingChapter != null) return;
+    final selected = page.voice['selected'];
+    final origin = _voices[page.voice['origin']];
+    final position = page.voice['position'] as int;
+    final choices = {
+      'original': origin == null ? '原文' : '原文 · $origin',
+      for (final entry in _voices.entries)
+        if (entry.key != page.voice['origin'] && (_canWrite || page.saved.contains(entry.key)))
+          entry.key: entry.value,
+    };
+    final app = AveraAppScope.of(context);
     final scope = _loadedScopeKey;
-    await showModalBottomSheet<void>(
+    final seq = _loadSeq;
+    bool reading() => mounted && seq == _loadSeq && scope == _loadedScopeKey &&
+        scope == _scopeKey(app) && app.isLoggedIn;
+    bool needsWriting(String option) => option != 'original' && !page.saved.contains(option);
+    final pick = await showModalBottomSheet<String>(
       context: context, backgroundColor: pal.bgRaised, isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(builder: (ctx, update) {
-        if (!mounted || scope != _scopeKey(AveraAppScope.of(ctx))) {
+      builder: (ctx) {
+        if (!reading() || scope != _scopeKey(AveraAppScope.of(ctx))) {
           return const SizedBox.shrink();
         }
-        final parts = options[selected]['passages'];
-        return SafeArea(child: SizedBox(
-          height: MediaQuery.sizeOf(ctx).height * .78,
-          child: Padding(padding: const EdgeInsets.fromLTRB(20, 12, 20, 16), child: Column(children: [
-            Row(children: [
-              const Expanded(child: Text('同幕对读', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold))),
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('回到原段')),
-            ]),
-            Wrap(spacing: 8, runSpacing: 6, children: [
-              for (int i = 0; i < options.length; i++)
-                ChoiceChip(label: Text(options[i]['previous'] == true ? '上一稿'
-                  : options[i]['style'] == _style ? '当前稿' : _name(_cleanText(options[i]['style']))),
-                  selected: selected == i, onSelected: (_) => update(() => selected = i)),
-            ]),
+        return SafeArea(child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('第 $position 章 · 换视角', style: TextStyle(fontSize: 17, color: pal.ink, fontWeight: FontWeight.bold)),
             const SizedBox(height: 10),
-            Expanded(child: ListView(key: ValueKey(selected), children: [
-              if (parts is List)
-                for (final raw in parts.whereType<Map>()) ...[
-                  Text(_cleanText(raw['title']), style: TextStyle(color: pal.ink, fontSize: 16, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  Text(_cleanText(raw['narration']), style: const TextStyle(height: 1.9, fontSize: 16)),
-                  const SizedBox(height: 22),
-                ],
-            ])),
-          ])),
+            Text(choices.keys.any(needsWriting)
+                ? '仅换这一章。新写会参考原文和前后章，使用模型额度。随时可以切回原文。'
+                : '只改变你阅读这章的视角，切换已存内容不使用模型。'),
+            for (final entry in choices.entries)
+              ListTile(
+                title: Text(entry.value), contentPadding: EdgeInsets.zero,
+                trailing: entry.key == selected ? const Icon(Icons.check) :
+                    Text(needsWriting(entry.key) ? '写这一章' : '直接读'),
+                onTap: entry.key == selected ? null : () => Navigator.pop(ctx, entry.key),
+              ),
+          ]),
         ));
-      }),
+      },
     );
+    if (!reading() || pick == null || pick == selected) return;
+    setState(() => _changingChapter = position);
+    void explain(String message) {
+      if (mounted && reading()) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+    try {
+      final response = await app.api.selectChapterVoice(widget.itemId,
+        style: _style, revision: _currentId, voiceRevision: _voiceRevision,
+        position: position, pov: pick, write: needsWriting(pick), stillReading: reading);
+      if (!reading()) return;
+      if (response['ok'] != true) {
+        final detail = _cleanText(response['detail'] ?? response['error']);
+        explain(detail.isEmpty ? '这次没能换视角，原文仍可阅读。' : detail);
+        return;
+      }
+      final res = await app.api.getUserStory(widget.itemId, style: _style,
+          auto: false, readOnly: true, stillReading: reading);
+      if (!reading()) return;
+      final document = _parseStoryResponse(res, widget.fallbackTitle);
+      if (document == null || res['active_revision'] != _currentId || res['style'] != _style ||
+          !document.pages.any((p) => p.voice['position'] == position && p.voice['selected'] == pick)) {
+        explain('这一稿已变化，请重新打开阅读。');
+        return;
+      }
+      setState(() {
+        _doc = document;
+        _voiceRevision = _cleanText(res['voice_revision']);
+      });
+    } on ApiException catch (e) {
+      explain(e.statusCode == 409 ? '这一稿已变化，请重新打开阅读。'
+          : e.statusCode == 403 ? '当前账号不能新写这一章，原文仍可阅读。'
+          : '暂时无法更新这一章，请稍后重新打开。');
+    } catch (_) {
+      explain('暂时无法更新这一章，请稍后重新打开。');
+    } finally {
+      if (reading()) setState(() => _changingChapter = null);
+    }
   }
 
   Future<bool> _confirm(String title, String note, String action) async {
@@ -1872,6 +1921,8 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       _style = '';
       _currentId = '';
       _priorId = '';
+      _voiceRevision = '';
+      _changingChapter = null;
       _doc = null;
       _errorTitle = '';
       _errorSubtitle = '';
@@ -1939,9 +1990,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         quote: quote,
         contextText: contextText,
         pov: _cleanText(m['pov']),
-        readings: m['readings'] is List
-            ? (m['readings'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
-            : [],
+        voice: m['voice'] is Map ? Map<String, dynamic>.from(m['voice']) : const {},
         images: images,
       ));
     }
@@ -1973,6 +2022,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
 
     final seq = ++_loadSeq;
     setState(() {
+      _changingChapter = null;
       _loading = true;
       _progress = '';
       _errorTitle = '';
@@ -2029,6 +2079,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         _previous = res['previous'] == true;
         _style = _cleanText(res['style']);
         _currentId = _cleanText(res['active_revision']);
+        _voiceRevision = _cleanText(res['voice_revision']);
         _priorId = _cleanText(res['previous_revision']);
         _canSwap = res['can_swap'] == true;
         final ids = res['available_styles'];
@@ -2201,9 +2252,15 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                     ),
                   ],
                 ),
-                if (page.pov.isNotEmpty)
-                  Text(page.pov == 'female' ? '女主视角' : (page.pov == 'male' ? '男主视角' : '第三人称'),
-                    style: TextStyle(fontSize: 12, color: pal.ink)),
+                if (_hasVoice(page))
+                  TextButton.icon(
+                    onPressed: _changingChapter == null ? () => _choices(page, pal) : null,
+                    icon: const Icon(Icons.record_voice_over_outlined, size: 17),
+                    label: Text(_changingChapter == page.voice['position']
+                        ? '正在换视角…' : '${_voices[page.pov] ?? "原文"} · 换视角'),
+                  )
+                else if (_voices.containsKey(page.pov))
+                  Text(_voices[page.pov]!, style: TextStyle(fontSize: 12, color: pal.ink)),
                 if (page.narration.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
@@ -2246,9 +2303,6 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                     ),
                   ),
                 ],
-                if (page.readings.isNotEmpty)
-                  TextButton.icon(onPressed: () => _choices(page, pal),
-                    icon: const Icon(Icons.chrome_reader_mode_outlined), label: const Text('同幕对读')),
                 if (page.contextText.isNotEmpty && page.pov.isEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
@@ -2357,7 +2411,7 @@ class _StoryPageItem {
     required this.quote,
     required this.contextText,
     required this.pov,
-    required this.readings,
+    required this.voice,
     required this.images,
   });
 
@@ -2369,6 +2423,7 @@ class _StoryPageItem {
   final String quote;
   final String contextText;
   final String pov;
-  final List<Map<String, dynamic>> readings;
+  final Map<String, dynamic> voice;
+  List get saved => voice['saved'] is List ? voice['saved'] as List : const [];
   final List<String> images;
 }

@@ -4,7 +4,7 @@ import re
 import pytest
 
 from server.ai import novel
-from server.ai.subtitles import SubtitleCue, SubtitlePlotService, _group_novel_chapters
+from server.ai.subtitles import SubtitleCue, SubtitlePlotService
 
 
 def story_beats():
@@ -13,7 +13,7 @@ def story_beats():
     for n in range(1, 19):
         start = result[-1]["end_ms"] if result else 1000
         end = start + (1000 if n <= 4 else 61000 if n < 11 or n in [12, 13, 15, 16] else 170000)
-        result.append(dict(idx=n, start_ms=start, end_ms=end, kind="plot" if n <= 4 or n in (15, 16, 18) else "nsfw",
+        result.append(dict(idx=n * 2 + 1, start_ms=start, end_ms=end, kind="plot" if n <= 4 or n in (15, 16, 18) else "nsfw",
                            title=f"来信{n}", detail={4: "她没有寄出信", 15: "还剩四天", 17: "最后一天"}.get(n, f"查找地址{n}"),
                            quote_text=f"信箱里第{n}张明信片", quote_ms=start + 75))
     return result
@@ -30,8 +30,7 @@ def text(n, pov):
 def write(monkeypatch, style="ultimate", mutation=""):
     svc = SubtitlePlotService.__new__(SubtitlePlotService)
     beats = story_beats()
-    groups = _group_novel_chapters(beats)
-    assert len(groups) == 10
+    assert len(beats) == 18
     calls = []
     def invoke(system, user, **kw):
         calls.append((system, user))
@@ -39,7 +38,7 @@ def write(monkeypatch, style="ultimate", mutation=""):
         assert kw["max_tokens"] <= 4096
         if len(calls) == 1:
             chs = [dict(idx=i, chapter_title=f"章名{i}", beat_plan=f"第{i}次出发",
-                        pov="male" if i % 2 else "female", tone="tension") for i in range(1, 11)]
+                        pov="male" if i % 2 else "female", tone="tension") for i in range(1, 19)]
             if mutation == "duplicate":
                 chs[-1]["idx"] = 2
             if mutation == "gap":
@@ -62,31 +61,41 @@ def write(monkeypatch, style="ultimate", mutation=""):
         if mutation == "bad_text":
             pages[0]["narration"] = ["error"]
         if mutation == "source_index":
-            pages[-1]["idx"] = groups[numbers[-1] - 1][0]["idx"]
+            pages[-1]["idx"] = beats[numbers[-1] - 1]["idx"]
         return {"pages": pages[::-1]}
 
     monkeypatch.setattr(svc, "_call_story_llm_json", invoke)
     cue = [SubtitleCue(n, n*99 + 1100, n*99 + 1120, f"第{n}封平信到了") for n in range(1, 24)]
     title, _, pages, done = svc._generate_ultimate_novel("TEST-01", {}, "", beats, cue, user_id=42, style=style)
     assert done and title == "雪地里的邮差"
-    assert len(pages) == 10
+    assert len(pages) == 18
     blocks = [list(map(int, re.findall(r"▶ 第(\d+)章", u))) for _, u in calls[1:]]
-    assert [n for group in blocks for n in group] == list(range(1, 11))
+    assert [n for group in blocks for n in group] == list(range(1, 19))
     assert all(sum(novel.PACE[p][0] + 125 for p in re.findall(r" (场面|过场|重场)，", u)
                    for p in [{"场面":"scene","过场":"bridge","重场":"linger"}[p]]) <= 2670 for _, u in calls[1:])
-    assert [p["idx"] for p in pages] == [g[0]["idx"] for g in groups]
-    assert [p["page"] for p in pages] == list(range(1, 11))
-    assert [p["end_ms"] for p in pages] == [g[-1]["end_ms"] for g in groups]
-    assert [p["title"] for p in pages][-6:] == [f"章名{i}" for i in range(5, 11)]
+    assert [p["idx"] for p in pages] == [b["idx"] for b in beats]
+    assert [p["page"] for p in pages] == list(range(1, 19))
+    assert [p["end_ms"] for p in pages] == [b["end_ms"] for b in beats]
+    assert [p["start_ms"] for p in pages] == [b["start_ms"] for b in beats]
+    missing = {"gap": {5}, "duplicate": {2, 18}}.get(mutation, set())
+    assert [p["title"] for p in pages] == [
+        beats[n - 1]["title"] if n in missing or (mutation == "calendar" and n == 2) else f"章名{n}"
+        for n in range(1, 19)
+    ]
     assert "她没有寄出信" in calls[0][1] and "她没有寄出信" in calls[1][1]
-    assert "第23封平信到了" in calls[1][1]
+    assert [ns for ns, (_, u) in zip(blocks, calls[1:]) if "第23封平信到了" in u] == [ns for ns in blocks if 3 in ns]
     assert all(f"远处钟声响了{block[-1]}次" in call[1] for block, call in zip(blocks[:-1], calls[2:]))
     assert any("重场，约" in user for _, user in calls[1:])
     assert "说话人" in calls[1][0] and "近义" in calls[1][0]
     assert all("还剩四天" in u and "最后一天" in u for _, u in calls)
     for i, p in enumerate(pages, 1):
-        assert p["pov"] == (novel.LONG_STYLES[style] or ("male" if i % 2 else "female"))
-        assert p["quote"] == f"信箱里第{p['idx']}张明信片" and p["quote_ms"] == p["start_ms"] + 75
+        if mutation == "no_switch":
+            assert p["pov"] in {"female", "third"}
+        elif i in missing:
+            assert p["pov"] == "third"
+        else:
+            assert p["pov"] == (novel.LONG_STYLES[style] or ("male" if i % 2 else "female"))
+        assert p["quote"] == f"信箱里第{i}张明信片" and p["quote_ms"] == p["start_ms"] + 75
         assert "frame_times" not in p
     return pages
 
@@ -97,7 +106,14 @@ def test_all_long_stories_have_full_context_and_fixed_voice_when_selected(monkey
     assert pages[0]["_reading"] == "book"
 
 
-@pytest.mark.parametrize("failure", ["gap", "duplicate", "no_switch", "clock", "prose_gap", "voices", "bad_text", "source_index"])
+@pytest.mark.parametrize("mutation", ["gap", "duplicate", "no_switch"])
+def test_recover_outline_without_dropping_facts_or_paying_for_a_second_outline(monkeypatch, mutation):
+    pages = write(monkeypatch, mutation=mutation)
+    assert len({p["pov"] for p in pages}) > 1
+    assert all(p["narration"] == text(i, "female") for i, p in enumerate(pages, 1))
+
+
+@pytest.mark.parametrize("failure", ["clock", "prose_gap", "voices", "bad_text", "source_index"])
 def test_never_silently_default_or_store_a_partial_story(monkeypatch, failure):
     with pytest.raises(novel.IncompleteDraft):
         write(monkeypatch, mutation=failure)
@@ -161,5 +177,5 @@ def test_numbered_source_dates_outrank_an_inventive_outline():
     assert novel.plan_focus("他问「退了没？」她回答「早退了」", "她看见车票。") == "她看见车票。"
     assert novel.plan_focus("没有回答，下一章又见面", "") == "没有回答"
     assert novel.clock_marks("第十二天") == [("day", 12)]
-    marks, _ = novel.chronology([[{"detail":"过去六天，剩下四天"}]])
+    marks, _ = novel.chronology([{"detail":"过去六天，剩下四天"}])
     assert "过去六天" in marks and "剩下四天" in marks

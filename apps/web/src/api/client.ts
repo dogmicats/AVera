@@ -28,6 +28,8 @@ import type {
   StillItem,
   StorageReport,
   StoryScriptResp,
+  ChapterVoice,
+  VoiceChoice,
   StreamItem,
   SubtitleAutoTask,
   SubtitleItem,
@@ -682,7 +684,7 @@ export async function fetchStoryScript(
   if (demo()) return getDemoStory(id, style);
   const qs = new URLSearchParams({
     style, regen: regen ? '1' : '0', auto: autoPreferCached ? '1' : '0',
-    alongside: '1', previous: opts.previous ? '1' : '0', read_only: opts.readOnly ? '1' : '0',
+    voices: '1', previous: opts.previous ? '1' : '0', read_only: opts.readOnly ? '1' : '0',
     revision: opts.revision || '', deferred: '1',
   });
   const read = (query: URLSearchParams) =>
@@ -693,9 +695,44 @@ export async function fetchStoryScript(
     opts.onProgress?.(response.written || 0, response.total || 0);
     await new Promise((resolve) => window.setTimeout(resolve, 2400));
     if (opts.signal?.aborted) throw new DOMException('已离开阅读页', 'AbortError');
-    response = await read(new URLSearchParams({ wait_for: response.job_id, read_only: '1', alongside: '1' }));
+    response = await read(new URLSearchParams({ wait_for: response.job_id, read_only: '1', voices: '1' }));
   }
   return response;
+}
+
+type VoiceStatus = { ok: boolean; job_id?: string; pending?: boolean; detail?: string };
+
+export async function switchChapterVoice(
+  id: number,
+  story: StoryScriptResp,
+  chapter: ChapterVoice,
+  pov: VoiceChoice,
+  write: boolean,
+  signal: AbortSignal,
+): Promise<StoryScriptResp> {
+  const url = `/api/user/story/${id}/voice`;
+  let status = await transport.request<VoiceStatus>(url, {
+    method: 'POST',
+    body: JSON.stringify({
+      style: story.style, revision: story.active_revision, voice_revision: story.voice_revision,
+      position: chapter.position, pov, write,
+    }),
+  });
+  // Never repeat the POST, even if the reader navigated away during a paid request.
+  while (status.pending) {
+    if (!status.job_id) throw new Error('没有取得写作进度。稍后重新打开查看即可。');
+    await new Promise((resolve) => window.setTimeout(resolve, 1200));
+    signal.throwIfAborted();
+    status = await transport.request<VoiceStatus>(`${url}?wait_for=${encodeURIComponent(status.job_id)}`, { cache: 'no-store' });
+  }
+  if (!status.ok) throw new Error(status.detail || '未能切换这一章，原文仍在。');
+  signal.throwIfAborted();
+  const fresh = await fetchStoryScript(id, story.style, false, false, { readOnly: true, signal });
+  if (!fresh.ok || fresh.active_revision !== story.active_revision ||
+      fresh.pages[chapter.position - 1]?.voice?.selected !== pov) {
+    throw new Error('这章的选择有变化，请重新打开查看。');
+  }
+  return fresh;
 }
 
 export async function swapStoryDrafts(id: number, story: StoryScriptResp): Promise<void> {
@@ -714,9 +751,10 @@ export async function exportStoryText(
   plotOnly = false,
   previous = false,
   revision = '',
+  voiceRevision = '',
 ): Promise<string> {
   if (demo()) return '';
-  const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
+  const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}&voice_revision=${encodeURIComponent(voiceRevision)}`;
   const res = await transport.request<string>(`/api/user/story/${id}/export${qs}`, { timeoutMs: 30000 });
   return typeof res === 'string' ? res : '';
 }

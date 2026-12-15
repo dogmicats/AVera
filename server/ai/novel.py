@@ -1,6 +1,7 @@
 """Editorial constraints for illustrated stories. Never call a model from a reader."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -126,6 +127,141 @@ def indexed(items: object, first: int, last: int, *, plan: bool = False) -> dict
     return out
 
 
+def numbered_parts(items: object, first: int, last: int) -> dict[int, dict]:
+    """Recover the unambiguous rows, never infer a missing middle from list position."""
+    if not isinstance(items, list):
+        return {}
+    pairs: list[tuple[int, dict]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("idx", item.get("chapter_idx", item.get("page")))
+        match = re.fullmatch(r"(?:第\s*)?([0-9]{1,4})(?:\s*章)?", str(raw).strip())
+        if match:
+            pairs.append((int(match[1]), item))
+    count = last - first + 1
+    numbers = {i for i, _ in pairs}
+    shift = 0
+    # A complete zero-based or batch-relative sequence is self-identifying.
+    # A lone wrong index is not. In particular, do not silently accept a
+    # film segment number for a different book chapter.
+    if len(items) == len(pairs) == count and count > 1:
+        if numbers == set(range(count)):
+            shift = first
+        elif first > 1 and numbers == set(range(1, count + 1)):
+            shift = first - 1
+    kept: dict[int, dict] = {}
+    ambiguous = set()
+    for n, row in pairs:
+        number = n + shift
+        if not first <= number <= last:
+            continue
+        value = dict(row, idx=number)
+        if number in kept and value != kept[number]:
+            ambiguous.add(number)
+        else:
+            kept[number] = value
+    return {n: row for n, row in kept.items() if n not in ambiguous}
+
+
+def _voice(value: object) -> str:
+    name = str(value or "").lower().strip()
+    if name in VOICES:
+        return name
+    return {"女主": "female", "女主视角": "female", "女主自述": "female", "她": "female",
+            "男主": "male", "男主视角": "male", "男主自述": "male", "他": "male",
+            "第三人称": "third", "第三视角": "third"}.get(name, "")
+
+
+def _narrator_interest(text: str, chars: dict, gender: str) -> int:
+    pronoun, role = ("她", "女主") if gender == "female" else ("他", "男主")
+    name = re.split(r"[，。；：、（(,:\s]", str(chars.get(gender) or ""))[0]
+    mentions = [pronoun, role]
+    if 2 <= len(name) <= 6 and name not in ("女主人公", "男主人公"):
+        mentions.append(name)
+    # Give a first-person turn to someone with something to decide or conceal.
+    return sum(min(2, text.count(w)) + 4 * bool(re.search(
+        re.escape(w) + r"[^，。！？]{0,8}(?:想|决定|问|说|拒绝|发现|回忆|记得|犹豫|装作|不敢|担心|误会|没有告诉)", text,
+    )) for w in mentions)
+
+
+def resolve_outline(items: object, pages: list[dict], fixed: str, characters: object) -> dict[int, dict]:
+    """The source owns order and facts. The model proposes emphasis and voice."""
+    count = len(pages)
+    entries = numbered_parts(items, 1, count)
+    if not count or not entries:
+        raise IncompleteDraft("没有收到可核对的全书大纲，未继续消耗正文额度。")
+    chars = characters if isinstance(characters, dict) else {}
+    outline = {}
+    for i, page in enumerate(pages, 1):
+        row = dict(entries.get(i, {}))
+        facts = str(page.get("narration") or "").strip()
+        if not row and not facts:
+            raise IncompleteDraft(f"第 {i} 章没有足够的情节依据，未开始写正文。")
+        row.update(idx=i, pov=fixed or _voice(row.get("pov")) or "third")
+        if not row.get("beat_plan"):
+            row["beat_plan"] = facts[:155]
+        if not row.get("tone"):
+            row["tone"] = page.get("tone", "atmosphere")
+        outline[i] = row
+
+    voices = {ch["pov"] for ch in outline.values()}
+    if fixed or count < 2 or len(voices) > 1:
+        return outline
+
+    # A uniform outline isn't a failed book. Leave its best parts in place
+    # and change only the point of view at the strongest, distinct turns.
+    main = next(iter(voices))
+    candidates = []
+    for i, page in enumerate(pages, 1):
+        text = str(page.get("narration") or "")
+        scores = {who: _narrator_interest(text, chars, who) for who in ("female", "male")}
+        if main == "third":
+            target = max(scores, key=scores.get)
+        else:
+            other = "male" if main == "female" else "female"
+            target = other if scores[other] > 0 else "third"
+        shift = int(i > 1 and page.get("kind") != pages[i - 2].get("kind"))
+        hinge = int(outline[i].get("tone") in ("tension", "escalation", "climax"))
+        score = scores.get(target, 0) + 2 * shift + 2 * hinge + int(1 < i < count)
+        candidates.append((score, i, target))
+    chosen: list[int] = []
+    for _, i, target in sorted(candidates, key=lambda c: (-c[0], c[1])):
+        if any(abs(i - earlier) < 3 for earlier in chosen):
+            continue
+        outline[i]["pov"] = target
+        # An interior monologue planned for the other person is not evidence.
+        outline[i]["beat_plan"] = str(pages[i - 1].get("narration") or "")[:155]
+        chosen.append(i)
+        if len(chosen) >= max(1, count // 4):
+            break
+    return outline
+
+
+def partial_array(raw: str, field: str) -> dict | None:
+    """A truncated final item cannot invalidate earlier, fully closed members."""
+    key = re.search(r'"' + re.escape(field) + r'"\s*:\s*\[', raw)
+    if not key:
+        return None
+    pos = key.end()
+    decoder = json.JSONDecoder()
+    good = []
+    while pos < len(raw) and len(good) < 24:
+        pos += len(raw[pos:]) - len(raw[pos:].lstrip())
+        try:
+            item, end = decoder.raw_decode(raw, pos)
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(item, dict):
+            break
+        good.append(item)
+        rest = raw[end:].lstrip()
+        if not rest.startswith(","):
+            break
+        pos = len(raw) - len(rest) + 1
+    return {field: good} if good else None
+
+
 def sample_dialogue(cues: list, count: int) -> list:
     """Include the closing beat even if the subtitle count is just above the budget."""
     if len(cues) <= count:
@@ -144,11 +280,11 @@ _DAYS = re.compile(rf"{_CLOCK.pattern}|最后一(?:天|日)|倒计时归零|{_N}
 _RECOLLECTION = re.compile(r"回忆|倒叙|想起|梦[里中]|曾经|如果|假如|仿佛|还[未没]|不是|以为|等到|直到|盼|以[前往]")
 
 
-def chronology(groups: list[list[dict]]) -> tuple[str, int | None]:
+def chronology(chapters: list[dict]) -> tuple[str, int | None]:
     times: list[str] = []
     last = None
-    for pos, grp in enumerate(groups, 1):
-        facts = " ".join(str(beat.get(k) or "") for beat in grp for k in ("title", "detail", "quote_text"))
+    for pos, beat in enumerate(chapters, 1):
+        facts = " ".join(str(beat.get(k) or "") for k in ("title", "detail", "quote_text"))
         marks = list(dict.fromkeys(m.group() for m in _DAYS.finditer(facts)))
         if marks:
             times.append(f"第{pos}章 " + "、".join(marks[:4]))
@@ -329,7 +465,8 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     ranks = []
     for i, page in enumerate(pages):
         weight = {"linger": 5, "bridge": -2}.get(wanted[i], 0)
-        weight += int(page["kind"] == "nsfw") * (3 if style == "erotica" else 2)
+        if wanted[i] != "bridge" and page["kind"] == "nsfw":
+            weight += 3 if style == "erotica" else 2
         weight += {"climax": 2, "escalation": 1, "tension": 1}.get(page["tone"], 0)
         ranks.append((weight, i))
     # Keep the strongest turns spacious. Don't let unhelpful "bridge" plans
@@ -338,7 +475,7 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     slow = {i for score, i in sorted(ranks, reverse=True)[:limit] if score > 0}
     return [
         "linger" if i in slow else
-        "bridge" if pace == "bridge" and 0 < i < len(pages)-1 and pages[i]["kind"] == "plot" else
+        "bridge" if pace == "bridge" and 0 < i < len(pages)-1 and not pages[i].get("spoiler") else
         "scene" for i, pace in enumerate(wanted)
     ]
 

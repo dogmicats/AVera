@@ -440,7 +440,18 @@ export interface StoryReading {
   }>;
 }
 
+export type Narrator = 'female' | 'male' | 'third';
+export type VoiceChoice = Narrator | 'original';
+
+export interface ChapterVoice {
+  position: number;
+  origin: Narrator | '';
+  selected: VoiceChoice;
+  saved: Narrator[];
+}
+
 export interface StoryPage {
+  voice?: ChapterVoice;
   readings?: StoryReading[];
   inline_dialogue?: boolean;
   idx: number;
@@ -472,6 +483,7 @@ export interface StoryResponse {
   previous?: boolean;
   active_revision?: string;
   previous_revision?: string;
+  voice_revision?: string;
   rewrite_failed?: boolean;
   can_swap?: boolean;
   ok: boolean;

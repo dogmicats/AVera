@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, X } from 'lucide-react';
-import { formatMs } from '@/adapters/player';
-import type { StoryPage, StoryReading } from '@/types/amane';
+import React, { useRef } from 'react';
+import { Check, ChevronDown, LoaderCircle, X } from 'lucide-react';
+import type { Narrator, StoryPage, VoiceChoice } from '@/types/amane';
 
 export const STORY_STYLE_OPTIONS = [
   { id: 'ultimate', label: '交织叙事', shortLabel: '交织叙事', desc: '多视角，每章一人讲，文风随情绪变化' },
@@ -12,102 +11,78 @@ export const STORY_STYLE_OPTIONS = [
   { id: 'noir', label: '速览', shortLabel: '速览', desc: '短句分幕，快速读完情节' },
 ];
 
-function name(style: string) {
-  return STORY_STYLE_OPTIONS.find((opt) => opt.id === style)?.label || '其他写法';
-}
+const voices: Record<Narrator, { label: string; hint: string }> = {
+  female: { label: '女主视角', hint: '听她讲，那时她在想什么' },
+  male: { label: '男主视角', hint: '从他看见和误解的地方读起' },
+  third: { label: '第三人称', hint: '跟着人物，留意两个人之间的细节' },
+};
 
-function tabName(opt: StoryReading, original: string) {
-  if (opt.previous) return '上一稿';
-  if (opt.style === original) return '当前稿';
-  return name(opt.style);
-}
+type Props = {
+  page: StoryPage;
+  canWrite: boolean;
+  busy: boolean;
+  disabled: boolean;
+  onChoose: (choice: VoiceChoice, write: boolean) => void;
+};
 
-function Prose({ title, text, time }: { title: string; text: string; time: number }) {
+/** The manuscript and alternatives all occupy the same space in the reader. */
+export function ChapterVoicePicker({ page, canWrite, busy, disabled, onChoose }: Props) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const voice = page.voice;
+  if (!voice || (!canWrite && !voice.saved.length)) return null;
+  const { position, origin, selected, saved } = voice;
+  const choices: VoiceChoice[] = ['original', ...(Object.keys(voices) as Narrator[]).filter((key) =>
+    key !== origin && (canWrite || saved.includes(key)))];
+  const label = selected !== 'original' ? voices[selected].label : origin ? voices[origin].label : '原文';
+  const needsWriting = (key: VoiceChoice) => key !== 'original' && !saved.includes(key);
   return (
-    <article className="space-y-3">
-      <h3 className="font-semibold text-[var(--ink)] flex items-center justify-between gap-2">
-        {title}
-        <span className="text-xs text-[var(--text-dim)] tabular-nums">{formatMs(time)}</span>
-      </h3>
-      {text.split(/\n+/).filter(Boolean).map((para, i) => (
-        <p key={i} className="text-[15px] leading-8 tracking-wide break-words">{para}</p>
-      ))}
-    </article>
-  );
-}
-
-export function StoryReadings({ page, style, previous }: { page: StoryPage; style: string; previous: boolean }) {
-  const [selected, select] = useState<number | null>(null);
-  const panel = useRef<HTMLDialogElement>(null);
-  const copy = useRef<HTMLDivElement>(null);
-  const choices = page.readings || [];
-  const first = choices.findIndex((alt) =>
-    (page.pov !== 'female' && alt.style === 'diary_female') || (page.pov !== 'male' && alt.style === 'diary_male'));
-  const current = selected == null ? undefined : choices[selected];
-  const open = selected !== null;
-  useEffect(() => {
-    if (!open) return;
-    const dialog = panel.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, [open]);
-  useEffect(() => { copy.current?.scrollTo({ top: 0 }); }, [selected]);
-  if (!choices.length) return null;
-  const hasOther = choices.some((opt) => opt.style !== style);
-  const same = previous ? '上一稿' : name(style);
-  const activate = (pos: number) => select(pos);
-  return (
-    <div>
-      <button type="button" className="inline-flex items-center gap-2 text-sm font-medium rounded-full py-2 px-3 text-[var(--ink)] bg-[var(--card-hi)] hover:bg-white/10 cursor-pointer"
-        onClick={() => activate(first >= 0 ? first : 0)} aria-haspopup="dialog">
-        <BookOpen className="size-4" />
-        {hasOther ? '同幕对读' : previous ? '对照当前稿' : '对照上一稿'}
-        {first >= 0 && <span className="text-[var(--text-dim)] text-xs">{choices[first].style === 'diary_female' ? '她怎么想' : '他怎么想'}</span>}
+    <>
+      <button type="button" aria-haspopup="dialog" aria-label={`第 ${position} 章换视角，${label}`}
+        data-testid={`chapter-voice-${position}`} disabled={disabled} onClick={() => dialog.current?.showModal()}
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--card-hi)] text-xs text-[var(--ink)] hover:bg-[var(--soft)] cursor-pointer disabled:cursor-default">
+        {busy ? <><LoaderCircle className="size-3.5 animate-spin" /> 正在切换本章</> : (
+          <>{label}<span className="text-[var(--text-dim)]">换视角</span><ChevronDown className="size-3.5" /></>
+        )}
       </button>
-      {open && (
-        <dialog ref={panel} aria-label="同幕对读" onCancel={() => select(null)}
-          onClick={(e) => { if (e.target === e.currentTarget) select(null); }}
-          className="m-auto rounded-3xl w-[min(94vw,1040px)] max-h-[88dvh] p-0 bg-[var(--bg-root)] text-white border border-[var(--stroke-hi)] shadow-2xl backdrop:bg-black/70">
-          <div className="flex flex-col max-h-[87dvh]">
-            <header className="p-4 sm:p-6 space-y-3 border-b border-[var(--stroke)] bg-[var(--card-hi)]">
-              <div className="flex items-center justify-between gap-2">
-                <strong>同幕对读</strong>
-                <button type="button" onClick={() => select(null)} className="inline-flex gap-1.5 items-center text-sm text-[var(--text-dim)] hover:text-white cursor-pointer p-1">
-                  回到原段 <X className="size-4" />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button type="button" aria-pressed={selected === -1} onClick={() => activate(-1)}
-                  className="md:hidden py-2 px-3 rounded-full text-xs bg-[var(--card-hi)] aria-pressed:text-[var(--ink)] aria-pressed:ring-1 cursor-pointer">
-                  {same}
-                </button>
-                {choices.map((choice, i) => (
-                  <button key={choice.style} type="button" aria-pressed={selected === i} onClick={() => activate(i)}
-                    className="py-2 px-3 rounded-full text-xs bg-[var(--card-hi)] hover:bg-white/10 aria-pressed:text-[var(--ink)] aria-pressed:ring-1 cursor-pointer">
-                    {tabName(choice, style)}
-                  </button>
-                ))}
-              </div>
-            </header>
-            <div className="min-h-0 flex-1 grid md:grid-cols-2">
-              <div className={`min-h-0 overflow-y-auto overscroll-contain p-5 sm:p-7 md:border-r border-[var(--stroke)] ${selected === -1 ? '' : 'hidden md:block'}`}>
-                <p className="text-xs mb-4 text-[var(--text-dim)]">正在读 · {same}</p>
-                <Prose title={page.title} time={page.start_ms} text={page.narration} />
-              </div>
-              {current && (
-                <div ref={copy} className="min-h-0 overflow-y-auto overscroll-contain p-5 sm:p-7 space-y-5">
-                  <p className="text-xs text-[var(--text-dim)]">
-                    {tabName(current, style)} · {current.passages.length > 1 ? `对应 ${current.passages.length} 幕` : '同一时段'}
-                  </p>
-                  {current.passages.map((part) => (
-                    <Prose key={part.number} title={part.title} text={part.narration} time={part.start_ms} />
-                  ))}
-                </div>
-              )}
+      <dialog ref={dialog} aria-label="本章换视角"
+        onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}
+        className="m-auto w-[min(94vw,430px)] max-h-[90dvh] overflow-y-auto rounded-3xl bg-[var(--bg-root)] text-white border border-[var(--stroke-hi)] shadow-2xl backdrop:bg-black/70 p-0">
+        <section className="p-5 sm:p-6">
+          <header className="flex items-start gap-3 mb-5">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-[var(--ink)] truncate">第 {position} 章 · {page.title}</p>
+              <h3 className="mt-1.5 text-xl font-semibold">这一章，换谁来讲？</h3>
             </div>
+            <button type="button" aria-label="继续阅读" onClick={() => dialog.current?.close()}
+              className="p-2 text-[var(--text-dim)] hover:text-white cursor-pointer"><X className="size-5" /></button>
+          </header>
+          <div className="space-y-2">
+            {choices.map((key) => {
+              const active = key === selected;
+              const write = needsWriting(key);
+              return (
+                <button type="button" key={key} aria-pressed={active} disabled={active || disabled}
+                  className="flex gap-3 items-center text-left w-full p-3.5 rounded-2xl bg-[var(--card-hi)] enabled:hover:bg-[var(--soft)] aria-pressed:ring-1 aria-pressed:ring-[var(--ink)] enabled:cursor-pointer"
+                  onClick={() => { dialog.current?.close(); onChoose(key, write); }}>
+                  <span className="min-w-0 grow">
+                    <span className="block font-medium text-sm">{key === 'original' ? (origin ? `原文 · ${voices[origin].label}` : '原文') : voices[key].label}</span>
+                    <span className="block text-xs leading-5 text-[var(--text-dim)] mt-1">
+                      {key === 'original' ? '保留这一稿原来的叙述' : voices[key].hint}
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-1 text-xs font-medium text-[var(--ink)] shrink-0">
+                    {active ? <><Check className="size-4" /> 正在读</> : key === 'original' ? '切回原文' : write ? '写这一章' : '直接切换'}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-        </dialog>
-      )}
-    </div>
+          <p className="text-xs leading-5 text-[var(--text-dim)] mt-4">
+            {choices.some(needsWriting) ? '点「写这一章」会把本章和前后章衔接处交给写作模型，可能消耗额度。' : ''}
+            只改变你读到的这一章。写过的视角随时切换，原文一直保留。
+          </p>
+        </section>
+      </dialog>
+    </>
   );
 }

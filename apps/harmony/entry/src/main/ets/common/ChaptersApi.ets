@@ -306,7 +306,15 @@ export interface StoryReading {
   passages: StoryPassage[];
 }
 
+export interface ChapterVoice {
+  position: number;
+  origin: string;
+  selected: string;
+  saved: string[];
+}
+
 export interface StoryPage {
+  voice?: ChapterVoice;
   idx: number;
   inline_dialogue?: boolean;
   readings?: StoryReading[];
@@ -326,6 +334,7 @@ export interface StoryPage {
 }
 
 export interface StoryScriptResp {
+  voice_revision?: string;
   pending?: boolean;
   job_id?: string;
   total?: number;
@@ -349,8 +358,7 @@ export interface StoryScriptResp {
   pages: StoryPage[];
 }
 
-// Comparison depends on which editions the current account can open. Read from
-// the server's saved books rather than a cross-account in-memory copy.
+// Narration choices belong to the current reader and a specific revision.
 export async function fetchStoryScript(
   mid: number,
   style: string = 'ultimate',
@@ -362,7 +370,7 @@ export async function fetchStoryScript(
   progress?: (done: number, total: number) => void
 ): Promise<StoryScriptResp> {
   const qs: string = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=${autoPreferCached ? 1 : 0}`
-    + `&alongside=1&previous=${previous ? 1 : 0}&read_only=${readOnly ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
+    + `&voices=1&previous=${previous ? 1 : 0}&read_only=${readOnly ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
   const session: AccountSession = Store.I.captureSession();
   const url: string = `${Store.I.user}/api/user/story/${mid}`;
   const raw: string = await httpGet(`${url}${qs}&deferred=1`, Store.I.token, 90000);
@@ -379,13 +387,37 @@ export async function fetchStoryScript(
     if (!Store.I.isSessionCurrent(session)) {
       throw new Error('登录状态已变化');
     }
-    const status: string = await httpGet(`${url}?wait_for=${encodeURIComponent(ticket)}&read_only=1&alongside=1`, Store.I.token);
+    const status: string = await httpGet(`${url}?wait_for=${encodeURIComponent(ticket)}&read_only=1&voices=1`, Store.I.token);
     data = JSON.parse(status) as StoryScriptResp;
   }
   if (!Array.isArray(data.pages)) {
     data.pages = [];
   }
   return data;
+}
+
+interface VoiceStatus {
+  pending?: boolean;
+  job_id?: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export async function switchChapterVoice(mid: number, style: string, revision: string, stamp: string,
+  voice: ChapterVoice, target: string, write: boolean): Promise<string> {
+  const session: AccountSession = Store.I.captureSession();
+  const url: string = `${Store.I.user}/api/user/story/${mid}/voice`;
+  let data = JSON.parse(await httpPost(url, Store.I.token, JSON.stringify({
+    style: style, revision: revision, voice_revision: stamp, position: voice.position, pov: target, write: write
+  }))) as VoiceStatus;
+  while (data.pending) {
+    const ticket: string = data.job_id || '';
+    if (!ticket) return '没有取得进度，请稍后打开小说查看。';
+    await new Promise<void>((resolve) => { setTimeout(() => resolve(), 1200); });
+    if (!Store.I.isSessionCurrent(session)) throw new Error('登录状态已变化');
+    data = JSON.parse(await httpGet(`${url}?wait_for=${encodeURIComponent(ticket)}`, Store.I.token)) as VoiceStatus;
+  }
+  return data.ok ? '' : (data.detail || '未能切换，原文仍保留。');
 }
 
 export async function swapStoryDrafts(mid: number, style: string, current: string, previous: string): Promise<void> {
@@ -400,9 +432,10 @@ export async function exportStoryFile(
   format: string = 'html',
   plotOnly: boolean = false,
   previous: boolean = false,
-  revision: string = ''
+  revision: string = '',
+  voiceRevision: string = ''
 ): Promise<ArrayBuffer> {
-  const qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}`;
+  const qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}&voice_revision=${encodeURIComponent(voiceRevision)}`;
   return await httpGetBytes(`${Store.I.user}/api/user/story/${mid}/export${qs}`, Store.I.token);
 }
 

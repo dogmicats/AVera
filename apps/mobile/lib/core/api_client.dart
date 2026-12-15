@@ -486,7 +486,7 @@ class AveraApiClient {
         query: {
           if (auto) 'auto': '1',
           if (style.isNotEmpty) 'style': style,
-          'alongside': '1',
+          'voices': '1',
           if (readOnly) 'read_only': '1',
           if (previous) 'previous': '1',
           'deferred': '1',
@@ -503,7 +503,34 @@ class AveraApiClient {
       onProgress?.call(response['written'] as int? ?? 0, response['total'] as int? ?? 0);
       await Future<void>.delayed(const Duration(milliseconds: 2400));
       if (stillReading != null && !stillReading()) return {};
-      response = await getJson(path, query: {'read_only': '1', 'wait_for': ticket, 'alongside': '1'});
+      response = await getJson(path, query: {'read_only': '1', 'wait_for': ticket, 'voices': '1'});
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> selectChapterVoice(
+    int itemId, {
+    required String style,
+    required String revision,
+    required String voiceRevision,
+    required int position,
+    required String pov,
+    required bool write,
+    required bool Function() stillReading,
+  }) async {
+    final path = '/api/user/story/$itemId/voice';
+    var response = await postJson(path, body: {
+      'style': style, 'revision': revision, 'voice_revision': voiceRevision,
+      'position': position, 'pov': pov, if (write) 'write': true,
+    });
+    while (response['pending'] == true) {
+      final ticket = response['job_id'];
+      if (ticket is! String || ticket.isEmpty) {
+        throw const FormatException('未取得写作进度');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      if (!stillReading()) return {};
+      response = await getJson(path, query: {'wait_for': ticket});
     }
     return response;
   }

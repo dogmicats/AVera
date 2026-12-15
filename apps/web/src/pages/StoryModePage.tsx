@@ -12,15 +12,15 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
-import { exportStoryText, fetchItemDetail, fetchStoryScript, swapStoryDrafts } from '@/api/client';
+import { exportStoryText, fetchItemDetail, fetchStoryScript, swapStoryDrafts, switchChapterVoice } from '@/api/client';
 import { getArtworkAccountScope } from '@/components/media/CardArtwork';
-import { STORY_STYLE_OPTIONS, StoryReadings } from '@/components/StoryReadings';
+import { STORY_STYLE_OPTIONS, ChapterVoicePicker } from '@/components/StoryReadings';
 import { invalidateExperienceCapabilities, useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
-import type { StoryPage } from '@/types/amane';
+import type { StoryPage, VoiceChoice } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
 
@@ -138,6 +138,17 @@ export const StoryModePage: React.FC = () => {
   const [confirmRegen, setConfirmRegen] = useState(false);
 
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
+  const readingHeader = useRef<HTMLElement>(null);
+  const [readingTop, setReadingTop] = useState(96);
+  useEffect(() => {
+    const header = readingHeader.current;
+    if (!header) return;
+    const measure = () => setReadingTop(header.offsetHeight + 14);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const regenTimerRef = useRef<number | null>(null);
 
@@ -225,7 +236,52 @@ export const StoryModePage: React.FC = () => {
         'danger',
       ),
   });
-  const isFetching = loadingStory || regenerate.isPending || swap.isPending;
+  const [switching, setSwitching] = useState(0);
+  const activeSwitch = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setSwitching(0);
+    return () => {
+      activeSwitch.current?.abort();
+      activeSwitch.current = null;
+    };
+  }, [account, metaId]);
+  const isFetching = loadingStory || regenerate.isPending || swap.isPending || switching > 0;
+  const changeVoice = async (page: StoryPage, target: VoiceChoice, write: boolean) => {
+    if (activeSwitch.current || isFetching || !story?.voice_revision || !page.voice || previous) return;
+    const controller = new AbortController();
+    activeSwitch.current = controller;
+    setSwitching(page.voice.position);
+    setConfirmRegen(false);
+    setExportMenuOpen(false);
+    try {
+      const fresh = await switchChapterVoice(metaId, story, page.voice, target, write, controller.signal);
+      if (controller.signal.aborted) return;
+      queryClient.removeQueries({ queryKey: scope, type: 'inactive' });
+      queryClient.setQueryData(storyKey, fresh);
+      if (write) pushToast(`第 ${page.voice.position} 章已换好视角，原文仍保留`, 'accent');
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      const known = e instanceof TransportError && [400, 403, 404, 409, 429].includes(e.status);
+      const reason = e instanceof TransportError && !known ? '暂时没有收到结果。稍后重新打开小说查看，不会自动重写。'
+        : e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) ? e.message : '这次没能切换，原文仍保留。';
+      pushToast(reason, 'danger');
+      if (known && e.status === 409) {
+        const current = await fetchStoryScript(metaId, story.style, false, false, { readOnly: true }).catch(() => null);
+        if (current?.ok && !controller.signal.aborted) queryClient.setQueryData(storyKey, current);
+      }
+    } finally {
+      if (activeSwitch.current === controller) {
+        activeSwitch.current = null;
+        setSwitching(0);
+      }
+    }
+  };
+  const voicePicker = (page: StoryPage) => !previous && story?.voice_revision && page.voice &&
+    (canGenerateStory || page.voice.saved.length > 0) ? (
+      <ChapterVoicePicker key={page.voice.position} page={page} canWrite={canGenerateStory}
+        disabled={isFetching} busy={switching === page.voice.position}
+        onChoose={(target, write) => void changeVoice(page, target, write)} />
+    ) : null;
   const cacheBadge = story?.cached === true && story.novelized !== false ? (
     <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已保存</span>
   ) : null;
@@ -283,6 +339,7 @@ export const StoryModePage: React.FC = () => {
   useEffect(() => {
     if (isBookMode || pages.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if (e.key === 'ArrowRight') {
         e.preventDefault();
         setCurIdx((i) => Math.min(pages.length - 1, i + 1));
@@ -404,8 +461,12 @@ export const StoryModePage: React.FC = () => {
     let content = '';
     try {
       content = await exportStoryText(metaId, story.style, fmt, plotOnly, previous,
-        previous ? story.previous_revision : story.active_revision);
-    } catch {
+        previous ? story.previous_revision : story.active_revision, story.voice_revision);
+    } catch (error) {
+      if (error instanceof TransportError && [401, 403, 404, 409].includes(error.status)) {
+        pushToast('稿件或权限已经变化，请重新打开后再导出。', 'danger');
+        return;
+      }
       // Escaped local fallback
     }
     if (!content) {
@@ -450,7 +511,7 @@ export const StoryModePage: React.FC = () => {
       <AmbientBackdrop dominant={detail?.palette?.dominant} secondary={detail?.palette?.secondary} />
 
       {/* 顶部进度条 + 标题 + 文风菜单（1:1 对齐 StoryModePage.ets） */}
-      <header className="sticky top-0 z-30 glass-bar bg-[var(--bg-root)]/95 backdrop-blur-xl border-b border-[var(--stroke)]">
+      <header ref={readingHeader} className="sticky top-0 z-30 glass-bar bg-[var(--bg-root)]/95 backdrop-blur-xl border-b border-[var(--stroke)]">
         {pages.length > 0 ? (
           <div className="flex gap-1 px-4 pt-2">
             {pages.map((pg, i) => (
@@ -502,7 +563,7 @@ export const StoryModePage: React.FC = () => {
             {showStoryActions && visibleStyleOptions.length > 0 ? (
               visibleStyleOptions.length > 1 ? (
                 <div ref={styleMenuRef} className="relative">
-                  <GlassCapsule size="sm" active={styleMenuOpen} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
+                  <GlassCapsule size="sm" active={styleMenuOpen} disabled={switching > 0} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
                     {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
                   </GlassCapsule>
                   {styleMenuOpen ? (
@@ -570,14 +631,14 @@ export const StoryModePage: React.FC = () => {
 
             {canGenerateStory && !previous ? (
               <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
-                <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${regenerate.isPending ? 'animate-spin' : ''}`} />
                 {confirmRegen ? '再点确认重写' : '重写'}
               </GlassCapsule>
             ) : null}
 
             {pages.length > 0 ? (
               <div ref={exportMenuRef} className="relative">
-                <GlassCapsule size="sm" active={exportMenuOpen} onClick={() => setExportMenuOpen((v) => !v)}>
+                <GlassCapsule size="sm" active={exportMenuOpen} disabled={switching > 0} onClick={() => setExportMenuOpen((v) => !v)}>
                   <Download className="w-3.5 h-3.5" /> 导出
                 </GlassCapsule>
                 {exportMenuOpen ? (
@@ -776,15 +837,15 @@ export const StoryModePage: React.FC = () => {
             const pov = povBadge(pg.pov);
             const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
             return (
-              <article id={`story-ch-${idx}`} key={pg.idx} className="space-y-4 scroll-mt-24">
-                <div className="flex items-center gap-2 text-[11px]">
+              <article id={`story-ch-${idx}`} key={pg.idx} className="space-y-4" style={{ scrollMarginTop: readingTop }}>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
                   <span className="font-bold tracking-wider text-[var(--ink)] tabular-nums">
                     第 {fmtSceneNum(idx + 1)} 章
                   </span>
                   <span className="text-[#8C877E] tabular-nums">{formatMs(pg.start_ms)}</span>
-                  {pov ? (
+                  {voicePicker(pg) ?? (pov ? (
                     <span className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${pov.cls}`}>{pov.text}</span>
-                  ) : null}
+                  ) : null)}
                   {pg.kind === 'nsfw' && !pg.inline_dialogue ? (
                     <span className="px-1.5 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/20">高潮</span>
                   ) : null}
@@ -863,7 +924,6 @@ export const StoryModePage: React.FC = () => {
                   </div>
                 ) : null}
 
-                <StoryReadings page={pg} style={story?.style || effectiveStyle} previous={previous} />
                 {idx < pages.length - 1 ? (
                   <div className="text-center text-white/35 tracking-[0.6em] text-sm pt-4">···</div>
                 ) : null}
@@ -883,7 +943,7 @@ export const StoryModePage: React.FC = () => {
         /* === 模式 B：其余 5 种经典分幕文风（轻小说 / 女主 / 男主 / 速览 / 官能） === */
         (() => {
           const frames = pageFrames(activePage);
-          const quote = cleanQuote(activePage.quote);
+          const quote = activePage.inline_dialogue ? '' : cleanQuote(activePage.quote);
           const narrationCls =
             effectiveStyle === 'erotica'
               ? 'text-[#FFEDF2] tracking-[0.02em]'
@@ -947,6 +1007,7 @@ export const StoryModePage: React.FC = () => {
                     <span className="px-2 py-0.5 rounded-md text-[10px] text-[var(--gold)] bg-[#FFD06B]/16">终章</span>
                   ) : null}
                   <span className="font-semibold text-white">{activePage.title}</span>
+                  {voicePicker(activePage)}
                   {activePage.context ? (
                     <span className="text-[11px] text-white/55 ml-auto truncate">{activePage.context}</span>
                   ) : null}
@@ -983,8 +1044,6 @@ export const StoryModePage: React.FC = () => {
                     <p className="text-[14px] font-medium text-white leading-relaxed">「{quote}」</p>
                   </div>
                 ) : null}
-
-                <StoryReadings key={activePage.idx} page={activePage} style={story?.style || effectiveStyle} previous={previous} />
 
                 {/* 底部翻幕控制或末幕进入正片 */}
                 <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">

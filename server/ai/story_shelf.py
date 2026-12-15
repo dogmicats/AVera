@@ -102,6 +102,17 @@ def store(conn, key: str, style: str, raw: str, when: str, expected: str, *, off
             return True
         conn.execute(sql, (key, PRIOR + style, prior.content, prior.updated_at))
     conn.execute(sql, (key, style, raw, when))
+    # Bound each reader's choices to the two recoverable manuscripts. An
+    # offline re-analysis is never a reason to discard an existing book.
+    if not offline:
+        slots = editions(conn, key)
+        kept = [e.revision for name, e in slots.items() if name in (style, PRIOR + style)]
+        if kept:
+            placeholders = ",".join("?" for _ in kept)
+            conn.execute(
+                "DELETE FROM story_chapter_voices WHERE canonical_key=? AND style=? "
+                f"AND revision NOT IN ({placeholders})", (key, style, *kept),
+            )
     return True
 
 

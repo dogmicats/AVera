@@ -11,7 +11,7 @@ import { DetailParams, MediaPalette } from '../common/Types';
 import { GlassBack } from '../view/GlassKit';
 import { GlowOrb } from '../view/Fx';
 import {
-  StoryModeParams, StoryPage, StoryPassage, StoryReading, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs,
+  StoryModeParams, StoryPage, ChapterVoice, switchChapterVoice, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs,
   swapStoryDrafts
 } from '../common/ChaptersApi';
 import {
@@ -73,8 +73,10 @@ struct StoryModePage {
   @State priorRevision: string = '';
   @State canSwap: boolean = false;
   @State confirmSwap: boolean = false;
-  @State compareOptions: StoryReading[] = [];
-  @State compareIndex: number = 0;
+  @State voiceRevision: string = '';
+  @State voicePanel: ChapterVoice = { position: 0, origin: '', selected: 'original', saved: [] };
+  @State showVoice: boolean = false;
+  @State switching: number = 0;
   @State allPages: StoryPage[] = [];
   @State pages: StoryPage[] = [];
   @State plotOnly: boolean = false;
@@ -128,8 +130,8 @@ struct StoryModePage {
   }
 
   onBackPress(): boolean {
-    if (this.compareOptions.length > 0) {
-      this.compareOptions = [];
+    if (this.showVoice) {
+      this.showVoice = false;
       return true;
     }
     if (this.lightboxOpen) {
@@ -156,7 +158,7 @@ struct StoryModePage {
   }
 
   private onTapRegen(): void {
-    if (this.loading || !this.canGenerateStory()) {
+    if (this.loading || this.switching > 0 || !this.canGenerateStory()) {
       return;
     }
     this.showStyleMenu = false;
@@ -444,14 +446,14 @@ struct StoryModePage {
   }
 
   private async runExport(fmt: string, mode: string): Promise<void> {
-    if (this.exporting || this.metaId <= 0 || this.allPages.length === 0) {
+    if (this.exporting || this.switching > 0 || this.metaId <= 0 || this.allPages.length === 0) {
       return;
     }
     this.exporting = true;
     this.showExportMenu = false;
     try {
       const buf: ArrayBuffer = await exportStoryFile(this.metaId, this.style, fmt, this.plotOnly,
-        this.previous, this.previous ? this.priorRevision : this.activeRevision);
+        this.previous, this.previous ? this.priorRevision : this.activeRevision, this.voiceRevision);
       const fileName: string = this.buildExportFileName(fmt);
       const ctx = getContext(this) as common.UIAbilityContext;
       if (mode === 'share') {
@@ -594,6 +596,9 @@ struct StoryModePage {
       this.readingBook = res.reading === 'book';
       this.activeRevision = res.active_revision || '';
       this.priorRevision = res.previous_revision || '';
+      this.voiceRevision = res.voice_revision || '';
+      this.showVoice = false;
+      this.switching = 0;
       this.canSwap = res.can_swap === true;
       this.previous = res.previous === true;
       this.confirmSwap = false;
@@ -630,7 +635,7 @@ struct StoryModePage {
     this.loading = false;
   }
 
-  private applyFilter(): void {
+  private applyFilter(reset: boolean = true): void {
     if (!this.plotOnly) {
       this.pages = this.allPages;
     } else {
@@ -642,7 +647,7 @@ struct StoryModePage {
       }
       this.pages = onlyPlot.length > 0 ? onlyPlot : this.allPages;
     }
-    this.curIdx = 0;
+    if (reset) this.curIdx = 0;
   }
 
   private fmtSceneNum(n: number): string {
@@ -652,7 +657,7 @@ struct StoryModePage {
   private selectStyle(nextStyle: string): void {
     this.showStyleMenu = false;
     this.showTocMenu = false;
-    if (nextStyle === this.style) {
+    if (nextStyle === this.style || this.switching > 0) {
       return;
     }
     if (!this.canGenerateStory() && !this.isStyleReadable(nextStyle)) {
@@ -758,54 +763,112 @@ struct StoryModePage {
     }
   }
 
-  private openReadings(pg: StoryPage): void {
-    this.compareOptions = pg.readings || [];
-    this.compareIndex = 0;
+  private canSwitch(pg: StoryPage): boolean {
+    return !this.previous && this.voiceRevision.length > 0 && pg.voice !== undefined &&
+      (this.canGenerateStory() || pg.voice.saved.length > 0);
+  }
+
+  private async changeVoice(target: string): Promise<void> {
+    if (this.loading || this.switching > 0 || this.previous || !this.showVoice) return;
+    const choice = this.voicePanel;
+    this.showVoice = false;
+    if (target === choice.selected) return;
+    const write = target !== 'original' && choice.saved.indexOf(target) < 0;
+    if (write && !this.canGenerateStory()) return;
+    const sess: AccountSession = Store.I.captureSession();
+    const seq: number = ++this.loadSeq;
+    this.switching = choice.position;
+    this.confirmRegen = false;
+    try {
+      const message = await switchChapterVoice(this.metaId, this.style, this.activeRevision, this.voiceRevision,
+        choice, target, write);
+      if (seq !== this.loadSeq || !Store.I.isSessionCurrent(sess)) return;
+      if (message.length > 0) {
+        promptAction.showToast({ message: message, duration: 4000 });
+        return;
+      }
+      const fresh = await fetchStoryScript(this.metaId, this.style, false, false, false, '', true);
+      if (seq !== this.loadSeq || !Store.I.isSessionCurrent(sess)) return;
+      if (!fresh.ok || fresh.active_revision !== this.activeRevision ||
+        fresh.pages[choice.position - 1]?.voice?.selected !== target) {
+        promptAction.showToast({ message: '稿件已变化，请重新打开查看。' });
+        return;
+      }
+      this.allPages = fresh.pages;
+      this.voiceRevision = fresh.voice_revision || '';
+      this.wordCount = fresh.word_count || 0;
+      this.applyFilter(false);
+    } catch (_e) {
+      if (seq === this.loadSeq && Store.I.isSessionCurrent(sess)) {
+        promptAction.showToast({ message: '这次切换没有收到结果。稍后重新打开查看，未自动重写。' });
+      }
+    } finally {
+      if (seq === this.loadSeq) this.switching = 0;
+    }
   }
 
   @Builder
   readingButton(pg: StoryPage) {
-    if (pg.readings && pg.readings.length > 0) {
-      Button('同幕对读')
-        .fontSize(13)
+    if (this.canSwitch(pg)) {
+      Button(this.switching === pg.voice?.position ? '正在切换本章' :
+        (this.povLabelOf(pg.pov) || '本章') + ' · 换视角')
+        .fontSize(12).height(30)
         .fontColor(this.glow)
         .backgroundColor(Theme.alphaOf(this.dom, 0.16))
-        .onClick(() => { this.openReadings(pg); })
+        .enabled(!this.loading && this.switching === 0)
+        .onClick(() => {
+          if (pg.voice) {
+            this.voicePanel = pg.voice;
+            this.showVoice = true;
+          }
+        })
     }
+  }
+
+  private voiceAction(id: string): string {
+    if (this.voicePanel.selected === id) return '正在读';
+    if (id === 'original') return '切回原文';
+    return this.voicePanel.saved.indexOf(id) >= 0 ? '直接切换' : '写这一章';
+  }
+
+  private voiceLabel(id: string): string {
+    if (id !== 'original') return this.povLabelOf(id);
+    return this.voicePanel.origin ? '原文 · ' + this.povLabelOf(this.voicePanel.origin) : '原文';
   }
 
   @Builder
   readingPanel() {
-    Column({ space: 16 }) {
-      Row() {
-        Text('同幕对读').fontWeight(FontWeight.Bold).fontSize(17).fontColor(Theme.TEXT).layoutWeight(1)
-        Button('回到原段').fontSize(14).backgroundColor(Theme.alphaOf(this.dom, 0.22)).fontColor(this.glow)
-          .onClick(() => { this.compareOptions = []; })
-      }.width('100%')
-      Scroll() {
-        Row({ space: 8 }) {
-          ForEach(this.compareOptions, (reading: StoryReading, i: number) => {
-            Button(reading.previous ? '上一稿' : (reading.style === this.style ? '当前稿' : this.shortStyleLabelOf(reading.style)))
-              .fontSize(13)
-              .fontColor(i === this.compareIndex ? this.glow : Theme.TEXT)
-              .backgroundColor(Theme.alphaOf(this.dom, i === this.compareIndex ? 0.3 : 0.1))
-              .onClick(() => { this.compareIndex = i; })
-          }, (r: StoryReading) => r.style)
-        }
-      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
-      Scroll() {
-        Column({ space: 16 }) {
-          ForEach(this.compareOptions[this.compareIndex].passages, (part: StoryPassage) => {
-            Text(`${part.title} · ${formatMs(part.start_ms)}`).fontSize(15).fontColor(this.glow).width('100%')
-            Text(part.narration).fontSize(16).lineHeight(29).fontColor(Theme.TEXT).width('100%')
-          }, (p: StoryPassage) => `${this.compareIndex}-${p.number}`)
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column().width('100%').height('100%').backgroundColor(Theme.alphaOf(Theme.BG, 0.7))
+        .onClick(() => { this.showVoice = false; })
+      Column({ space: 14 }) {
+        Row() {
+          Text(`第 ${this.voicePanel.position} 章 · 换视角`)
+            .fontWeight(FontWeight.Bold).fontSize(17).fontColor(Theme.TEXT).layoutWeight(1)
+          Button('继续阅读').fontSize(14).backgroundColor(Theme.alphaOf(this.dom, 0.22)).fontColor(this.glow)
+            .onClick(() => { this.showVoice = false; })
         }.width('100%')
-      }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+        ForEach(['original', 'female', 'male', 'third'], (id: string) => {
+          if (id !== this.voicePanel.origin &&
+            (id === 'original' || this.canGenerateStory() || this.voicePanel.saved.indexOf(id) >= 0)) {
+            Row() {
+              Text(this.voiceLabel(id)).fontSize(15).fontColor(Theme.TEXT).layoutWeight(1)
+              Text(this.voiceAction(id)).fontSize(13).fontColor(this.glow)
+            }
+            .padding(16).borderRadius(14).width('100%')
+            .backgroundColor(Theme.alphaOf(this.dom, id === this.voicePanel.selected ? 0.26 : 0.1))
+            .onClick(() => { this.changeVoice(id); })
+          }
+        }, (id: string) => id)
+        Text(this.canGenerateStory() ?
+          '「写这一章」用本章与前后章的衔接处调用写作模型，可能消耗额度。写过的视角可以随时切回。' :
+          '只切换已保存的视角。不会改动原稿。')
+          .fontSize(12).fontColor(Theme.TEXT_DIM).lineHeight(20).width('100%')
+      }
+      .padding({ left: 20, right: 20, top: 22, bottom: 38 })
+      .width('100%').backgroundColor(Theme.BG).borderRadius(20)
     }
-    .width('100%')
-    .height('100%')
-    .padding({ left: 20, right: 20, top: this.topInset + 16, bottom: 32 })
-    .backgroundColor(Theme.BG)
+    .width('100%').height('100%')
   }
 
   build() {
@@ -997,7 +1060,9 @@ struct StoryModePage {
                     .fontSize(10.5)
                     .fontColor('#8C877E')
                     .fontFeature('"tnum" 1')
-                  if (this.povLabelOf(pg.pov).length > 0) {
+                  if (this.canSwitch(pg)) {
+                    this.readingButton(pg)
+                  } else if (this.povLabelOf(pg.pov).length > 0) {
                     Text(this.povLabelOf(pg.pov))
                       .fontSize(10)
                       .fontWeight(FontWeight.Medium)
@@ -1143,8 +1208,6 @@ struct StoryModePage {
                   .borderRadius(10)
                 }
 
-                this.readingButton(pg)
-
                 // 章节留白分隔符
                 if (index < this.pages.length - 1) {
                   Text('·   ·   ·')
@@ -1158,7 +1221,7 @@ struct StoryModePage {
               .width('100%')
               .padding({ left: 20, right: 20, top: 16, bottom: 18 })
             }
-          }, (pg: StoryPage) => `bk-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.idx}-${pg.title}`)
+          }, (pg: StoryPage) => `bk-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.voice?.selected}-${pg.idx}-${pg.title}`)
 
           // 书末收束 + 进入正片
           ListItem() {
@@ -1302,6 +1365,7 @@ struct StoryModePage {
                       .backgroundColor('#29FFD06B')
                       .borderRadius(7)
                   }
+                  this.readingButton(pg)
                   Text(pg.context)
                     .fontSize(11)
                     .fontColor('#99FFFFFF')
@@ -1370,8 +1434,6 @@ struct StoryModePage {
                   .borderRadius(10)
                 }
 
-                this.readingButton(pg)
-
                 if (index === this.pages.length - 1) {
                   Column({ space: 10 }) {
                     Button() {
@@ -1417,7 +1479,7 @@ struct StoryModePage {
             .width('100%')
             .height('100%')
             .clip(true)
-          }, (pg: StoryPage) => `sm-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.idx}-${(pg.frames && pg.frames.length > 0) ? pg.frames[0] : ''}`)
+          }, (pg: StoryPage) => `sm-${this.metaId}-${this.style}-${this.previous}-${this.activeRevision}-${pg.voice?.selected}-${pg.idx}-${(pg.frames && pg.frames.length > 0) ? pg.frames[0] : ''}`)
         }
         .width('100%')
         .height('100%')
@@ -1630,7 +1692,7 @@ struct StoryModePage {
                 .onClick(() => {
                   this.jumpToChapter(ti);
                 })
-              }, (pg: StoryPage, ti: number) => `toc-${pg.idx}-${ti}-${this.curIdx}`)
+              }, (pg: StoryPage, ti: number) => `toc-${pg.voice?.selected}-${pg.idx}-${ti}-${this.curIdx}`)
             }
             .width('100%')
           }
@@ -1727,6 +1789,7 @@ struct StoryModePage {
               .fontColor(this.glow).backgroundColor(Theme.alphaOf(this.dom, 0.18))
               .onClick(() => {
                 this.showMoreMenu = false;
+                if (this.switching > 0) return;
                 this.previous = !this.previous;
                 this.confirmRegen = false;
                 this.plotOnly = false;
@@ -2182,7 +2245,7 @@ struct StoryModePage {
         .width('100%')
         .height('100%')
       }
-      if (this.compareOptions.length > 0 && this.compareIndex < this.compareOptions.length) {
+      if (this.showVoice) {
         this.readingPanel()
       }
     }

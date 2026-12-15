@@ -28,7 +28,7 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
-from server.ai import novel, story_shelf
+from server.ai import chapter_voice, novel, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.ai.subtitle_providers import (
@@ -55,7 +55,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v5_chapter_voice"
+ULTIMATE_STORY_PROMPT_VER = "v6_source_chapters"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -208,35 +208,6 @@ def _clean_novel_prose(raw: str) -> str:
         if ln:
             paras.append(ln)
     return "\n\n".join(paras)
-
-
-def _group_novel_chapters(ch_rows: list[dict[str, Any]], target_max: int = 10) -> list[list[dict[str, Any]]]:
-    """Merge short adjacent same-kind beats into 8-10 rich novel chapters without crossing plot/nsfw bounds."""
-    rows = list(ch_rows[:24])
-    if len(rows) <= target_max:
-        return [[r] for r in rows]
-    groups: list[list[dict[str, Any]]] = [[r] for r in rows]
-    while len(groups) > target_max:
-        best_i = -1
-        best_dur = 10**12
-        for i in range(len(groups) - 1):
-            k1 = str(groups[i][0].get("kind") or "plot")
-            k2 = str(groups[i + 1][0].get("kind") or "plot")
-            if k1 != k2:
-                continue
-            if len(groups[i]) + len(groups[i + 1]) > 4:
-                continue
-            s1 = int(groups[i][0].get("start_ms") or 0)
-            e2 = int(groups[i + 1][-1].get("end_ms") or s1 + 180000)
-            dur = max(1, e2 - s1)
-            if dur < best_dur:
-                best_dur = dur
-                best_i = i
-        if best_i < 0:
-            break
-        groups[best_i] = groups[best_i] + groups[best_i + 1]
-        groups.pop(best_i + 1)
-    return groups
 
 
 def _story_word_count(pages: list[dict[str, Any]]) -> int:
@@ -1847,7 +1818,14 @@ class SubtitlePlotService:
             item_key=canonical_key,
             user_id=user_id,
         )
-        return _extract_json_obj(str(res.get("text") or ""))
+        text = str(res.get("text") or "")
+        field = "chapters" if planning else "pages"
+        result = _extract_json_obj(text)
+        if result is None or field not in result:
+            recovered = novel.partial_array(text, field)
+            if recovered:
+                return recovered
+        return result
 
     def _generate_ultimate_novel(
         self,
@@ -1861,16 +1839,17 @@ class SubtitlePlotService:
         style: str = "ultimate",
         progress: Progress | None = None,
     ) -> tuple[str, str, list[dict[str, Any]], bool]:
-        """Preserve the original source chapter keys for frames, not for the writing plan."""
+        """Expand each source scene in order. Literary pace and request size may vary independently."""
         film_number = str(meta_info.get("number") or canonical_key).strip()
-        groups = _group_novel_chapters(ch_rows, target_max=10)
+        if not ch_rows:
+            raise novel.IncompleteDraft("没有可用的剧情章节。")
         fixed_pov = novel.LONG_STYLES[style]
         if progress:
-            progress(0, len(groups))
-        timeline, last_day = novel.chronology(groups)
+            progress(0, len(ch_rows))
+        timeline, last_day = novel.chronology(ch_rows)
         anchors = [
-            novel.clock_marks("。".join(str(beat.get(k) or "") for beat in group for k in ("title", "detail")))
-            for group in groups
+            novel.clock_marks("。".join(str(beat.get(k) or "") for k in ("title", "detail")))
+            for beat in ch_rows
         ]
 
         def displaced(text: str, position: int) -> bool:
@@ -1884,25 +1863,19 @@ class SubtitlePlotService:
         plan_briefs: list[str] = []
         write_briefs: list[str] = []
 
-        for gi, grp in enumerate(groups):
-            c0 = grp[0]
-            c_last = grp[-1]
+        for gi, c0 in enumerate(ch_rows):
             idx = int(c0.get("idx") or (gi + 1))
             s_ms = int(c0.get("start_ms") or 0)
-            e_ms = int(c_last.get("end_ms") or 0)
+            e_ms = int(c0.get("end_ms") or 0)
             if e_ms <= s_ms:
                 e_ms = s_ms + 300000
             kind = str(c0.get("kind") or "plot")
-            spoiler = any(bool(x.get("spoiler")) for x in grp)
-            beat_titles = [str(x.get("title") or "").strip() for x in grp if str(x.get("title") or "").strip()]
-            beat_details = [str(x.get("detail") or "").strip() for x in grp if str(x.get("detail") or "").strip()]
-            raw_quotes = [_clean_story_quote(str(x.get("quote_text") or "")) for x in grp]
-            raw_quotes = [q for q in raw_quotes if q]
-            fallback_title = beat_titles[0] if beat_titles else f"第{gi + 1}章"
-            fallback_nar = "\n\n".join(beat_details) if beat_details else fallback_title
-            fallback_qt = raw_quotes[0] if raw_quotes else ""
+            spoiler = bool(c0.get("spoiler"))
+            fallback_title = str(c0.get("title") or "").strip() or f"第{gi + 1}章"
+            fallback_nar = str(c0.get("detail") or "").strip() or fallback_title
+            fallback_qt = _clean_story_quote(str(c0.get("quote_text") or ""))
 
-            ch_bounds_map[idx] = (s_ms, e_ms)
+            ch_bounds_map[gi + 1] = (s_ms, e_ms)
             pages.append({
                 "idx": idx,
                 "page": gi + 1,
@@ -1922,11 +1895,10 @@ class SubtitlePlotService:
             })
 
             in_ch = [c for c in local_cues if s_ms <= int(c.start_ms) <= e_ms and len(c.text) >= 3]
-            quotes_by_id[idx] = [
-                (_clean_story_quote(str(b["quote_text"])), int(b.get("quote_ms") or b.get("start_ms") or s_ms))
-                for b in grp if b.get("quote_text")
+            quotes_by_id[gi + 1] = [
+                (fallback_qt, int(c0.get("quote_ms") or s_ms))
             ] + [(_clean_story_quote(c.text), int(c.start_ms)) for c in in_ch]
-            quotes_by_id[idx] = [(line, ms) for line, ms in quotes_by_id[idx] if line and s_ms <= ms <= e_ms]
+            quotes_by_id[gi + 1] = [(line, ms) for line, ms in quotes_by_id[gi + 1] if line and s_ms <= ms <= e_ms]
             kind_lbl = "亲密场面" if kind == "nsfw" else "剧情推进"
             p_dial = ""
             if in_ch:
@@ -1934,7 +1906,7 @@ class SubtitlePlotService:
                 p_dial = " | 关键对白：" + " / ".join(c.text[:20] for c in picked_p)
             plan_briefs.append(
                 f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
-                f"节点={'→'.join(beat_titles)} | 概要={'；'.join(d[:100] for d in beat_details)}{p_dial}"
+                f"节点={fallback_title} | 概要={fallback_nar[:140]}{p_dial}"
             )
             w_dial = ""
             if in_ch:
@@ -1945,7 +1917,7 @@ class SubtitlePlotService:
                 )
             write_briefs.append(
                 f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
-                f"原事件（按发生顺序，保留因果）={'；'.join(d[:220] for d in beat_details) or fallback_title} | 原话={' / '.join(raw_quotes)}{w_dial}"
+                f"原事件（按发生顺序，保留因果）={fallback_nar[:220]} | 原话={fallback_qt}{w_dial}"
             )
 
         head_parts = []
@@ -1965,8 +1937,7 @@ class SubtitlePlotService:
         epigraph = ""
         n_ch = len(pages)
 
-        # The model sees ONE numbering system. The original idx may skip many values
-        # after grouping; it is retained separately for playback and old bookmarks.
+        # Imported source IDs can be sparse. Only show dense positions to the model.
         sys_plan = (
             "你是中文小说编辑。把给定的影片改编成有起承转合的一部小说，先交一份可供作者落笔的全书方案。\n"
             + novel.PLAN_RULES + "\n" + voice + "\n"
@@ -1977,10 +1948,12 @@ class SubtitlePlotService:
             '"chapters":[{"idx":1,"chapter_title":"简练、不泄露结果的章名","pov":"'
             + (fixed_pov or "third")
             + '","tone":"atmosphere",'
-            '"pace":"scene","beat_plan":"约六十字，承接的后果、本章的欲望与阻力、实际选择与回应。仅限本章发生的事"}]}\n'
+            '"pace":"scene","beat_plan":"四十至六十字，承接的后果、本章的欲望与阻力、实际选择与回应。仅限本章发生的事"}]}\n'
             "pov 从 third（第三人称）、female（女主自述）、male（男主自述）中按指定版本选择。"
             "tone 从 atmosphere、tension、escalation、climax、afterglow 中选一个，pace 从 bridge、scene、linger 中选一个。"
             "情绪随故事发展，不按机械比例分配。每章的叙述重心只能有一个，第三人称也要跟住这个人。"
+            "按关系发生了什么变化分配笔墨。延续同一动作、只作衔接的短幕可用 bridge，接住前章直接往下写。"
+            "改变人物选择的瞬间即使很短也可用 linger；重复很久的动作不必逐一复述。相邻连续场景无需刻意换讲述者。"
             "全书最后一章不再写下章安排。收在给定的最后一个事实，不为人物另作决定、离开、相聚或分离。"
         )
         usr_plan = f"{head_txt}\n{timeline}\n--- 全书 {n_ch} 章原始事件 ---\n" + "\n".join(plan_briefs)
@@ -1991,9 +1964,9 @@ class SubtitlePlotService:
         )
         if not isinstance(plan_res, dict):
             raise novel.IncompleteDraft("全书大纲没有写完，已停在写正文前。")
-        # Some older single-scene providers emit a page-shaped outline.
-        entries = plan_res.get("chapters") or (plan_res.get("pages") if n_ch == 1 else None)
-        outline = novel.indexed(entries, 1, n_ch, plan=True)
+        # Older providers sometimes emit a page-shaped outline.
+        entries = plan_res.get("chapters") or plan_res.get("pages")
+        outline = novel.resolve_outline(entries, pages, fixed_pov, plan_res.get("characters"))
         bible_chars = ""
         bible_motifs = ""
         plan_by_idx: dict[int, dict[str, Any]] = {}
@@ -2021,8 +1994,8 @@ class SubtitlePlotService:
                 raise novel.IncompleteDraft(f"第 {c_idx} 章没有选定讲述者，已停在写正文前。")
             title = _clean_story_title(str(ch_p.get("chapter_title") or ""), film_number)[:18]
             beat = novel.plan_focus(ch_p.get("beat_plan"), pages[c_idx - 1]["narration"])
-            if n_ch > 1 and not beat:
-                raise novel.IncompleteDraft(f"第 {c_idx} 章缺少情节安排，已停在写正文前。")
+            if not beat:
+                beat = str(pages[c_idx - 1]["narration"])[:155]
             if displaced(title, c_idx):
                 title = ""
             if displaced(beat, c_idx):
@@ -2035,8 +2008,6 @@ class SubtitlePlotService:
                 "pace": str(ch_p.get("pace") or "scene"),
             }
 
-        if not fixed_pov and n_ch > 1 and len({p["pov"] for p in plan_by_idx.values()}) == 1:
-            raise novel.IncompleteDraft("大纲只用了一个讲述者，未能形成交织叙事。")
         outline_lines: list[str] = []
         for num, p in enumerate(pages, 1):
             pl = plan_by_idx[num]
@@ -2046,7 +2017,7 @@ class SubtitlePlotService:
             p["pov"] = pl["pov"]
             p["tone"] = pl["tone"]
             bp = pl["beat_plan"] or str(p["narration"])[:155]
-            facts = " → ".join(str(b.get("detail") or b.get("title") or "")[:78] for b in groups[num-1])
+            facts = str(p["narration"])[:110]
             note = f" 写作重点（仅供参考）：{bp}" if bp != facts else ""
             outline_lines.append(
                 f"第{num}章《{p['title']}》[{novel.VOICES[p['pov']]} · {novel.TONES[p['tone']]}] 原片：{facts}{note}"
@@ -2065,57 +2036,109 @@ class SubtitlePlotService:
         paces = novel.pacing(pages, plan_by_idx, style)
         chunks = novel.prose_batches(paces)
         written: list[dict[str, Any]] = []
-        by_idx: dict[int, dict[str, Any]] = {}
-        for lo, hi in chunks:
+        accepted: list[dict] = []
+
+        def request_block(lo: int, hi: int, *, repair: str = "", following: str = "") -> dict[int, dict]:
             seg_specs = [
                 f"▶ 第{k + 1}章(idx={k + 1}) 章名《{pages[k]['title']}》 | 唯一视角={novel.VOICES[pages[k]['pov']]} | 基调={novel.TONES[pages[k]['tone']]}\n  {novel.BEAT_NOTES[pages[k]['tone']]} {novel.PACE[paces[k]][1]}\n  {write_briefs[k]}"
                 for k in range(lo, hi)
             ]
+            # Give a slot for every requested chapter, not just an example
+            # of the first. Short final batches used to come back renumbered.
+            shape = {"pages": [
+                {"idx": number, "narration": "多段小说正文", "quote": "原话", "frame_lines": [], "handover": "本章落点"}
+                for number in range(lo + 1, hi + 1)
+            ]}
+            if repair:
+                # The one requested chapter already has a trusted position. A
+                # provider that cannot count need not manufacture a new index.
+                shape = {k: v for k, v in shape["pages"][0].items() if k != "idx"}
             sys_w = (
                 "你是中文小说家。交付能直接连续阅读的小说正文，不要解说或剧本。不要角色、场景、视角标签。\n"
                 + (voice if fixed_pov else "已经逐章指定唯一视角。严格按指定视角写，绝不在章内换人。") + "\n" + novel.writer_brief(style, any(p["kind"] == "nsfw" for p in pages[lo:hi]))
                 + "\n" + novel.WRITING_RULES + "\n"
                 + novel.DIALOGUE_BRIEF + "\n" + novel.CONTINUITY + "\n"
+                "换章不等于散场。若仍是同一场面，从上一章未完的动作或反应接下去，别重布景、重介绍或反复收尾。"
                 "各章按分配的节奏和篇幅写。长短段错落，段落间用 \\n\\n 分隔。别把大段情节压成解说。"
                 "写完后默读一遍，在本次回答内改掉撞句、换人称、重复解释及时间倒退。\n"
                 "quote 仅供查找原片，可为空。frame_lines 选本章实录中三个分散的行号，无则空数组。"
-                "只输出 JSON 对象，不输出检查过程。格式如下\n"
-                f'{{"pages":[{{"idx":{lo + 1},"narration":"多段小说正文","quote":"原话","frame_lines":[],"handover":"写完再记下此刻的地点、谁知道什么、原文仍悬而未决的事，不超过60字"}}]}}\n'
-                f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。"
+                "handover 写清此刻的地点、谁知道什么、仍悬而未决的事，不超过60字。"
+                "只输出 JSON 对象，不输出检查过程。逐项填好以下结构。\n"
+                + json.dumps(shape, ensure_ascii=False) + "\n"
+                + ("只交付上面这一个对象，章号由编辑保管，不要附章节列表。" if repair else
+                   f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。")
             )
             usr_w = (
                 f"全书大纲\n{bible_block}\n{timeline}" + novel.handoff(written)
                 + ("\n覆盖终章，请停在最后一幕。不要预告下一章，也不能改动原事件的结局。" if hi == n_ch else "")
+                + (f"\n只补写第 {hi} 章，idx 固定是 {hi}。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
+                + ("\n下章开头已定（只用于衔接，停在它之前，不引用、不提前发生）：" + following[:240] if following else "")
                 + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
                 + "\n\n".join(seg_specs)
             )
             res = self._call_story_llm_json(
                 sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id
             )
-            block = novel.indexed(res.get("pages") if isinstance(res, dict) else None, lo + 1, hi)
+            if not isinstance(res, dict):
+                return {}
+            if repair and "narration" in res and "pages" not in res and not any(
+                key in res for key in ("idx", "chapter_idx", "page")
+            ):
+                return {hi: dict(res, idx=hi)}
+            return novel.numbered_parts(res.get("pages"), lo + 1, hi)
+
+        def validate(item: dict | None, num: int) -> tuple[str, str]:
+            if not item:
+                return "", "上一批没有返回可唯一对应的正文。"
+            raw = item.get("narration")
+            nar = _clean_novel_prose(raw if isinstance(raw, str) else "")
+            if not nar or len(nar) > 1800 or (n_ch > 1 and len(nar) < 100):
+                return "", "请按要求写完本章，保留完整的现场和选择。"
+            if novel.stuck_in_loop(nar) or any(nar == pg["narration"] for pg in written):
+                return "", "不要复述其他章节的段落。"
+            if displaced(nar, num):
+                return "", "上一版的日期有出入。严格按原事件时序，拿不准的天数不要写。"
+            if not novel.consistent_voice(nar, pages[num - 1]["pov"]):
+                return "", "上次偏离了指定的叙述者，必须全章沿用指定人称。"
+            return nar, ""
+
+        # Repair only unsound chapters. Valid prose stays in place. Only
+        # split future batches after repeated evidence of dropped chapters.
+        # Never repeat a failed transport call, a refusal or an entire book.
+        repairs_left = min(4, n_ch)
+        damaged_batches = 0
+        while chunks:
+            lo, hi = chunks.pop(0)
+            block = request_block(lo, hi)
+            if len(block) < hi - lo:
+                damaged_batches += 1
+                if damaged_batches >= 2:
+                    chunks = [(k, k + 1) for k in range(hi, n_ch)]
             for num in range(lo + 1, hi + 1):
-                item = block[num]
-                raw = item.get("narration")
-                nar = _clean_novel_prose(raw if isinstance(raw, str) else "")
-                if not nar or len(nar) > 1800 or (n_ch > 1 and len(nar) < 100):
-                    raise novel.IncompleteDraft(f"第 {num} 章没有写完，本次没有存成小说。")
-                if novel.stuck_in_loop(nar) or any(nar == pg["narration"] for pg in written):
-                    raise novel.IncompleteDraft(f"第 {num} 章大段重复，本次没有存成小说。")
-                if displaced(nar, num):
-                    raise novel.IncompleteDraft(f"第 {num} 章和后面的日期对不上，本次没有存成小说。")
-                p = pages[num - 1]
-                if not novel.consistent_voice(nar, p["pov"]):
-                    raise novel.IncompleteDraft(f"第 {num} 章的口吻偏离所选视角，本次没有存成小说。")
-                by_idx[int(p["idx"])] = item
-                written.append({"pov": p["pov"], "narration": nar, "handover": item.get("handover")})
-            if progress:
-                progress(len(written), n_ch)
+                item = block.get(num)
+                nar, problem = validate(item, num)
+                if problem and repairs_left > 0:
+                    repairs_left -= 1
+                    following = block.get(num + 1)
+                    next_text, _ = validate(following, num + 1) if following else ("", "")
+                    repaired = request_block(num - 1, num, repair=problem, following=next_text)
+                    item = repaired.get(num)
+                    nar, problem = validate(item, num)
+                if problem or not item:
+                    raise novel.IncompleteDraft(f"第 {num} 章补写后仍不完整，已停止本次写作。")
+                page = pages[num - 1]
+                accepted.append(item)
+                written.append({"pov": page["pov"], "narration": nar, "handover": item.get("handover")})
+                if progress:
+                    progress(len(written), n_ch)
 
         novelized = False
-        if pages and len(by_idx) == n_ch:
-            for p in pages:
-                pidx = int(p["idx"])
-                hit = by_idx[pidx]
+        # One last strict check on the entire dense manuscript before restoring
+        # the sparse playback ids. No missing prose can become an outline page.
+        by_position = novel.indexed(accepted, 1, n_ch)
+        if pages and len(by_position) == n_ch:
+            for pidx, p in enumerate(pages, 1):
+                hit = by_position[pidx]
                 nar = _clean_novel_prose(str(hit["narration"]))
                 p["narration"] = nar
                 p["inline_dialogue"] = True
@@ -2165,6 +2188,7 @@ class SubtitlePlotService:
         user_id: int = 1,
         previous: bool = False,
         revision: str = "",
+        voice_revision: str = "",
     ) -> tuple[str, str, str]:
         """Export exactly what the reader selected. An export must never pay for a rewrite."""
         res = self.read_story(canonical_key, style=style, previous=previous)
@@ -2172,6 +2196,8 @@ class SubtitlePlotService:
             raise ValueError("这一稿刚刚变动了，请刷新后再导出。")
         if not res.get("ok"):
             raise ValueError(str(res.get("detail") or "暂无可导出的视觉小说"))
+        if voice_revision:
+            chapter_voice.decorate(self.db, res, user_id, voice_revision)
         meta = self._full_item_meta(canonical_key)
         num = str(meta.get("number") or canonical_key)
         title = str(res.get("story_title") or meta.get("title") or num)
@@ -2298,7 +2324,9 @@ class SubtitlePlotService:
                 "detail": "尚未生成字幕剧情章节，请先挂载字幕并执行剧情拆解后再开启故事模式。",
             }
 
-        chapters = list(ch_data["chapters"])[:24]
+        chapters = list(ch_data["chapters"])
+        if prompt_style not in novel.LONG_STYLES:
+            chapters = chapters[:24]
         summary = str(ch_data.get("summary") or "")
         local_cues, _, _ = self.load_cues(canonical_key)
         story_title = _fallback_story_title(meta_info, summary, chapters)

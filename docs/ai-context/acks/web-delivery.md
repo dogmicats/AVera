@@ -505,3 +505,25 @@
 ### 05R4-S · 2026-12-15 20:04:34 · 普通搜索、按描述找与三端选择
 
 搜索已在 8780 交付并留存 05R4-S。当前近邻任务为小说单章换视角，MCP 工作台与待审池放在 B 一并交付。Codex 暂代前端，高额度 Neon 待复核。
+
+### 05R4-W · 单章换视角
+
+用户已验证新版文章，授权将同幕对读改成单章换视角。当前稿分章与影像时间为准，私有选择绑定该稿，不能依赖其他整本，原文和上一稿保留。先验证全书新写与已有旧稿，再以稀疏章号、邻章衔接、切回、无模型、失败和交叉账号验收。新增独立用户表，先对副本验证新旧程序回退。Codex 按用户安排兼前端，Neon 待复核。
+
+- `server/ai/chapter_voice.py`、`server/ai/novel.py`、`server/ai/story_shelf.py`、`server/ai/story_jobs.py`、`server/ai/subtitles.py`。
+- `server/compat/m35_compat.py`。
+- `server/db/schema.py`。
+- `apps/web/src/components/StoryReadings.tsx`、`apps/web/src/pages/StoryModePage.tsx`、`apps/web/src/api/client.ts`、`apps/web/src/types/amane.ts`。
+- `apps/harmony/entry/src/main/ets/pages/StoryModePage.ets`、`apps/harmony/entry/src/main/ets/common/ChaptersApi.ets`。
+- `apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/core/api_client.dart`。
+- `tests/test_chapter_voice.py`、`tests/test_story_novel.py`。
+
+### 05R4-W · IPZZ-003 生成自修复
+
+追加用户实测的缺章、重号与单一讲述者。沿用已登记的小说生成与大纲源码，先按原片确认的两种章数还原，模型只补缺项，已有稿不可被半稿替换。
+
+- `tests/test_novel_recovery.py`、`tests/test_novel_craft.py`。
+
+### 05R4-W · 2026-12-15 20:38:44 · 原片分章、全书纠错和个人单章视角
+
+单章换视角与分章自修已留存并更新 8780。当前稿沿用旧章数，仅主动新写长篇跟随剧情拆解。B 接续订阅池、接收器和 MCP。用户追问的硬件换挡并入 C，须实读旧版引擎实现并复核 768 维半精度数据。按用户安排 Codex 兼前端，Neon 额度恢复后待复核。
