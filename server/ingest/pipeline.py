@@ -22,7 +22,8 @@ from typing import Any, NamedTuple
 
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
-from server.ai.subtitles import MIN_PLOT_LINES, SubtitlePlotService, is_auto_plot_split_eligible
+from server.ai.subtitles import MIN_PLOT_LINES, NATIVE_CN_TYPES, SubtitlePlotService, is_auto_plot_split_eligible
+from server.media.classifier import catalog_content_type
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest.pool import SubscriptionPoolService
@@ -1149,10 +1150,13 @@ class AutoIngestPipeline:
 
     def _run_stage3(self, job: dict[str, Any], cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
         ck = str(job["canonical_key"])
-        lkey = str(job.get("library_key") or "")
+        # Re-read the type from the catalog: stage 1 may have reclassified this job.
+        with self.db.catalog_db() as conn:
+            row = conn.execute("SELECT content_type FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()
+        if row and catalog_content_type(row[0]) in NATIVE_CN_TYPES:
+            return {"skipped": True, "reason": "native_cn", "note": "原生中文，无需自动查找外语字幕。"}
         if bool(job.get("is_non_standard")):
             return {"skipped": True, "reason": "non_standard"}
-        is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
 
         # Already has local or cached subtitle, OR already split into chapters? (NEVER scan cloud FUSE mounts!)
         disc = self.subtitles.discover_subtitles(ck, include_cloud=False)
@@ -1174,6 +1178,7 @@ class AutoIngestPipeline:
                     "matched": True,
                     "provider": mres.get("provider", ""),
                     "subtitle_id": mres.get("subtitle_id", ""),
+                    "score": mres.get("score"), "score_kind": mres.get("score_kind"),
                 }
             return {"matched": False, "reason": str(mres.get("reason") or "no_candidate")}
         except Exception as exc:
@@ -1372,7 +1377,7 @@ class AutoIngestPipeline:
                              (key, rel, rel.count("/") + 1))
         return {"ok": True, "library_key": key, **self._cloud_metrics(key)}
 
-    def _watch_cloud_tree(self, key, root, cfg, force, start_async):
+    def _watch_cloud_tree(self, key, root, cfg, force, start_async, stop_event=None):
         now = time.time()
         depth_limit = cfg["cloud_watch_max_depth"]
         budget = cfg["cloud_watch_budget_per_tick"]
@@ -1398,7 +1403,10 @@ class AutoIngestPipeline:
             row = queue[checked]
             rel, depth = row["rel_path"], row["depth"]
             path = root / rel
-            if checked and delay:
+            if stop_event is not None:
+                if stop_event.is_set() or (checked and delay and stop_event.wait(delay)):
+                    return added
+            elif checked and delay:
                 time.sleep(delay)
             checked += 1
             try:
@@ -1411,6 +1419,8 @@ class AutoIngestPipeline:
                 files, children = [], []
                 with os.scandir(path) as entries:
                     for entry in entries:
+                        if stop_event is not None and stop_event.is_set():
+                            return added
                         name = entry.name
                         if name.startswith(".") or entry.is_symlink():
                             continue
@@ -1419,6 +1429,8 @@ class AutoIngestPipeline:
                                 children.append(f"{rel}/{name}" if rel else name)
                         elif entry.is_file(follow_symlinks=False):
                             files.append(name)
+                if stop_event is not None and stop_event.is_set():
+                    return added
                 if time.monotonic() - t0 > 2.5:
                     delay = min(4.0, delay * 2)
                     budget = checked + (budget - checked) // 2
@@ -1445,9 +1457,12 @@ class AutoIngestPipeline:
                 if dirty:
                     self._watch_snapshot.files = files
                     try:
-                        result = self.notify_library(key, subpath=rel, start_async=start_async)
+                        result = self.notify_library(key, subpath=rel, start_async=start_async,
+                                                     **({"stop_event": stop_event} if stop_event is not None else {}))
                     finally:
                         del self._watch_snapshot.files
+                    if result.get("interrupted"):
+                        return added + int(result.get("enqueued", 0))
                     if not result.get("ok", True):
                         raise OSError("定向扫描未完成")
                     added += int(result.get("enqueued", 0))
@@ -1470,7 +1485,8 @@ class AutoIngestPipeline:
         self._monitor_health[key].update(throttled=throttled, checked_dirs=checked)
         return added
 
-    def run_incremental_cloud_watch(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
+    def run_incremental_cloud_watch(self, *, force: bool = False, start_async: bool = True,
+                                    stop_event: threading.Event | None = None) -> dict[str, Any]:
         """Rotate persistent cold cursors behind the due hot frontier, one mount at a time."""
         cfg = self.get_config()
         if not force and not cfg["cloud_watch_enabled"]:
@@ -1486,6 +1502,8 @@ class AutoIngestPipeline:
             enqueued = 0
             mode = "cloud_adaptive_ring"
             for lib in libs:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 key = lib["library_key"]
                 if not is_library_cloud_mount(self.db, key):
                     continue
@@ -1500,15 +1518,19 @@ class AutoIngestPipeline:
                         self._monitor_update(key, mode, "offline", error="网盘挂载不可用，原库存已保留",
                                              hint="请恢复挂载并检查访问权限后重试连接")
                     else:
-                        enqueued += self._watch_cloud_tree(key, Path(root).resolve(), cfg, force, start_async)
+                        enqueued += self._watch_cloud_tree(key, Path(root).resolve(), cfg, force, start_async, stop_event)
                 except OSError:
                     self._monitor_update(key, mode, "offline", error="网盘挂载断开，原库存已保留",
                                          hint="请恢复挂载后重试连接")
                 except Exception as exc:
                     self._monitor_update(key, mode, "error", error=f"网盘检查失败：{exc}",
                                          hint="请检查目录配置和访问权限后点击「重试连接」")
+                if stop_event is not None and stop_event.is_set():
+                    self._last_cloud_watch_ts.pop(key, None)
+                    break
                 details.append({"library_key": key, **self._monitor_health[key]})
-            return {"ok": True, "libraries_checked": len(details), "enqueued": enqueued, "details": details}
+            return {"ok": True, "libraries_checked": len(details), "enqueued": enqueued, "details": details,
+                    "interrupted": bool(stop_event and stop_event.is_set())}
         finally:
             self._cloud_watch_lock.release()
 
@@ -1580,7 +1602,8 @@ class AutoIngestPipeline:
                              error=result.get("note", "") if status != "watching" else "",
                              hint="请检查挂载和目录读取权限后重试扫描" if status != "watching" else "")
 
-    def _scan_local_directory(self, key: str, root: str, *, start_async: bool, progressive: bool = False):
+    def _scan_local_directory(self, key: str, root: str, *, start_async: bool, progressive: bool = False,
+                              stop_event: threading.Event | None = None):
         self._last_auto_scan_ts[key] = time.time()
         mode = "local_realtime"
         try:
@@ -1598,7 +1621,14 @@ class AutoIngestPipeline:
             result = self.local_provider.scan_library(
                 key, root, provider_name="local", prev_dir_mtimes=prev or None,
                 **({"publish": publish, "before_read": self.yield_to_playback} if progressive else {}),
+                **({"stop_event": stop_event} if stop_event is not None else {}),
             )
+            if result.get("interrupted"):
+                self._last_auto_scan_ts.pop(key, None)
+                if not progressive:
+                    enq = self.enqueue_from_scan(result, start_async=False)
+                self._monitor_update(key, mode, "watching")
+                return result, enq
             if not result.get("ok") or not result.get("root_online", True):
                 raise OSError(result.get("note") or "目录不可用")
             if result.get("dir_mtimes"):
@@ -1615,11 +1645,14 @@ class AutoIngestPipeline:
                                  hint="请检查媒体库路径和权限后重试扫描")
         return None
 
-    def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
+    def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True,
+                                    stop_event: threading.Event | None = None) -> dict[str, Any]:
         """Lightweight mtime-diff incremental scan STRICTLY for local physical libraries (is_cloud_mount=0)."""
         # The watchdog calls this entry point without force. Explicit local scans stay local.
         if not force:
-            self.run_incremental_cloud_watch(start_async=start_async)
+            self.run_incremental_cloud_watch(start_async=start_async, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            return {"ok": True, "interrupted": True, "libraries_scanned": 0}
         cfg = self.get_config()
         if not force and not cfg.get("auto_scan_enabled", True):
             return {"ok": True, "skipped": True, "reason": "auto_scan_disabled", "libraries_scanned": 0, "enqueued": 0}
@@ -1638,6 +1671,8 @@ class AutoIngestPipeline:
         skipped_cloud = 0
         total_enqueued = 0
         for lib in libs:
+            if stop_event is not None and stop_event.is_set():
+                break
             lkey = str(lib["library_key"])
             # Recursive incremental polling is reserved for physical libraries.
             if is_library_cloud_mount(self.db, lkey):
@@ -1654,7 +1689,7 @@ class AutoIngestPipeline:
             try:
                 if not force and now_ts - self._last_auto_scan_ts.get(lkey, 0.0) < iv:
                     continue
-                completed = self._scan_local_directory(lkey, lib["root_path"], start_async=start_async)
+                completed = self._scan_local_directory(lkey, lib["root_path"], start_async=start_async, stop_event=stop_event)
                 if completed is None:
                     continue
                 sres, enq = completed
@@ -1671,6 +1706,7 @@ class AutoIngestPipeline:
         return {
             "ok": True,
             "libraries_scanned": len(scanned_libs),
+            "interrupted": bool(stop_event and stop_event.is_set()),
             "skipped_cloud_libraries": skipped_cloud,
             "enqueued": total_enqueued,
             "details": scanned_libs,
@@ -1682,6 +1718,7 @@ class AutoIngestPipeline:
         *,
         subpath: str = "",
         start_async: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Targeted webhook discovery for ANY library (including cloud mounts/.strm) without full-tree polling."""
         with self.db.catalog_db() as cconn:
@@ -1707,9 +1744,11 @@ class AutoIngestPipeline:
             subpath=subpath,
             is_cloud_mount=is_cloud or hasattr(self._watch_snapshot, "files"),
             **({"watch_files": self._watch_snapshot.files} if hasattr(self._watch_snapshot, "files") else {}),
+            **({"stop_event": stop_event} if stop_event is not None else {}),
         )
-        enq = self.enqueue_from_scan(sres, start_async=start_async)
+        enq = self.enqueue_from_scan(sres, start_async=start_async and not (stop_event and stop_event.is_set()))
         return {
+            "interrupted": bool(sres.get("interrupted")),
             "ok": bool(sres.get("ok") and sres.get("root_online", True)),
             "note": sres.get("note", ""),
             "library_key": library_key,

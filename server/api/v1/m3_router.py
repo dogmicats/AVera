@@ -536,7 +536,8 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+        allowed = resolve_allowed_library_keys(ctx, _user)
+        return {"ok": True, "items": ctx.vision.list_visual_channels(allowed_library_keys=allowed)}
 
     @router.post("/ai/visual-channels")
     def create_visual_channel(
@@ -692,7 +693,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.vision.vision_status()
+        return ctx.vision.vision_reader_status(resolve_allowed_library_keys(ctx, _user))
 
     @router.post("/ai/vision/backfill")
     async def ai_vision_backfill(
@@ -710,16 +711,21 @@ def build_m3_router() -> APIRouter:
         )
 
     @router.post("/ai/stills/similar")
-    async def ai_stills_similar(
-        request: Request,
+    def ai_stills_similar(
+        body: dict[str, Any],
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        body = await request.json()
+        try:
+            iid = int(body.get("metadata_id") or body.get("item_id") or 0)
+            limit = int(body.get("limit") or 12)
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(status_code=400, detail="没有识别到这张剧照，请重新选择。") from None
         return ctx.vision.find_similar_stills(
-            still_url=str((body or {}).get("still_url") or (body or {}).get("url") or ""),
-            canonical_key=str((body or {}).get("canonical_key") or ""),
-            limit=int((body or {}).get("limit") or 12),
+            still_url=str(body.get("still_url") or body.get("url") or ""),
+            canonical_key=str(body.get("canonical_key") or ""), metadata_id=iid,
+            query_text=str(body.get("query_text") or ""), limit=limit,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
         )
 
     @router.post("/ai/chapters/backfill")

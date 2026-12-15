@@ -10,6 +10,7 @@ import json
 import re
 from collections import defaultdict
 
+from server.ai import still_index
 from server.ai.intent import Planner, build_index
 from server.ai.natural_query import _COMPILATION_KEYWORDS
 from server.ai.palette import classify_palette_mood
@@ -185,15 +186,12 @@ def _chapter_hit(ch, hits):
 
 
 def _still_words(data):
-    if data.get("dup_of") or data.get("placeholder") or data.get("is_placeholder"):
+    if not still_index.usable(data):
         return ""
-    try:
-        if float(data.get("clean_score", data.get("quality_score", .7))) < .42:
-            return ""
-    except (ValueError, TypeError):
-        return ""
-    words = [str(data.get("mood") or "")]
-    for k in ("tags", "style_tags", "visual_tags", "outfit_tags_json"):
+    # "tags" and "mood" are inherited movie metadata on older records.
+    words = still_index.picture_labels(data)
+    words.extend(still_index.picture_outfits(data))
+    for k in ("style_tags", "visual_tags"):
         tags = data.get(k)
         if isinstance(tags, str):
             tags = _decode(tags, [])
@@ -374,9 +372,11 @@ class Retrieval:
 
         if not want_scene and not ordered:
             choices = {}
+            pending = defaultdict(list)
+            colors = any(c in t for t in words for c in ("暖", "冷", "霓虹", "暗", "亮", "饱和"))
             with self.db.user_db() as conn:
                 for ck, ref, raw in _blobs(conn, works, True):
-                    if not ref or not _possible(raw, probes):
+                    if not ref or (not colors and not _possible(raw, probes)):
                         continue
                     data = _decode(raw, {})
                     hits = evidence(_still_words(data), groups, False, anti)
@@ -385,18 +385,19 @@ class Retrieval:
                             score = float(data.get("clean_score", .7))
                         except (ValueError, TypeError):
                             continue
-                        if score > choices.get(ck, (0,))[0]:
-                            choices[ck] = (score, _reasons("同一张剧照", hits), ref)
+                        pending[ck].append((score, _reasons("同一张剧照", hits), ref, data.get("url")))
                     elif hits:
                         partial.add(ck)
-            if vision and want_frame and not choices and vision.get_ml_config(include_secret=False)["enabled"]:
+            refs = _references(self.db, pending)
+            for ck, hits in pending.items():
+                for score, reasons, ref, legacy in sorted(hits, key=lambda m: -m[0]):
+                    actual = still_index.resolve(ref, {"url": legacy}, refs.get(ck))
+                    if actual:
+                        choices[ck] = (score, reasons, actual)
+                        break
+            if vision and want_frame and not choices and not anti:
                 _match_vectors(vision, works, groups, choices)
-            # A stale hash / missing reference must never turn into a
-            # placeholder or an unrelated first image from the same film.
-            refs = _references(self.db, choices)
-            for ck, hit in choices.items():
-                if hit[2] in refs.get(ck, ()):
-                    stills[ck] = hit
+            stills.update(choices)
 
 
 def _possible(blob, terms):
@@ -409,19 +410,12 @@ def _possible(blob, terms):
 
 def _match_vectors(vision, works, groups, choices):
     """Optional local vision extension. Score each required concept on the very same still."""
-    from server.ai.vision import cosine_sim, unpack_embedding
-    if len(groups) > 3:
+    if len(groups) > 3 or not works:
         return
-    vectors = [vision.embed_text_via_ml(g.label) for g in groups]
-    if not all(vectors):
+    model, vectors = vision.text_embeddings([g.label for g in groups])
+    if not vectors:
         return
-    with vision.db.user_db() as conn:
-        for key, ref, blob in conn.execute(
-            "SELECT canonical_key,still_ref,vector_blob FROM still_embeddings "
-            "WHERE model NOT IN ('avera-lite-v1','local-hsv64-v1') AND canonical_key IN "
-            "(SELECT value FROM json_each(?))", (json.dumps(list(works)),)
-        ):
-            vec = unpack_embedding(blob)
-            score = min(cosine_sim(vec, query) for query in vectors)
-            if score >= .22 and score > choices.get(key, (0,))[0]:
-                choices[key] = (score, ["画面相似 · " + g.label for g in groups], ref)
+    refs = _references(vision.db, works)
+    for score, key, ref in still_index.scores(vision.db, refs, model, vectors, text=True):
+        if score > choices.get(key, (0,))[0]:
+            choices[key] = (score, ["画面相似 · " + g.label for g in groups], ref)

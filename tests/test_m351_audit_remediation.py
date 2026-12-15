@@ -289,6 +289,15 @@ def test_p0_8_9_and_p1_all_remediations(tmp_path: Path) -> None:
             "INSERT OR REPLACE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
             ("SSIS-502", "https://example.com/s502.jpg", "ViT-B-32", pack_embedding([0.98, 0.02, 0.0, 0.0, 0.48, 0.0, 0.0, 0.0]), "2026-12-09T00:00:00Z"),
         )
+    stale = client.post("/api/v1/ai/stills/similar", headers=hdr, json={
+        "canonical_key": "SSIS-501", "still_url": "https://example.com/s501.jpg",
+    }).json()
+    assert stale["ok"] and not stale["items"]
+    with ctx.db.catalog_db() as conn:
+        conn.executemany(
+            "UPDATE catalog_items SET extrafanart_json=json_insert(extrafanart_json, '$[#]', ?) WHERE canonical_key=?",
+            [(f"https://example.com/s{n}.jpg", f"SSIS-{n}") for n in (501, 502)],
+        )
     sim_res = client.post("/api/v1/ai/stills/similar", json={"canonical_key": "SSIS-501"}, headers=hdr).json()
     assert sim_res["ok"] is True and len(sim_res["items"]) >= 1
     assert sim_res["items"][0]["mode"] == "embedding" and sim_res["items"][0]["canonical_key"] == "SSIS-502" and sim_res["items"][0]["score"] > 0.95

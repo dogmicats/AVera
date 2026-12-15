@@ -946,7 +946,10 @@ def test_p0_2_vision_no_hash_false_positive_and_external_ml_client(tmp_path: Pat
         assert "SSIS-407" in cks
 
         # 2. Optional External Multimodal ML Container (OpenAI-compatible /v1/embeddings)
+        requests = []
+
         def _ml_handler(req: httpx.Request) -> httpx.Response:
+            requests.append(req.method)
             body = json.loads(req.content.decode("utf-8"))
             inp = body.get("input")
             # Return orthogonal real unit vectors: image still_2 -> [0, 1, 0, 0], query '眼镜' -> [0, 1, 0, 0]
@@ -964,7 +967,16 @@ def test_p0_2_vision_no_hash_false_positive_and_external_ml_client(tmp_path: Pat
         )
         assert cfg_res.status_code == 200 and cfg_res.json()["enabled"] is True
 
+        # Solid-color swatches are ineligible even if the external API accepts them.
+        before = app.state.ctx.vision.index_item_stills("SSIS-407")
+        assert before["placeholders"] == 1 and not requests
+        # Preserve the external encoder contract on an eligible picture.
+        sample = Image.new("RGB", (640, 360))
+        sample.putdata([((x * 7) % 256, (y * 5) % 256, (x + y) % 256)
+                        for y in range(360) for x in range(640)])
+        sample.save(app.state.ctx.settings.assets_dir / "still_2.webp", format="WEBP", quality=96)
         idx_res = app.state.ctx.vision.index_item_stills("SSIS-407")
+        assert requests == ["POST"]
         assert idx_res["mode"] == "ml_embeddings" and idx_res["embedded"] >= 1
 
         ml_q = client.get("/api/v1/ai/visual-channels/query?q=眼镜", headers=hdrs).json()

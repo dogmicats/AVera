@@ -49,6 +49,7 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 
 import type { ActorDetail, MediaItem } from '@/types/amane';
+import { useActorMotion, useStillReplay } from '@/components/ActorMotion';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
 function ActorSocials({ id, links }: { id: number; links: NonNullable<ActorDetail['sns']> }) {
@@ -373,7 +374,7 @@ function isPlaceholderStillUrl(raw: string): boolean {
 interface ActorStillTileProps {
   stillUrl: string;
   liveUrl?: string;
-  allowMotion: boolean;
+  index: number;
   title?: string;
   onClick: () => void;
   onStillBroken: (url: string) => void;
@@ -383,17 +384,14 @@ interface ActorStillTileProps {
 const ActorStillTile: React.FC<ActorStillTileProps> = ({
   stillUrl,
   liveUrl,
-  allowMotion,
+  index,
   title,
   onClick,
   onStillBroken,
   onLiveBroken,
 }) => {
-  const buttonRef = React.useRef<HTMLButtonElement | null>(null);
   const stillImgRef = React.useRef<HTMLImageElement | null>(null);
   const liveImgRef = React.useRef<HTMLImageElement | null>(null);
-  const [inView, setInView] = useState(false);
-  const [hovered, setHovered] = useState(false);
   const [liveLoadedSrc, setLiveLoadedSrc] = useState('');
 
   React.useEffect(() => {
@@ -403,26 +401,8 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
     }
   }, [stillUrl, onStillBroken]);
 
-  const canPlayLive = Boolean(liveUrl && allowMotion);
-
-  React.useEffect(() => {
-    if (!canPlayLive) {
-      setInView(false);
-      return;
-    }
-    const el = buttonRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        setInView(entries.some((e) => e.isIntersecting));
-      },
-      { threshold: 0.35 },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [canPlayLive]);
-
-  const shouldPlayLive = Boolean(canPlayLive && (inView || hovered));
+  const replayUrl = useStillReplay(liveUrl, onLiveBroken);
+  const shouldPlayLive = Boolean(replayUrl);
   const liveReady = Boolean(shouldPlayLive && liveUrl && liveLoadedSrc === liveUrl);
 
   React.useEffect(() => {
@@ -438,17 +418,13 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
         onLiveBroken?.(liveUrl);
       }
     }
-  }, [shouldPlayLive, liveUrl, onLiveBroken]);
+  }, [shouldPlayLive, liveUrl, replayUrl, onLiveBroken]);
 
   return (
     <button
-      ref={buttonRef}
+      data-still={index}
       type="button"
       onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      onFocus={() => setHovered(true)}
-      onBlur={() => setHovered(false)}
       title={title}
       className="relative block w-full text-left break-inside-avoid glass-card overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
     >
@@ -469,8 +445,9 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
       {shouldPlayLive && liveUrl ? (
         <img
           ref={liveImgRef}
-          key={liveUrl}
-          src={liveUrl}
+          data-motion="preview"
+          key={replayUrl}
+          src={replayUrl}
           alt=""
           decoding="async"
           onLoad={(e) => {
@@ -502,7 +479,7 @@ export const ActorDetailPage: React.FC = () => {
   const actorId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, openLightbox } = useApp();
+  const { pushToast, openLightbox, lightbox } = useApp();
   const [outfit, setOutfit] = useState('');
   const [aliasesExpanded, setAliasesExpanded] = useState(false);
   const [workQ, setWorkQ] = useState('');
@@ -668,10 +645,11 @@ export const ActorDetailPage: React.FC = () => {
     enabled: actorId > 0,
   });
 
+  const showGallery = !!actor && !['male', 'm', '男'].includes(String(actor.gender || '').trim().toLowerCase());
   const { data: wardrobe = [], isError: wardrobeError, refetch: reloadWardrobe } = useQuery({
     queryKey: ['actor-wardrobe', actorId],
     queryFn: () => fetchActorWardrobe(actorId),
-    enabled: actorId > 0,
+    enabled: actorId > 0 && showGallery,
   });
 
   const { data: sns = [], isError: snsError, refetch: reloadSns } = useQuery({
@@ -739,38 +717,7 @@ export const ActorDetailPage: React.FC = () => {
 
   const allowStillMotion = liveMotion && !prefersReducedMotion;
 
-  const liveStillIndices = useMemo(() => {
-    const picked = new Set<number>();
-    if (!allowStillMotion || visibleStills.length === 0) return picked;
-    const eligible = visibleStills
-      .map((item, idx) => ({ idx, mid: item.mid, liveUrl: item.liveUrl }))
-      .filter((x) => Boolean(x.liveUrl));
-    if (eligible.length === 0) return picked;
-
-    const maxLiveCount = visibleStills.length >= 4 ? 2 : 1;
-    const first = eligible.find((x) => x.idx >= 1) ?? eligible[0];
-    picked.add(first.idx);
-    if (maxLiveCount < 2) return picked;
-
-    const second =
-      eligible.find(
-        (x) =>
-          x.idx >= first.idx + 3 &&
-          x.liveUrl !== first.liveUrl &&
-          (x.mid <= 0 || x.mid !== first.mid),
-      ) ??
-      eligible.find(
-        (x) =>
-          x.idx >= first.idx + 2 &&
-          x.liveUrl !== first.liveUrl &&
-          (x.mid <= 0 || x.mid !== first.mid),
-      ) ??
-      eligible.find((x) => x.idx >= first.idx + 3 && x.liveUrl !== first.liveUrl) ??
-      eligible.find((x) => x.idx >= first.idx + 2 && x.liveUrl !== first.liveUrl) ??
-      eligible.find((x) => Math.abs(x.idx - first.idx) >= 2 && x.liveUrl !== first.liveUrl);
-    if (second) picked.add(second.idx);
-    return picked;
-  }, [allowStillMotion, visibleStills]);
+  const { setWall, active: liveStillIndices } = useActorMotion(visibleStills, allowStillMotion && !lightbox);
 
   // 生涯年份/年龄出品分布曲线
   const careerBars = useMemo(() => {
@@ -1040,10 +987,10 @@ export const ActorDetailPage: React.FC = () => {
         </div>
       </div>
 
-      <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />
+      {showGallery && <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />}
 
-      {wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
-      {wardrobe.length > 0 && (
+      {showGallery && wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
+      {showGallery && wardrobe.length > 0 && (
         <section>
           <SectionHeader title="人设衣橱" badge={`${wardrobe.length} 种造型`} />
           <div className="flex gap-3 overflow-x-auto pb-3">
@@ -1133,13 +1080,13 @@ export const ActorDetailPage: React.FC = () => {
             }
           />
           {visibleStills.length > 0 ? (
-            <div className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
+            <div ref={setWall} className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
               {visibleStills.map((st, idx) => (
                 <ActorStillTile
                   key={st.stillUrl}
                   stillUrl={st.stillUrl}
-                  liveUrl={liveStillIndices.has(idx) ? st.liveUrl : undefined}
-                  allowMotion={allowStillMotion}
+                  liveUrl={allowStillMotion && !lightbox && liveStillIndices.has(idx) ? st.liveUrl : undefined}
+                  index={idx}
                   title={st.mid > 0 ? '点击前往对应影片详情' : undefined}
                   onClick={() => {
                     if (st.mid > 0) {

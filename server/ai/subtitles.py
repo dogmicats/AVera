@@ -1266,7 +1266,7 @@ class SubtitlePlotService:
             best, raw = match
             saved = self.save_online_subtitle(
                 canonical_key=canonical_key, provider=best["provider"], ref=best["ref"],
-                lang=best["lang_tag"] if best["provider"] == "avsubtitles" else (lang or best["lang_tag"]),
+                lang=lang, _checked_lang=best["lang_tag"],
                 name=best["name"], _checked_raw=raw, _check_active=check_active,
             )
         except _BatchStopped:
@@ -3015,6 +3015,7 @@ class SubtitlePlotService:
         name: str = "",
         _batch_commit: Callable[[sqlite3.Connection, str], None] | None = None,
         _checked_raw: bytes | None = None,
+        _checked_lang: str = "",
         _check_active: Callable[[], Any] | None = None,
     ) -> dict[str, Any]:
         prov = self.providers.get(provider)
@@ -3025,8 +3026,13 @@ class SubtitlePlotService:
         text, _enc = decode_subtitle_bytes(raw)
         raw_ext = Path((name or "").strip()).suffix.lower()
         ext = raw_ext if raw_ext in SUB_EXTS else ".srt"
-        clean_name = self._clean_save_filename(canonical_key, name, lang, text, ext)
-        tag = lang_tag_of(lang, clean_name)
+        # lang is the preference persisted with the batch. A known language on
+        # the exact candidate we scored takes precedence over that fallback.
+        known = _checked_raw is not None and _checked_lang in ("chs", "cht", "chs&eng", "eng", "jpn")
+        clean_name = self._clean_save_filename(
+            canonical_key, "" if known else name, _checked_lang if known else lang, text, ext,
+        )
+        tag = _checked_lang if known else lang_tag_of(lang, clean_name)
         if tag == "und" and _cn_ratio(text) >= 0.40:
             tag = "chs"
         stored = self._store_cached_subtitle(
@@ -3681,7 +3687,7 @@ class SubtitlePlotService:
 
                     self.save_online_subtitle(
                         canonical_key=ck, provider=best["provider"], ref=best["ref"],
-                        lang=best["lang_tag"] if best["provider"] == "avsubtitles" else (lang or best["lang_tag"]),
+                        lang=lang, _checked_lang=best["lang_tag"],
                         name=best["name"], _batch_commit=save_progress, _checked_raw=raw,
                     )
                     del raw, match

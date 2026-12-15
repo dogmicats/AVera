@@ -20,6 +20,7 @@ export interface FromStillGroup {
 
 export interface FromStillResponse {
   origin?: string;
+  elements?: string[];
   groups: FromStillGroup[];
 }
 
@@ -125,6 +126,26 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   }, [expanded, stillIdentity, groups.length]);
 
   useLayoutEffect(() => {
+    if (!expanded || activeIndex < 0) return;
+    const tab = tabRefs.current[activeIndex];
+    const strip = tab?.parentElement;
+    if (!tab || !strip) return;
+    const revealSelected = () => {
+      const a = tab.getBoundingClientRect();
+      const b = strip.getBoundingClientRect();
+      if (a.left < b.left || a.right > b.right) {
+        strip.scrollLeft += a.left - b.left - (b.width - a.width) / 2;
+      }
+    };
+    revealSelected();
+    if (typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(revealSelected);
+    resize.observe(strip);
+    resize.observe(tab);
+    return () => resize.disconnect();
+  }, [expanded, activeIndex, stillIdentity]);
+
+  useLayoutEffect(() => {
     if (!expanded || !activeGroup || restoreScrollLeft === null) return;
     const el = stripRef.current;
     if (!el) return;
@@ -135,6 +156,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   }, [expanded, activeGroup, restoreScrollLeft, selectedGroupKey, onScrollRestored]);
 
   if (!canQuery || !activeGroup) return null;
+  const elements = Array.isArray(data?.elements) ? data.elements.filter(Boolean).slice(0, 4) : [];
 
   const panelId = `${baseId}-panel`;
   const tabPanelId = `${baseId}-tabpanel`;
@@ -197,7 +219,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
         >
           <Compass className="w-3.5 h-3.5 shrink-0 text-[var(--ink)]" aria-hidden="true" />
           <span className="font-medium shrink-0">沿这张找</span>
-          <span className="text-[var(--text-dim)] truncate">{activeGroup.label}</span>
+          <span className="text-[var(--text-dim)] truncate">{elements.length ? elements.join(' · ') : activeGroup.label}</span>
           <ChevronUp className="w-3.5 h-3.5 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />
         </button>
       </div>
@@ -211,6 +233,11 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
       className="w-full max-w-4xl mx-auto min-w-0 z-30 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2.5 sm:px-4 sm:py-3 overflow-hidden"
       onClick={(e) => e.stopPropagation()}
     >
+      {elements.length > 0 && (
+        <p className="pb-2 text-xs text-[var(--text-dim)] truncate" title={elements.join(' · ')}>
+          这张画面里有 <span className="text-[var(--ink)]">{elements.join(' · ')}</span>
+        </p>
+      )}
       {/* 条件切换与回原图 */}
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div

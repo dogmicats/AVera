@@ -24,6 +24,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from PIL import Image, ImageOps
 from server.cache import TTLCache
+from server.ai import siglip_engine as siglip, still_index
+from server.ai.siglip_models import ModelStore
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
 
 from pathlib import Path
@@ -476,7 +478,8 @@ def _classify_still_styles(feats: dict, vtags: list[str], clean: float = 0.75, p
     return styles[:4]
 
 
-def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, float]) -> list[tuple[str, float]]:
+def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, float],
+                          *, observed: set[str] | None = None) -> list[tuple[str, float]]:
     """严格双门控剧照/封面造型判断（覆盖 24 种细分人设风格，彻底剔除脱衣后期剧照与纯色误猜）：
       1. 衣着完整度门控：常规着装要求整体肤色 <= 0.36 且躯干肤色 <= 0.34；泳装/蕾丝/温泉允许 <= 0.54；
       2. 影片官方造型线索 + 单张剧照人物框内衣着与光影视觉双路校准；
@@ -544,6 +547,8 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
                 continue
         v_sc = vis.get(pname, 0.0)
         if c_sc >= 2.5 and v_sc >= 0.35:
+            if observed is not None:
+                observed.add(pname)
             matched.append((pname, round(c_sc * 0.8 + v_sc * 1.15, 3)))
         elif c_sc >= 4.0 and sk <= (0.48 if relaxed else 0.30):
             matched.append((pname, round(c_sc * 0.65 + v_sc * 0.6, 3)))
@@ -655,6 +660,8 @@ class VisionIntelligenceService:
         palettes: PaletteService,
         *,
         proxy_router: ProxyRouter | None = None,
+        assets_dir: Path | None = None,
+        legacy_model_roots: tuple[Path, ...] = (),
         default_ml_base_url: str = "",
         default_ml_model: str = "ViT-B-32",
         default_ml_api_key: str = "",
@@ -662,6 +669,8 @@ class VisionIntelligenceService:
     ) -> None:
         self.db = db
         self.palettes = palettes
+        self.assets_dir = assets_dir or db.user_path.parent / "assets"
+        self.local_encoder = siglip.SiglipEngine(ModelStore(self.assets_dir, legacy_model_roots, proxy_router))
         self.proxy_router = proxy_router
         self._default_ml_base_url = default_ml_base_url.strip().rstrip("/")
         self._default_ml_model = default_ml_model.strip() or "ViT-B-32"
@@ -672,6 +681,9 @@ class VisionIntelligenceService:
         self._wardrobe_lock = threading.Lock()
         self._wardrobe_inflight = set()
         self._wardrobe_cache = TTLCache(180, 128)
+        self.still_vectors = TTLCache(120, 1)
+        self.still_looks = TTLCache(120, 1)
+        self._coverage = TTLCache(30, 8)
         self._wardrobe_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe")
         self.actor_photos = None
         self._vc_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -895,6 +907,19 @@ class VisionIntelligenceService:
     # Still Indexing & Visual Channel Recall
     # ------------------------------------------------------------------
 
+    def text_embeddings(self, texts: list[str]) -> tuple[str, list[list[float]]]:
+        """Keep all clauses in one encoder space. A broken external service can fall back locally."""
+        cfg = self.get_ml_config(include_secret=False)
+        if cfg["enabled"]:
+            queries = [self.embed_text_via_ml(text) for text in texts]
+            if queries and all(queries):
+                return still_index.external_name(cfg["model"]), queries
+        if self.get_vision_engine_settings()["enabled"]:
+            vectors = self.local_encoder.encode_texts(texts)
+            if vectors:
+                return siglip.MODEL, vectors
+        return "", []
+
     def _read_local_or_cached_still_bytes(self, ref: str, *, allow_remote: bool = False) -> bytes | None:
         if not ref:
             return None
@@ -922,8 +947,9 @@ class VisionIntelligenceService:
             pass
         return None
 
-    def index_item_stills(self, canonical_key: str, *, allow_remote: bool = False) -> dict[str, Any]:
-        """Index official extrafanart stills: real ML vectors if `ml_base_url` configured, else 64-dim local visual style breakdown."""
+    def index_item_stills(self, canonical_key: str, *, allow_remote: bool = False,
+                          cancel: threading.Event | None = None) -> dict[str, Any]:
+        """Index official stills. Prefer the configured encoder, then local SigLIP, then HSV."""
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
                 "SELECT id, canonical_key, title, actors_json, tags_json, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
@@ -934,7 +960,8 @@ class VisionIntelligenceService:
 
         mid = int(row["id"])
         _, cloud_roots = get_cloud_mount_scope(self.db)
-        stills = _usable_stills(json.loads(row["extrafanart_json"] or "[]"), cloud_roots)
+        from server.media.scene_art import still_refs
+        stills = _usable_stills(still_refs(row["extrafanart_json"]), cloud_roots)
         tags = json.loads(row["tags_json"] or "[]")
         cues = _film_outfit_cues(str(row["title"] or ""), str(row["tags_json"] or "[]"))
         pal = self.palettes.get_or_extract(canonical_key)
@@ -943,7 +970,8 @@ class VisionIntelligenceService:
         ml_enabled = bool(ml_cfg["enabled"])
         now = utc_now_iso()
 
-        kept_ml_vecs: list[list[float]] = []
+        use_local = self.get_vision_engine_settings()["enabled"] and bool(self.local_encoder.store.locate())
+        kept_ml_vecs: dict[str, list[tuple[str, list[float]]]] = {}
         kept_local_vecs: list[tuple[str, list[float]]] = []
         indexed = 0
         embedded = 0
@@ -953,74 +981,77 @@ class VisionIntelligenceService:
         embeddings = []
         attributes = []
         for idx, url in enumerate(stills[:20]):
+            if cancel is not None and cancel.is_set():
+                break
             sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
             raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
-            if not raw_bytes and allow_remote and url.lower().startswith(("http://", "https://")):
+            if not raw_bytes:
                 continue
-            if ml_enabled and raw_bytes:
-                vec = self.embed_image_via_ml(url, allow_remote=allow_remote, raw_bytes=raw_bytes)
-                if vec:
-                    if any(cosine_sim(vec, kv) > 0.96 for kv in kept_ml_vecs):
-                        deduped += 1
-                        continue
-                    kept_ml_vecs.append(vec)
-                    embeddings.append((canonical_key, url, ml_cfg["model"], pack_embedding(vec), now))
-                    embedded += 1
-
+            vec = []
+            model = ""
             attrs: dict[str, Any] = {
                 "still_key": _still_key(mid, url),
                 "mood": mood,
+                "dup_of": None,  # clear a stale relation when the other image has changed
                 "tags": tags[:10],
                 "sfw_score": sfw_score,
                 "aspect_ratio": 1.5,
                 "is_portrait": False,
                 "quality_score": round(0.7 + (1.0 / (idx + 2)), 3),
             }
-            if raw_bytes:
-                lvec, clean, mscore, vtags = _extract_visual_features(raw_bytes)
-                if "placeholder" in vtags or clean <= 0.1:
-                    placeholders += 1
-                    attrs["clean_score"] = 0.05
-                    attrs["visual_tags"] = ["placeholder"]
-                    attrs["style_tags"] = []
-                else:
-                    dup_ref = ""
-                    if lvec:
-                        for prev_ref, prev_v in kept_local_vecs:
-                            if cosine_sim(lvec, prev_v) > 0.965:
-                                dup_ref = prev_ref
-                                break
-                        if dup_ref:
-                            deduped += 1
-                            attrs["dup_of"] = dup_ref
-                        else:
-                            kept_local_vecs.append((url, lvec))
-                            if not ml_enabled:
-                                embeddings.append((canonical_key, url, "local-hsv64-v1", pack_embedding(lvec), now))
-                                embedded += 1
-                    box, person, feats = _detect_person_and_garment(raw_bytes)
-                    styles = _classify_still_styles(feats, vtags, clean, person)
-                    outfits = [nm for nm, _ in _still_outfit_matches(feats, vtags, cues)]
-                    dims = self.parse_image_size(raw_bytes)
-                    if dims and dims[1] > 0:
-                        attrs["w"] = dims[0]
-                        attrs["h"] = dims[1]
-                        attrs["aspect_ratio"] = round(dims[0] / float(dims[1]), 3)
-                        attrs["is_portrait"] = dims[1] > dims[0]
-                    attrs.update({
-                        "crop_box": box, "crop_ver": 2,
-                        "clean_score": clean,
-                        "mood_score": mscore,
-                        "person_score": person,
-                        "skin_ratio": float(feats.get("skin", 0.0)) if feats else 0.0,
-                        "visual_tags": vtags,
-                        "style_tags": styles,
-                        "outfit_tags_json": json.dumps(outfits, ensure_ascii=False),
-                        "cues": cues,
-                        "sfw_score": round(max(0.05, min(0.98, 1.0 - float(feats.get("torso_skin", 0.25)) * 1.4)), 3) if feats else sfw_score,
-                        "quality_score": round(min(1.0, clean * 0.6 + mscore * 0.25 + person * 0.15), 3),
-                    })
-
+            lvec, clean, mscore, vtags = _extract_visual_features(raw_bytes)
+            if "placeholder" in vtags or clean <= 0.1:
+                placeholders += 1
+                attrs["clean_score"] = 0.05
+                attrs["visual_tags"] = ["placeholder"]
+                attrs["style_tags"] = []
+            else:
+                if ml_enabled:
+                    vec = self.embed_image_via_ml(url, allow_remote=allow_remote, raw_bytes=raw_bytes)
+                    model = still_index.external_name(ml_cfg["model"])
+                if not vec and use_local:
+                    vec = self.local_encoder.encode_image_bytes(raw_bytes)
+                    model = self.local_encoder.model_id
+                if vec or lvec:
+                    # A similar histogram is not grounds for rejecting a different scene
+                    # when an encoder can actually compare their content.
+                    vector = vec or lvec
+                    prior = kept_ml_vecs.setdefault(model, []) if vec else kept_local_vecs
+                    cutoff = .96 if vec else .965
+                    dup = next((s for s, v in prior if cosine_sim(vector, v) > cutoff), None)
+                    if dup:
+                        deduped += 1
+                        attrs["dup_of"] = dup
+                    else:
+                        prior.append((url, vector))
+                        actual_model = model if vec else siglip.LIGHT
+                        blob = siglip.pack_sem_vec(vector) if still_index.family(actual_model) == siglip.MODEL else pack_embedding(vector)
+                        embeddings.append((canonical_key, url, actual_model, blob, now))
+                        embedded += 1
+                box, person, feats = _detect_person_and_garment(raw_bytes)
+                styles = _classify_still_styles(feats, vtags, clean, person)
+                observed: set[str] = set()
+                outfits = [nm for nm, _ in _still_outfit_matches(feats, vtags, cues, observed=observed)]
+                dims = self.parse_image_size(raw_bytes)
+                if dims and dims[1] > 0:
+                    attrs["w"] = dims[0]
+                    attrs["h"] = dims[1]
+                    attrs["aspect_ratio"] = round(dims[0] / float(dims[1]), 3)
+                    attrs["is_portrait"] = dims[1] > dims[0]
+                attrs.update({
+                    "crop_box": box, "crop_ver": 2,
+                    "clean_score": clean,
+                    "mood_score": mscore,
+                    "person_score": person,
+                    "skin_ratio": float(feats.get("skin", 0.0)) if feats else 0.0,
+                    "visual_tags": vtags,
+                    "style_tags": styles,
+                    "outfit_tags_json": json.dumps(outfits, ensure_ascii=False),
+                    "picture_outfits": [name for name in outfits if name in observed],
+                    "cues": cues,
+                    "sfw_score": round(max(0.05, min(0.98, 1.0 - float(feats.get("torso_skin", 0.25)) * 1.4)), 3) if feats else sfw_score,
+                    "quality_score": round(min(1.0, clean * 0.6 + mscore * 0.25 + person * 0.15), 3),
+                })
             attributes.append((canonical_key, url, json.dumps(attrs, ensure_ascii=False), now))
             indexed += 1
 
@@ -1029,12 +1060,15 @@ class VisionIntelligenceService:
             uconn.executemany(
                 "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
                 "VALUES(?, ?, ?, ?, ?) ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
-                "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at", embeddings,
+                "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at "
+                "WHERE excluded.model!='local-hsv64-v1' OR still_embeddings.model IN "
+                "('local-hsv64-v1','avera-lite-v1','legacy_vec')", embeddings,
             )
             uconn.executemany(
                 "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?, ?, ?, ?) "
                 "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET "
-                "attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at",
+                "attrs_json=json_patch(CASE WHEN json_valid(still_attrs.attrs_json) "
+                "THEN still_attrs.attrs_json ELSE '{}' END,excluded.attrs_json), updated_at=excluded.updated_at",
                 attributes,
             )
 
@@ -1042,17 +1076,19 @@ class VisionIntelligenceService:
         return {
             "ok": True,
             "canonical_key": canonical_key,
-            "mode": "ml_embeddings" if ml_enabled else ("local_visual_64d" if embedded > 0 else "keyword_only"),
+            "mode": "ml_embeddings" if any(kept_ml_vecs.values()) else ("local_visual_64d" if embedded > 0 else "keyword_only"),
             "indexed": indexed,
             "embedded": embedded,
             "deduped": deduped,
             "placeholders": placeholders,
         }
 
-    def list_visual_channels(self, *, with_previews: bool = True) -> list[dict[str, Any]]:
+    def list_visual_channels(self, *, with_previews: bool = True,
+                             allowed_library_keys: set[str] | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if with_previews and self._vc_summary_cache and self._vc_summary_cache[0] > now:
-            return self._vc_summary_cache[1]
+        cache = self._vc_summary_cache
+        if allowed_library_keys is None and with_previews and cache and cache[0] > now:
+            return cache[1]
 
         preset_by_slug = {c["id"]: c for c in PRESET_VISUAL_CHANNELS}
         with self.db.user_db() as uconn:
@@ -1062,7 +1098,8 @@ class VisionIntelligenceService:
             attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims'").fetchone()[0])
 
         # Gentle one-shot background warmup for local stills if visual index is still cold
-        if with_previews and not self._auto_backfill_kicked and attr_cnt < 24:
+        if (with_previews and allowed_library_keys is None and not self._auto_backfill_kicked and attr_cnt < 24
+                and self.get_vision_engine_settings()["idle_warmup"]):
             self._auto_backfill_kicked = True
             try:
                 self.start_vision_backfill(limit=60)
@@ -1086,35 +1123,41 @@ class VisionIntelligenceService:
 
         if with_previews and out:
             try:
+                from server.media.scene_art import still_refs
+                where = ""
+                args = ()
+                if allowed_library_keys is not None:
+                    where = ("AND EXISTS(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND "
+                             "cs.library_key IN (SELECT value FROM json_each(?))) ")
+                    args = (json.dumps(list(allowed_library_keys)),)
+                with self.db.catalog_db() as cconn:
+                    cat_rows = cconn.execute(
+                        "SELECT canonical_key, title, tags_json, actors_json, fanart_path, poster_path, extrafanart_json "
+                        "FROM catalog_items ci WHERE extrafanart_json NOT IN ('[]','') "
+                        f"{where}ORDER BY ci.updated_at DESC LIMIT 3000", args,
+                    ).fetchall()
+                visible = {r["canonical_key"]: still_refs(r["extrafanart_json"]) for r in cat_rows}
                 with self.db.user_db() as uconn:
                     pal_map = {
                         str(r["canonical_key"]): str(r["dominant"] or "")
                         for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()
                     }
                     style_still_by_ck: dict[str, tuple[str, set[str], set[str]]] = {}
-                    for ar in uconn.execute(
-                        "SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"
-                    ).fetchall():
-                        try:
-                            att = json.loads(ar["attrs_json"] or "{}")
-                            if att.get("dup_of") or float(att.get("clean_score") or 0.7) < 0.42:
-                                continue
-                            ck_a = str(ar["canonical_key"])
-                            if ck_a not in style_still_by_ck:
-                                style_still_by_ck[ck_a] = (
-                                    str(ar["still_ref"]),
-                                    set(att.get("visual_tags") or []),
-                                    set(att.get("style_tags") or []),
-                                )
-                        except Exception:
+                    for ck_a, sref, raw in uconn.execute(
+                        "SELECT canonical_key, still_ref, attrs_json FROM still_attrs "
+                        "WHERE canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(list(visible)),),
+                    ):
+                        if ck_a in style_still_by_ck:
                             continue
-                with self.db.catalog_db() as cconn:
-                    cat_rows = cconn.execute(
-                        "SELECT canonical_key, title, tags_json, actors_json, fanart_path, poster_path, extrafanart_json "
-                        "FROM catalog_items "
-                        "WHERE extrafanart_json != '[]' AND extrafanart_json != '' "
-                        "ORDER BY updated_at DESC LIMIT 3000"
-                    ).fetchall()
+                        try:
+                            att = json.loads(raw)
+                            actual = still_index.resolve(sref, att, visible[ck_a])
+                            if actual and still_index.usable(att):
+                                style_still_by_ck[ck_a] = (
+                                    actual, set(att.get("visual_tags") or []), set(att.get("style_tags") or [])
+                                )
+                        except (ValueError, TypeError):
+                            continue
                 # Fast single-pass C-level substring match (zero per-row regex/json overhead -> <200ms for 55 channels!)
                 specs = []
                 for d in out:
@@ -1143,7 +1186,7 @@ class VisionIntelligenceService:
                             d["count"] = int(d["count"]) + 1
                             if len(bucket) < 8:
                                 if preview_raw is None:
-                                    stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+                                    stills = visible[ck]
                                     preview_raw = best_ref or (stills[0] if stills else str(r["fanart_path"] or r["poster_path"] or ""))
                                 if preview_raw:
                                     bucket.append(self._pub_url(preview_raw))
@@ -1160,7 +1203,8 @@ class VisionIntelligenceService:
                     d["cover"] = chosen[0] if chosen else ""
             except Exception:
                 pass
-            self._vc_summary_cache = (now + 300.0, out)
+            if allowed_library_keys is None:
+                self._vc_summary_cache = (now + 300.0, out)
         return out
 
     def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382") -> dict[str, Any]:
@@ -1252,10 +1296,8 @@ class VisionIntelligenceService:
         ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(prompt_or_channel)
         raw_terms = keywords or ([ch_name] if ch_name else [])
 
-        # Check optional real ML container embeddings
-        ml_cfg = self.get_ml_config(include_secret=False)
-        q_vec = self.embed_text_via_ml(" ".join(raw_terms)) if ml_cfg["enabled"] else []
-        emb_by_ck: dict[str, list[tuple[str, list[float]]]] = {}
+        model, queries = self.text_embeddings([" ".join(raw_terms)]) if raw_terms else ("", [])
+        emb_by_ck: dict[str, tuple[float, str]] = {}
         attrs_by_ck: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         with self.db.user_db() as uconn:
             pal_map = {
@@ -1271,15 +1313,6 @@ class VisionIntelligenceService:
                         attrs_by_ck.setdefault(str(ar["canonical_key"]), []).append((str(ar["still_ref"]), att))
                 except Exception:
                     continue
-            if q_vec:
-                for er in uconn.execute(
-                    "SELECT canonical_key, still_ref, vector_blob FROM still_embeddings "
-                    "WHERE model NOT IN ('avera-lite-v1', 'local-hsv64-v1')"
-                ).fetchall():
-                    vec = unpack_embedding(er["vector_blob"])
-                    if vec and len(vec) == len(q_vec):
-                        emb_by_ck.setdefault(str(er["canonical_key"]), []).append((str(er["still_ref"]), vec))
-
         with self.db.catalog_db() as cconn:
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, fanart_path, extrafanart_json "
@@ -1295,7 +1328,12 @@ class VisionIntelligenceService:
         scored: list[tuple[float, dict[str, Any]]] = []
         norm_kws = [norm_query(kw) for kw in keywords if kw.strip()]
         low_kws = tuple(dict.fromkeys(kw.strip().lower() for kw in keywords if kw.strip()))
-        used_ml = bool(q_vec and emb_by_ck)
+        references = {r["canonical_key"]: set(_parse_json_list_str(r["extrafanart_json"])) for r in items}
+        if queries:
+            for sim, key, ref in still_index.scores(self.db, references, model, queries, text=True):
+                if sim > emb_by_ck.get(key, (0, ""))[0]:
+                    emb_by_ck[key] = sim, ref
+        used_ml = bool(emb_by_ck)
 
         for r in items:
             ck = str(r["canonical_key"])
@@ -1315,14 +1353,7 @@ class VisionIntelligenceService:
                 hay_norm = norm_query(f"{r['title']} {r['plot']} {' '.join(tags)} {' '.join(actors)}")
                 kw_hits = sum(1 for nkw in norm_kws if nkw and nkw in hay_norm)
 
-            ml_sim = 0.0
-            best_ml_still = ""
-            if used_ml and ck in emb_by_ck:
-                for sref, v in emb_by_ck[ck]:
-                    sim = cosine_sim(q_vec, v)
-                    if sim > ml_sim:
-                        ml_sim = sim
-                        best_ml_still = sref
+            ml_sim, best_ml_still = emb_by_ck.get(ck, (0.0, ""))
 
             # Pick the best visually-analyzed still for this channel (using per-still style_tags / visual_tags / outfit_tags)
             best_still = best_ml_still
@@ -1332,14 +1363,14 @@ class VisionIntelligenceService:
             if still_attr_list:
                 best_cand_score = -1.0
                 for sref, att in still_attr_list:
+                    sref = still_index.resolve(sref, att, references[ck])
+                    if not sref or (best_ml_still and best_ml_still != sref):
+                        continue
                     if att.get("dup_of") or float(att.get("clean_score") or 0.7) < 0.42:
                         continue
                     vtags = set(att.get("visual_tags") or [])
                     stags = list(att.get("style_tags") or [])
-                    try:
-                        otags = json.loads(att.get("outfit_tags_json") or "[]")
-                    except Exception:
-                        otags = []
+                    otags = still_index.picture_outfits(att)
                     sb = 0.0
                     if target_styles and any(s in target_styles for s in stags):
                         sb += 1.8
@@ -1371,7 +1402,7 @@ class VisionIntelligenceService:
                 # Pure per-still visual style recall when still pixel analysis strongly matched the channel style!
                 score += best_still_bonus * 1.4
 
-            if ml_sim >= 0.22:
+            if best_ml_still:
                 score += ml_sim * 5.0
 
             if score > 0.0:
@@ -1535,10 +1566,12 @@ class VisionIntelligenceService:
             box, person, feats = _detect_person_and_garment(img)
             if not feats:
                 return None
-            names = [name for name, _ in _still_outfit_matches(feats, tags, f["cues"])]
+            observed: set[str] = set()
+            names = [name for name, _ in _still_outfit_matches(feats, tags, f["cues"], observed=observed)]
             styles = _classify_still_styles(feats, tags, clean, person)
             return {"still_key": _still_key(f["id"], raw), "crop_box": box, "crop_ver": 2,
                     "outfit_tags_json": json.dumps(names, ensure_ascii=False), "cues": f["cues"],
+                    "picture_outfits": [name for name in names if name in observed],
                     "clean_score": clean, "mood_score": mood, "person_score": person,
                     "skin_ratio": feats["skin"], "visual_tags": tags, "style_tags": styles,
                     "_vec": lvec}
@@ -1574,7 +1607,8 @@ class VisionIntelligenceService:
                 conn.executemany(
                     "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?,?,?,?) "
                     "ON CONFLICT(canonical_key,still_ref) DO UPDATE SET "
-                    "attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at", rows)
+                    "attrs_json=json_patch(CASE WHEN json_valid(still_attrs.attrs_json) "
+                    "THEN still_attrs.attrs_json ELSE '{}' END,excluded.attrs_json), updated_at=excluded.updated_at", rows)
                 if emb_rows:
                     conn.executemany(
                         "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
@@ -1608,8 +1642,10 @@ class VisionIntelligenceService:
 
     def _build_wardrobe(self, actor_id: int, *, user_id: int):
         with self.db.catalog_db() as conn:
-            ar = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
+            ar = conn.execute("SELECT canonical_name,gender FROM actors WHERE id=?", (actor_id,)).fetchone()
             name = ar[0] if ar else ""
+            if ar and str(ar[1] or "").strip().lower() in ("male", "m", "男"):
+                return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": []}
             films = [dict(row) for row in conn.execute(
                 "SELECT i.id,i.canonical_key,i.number,i.title,i.original_title,i.series,i.plot,i.tags_json,"
                 "i.poster_path,i.fanart_path,i.extrafanart_json, "
@@ -2115,7 +2151,7 @@ class VisionIntelligenceService:
     # ------------------------------------------------------------------
 
     def get_vision_engine_settings(self) -> dict[str, Any]:
-        default = {"enabled": True, "idle_warmup": True}
+        default = {"enabled": True, "idle_warmup": True, "onboard_dismissed": False}
         try:
             with self.db.user_db() as uconn:
                 row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'vision_engine_settings'").fetchone()
@@ -2125,33 +2161,89 @@ class VisionIntelligenceService:
                         return {
                             "enabled": bool(parsed.get("enabled", True)),
                             "idle_warmup": bool(parsed.get("idle_warmup", True)),
+                            "onboard_dismissed": bool(parsed.get("onboard_dismissed", False)),
                         }
         except Exception:
             pass
         return default
 
     def set_vision_engine_settings(
-        self, *, enabled: bool | None = None, idle_warmup: bool | None = None
+        self, *, enabled: bool | None = None, idle_warmup: bool | None = None,
+        onboard_dismissed: bool | None = None,
     ) -> dict[str, Any]:
         cur = self.get_vision_engine_settings()
         if enabled is not None:
             cur["enabled"] = bool(enabled)
         if idle_warmup is not None:
             cur["idle_warmup"] = bool(idle_warmup)
+        if onboard_dismissed is not None:
+            cur["onboard_dismissed"] = bool(onboard_dismissed)
         with self.db.user_db() as uconn:
             uconn.execute(
                 "INSERT INTO app_settings(key, value_json, updated_at) VALUES('vision_engine_settings', ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                 (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
             )
+        if enabled is False:
+            self.local_encoder.store.stop()
+            self.local_encoder.unload()
         return {"ok": True, **cur, **self.vision_status()}
+
+    def install_visual_model(self) -> dict[str, Any]:
+        hw = siglip.detect_hardware()
+        if not hw["tiers"]:
+            return {**self.vision_status(), "ok": False, "error": hw["reason"]}
+        self.local_encoder.store.start_download(self.local_encoder.unload)
+        self.set_vision_engine_settings(enabled=True, onboard_dismissed=False)
+        status = self.vision_status()
+        if status["download"]["error"] and not status["files_ready"]:
+            status.update(ok=False, error=status["download"]["error"])
+        return status
+
+    def uninstall_visual_model(self) -> dict[str, Any]:
+        self.local_encoder.unload()
+        try:
+            freed = self.local_encoder.store.uninstall()
+        except (OSError, ValueError):
+            return {**self.vision_status(), "ok": False, "error": "只能移除由 AVera 安装并校验过的视觉模型。请先暂停分析或下载。"}
+        return {**self.set_vision_engine_settings(enabled=False), "freed_mb": round(freed / 1048576, 1), "cleared": 0}
+
+    def close(self) -> None:
+        ev = getattr(self, "_vision_bf_stop", None)
+        if ev is not None:
+            ev.set()
+        self.local_encoder.store.stop()
+        self.local_encoder.unload()
+
+    def vision_reader_status(self, allowed_library_keys: set[str] | None) -> dict[str, Any]:
+        """Only count current, usable references for the reader's progress bar."""
+        status = self.vision_status()
+        restricted = allowed_library_keys is not None
+        scope = tuple(sorted(allowed_library_keys)) if restricted else None
+        versions = self.db.version("catalog_items", "catalog_sources", "still_attrs", "still_embeddings")
+        # During a batch the progress counter stays live, the heavier coverage
+        # measurement refreshes at most twice per minute and once at completion.
+        version = ("busy", *versions[:2]) if status["backfilling"] else versions
+        current = self._coverage.get_or_create((scope,), lambda: still_index.coverage(
+            self.db, allowed_library_keys), version=version)
+        status.update(current)
+        if restricted:
+            status.update(sem_stills=current["linked_sem_stills"], indexed_embeddings=current["linked_vectors"],
+                          indexed_attrs=current["linked_attrs"], total_stills=current["indexed_stills"],
+                          output_mb=round(current["linked_bytes"] / 1048576, 1),
+                          backfilling=False, backfill={"running": False, "current_number": "", "total": 0, "done": 0})
+        return status
 
     def vision_status(self) -> dict[str, Any]:
         with self.db.user_db() as uconn:
-            emb_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_embeddings").fetchone()[0])
-            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs").fetchone()[0])
+            emb_cnt, sem_cnt, size = uconn.execute(
+                "SELECT count(*), count(*) FILTER(WHERE model NOT IN "
+                "('local-hsv64-v1','avera-lite-v1','legacy_vec') AND length(vector_blob)>0), "
+                "coalesce(sum(length(vector_blob)),0) FROM still_embeddings"
+            ).fetchone()
+            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key!='_dims'").fetchone()[0])
             indexed_movies = int(
-                uconn.execute("SELECT COUNT(DISTINCT canonical_key) FROM still_attrs").fetchone()[0]
+                uconn.execute("SELECT COUNT(DISTINCT canonical_key) FROM still_attrs WHERE canonical_key!='_dims'").fetchone()[0]
             )
         with self.db.catalog_db() as cconn:
             with_stills = int(
@@ -2159,6 +2251,7 @@ class VisionIntelligenceService:
             )
         ml_cfg = self.get_ml_config(include_secret=False)
         cfg = self.get_vision_engine_settings()
+        local = self.local_encoder.status(cfg["enabled"])
         bf = getattr(self, "_vision_bf_state", None) or {
             "running": False, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
@@ -2166,7 +2259,13 @@ class VisionIntelligenceService:
             "ok": True,
             "enabled": bool(cfg.get("enabled", True)),
             "idle_warmup": bool(cfg.get("idle_warmup", True)),
-            "ready": True,
+            **local,
+            "local_ready": local["ready"], "external_configured": bool(ml_cfg.get("enabled")),
+            "onboard_dismissed": cfg["onboard_dismissed"],
+            "need_onboarding": bool(not cfg["onboard_dismissed"] and cfg["enabled"] and not ml_cfg["enabled"]
+                                    and not local["files_ready"] and local["hardware"]["tiers"]
+                                    and not local["download"]["downloading"]),
+            "output_mb": round(size/1048576, 1), "sem_stills": sem_cnt, "total_stills": max(attr_cnt, emb_cnt),
             "backfilling": bool(bf.get("running")),
             "ml_enabled": bool(ml_cfg.get("ml_base_url")),
             "ml_model": ml_cfg.get("model", ""),
@@ -2175,7 +2274,7 @@ class VisionIntelligenceService:
             "indexed_movies": indexed_movies,
             "indexed_stills": max(attr_cnt, emb_cnt),
             "catalog_items_with_stills": with_stills,
-            "backfill": bf,
+            "backfill": {**bf, "target": bf.get("total", 0)},
         }
 
     def start_vision_backfill(self, *, limit: int = 50, stop: bool = False) -> dict[str, Any]:
@@ -2199,12 +2298,26 @@ class VisionIntelligenceService:
         }
         lim = max(1, min(500, int(limit or 50)))
 
+        from server.media.scene_art import still_refs
         _, cloud_roots = get_cloud_mount_scope(self.db)
+        cfg = self.get_ml_config()
+        preferred = still_index.external_name(cfg["model"]) if cfg["enabled"] else ""
+        if not preferred and self.local_encoder.status(self.get_vision_engine_settings()["enabled"])["ready"]:
+            preferred = siglip.MODEL
+        # A single analyzed picture used to disqualify the entire movie, even
+        # after an upgrade, a partial run or a change of its stills.
+        done = set()
         with self.db.user_db() as uconn:
-            already_indexed = {str(r[0]) for r in uconn.execute(
-                "SELECT DISTINCT canonical_key FROM still_attrs WHERE json_valid(attrs_json) "
-                "AND (json_extract(attrs_json, '$.crop_ver')=2 OR json_extract(attrs_json, '$.clean_score')<=0.1)"
-            )}
+            for ck, ref, complete, model in uconn.execute(
+                "SELECT a.canonical_key,a.still_ref, CASE WHEN json_valid(a.attrs_json) THEN "
+                "CASE WHEN json_extract(a.attrs_json, '$.clean_score')<=0.1 OR "
+                "length(json_extract(a.attrs_json, '$.dup_of'))>0 THEN 2 "
+                "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 THEN 1 ELSE 0 END ELSE 0 END, "
+                "e.model FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
+                "WHERE a.canonical_key!='_dims'"
+            ):
+                if complete == 2 or (complete and (not preferred or still_index.family(model) == preferred)):
+                    done.add((ck, ref))
         with self.db.catalog_db() as cconn:
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, extrafanart_json FROM catalog_items "
@@ -2219,14 +2332,10 @@ class VisionIntelligenceService:
         skipped_cloud = 0
         for r in rows:
             ck = str(r["canonical_key"])
-            if ck in already_indexed:
+            refs = still_refs(r["extrafanart_json"])
+            stills = _usable_stills(refs, cloud_roots)[:20]
+            if stills and all((ck, ref) in done for ref in stills):
                 continue
-            try:
-                refs = [u for u in json.loads(r["extrafanart_json"] or "[]") if isinstance(u, str) and u]
-            except (ValueError, TypeError):
-                batch["errors"] += 1
-                continue
-            stills = _usable_stills(refs, cloud_roots)
             if refs and not stills:
                 skipped_cloud += 1
                 continue
@@ -2263,7 +2372,7 @@ class VisionIntelligenceService:
                             self.probe_image_dims(su, allow_remote=su.lower().startswith(("http://", "https://")))
                         if self._vision_bf_stop.is_set():
                             break
-                        res = self.index_item_stills(ck, allow_remote=True)
+                        res = self.index_item_stills(ck, allow_remote=True, cancel=self._vision_bf_stop)
                         if res.get("ok"):
                             self._vision_bf_state["indexed"] += int(res.get("indexed") or 0)
                     except Exception:
@@ -2285,101 +2394,72 @@ class VisionIntelligenceService:
         canonical_key: str = "",
         query_text: str = "",
         limit: int = 12,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Find visually/palette-similar stills across the full catalog using 64-dim HSV+spatial / ML embeddings (P0-9)."""
         lim = max(1, min(40, int(limit or 12)))
-        target_vec: list[float] | None = None
-        target_tags: set[str] = set()
-        target_mood = ""
+        empty = {"ok": True, "items": [], "total": 0}
         target_ck = (canonical_key or "").strip()
+        raw = (still_url or "").strip()
+        if not raw and not target_ck and not metadata_id:
+            if query_text:
+                return self.query_visual_channel(query_text, limit=lim, allowed_library_keys=allowed_library_keys)
+            return empty
+        # Decode AVera's own signed wrapper only to match an authorized catalog
+        # ref. Never open a filesystem path or download a user-supplied URL.
+        from server.media.image_proxy import b64url_decode
+        from server.media.scene_art import still_refs
+        from server.ingest.inventory import source_condition
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            if parts.path.endswith(("/api/user/img", "/api/user/vision/portrait", "/api/v1/media/proxy", "/api/v1/media/asset")):
+                qs = urllib.parse.parse_qs(parts.query, max_num_fields=32)
+                raw = (qs["src"][0] if "src" in qs else b64url_decode((qs.get("p") or qs["b"])[0])).strip()
+                if not raw:
+                    return empty
+        except (ValueError, KeyError, IndexError, UnicodeError):
+            return empty
 
-        raw_still_ref = (still_url or "").strip()
-        if raw_still_ref and ("/api/user/img" in raw_still_ref or "/api/user/vision/portrait" in raw_still_ref):
-            try:
-                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_still_ref).query)
-                if qs.get("src"):
-                    raw_still_ref = qs["src"][0].strip()
-            except Exception:
-                pass
+        condition, args = source_condition(allowed_library_keys)
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT id, canonical_key, number, title, actors_json, tags_json, extrafanart_json FROM catalog_items ci "
+                "WHERE extrafanart_json NOT IN ('[]','') AND EXISTS(SELECT 1 FROM catalog_sources cs "
+                f"WHERE cs.item_id=ci.id AND cs.is_online=1 AND {condition}) ORDER BY updated_at DESC", args,
+            ).fetchall()
+        references = {row["canonical_key"]: set(still_refs(row["extrafanart_json"])) for row in rows}
+        candidates = [row for row in rows if (not target_ck or row["canonical_key"] == target_ck)
+                      and (not metadata_id or metadata_id == row["id"])
+                      and (not raw or raw in references[row["canonical_key"]])]
+        if len(candidates) != 1:
+            return empty
 
-        if not target_ck and metadata_id:
-            with self.db.catalog_db() as cconn:
-                mr = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(metadata_id),)).fetchone()
-                if mr:
-                    target_ck = str(mr["canonical_key"] or "")
-
-        if query_text and not raw_still_ref and not target_ck:
-            return self.query_visual_channel(query_text, limit=lim)
-
-        def _decode_vec(blob: Any) -> list[float] | None:
-            if not blob:
-                return None
-            if isinstance(blob, (bytes, bytearray, memoryview)):
-                vec = unpack_embedding(bytes(blob))
-                return vec if vec else None
-            return None
+        target_ck = candidates[0]["canonical_key"]
+        target_tags = {t.lower() for t in _parse_json_list_str(candidates[0]["tags_json"])}
+        model, target_vec = still_index.lookup(self.db, target_ck, references[target_ck], raw)
+        if raw and not target_vec:
+            return self._by_elements(candidates[0], raw, allowed_library_keys, lim)
 
         with self.db.user_db() as uconn:
-            for cand_ref in dict.fromkeys(r for r in (raw_still_ref, still_url.strip()) if r):
-                er = uconn.execute(
-                    "SELECT canonical_key, vector_blob FROM still_embeddings WHERE still_ref = ? LIMIT 1",
-                    (cand_ref,),
-                ).fetchone()
-                if er:
-                    target_ck = target_ck or str(er["canonical_key"])
-                    target_vec = _decode_vec(er["vector_blob"])
-                    if target_vec:
-                        break
-            if target_vec is None and raw_still_ref:
-                raw_bytes = self._read_local_or_cached_still_bytes(raw_still_ref, allow_remote=False)
-                if raw_bytes:
-                    lvec, _, _, _ = _extract_visual_features(raw_bytes)
-                    if lvec:
-                        target_vec = lvec
-            if target_vec is None and target_ck:
-                er = uconn.execute(
-                    "SELECT vector_blob FROM still_embeddings WHERE canonical_key = ? "
-                    "ORDER BY CASE WHEN model = 'local-hsv64-v1' THEN 1 ELSE 0 END ASC, updated_at DESC LIMIT 1",
-                    (target_ck,),
-                ).fetchone()
-                if er:
-                    target_vec = _decode_vec(er["vector_blob"])
-            all_embs = uconn.execute("SELECT canonical_key, still_ref, vector_blob FROM still_embeddings").fetchall()
-            pal_map = {str(r["canonical_key"]): str(r["dominant"] or "") for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes")}
-            style_map: dict[str, list[str]] = {}
-            for ar in uconn.execute("SELECT still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'").fetchall():
-                try:
-                    st = json.loads(ar["attrs_json"] or "{}").get("style_tags") or []
-                    if st:
-                        style_map[str(ar["still_ref"])] = list(st)
-                except Exception:
-                    continue
+            pal_map = {} if raw else dict(uconn.execute("SELECT canonical_key, dominant FROM media_palettes"))
+            style_map = {}
+            for ck, ref, blob in uconn.execute(
+                "SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key IN "
+                "(SELECT value FROM json_each(?)) AND json_valid(attrs_json) AND instr(attrs_json, 'style_tags')",
+                (json.dumps(list(references)),),
+            ):
+                data = json.loads(blob)
+                if actual := still_index.resolve(ref, data, references.get(ck)):
+                    style_map[ck, actual] = data.get("style_tags") or [] if isinstance(data, dict) else []
 
-        if target_ck:
-            with self.db.catalog_db() as cconn:
-                tr = cconn.execute("SELECT tags_json FROM catalog_items WHERE canonical_key = ?", (target_ck,)).fetchone()
-                if tr:
-                    target_tags = {str(t).lower() for t in json.loads(tr["tags_json"] or "[]")}
-            target_mood = classify_palette_mood(pal_map.get(target_ck, "")) if pal_map.get(target_ck) else ""
-
+        target_mood = classify_palette_mood(pal_map[target_ck]) if pal_map.get(target_ck) else ""
         scored: list[tuple[float, dict[str, Any]]] = []
         if target_vec and len(target_vec) >= 4:
-            t_norm = l2_normalize(target_vec)
-            raw_matches: list[tuple[float, str, str]] = []
-            for r in all_embs:
-                su = str(r["still_ref"] or "")
-                ck = str(r["canonical_key"] or "")
-                if not su or su in (raw_still_ref, still_url.strip()) or (target_ck and ck == target_ck):
-                    continue
-                v = _decode_vec(r["vector_blob"])
-                if not v or len(v) != len(t_norm):
-                    continue
-                v_norm = l2_normalize(v)
-                sim = cosine_sim(t_norm, v_norm)
-                if sim > 0.05:
-                    raw_matches.append((sim, ck, su))
+            raw_matches = [(sim, ck, su) for sim, ck, su in still_index.similar(
+                self.db, references, model, target_vec, cache=self.still_vectors,
+            ) if ck != target_ck and su != raw]
             raw_matches.sort(key=lambda x: -x[0])
-            top_matches = raw_matches[: lim * 2]
+            top_matches = raw_matches[: lim * 3]
             ck_set = list({ck for _, ck, _ in top_matches})
             meta_by_ck: dict[str, dict[str, Any]] = {}
             if ck_set:
@@ -2411,20 +2491,17 @@ class VisionIntelligenceService:
                         "number": m.get("number", ""),
                         "title": m.get("title", ""),
                         "actors": m.get("actors", []),
-                        "style_tags": style_map.get(su, []),
+                        "style_tags": style_map.get((ck, su), []),
                         "url": self._pub_url(su),
                         "score": round(sim, 4),
                         "mode": "embedding",
                     },
                 ))
 
-        if not scored:
-            with self.db.catalog_db() as cconn:
-                rows = cconn.execute(
-                    "SELECT id, canonical_key, number, title, actors_json, tags_json, extrafanart_json FROM catalog_items "
-                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC LIMIT 2000"
-                ).fetchall()
-            for r in rows:
+        if raw and not scored:
+            return self._by_elements(candidates[0], raw, allowed_library_keys, lim)
+        if not scored and not raw:
+            for r in rows[:2000]:
                 ck = str(r["canonical_key"])
                 if ck == target_ck:
                     continue
@@ -2445,7 +2522,7 @@ class VisionIntelligenceService:
                             "number": str(r["number"]),
                             "title": str(r["title"]),
                             "actors": json.loads(r["actors_json"] or "[]")[:3],
-                            "style_tags": style_map.get(stills[0], []),
+                            "style_tags": style_map.get((ck, stills[0]), []),
                             "url": self._pub_url(stills[0]),
                             "score": round(sc, 3),
                             "mode": "palette_tag_fallback",
@@ -2453,6 +2530,21 @@ class VisionIntelligenceService:
                     ))
         scored.sort(key=lambda x: -x[0])
         return {"ok": True, "items": [x[1] for x in scored[:lim]], "total": len(scored)}
+
+    def _by_elements(self, origin, ref, allowed, limit):
+        # The gallery button and the expanded lightbox use the same evidence.
+        from server.domains.still_exploration import related
+
+        result = related(self, self._pub_url, allowed, int(origin["id"]), ref=ref, include_vectors=False)
+        seen = set()
+        out = []
+        for group in result["groups"]:
+            for r in group["items"]:
+                mid = r["item_id"]
+                if mid not in seen:
+                    out.append({**r, "id": mid, "metadata_id": mid, "mode": "still_elements"})
+                    seen.add(mid)
+        return {"ok": True, "items": out[:limit], "total": len(out)}
 
     def search_similar_stills(
         self,
@@ -2462,8 +2554,10 @@ class VisionIntelligenceService:
         canonical_key: str = "",
         query_text: str = "",
         limit: int = 24,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         return self.find_similar_stills(
+            allowed_library_keys=allowed_library_keys,
             still_url=still_url,
             metadata_id=metadata_id,
             canonical_key=canonical_key,

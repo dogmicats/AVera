@@ -439,6 +439,9 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
   List<String> _stillUrls = const [];
   List<double> _stillRatios = const [];
   List<String> _stillLiveUrls = const [];
+  List<String> _workKeys = const [];
+  bool get _showGallery => _detail.isNotEmpty && !const {'male', 'm', '男'}.contains(
+      '${_detail['gender'] ?? ''}'.trim().toLowerCase());
   bool _fav = false;
   bool _loading = true;
   bool _livePortraitEnabled = false;
@@ -507,12 +510,10 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     _stills = list;
     _stillUrls = list.map((e) => e.url).toList(growable: false);
     _stillRatios = list.map((e) => e.ratio).toList(growable: false);
-    _stillLiveUrls = spacedStillMotion(
-      list
-          .map((e) => pickStillLiveUrl(e.liveCoverWide, e.liveCover))
-          .toList(growable: false),
-      list.map((e) => e.workKey).toList(growable: false),
-    );
+    _stillLiveUrls = list
+        .map((e) => pickStillLiveUrl(e.liveCoverWide, e.liveCover))
+        .toList(growable: false);
+    _workKeys = list.map((e) => e.workKey).toList(growable: false);
   }
 
   void _removeStill(String badUrl) {
@@ -552,10 +553,11 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     final seq = ++_loadSeq;
     setState(() => _loading = true);
     try {
+      final actor = widget.actorId > 0
+          ? app.api.getJson('/api/v1/actors/${widget.actorId}').catchError((_) => <String, dynamic>{})
+          : Future<Map<String, dynamic>>.value(const <String, dynamic>{});
       final results = await Future.wait<dynamic>([
-        widget.actorId > 0
-            ? app.api.getJson('/api/v1/actors/${widget.actorId}').catchError((_) => <String, dynamic>{})
-            : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
+        actor,
         widget.actorName.isNotEmpty
             ? app.api
                 .getJson('/api/v1/actors/${Uri.encodeComponent(widget.actorName)}/universe')
@@ -567,11 +569,15 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                 .then((r) => r.items)
                 .catchError((_) => <MediaItem>[])
             : Future<List<MediaItem>>.value(const <MediaItem>[]),
-        widget.actorName.isNotEmpty
-            ? app.api
-                .getContrastBlindbox(limit: 12, actor: widget.actorName)
-                .catchError((_) => <ContrastPair>[])
-            : Future<List<ContrastPair>>.value(const <ContrastPair>[]),
+        actor.then((data) {
+          final gender = '${data['gender'] ?? ''}'.trim().toLowerCase();
+          if (widget.actorName.isEmpty || const {'male', 'm', '男'}.contains(gender) ||
+              !mounted || seq != _loadSeq || app.api.sessionKey != sessionKey) {
+            return <ContrastPair>[];
+          }
+          return app.api.getContrastBlindbox(limit: 12, actor: widget.actorName)
+              .catchError((_) => <ContrastPair>[]);
+        }),
         widget.actorId > 0
             ? app.api
                 .getJson('/api/v1/actors/${widget.actorId}/stills', query: {'limit': '12'})
@@ -995,11 +1001,13 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                     active: _fav,
                     onTap: _toggleFav,
                   ),
-                  const SizedBox(width: 6),
-                  GlassIconButton(
-                    icon: Icons.add_photo_alternate_outlined,
-                    onTap: _uploadGalleryPhoto,
-                  ),
+                  if (_showGallery) ...[
+                    const SizedBox(width: 6),
+                    GlassIconButton(
+                      icon: Icons.add_photo_alternate_outlined,
+                      onTap: _uploadGalleryPhoto,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1127,7 +1135,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                         ),
 
                         // Wardrobe Showcase (>=2 items)
-                        if (wardrobe.isNotEmpty) ...[
+                        if (_showGallery && wardrobe.isNotEmpty) ...[
                           const SizedBox(height: 18),
                           const SectionHead(title: '人设衣橱'),
                           const SizedBox(height: 8),
@@ -1165,7 +1173,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                         ],
 
                         // Actor Photo Gallery
-                        if (_gallery.isNotEmpty) ...[
+                        if (_showGallery && _gallery.isNotEmpty) ...[
                           const SizedBox(height: 18),
                           SectionHead(title: '写真画廊', count: '${_gallery.length} 张'),
                           const SizedBox(height: 8),
@@ -1199,7 +1207,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                         ],
 
                         // Contrast 3D Flip Card Blindbox
-                        if (_blindbox.isNotEmpty) ...[
+                        if (_showGallery && _blindbox.isNotEmpty) ...[
                           const SizedBox(height: 18),
                           const SectionHead(title: '反差 3D 翻卡盲盒'),
                           const SizedBox(height: 8),
@@ -1223,21 +1231,26 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                           const SizedBox(height: 18),
                           const SectionHead(title: '精选剧照'),
                           const SizedBox(height: 8),
-                          StillsWall(
-                            urls: _stillUrls,
-                            ratios: _stillRatios,
-                            liveUrls: _stillLiveUrls,
-                            liveActive: liveActive,
-                            onPick: (i) {
-                              if (i < 0 || i >= _stills.length) return;
-                              final ck = _stills[i].canonicalKey;
-                              if (ck.isNotEmpty) {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
-                                );
-                              }
-                            },
-                            onImageError: (_, url) => _removeStill(url),
+                          ActorWallMotion(
+                            enabled: liveActive && !reduceMotion,
+                            urls: _stillLiveUrls,
+                            works: _workKeys,
+                            builder: (active) => StillsWall(
+                              urls: _stillUrls,
+                              ratios: _stillRatios,
+                              liveUrls: active,
+                              liveActive: liveActive,
+                              onPick: (i) {
+                                if (i < 0 || i >= _stills.length) return;
+                                final ck = _stills[i].canonicalKey;
+                                if (ck.isNotEmpty) {
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
+                                  );
+                                }
+                              },
+                              onImageError: (_, url) => _removeStill(url),
+                            ),
                           ),
                         ],
 

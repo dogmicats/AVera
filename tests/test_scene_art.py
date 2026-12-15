@@ -296,3 +296,36 @@ def test_untimed_chapter_keeps_the_work_thumbnail_route_without_substituting_its
         assert cover.is_success and Image.open(BytesIO(cover.content)).height > 300
     finally:
         bare.close()
+
+
+def test_wall_spreads_existing_clips_never_generates_or_exposes_hidden_works(api, tmp_path, monkeypatch):
+    from server.media.live_portrait import _live_cover_dest
+    from server.media.scene_art import motion_works, spread_motion
+
+    client, ctx = api
+    iid, aid = seed(ctx, tmp_path)
+    lanes = [(n,) for n in range(10)]
+    assert [idx for idx, (n,) in enumerate(spread_motion(lanes, {1, 2, 3})) if n in {1, 2, 3}] == [1, 4, 7]
+    assert spread_motion(lanes, set()) == lanes
+    dest = _live_cover_dest(ctx.settings.assets_dir, iid, wide=True)
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(b'x' * 4300)
+    (dest.parent / 'item_343_wide_v1.webp').write_bytes(b'x' * 4500)
+    (dest.parent / 'item_888_wide_v99.webp').write_bytes(b'x' * 4800)
+    (dest.parent / 'item_912_v1.webp.part').write_bytes(b'x' * 4200)
+    assert motion_works(ctx.settings.assets_dir) == sorted([iid, 343])
+    photos = [{"raw_url": "/one.jpg", "url": "/one.jpg"}]
+    monkeypatch.setattr(type(ctx.discovery), 'list_actor_gallery',
+                        lambda *_a, **_kw: {"items": ["/one.jpg"], "photos": photos})
+    assert ctx.discovery.get_actor_detail(aid)["photos"] == photos
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE actors SET gender='male' WHERE id=?", (aid,))
+    detail = client.get(f"/api/user/actors/{aid}").json()
+    assert detail["photos"] == [] and detail["avatars"] == [] and detail["avatar"]
+    assert ctx.discovery.list_actor_gallery(aid)["photos"] == photos
+    assert ctx.vision.build_actor_wardrobe(aid)["outfits"] == []
+    items = client.get(f"/api/user/actors/{aid}/stills").json()["items"]
+    assert len(items) == 1 and 'once=1' in items[0]["live_cover_wide"]
+    assert ctx.discovery.get_actor_stills(aid, allowed_library_keys=set(), ctx=ctx)["items"] == []
+    dest.unlink()
+    assert "live_cover_wide" not in ctx.discovery.get_actor_stills(aid, ctx=ctx)["items"][0]

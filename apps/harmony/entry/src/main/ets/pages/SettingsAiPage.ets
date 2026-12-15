@@ -22,6 +22,7 @@ interface VisionEngineHw {
 }
 
 interface VisionEngineDl {
+  bytes_total?: number;
   downloading?: boolean;
   pct?: number;
   current_file?: string;
@@ -43,7 +44,16 @@ interface VisionEngineResp {
   enabled?: boolean;
   idle_warmup?: boolean;
   active_tier?: string;
+  active_tier_label?: string;
+  model_source?: string;
+  reason?: string;
+  error?: string;
+  external_configured?: boolean;
+  cpu_faster?: boolean;
+  nothing_to_do?: boolean;
   sem_stills?: number;
+  linked_sem_stills?: number;
+  indexed_stills?: number;
   total_stills?: number;
   model_mb?: number;
   output_mb?: number;
@@ -136,6 +146,9 @@ struct SettingsAiPage {
   @State veFilesReady: boolean = false;
   @State veEnabled: boolean = true;
   @State veIdleWarmup: boolean = true;
+  @State veExternal: boolean = false;
+  @State veManaged: boolean = false;
+  @State veDownloadMb: number = 0;
   @State veTierLabel: string = '探测硬件中…';
   @State veBestTier: string = 'fallback_64d';
   @State veReason: string = '';
@@ -366,13 +379,15 @@ struct SettingsAiPage {
       return;
     }
     this.veReady = d.ready === true;
+    this.veManaged = d.model_source === 'managed';
+    this.veExternal = d.external_configured === true;
     this.veFilesReady = d.files_ready === true;
     this.veEnabled = d.enabled === true;
     if (d.idle_warmup !== undefined) {
       this.veIdleWarmup = d.idle_warmup === true;
     }
-    this.veSemStills = Number(d.sem_stills || 0);
-    this.veTotalStills = Number(d.total_stills || 0);
+    this.veSemStills = Number(d.linked_sem_stills ?? d.sem_stills ?? 0);
+    this.veTotalStills = Number(d.indexed_stills ?? d.total_stills ?? 0);
     if (d.model_mb !== undefined) {
       this.veModelMb = Number(d.model_mb || 0);
     }
@@ -387,14 +402,15 @@ struct SettingsAiPage {
     }
     if (d.hardware !== undefined) {
       this.veBestTier = d.hardware.best_tier || 'fallback_64d';
-      this.veTierLabel = d.hardware.best_tier_label || '轻量 64d（降级）';
-      this.veReason = d.hardware.reason || '';
+      this.veTierLabel = (this.veReady ? d.active_tier_label : d.hardware.best_tier_label) || '轻量找图';
+      this.veReason = d.cpu_faster && this.veReady ? '实测 CPU 更快，已自动切换' : (d.reason || d.hardware.reason || '');
       this.veRamTotalGb = Number(d.hardware.ram_total_gb || 0);
       this.veCores = Number(d.hardware.cores || 0);
     }
     if (d.download !== undefined) {
       this.veDownloading = d.download.downloading === true;
       this.veDlPct = Number(d.download.pct || 0);
+      this.veDownloadMb = Math.ceil(Number(d.download.bytes_total || 0) / 1048576);
       this.veDlFile = d.download.current_file || '';
       this.veDlErr = d.download.error || '';
     }
@@ -409,6 +425,22 @@ struct SettingsAiPage {
       this.ensureVePoll();
     } else {
       this.stopVePoll();
+    }
+  }
+
+  private async stopVisualDownload(): Promise<void> {
+    if (this.veBusy) {
+      return;
+    }
+    this.veBusy = true;
+    try {
+      const raw: string = await httpPost(`${Store.I.user}/api/user/vision/engine/stop-download`, Store.I.token, '{}', 8000);
+      this.applyVisionEngine(JSON.parse(raw) as VisionEngineResp);
+      this.flash(this.veDownloading ? '正在取消下载' : '已取消下载');
+    } catch (_e) {
+      this.flash('取消未确认，请稍后查看下载状态');
+    } finally {
+      this.veBusy = false;
     }
   }
 
@@ -461,7 +493,7 @@ struct SettingsAiPage {
     }
   }
 
-  private async toggleVisionEngine(enable: boolean): Promise<void> {
+  private async toggleVisionEngine(enable: boolean, install: boolean = false): Promise<void> {
     if (this.veBusy) {
       return;
     }
@@ -473,18 +505,19 @@ struct SettingsAiPage {
       this.stopVePoll();
     }
     try {
-      const ep: string = enable ? '/api/user/vision/engine/enable' : '/api/user/vision/engine/disable';
+      const ep: string = install ? '/api/user/vision/engine/install' :
+        (enable ? '/api/user/vision/engine/enable' : '/api/user/vision/engine/disable');
       const raw: string = await httpPost(`${Store.I.user}${ep}`, Store.I.token, '{}', 10000);
       const d = JSON.parse(raw) as VisionEngineResp;
       if (d.ok) {
         this.applyVisionEngine(d);
-        this.flash(enable ? '已开启语义视觉引擎' : '已切换为轻量 64d 并释放内存');
+        this.flash(this.veDownloading ? '正在下载视觉模型' : (this.veReady ? '本地语义找图已开启' : '已切换为轻量找图'));
         if (enable) {
           this.ensureVePoll();
         }
       } else {
         this.veEnabled = prev;
-        this.flash('切换视觉引擎失败');
+        this.flash(d.error || '切换视觉引擎失败');
       }
     } catch (_e) {
       this.veEnabled = prev;
@@ -529,9 +562,9 @@ struct SettingsAiPage {
       this.veBfRunning = true;
       this.veBfIdleMode = false;
       const raw: string = await httpPost(`${Store.I.user}/api/user/vision/engine/backfill`, Store.I.token, '{}', 8000);
-      this.applyVisionEngine(JSON.parse(raw) as VisionEngineResp);
-      this.ensureVePoll();
-      this.flash('已开始补齐剧照语义索引');
+      const status: VisionEngineResp = JSON.parse(raw) as VisionEngineResp;
+      this.applyVisionEngine(status);
+      this.flash(status.nothing_to_do ? '已有剧照都已分析' : '已请求补齐剧照');
     } catch (_e) {
       this.veBfRunning = false;
       this.flash('启动语义升级失败');
@@ -562,7 +595,7 @@ struct SettingsAiPage {
     if (this.veReady) {
       return `已开启 · ${this.veTierLabel}`;
     }
-    return '待下载模型';
+    return this.veFilesReady ? '轻量找图' : '待下载模型';
   }
 
   private stopBackfillPoll(): void {
@@ -911,7 +944,7 @@ struct SettingsAiPage {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        if (this.veBestTier !== 'fallback_64d' && this.veFilesReady) {
+        if (Store.I.isAdmin() && this.veFilesReady && !this.veBfRunning) {
           Toggle({ type: ToggleType.Switch, isOn: this.veEnabled })
             .selectedColor(Theme.ACCENT)
             .switchPointColor('#FFFFFF')
@@ -929,7 +962,7 @@ struct SettingsAiPage {
       // 硬件与磁盘体检条：首次决定是否下载时一目了然
       Flex({ wrap: FlexWrap.Wrap }) {
         Text(this.veBestTier !== 'fallback_64d'
-          ? `硬件达标 · ${this.veTierLabel}`
+          ? `${this.veExternal ? '备用' : '本机'} · ${this.veTierLabel}`
           : `硬件受限 · ${this.veReason.length > 0 ? this.veReason : '保持轻量 64d'}`)
           .fontSize(10)
           .fontColor(this.veBestTier !== 'fallback_64d' ? '#6EE7B7' : '#FFB74D')
@@ -958,7 +991,7 @@ struct SettingsAiPage {
       }
       .width('100%')
 
-      Text('升级 768 维跨模态引擎后，画廊归类、自然语言搜图与「找类似画面」准确度显著提升；闲置自动释放内存，模型与产出独立占空间，均可随时清理。')
+      Text('轻量模式按光影和构图找图。下载本地模型后，还可以用文字找画面，空闲时自动释放内存。')
         .fontSize(11)
         .fontColor(Theme.TEXT_DIM)
         .lineHeight(16)
@@ -968,15 +1001,15 @@ struct SettingsAiPage {
       Column({ space: 8 }) {
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text('模型权重')
+            Text(this.veExternal ? '已连接视觉服务 · 本地备用' : '本地视觉模型')
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(Theme.TEXT)
             Text(this.veFilesReady
-              ? `已安装 · 占用 ${this.formatGbOrMb(this.veModelMb)}（卸载后自动退回轻量 64d）`
+              ? `${this.veManaged ? '已安装' : '只读使用已有模型'} · ${this.formatGbOrMb(this.veModelMb)} ${this.veReason}`
               : (this.veDownloading
                 ? `正在下载 ${this.veDlFile}（${this.veDlPct}%）`
-                : '未下载 · 约需 430~765 MB 空间与 ≥ 3 GB 内存，随时可卸载'))
+                : `未下载 · ${this.veReason}`))
               .fontSize(10.5)
               .fontColor(Theme.TEXT_FAINT)
               .lineHeight(15)
@@ -984,7 +1017,7 @@ struct SettingsAiPage {
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
-          if (this.veFilesReady && !this.veDownloading) {
+          if (Store.I.isAdmin() && this.veManaged && this.veFilesReady && !this.veDownloading && !this.veBfRunning) {
             Text('卸载模型')
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
@@ -1007,9 +1040,15 @@ struct SettingsAiPage {
             .height(5)
             .color(Theme.ACCENT)
             .backgroundColor('#22FFFFFF')
-        } else if (!this.veFilesReady && this.veBestTier !== 'fallback_64d') {
+          if (Store.I.isAdmin()) {
+            Text('取消下载')
+              .fontSize(12)
+              .fontColor(Theme.TEXT)
+              .onClick(() => this.stopVisualDownload())
+          }
+        } else if (Store.I.isAdmin() && this.veDownloadMb > 0 && !this.veFilesReady && this.veBestTier !== 'fallback_64d') {
           Row({ space: 8 }) {
-            Text('安装并启用模型（~765 MB）')
+            Text(`安装并启用模型（${this.veDownloadMb} MB）`)
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(Theme.ON_ACCENT)
@@ -1035,7 +1074,7 @@ struct SettingsAiPage {
         }
 
         if (this.veDlErr.length > 0) {
-          Text(`下载失败：${this.veDlErr}`)
+          Text(this.veDlErr)
             .fontSize(10.5)
             .fontColor('#FF7875')
             .width('100%')
@@ -1050,11 +1089,11 @@ struct SettingsAiPage {
       // ── 分块二：语义产出（剧照向量索引，清理统一收口至「空间管理」防误触） ───────
       Column({ space: 8 }) {
         Column({ space: 2 }) {
-          Text('语义产出（剧照向量索引）')
+          Text('已保存的剧照分析')
             .fontSize(12.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(Theme.TEXT)
-          Text(`已索引 ${this.veSemStills} / ${this.veTotalStills} 张 · 占用 ${this.formatGbOrMb(this.veOutputMb)}`)
+          Text(`可用 ${this.veTotalStills} 张 · 语义匹配 ${this.veSemStills} 张 · 占用 ${this.formatGbOrMb(this.veOutputMb)}`)
             .fontSize(10.5)
             .fontColor(Theme.TEXT_FAINT)
             .fontFeature('"tnum" 1')
@@ -1063,14 +1102,14 @@ struct SettingsAiPage {
         .width('100%')
 
         // 半自动开关：允许闲时自动补足预热
-        if (this.veBestTier !== 'fallback_64d') {
+        if (Store.I.isAdmin()) {
           Row({ space: 10 }) {
             Column({ space: 2 }) {
               Text('允许闲时自动补足预热')
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.veEnabled && this.veFilesReady ? Theme.TEXT : Theme.TEXT_FAINT)
-              Text('无搜片请求时温和分批补齐未索引剧照，搜片自动让路；关闭则仅手动触发')
+              Text('首次浏览画廊时优先分析一批剧照，也可以手动补齐')
                 .fontSize(10)
                 .fontColor(Theme.TEXT_FAINT)
                 .lineHeight(14)
@@ -1081,7 +1120,7 @@ struct SettingsAiPage {
             Toggle({ type: ToggleType.Switch, isOn: this.veIdleWarmup })
               .selectedColor(Theme.ACCENT)
               .switchPointColor('#FFFFFF')
-              .enabled(!this.veIdleBusy && this.veEnabled && this.veFilesReady)
+              .enabled(!this.veIdleBusy)
               .onChange((isOn: boolean) => {
                 if (isOn !== this.veIdleWarmup) {
                   this.toggleIdleWarmup(isOn);
@@ -1094,7 +1133,7 @@ struct SettingsAiPage {
           .alignItems(VerticalAlign.Center)
         }
 
-        if (this.veBfRunning && this.veEnabled) {
+        if (this.veBfRunning) {
           Column({ space: 4 }) {
             Row({ space: 6 }) {
               Text(this.veBfIdleMode ? '闲时温和预热中…' : '正在补齐剧照语义索引…')
@@ -1116,7 +1155,7 @@ struct SettingsAiPage {
           .width('100%')
         }
 
-        if (this.veBestTier !== 'fallback_64d' && this.veEnabled && this.veReady) {
+        if (Store.I.isAdmin()) {
           Row({ space: 8 }) {
             if (this.veBfRunning) {
               Text('暂停补齐')
@@ -1128,8 +1167,8 @@ struct SettingsAiPage {
                 .onClick(() => {
                   this.stopSemanticBackfill();
                 })
-            } else if (this.veSemStills < this.veTotalStills) {
-              Text('立即补齐剧照索引')
+            } else {
+              Text('补齐剧照分析')
                 .fontSize(11.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(Theme.ON_ACCENT)
@@ -2111,7 +2150,7 @@ struct SettingsAiPage {
 
             Text(this.modelDialogMode === 'uninstall'
               ? `将删除本地约 ${this.formatGbOrMb(this.veModelMb)} 的模型权重并自动退回轻量 64d 模式。已生成的剧照向量索引与所有收藏、评分、剧情章节均会完整保留，后续随时可以重新下载。`
-              : `将从服务端后台下载约 430~765 MB 的 SigLIP 2 跨模态模型权重（当前硬件：${this.veTierLabel}${this.veFreeMb > 0 ? ` · 磁盘剩余 ${this.formatGbOrMb(this.veFreeMb)}` : ''}）。启用后显著提升画廊归类、自然语言搜图与「找类似画面」精准度，闲置自动释放内存，随时可卸载。`)
+              : `将在运行 AVera 的设备上下载约 ${this.veDownloadMb} MB（${this.veTierLabel}${this.veFreeMb > 0 ? ` · 磁盘剩余 ${this.formatGbOrMb(this.veFreeMb)}` : ''}）。用文字找画面无需大模型密钥，原有剧照可分批补齐。`)
               .fontSize(12.5)
               .fontColor(Theme.TEXT_DIM)
               .lineHeight(19)
@@ -2147,7 +2186,7 @@ struct SettingsAiPage {
                   if (mode === 'uninstall') {
                     this.uninstallVisionModel();
                   } else if (mode === 'install') {
-                    this.toggleVisionEngine(true);
+                    this.toggleVisionEngine(true, true);
                   }
                 })
             }

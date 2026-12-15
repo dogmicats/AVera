@@ -1564,7 +1564,8 @@ class DiscoveryDomainService:
         bio = json.loads(row["bio_json"] or "{}")
         aliases = json.loads(row["aliases_json"] or "[]")
         gallery = self.list_actor_gallery(actor_id, user_id=user_id, auto_fill=False)
-        avatars = gallery["items"]
+        show_gallery = str(row["gender"] or "").strip().lower() not in ("male", "m", "男")
+        avatars = gallery["items"] if show_gallery else []
         with self.db.user_db() as uconn:
             images = [r[0] for r in uconn.execute(
                 "SELECT url FROM actor_gallery WHERE user_id=? AND actor_key IN (?,?) ORDER BY id DESC",
@@ -1634,7 +1635,7 @@ class DiscoveryDomainService:
             "live_portrait_source": source,
             "can_generate_live_portrait": visible and bool(local_actor_films(self.db, actor_id)),
             "avatars": avatars,
-            "photos": gallery["photos"],
+            "photos": gallery["photos"] if show_gallery else [],
             "updated_at": str(row["updated_at"] or ""),
             "favorite": is_fav,
             "isFavorite": is_fav,
@@ -2898,7 +2899,9 @@ class DiscoveryDomainService:
     def get_actor_stills(self, actor_id: int, *, limit: int = 12,
                          allowed_library_keys: set[str] | None = None, ctx: Any = None) -> dict[str, Any]:
         from server.media.cloud_guard import get_cloud_mount_scope
-        from server.media.scene_art import actor_motion, still_art, still_id, still_refs, still_route
+        from server.media.scene_art import actor_motion, motion_works, spread_motion, still_art, still_id, still_refs, still_route
+
+        cached = motion_works(self.assets_dir)
 
         lim = max(1, min(int(limit or 12), 36))
         with self.db.catalog_db() as conn:
@@ -2910,8 +2913,9 @@ class DiscoveryDomainService:
             rows = conn.execute(
                 "SELECT ci.id,ci.canonical_key,ci.number,ci.extrafanart_json FROM item_actors ia "
                 "JOIN catalog_items ci ON ci.id=ia.item_id "
-                "WHERE ia.actor_id=? AND ci.extrafanart_json!='[]'" + scope + " ORDER BY RANDOM() LIMIT ?",
-                (actor_id, *keys, max(lim * 3, 24)),
+                "WHERE ia.actor_id=? AND ci.extrafanart_json!='[]'" + scope +
+                " ORDER BY ci.id IN (SELECT value FROM json_each(?)) DESC, RANDOM() LIMIT ?",
+                (actor_id, *keys, json.dumps(cached), max(lim * 3, 24)),
             ).fetchall()
         lanes = []
         for row in rows:
@@ -2919,6 +2923,7 @@ class DiscoveryDomainService:
             if urls:
                 random.shuffle(urls)
                 lanes.append((int(row["id"]), str(row["canonical_key"]), str(row["number"] or ""), urls))
+        lanes = spread_motion(lanes, set(cached))
         _, roots = get_cloud_mount_scope(self.db)
         items: list[dict[str, Any]] = []
         seen: set[str] = set()

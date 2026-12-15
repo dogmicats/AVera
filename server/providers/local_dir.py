@@ -13,6 +13,7 @@ import json
 import os
 import re
 import time
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -449,6 +450,7 @@ class LocalDirProvider:
         watch_files: list[str] | None = None,
         publish: Callable[[list[dict[str, Any]]], None] | None = None,
         before_read: Callable[[], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -580,6 +582,8 @@ class LocalDirProvider:
             walked_dirs = 0
             candidate_index = 0
             for cur_dir, subdirs, files in os.walk(scan_root, onerror=walk_error):
+                if stop_event is not None and stop_event.is_set():
+                    return
                 dp = Path(cur_dir)
                 subdirs[:] = sorted(d for d in subdirs if not is_ignored_subdir(d)
                                     and not is_path_on_cloud_mount(dp / d, excluded_mounts))
@@ -613,6 +617,8 @@ class LocalDirProvider:
                     # Gentle anti-ban pacing on rclone / CloudDrive2 FUSE mounts
                     time.sleep(0.02)
                 for fname in sorted(files):
+                    if stop_event is not None and stop_event.is_set():
+                        return
                     fp = dp / fname
                     if fp.suffix.lower() in VIDEO_EXTS:
                         if is_junk_ad_video(fname) or is_sidecar_video_file(fp):
@@ -686,6 +692,8 @@ class LocalDirProvider:
         processed = 0
         seen_filenames: list[str] = []
         for file_path in candidates():
+            if stop_event is not None and stop_event.is_set():
+                break
             if before_read:
                 before_read()
             if len(seen_filenames) < 4000:
@@ -1223,6 +1231,17 @@ class LocalDirProvider:
                 "note": "无法读取片库目录，已保留原有影片。请检查挂载和目录读取权限后重试。",
             }
 
+        def interrupted():
+            # Rows for fully read files are already committed. Return them so the
+            # pipeline can queue just those rows before the process exits. Do not
+            # mark missing files or publish the partial directory as complete.
+            return dict(ok=True, interrupted=True, partial=True, library_key=library_key, root_online=True,
+                        is_cloud_mount=is_cloud_mount, dir_mtimes={}, scanned=scanned, marked_offline=0,
+                        new_entries=new_entries, new_canonical_keys=new_canonical_keys, non_standard_keys=non_standard_keys)
+
+        if stop_event is not None and stop_event.is_set():
+            return interrupted()
+
         # A partially visited directory must remain dirty for the next incremental pass.
         completed_dir_mtimes = {}
         for directory, mtime in dir_mtimes.items():
@@ -1242,6 +1261,8 @@ class LocalDirProvider:
                     (library_key,),
                 ).fetchall()
             for r in existing_rows:
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted()
                 if (canonical_source_path(r["file_path"]) not in seen_paths
                         and not is_path_on_cloud_mount(r["file_path"], excluded_mounts)):
                     fp = probe_path(r["file_path"])
@@ -1250,6 +1271,8 @@ class LocalDirProvider:
                     elif fp.state == PathState.MOUNT_UNAVAILABLE:
                         mount_protected += 1
             for offset in range(0, len(offline_ids), 50):
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted()
                 with self.db.catalog_db() as conn:
                     marked_offline += conn.executemany(
                         "UPDATE catalog_sources SET is_online = 0, updated_at = ? "

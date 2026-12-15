@@ -2563,7 +2563,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/ai/visual-channels")
     def compat_ai_vchannels(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+        return {"ok": True, "items": ctx.vision.list_visual_channels(allowed_library_keys=resolve_allowed_library_keys(ctx, _u))}
 
     @router.get("/ai/contrast-blindbox")
     def compat_ai_blindbox(limit: int = 12, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2726,7 +2726,36 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        return ctx.vision.vision_reader_status(resolve_allowed_library_keys(ctx, _user))
+
+    @router.post("/vision/engine/install")
+    def compat_vision_install(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return ctx.vision.install_visual_model()
+
+    @router.post("/vision/engine/stop-download")
+    def compat_vision_cancel_download(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        ctx.vision.local_encoder.store.stop()
         return ctx.vision.vision_status()
+
+    @router.post("/vision/engine/uninstall")
+    def compat_vision_uninstall(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return ctx.vision.uninstall_visual_model()
+
+    @router.post("/vision/engine/onboard-dismiss")
+    def compat_vision_dismiss(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return ctx.vision.set_vision_engine_settings(onboard_dismissed=True)
+
+    @router.post("/vision/engine/idle-warmup")
+    async def compat_vision_idle(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ):
+        body = await request.json()
+        value = body.get("idle_warmup", body.get("enabled")) if isinstance(body, dict) else None
+        if not isinstance(value, bool):
+            raise HTTPException(status_code=400, detail="请选择是否在空闲时分析剧照。")
+        return ctx.vision.set_vision_engine_settings(idle_warmup=value)
 
     @router.post("/vision/engine/enable")
     def compat_vision_engine_enable(
@@ -2808,11 +2837,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/visual-channels")
     def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        st = ctx.vision.vision_status()
+        allowed = resolve_allowed_library_keys(ctx, _u)
+        st = ctx.vision.vision_reader_status(allowed) if allowed is not None else ctx.vision.vision_status()
         return {
             "ok": True,
-            "items": ctx.vision.list_visual_channels(with_previews=True),
-            "indexed_movies": int(st.get("catalog_items_with_stills") or 0),
+            "items": ctx.vision.list_visual_channels(with_previews=True, allowed_library_keys=allowed),
+            "indexed_movies": int(st.get("indexed_movies") or 0),
             "indexed_attrs": int(st.get("indexed_attrs") or 0),
             "indexed_embeddings": int(st.get("indexed_embeddings") or 0),
             "warming": bool((st.get("backfill") or {}).get("running")),
@@ -2843,12 +2873,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/visual-channels/{channel_id}/stills")
     def compat_visual_channel_stills(channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.vision.query_visual_channel(channel_id, limit=limit)
+        return ctx.vision.query_visual_channel(channel_id, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _u))
 
     @router.post("/stills/similar")
     async def compat_stills_similar(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         return ctx.vision.search_similar_stills(
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
             still_url=str((body or {}).get("still_url") or (body or {}).get("url") or "").strip(),
             metadata_id=int((body or {}).get("metadata_id") or 0),
             canonical_key=str((body or {}).get("canonical_key") or "").strip(),

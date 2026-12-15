@@ -74,7 +74,9 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                     # Run scheduled Caretaker jobs + local incremental discovery + daily auto hot backup on real daemon intervals
                     if interval >= 1.0 and not stop_evt.is_set():
                         if tick > 0:
-                            await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans)
+                            await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans, stop_event=finish_jobs)
+                        if stop_evt.is_set():
+                            break
                         await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs, stop_event=finish_jobs)
                         if tick % 10 == 0 and not stop_evt.is_set():
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
@@ -119,6 +121,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             await asyncio.to_thread(ctx.creator_enrichment.stop_background_sweep)
             ctx.lan_discovery.stop()
             ctx.ingest_pipeline.stop_worker()
+            await asyncio.to_thread(ctx.vision.close)
             task.cancel()
             try:
                 await task

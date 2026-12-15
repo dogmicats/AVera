@@ -116,6 +116,37 @@ def still_route(iid: int, raw: str, revision: str) -> str:
     return f"/api/user/items/{iid}/still/{still_id(raw)}?v={revision}"
 
 
+def motion_works(assets_dir: Path) -> list[int]:
+    """Only the bounded, managed preview directory. Never probe a library on actor browse."""
+    import os
+    from server.media.live_portrait import LIVE_COVER_MAX_FILES, LIVE_COVER_VERSION, LIVE_WIDE_VERSION, live_cover_dir
+
+    keys: set[int] = set()
+    pattern = re.compile(rf"item_([1-9][0-9]{{0,17}})(?:_wide_v(?:1|{LIVE_WIDE_VERSION})|_v{LIVE_COVER_VERSION})\.webp")
+    try:
+        with os.scandir(live_cover_dir(assets_dir)) as paths:
+            for path in paths:
+                match = pattern.fullmatch(path.name)
+                if match and path.is_file(follow_symlinks=False):
+                    keys.add(int(match[1]))
+                    if len(keys) >= LIVE_COVER_MAX_FILES:
+                        break
+    except OSError:
+        pass
+    return sorted(keys)
+
+
+def spread_motion(lanes, cached: set[int]):
+    """Start near the top, then stagger previews between regular photos."""
+    animated = [lane for lane in lanes if lane[0] in cached]
+    if not animated:
+        return lanes
+    result = [lane for lane in lanes if lane[0] not in cached]
+    for i, lane in enumerate(animated):
+        result.insert(min(1 + i * 3, len(result)), lane)
+    return result
+
+
 def actor_motion(assets_dir: Path, iid: int, sign) -> dict[str, str]:
     """Offer an existing preview only. Browsing an actor must not encode the filmography."""
     for wide in (True, False):

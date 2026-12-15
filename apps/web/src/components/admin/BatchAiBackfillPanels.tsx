@@ -13,21 +13,21 @@ import {
   backfillPlotTagsZeroAi,
   fetchChaptersBackfillEstimate,
   fetchChaptersBackfillStatus,
-  fetchVisionEngineStatus,
   saveChaptersPolicy,
   startChaptersBackfill,
   stopChaptersBackfill,
   toggleVisionEngine,
-  triggerVisionBackfill,
   updateVisionEngineSettings,
 } from '@/api/client';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
+import { getVisionStatus, performVisionAction } from '@/api/visionEngine';
+import { VisionEngine } from './VisionEngine';
 
 const CHAP_BATCH_OPTIONS = [10, 20, 50, 100];
 const TRANS_BATCH_OPTIONS = [10, 30, 100, 200];
-const VISION_BATCH_OPTIONS = [50, 150, 500];
+const VISION_BATCH_OPTIONS = [50, 100, 150, 500];
 
 export const BatchAiBackfillPanels: React.FC = () => {
   const { pushToast } = useApp();
@@ -64,10 +64,10 @@ export const BatchAiBackfillPanels: React.FC = () => {
     refetchInterval: transStatus?.running ? 5000 : false,
   });
 
-  const { data: vision, refetch: refetchVision } = useQuery({
+  const { data: vision, refetch: refetchVision, isError: visionError } = useQuery({
     queryKey: ['admin-vision-engine'],
-    queryFn: fetchVisionEngineStatus,
-    refetchInterval: (q) => (q.state.data?.backfilling ? 2000 : false),
+    queryFn: getVisionStatus,
+    refetchInterval: (q) => (q.state.data?.download?.downloading ? 1200 : q.state.data?.backfilling ? 2000 : false),
   });
 
   const chapRunning = Boolean(chapStatus?.running);
@@ -438,18 +438,21 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4 text-[var(--ink)]" /> 剧照视觉理解
               </div>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-dim)] tabular-nums">
-                {visionCovPct}% 覆盖
+                {vision ? `${visionCovPct}% 覆盖` : visionError ? '暂不可用' : '核对剧照中…'}
               </span>
             </div>
 
             <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              分析全库影片剧照（含网盘影片已缓存或在线剧照，绝不读取网盘视频原文件）的人物构图、光影与服装造型，驱动人设衣橱与视觉画廊。
+              按造型、光影和构图找相似画面。只分析本地、已缓存或在线剧照，不读取网盘正片。
             </p>
 
+            {visionError ? (
+              <button type="button" className="text-xs text-[var(--ink)]" onClick={() => refetchVision()}>未读到剧照分析状态，点此重试</button>
+            ) : <VisionEngine status={vision} refresh={refetchVision} />}
             {/* 覆盖率条 */}
-            <div className="space-y-1 text-[11px]">
+            {vision && <div className="space-y-1 text-[11px]">
               <div className="flex items-center justify-between text-white/85 tabular-nums">
-                <span>已理解 {vision?.indexed_stills ?? 0} 张剧照</span>
+                <span>当前可用 {vision.indexed_stills ?? 0} 张</span>
                 <span className="text-[var(--text-dim)]">
                   {visionMovies} / {visionWithStills} 部
                 </span>
@@ -457,8 +460,15 @@ export const BatchAiBackfillPanels: React.FC = () => {
               <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                 <div className="h-full bg-emerald-400/80 transition-all duration-300" style={{ width: `${visionCovPct}%` }} />
               </div>
-            </div>
+            </div>}
 
+            {Boolean(vision?.sem_stills) && (
+              <p className="text-[11px] text-[var(--text-dim)]">
+                {vision?.linked_sem_stills !== undefined
+                  ? `其中 ${vision.linked_sem_stills} 张可按画面语义匹配。已保存的旧记录不会因换图被删除。`
+                  : `已保存 ${vision?.sem_stills} 条语义索引`}
+              </p>
+            )}
             {/* 批次 + 闲时开关 */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-1">
@@ -483,8 +493,13 @@ export const BatchAiBackfillPanels: React.FC = () => {
                   type="checkbox"
                   checked={vision?.idle_warmup !== false}
                   onChange={async (e) => {
-                    await updateVisionEngineSettings({ idle_warmup: e.target.checked });
-                    pushToast(e.target.checked ? '已开启空闲自动补齐' : '已关闭空闲自动补齐', 'accent');
+                    const enabled = e.target.checked;
+                    try {
+                      await updateVisionEngineSettings({ idle_warmup: enabled });
+                      pushToast(enabled ? '已开启空闲自动补齐' : '已关闭空闲自动补齐', 'accent');
+                    } catch {
+                      pushToast('设置没有保存，请稍后重试', 'info');
+                    }
                     await refetchVision();
                   }}
                 />
@@ -505,22 +520,33 @@ export const BatchAiBackfillPanels: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <GlassCapsule
+            {(vision?.files_ready || (vision && !vision.hardware)) && <GlassCapsule
               size="sm"
               active={Boolean(vision?.enabled)}
+              disabled={!vision || visionRunning || !!vision.download?.downloading}
               onClick={async () => {
-                await toggleVisionEngine(!vision?.enabled);
-                await refetchVision();
+                try {
+                  await toggleVisionEngine(!vision?.enabled);
+                  await refetchVision();
+                } catch {
+                  pushToast('无法切换本地语义找图，请稍后重试', 'info');
+                }
               }}
             >
-              {vision?.enabled ? '已启用' : '已停用'}
-            </GlassCapsule>
+              {vision?.enabled ? '停用本地语义' : '启用本地语义'}
+            </GlassCapsule>}
             <PrimaryCta
               size="sm"
+              disabled={!vision}
               onClick={async () => {
-                await triggerVisionBackfill(visionRunning, visionLimit);
-                pushToast(visionRunning ? '已暂停剧照理解' : `已启动 ${visionLimit} 部剧照理解`, 'accent');
-                await refetchVision();
+                try {
+                  const next = await performVisionAction(visionRunning ? 'backfill/stop' : 'backfill', visionLimit);
+                  pushToast(visionRunning ? '正在暂停剧照分析' : next.nothing_to_do ? '已有剧照都已分析'
+                    : next.already_running ? '正在补齐剧照' : `本批分析 ${next.backfill?.total || 0} 部`, 'accent');
+                  await refetchVision();
+                } catch {
+                  pushToast('无法更新补齐任务，请刷新状态后重试', 'info');
+                }
               }}
             >
               {visionRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}

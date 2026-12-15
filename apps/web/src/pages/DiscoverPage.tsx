@@ -121,7 +121,7 @@ export const DiscoverPage: React.FC = () => {
     raw && VALID_VIEWS.has(raw) ? (raw as DiscoverView) : 'hub';
 
   const [browseDrama, setBrowseDrama] = useState(false);
-  const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab')));
+  const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab') || searchParams.get('view')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
   const setActivePlotTagId = (id: number) => {
@@ -153,14 +153,14 @@ export const DiscoverPage: React.FC = () => {
   const chapter2Ref = useRef<HTMLElement | null>(null);
   const chapter3Ref = useRef<HTMLElement | null>(null);
 
-  const [similarModal, setSimilarModal] = useState<{ source: StillItem; items: StillItem[]; loading: boolean } | null>(null);
+  const [similarModal, setSimilarModal] = useState<{ source: StillItem; items: StillItem[]; loading: boolean; failed?: boolean } | null>(null);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
   const [chName, setChName] = useState('');
   const [chPrompt, setChPrompt] = useState('');
   const [chColor, setChColor] = useState('#D95382');
 
   useEffect(() => {
-    const next = resolveView(searchParams.get('tab'));
+    const next = resolveView(searchParams.get('tab') || searchParams.get('view'));
     if (next !== view) setView(next);
   }, [searchParams, view]);
 
@@ -302,15 +302,37 @@ export const DiscoverPage: React.FC = () => {
     [plotTags],
   );
 
-  const openFindSimilar = async (still: StillItem) => {
-    setSimilarModal({ source: still, items: [], loading: true });
+  const openFindSimilar = React.useCallback(async (still: StillItem) => {
+    const current = { source: still, items: [], loading: true };
+    setSimilarModal(current);
     try {
       const items = await fetchSimilarStills(still.url, still.metadata_id);
-      setSimilarModal({ source: still, items, loading: false });
+      setSimilarModal(prev => prev === current ? { source: still, items, loading: false } : prev);
     } catch {
-      setSimilarModal({ source: still, items: [], loading: false });
+      setSimilarModal(prev => prev === current ? { source: still, items: [], loading: false, failed: true } : prev);
     }
-  };
+  }, []);
+
+  // Existing detail links carry the signed picture, not just a movie id.
+  // Consume once and remove the temporary URL from the current history entry.
+  const openedSource = useRef('');
+  useEffect(() => {
+    const url = searchParams.get('similar') || '';
+    if (!url) {
+      openedSource.current = '';
+      return;
+    }
+    const id = Number(searchParams.get('mid'));
+    if (view !== 'gallery' || openedSource.current === url) return;
+    openedSource.current = url;
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'gallery');
+    for (const key of ['similar', 'mid', 'view']) next.delete(key);
+    setSearchParams(next, { replace: true });
+    if (id > 0 && Number.isSafeInteger(id) && /^\/(?:api\/v1\/media\/(?:asset|proxy)|api\/user\/(?:img|vision\/portrait|res\/[a-f0-9]+)|img)\?/.test(url)) {
+      void openFindSimilar({ url, metadata_id: id });
+    }
+  }, [view, searchParams, setSearchParams, openFindSimilar]);
 
   const scrollToRef = (ref: React.RefObject<HTMLElement | null>) => {
     ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1659,16 +1681,25 @@ export const DiscoverPage: React.FC = () => {
                 ) : null}
                 <div>
                   <div className="text-sm font-bold text-white">跨片相似画面</div>
-                  <div className="text-xs text-[var(--text-dim)]">点击任意剧照直达影片详情</div>
+                  <div className="text-xs text-[var(--text-dim)]">{similarModal.items.length ? '点击剧照查看影片' : '按这张图的画面特征查找'}</div>
                 </div>
               </div>
-              <button type="button" onClick={() => setSimilarModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+              <button type="button" aria-label="关闭相似画面" onClick={() => setSimilarModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 overflow-y-auto">
               {similarModal.loading ? (
                 <div className="py-12 text-center text-sm text-[var(--text-dim)]">正在比对全库相似画面…</div>
+              ) : similarModal.failed ? (
+                <div className="py-8 text-center text-sm text-[var(--text-dim)]">
+                  暂时无法读取剧照
+                  <button type="button" className="ml-3 text-[var(--ink)]" onClick={() => openFindSimilar(similarModal.source)}>重试</button>
+                </div>
+              ) : similarModal.items.length === 0 ? (
+                <div className="py-8 text-center text-sm text-[var(--text-dim)]">
+                  已分析的剧照里还没有相近的画面，试试另一张。
+                </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
                   {similarModal.items.map((it, i) => (

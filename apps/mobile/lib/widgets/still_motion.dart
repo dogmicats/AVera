@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:typed_data';
+import 'package:http/http.dart' as http;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -48,6 +52,228 @@ List<String> spacedStillMotion(List<String> urls, List<String> workKeys) {
     result[0] = urls[0];
   }
   return result;
+}
+
+/// Advance in reading order. Never show the same clip twice in one beat.
+/// Phones have room for one clip. Tablets can start a second, non-adjacent
+/// work midway through the first clip. A single clip rests before replay.
+List<String> actorMotionBeat(List<String> urls, List<String> works, int beat,
+    {required bool wide}) {
+  final result = List.filled(urls.length, '');
+  final seen = <String>{};
+  final keys = <String>{};
+  final pool = <int>[];
+  for (var i = 0; i < urls.length; i++) {
+    final url = urls[i];
+    final key = i < works.length ? works[i] : '';
+    if (url.isEmpty || seen.contains(url) || (key.isNotEmpty && !keys.add(key))) continue;
+    seen.add(url);
+    pool.add(i);
+  }
+  if (pool.isEmpty) return result;
+  if (pool.length == 1) {
+    if (beat % 3 != 2) result[pool.first] = urls[pool.first];
+    return result;
+  }
+  final first = pool[(beat ~/ 2) % pool.length];
+  result[first] = urls[first];
+  if (wide && pool.length > 3 && beat > 0) {
+    final start = (beat - 1) ~/ 2;
+    final a = pool[start % pool.length], b = pool[(start + 1) % pool.length];
+    final other = pool[(start + 3) % pool.length];
+    if ((other - a).abs() >= 2 && (other - b).abs() >= 2) {
+      result[other] = urls[other];
+    }
+  }
+  return result;
+}
+
+/// Hold only compressed previews for this wall. A one-play image decoder
+/// is disposed on its final frame, so each turn needs a new MemoryImage key.
+class ActorPreviewCache {
+  ActorPreviewCache({http.Client? client, this.maxBytes = 16 * 1024 * 1024})
+      : _client = client ?? http.Client();
+
+  final http.Client _client;
+  final int maxBytes;
+  final _images = <String, Uint8List>{};
+  final _fetching = <String, Future<Uint8List>>{};
+  int _size = 0;
+  bool _closed = false;
+
+  Future<Uint8List> _load(String url) async {
+    const time = Duration(seconds: 8);
+    final reply = await _client.send(http.Request('GET', Uri.parse(url))).timeout(time);
+    final buffer = BytesBuilder(copy: false);
+    await for (final part in reply.stream.timeout(time)) {
+      if (_closed || reply.statusCode != 200 || buffer.length + part.length > maxBytes) {
+        throw const FormatException('Preview unavailable');
+      }
+      buffer.add(part);
+    }
+    if (_closed || buffer.isEmpty) throw const FormatException('Empty preview');
+    final data = buffer.takeBytes();
+    while (_size + data.length > maxBytes && _images.isNotEmpty) {
+      _size -= _images.remove(_images.keys.first)!.length;
+    }
+    _images[url] = data;
+    _size += data.length;
+    return data;
+  }
+
+  Future<Uint8List> replay(String url) async {
+    if (_closed) throw StateError('Closed');
+    final hit = _images.remove(url);
+    if (hit != null) {
+      _images[url] = hit;
+      return Uint8List.sublistView(hit);
+    }
+    final bytes = await (_fetching[url] ??= _load(url).whenComplete(() {
+      _fetching.remove(url);
+    }));
+    return Uint8List.sublistView(bytes);
+  }
+
+  void close() {
+    _closed = true;
+    _client.close();
+    _images.clear();
+    _size = 0;
+  }
+}
+
+class _WallClip extends StatefulWidget {
+  const _WallClip({super.key, required this.cache, required this.url, required this.fit, required this.onError});
+
+  final ActorPreviewCache cache;
+  final String url;
+  final BoxFit fit;
+  final VoidCallback onError;
+
+  @override
+  State<_WallClip> createState() => _WallClipState();
+}
+
+class _WallClipState extends State<_WallClip> {
+  MemoryImage? _provider;
+
+  @override
+  void initState() {
+    super.initState();
+    _open();
+  }
+
+  Future<void> _open() async {
+    try {
+      final data = await widget.cache.replay(widget.url);
+      if (mounted) setState(() => _provider = MemoryImage(data));
+    } catch (_) {
+      if (mounted) widget.onError();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_provider != null) PaintingBinding.instance.imageCache.evict(_provider!);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final src = _provider;
+    if (src == null) return const SizedBox.shrink();
+    return Image(
+      image: src, fit: widget.fit,
+      errorBuilder: (_, _, _) {
+        widget.onError();
+        return const SizedBox.shrink();
+      },
+    );
+  }
+}
+
+class ActorWallMotion extends StatefulWidget {
+  const ActorWallMotion({
+    super.key,
+    required this.urls,
+    required this.works,
+    required this.enabled,
+    required this.builder,
+  });
+
+  final List<String> urls;
+  final List<String> works;
+  final bool enabled;
+  final Widget Function(List<String>) builder;
+
+  @override
+  State<ActorWallMotion> createState() => _ActorWallMotionState();
+}
+
+class _ActorWallMotionState extends State<ActorWallMotion> with WidgetsBindingObserver {
+  final previews = ActorPreviewCache();
+  Timer? _timer;
+  int _beat = 0;
+  bool _foreground = true;
+  bool _enabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _foreground = isAppLifecycleForeground(WidgetsBinding.instance.lifecycleState);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    setState(() {
+      _foreground = isAppLifecycleForeground(state);
+      _sync();
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant ActorWallMotion oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.urls != widget.urls) _beat = 0;
+    _sync();
+  }
+
+  void _sync() {
+    _enabled = widget.enabled && _foreground && TickerMode.of(context) &&
+        !(MediaQuery.maybeDisableAnimationsOf(context) ?? false) &&
+        widget.urls.any((url) => url.isNotEmpty);
+    if (!_enabled) {
+      _timer?.cancel();
+      _timer = null;
+      _beat = 0;
+      return;
+    }
+    _timer ??= Timer.periodic(const Duration(milliseconds: 4400), (_) {
+      if (!mounted || !_enabled || !_StillMotionImageState._measureInViewport(context, minFraction: .01)) return;
+      setState(() => _beat++);
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    previews.close();
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(_enabled
+      ? actorMotionBeat(widget.urls, widget.works, _beat, wide: MediaQuery.sizeOf(context).width >= 768)
+      : const []);
 }
 
 bool isAppLifecycleForeground(AppLifecycleState? state) =>
@@ -268,7 +494,7 @@ class _StillMotionImageState extends State<StillMotionImage>
         tickerEnabled;
   }
 
-  static bool _measureInViewport(BuildContext context) {
+  static bool _measureInViewport(BuildContext context, {double minFraction = 0.15}) {
     if (!context.mounted) return false;
     final renderObj = context.findRenderObject();
     if (renderObj is! RenderBox || !renderObj.attached || !renderObj.hasSize) {
@@ -352,7 +578,7 @@ class _StillMotionImageState extends State<StillMotionImage>
       if (visible.isEmpty) return false;
     }
 
-    return (visible.width * visible.height) >= fullArea * 0.15;
+    return (visible.width * visible.height) >= fullArea * minFraction;
   }
 
   Widget _buildPlaceholder(AveraPalette pal) => widget.fallback ?? Container(
@@ -376,6 +602,7 @@ class _StillMotionImageState extends State<StillMotionImage>
     final pal = AveraThemeScope.paletteOf(context);
     final staticUrl = widget.staticUrl;
     final showLive = _canShowLive(context);
+    final wall = showLive ? context.findAncestorStateOfType<_ActorWallMotionState>() : null;
 
     Widget staticImg;
     if (staticUrl.isEmpty) {
@@ -413,22 +640,28 @@ class _StillMotionImageState extends State<StillMotionImage>
         staticImg,
         if (showLive)
           Positioned.fill(
-            child: Image.network(
-              widget.liveUrl,
-              key: ValueKey<String>(widget.liveUrl),
-              fit: widget.fit,
-              gaplessPlayback: false,
-              frameBuilder: (_, child, frame, wasSynchronouslyLoaded) {
-                if (wasSynchronouslyLoaded || frame != null) {
-                  return child;
-                }
-                return const SizedBox.shrink();
-              },
-              errorBuilder: (_, _, _) {
-                _markLiveFailed(widget.liveUrl);
-                return const SizedBox.shrink();
-              },
-            ),
+            child: wall != null
+                ? _WallClip(
+                    key: ValueKey<String>(widget.liveUrl),
+                    cache: wall.previews, url: widget.liveUrl, fit: widget.fit,
+                    onError: () => _markLiveFailed(widget.liveUrl),
+                  )
+                : Image.network(
+                    widget.liveUrl,
+                    key: ValueKey<String>(widget.liveUrl),
+                    fit: widget.fit,
+                    gaplessPlayback: false,
+                    frameBuilder: (_, child, frame, wasSynchronouslyLoaded) {
+                      if (wasSynchronouslyLoaded || frame != null) {
+                        return child;
+                      }
+                      return const SizedBox.shrink();
+                    },
+                    errorBuilder: (_, _, _) {
+                      _markLiveFailed(widget.liveUrl);
+                      return const SizedBox.shrink();
+                    },
+                  ),
           ),
       ],
     );

@@ -289,3 +289,25 @@ def test_batch_fallback_checks_japanese_body_only_after_primary_fails(api, monke
     assert result["results"][0]["score_kind"] == "full"
     assert checks == [{"cut": "ja"}] and len(searched) == 2 and searched[1] == ["avsubtitles"]
     assert len(list(svc.subtitles_dir.iterdir())) == 1
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_known_language_survives_default_when_the_provider_is_not_avsubtitles(api, monkeypatch, batch):
+    _, ctx = api
+    svc = ctx.subtitles
+    sub = candidate("jp", name="FERRY-054.jpn.srt")
+    sub.update(lang="日语", lang_tag="jpn")
+    calls = setup(svc, monkeypatch, {"jp": transcript("雨の降る日、私たちは一緒に手紙を読んでいます。")}, [sub])
+    if batch:
+        tid = svc.auto_create_task(["FERRY-054"], min_score=60)["task_id"]
+        for _ in range(100):
+            task = svc.auto_get_task(tid)
+            if task["state"] == "done":
+                break
+            time.sleep(.03)
+        assert task["ok_count"] == 1
+    else:
+        assert svc.auto_match_one("FERRY-054", min_score=60)["saved"]
+    assert calls == {"jp": 1}
+    with ctx.db.user_db() as db:
+        assert db.execute("SELECT filename FROM subtitle_version WHERE canonical_key='FERRY-054'").fetchone()[0] == "FERRY-054.jpn.srt"

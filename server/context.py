@@ -156,6 +156,8 @@ class AppContext:
             self.db,
             self.palettes,
             proxy_router=self.proxy_router,
+            assets_dir=settings.assets_dir,
+            legacy_model_roots=tuple(Path(p) for p in (settings.legacy_amane_dir, settings.legacy_user_dir) if p),
             default_ml_base_url=settings.ml_base_url,
             default_ml_model=settings.ml_model,
             default_ml_api_key=settings.ml_api_key,

@@ -8,7 +8,6 @@ import { cachedBody, HttpError, httpGet, httpPost } from '../../common/Http';
 import { cachePut } from '../../common/PageCache';
 import { AccountSession, Store } from '../../common/Store';
 import { portraitChanged } from './ActorTypes';
-import { spacedStillMotion } from '../../common/StillMotion';
 import { Theme } from '../../common/Theme';
 import { rateColor, rateLabel, StarPick } from '../../common/RateStyle';
 import { DetailParams, ItemDetail } from '../../common/Types';
@@ -198,6 +197,10 @@ struct ActorDetailPage {
   private livePortraitRequest: number = 0;
   private destroyed: boolean = false;
   private toastTimer: number = -1;
+  private wallTimer: number = -1;
+  private wallBeat: number = 0;
+  private wallVisible: boolean = false;
+  private extrasFor: string = '';
   private actorId: number = 0;
   private pendingName: string = '';
 
@@ -220,12 +223,11 @@ struct ActorDetailPage {
     }
     this.load();
     this.loadSeries();
-    // 作品列表、雷达、衣橱、社媒、光影双面全部与主详情并行拉取，不再串行干等 /actors/{id} 返回！
+    // 作品、雷达和社媒仍立即加载。写真和衣橱等详情确认性别后再取。
     if (this.actorId > 0) {
       this.loadWorks(0, false);
       this.loadRadarState();
-      this.loadWardrobe();
-      this.loadSnsAndContrast();
+      this.loadSns();
     }
   }
 
@@ -236,6 +238,7 @@ struct ActorDetailPage {
     this.detailRequest++;
     this.livePortraitRequest++;
     this.pageActive = false;
+    this.stopWallMotion();
     this.livePortraitReadyUrl = '';
     if (this.toastTimer >= 0) {
       clearTimeout(this.toastTimer);
@@ -289,6 +292,7 @@ struct ActorDetailPage {
         this.livePortraitReadyUrl = '';
       }
       this.data = next;
+      this.loadWallExtras();
       this.fav = this.data.isFavorite;
       this.myStars = this.data.myRating === undefined ? 0 : this.data.myRating;
       cachePut(key, JSON.stringify(next), 1800000);
@@ -301,6 +305,8 @@ struct ActorDetailPage {
       console.error(`[amane] actor detail: ${e.code} ${e.message}`);
       if (this.data.id <= 0) {
         this.error = '加载失败，点这里重试';
+      } else {
+        this.loadWallExtras();
       }
       this.loading = false;
       return;
@@ -358,6 +364,76 @@ struct ActorDetailPage {
 
   private isReducedMotion(): boolean {
     return this.fx <= 0 || this.reduceMotion || this.prefReduceMotion;
+  }
+
+  private showGallery(): boolean {
+    const sex: string = this.data.gender.trim().toLowerCase();
+    return this.data.id > 0 && sex !== 'male' && sex !== 'm' && sex !== '男';
+  }
+
+  private loadWallExtras(): void {
+    const key: string = this.actorId.toString() + ':' + this.showGallery().toString();
+    if (key === this.extrasFor) {
+      return;
+    }
+    this.extrasFor = key;
+    if (this.showGallery()) {
+      this.loadWardrobe();
+      this.loadContrastBox(false);
+    } else {
+      this.contrastRequest++;
+      this.contrastPairs = [];
+      this.contrastLiveMap = {};
+      this.contrastFallback = true;
+      this.contrastLoading = false;
+      this.loadStills();
+    }
+  }
+
+  private stopWallMotion(): void {
+    if (this.wallTimer >= 0) {
+      clearInterval(this.wallTimer);
+      this.wallTimer = -1;
+    }
+  }
+
+  private syncWallMotion(): void {
+    this.stopWallMotion();
+    if (!this.wallVisible || !this.pageActive || this.destroyed || this.isReducedMotion()) {
+      return;
+    }
+    this.wallTimer = setInterval(() => {
+      if (!this.canPlayStillsLive() || !this.wallVisible) {
+        return;
+      }
+      this.wallBeat++;
+      if (this.contrastPairs.length > 0) {
+        this.rebuildContrastLiveMap();
+      } else if (this.stills.length > 0) {
+        this.stillLiveUrls = this.buildStillLiveUrls(this.stills);
+      }
+    }, 4400);
+  }
+
+  private actorMotionBeat(urls: string[], works: string[]): string[] {
+    const result: string[] = [];
+    const indices: number[] = [];
+    const seen: string[] = [];
+    const keys: string[] = [];
+    for (let i = 0; i < urls.length; i++) {
+      result.push('');
+      if (urls[i].length > 0 && seen.indexOf(urls[i]) < 0 && keys.indexOf(works[i]) < 0) {
+        seen.push(urls[i]);
+        keys.push(works[i]);
+        indices.push(i);
+      }
+    }
+    if (indices.length === 0 || (indices.length === 1 && this.wallBeat % 3 === 2)) {
+      return result;
+    }
+    const idx: number = indices[Math.floor(this.wallBeat / 2) % indices.length];
+    result[idx] = urls[idx];
+    return result;
   }
 
   private canPlayStillsLive(): boolean {
@@ -659,7 +735,7 @@ struct ActorDetailPage {
       urls.push(this.pickLiveUrl(pair.live_cover_wide, pair.live_cover));
       works.push(this.contrastWorkKey(pair));
     }
-    const spaced: string[] = spacedStillMotion(urls, works);
+    const spaced: string[] = this.actorMotionBeat(urls, works);
     const next: Record<string, string> = {};
     for (let i = 0; i < spaced.length; i++) {
       if (spaced[i].length > 0) {
@@ -724,7 +800,7 @@ struct ActorDetailPage {
       urls.push(this.pickLiveUrl(item.live_cover_wide, item.live_cover));
       works.push(item.id.toString());
     }
-    return spacedStillMotion(urls, works);
+    return this.actorMotionBeat(urls, works);
   }
 
   private syncStillView(slice: ActorStill[]): void {
@@ -734,6 +810,7 @@ struct ActorDetailPage {
       urls.push(slice[i].url);
       ratios.push(slice[i].ratio);
     }
+    this.wallBeat = 0;
     this.stills = slice;
     this.stillUrls = urls;
     this.stillRatios = ratios;
@@ -919,11 +996,10 @@ struct ActorDetailPage {
     }, 2400);
   }
 
-  private loadSnsAndContrast(): void {
+  private loadSns(): void {
     if (this.actorId <= 0 || !Store.I.ready) {
       return;
     }
-    // 社媒与光影双面并行拉取，不再串行等 /sns 返回才请求 contrast-box
     httpGet(`${Store.I.user}/api/user/actors/${this.actorId}/sns`, Store.I.token)
       .then((rawS: string) => {
         const sd = JSON.parse(rawS) as ActorSnsResp;
@@ -932,7 +1008,6 @@ struct ActorDetailPage {
       .catch(() => {
         this.snsLinks = [];
       });
-    this.loadContrastBox(false);
   }
 
   private async loadContrastBox(forceRefresh: boolean = false): Promise<void> {
@@ -952,6 +1027,7 @@ struct ActorDetailPage {
         return;
       }
       const data = JSON.parse(raw) as ContrastBoxResp;
+      this.wallBeat = 0;
       this.contrastPairs = this.safeContrastPairs(data.pairs);
       this.rebuildContrastLiveMap();
     } catch (e) {
@@ -1156,10 +1232,12 @@ struct ActorDetailPage {
     this.resetZoom();
     this.pageActive = true;
     this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
+    this.syncWallMotion();
   }
 
   onPageHide(): void {
     this.pageActive = false;
+    this.stopWallMotion();
     this.livePortraitReadyUrl = '';
   }
 
@@ -1336,6 +1414,7 @@ struct ActorDetailPage {
 
   /** 点「写真 N 张」先打开原比例写真瀑布流（支持双指捏合调列数）；单张时直接全屏看。 */
   private openGallery(): void {
+    if (!this.showGallery()) { return; }
     const urls: string[] = this.photoWallUrls();
     if (urls.length === 0) {
       return;
@@ -1680,7 +1759,7 @@ struct ActorDetailPage {
               .borderRadius(10)
               .margin({ right: 6, top: 2 })
           }
-          if (this.data.avatars.length > 0) {
+          if (this.showGallery() && this.data.avatars.length > 0) {
             Text(`${this.data.avatars.length} 张写真`)
               .fontSize(10)
               .fontColor('#EDEDF5')
@@ -1912,7 +1991,9 @@ struct ActorDetailPage {
           ListItem() {
             Column() {
               this.Header()
-              this.ActorActions()
+              if (this.showGallery()) {
+                this.ActorActions()
+              }
             }
             .width('100%')
           }
@@ -1946,7 +2027,7 @@ struct ActorDetailPage {
                 .width('100%')
               }
               // Phase 4：人设衣橱（仅 1 条极简横向入口，为空时不渲染）
-              if (this.outfits.length > 0) {
+              if (this.showGallery() && this.outfits.length > 0) {
                 Column({ space: 8 }) {
                   Row() {
                     Text('人设衣橱')
@@ -2016,6 +2097,10 @@ struct ActorDetailPage {
                 }
                 .width('100%')
                 .margin({ top: 18, bottom: 18 })
+                .onVisibleAreaChange([0.0, 0.01], (_growing: boolean, ratio: number) => {
+                  this.wallVisible = ratio >= 0.01;
+                  this.syncWallMotion();
+                })
               }
 
               // 参演系列：独立于剧照（没剧照也要显示），点了进系列页
