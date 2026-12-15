@@ -11,7 +11,6 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronUp,
-  ArrowLeft,
   BookmarkPlus,
   Columns3,
   Eye,
@@ -32,7 +31,8 @@ import {
 } from 'lucide-react';
 import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
-import { fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
+import { MaterialFilters, StockFilter, describeCriterion, type Criteria } from '@/components/LibraryFilters';
+import { browseParams, type BrowseQueryParams, fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
 import {
   createSmartGroupV1,
   deleteSmartGroupV1,
@@ -40,6 +40,7 @@ import {
   fetchTopFacetSuggestionsPage,
   previewSmartGroupV1,
 } from '@/api/averaV1';
+import { browsePageKey } from '@/api/warmRoutes';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
@@ -54,7 +55,7 @@ import { CreatorWallView, StudioWallView } from '@/components/media/CreatorWallV
 import { ContentChannels, channelLabel } from '@/components/media/ContentChannels';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 import { clearPersonalTagNames, getPersonalTagName } from '@/components/PersonalTags';
-import type { LayoutMode, LibraryInfo, MediaItem } from '@/types/amane';
+import type { LayoutMode, LibraryInfo, MediaItem, SavedView } from '@/types/amane';
 
 const SORT_OPTIONS = [
   { key: 'recent', label: '最近更新' },
@@ -151,11 +152,10 @@ export const LibraryPage: React.FC = () => {
     }
     prevPersonalTagScopeRef.current = memoryAccess.scope;
   }, [memoryAccess.enabled, memoryAccess.scope]);
-  const navState = (location.state as { returnTo?: string; returnLabel?: string } | null) || null;
 
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
   const contentType = searchParams.get('ct') ?? savedView?.contentType ?? '';
-  const activeGroupKey = searchParams.get('group')?.trim() || '';
+  const activeGroupKey = searchParams.get('group')?.trim() ?? savedView?.groupKey ?? '';
   const activePreset = searchParams.get('preset')?.trim() || '';
   const groups = useQuery({
     queryKey: ['smart-groups'],
@@ -164,22 +164,10 @@ export const LibraryPage: React.FC = () => {
   });
   const smartGroups = groups.data ?? [];
   const activeGroup = smartGroups.find((g) => g.group_key === activeGroupKey);
-  const exitGroup = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete('group');
-    setSearchParams(next, { state: location.state });
-  };
+  const exitGroup = () => selectGroup('');
   const selectGroup = (groupKey: string) => {
-    const next = new URLSearchParams(searchParams);
-    next.delete('ct');
-    next.delete('preset');
-    next.delete('view');
-    next.delete('creator');
-    next.delete('unassigned');
-    next.delete('dedup');
-    if (groupKey) next.set('group', groupKey);
-    else next.delete('group');
-    setSearchParams(next, { state: location.state });
+    setShowAdvanced(false);
+    setSearchParams(groupKey ? { group: groupKey } : {}, { state: location.state });
   };
   const seriesChannel = contentType === 'anime' || contentType === 'comic_3d';
   const urlView = searchParams.get('view') || '';
@@ -221,6 +209,7 @@ export const LibraryPage: React.FC = () => {
   const selectChannel = (key: string) => {
     const next = new URLSearchParams(searchParams);
     next.delete('group');
+    if (savedView?.groupKey) next.delete('sv');
     next.delete('preset');
     next.delete('view');
     next.delete('creator');
@@ -234,6 +223,7 @@ export const LibraryPage: React.FC = () => {
   const applyQuickPreset = (presetKey: 'unwatched_4k' | 'recent') => {
     const next = new URLSearchParams(searchParams);
     next.delete('group');
+    if (savedView?.groupKey) next.delete('sv');
     next.delete('ct');
     next.delete('view');
     next.delete('creator');
@@ -311,6 +301,22 @@ export const LibraryPage: React.FC = () => {
   const [watchLaterOnly, setWatchLaterOnly] = useState(false);
   const [multiOnly, setMultiOnly] = useState(false);
   const [onlineOnly, setOnlineOnly] = useState(false);
+  const [criteria, setCriteria] = useState<Criteria>({});
+  const setCriterion = (key: string, value: string) => {
+    setCriteria((old) => {
+      const next = { ...old };
+      if (value) next[key] = value;
+      else delete next[key];
+      if (key === 'stock' && value === 'missing') delete next.sub;
+      return next;
+    });
+    if (key === 'stock' && (value === 'missing' || value === 'offline')) setOnlineOnly(false);
+    if (key === 'stock' && value === 'missing') {
+      setMultiOnly(false);
+      setLibraryIds([]);
+      setMarks([]);
+    }
+  };
   const [qmode, setQmode] = useState<'and' | 'or'>('and');
   const [yearFrom, setYearFrom] = useState(() => searchParams.get('yearFrom') || '');
   const [yearTo, setYearTo] = useState(() => searchParams.get('yearTo') || '');
@@ -385,8 +391,19 @@ export const LibraryPage: React.FC = () => {
   sourceParams.delete('dedup');
   sourceParams.delete('preset');
   const source = sourceParams.toString();
-  useEffect(() => {
-    const sv = savedView;
+  const nav = useNavigationType();
+  const historyKey = useMemo(() => ['library-return', memoryAccess.scope, location.key, location.search],
+    [memoryAccess.scope, location.key, location.search]);
+  const resumed = useMemo(() => nav === 'POP' && memoryAccess.scope
+    ? qc.getQueryData<{ filters: Omit<SavedView, 'id' | 'name'>; advanced: boolean; open: boolean }>(historyKey)
+    : undefined, [nav, memoryAccess.scope, historyKey, qc]);
+
+  React.useLayoutEffect(() => {
+    const sv = resumed?.filters ?? savedView;
+    if (resumed) {
+      setShowAdvanced(resumed.advanced);
+      setShowFilters(resumed.open);
+    }
     if (sv) {
       setLibraryIds(sv.libraryIds || []);
       setSort(sv.sort || 'recent');
@@ -402,6 +419,7 @@ export const LibraryPage: React.FC = () => {
       setWatchLaterOnly(Boolean(sv.watchLater));
       setMultiOnly(Boolean(sv.multiOnly));
       setOnlineOnly(Boolean(sv.onlineOnly));
+      setCriteria(sv.criteria ?? {});
       setQmode(sv.qmode || 'and');
       setYearFrom(sv.yearFrom || '');
       setYearTo(sv.yearTo || '');
@@ -422,6 +440,8 @@ export const LibraryPage: React.FC = () => {
     setMarks([]);
     setMinRating(0);
     resetAdvancedOnly();
+    const requested = params.get('stock') || '';
+    if (describeCriterion('stock', requested)) setCriteria({ stock: requested });
     const lib = params.get('lib');
     setLibraryIds(lib ? [Number(lib)].filter(Boolean) : []);
     const qs = params.get('q');
@@ -443,7 +463,7 @@ export const LibraryPage: React.FC = () => {
     setStudio(params.get('studio') || '');
     const rawTag = params.get('tag') || params.get('tags') || '';
     setTagNames(rawTag ? rawTag.split(',').map((s) => s.trim()).filter(Boolean) : []);
-  }, [source, savedView]);
+  }, [source, savedView, resumed, activeGroupKey]);
 
   // Remove unavailable criteria even when arriving via back/forward or a saved link.
   useEffect(() => {
@@ -540,84 +560,18 @@ export const LibraryPage: React.FC = () => {
     ? (personalTagLabel ? `我的标签 · ${personalTagLabel}` : '我的标签')
     : facetName;
 
-  const browseFilterKey = useMemo(
-    () => ({
-      effectiveQuery,
-      contentType,
-      seriesCollapse,
-      activeGroupKey,
-      qmode,
-      sort,
-      order,
-      libraryIds,
-      marks,
-      minRating,
-      minScore,
-      watchState,
-      watchLaterOnly,
-      multiOnly,
-      onlineOnly,
-      from,
-      to,
-      prefix,
-      studio,
-      series,
-      director,
-      tagNames,
-      ageBand,
-      femaleN,
-      femaleMin,
-      maleN,
-      maleMin,
-      collectionId,
-      facetKind,
-      facetName,
-      userTagScope: isPersonalTagFacet ? memoryAccess.scope : '',
-    }),
-    [
-      effectiveQuery,
-      contentType,
-      seriesCollapse,
-      activeGroupKey,
-      qmode,
-      sort,
-      order,
-      libraryIds,
-      marks,
-      minRating,
-      minScore,
-      watchState,
-      watchLaterOnly,
-      multiOnly,
-      onlineOnly,
-      from,
-      to,
-      prefix,
-      studio,
-      series,
-      director,
-      tagNames,
-      ageBand,
-      femaleN,
-      femaleMin,
-      maleN,
-      maleMin,
-      collectionId,
-      facetKind,
-      facetName,
-      isPersonalTagFacet,
-      memoryAccess.scope,
-    ],
-  );
-  const browseQueryKey = useMemo(() => ['browse', browseFilterKey] as const, [browseFilterKey]);
-  const browseSignature = useMemo(() => JSON.stringify(browseFilterKey), [browseFilterKey]);
-  const latestBrowseSignatureRef = useRef(browseSignature);
-  latestBrowseSignatureRef.current = browseSignature;
-
-  const fetchBrowsePage = (offset: number) =>
-    fetchBrowse({
-      limit: 48,
-      offset,
+  // Personal lists, existing saved groups and direct links keep their full
+  // scope. Ordinary library browsing separates uncollected records by default.
+  const defaultStock = activeGroupKey || collectionId || facetName || savedView || watchLaterOnly || effectiveQuery
+    || (cfg?.content_types?.length && cfg.owned_counts && !Object.values(cfg.owned_counts).some(Boolean)) ? 'all' : 'owned';
+  const stock = criteria.stock || defaultStock;
+  const selectedCriteria = { ...criteria, stock };
+  const channels = cfg?.content_types?.map((row) => {
+    const owned = cfg.owned_counts ? (cfg.owned_counts[row.key] ?? 0) : row.count;
+    return { ...row, count: stock === 'owned' ? owned : stock === 'missing' ? row.count - owned : row.count };
+  });
+  const browseQuery: BrowseQueryParams = {
+      criteria: selectedCriteria,
       q: effectiveQuery,
       contentType,
       seriesCollapse: seriesChannel && seriesCollapse,
@@ -650,7 +604,12 @@ export const LibraryPage: React.FC = () => {
       femaleMin: femaleMin > 0 ? femaleMin : undefined,
       maleN: maleN.length > 0 ? maleN : undefined,
       maleMin: maleMin > 0 ? maleMin : undefined,
-    });
+  };
+  const browseQueryKey = browsePageKey(browseQuery, isPersonalTagFacet ? memoryAccess.scope : '');
+  const browseSignature = JSON.stringify(browseQueryKey);
+  const latestBrowseSignatureRef = useRef(browseSignature);
+  latestBrowseSignatureRef.current = browseSignature;
+  const fetchBrowsePage = (offset: number) => fetchBrowse({ ...browseQuery, limit: 48, offset });
 
   const {
     data,
@@ -706,6 +665,7 @@ export const LibraryPage: React.FC = () => {
     watchLaterOnly ||
     multiOnly ||
     onlineOnly ||
+    Object.keys(criteria).length ||
     qmode !== 'and' ||
     yearFrom.trim() ||
     yearTo.trim() ||
@@ -997,7 +957,6 @@ export const LibraryPage: React.FC = () => {
   const rowCount = creatorKind || layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const nav = useNavigationType();
   const [resumeGrid] = useState(() => (
     nav === 'POP' && lastGrid?.key === location.key && lastGrid.cols === cols
     && lastGrid.layout === layout && lastGrid.width === window.innerWidth ? lastGrid : null
@@ -1082,7 +1041,7 @@ export const LibraryPage: React.FC = () => {
   if (watchState) advancedFilters.push({ label: WATCH_STATES.find((w) => w.key === watchState)?.label || watchState, remove: () => setWatchState('') });
   if (watchLaterOnly) advancedFilters.push({ label: '稍后再看', remove: () => setWatchLaterOnly(false) });
   if (multiOnly) advancedFilters.push({ label: '仅多版本', remove: () => setMultiOnly(false) });
-  if (onlineOnly) advancedFilters.push({ label: '仅在线可播', remove: () => setOnlineOnly(false) });
+  if (onlineOnly) advancedFilters.push({ label: '仅在线片源', remove: () => setOnlineOnly(false) });
   if (qmode === 'or') advancedFilters.push({ label: '任一关键词', remove: () => setQmode('and') });
   if (yearFrom || yearTo) advancedFilters.push({
     label: `${yearFrom || '…'}–${yearTo || '今'}年`, remove: () => { setYearFrom(''); setYearTo(''); },
@@ -1098,9 +1057,13 @@ export const LibraryPage: React.FC = () => {
   for (const n of maleN) advancedFilters.push({ label: `${n} 男`, remove: () => toggleMaleCount(n) });
   if (femaleMin) advancedFilters.push({ label: `${femaleMin}+ 女`, remove: () => setFemaleMin(0) });
   if (maleMin) advancedFilters.push({ label: `${maleMin}+ 男`, remove: () => setMaleMin(0) });
+  for (const [key, value] of Object.entries(criteria)) {
+    if (key !== 'stock') advancedFilters.push({ label: describeCriterion(key, value), remove: () => setCriterion(key, '') });
+  }
   const advancedActiveCount = advancedFilters.length;
 
   const filters: typeof advancedFilters = [];
+  if (stock !== defaultStock) filters.push({ label: describeCriterion('stock', stock), remove: () => setCriterion('stock', '') });
   if (contentType) filters.push({ label: channelLabel(contentType, cfg?.content_types), remove: () => selectChannel('') });
   if (q.trim()) filters.push({ label: `搜「${q.trim()}」`, remove: () => setQ('') });
   if (facetName) filters.push({ label: facetDisplayLabel, remove: () => { setFacetKind(''); setFacetName(''); } });
@@ -1116,9 +1079,15 @@ export const LibraryPage: React.FC = () => {
     isPersonalTagFacet && f.label === facetDisplayLabel ? '我的标签' : f.label,
   );
 
+  const personalView = Boolean(watchLaterOnly || collectionId || isPersonalTagFacet || activeGroupKey);
+  const canGroup = isAdmin && !personalView && !transport.isDemoMode();
   const buildGroupFilterSpec = () => {
     const libraryKeys = libraries.filter((lib) => libraryIds.includes(lib.id) && lib.key).map((lib) => lib.key);
+    const param = browseParams(browseQuery);
+    for (const key of ['limit', 'offset', 'order', 'sort', 'series_collapse', 'group_key', 'library_id', 'libs']) param.delete(key);
+    if (libraryKeys.length) param.set('libs', libraryKeys.join(','));
     return {
+      library_query: Object.fromEntries(param),
       content_types: contentType ? [contentType] : undefined,
       libraries: libraryKeys.length > 0 ? libraryKeys : undefined,
       marks: marks.length > 0 ? marks : undefined,
@@ -1137,15 +1106,11 @@ export const LibraryPage: React.FC = () => {
     };
   };
 
-  const groupPreviewFilter = useMemo(
-    () => buildGroupFilterSpec(),
-    [contentType, libraries, libraryIds, marks, minRating, effectiveQuery, savedFrom, savedTo, studio, tagNames, series, prefix, watchState, minScore, onlineOnly, multiOnly],
-  );
-
-  const { data: previewRes, isFetching: previewFetching } = useQuery({
+  const groupPreviewFilter = canGroup ? buildGroupFilterSpec() : {};
+  const { data: previewRes, isFetching: previewFetching, isError: previewError } = useQuery({
     queryKey: ['group-preview', groupPreviewFilter],
     queryFn: () => previewSmartGroupV1(groupPreviewFilter),
-    enabled: savePopoverOpen && isAdmin && !transport.isDemoMode() && filters.length > 0,
+    enabled: savePopoverOpen && canGroup && filters.length > 0,
     staleTime: 10_000,
   });
   const previewHitCount = previewRes?.ok ? previewRes.total : total;
@@ -1162,15 +1127,60 @@ export const LibraryPage: React.FC = () => {
     setSavePopoverOpen((v) => !v);
   };
 
+  const currentFilters: Omit<SavedView, 'id' | 'name'> = {
+    criteria,
+    groupKey: activeGroupKey || undefined,
+    contentType: contentType || undefined,
+    libraryIds,
+    sort,
+    order,
+    marks,
+    minRating,
+    colorMood,
+    q,
+    collectionId: collectionId || undefined,
+    facetKind: facetKind || undefined,
+    facetName: facetName || undefined,
+    watchState: watchState || undefined,
+    watchLater: watchLaterOnly || undefined,
+    multiOnly: multiOnly || undefined,
+    onlineOnly: onlineOnly || undefined,
+    qmode: qmode !== 'and' ? qmode : undefined,
+    yearFrom: yearFrom.trim() || undefined,
+    yearTo: yearTo.trim() || undefined,
+    prefix: prefix.trim() || undefined,
+    minScore: minScore > 0 ? minScore : undefined,
+    studio: studio.trim() || undefined,
+    series: series.trim() || undefined,
+    director: director.trim() || undefined,
+    tagNames: tagNames.length > 0 ? tagNames : undefined,
+    ageBand: ageBand || undefined,
+    femaleN: femaleN.length > 0 ? femaleN : undefined,
+    femaleMin: femaleMin > 0 ? femaleMin : undefined,
+    maleN: maleN.length > 0 ? maleN : undefined,
+    maleMin: maleMin > 0 ? maleMin : undefined,
+  };
+  // Keep transient filters only in the existing account query cache. A new
+  // visit starts fresh, browser Back returns to the exact selection.
+  useEffect(() => {
+    if (memoryAccess.scope) qc.setQueryData(historyKey, {
+      filters: currentFilters, advanced: showAdvanced, open: showFilters,
+    });
+  }, [qc, historyKey, memoryAccess.scope, browseSignature, showFilters, showAdvanced, colorMood, q]);
+
   const confirmSaveView = async () => {
-    if (saving) return;
+    if (saving || (canGroup && previewFetching)) return;
     const finalName = saveName.trim();
     if (!finalName) {
       pushToast('请先输入分组名称', 'danger');
       return;
     }
     const libraryKeys = libraries.filter(lib => libraryIds.includes(lib.id) && lib.key).map(lib => lib.key);
-    if (isAdmin && libraryKeys.length === libraryIds.length) {
+    if (canGroup && (previewError || libraryKeys.length !== libraryIds.length)) {
+      pushToast('未能核对全部条件。请检查目录和筛选范围，再试一次。', 'danger');
+      return;
+    }
+    if (canGroup) {
       setSaving(true);
       try {
         await createSmartGroupV1({
@@ -1184,48 +1194,18 @@ export const LibraryPage: React.FC = () => {
         pushToast(`已保存分组「${finalName}」`, 'accent');
         return;
       } catch {
-        // Keep the complete local filter if the server cannot save it.
+        pushToast('分组没有保存。请检查权限与连接，原筛选条件已保留。', 'danger');
+        return;
       } finally {
         setSaving(false);
       }
     }
-    addSavedView({
-      name: finalName,
-      contentType: contentType || undefined,
-      libraryIds,
-      sort,
-      order,
-      marks,
-      minRating,
-      colorMood,
-      q,
-      collectionId: collectionId || undefined,
-      facetKind: facetKind || undefined,
-      facetName: facetName || undefined,
-      watchState: watchState || undefined,
-      watchLater: watchLaterOnly || undefined,
-      multiOnly: multiOnly || undefined,
-      onlineOnly: onlineOnly || undefined,
-      qmode: qmode !== 'and' ? qmode : undefined,
-      yearFrom: yearFrom.trim() || undefined,
-      yearTo: yearTo.trim() || undefined,
-      prefix: prefix.trim() || undefined,
-      minScore: minScore > 0 ? minScore : undefined,
-      studio: studio.trim() || undefined,
-      series: series.trim() || undefined,
-      director: director.trim() || undefined,
-      tagNames: tagNames.length > 0 ? tagNames : undefined,
-      ageBand: ageBand || undefined,
-      femaleN: femaleN.length > 0 ? femaleN : undefined,
-      femaleMin: femaleMin > 0 ? femaleMin : undefined,
-      maleN: maleN.length > 0 ? maleN : undefined,
-      maleMin: maleMin > 0 ? maleMin : undefined,
-    });
+    addSavedView({ ...currentFilters, name: finalName, criteria: selectedCriteria });
     setSavePopoverOpen(false);
-    pushToast(`已保存分组「${finalName}」`, 'accent');
   };
 
   function resetAdvancedOnly() {
+    setCriteria({});
     setColorMood('');
     setWatchState('');
     setWatchLaterOnly(false);
@@ -1274,17 +1254,6 @@ export const LibraryPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
-            {navState?.returnTo && navState?.returnLabel ? (
-              <GlassCapsule
-                size="sm"
-                active
-                onClick={() => navigate(navState.returnTo!)}
-                title="一步返回来源页面 (Alt+←)"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>{navState.returnLabel}</span>
-              </GlassCapsule>
-            ) : null}
             <h1 className="text-2xl font-bold text-white tracking-tight">
               {activeGroup
                 ? `${activeGroup.icon || '✨'} ${activeGroup.name}`
@@ -1377,17 +1346,9 @@ export const LibraryPage: React.FC = () => {
       {/* 顶部常用分组胶囊条（按真实库存自动排好，无长文案引导卡） */}
       {(cfg?.content_types?.length || smartGroups.length > 0) ? (
         <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {cfg?.content_types?.length ? (
-              <ContentChannels
-                channels={cfg.content_types}
-                value={activeGroupKey || activePreset ? '__none__' : contentType}
-                onChange={selectChannel}
-              />
-            ) : null}
-
-            {/* 自动常用快捷分组 + 已保存分组 + 新建 */}
-            <div className="flex flex-wrap items-center gap-1.5 py-1">
+          <div className="space-y-2 min-w-0">
+            <ContentChannels channels={channels ?? []}
+              value={activeGroupKey || activePreset ? '__none__' : contentType} onChange={selectChannel}>
               <GlassCapsule
                 size="sm"
                 active={activePreset === 'unwatched_4k'}
@@ -1410,8 +1371,8 @@ export const LibraryPage: React.FC = () => {
                   onClick={() => selectGroup(activeGroupKey === g.group_key ? '' : g.group_key)}
                 >
                   {g.visibility_mode === 'private' ? <Lock className="w-3 h-3 text-[var(--gold)]" /> : null}
-                  <span>{g.name}</span>
-                  <span className="rounded-full px-1.5 text-[10px] bg-white/10 tabular-nums">{g.item_count}</span>
+                  <span className="truncate max-w-44">{g.name}</span>
+                  <span className="rounded-full px-1.5 text-[11px] bg-[var(--stroke)] tabular-nums">{g.item_count}</span>
                 </GlassCapsule>
               ))}
               <GlassCapsule
@@ -1423,18 +1384,7 @@ export const LibraryPage: React.FC = () => {
               >
                 <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建
               </GlassCapsule>
-              {smartGroups.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowFilters(true);
-                    openSaveFilterPopover();
-                  }}
-                  className="ml-1 text-[11px] text-[var(--text-faint)] hover:text-[var(--text-dim)] cursor-pointer"
-                >
-                  已自动生成常用分组 · 管理
-                </button>
-              ) : isAdmin ? (
+              {smartGroups.length > 0 && isAdmin ? (
                 <button
                   type="button"
                   onClick={() => setManageGroupsOpen((v) => !v)}
@@ -1443,7 +1393,7 @@ export const LibraryPage: React.FC = () => {
                   {manageGroupsOpen ? '完成' : '管理'}
                 </button>
               ) : null}
-            </div>
+            </ContentChannels>
 
             {contentType === 'cn_selfie' ? (
               <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
@@ -1511,7 +1461,7 @@ export const LibraryPage: React.FC = () => {
 
       <div className="glass-card relative z-10 p-3.5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 basis-full sm:basis-52 sm:mr-auto">
+          <div className="relative min-w-0 basis-full lg:flex-1 lg:basis-56 lg:mr-auto">
             <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input value={q} onChange={(e) => setQ(e.target.value)}
               placeholder={
@@ -1563,14 +1513,14 @@ export const LibraryPage: React.FC = () => {
           </GlassCapsule>
 
           {(filters.length > 0 || savePopoverOpen) ? (
-          <div ref={savePopoverRef} className="relative ml-auto sm:ml-0">
+          <div ref={savePopoverRef} className="relative ml-auto">
             <GlassCapsule
               size="sm"
               edgeLight
               active={savePopoverOpen}
               onClick={openSaveFilterPopover}
             >
-              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 保存为分组
+              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> {canGroup ? '保存为分组' : '存为常用筛选'}
             </GlassCapsule>
 
             {savePopoverOpen ? (
@@ -1586,7 +1536,7 @@ export const LibraryPage: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                 />
 
-                <div className="space-y-2 text-xs">
+                {canGroup ? <div className="space-y-2 text-xs">
                   <label className="flex items-center justify-between gap-2 cursor-pointer">
                     <span className={savePrivate ? 'text-[var(--text-faint)]' : 'text-[var(--text-primary)]'}>
                       显示在首页
@@ -1611,13 +1561,13 @@ export const LibraryPage: React.FC = () => {
                       className="mt-0.5 accent-[var(--accent)] w-4 h-4"
                     />
                   </label>
-                </div>
+                </div> : <p className="text-xs text-[var(--text-dim)]">保留在本机常用筛选中，不共享个人条件。</p>}
 
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
                   <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
-                    {previewFetching ? '统计中…' : `命中 ${previewHitCount.toLocaleString()} 部`}
+                    {canGroup && previewError ? '条件未能核对' : previewFetching ? '统计中…' : `命中 ${previewHitCount.toLocaleString()} 部`}
                   </span>
-                  <PrimaryCta size="sm" disabled={saving} onClick={() => void confirmSaveView()}>
+                  <PrimaryCta size="sm" disabled={saving || (canGroup && (previewFetching || previewError))} onClick={() => void confirmSaveView()}>
                     {saving ? '保存中…' : '保存'}
                   </PrimaryCta>
                 </div>
@@ -1631,7 +1581,11 @@ export const LibraryPage: React.FC = () => {
 
         {!customWallActive && showFilters && (
           <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
-            {libraries.length > 0 && (
+            <div className="flex items-start gap-2">
+              <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">片源</span>
+              <StockFilter values={selectedCriteria} change={setCriterion} />
+            </div>
+            {libraries.length > 0 && stock !== 'missing' && (
               <div className="flex items-start gap-2">
                 <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">目录</span>
                 <div className="flex flex-wrap gap-1.5 min-w-0">
@@ -1669,6 +1623,7 @@ export const LibraryPage: React.FC = () => {
         {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
         {!customWallActive && showAdvanced ? (
           <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
+            <MaterialFilters values={selectedCriteria} change={setCriterion} />
             {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1692,11 +1647,11 @@ export const LibraryPage: React.FC = () => {
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[var(--text-faint)] shrink-0">资源：</span>
-                <GlassCapsule size="sm" active={multiOnly} onClick={() => setMultiOnly((v) => !v)}>
+                <GlassCapsule size="sm" disabled={stock === 'missing'} active={multiOnly} onClick={() => setMultiOnly((v) => !v)}>
                   仅多版本
                 </GlassCapsule>
-                <GlassCapsule size="sm" active={onlineOnly} onClick={() => setOnlineOnly((v) => !v)}>
-                  仅在线可播
+                <GlassCapsule size="sm" disabled={stock === 'missing' || stock === 'offline'} active={onlineOnly} onClick={() => setOnlineOnly((v) => !v)}>
+                  仅在线片源
                 </GlassCapsule>
                 <GlassCapsule
                   size="sm"
@@ -2083,10 +2038,10 @@ export const LibraryPage: React.FC = () => {
                             size="sm"
                             onClick={(e) => {
                               e.stopPropagation();
-                              navigate(`/play/${item.id}`);
+                              navigate(item.is_online === false ? `/item/${item.id}?tab=files` : `/play/${item.id}`);
                             }}
                           >
-                            <Play className="w-3.5 h-3.5 fill-current" />
+                            {item.is_online === false ? '找片源' : <Play className="w-3.5 h-3.5 fill-current" />}
                           </PrimaryCta>
                         </div>
                       </div>

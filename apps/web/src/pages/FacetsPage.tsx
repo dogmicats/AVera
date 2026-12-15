@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Heart, Search, Tag } from 'lucide-react';
+import { Bookmark, Building2, Clapperboard, Heart, Layers3, Search, Split, Tag, type LucideIcon } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite } from '@/api/client';
 import { useExperienceCapabilities } from '@/api/firstRun';
@@ -14,13 +14,13 @@ import type { FacetItem } from '@/types/amane';
 
 type FacetKind = 'tag' | 'plot' | 'series' | 'director' | 'studio' | 'user_tag';
 
-const KIND_TABS: Array<{ key: FacetKind; label: string }> = [
-  { key: 'tag', label: '标签' },
-  { key: 'plot', label: '剧情' },
-  { key: 'series', label: '系列' },
-  { key: 'director', label: '导演' },
-  { key: 'studio', label: '制片商' },
-  { key: 'user_tag', label: '我的标签' },
+const KIND_TABS: Array<{ key: FacetKind; label: string; icon: LucideIcon }> = [
+  { key: 'tag', label: '标签', icon: Tag },
+  { key: 'plot', label: '剧情', icon: Split },
+  { key: 'series', label: '系列', icon: Layers3 },
+  { key: 'director', label: '导演', icon: Clapperboard },
+  { key: 'studio', label: '制片商', icon: Building2 },
+  { key: 'user_tag', label: '我的标签', icon: Bookmark },
 ];
 
 const SORT_OPTIONS: Record<'time' | 'basic', Array<{ key: string; label: string; defOrder: 'asc' | 'desc' }>> = {
@@ -61,15 +61,8 @@ export const FacetsPage: React.FC = () => {
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
   const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
 
-  const initialKind = (searchParams.get('kind') as FacetKind) || 'tag';
-  const [kind, setKind] = useState<FacetKind>(
-    KIND_TABS.some((t) => t.key === initialKind) ? initialKind : 'tag',
-  );
-  useEffect(() => {
-    const qKind = (searchParams.get('kind') as FacetKind) || 'tag';
-    const valid = KIND_TABS.some((t) => t.key === qKind) ? qKind : 'tag';
-    if (valid !== kind) setKind(valid);
-  }, [searchParams, kind]);
+  const requestedKind = searchParams.get('kind');
+  const kind: FacetKind = KIND_TABS.find(t => t.key === requestedKind)?.key ?? 'tag';
   const [q, setQ] = useState('');
   const [sortBy, setSortBy] = useState('count');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
@@ -181,7 +174,6 @@ export const FacetsPage: React.FC = () => {
   }, [fetchNextFacets, fetchNextPlot, hasMore, kind, loadingMore]);
 
   const switchKind = (next: FacetKind) => {
-    setKind(next);
     setSortBy('count');
     setOrder('desc');
     setSearchParams({ kind: next });
@@ -216,30 +208,30 @@ export const FacetsPage: React.FC = () => {
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto md:max-lg:w-full">
+          <div className="relative min-w-20 flex-1 sm:min-w-44 md:max-lg:min-w-24">
             <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder={`搜索${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}…`}
-              className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-48"
+              className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-full"
             />
           </div>
 
           {kind !== 'plot' ? (
             <>
               <select
-                value={sortBy}
+                aria-label="分类排序" value={sortBy}
                 onChange={(e) => {
                   const opt = sortOpts.find((o) => o.key === e.target.value);
                   setSortBy(e.target.value);
                   if (opt) setOrder(opt.defOrder);
                 }}
-                className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+                className="px-1 sm:px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
               >
                 {sortOpts.map((o) => (
-                  <option key={o.key} value={o.key} className="bg-[#161215]">
+                  <option key={o.key} value={o.key} className="bg-[var(--bg-raised)]">
                     {o.label}
                   </option>
                 ))}
@@ -255,12 +247,19 @@ export const FacetsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 一整条玻璃大类切换（标签 / 剧情 / 系列 / 导演 / 制片商 / 我的标签） */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-full glass-bar edge-light-subtle edge-light w-fit">
-        {KIND_TABS.map((t) => (
-          <GlassCapsule key={t.key} size="sm" active={kind === t.key} onClick={() => switchKind(t.key)}>
-            {t.label}
-          </GlassCapsule>
+      <div role="group" aria-label="选择分类"
+        className="grid grid-cols-3 sm:max-md:grid-cols-6 lg:grid-cols-6 gap-1 sm:gap-2 p-1.5 rounded-3xl glass-bar edge-light-subtle">
+        {KIND_TABS.map(({ key, label, icon: Icon }) => (
+          <button key={key} type="button" onClick={() => switchKind(key)} aria-pressed={kind === key}
+            className={`relative flex flex-col min-[410px]:flex-row sm:max-md:flex-col md:max-lg:flex-row items-center justify-center
+              gap-1.5 lg:gap-2.5 min-h-14 lg:min-h-16 rounded-[1.15rem] border transition-colors cursor-pointer
+              text-sm lg:text-base font-semibold focus-visible:outline-2 focus-visible:outline-[var(--ink)]
+              ${kind === key
+                ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] edge-light edge-light-accent'
+                : 'border-transparent text-[var(--text-dim)] hover:text-[var(--text-primary)] hover:bg-[var(--card-hi)]'}`}>
+            <Icon aria-hidden className="size-[18px] lg:size-5" />
+            <span className="leading-none">{label}</span>
+          </button>
         ))}
       </div>
 

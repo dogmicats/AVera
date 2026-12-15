@@ -1,0 +1,114 @@
+import { useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import {
+  browseParams, fetchActorDetail, fetchActors, fetchBrowse, fetchClientConfig, fetchItemDetail,
+  type BrowseQueryParams,
+} from '@/api/client';
+
+// Only the lightweight, permission-filtered first response. Never preflight a
+// file, stream, preview or gallery, and never queue an entire row on hover.
+export function browsePageKey(params: BrowseQueryParams, tagScope = '') {
+  const query = browseParams(params);
+  query.sort();
+  return ['browse', query.toString(), tagScope] as const;
+}
+
+export const defaultActors = {
+  q: '', gender: 'female', contentType: 'jav', favorite: false, sort: 'count', order: 'desc',
+} as const;
+
+function available() {
+  const network = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  return document.visibilityState === 'visible' && navigator.onLine && !network?.saveData
+    && !network?.effectiveType?.includes('2g');
+}
+
+function warmShelf(qc: ReturnType<typeof useQueryClient>, route: string) {
+  if (route === '/actors') {
+    return qc.prefetchInfiniteQuery({
+      queryKey: ['actors', defaultActors], initialPageParam: 0, getNextPageParam: () => undefined, retry: false,
+      queryFn: () => fetchActors({ ...defaultActors, limit: 60, offset: 0 }),
+    });
+  }
+  if (route === '/library') {
+    const params: BrowseQueryParams = { criteria: { stock: 'owned' }, sort: 'recent', order: 'desc' };
+    try {
+      const sort = localStorage.getItem('avera_lib_sort');
+      if (sort === 'random') return;
+      if (sort) params.sort = sort;
+      if (localStorage.getItem('avera_lib_order') === 'asc') params.order = 'asc';
+    } catch { /* use the initial layout */ }
+    return Promise.all([
+      qc.prefetchQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig, retry: false }),
+      qc.prefetchInfiniteQuery({
+        queryKey: browsePageKey(params), initialPageParam: 0, getNextPageParam: () => undefined, retry: false,
+        queryFn: () => fetchBrowse({ ...params, limit: 48, offset: 0 }),
+      }),
+    ]);
+  }
+}
+
+export function useNavigationWarmup(scope: string, route: string) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (!scope) return;
+    let timer: number | undefined;
+    let target: HTMLElement | null = null;
+    let active = false;
+    const cancel = () => {
+      window.clearTimeout(timer);
+      target = null;
+    };
+    const plan = (e: Event) => {
+      if (!(e.target instanceof Element)) return;
+      const el = e.target.closest<HTMLElement>('[data-item-id],[data-actor-id],nav a[href]');
+      if (el === target && e.type === 'pointerover') return;
+      cancel();
+      if (!el || !available()) return;
+      target = el;
+      const id = Number(el.dataset.actorId || el.dataset.itemId);
+      const next = el.getAttribute('href')?.split('#').at(-1) ?? '';
+      const begin = async () => {
+        if (active || !available() || !el.isConnected) return;
+        active = true;
+        try {
+          if (id > 0 && el.dataset.actorId) {
+            await qc.prefetchQuery({ queryKey: ['actor', id], queryFn: () => fetchActorDetail(id), retry: false });
+          } else if (id > 0) {
+            await qc.prefetchQuery({ queryKey: ['item', id], queryFn: () => fetchItemDetail(id), retry: false });
+          } else if (next !== route) {
+            await warmShelf(qc, next);
+          }
+        } finally {
+          active = false;
+        }
+      };
+      if (e.type === 'pointerdown') void begin();
+      else timer = window.setTimeout(begin, id ? 165 : 75);
+    };
+    const events = ['pointerover', 'focusin', 'pointerdown'];
+    events.forEach((event) => document.addEventListener(event, plan, true));
+    window.addEventListener('blur', cancel);
+    return () => {
+      cancel();
+      events.forEach((event) => document.removeEventListener(event, plan, true));
+      window.removeEventListener('blur', cancel);
+    };
+  }, [qc, scope, route]);
+}
+
+// Yield to first paint and any ongoing requests on a new or slow installation.
+export function useHomeWarmup(ready: boolean, scope: string) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (!ready || !scope) return;
+    let stopped = false;
+    const timer = window.setTimeout(async () => {
+      for (const route of ['/library', '/actors']) {
+        if (stopped || !available() || qc.isFetching()) return;
+        await warmShelf(qc, route);
+      }
+    }, 2200);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [qc, ready, scope]);
+}

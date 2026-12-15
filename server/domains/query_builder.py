@@ -13,6 +13,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from server.cache import TTLCache
@@ -21,6 +22,9 @@ from server.db.release_year import matches_release_year, year_bounds
 from server.db.text_norm import norm_query
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.fingerprint import compute_rel_path
+from server.media.cloud_guard import get_cloud_mount_scope
+from server.ingest.inventory import source_condition
+from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
 from server.providers.base import compute_marks
 
 _SQLITE_IN_BATCH = 500
@@ -52,6 +56,7 @@ CORE_SORTS: dict[str, tuple[str, str]] = {
     "random": ("RANDOM()", "desc"),
     "versions": ("_versions", "desc"),
     "myrating": ("_myrating", "desc"),
+    "rated_at": ("_rated_at", "desc"),
     "updated_at": ("m.updated_at", "desc"),
     "created_at": ("m.created_at", "desc"),
     "file_count": ("_versions", "desc"),
@@ -244,16 +249,24 @@ class UnifiedQueryBuilder:
             "search_alias", "name_pinyin", "personal_tags",
         )
 
-    def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = ()) -> dict[str, Any]:
+    def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
         version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors")
-        snap = self._snapshots.get_or_create((), self._load_snapshot, version=version, shared=True)
+        scope = tuple(sorted(allowed)) if allowed is not None else None
+        snap = self._snapshots.get_or_create(
+            (scope,), self._load_snapshot if allowed is None else lambda: self._load_snapshot(allowed=allowed),
+            version=version, shared=True,
+        )
         if not excluded_directors:
             return snap
         excluded = set(excluded_directors)
         return {**snap, "rows": [r for r in snap["rows"] if excluded.isdisjoint(r["_directors"])]}
 
-    def _load_snapshot(self) -> dict[str, Any]:
-        with self.db.catalog_db() as cconn:
+    def _load_snapshot(self, *, connection=None, focus: int | None = None,
+                       allowed: set[str] | None = None) -> dict[str, Any]:
+        cloud_keys, roots = get_cloud_mount_scope(self.db)
+        arg = (focus,) if focus is not None else ()
+        only = " WHERE item_id=?" if arg else ""
+        with (nullcontext(connection) if connection is not None else self.db.catalog_db()) as cconn:
             lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, root_path, config_json FROM libraries")]
             lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
             lib_roots = {str(r["library_key"]): str(r.get("root_path") or "") for r in lib_rows}
@@ -284,16 +297,21 @@ class UnifiedQueryBuilder:
                         actor_alias_pairs.append((norm_query(als_s).lower(), cname))
 
             src_info: dict[int, dict[str, Any]] = {}
+            # Build flags from authorized catalog references, never by opening media.
+            owned, _ = source_condition(None)
+            via_virtual = allowed is not None and any(key in allowed for key, _ in virtual_libs)
             for s in cconn.execute(
-                "SELECT item_id, library_key, file_path, rel_path, duration_sec, is_online, version_tags_json, has_external_sub, media_info_json "
-                "FROM catalog_sources"
+                "SELECT item_id, library_key, file_path, rel_path, duration_sec, is_online, version_tags_json, "
+                f"has_external_sub, media_info_json, provider, is_strm, {owned} AS owned FROM catalog_sources cs" + only,
+                arg,
             ):
+                if allowed is not None and not via_virtual and s["library_key"] not in allowed:
+                    continue
                 iid = int(s["item_id"])
                 slot = src_info.setdefault(
                     iid,
                     {"libs": set(), "base_libs": set(), "paths": set(), "lib_rels": [], "max_duration": 0, "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
                 )
-                slot["count"] += 1
                 lk_s = str(s["library_key"] or "")
                 if lk_s:
                     slot["libs"].add(lk_s)
@@ -305,6 +323,11 @@ class UnifiedQueryBuilder:
                 if not rp_s and lk_s in lib_roots and s["file_path"]:
                     rp_s = compute_rel_path(str(s["file_path"]), lib_roots[lk_s]).strip("/").lower()
                 slot["lib_rels"].append((lk_s, rp_s))
+                kind = file_kind(s, cloud_keys, roots)
+                if not kind:
+                    continue
+                slot.setdefault("kinds", set()).add(kind)
+                slot["count"] += 1
                 slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
                 if s["is_online"]:
                     slot["online"] = True
@@ -326,14 +349,17 @@ class UnifiedQueryBuilder:
                         slot["mosaics"].add("UNCENSORED")
 
             item_actor_ids: dict[int, list[int]] = {}
-            for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
+            for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors" + only, arg):
                 item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
 
             rows = [dict(r) for r in cconn.execute(
                 "SELECT id,canonical_key,number,title,original_title,plot,actors_json,tags_json,studio,series,"
                 "publisher,director,release_date,runtime_sec,content_type,poster_path,fanart_path,scores_json,"
                 "is_non_standard,created_at,updated_at,media_orientation,episode_group_key,episode_no,"
-                "episode_sort_num,series_title,has_metadata FROM catalog_items"
+                "episode_sort_num,series_title,has_metadata,"
+                "extrafanart_json NOT IN ('','[]','null','{}') AS has_stills,"
+                "trailer_urls_json NOT IN ('','[]','null','{}') AS has_trailer "
+                "FROM catalog_items" + (" WHERE id=?" if arg else ""), arg,
             )]
 
         for r in rows:
@@ -344,6 +370,7 @@ class UnifiedQueryBuilder:
                     values = []
                 r["_" + field] = tuple(v for v in values if isinstance(v, str)) if isinstance(values, list) else ()
             actors = r["_actors"]
+            r["_flags"] = detail_flags(r)
             r["_score"] = _best_score_of(r["scores_json"] or "{}")
             r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
             male = 0
@@ -712,6 +739,7 @@ class UnifiedQueryBuilder:
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         card_style: str = "compat",  # "compat" | "v1"
         allowed_library_keys: set[str] | None = None,
+        snapshot: dict | None = None,
     ) -> dict[str, Any]:
         """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
         q_raw = str(params.get("q") or params.get("search") or "").strip()
@@ -735,6 +763,7 @@ class UnifiedQueryBuilder:
         allowed_cks: set[str] | None = None
         excluded_cks: set[str] = set()
         user_ratings_map: dict[str, int] = {}
+        rated_at: dict[str, str] = {}
 
         def _intersect_cks(s: set[str]) -> None:
             nonlocal allowed_cks
@@ -754,7 +783,8 @@ class UnifiedQueryBuilder:
                     "SELECT canonical_key FROM personal_tags WHERE user_id=? AND name=? AND removed=0",
                     (user_id, name),
                 )})
-            for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)):
+            for r in uconn.execute("SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ?", (user_id,)):
+                rated_at[str(r["canonical_key"])] = str(r["updated_at"] or "")
                 user_ratings_map[str(r["canonical_key"])] = int(r["score"])
 
             coll_raw = str(params.get("collection") or "").strip()
@@ -845,7 +875,7 @@ class UnifiedQueryBuilder:
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
         excluded = exclude_director or str(params.get("exclude_director") or "")
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
-        snap = self._catalog_snapshot(directors)
+        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys)
         lib_id_to_key = snap["lib_id_to_key"]
         src_info = snap["src_info"]
         item_actor_ids = snap["item_actor_ids"]
@@ -892,6 +922,17 @@ class UnifiedQueryBuilder:
         orientation_filter = str(params.get("orientation") or "").strip().lower()
         duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
         has_metadata_raw = params.get("has_metadata")
+        stock = str(params.get("stock") or "all").strip()
+        if stock not in STOCK:
+            raise BadFilterError("请选择有效的片源状态。")
+        flags = {}
+        for key in DETAIL_FLAGS:
+            value = str(params.get(key, "")).strip().lower()
+            if not value:
+                continue
+            if value not in ("0", "1", "true", "false"):
+                raise BadFilterError("请重新选择资料条件。")
+            flags[key] = value in ("true", "1")
         ep_group_filter = str(params.get("episode_group_key") or "").strip()
 
         # Folder scopes (JSON array or CSV `lib_key:rel_prefix`) — immune to host mount path moves
@@ -997,6 +1038,10 @@ class UnifiedQueryBuilder:
                 sinfo = src_info.get(iid) or {
                     "libs": set(), "base_libs": set(), "lib_rels": [], "max_duration": 0, "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()
                 }
+                if not stock_matches(stock, sinfo):
+                    continue
+                if flags and any((key in r["_flags"]) != value for key, value in flags.items()):
+                    continue
                 if online_only and not sinfo["online"]:
                     continue
                 if non_std_raw is not None and str(non_std_raw) != "":
@@ -1217,6 +1262,12 @@ class UnifiedQueryBuilder:
                     "my_rating": user_ratings_map.get(ck, 0),
                 })
 
+        if card_style == "membership":
+            # Same predicate as browse. Grouping needs the full set, not one
+            # page, decorated cards, or a collapsed representative episode.
+            ids = [int(entry["row"]["id"]) for entry in matched]
+            return {"items": ids, "total": len(ids)}
+
         # 5. Deterministic sorting (matching legacy SORTS + search relevance prefix)
         if sort_key == "random":
             import random
@@ -1246,6 +1297,8 @@ class UnifiedQueryBuilder:
                     return int(r["runtime_sec"] or 0)
                 if sort_key in ("versions", "file_count"):
                     return int(entry["sinfo"]["count"])
+                if sort_key == "rated_at":
+                    return rated_at.get(entry["row"]["canonical_key"], "")
                 if sort_key == "myrating":
                     return int(entry["my_rating"])
                 if sort_key == "cast_age":
@@ -1458,6 +1511,11 @@ class UnifiedQueryBuilder:
                     "male_count": e["male_count"],
                     "cast_total": e["cast_total"],
                 }
+            card["source_count"] = sinfo["count"]
+            card["is_online"] = bool(sinfo["online"])
+            card["has_metadata"] = bool(r.get("has_metadata") or r.get("plot") or r.get("studio") or r.get("release_date"))
+            if e["my_rating"]:
+                card["rated_at"] = rated_at.get(ck, "")
             self.apply_overrides_to_card(card, overrides.get(ck))
             if cov_ov and cov_ov[0]:
                 # cover_override takes highest precedence per P1-8

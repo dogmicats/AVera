@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   BookOpen,
-  Clock,
+  Layers as TonightIcon,
   Flame,
   FolderPlus,
   Hash,
@@ -23,7 +23,6 @@ import {
   fetchClientConfig,
   toggleActorFavorite,
   toggleFavorite,
-  toggleWatchLater,
 } from '@/api/client';
 import {
   createVirtualFacet,
@@ -35,6 +34,7 @@ import {
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { channelLabel, ContentChannels } from '@/components/media/ContentChannels';
+import { useTonight } from '@/components/Tonight';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 
@@ -208,9 +208,10 @@ export const SeriesByTagsPanel: React.FC = () => {
 };
 
 /* =========================================================================
- * 3. 划卡盲盒（支持键盘 ← 跳过 / ↑ 稍后再看 / → 收藏 / Enter 进详情 + 立体叠卡视觉）
+ * 3. 划卡盲盒（支持键盘 ← 跳过 / ↑ 今晚候选 / → 收藏 / Enter 进详情 + 立体叠卡视觉）
  * ========================================================================= */
 export const SwipeDiscoveryPanel: React.FC = () => {
+  const tonight = useTonight();
   const navigate = useNavigate();
   const { pushToast } = useApp();
   const [kind, setKind] = useState<'media' | 'actor'>('media');
@@ -236,16 +237,14 @@ export const SwipeDiscoveryPanel: React.FC = () => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (tonight.drawerOpen) return;
       if (kind === 'media' && curMedia) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
           setIdx((i) => i + 1);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          void toggleWatchLater(curMedia.id, true).then(() => {
-            pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
-            setIdx((i) => i + 1);
-          });
+          if (tonight.add(curMedia.id)) setIdx((i) => i + 1);
         } else if (e.key === 'ArrowRight') {
           e.preventDefault();
           void toggleFavorite(curMedia.id, true).then(() => {
@@ -274,7 +273,7 @@ export const SwipeDiscoveryPanel: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [kind, curMedia, curActor, navigate, pushToast]);
+  }, [kind, curMedia, curActor, navigate, pushToast, tonight.add, tonight.drawerOpen]);
 
   return (
     <div className="space-y-6">
@@ -288,7 +287,7 @@ export const SwipeDiscoveryPanel: React.FC = () => {
           </GlassCapsule>
         </div>
         <span className="text-[11px] text-[var(--text-faint)] font-mono hidden sm:inline">
-          ← 跳过 · ↑ 稍后再看 · → 收藏 · Enter 详情
+          ← 跳过 · ↑ 今晚候选 · → 收藏 · Enter 详情
         </span>
       </div>
 
@@ -353,13 +352,10 @@ export const SwipeDiscoveryPanel: React.FC = () => {
               </GlassCapsule>
               <GlassCapsule
                 size="md"
-                onClick={async () => {
-                  await toggleWatchLater(curMedia.id, true);
-                  pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
-                  setIdx((i) => i + 1);
-                }}
+                disabled={!tonight.available}
+                onClick={() => { if (tonight.add(curMedia.id)) setIdx((i) => i + 1); }}
               >
-                <Clock className="w-4 h-4" /> 稍后再看
+                <TonightIcon className="size-4" /> 今晚候选
               </GlassCapsule>
               <PrimaryCta
                 size="md"

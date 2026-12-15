@@ -24,6 +24,7 @@ from server.db.canonical import normalize_number, parse_media_identity
 from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.release_year import matches_release_year, year_bounds
+from server.domains.library_traits import saved_params
 from server.media.classifier import (
     CONTENT_TYPE_META,
     classify_media_item,
@@ -375,6 +376,32 @@ class SmartGroupService:
     # Materialization Engine (<10ms group queries)
     # ------------------------------------------------------------------
 
+    def _library_rules(self, conn, user_id: int, *, focus: int | None = None,
+                       allowed: set[str] | None = None):
+        """One unpaged browse snapshot shared by all new groups in this transaction.
+
+        Legacy rules (including OR folders and explicit inclusions) keep their
+        original meaning. Membership is computed before the separate visibility
+        check so a private group cannot make itself empty during recomputation.
+        """
+        from server.domains.query_builder import UnifiedQueryBuilder
+
+        engine = UnifiedQueryBuilder(self.db)
+        snap = None
+
+        def resolve(flt: dict) -> set[int] | None:
+            nonlocal snap
+            params = saved_params(flt)
+            if params is None:
+                return None
+            if snap is None:
+                snap = engine._load_snapshot(connection=conn, focus=focus, allowed=allowed)
+            return set(engine._query_items_uncached(
+                params, user_id=user_id, allowed_library_keys=allowed, card_style="membership", snapshot=snap,
+            )["items"])
+
+        return resolve
+
     def recompute_group(self, group_id: int, *, user_id: int = 1,
                         connection: sqlite3.Connection | None = None) -> int:
         uctx = self._load_user_ctx(user_id=user_id)
@@ -386,7 +413,12 @@ class SmartGroupService:
             flt = json.loads(grow["filter_json"] or "{}")
             inc_keys = set(json.loads(grow["include_keys_json"] or "[]"))
             exc_keys = set(json.loads(grow["exclude_keys_json"] or "[]"))
-            rows, src_info = self._load_item_pool(cconn)
+            exact = self._library_rules(cconn, user_id)(flt)
+            if exact is not None:
+                rows = cconn.execute("SELECT id, canonical_key FROM catalog_items")
+                src_info = {}
+            else:
+                rows, src_info = self._load_item_pool(cconn)
 
             members: list[tuple[int, int, str]] = []
             for r in rows:
@@ -398,7 +430,7 @@ class SmartGroupService:
                     members.append((group_id, iid, "pinned"))
                     continue
                 sinfo = src_info.get(iid) or {}
-                if evaluate_filter_on_item(r, sinfo, flt, user_ctx=uctx):
+                if (iid in exact if exact is not None else evaluate_filter_on_item(r, sinfo, flt, user_ctx=uctx)):
                     members.append((group_id, iid, "rule"))
 
             cconn.execute("DELETE FROM group_members WHERE group_id = ?", (group_id,))
@@ -422,9 +454,11 @@ class SmartGroupService:
             if not groups:
                 return {"ok": True, "groups_recomputed": 0}
             rows, src_info = self._load_item_pool(cconn)
+            resolve = self._library_rules(cconn, user_id)
             for g in groups:
                 gid = int(g["id"])
                 flt = json.loads(g["filter_json"] or "{}")
+                exact = resolve(flt)
                 inc_keys = set(json.loads(g["include_keys_json"] or "[]"))
                 exc_keys = set(json.loads(g["exclude_keys_json"] or "[]"))
                 members: list[tuple[int, int, str]] = []
@@ -436,7 +470,8 @@ class SmartGroupService:
                     if ck in inc_keys:
                         members.append((gid, iid, "pinned"))
                         continue
-                    if evaluate_filter_on_item(r, src_info.get(iid) or {}, flt, user_ctx=uctx):
+                    if (iid in exact if exact is not None else
+                            evaluate_filter_on_item(r, src_info.get(iid) or {}, flt, user_ctx=uctx)):
                         members.append((gid, iid, "rule"))
                 cconn.execute("DELETE FROM group_members WHERE group_id = ?", (gid,))
                 if members:
@@ -451,11 +486,12 @@ class SmartGroupService:
                 updated += 1
         return {"ok": True, "groups_recomputed": updated}
 
-    def recompute_item(self, item_id: int, *, user_id: int = 1) -> int:
+    def recompute_item(self, item_id: int, *, user_id: int = 1,
+                       connection: sqlite3.Connection | None = None) -> int:
         """Incrementally update `group_members` for a single item across all smart_groups (<2ms)."""
         uctx = self._load_user_ctx(user_id=user_id)
         now = utc_now_iso()
-        with self.db.catalog_db() as cconn:
+        with (nullcontext(connection) if connection is not None else self.db.catalog_db()) as cconn:
             groups = [dict(g) for g in cconn.execute("SELECT * FROM smart_groups").fetchall()]
             if not groups:
                 return 0
@@ -504,16 +540,18 @@ class SmartGroupService:
                         sinfo["mosaics"].add("UNCENSORED")
 
             changed = 0
+            resolve = self._library_rules(cconn, user_id, focus=item_id)
             for g in groups:
                 gid = int(g["id"])
                 flt = json.loads(g["filter_json"] or "{}")
+                exact = resolve(flt)
                 inc_keys = set(json.loads(g["include_keys_json"] or "[]"))
                 exc_keys = set(json.loads(g["exclude_keys_json"] or "[]"))
                 reason = ""
                 if ck not in exc_keys:
                     if ck in inc_keys:
                         reason = "pinned"
-                    elif evaluate_filter_on_item(row, sinfo, flt, user_ctx=uctx):
+                    elif (item_id in exact if exact is not None else evaluate_filter_on_item(row, sinfo, flt, user_ctx=uctx)):
                         reason = "rule"
                 if reason:
                     cconn.execute(
@@ -699,6 +737,7 @@ class SmartGroupService:
         exclude_keys: list[str] | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
+        saved_params(filter_spec or {})
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("分组名称不能为空")
@@ -742,8 +781,8 @@ class SmartGroupService:
             row = cconn.execute("SELECT * FROM smart_groups WHERE group_key = ?", (gkey,)).fetchone()
             gid = int(row["id"])
 
-        item_count = self.recompute_group(gid, user_id=user_id)
-        with self.db.catalog_db() as cconn:
+            # Roll back the definition as well as membership if any condition is invalid.
+            item_count = self.recompute_group(gid, user_id=user_id, connection=cconn)
             final_row = dict(cconn.execute("SELECT * FROM smart_groups WHERE id = ?", (gid,)).fetchone())
         final_row["item_count"] = item_count
         return self._format_group_row(final_row)
@@ -791,6 +830,7 @@ class SmartGroupService:
                 updates["default_sort"] = default_sort.strip()
             need_recompute = False
             if filter_spec is not None:
+                saved_params(filter_spec)
                 updates["filter_json"] = json.dumps(filter_spec, ensure_ascii=False)
                 need_recompute = True
             if include_keys is not None:
@@ -803,9 +843,8 @@ class SmartGroupService:
             set_sql = ", ".join(f"{k} = ?" for k in updates)
             cconn.execute(f"UPDATE smart_groups SET {set_sql} WHERE id = ?", (*updates.values(), gid))
 
-        if need_recompute:
-            self.recompute_group(gid, user_id=user_id)
-        with self.db.catalog_db() as cconn:
+            if need_recompute:
+                self.recompute_group(gid, user_id=user_id, connection=cconn)
             final_row = dict(cconn.execute("SELECT * FROM smart_groups WHERE id = ?", (gid,)).fetchone())
         return self._format_group_row(final_row)
 
@@ -866,14 +905,25 @@ class SmartGroupService:
         """Real-time preview for dyslexia-friendly '💾 存为分组' dialog (live count + 4 sample posters)."""
         uctx = self._load_user_ctx(user_id=user_id)
         with self.db.catalog_db() as cconn:
-            rows, src_info = self._load_item_pool(cconn)
+            exact = self._library_rules(cconn, user_id, allowed=allowed_library_keys)(filter_spec)
+            if exact is not None:
+                rows = [dict(r) for r in cconn.execute(
+                    "SELECT id,canonical_key,number,title,content_type,poster_path,fanart_path,updated_at "
+                    "FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(exact)),),
+                )]
+                src_info = {}
+            else:
+                rows, src_info = self._load_item_pool(cconn)
+        hidden = self.get_hidden_item_ids()
         matched_rows: list[dict[str, Any]] = []
         for r in rows:
             iid = int(r["id"])
             sinfo = src_info.get(iid) or {}
-            if allowed_library_keys is not None and not ((sinfo.get("libs") or set()) & allowed_library_keys):
+            if iid in hidden:
                 continue
-            if evaluate_filter_on_item(r, sinfo, filter_spec, user_ctx=uctx):
+            if exact is None and allowed_library_keys is not None and not ((sinfo.get("libs") or set()) & allowed_library_keys):
+                continue
+            if exact is not None or evaluate_filter_on_item(r, sinfo, filter_spec, user_ctx=uctx):
                 matched_rows.append(r)
 
         matched_rows.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)

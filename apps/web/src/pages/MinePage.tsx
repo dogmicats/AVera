@@ -31,6 +31,7 @@ import {
   deleteHistoryItem,
   deleteItemComment,
   fetchActors,
+  fetchBrowse,
   fetchCollections,
   fetchFacets,
   fetchFavorites,
@@ -87,7 +88,7 @@ const assetTabs = [
   ['picks', '高光截帧'], ['annotations', '时间轴批注'], ['shorts', '赞过的刷一刷'], ['comments', '我的影评'],
 ] as const;
 const footprintTabs = [
-  ['history', '观看记录'], ['watch_later', '稍后再看'], ...assetTabs,
+  ['history', '观看记录'], ['ratings', '我的评分'], ['watch_later', '稍后再看'], ...assetTabs,
 ] as const;
 const statsTabs = [['report', '观影统计'], ['taste', '口味画像']] as const;
 const settingsTabs = [['layout', '外观'], ['account', '账号'], ['cast', '投屏'], ['about', '关于']] as const;
@@ -192,6 +193,47 @@ function watchTotals(stats?: StatsOverview) {
   return { hours, days };
 }
 
+function MyRatings() {
+  const [sort, setSort] = React.useState('rated_at');
+  const [page, setPage] = React.useState(0);
+  const limit = 48;
+  const ratings = useQuery({
+    queryKey: ['my-ratings', sort, page],
+    queryFn: () => fetchBrowse({ minRating: 1, sort, order: 'desc', limit, offset: page * limit }),
+    staleTime: 0,
+  });
+  const { total = 0, items = [] } = ratings.data ?? {};
+  return (
+    <section className="space-y-4" aria-label="我的评分记录">
+      <div className="flex items-center gap-2 flex-wrap">
+        {([['rated_at', '最近评分'], ['myrating', '高分在前']] as const).map(([key, label]) => (
+          <GlassCapsule key={key} size="sm" active={key === sort} onClick={() => { setSort(key); setPage(0); }}>{label}</GlassCapsule>
+        ))}
+        {ratings.data && <span className="ml-auto text-xs text-[var(--text-dim)]">{total} 部</span>}
+      </div>
+      {queryNotice(ratings) ?? (items.length ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+          {items.map((item) => (
+            <article key={item.id} className="min-w-0">
+              <PosterCard item={item} list={items} />
+              <div className="mt-2 text-xs flex flex-wrap items-center gap-x-2 text-[var(--text-dim)]">
+                <span className="text-[var(--gold)]">★ {item.my_rating} / 5</span>
+                {item.rated_at && <time dateTime={item.rated_at}>{new Date(item.rated_at).toLocaleDateString()}</time>}
+              </div>
+            </article>
+          ))}
+        </div>
+      ) : <EmptyGlassState title={page ? '本页已没有评分' : '还没有评过分'} desc="在影片详情点亮星星，就能在这里按评分时间或分数回看。" />)}
+      {(page > 0 || total > limit) && (
+        <div className="flex justify-center gap-3">
+          <GlassCapsule disabled={!page} onClick={() => setPage(page - 1)}>上一页</GlassCapsule>
+          <GlassCapsule disabled={(page + 1) * limit >= total} onClick={() => setPage(page + 1)}>下一页</GlassCapsule>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export const MinePage: React.FC = () => {
   const [params, setParams] = useSearchParams();
   const { authUser } = useApp();
@@ -280,10 +322,11 @@ export const MinePage: React.FC = () => {
         <>
           <SubPills label="足迹" options={footprintTabs} active={route.sub} onChange={(sub) => go('footprint', sub)} />
           {route.sub === 'history' && <WatchHistoryView />}
+          {route.sub === 'ratings' && <MyRatings />}
           {route.sub === 'watch_later' && (queryNotice(watchLater) ?? (
-            <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在影片详情点「稍后再看」，就能放进这里。" />
+            <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在今晚候选里点「留到以后」，下次还能回来继续看。" />
           ))}
-          {route.sub !== 'history' && route.sub !== 'watch_later' && <Assets active={route.sub} />}
+          {route.sub !== 'history' && route.sub !== 'ratings' && route.sub !== 'watch_later' && <Assets active={route.sub} />}
         </>
       )}
       {route.tab === 'stats' && (

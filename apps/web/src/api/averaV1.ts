@@ -1551,6 +1551,25 @@ export async function restoreTombstone(canonicalKey: string): Promise<void> {
   });
 }
 
+export type FileCandidate = {
+  id: number; version: string; owner_id: number; number: string; title: string; file: string;
+  library: string; size: number; duration: number; is_strm: boolean; assigned: boolean;
+};
+
+export function findLibraryFiles(itemId: number, q: string, offset: number) {
+  const query = new URLSearchParams({ q, offset: String(offset) });
+  return transport.request<{ target: string; items: FileCandidate[]; more: boolean; assigned: FileCandidate[] }>(
+    `/api/v1/catalog/items/${itemId}/files?${query}`,
+  );
+}
+
+export function assignLibraryFile(itemId: number, target: string, file: FileCandidate, undo: boolean) {
+  return transport.request<{ ok: true; item_id: number; old_item_id: number }>(
+    `/api/v1/catalog/items/${itemId}/files`,
+    { method: 'POST', body: JSON.stringify({ target, source_id: file.id, version: file.version, undo }) },
+  );
+}
+
 export interface SniffLinkItem {
   uri: string;
   kind?: string;

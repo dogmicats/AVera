@@ -70,8 +70,34 @@ class PromoteItemPayload(BaseModel):
     scrape_now: bool = False
 
 
+class FileAssignment(BaseModel):
+    source_id: int = Field(gt=0)
+    target: str = Field(min_length=1, max_length=512)
+    version: str = Field(pattern=r"^[a-f0-9]{24}$")
+    undo: bool = False
+
+
 def build_groups_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-smart-groups"])
+
+    @router.get("/catalog/items/{item_id}/files")
+    def search_files(item_id: int, q: str = Query("", max_length=128), offset: int = Query(0, ge=0),
+                     principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_assignment import files_for
+        try:
+            return files_for(ctx, item_id, resolve_allowed_library_keys(ctx, principal), q, offset)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/catalog/items/{item_id}/files")
+    def specify_file(item_id: int, payload: FileAssignment, principal: AuthPrincipal = Depends(require_admin),
+                     ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_assignment import assign
+        try:
+            return assign(ctx, principal.user_id, resolve_allowed_library_keys(ctx, principal), item_id,
+                          source_id=payload.source_id, target=payload.target, version=payload.version, undo=payload.undo)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.get("/catalog/content-types")
     def list_content_types(
@@ -165,12 +191,15 @@ def build_groups_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
-        return ctx.smart_groups.preview_filter(
-            payload.filter,
-            user_id=principal.user_id,
-            sign_fn=lambda iid: ctx.sign_media_urls(iid),
-            allowed_library_keys=allowed_libs,
-        )
+        try:
+            return ctx.smart_groups.preview_filter(
+                payload.filter,
+                user_id=principal.user_id,
+                sign_fn=lambda iid: ctx.sign_media_urls(iid),
+                allowed_library_keys=allowed_libs,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, "条件有误，请检查年份、片源与筛选范围。") from exc
 
     @router.get("/groups/recommendations")
     def recommend_groups(

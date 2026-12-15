@@ -1051,6 +1051,21 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     # --- Living Motion: Item Living Covers, Live Highlights & Player GIF/Clip 4-Way Capture ---
 
+    @router.get("/items/{item_id}/home-preview")
+    @router.head("/items/{item_id}/home-preview", include_in_schema=False)
+    def home_preview(
+        item_id: int, v: int, rev: str = Query(pattern=r"^[0-9a-f]{24}$"),
+        viewer: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.hero_preview import VERSION, preview_path
+        from server.rbac import assert_item_allowed
+
+        assert_item_allowed(ctx, viewer, item_id=item_id)
+        path = preview_path(ctx.discovery.assets_dir, item_id, rev)
+        if v != VERSION or not path.is_file():
+            raise HTTPException(404, "预览已更新，重新打开即可。")
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})
+
     @router.get("/items/{item_id}/live-cover")
     @router.head("/items/{item_id}/live-cover", include_in_schema=False)
     def compat_item_live_cover(
@@ -1094,6 +1109,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         cid, _ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid)
         body = payload or {}
+        if body.get("variant") == "stage":
+            from server.media.hero_preview import VERSION, prepare_preview
+            from server.rbac import resolve_allowed_library_keys
+
+            result = prepare_preview(ctx.db, ctx.discovery.assets_dir, cid, resolve_allowed_library_keys(ctx, principal))
+            if result["ok"]:
+                result["url"] = ctx.signer.signed_image_url(
+                    f"/api/user/items/{cid}/home-preview?v={VERSION}&rev={result['revision']}"
+                )
+            return result
         is_wide = str(body.get("variant") or "poster").strip().lower() == "wide"
         regen = bool(body.get("regenerate"))
         seed_offset = int(body.get("seed_offset") or 0)

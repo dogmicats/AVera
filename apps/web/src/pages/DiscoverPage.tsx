@@ -8,7 +8,7 @@ import {
   BookOpen,
   ChevronRight,
   Clapperboard,
-  Clock,
+  Layers as TonightIcon,
   Compass,
   Flame,
   FolderPlus,
@@ -46,7 +46,6 @@ import {
   fetchVisualChannelStills,
   toggleFavorite,
   toggleLikeStill,
-  toggleWatchLater,
 } from '@/api/client';
 import { fetchVirtualFacets } from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
@@ -105,7 +104,10 @@ const VALID_VIEWS = new Set<string>([
   'dramas',
 ]);
 
+import { useTonight } from '@/components/Tonight';
+
 export const DiscoverPage: React.FC = () => {
+  const tonight = useTonight();
   const navigate = useNavigate();
   const jumpChapter = useChapterJump("discovery");
   const qc = useQueryClient();
@@ -561,14 +563,13 @@ export const DiscoverPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await toggleWatchLater(swipeCard.id, true);
-                        pushToast(`${swipeCard.number} 已加入稍后再看`, 'accent');
-                        setMiniSwipeIdx((i) => i + 1);
+                      disabled={!tonight.available}
+                      onClick={() => {
+                        if (tonight.add(swipeCard.id)) setMiniSwipeIdx((i) => i + 1);
                       }}
                       className="h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                     >
-                      <Clock className="w-3.5 h-3.5 text-[var(--ink)]" /> 稍后再看
+                      <TonightIcon className="size-3.5 text-[var(--ink)]" /> 今晚候选
                     </button>
                     <button
                       type="button"

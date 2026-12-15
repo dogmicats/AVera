@@ -43,12 +43,14 @@ export interface MediaItem {
   duration?: number;
   marks?: string[];
   my_rating?: number;
+  rated_at?: string;
   fanart_ratio?: number;
   reason_kind?: string;
   reason_text?: string;
   reason?: string;
   versions?: number;
   source_count?: number;
+  has_metadata?: boolean;
   is_online?: boolean;
   palette?: MediaPalette;
   watch_later?: boolean;
@@ -236,6 +238,7 @@ export interface ItemDetail extends MediaItem {
   watch_later?: boolean;
   comments: CommentItem[];
   my_rating?: number;
+  rated_at?: string;
   collection_ids?: number[];
   frame_cover?: string;
   my_stills?: string[];
@@ -312,6 +315,7 @@ export interface BrowseResult {
 
 export interface ClientConfig {
   content_types?: Array<{ key: string; label: string; count: number }>;
+  owned_counts?: Record<string, number>;
   version: string;
   image_token: string;
   playback_source: string;
@@ -937,6 +941,7 @@ export interface StorageReport {
 }
 
 export interface SavedView {
+  ownerScope?: string;
   contentType?: string;
   id: string;
   name: string;
@@ -954,6 +959,8 @@ export interface SavedView {
   watchLater?: boolean;
   multiOnly?: boolean;
   onlineOnly?: boolean;
+  criteria?: Record<string, string>;
+  groupKey?: string;
   qmode?: 'and' | 'or';
   yearFrom?: string;
   yearTo?: string;

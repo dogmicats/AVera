@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Clock, Film, Info, Layers, Play, RefreshCw, Trash2, Users, X } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { toggleWatchLater } from '@/api/client';
 import { transport } from '@/adapters/transport';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
@@ -149,6 +151,43 @@ function formatRuntimeMinutes(runtime?: number): string {
   return runtime < 60 ? `${Math.floor(runtime)} 秒` : `${Math.round(runtime / 60)} 分钟`;
 }
 
+// One visible destination. Only an explicit "留到以后" writes to the account.
+function acknowledgeSelection(id: number) {
+  const target = document.querySelector<HTMLElement>('[data-tonight-target]');
+  if (!target || window.matchMedia('(prefers-reduced-motion: reduce)').matches || !target.animate) return;
+  const from = document.querySelector<HTMLElement>(`[data-item-id="${id}"]:hover, [data-item-id="${id}"]:focus-within`);
+  const to = target.getBoundingClientRect();
+  const pulse = () => target.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.1)' }, { transform: 'scale(1)' }], { duration: 250 });
+  if (!from) { pulse(); return; }
+  const rect = from.getBoundingClientRect();
+  const image = from.querySelector<HTMLImageElement>('img');
+  const ghost = document.createElement('div');
+  ghost.className = 'fixed z-50 pointer-events-none w-10 h-14 rounded-lg border border-[var(--ink)] bg-[var(--accent)] overflow-hidden shadow-xl';
+  ghost.setAttribute('aria-hidden', 'true');
+  if (image?.complete && image.naturalWidth) {
+    const clone = image.cloneNode(false) as HTMLImageElement;
+    clone.className = 'size-full object-cover';
+    clone.alt = '';
+    ghost.appendChild(clone);
+  }
+  const left = rect.left + rect.width / 2 - 20;
+  const top = rect.top + Math.min(rect.height / 2, 115) - 28;
+  ghost.style.left = `${left}px`;
+  ghost.style.top = `${top}px`;
+  document.body.appendChild(ghost);
+  const dx = to.left + to.width / 2 - left - 20;
+  const dy = to.top + to.height / 2 - top - 28;
+  const trip = ghost.animate([
+    { transform: 'scale(1.5)', opacity: 0.8 },
+    { transform: `translate(${dx * 0.46}px,${dy * 0.54 - 36}px) scale(1)`, opacity: 1 },
+    { transform: `translate(${dx}px,${dy}px) scale(0.3)`, opacity: 0.35 },
+  ], { duration: 425, easing: 'cubic-bezier(.3,0,.45,1)' });
+  const cleanup = () => ghost.remove();
+  trip.onfinish = () => { cleanup(); pulse(); };
+  trip.oncancel = cleanup;
+  window.setTimeout(cleanup, 700);
+}
+
 export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const location = useLocation();
   const app = useApp();
@@ -267,6 +306,9 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return false;
       }
       const next = [...cur, id];
+      idsRef.current = next;
+      acknowledgeSelection(id);
+      pushToast(`已加入今晚候选 · ${next.length} 部`, 'accent');
       setIds(next);
       writeIdsToStorage(activeStorageKey, next);
       return true;
@@ -279,6 +321,7 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const cur = idsRef.current;
       if (!cur.includes(id)) return;
       const next = cur.filter((x) => x !== id);
+      idsRef.current = next;
       setIds(next);
       if (activeStorageKey) writeIdsToStorage(activeStorageKey, next);
     },
@@ -302,6 +345,7 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!available || !activeStorageKey || !Number.isInteger(id) || id <= 0) return false;
       if (idsRef.current.includes(id)) {
         const next = idsRef.current.filter((x) => x !== id);
+        idsRef.current = next;
         setIds(next);
         writeIdsToStorage(activeStorageKey, next);
         pushToast('已移出今晚候选', 'info');
@@ -413,11 +457,28 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
   return <TonightContext.Provider value={value}>{children}</TonightContext.Provider>;
 };
 
+export const TonightEntry: React.FC = () => {
+  const { count, openDrawer, available, suppressed, drawerOpen } = useTonight();
+  if (!available || suppressed) return null;
+  return (
+    <button type="button" data-tonight-target="" title="今晚候选" aria-haspopup="dialog" aria-expanded={drawerOpen}
+      aria-label={`打开今晚候选，当前 ${count} 部`} onClick={openDrawer}
+      className="h-9 inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-full glass-capsule cursor-pointer text-xs font-semibold shrink-0">
+      <Layers className="size-4 text-[var(--ink)]" />
+      <span className="hidden sm:inline">今晚候选</span><span className="sm:hidden">今晚</span>
+      {count > 0 && <span role="status" className="px-1.5 rounded-full tabular-nums bg-[var(--accent)] text-[var(--on-accent)]">{count}</span>}
+    </button>
+  );
+};
+
 export const TonightDock: React.FC = () => {
   const navigate = useNavigate();
-  const { available, suppressed, ids, count, drawerOpen, openDrawer, closeDrawer, remove, pruneMissing, clear } =
+  const { available, suppressed, ids, count, drawerOpen, closeDrawer, remove, pruneMissing, clear } =
     useTonight();
 
+  const qc = useQueryClient();
+  const { pushToast } = useApp();
+  const [saving, setSaving] = useState<number | null>(null);
   const [itemsById, setItemsById] = useState<Record<number, TonightMediaItem>>({});
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -473,7 +534,8 @@ export const TonightDock: React.FC = () => {
         if (fetchSeqRef.current !== seq) return;
         const map: Record<number, TonightMediaItem> = {};
         const visibleSet = new Set<number>();
-        const list = Array.isArray(res?.items) ? res.items : [];
+        if (!Array.isArray(res?.items)) throw new Error('候选资料未加载');
+        const list = res.items;
         for (const item of list) {
           if (item && typeof item.id === 'number') {
             map[item.id] = item;
@@ -505,24 +567,6 @@ export const TonightDock: React.FC = () => {
 
   return (
     <>
-      {/* 仅选过才显示的紧凑浮条，避开桌面侧栏/顶栏与窄屏底栏 */}
-      {!drawerOpen && count > 0 ? (
-        <div className="fixed bottom-20 right-3 md:bottom-5 md:right-6 z-30">
-          <button
-            type="button"
-            onClick={openDrawer}
-            aria-label={`打开今晚候选，当前 ${count} 部`}
-            className="inline-flex items-center gap-2 h-10 pl-3.5 pr-2.5 rounded-full glass-bar edge-light edge-light-accent text-xs font-semibold text-[var(--text-primary)] hover:text-white shadow-2xl cursor-pointer transition-transform hover:-translate-y-0.5"
-          >
-            <Layers className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-            <span>今晚候选</span>
-            <span className="min-w-5 h-5 px-1.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center justify-center">
-              {count}
-            </span>
-          </button>
-        </div>
-      ) : null}
-
       {/* 今晚候选并排比对抽屉 */}
       {drawerOpen ? (
         <div
@@ -547,7 +591,7 @@ export const TonightDock: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-[11px] text-[var(--text-dim)] mt-0.5 truncate">
-                  看完回来，其他候选还在
+                  仅本次浏览有效 · <button type="button" onClick={() => { closeDrawer(); navigate('/mine?tab=footprint&sub=watch_later'); }} className="text-[var(--ink)] cursor-pointer hover:underline">查看稍后再看</button>
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -599,7 +643,7 @@ export const TonightDock: React.FC = () => {
                 <EmptyGlassState
                   icon={<Layers className="w-6 h-6" />}
                   title="暂无可查看的今晚候选"
-                  desc="在海报悬停操作、首页挑片范围或影片详情「更多」中加入想看的影片，即可在这里并排比较。"
+                  desc="从海报加号、首页或划卡加入，选好后可以在这里比较。想下次再看，点「留到以后」。"
                   action={
                     count > 0 ? (
                       <GlassCapsule size="sm" onClick={clear}>
@@ -727,6 +771,28 @@ export const TonightDock: React.FC = () => {
                           )}
 
                           <div className="mt-auto pt-2 border-t border-[var(--stroke)] space-y-2">
+                            <button type="button" disabled={saving !== null}
+                              onClick={async () => {
+                                if (saving !== null) return;
+                                const seq = fetchSeqRef.current;
+                                setSaving(item.id);
+                                try {
+                                  await toggleWatchLater(item.id, !item.watch_later);
+                                  if (seq !== fetchSeqRef.current) return;
+                                  setItemsById((prev) => ({ ...prev, [item.id]: { ...item, watch_later: !item.watch_later } }));
+                                  for (const key of ['watch-later', 'item', 'browse']) void qc.invalidateQueries({ queryKey: [key] });
+                                  pushToast(item.watch_later ? '已从稍后再看移出，仍在今晚候选' : '已留在「我的 · 稍后再看」', 'accent');
+                                } catch {
+                                  if (seq === fetchSeqRef.current) pushToast('未能保存，请稍后再试，今晚选择仍在', 'danger');
+                                } finally { setSaving(null); }
+                              }} className="text-xs text-[var(--ink)] cursor-pointer hover:underline">
+                              {saving === item.id ? '保存中…' : item.watch_later ? '已留到以后 · 取消' : '留到以后'}
+                            </button>
+                            {item.is_online === false ? (
+                              <GlassCapsule size="sm" className="w-full justify-center !px-1" onClick={() => {
+                                closeDrawer(); navigate(`/item/${item.id}?tab=files`);
+                              }}>{item.source_count === 0 ? '仅有资料 · 找片源' : '暂时离线 · 查看文件'}</GlassCapsule>
+                            ) : (
                             <div className="flex items-center gap-1.5">
                               <PrimaryCta
                                 size="sm"
@@ -748,7 +814,7 @@ export const TonightDock: React.FC = () => {
                               >
                                 <Info className="w-3 h-3" /> 详情
                               </GlassCapsule>
-                            </div>
+                            </div>)}
                           </div>
                         </div>
                         {sid > 0 ? (

@@ -240,7 +240,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [railCollapsed]);
 
-  const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
+  const [allSavedViews, setSavedViews] = useState<SavedView[]>(() => {
     try {
       const raw = localStorage.getItem(SAVED_VIEWS_KEY);
       if (raw) return JSON.parse(raw) as SavedView[];
@@ -275,11 +275,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     try {
-      localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(savedViews));
+      localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(allSavedViews));
     } catch {
       // ignore
     }
-  }, [savedViews]);
+  }, [allSavedViews]);
+
+  // Old unscoped presets remain available on this device. New filters can
+  // contain private list and tag references and belong to one signed-in user.
+  const viewScope = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  const savedViews = useMemo(() => allSavedViews.filter(
+    (view) => !view.ownerScope || view.ownerScope === viewScope,
+  ), [allSavedViews, viewScope]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [quickLookItem, setQuickLookItem] = useState<MediaItem | null>(null);
@@ -679,10 +686,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addSavedView = useCallback(
     (view: Omit<SavedView, 'id'>) => {
       const id = `sv-${Date.now()}`;
-      setSavedViews((prev) => [...prev, { ...view, id }]);
+      setSavedViews((prev) => [...prev, { ...view, id, ownerScope: viewScope }]);
       pushToast(`已固定视图「${view.name}」到侧边栏`, 'accent');
     },
-    [pushToast],
+    [pushToast, viewScope],
   );
 
   const removeSavedView = useCallback((id: string) => {

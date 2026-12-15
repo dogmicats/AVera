@@ -895,11 +895,33 @@ class LocalDirProvider:
             healed_ck: str = ""
             with self.db.catalog_db() as conn:
                 existing_source = conn.execute(
-                    "SELECT catalog_sources.id, item_id, ci.canonical_key FROM catalog_sources "
+                    "SELECT catalog_sources.id, item_id, ci.canonical_key, file_size, oshash, media_info_json "
+                    "FROM catalog_sources "
                     "JOIN catalog_items ci ON ci.id = catalog_sources.item_id "
                     "WHERE provider = ? AND library_key = ? AND file_path = ? AND external_id = ?",
                     (source_provider, library_key, norm_path, norm_path),
                 ).fetchone()
+                assignment = existing_source and json.loads(existing_source["media_info_json"] or "{}").get("manual_assignment")
+                if isinstance(assignment, dict) and assignment.get("to") == existing_source["item_id"]:
+                    replaced = (
+                        (oshash and existing_source["oshash"] and oshash != existing_source["oshash"])
+                        or (file_size and existing_source["file_size"] and file_size != existing_source["file_size"])
+                    )
+                    if not replaced:
+                        # A manual file match authorises the file, not the old
+                        # NFO, artwork or actors. Keep the target metadata intact.
+                        conn.execute(
+                            "UPDATE catalog_sources SET is_online=?,stream_ref=?,updated_at=?,"
+                            "version_tags_json=?,has_external_sub=? WHERE id=? AND item_id=? AND file_path=?",
+                            (int(not is_strm or bool(stream_ref)), stream_ref, now, json.dumps(sorted(set(vtags))),
+                             int(has_sub), existing_source["id"], existing_source["item_id"], norm_path),
+                        )
+                        seen_paths.add(norm_path)
+                        items_seen.add(int(existing_source["item_id"]))
+                        scanned += 1
+                        continue
+                    # A replacement must never rename the manually selected work.
+                    existing_source = None
                 prev_srcs = []
                 if not existing_source and oshash and not is_cloud_mount and not is_strm:
                     prev_srcs = conn.execute(

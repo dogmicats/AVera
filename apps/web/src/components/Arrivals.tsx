@@ -295,6 +295,8 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
     queryFn: () => fetchArrivals('unread', 0),
     enabled: available,
     staleTime: 20_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: open ? false : 120_000,
     retry: false,
   });
 
@@ -480,7 +482,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
     listRef.current?.scrollTo({ top: 0 });
   };
 
-  const handleMarkPageSeen = async () => {
+  const handleMarkPageSeen = async (only?: number) => {
     if (
       demoMode ||
       seenBusyRef.current ||
@@ -491,7 +493,8 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
     ) {
       return;
     }
-    const idsToMark = [...pageUnreadIds];
+    const idsToMark = only ? pageUnreadIds.filter((id) => id === only) : [...pageUnreadIds];
+    if (!idsToMark.length) return;
     const reqEpoch = opEpochRef.current;
     const reqAccount = accountKey;
     const reqPeriod = period;
@@ -500,9 +503,9 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
     try {
       const result = await markArrivalsSeen(idsToMark);
       if (opEpochRef.current !== reqEpoch || prevAccountRef.current !== reqAccount) return;
-      pushToast(result.confirmed === idsToMark.length ? `本页 ${result.confirmed} 条已读` : '动态已有变化，已为你刷新', 'accent');
+      pushToast(result.confirmed === idsToMark.length ? (only ? '已标记为已读' : `本页 ${result.confirmed} 条已读`) : '动态已有变化，已为你刷新', 'accent');
       // 离开期间（未读流）标记后会移除当前页条目，重置分页游标避免停留在失效页。
-      if (reqPeriod === 'unread') {
+      if (reqPeriod === 'unread' && (!only || pageUnreadIds.length <= 1)) {
         setCursorStack([0]);
         listRef.current?.scrollTo({ top: 0 });
       }
@@ -638,7 +641,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
         ) : null}
       </GlassCapsule>
     );
-  } else if (hasSignal) {
+  } else if (!demoMode) {
     const capsule = (
       <GlassCapsule
         size="sm"
@@ -646,7 +649,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
         edgeLight={unreadCount > 0}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={homeTriggerCopy.full}
+        title={hasSignal ? homeTriggerCopy.full : '查看个人动态'}
         onClick={openDrawer}
         className={
           variant === 'hero'
@@ -663,8 +666,12 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
             />
           ) : null}
         </span>
-        <span className="truncate sm:hidden tabular-nums">{homeTriggerCopy.compact}</span>
-        <span className="hidden truncate sm:inline tabular-nums">{homeTriggerCopy.full}</span>
+        <span className="truncate">今日动态</span>
+        {hasSignal && (
+          <span className="shrink-0 rounded-full bg-[var(--soft)] px-1.5 text-[11px] text-[var(--ink)] tabular-nums">
+            {unreadCount > 0 ? `${unreadCount} 未读` : todayCount > 0 ? todayCount : '待重试'}
+          </span>
+        )}
         <ChevronRight className="size-3.5 shrink-0 opacity-75" />
       </GlassCapsule>
     );
@@ -970,7 +977,13 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
                                     <span className="rounded-full bg-[var(--stroke)] px-1.5 py-0.5 text-[10px] text-[var(--text-dim)]">
                                       已读
                                     </span>
-                                  ) : null}
+                                  ) : (
+                                    <button type="button" className="inline-flex items-center gap-1 rounded-full bg-[var(--soft)] text-[var(--ink)] px-2 py-1 hover:underline cursor-pointer disabled:opacity-50"
+                                      disabled={actionBusy || isRefreshing || drawerQuery.isError}
+                                      onClick={() => void handleMarkPageSeen(row.id)}>
+                                      <CheckCheck className="size-3.5" />标记已读
+                                    </button>
+                                  )}
                                 </div>
                                 {timeInfo.short ? (
                                   <time

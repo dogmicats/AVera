@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
-  Bookmark,
   Check,
   ChevronRight,
   EyeOff,
@@ -21,14 +20,13 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { useHomeWarmup } from '@/api/warmRoutes';
 import { transport } from '@/adapters/transport';
 import {
   buildFacetCoverGif,
   deleteCoverAny,
-  ensureItemLiveCover,
   fetchHome,
   fetchPlotTags,
-  toggleWatchLater,
   uploadCoverAny,
   type HeroPoolFilter,
 } from '@/api/client';
@@ -49,6 +47,7 @@ import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { ArrivalsEntry } from '@/components/Arrivals';
+import { HeroPreview, useOnStage, type StageStatus } from '@/components/home/HeroPreview';
 import { useTonight } from '@/components/Tonight';
 import { useApp } from '@/state/appStore';
 
@@ -83,13 +82,11 @@ export const HomePage: React.FC = () => {
   };
   const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
   const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
-  const [heroLiveUrls, setHeroLiveUrls] = useState<Record<number, string>>({});
-  const [heroWideAttempted, setHeroWideAttempted] = useState<Record<number, boolean>>({});
-  const [heroLiveLoaded, setHeroLiveLoaded] = useState<Record<string, boolean>>({});
-  const [heroLiveFailed, setHeroLiveFailed] = useState<Record<string, boolean>>({});
-  const [heroLiveRatios, setHeroLiveRatios] = useState<Record<string, number>>({});
+  const { stage, visible } = useOnStage();
+  const [stageState, setStageState] = useState<{ id: number; status: StageStatus }>();
+  const [replay, setReplay] = useState(0);
+  const [stageHold, setStageHold] = useState(false);
   const [heroMediaFailed, setHeroMediaFailed] = useState<Record<string, boolean>>({});
-  const heroLiveImgRef = useRef<HTMLImageElement | null>(null);
   const [heroLiveEnabled, setHeroLiveEnabledState] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('avera_hero_live_motion');
@@ -166,7 +163,7 @@ export const HomePage: React.FC = () => {
   });
   const showPlotDeckTab = expCap.plot_split || plotTags.length > 0;
   const activeDeckTab: 'recommend' | 'plot' = showPlotDeckTab ? deckTab : 'recommend';
-  const [heroWlMap, setHeroWlMap] = useState<Record<number, boolean>>({});
+
 
   const rawHeroes = home?.hero?.length ? home.hero : home?.banners ?? [];
   const skipHeroIdSet = React.useMemo(() => new Set(tonight.skipHeroIds), [tonight.skipHeroIds]);
@@ -228,74 +225,22 @@ export const HomePage: React.FC = () => {
 
   const heroServerWide = activeHero?.live_cover_wide ? transport.resolveMediaUrl(activeHero.live_cover_wide) : '';
   const heroServerLegacyLive = activeHero?.live_cover ? transport.resolveMediaUrl(activeHero.live_cover) : '';
-  const heroFetchedWide = activeHero ? heroLiveUrls[activeHero.id] || '' : '';
-  const heroWideDone = activeHero ? Boolean(heroWideAttempted[activeHero.id]) : false;
-  const heroLiveSrc = activeHero
-    ? heroServerWide || heroFetchedWide || ((transport.isDemoMode() || heroWideDone) ? heroServerLegacyLive : '')
-    : '';
-  const heroLiveSrcFailed = Boolean(heroLiveSrc && heroLiveFailed[heroLiveSrc]);
-  const showHeroLive = Boolean(heroLiveEnabled && heroLiveSrc && !heroLiveSrcFailed);
-  const heroLiveReady = Boolean(showHeroLive && heroLiveLoaded[heroLiveSrc]);
-  const heroLiveRatio = heroLiveSrc ? heroLiveRatios[heroLiveSrc] : undefined;
-  // The stage is 16:9. A 704×480 or scope source must keep all four edges.
-  const heroLiveHasMargins = typeof heroLiveRatio === 'number' && Math.abs(heroLiveRatio - 16 / 9) > 0.005;
-  const showHeroLiveToggle = Boolean(
-    activeHero && (Boolean(heroLiveSrc) || !transport.isDemoMode()),
-  );
+  const heroStill = heroServerWide || heroServerLegacyLive;
+  const stageActive = visible && !tonight.drawerOpen && !tonight.suppressed;
+  const stageStatus = !heroLiveEnabled ? 'still' : stageState?.id === activeHero?.id && stageState ? stageState.status : 'loading';
+  const heroLiveReady = stageStatus === 'playing' || stageStatus === 'finished';
+  const showHeroLive = stageStatus === 'loading';
+  const showHeroLiveToggle = Boolean(activeHero && (heroStill || !transport.isDemoMode()));
+  useEffect(() => {
+    setStageState(undefined);
+    setStageHold(false);
+  }, [activeHero?.id, heroLiveEnabled, replay]);
 
   const markHeroMediaFailed = (url: string) => {
     if (!url) return;
     setHeroMediaFailed((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   };
 
-  const handleHeroLiveLoad = (src: string, el: HTMLImageElement) => {
-    if (!src || !el.naturalWidth || !el.naturalHeight) return;
-    const ratio = el.naturalWidth / el.naturalHeight;
-    setHeroLiveRatios((prev) => (prev[src] === ratio ? prev : { ...prev, [src]: ratio }));
-    setHeroLiveLoaded((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
-  };
-
-  useEffect(() => {
-    if (!showHeroLive || !heroLiveSrc) return;
-    const el = heroLiveImgRef.current;
-    if (el && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
-      handleHeroLiveLoad(heroLiveSrc, el);
-    }
-  }, [showHeroLive, heroLiveSrc]);
-
-  useEffect(() => {
-    if (
-      !heroLiveEnabled ||
-      !activeHero?.id ||
-      heroServerWide ||
-      heroFetchedWide ||
-      heroWideDone ||
-      transport.isDemoMode()
-    ) {
-      return;
-    }
-    const targetId = activeHero.id;
-    let cancelled = false;
-    const tid = window.setTimeout(async () => {
-      try {
-        const res = await ensureItemLiveCover(targetId, 'wide');
-        if (!cancelled) {
-          if (res.ok && res.url) {
-            setHeroLiveUrls((prev) => ({ ...prev, [targetId]: transport.resolveMediaUrl(res.url!) }));
-          }
-          setHeroWideAttempted((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
-        }
-      } catch {
-        if (!cancelled) {
-          setHeroWideAttempted((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
-        }
-      }
-    }, 600);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(tid);
-    };
-  }, [activeHero?.id, heroLiveEnabled, heroServerWide, heroFetchedWide, heroWideDone]);
   const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
   const heroYear = (activeHero?.release_date || activeHero?.release)?.slice(0, 4) || '';
   const heroScore = Number(activeHero?.score || 0);
@@ -333,35 +278,22 @@ export const HomePage: React.FC = () => {
     }
     navigate(`/play/${item.id}?t=${pos}`);
   };
-  const heroWatchLater = activeHero ? (heroWlMap[activeHero.id] ?? Boolean(activeHero.watch_later)) : false;
-  const handleToggleHeroWatchLater = async () => {
-    if (!activeHero) return;
-    const next = !heroWatchLater;
-    setHeroWlMap((prev) => ({ ...prev, [activeHero.id]: next }));
-    try {
-      await toggleWatchLater(activeHero.id, next);
-      pushToast(next ? '已加入「稍后再看」' : '已移出「稍后再看」', next ? 'accent' : 'info');
-    } catch {
-      setHeroWlMap((prev) => ({ ...prev, [activeHero.id]: !next }));
-      pushToast('更新稍后再看失败', 'danger');
-    }
-  };
   const heroPoolActive = Boolean(heroPool.pstate || heroPool.pyear_from || heroPool.ptag || heroPool.pmin_score);
   const emptySetup = home && (home.is_empty_setup || (
     !home.libraries?.length && !home.content_categories?.length && !rawHeroes.length && !home.latest?.length
     && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
   ));
+  useHomeWarmup(Boolean(home && !emptySetup && !transport.isDemoMode()), artworkAccountScope);
   const hasRenderedHero = Boolean(!emptySetup && orderedModules.includes('hero') && rawHeroes.length > 0);
 
   useEffect(() => {
-    if (poolOpen || heroes.length <= 1) return;
-    // Let the loaded wide preview finish one cycle. A late network response must not
-    // shorten it; reaching the next poster must not wait on the next animation.
-    const id = window.setTimeout(() => {
-      setHeroIdx((i) => (i + 1) % heroes.length);
-    }, 8500);
+    if (poolOpen || !stageActive || stageHold || heroes.length <= 1) return;
+    // Start the eight seconds at the first painted frame. When generation is
+    // busy, keep browsing possible instead of hanging on the first poster.
+    const delay = stageStatus === 'loading' ? 14500 : stageStatus === 'finished' ? 1250 : 8650;
+    const id = window.setTimeout(() => setHeroIdx((i) => (i + 1) % heroes.length), delay);
     return () => window.clearTimeout(id);
-  }, [heroes.length, poolOpen, heroIdx, activeHero?.id, heroLiveReady]);
+  }, [heroes.length, poolOpen, heroIdx, activeHero?.id, stageStatus, stageActive, stageHold]);
 
   const nextPoster = heroes.length > 1 ? heroes[(heroIdx + 1) % heroes.length]?.poster : '';
   useEffect(() => {
@@ -376,8 +308,7 @@ export const HomePage: React.FC = () => {
     try {
       const fresh = await fetchHome(true, heroPool);
       qc.setQueryData(['home', heroPool], fresh);
-      setHeroLiveFailed({});
-      setHeroWideAttempted({});
+      setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
       pushToast('暂时无法更换推荐，请稍后再试', 'danger');
@@ -408,7 +339,7 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: rawHeroes.length > 0 ? (
-      <section className="relative rounded-2xl md:rounded-3xl glass-card edge-light-subtle border border-[var(--stroke)] !overflow-visible">
+      <section ref={stage} data-testid="home-stage" className="relative rounded-2xl md:rounded-3xl glass-card edge-light-subtle border border-[var(--stroke)] !overflow-visible">
         {/* 暗夜影院低饱和氛围层（仅作用于舞台底布，绝不覆盖右侧 16:9 清晰画幅） */}
         <div className="pointer-events-none absolute inset-0 rounded-[inherit] overflow-hidden">
           <div
@@ -452,6 +383,12 @@ export const HomePage: React.FC = () => {
               {heroLiveEnabled ? '动态' : '静态'}
             </GlassCapsule>
           ) : null}
+          {heroLiveEnabled && (stageStatus === 'unavailable' || stageStatus === 'finished') && (
+            <button type="button" onClick={() => setReplay((n) => n + 1)}
+              className="text-xs text-[var(--ink)] cursor-pointer hover:underline">
+              {stageStatus === 'finished' ? '重播' : '重试预览'}
+            </button>
+          )}
           <div className="sm:relative">
             <GlassCapsule
               size="sm"
@@ -514,29 +451,8 @@ export const HomePage: React.FC = () => {
                   <PrimaryCta size="sm" onClick={() => setPoolOpen(false)}>应用范围</PrimaryCta>
                 </div>
 
-                {/* 当前主视觉轻入口：今晚候选 + 今晚先跳过（仅内存影响当下横幅，不改原筛选） */}
+                {/* 当前主视觉轻入口：今晚先跳过（仅内存影响当下横幅，不改原筛选） */}
                 <div className="pt-2.5 border-t border-[var(--stroke)] space-y-2.5">
-                  {activeHero && tonight.available ? (
-                    <button
-                      type="button"
-                      onClick={() => tonight.toggle(activeHero.id)}
-                      className={[
-                        'w-full px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer',
-                        activeHeroInTonight
-                          ? 'bg-[rgba(var(--accent-rgb),0.20)] border-[rgba(var(--ink-rgb),0.5)] text-[var(--ink)]'
-                          : 'bg-white/[0.06] hover:bg-white/[0.12] border-[var(--stroke)] text-[var(--text-primary)]',
-                      ].join(' ')}
-                    >
-                      <span className="inline-flex items-center gap-1.5 font-medium truncate">
-                        {activeHeroInTonight ? <Check className="w-3.5 h-3.5 shrink-0" /> : <Plus className="w-3.5 h-3.5 shrink-0" />}
-                        {activeHeroInTonight ? '从今晚候选移出这部' : '把这部加入今晚候选'}
-                      </span>
-                      {tonight.count > 0 ? (
-                        <span className="text-[10px] tabular-nums opacity-80 shrink-0">{tonight.count}</span>
-                      ) : null}
-                    </button>
-                  ) : null}
-
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--text-primary)]">今晚先跳过</span>
@@ -609,7 +525,12 @@ export const HomePage: React.FC = () => {
 
         {/* 电影级分屏舞台：宽屏左列竖海报+独立信息 / 右列 16:9 清晰无遮挡动图；窄屏预览在上，下方左海报右信息 */}
         {activeHero ? (
-          <div className="relative z-10 px-3 sm:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(320px,39%)_minmax(0,1fr)] xl:grid-cols-[minmax(380px,40%)_minmax(0,1fr)] gap-4 lg:gap-5 items-stretch">
+          <div key={activeHero.id} data-hero-panel="" ref={(node) => {
+            if (node && !node.dataset.revealed && node.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+              node.dataset.revealed = '1';
+              node.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 340, easing: 'ease-out' });
+            }
+          }} className="relative z-10 px-3 sm:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(345px,42%)_minmax(0,1fr)] xl:grid-cols-[minmax(404px,42%)_minmax(0,1fr)] gap-4 lg:gap-6 items-center">
             {/* 右侧（窄屏顶部）16:9 纯净动态画幅：静态 fanart 常驻，动图就绪平滑淡入，零暗角与文字遮挡 */}
             <div className="order-1 lg:order-2 min-w-0 flex flex-col justify-center">
               <button
@@ -660,37 +581,11 @@ export const HomePage: React.FC = () => {
                   </div>
                 )}
 
-                {/* 真动图淡入层（加载前透明不闪烁，失败立即卸载回退静态，兼顾旧非宽屏缓存等比展示） */}
-                {showHeroLive ? (
-                  <>
-                    {heroLiveHasMargins ? (
-                      <div
-                        aria-hidden="true"
-                        className={[
-                          'pointer-events-none absolute inset-0 z-[2] bg-black/45 backdrop-blur-md transition-opacity duration-500 motion-reduce:transition-none',
-                          heroLiveReady ? 'opacity-100' : 'opacity-0',
-                        ].join(' ')}
-                      />
-                    ) : null}
-                    <img
-                      ref={heroLiveImgRef}
-                      key={`${activeHero.id}-live-${heroLiveSrc}`}
-                      src={heroLiveSrc}
-                      alt={activeHero.title || activeHero.number || ''}
-                      onLoad={(e) => handleHeroLiveLoad(heroLiveSrc, e.currentTarget)}
-                      onError={() =>
-                        setHeroLiveFailed((prev) =>
-                          prev[heroLiveSrc] ? prev : { ...prev, [heroLiveSrc]: true },
-                        )
-                      }
-                      className={[
-                        'absolute inset-0 z-[3] w-full h-full transition-opacity duration-500 ease-out motion-reduce:transition-none',
-                        'object-contain',
-                        heroLiveReady ? 'opacity-100' : 'opacity-0 pointer-events-none',
-                      ].join(' ')}
-                    />
-                  </>
-                ) : null}
+                {heroLiveEnabled && (
+                  <HeroPreview key={`${activeHero.id}:${replay}`} itemId={activeHero.id}
+                    active={stageActive} canPrepare={activeHero.is_online !== false}
+                    fallback={heroStill} onStatus={(status) => setStageState({ id: activeHero.id, status })} />
+                )}
 
                 {/* 仅保留极细内边框高光，零暗色遮罩与大段文字干扰 */}
                 <span
@@ -701,7 +596,7 @@ export const HomePage: React.FC = () => {
             </div>
 
             {/* 左侧（窄屏下方）真正竖海报（常驻不消失）+ 独立信息与操作栈 */}
-            <div className="order-2 lg:order-1 min-w-0 flex flex-col justify-between gap-3.5">
+            <div className="order-2 lg:order-1 min-w-0 flex flex-col justify-between gap-3.5" onPointerEnter={(e) => { if (e.pointerType === "mouse") setStageHold(true); }} onPointerLeave={() => setStageHold(false)} onFocus={() => setStageHold(true)} onBlur={() => setStageHold(false)}>
               <div className="space-y-3 min-w-0">
                 {/* 竖海报 + 核心身份信息并排，宽窄屏均紧凑不留空 */}
                 <div className="flex items-start gap-3 sm:gap-4 min-w-0">
@@ -709,7 +604,7 @@ export const HomePage: React.FC = () => {
                     type="button"
                     onClick={() => navigate(`/item/${activeHero.id}`)}
                     aria-label={`打开 ${activeHero.title || activeHero.number || '影片'} 详情`}
-                    className="group/poster relative shrink-0 w-[84px] min-[375px]:w-[96px] sm:w-[116px] md:w-[132px] lg:w-[126px] xl:w-[152px] 2xl:w-[172px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    className="group/poster relative shrink-0 w-[30%] sm:w-[150px] lg:w-[42%] lg:max-w-[260px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   >
                     {heroPosterSrc ? (
                       <img
@@ -740,11 +635,11 @@ export const HomePage: React.FC = () => {
                     />
                   </button>
 
-                  <div className="min-w-0 flex-1 space-y-2">
+                  <div className="min-w-0 flex-1 space-y-2 xl:space-y-3 self-center">
                     {/* 眉标行：番号 + 服务端标志 + 个性化眼缘 */}
                     <div className="flex flex-wrap items-center gap-1.5">
                       {activeHero.number ? (
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums">
+                        <span className="px-2.5 py-0.5 rounded-full text-xs xl:text-sm font-extrabold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums">
                           {activeHero.number}
                         </span>
                       ) : null}
@@ -769,12 +664,12 @@ export const HomePage: React.FC = () => {
                     </div>
 
                     {/* 电影标题 */}
-                    <h1 className="text-[15px] min-[375px]:text-base sm:text-lg md:text-xl lg:text-[19px] xl:text-[23px] font-extrabold tracking-tight text-[var(--text-primary)] leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words">
+                    <h1 className="text-base min-[375px]:text-lg sm:text-2xl lg:text-[21px] xl:text-[26px] 2xl:text-3xl font-extrabold tracking-tight text-[var(--text-primary)] leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words">
                       {formatDisplayTitle(activeHero, ['title'], true)}
                     </h1>
 
                     {/* 元数据信息带：评分 + 年份 + 片长 + 片商 */}
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-dim)]">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] xl:text-sm text-[var(--text-dim)]">
                       {heroScore > 0 ? (
                         <span
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--gold)] font-bold tabular-nums border border-[var(--stroke-hi)] bg-white/[0.06]"
@@ -806,10 +701,7 @@ export const HomePage: React.FC = () => {
                         </>
                       ) : null}
                     </div>
-                  </div>
-                </div>
-
-                {/* 主演头像芯片 */}
+                    {/* 演员跟随片名留在资料列，预览区域始终独立。 */}
                 {heroCastChips.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-1.5">
                     {heroCastChips.map((ac) => {
@@ -818,6 +710,7 @@ export const HomePage: React.FC = () => {
                       return (
                         <button
                           key={`${ac.id || 0}-${ac.name}`}
+                          data-actor-id={ac.id}
                           type="button"
                           onClick={() =>
                             ac.id
@@ -845,9 +738,12 @@ export const HomePage: React.FC = () => {
                   </div>
                 ) : null}
 
+                  </div>
+                </div>
+
                 {/* 剧情引子 */}
                 {activeHero.plot ? (
-                  <p className="text-xs sm:text-[13px] text-[var(--text-dim)] line-clamp-2 lg:line-clamp-3 leading-relaxed break-words">
+                  <p className="text-[13px] sm:text-sm text-[var(--text-dim)] line-clamp-2 leading-relaxed break-words">
                     {activeHero.plot}
                   </p>
                 ) : null}
@@ -857,9 +753,9 @@ export const HomePage: React.FC = () => {
               <div className="space-y-2.5 pt-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <PrimaryCta
-                    onClick={() => openResumeItem(activeHero, true)}
+                    onClick={() => activeHero.is_online === false ? navigate(`/item/${activeHero.id}?tab=files`) : openResumeItem(activeHero, true)}
                   >
-                    <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
+                    <Play className="w-4 h-4 fill-current" /> {activeHero.is_online === false ? (activeHero.source_count === 0 ? '找片源' : '查看文件') : (activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
                   </PrimaryCta>
                   <GlassCapsule
                     edgeLight
@@ -867,13 +763,12 @@ export const HomePage: React.FC = () => {
                   >
                     <Info className="w-4 h-4" /> 查看详情
                   </GlassCapsule>
-                  <GlassCapsule
-                    active={heroWatchLater}
-                    onClick={() => void handleToggleHeroWatchLater()}
-                  >
-                    <Bookmark className={`w-4 h-4 ${heroWatchLater ? 'fill-current text-[var(--ink)]' : ''}`} />
-                    {heroWatchLater ? '已在稍后再看' : '稍后再看'}
-                  </GlassCapsule>
+                  {tonight.available && (
+                    <GlassCapsule active={activeHeroInTonight} onClick={() => tonight.toggle(activeHero.id)}>
+                      {activeHeroInTonight ? <Check className="size-4" /> : <Plus className="size-4" />}
+                      {activeHeroInTonight ? '已在今晚候选' : '今晚候选'}
+                    </GlassCapsule>
+                  )}
                   {activeHero.has_story || (expCap.story && activeHero.has_chapters) ? (
                     <GlassCapsule
                       onClick={() => navigate(`/story/${activeHero.id}`)}

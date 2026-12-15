@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft,
   BadgeCheck,
   Search,
   ExternalLink,
@@ -794,7 +793,21 @@ export const ActorDetailPage: React.FC = () => {
   }, [media, actor?.birthday]);
 
   if (isLoading && !actor) {
-    return <SkeletonBlock className="h-64 rounded-3xl" />;
+    return (
+      <div aria-busy="true" aria-label="正在打开演员资料" className="space-y-5">
+        <div className="glass-card p-5 flex gap-5">
+          <SkeletonBlock className="w-1/3 max-w-52 aspect-[3/4] rounded-2xl" />
+          <div className="grow space-y-4 pt-3">
+            <SkeletonBlock className="h-7 w-2/3" />
+            <SkeletonBlock className="h-4 w-1/3" />
+            <SkeletonBlock className="h-16" />
+          </div>
+        </div>
+        <div className="grid grid-cols-3 sm:grid-cols-5 gap-3">
+          {Array.from({ length: 5 }, (_, i) => <SkeletonBlock key={i} className="aspect-[3/4]" />)}
+        </div>
+      </div>
+    );
   }
 
   if (!actor) return <GlassCapsule onClick={() => void qc.invalidateQueries({ queryKey: ['actor', actorId] })}>演员档案暂不可用，点击重试</GlassCapsule>;
@@ -833,16 +846,7 @@ export const ActorDetailPage: React.FC = () => {
 
       {/* 演员头部档案卡 */}
       <div className="glass-card p-6 md:p-8 flex flex-col md:flex-row items-start md:items-center gap-6 relative overflow-hidden">
-        <GlassIconButton
-          round
-          className="absolute top-4 left-4 z-10"
-          onClick={() => navigate(-1)}
-          title="返回"
-        >
-          <ArrowLeft className="w-4 h-4" />
-        </GlassIconButton>
-
-        <div className="group/hero relative w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
+        <div className="group/hero relative w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 shadow-2xl bg-black/40">
           {hasStaticAvatar ? (
             <img
               key={avatarKey}
@@ -1273,6 +1277,7 @@ export const ActorDetailPage: React.FC = () => {
               >
                 <button
                   type="button"
+                  data-actor-id={ca.id}
                   onClick={() => navigate(`/actors/${ca.id}`)}
                   className="flex items-center gap-2.5 cursor-pointer text-left"
                 >

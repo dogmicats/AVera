@@ -46,7 +46,10 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
     ordered = list(dict.fromkeys(ids))
     if not ordered:
         return []
-    visible, params = source_condition(resolve_allowed_library_keys(ctx, user))
+    allowed = resolve_allowed_library_keys(ctx, user)
+    visible, params = source_condition(allowed)
+    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+    online, counts = set(), defaultdict(int)
     tags, sub, previews = defaultdict(set), set(), {}
     clouds = get_cloud_mount_scope(ctx.db)
     with ctx.db.catalog_db() as conn:
@@ -58,12 +61,24 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
             "ORDER BY cs.file_size DESC,cs.id", (json.dumps(ordered), *params),
         ):
             tags[source["item_id"]].update(json.loads(source["version_tags_json"] or "[]"))
-            if potentially_local(source, clouds):
+            iid = source["item_id"]
+            counts[iid] += 1
+            if source["is_online"]:
+                online.add(iid)
+            if source["is_online"] and potentially_local(source, clouds):
                 previews.setdefault(source["item_id"], source)
             if source["has_external_sub"]:
                 sub.add(source["item_id"])
+        # Match the library's permission scope. Metadata-only entries are
+        # browsable by an unrestricted account, but never grant a library.
+        visible_ids = set(ordered if allowed is None else counts) - hidden
         rows = {r["id"]: dict(r) for r in conn.execute(
-            "SELECT * FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(tags)),)
+            "SELECT * FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(visible_ids)),)
+        )}
+    with ctx.db.user_db() as users:
+        saved = {r[0] for r in users.execute(
+            "SELECT canonical_key FROM watch_later WHERE user_id=? AND canonical_key IN (SELECT value FROM json_each(?))",
+            (user.user_id, json.dumps([r["canonical_key"] for r in rows.values()])),
         )}
     overrides = ctx.query_builder.load_overrides_map([r["canonical_key"] for r in rows.values()], user.user_id)
     result = []
@@ -77,6 +92,7 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
         if not str(card.get("poster") or "").startswith("/api/"):
             card["poster"] = ""
         result.append({k: card[k] for k in ("id", "number", "title", "actors", "tags", "runtime", "marks", "poster")})
+        result[-1].update(source_count=counts[iid], is_online=iid in online, watch_later=card["canonical_key"] in saved)
         if iid in previews:
             edition = previews[iid]
             result[-1]["preview_source_id"] = edition["id"]

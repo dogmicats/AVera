@@ -234,7 +234,17 @@ def build_compat_router() -> APIRouter:
         with ctx.db.catalog_db() as cconn:
             libs = _list_libraries_with_counts(cconn, allowed_libs)
             hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
-            counts = Counter(ct for _, ct in visible_categories(cconn, allowed_libs, hidden))
+            from server.ingest.inventory import source_condition
+            visibility, args = source_condition(allowed_libs)
+            ids = {r[0] for r in cconn.execute(
+                "SELECT DISTINCT ci.canonical_key FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
+                f"WHERE {visibility}", args,
+            )}
+            counts, owned_counts = Counter(), Counter()
+            for ck, category in visible_categories(cconn, allowed_libs, hidden):
+                counts[category] += 1
+                if ck in ids:
+                    owned_counts[category] += 1
         labels = {
             "jav": "JAV", "cn_selfie": "国产自拍/网黄", "western": "欧美", "anime": "里番",
             "comic_3d": "3D/AI漫剧", "cn_studio": "国产厂牌", "cn": "国产", "fc2": "FC2", "clip": "小视频",
@@ -244,7 +254,9 @@ def build_compat_router() -> APIRouter:
             labels[key] = meta.get(key, {}).get("label") or key
         if counts["cn"]:
             counts["cn"] += counts["cn_studio"]  # Legacy cn filter includes studio titles.
+            owned_counts["cn"] += owned_counts["cn_studio"]
         return {
+            "owned_counts": dict(owned_counts),
             "content_types": [{"key": k, "label": label, "count": counts[k]} for k, label in labels.items() if counts[k]],
             "version": VERSION,
             "playback_source": "avera.local",
@@ -518,7 +530,8 @@ def build_compat_router() -> APIRouter:
             allowed_library_keys=allowed_libs,
         )
         banners = banners_res["items"]
-        banner_cks = {str(b["canonical_key"]) for b in banners}
+        hidden_home = ctx.smart_groups.get_hidden_canonical_keys(scope="home")
+        banner_cks = {str(b["canonical_key"]) for b in banners} | hidden_home
 
         hero_pool = ctx.discovery.build_hero_free_pool(
             qp,
@@ -530,7 +543,8 @@ def build_compat_router() -> APIRouter:
         )
 
         if not hero_pool:
-            hero_pool = [dict(card) for card in cards[:5]]
+            # A small library can fit entirely in the banner row.
+            hero_pool = [dict(card) for card in cards if card["canonical_key"] not in hidden_home][:5]
             ctx.discovery.attach_history_progress(hero_pool, user_id=principal.user_id)
         from server.media.live_portrait import LIVE_WIDE_VERSION, get_live_cover_path
         for hero in hero_pool:
@@ -597,6 +611,23 @@ def build_compat_router() -> APIRouter:
             card["actor_details"] = [chips[n] for n in cast if n in chips][:3]
             card["reason_text"] = card.get("reason_text") or reasons.get(card["canonical_key"], "")
 
+        from server.ingest.inventory import source_condition
+        predicate, scoped = source_condition(allowed_libs)
+        on_home = [*hero_pool, *cards, *daily_cards, *banners]
+        for row in [*category_rows, *lib_rows]:
+            on_home.extend(row.get("items", []))
+        with ctx.db.catalog_db() as conn:
+            inventory = {int(s[0]): (s[1], bool(s[2])) for s in conn.execute(
+                "SELECT cs.item_id,count(*),max(cs.is_online) FROM catalog_sources cs "
+                f"WHERE cs.item_id IN (SELECT value FROM json_each(?)) AND {predicate} GROUP BY cs.item_id",
+                (json.dumps(list({v["id"] for v in on_home})), *scoped),
+            )}
+        for v in on_home:
+            v["source_count"], v["is_online"] = inventory.get(v["id"], (0, False))
+        def prioritize(rows):
+            return [v for v in rows if v.get("is_online")] or rows
+
+        hero_pool = prioritize(hero_pool)
         snapshot = {
             "total_items": total_items,
             "is_empty_setup": len(libs) == 0 and total_items == 0,
@@ -688,12 +719,14 @@ def build_compat_router() -> APIRouter:
                 raise HTTPException(status_code=404, detail="条目不存在")
         assert_item_allowed(ctx, principal, item_id=int(row["id"]))
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        from server.ingest.inventory import source_condition
+        owned, _ = source_condition(None)
         with ctx.db.catalog_db() as cconn:
             srcs = [
                 s
                 for s in cconn.execute(
-                    "SELECT id, library_key, file_path, file_size, duration_sec, version_tags_json, has_external_sub, is_online "
-                    "FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
+                    "SELECT id, library_key, file_path, file_size, duration_sec, version_tags_json, has_external_sub, is_online, "
+                    f"{owned} AS owned FROM catalog_sources cs WHERE item_id = ? ORDER BY id ASC",
                     (row["id"],),
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
@@ -723,6 +756,8 @@ def build_compat_router() -> APIRouter:
                 is_non_std or (needs_scrape and ident.number != str(row["number"] or ""))
             ):
                 suggested_number = ident.number
+        data["source_count"] = sum(bool(s["owned"]) for s in srcs)
+        data["is_online"] = any(s["owned"] and s["is_online"] for s in srcs)
         data["needs_scrape"] = needs_scrape
         data["suggested_number"] = suggested_number
         data["triage_reason"] = triage_reason

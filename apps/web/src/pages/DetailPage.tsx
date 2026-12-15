@@ -3,14 +3,13 @@ import { PersonalTags } from '@/components/PersonalTags';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useEffect, useRef, useState } from 'react';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
+import { SourceFinder } from '@/components/SourceFinder';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft,
   BookOpen,
   Cast,
   Check,
-  Clock,
   Copy,
   Download,
   Edit3,
@@ -106,7 +105,6 @@ import {
   setMyRating,
   toggleFavorite,
   toggleLikeStill,
-  toggleWatchLater,
   triggerAutoSubtitle,
   triggerChapterAnalyze,
   updateItemComment,
@@ -655,7 +653,8 @@ export const DetailPage: React.FC = () => {
   const canPlotSplit = expCap.plot_split;
   const showChaptersTab = hasExistingChapters || canPlotSplit || tab === 'chapters';
   const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
-  const canResume = (detail.position || 0) > 10;
+  const findSource = detail.is_online === false || detail.source_count === 0;
+  const canResume = !findSource && (detail.position || 0) > 10;
   const detailResume = detail as ItemDetail & {
     resume_file_key?: string | null;
     resume_status?: 'matched' | 'unassigned' | 'unmatched' | string | null;
@@ -770,6 +769,8 @@ export const DetailPage: React.FC = () => {
     setRatingFeedback(null);
     try {
       await setMyRating(targetItemId, nextScore, previousScore);
+      void qc.invalidateQueries({ queryKey: ['my-ratings'] });
+      void qc.invalidateQueries({ queryKey: ['browse'] });
       void qc.invalidateQueries({ queryKey: ['personal-memory'] });
       void qc.invalidateQueries({ queryKey: ['item', targetItemId] });
       if (metaSessionGenRef.current === sessionGen && activeMetaIdRef.current === targetItemId) {
@@ -1125,16 +1126,7 @@ export const DetailPage: React.FC = () => {
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
         </div>
 
-        <GlassIconButton
-          round
-          className="absolute top-4 left-4 z-20"
-          onClick={() => navigate(-1)}
-          title="返回"
-        >
-          <ArrowLeft className="w-4 h-4" />
-        </GlassIconButton>
-
-        <div className="relative z-20 flex flex-wrap justify-end items-center gap-2 pl-16 pr-4 pt-4">
+        <div className="relative z-20 flex flex-wrap justify-end items-center gap-2 px-4 pt-4">
           {canRescrape ? (
             <GlassCapsule
               size="sm"
@@ -1185,9 +1177,9 @@ export const DetailPage: React.FC = () => {
               清空封面
             </GlassCapsule>
           ) : null}
-          <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
+          {detail.source_count !== 0 && <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
             <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕管理
-          </GlassCapsule>
+          </GlassCapsule>}
           {canEditMeta ? (
             <GlassCapsule size="sm" edgeLight onClick={() => setEditModalOpen(true)}>
               <Edit3 className="w-3.5 h-3.5" /> 编辑元数据
@@ -1215,9 +1207,10 @@ export const DetailPage: React.FC = () => {
               <MarkBadges
                 marks={detail.marks}
                 hasChapters={Boolean(detail.has_chapters)}
-                isOffline={detail.is_online === false}
+                isOffline={detail.source_count !== 0 && detail.is_online === false}
                 size="sm"
               />
+              {detail.source_count === 0 && <span className="text-xs text-[var(--gold)]">仅有资料</span>}
               {detail.overridden ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已本地覆写</span>
               ) : null}
@@ -1242,10 +1235,13 @@ export const DetailPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <PrimaryCta
                 size="lg"
-                onClick={handleHeroPlayClick}
+                onClick={findSource ? () => {
+                  setTab('files');
+                  requestAnimationFrame(() => document.getElementById('item-files')?.scrollIntoView({ block: 'center' }));
+                } : handleHeroPlayClick}
               >
-                <Play className="w-4 h-4 fill-current shrink-0" />
-                {canResume ? (
+                {findSource ? <Search className="size-4" /> : <Play className="w-4 h-4 fill-current shrink-0" />}
+                {findSource ? detail.source_count ? '查看离线文件' : '找片源' : canResume ? (
                   <span className="flex flex-col items-start leading-tight text-left">
                     <span className="text-[13px] font-bold">继续播放</span>
                     <span className="text-[10px] opacity-85 tabular-nums max-w-[14rem] truncate">
@@ -1288,60 +1284,32 @@ export const DetailPage: React.FC = () => {
                 {detail.favorite ? '已收藏' : '收藏'}
               </GlassCapsule>
 
-              <GlassCapsule
-                size="md"
-                active={Boolean(detail.watch_later)}
-                onClick={async () => {
-                  await toggleWatchLater(detail.id, !detail.watch_later);
-                  pushToast(detail.watch_later ? '已移出稍后再看' : '已加入稍后再看', 'accent');
-                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
-                }}
-              >
-                <Clock className="w-4 h-4" /> 稍后再看
-              </GlassCapsule>
+              {tonight.available && (
+                <GlassCapsule size="md" active={inTonight} onClick={() => tonight.toggle(detail.id)}>
+                  {inTonight ? <Check className="size-4" /> : <Plus className="size-4" />}
+                  {inTonight ? '已在今晚候选' : '加入今晚候选'}
+                </GlassCapsule>
+              )}
 
               <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
                 <FolderPlus className="w-4 h-4" /> 清单
               </GlassCapsule>
 
-              {canCast && !transport.isDemoMode() ? (
+              {canCast && !findSource && !transport.isDemoMode() ? (
                 <GlassCapsule size="md" disabled={castLoading} onClick={() => void handleCreateCastLink()}>
                   <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
                 </GlassCapsule>
               ) : null}
 
               {/* 外部播放器与扩展插件收纳进「更多 ⋯」，保持头图清爽沉浸 */}
-              <div ref={moreMenuRef} className="relative">
+              {(!findSource || capabilities?.plugins?.actions?.some(a => a.placement === 'detail'
+                && (!a.requires_admin || capabilities.role === 'admin'))) && <div ref={moreMenuRef} className="relative">
                 <GlassCapsule size="md" active={moreMenuOpen} onClick={() => setMoreMenuOpen((v) => !v)}>
                   <MoreHorizontal className="w-4 h-4" /> 更多
                 </GlassCapsule>
                 {moreMenuOpen ? (
                   <div ref={morePanelRef} className="absolute w-56 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
-                    {tonight.available ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            tonight.toggle(detail.id);
-                            setMoreMenuOpen(false);
-                          }}
-                          className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center justify-between gap-2 cursor-pointer"
-                        >
-                          <span className="inline-flex items-center gap-2">
-                            {inTonight ? (
-                              <Check className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                            ) : (
-                              <Plus className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                            )}
-                            <span>{inTonight ? '移出今晚候选' : '加入今晚候选'}</span>
-                          </span>
-                          {tonight.count > 0 ? (
-                            <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{tonight.count}</span>
-                          ) : null}
-                        </button>
-                        <div className="my-1 border-t border-[var(--stroke)]" />
-                      </>
-                    ) : null}
+                    {!findSource && <>
                     <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">外部播放器</div>
                     {([
                       ['mpv', '用 mpv 播放'],
@@ -1363,6 +1331,7 @@ export const DetailPage: React.FC = () => {
                         <ExternalLink className="w-3 h-3 text-[var(--text-faint)]" />
                       </button>
                     ))}
+                    </>}
                     {(() => {
                       const acts = (capabilities?.plugins?.actions || []).filter(
                         (a) => a.placement === 'detail' && (!a.requires_admin || capabilities?.role === 'admin'),
@@ -1399,7 +1368,7 @@ export const DetailPage: React.FC = () => {
                     })()}
                   </div>
                 ) : null}
-              </div>
+              </div>}
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1 text-xs">
@@ -1407,7 +1376,7 @@ export const DetailPage: React.FC = () => {
                 aria-busy={isRatingSubmitting}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-black/45 border border-white/10"
               >
-                <span className="text-[var(--text-dim)] mr-1">我的评分</span>
+                <button type="button" title="查看全部评分记录" className="text-[var(--text-dim)] mr-1 hover:text-[var(--ink)] cursor-pointer" onClick={() => navigate('/mine?tab=footprint&sub=ratings')}>我的评分 ›</button>
                 {[1, 2, 3, 4, 5].map((star) => (
                   <button
                     key={star}
@@ -1581,6 +1550,7 @@ export const DetailPage: React.FC = () => {
                       return (
                         <button
                           key={`${actor.id}-${actor.name}`}
+                          data-actor-id={actor.id}
                           type="button"
                           onClick={() =>
                             navigate(targetUrl, {
@@ -2068,7 +2038,9 @@ export const DetailPage: React.FC = () => {
 
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
-          <SectionHeader title="可播版本" badge={`${streams.length || detail.files?.length || 0} 个`} />
+          <div id="item-files" />
+          <SectionHeader title={findSource ? '查找片源' : '可播版本'} badge={`${streams.length || detail.files?.length || 0} 个`} />
+          <SourceFinder item={detail} />
           {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
             <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-[var(--text-dim)] leading-relaxed">
@@ -2102,7 +2074,7 @@ export const DetailPage: React.FC = () => {
               </GlassCapsule>
             </div>
           ) : null}
-          {!streams.length && !detail.files?.length && <EmptyGlassState title="暂无可播版本" />}
+          {!streams.length && !detail.files?.length && <p className="text-xs text-[var(--text-dim)]">目前只有资料。匹配到文件后可直接在这里播放。</p>}
           <div className="space-y-2.5">
             {playableStreams.map((st) => {
               const needExt = mayNeedExternalPlayer(st.name);

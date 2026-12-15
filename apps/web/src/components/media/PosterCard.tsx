@@ -1,14 +1,14 @@
 import { formatTime } from '@/adapters/player';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Check, Eye, Heart, Play, Plus, Star } from 'lucide-react';
+import { Star } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { ensureItemLiveCover } from '@/api/client';
 import { observePosterCardFocus } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
-import { useTonight } from '@/components/Tonight';
+import { QuickActions } from './QuickActions';
 import type { MediaItem } from '@/types/amane';
 
 // Session cache for on-demand Living Cover URLs (null = cloud/unavailable, never re-asked)
@@ -45,9 +45,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   onQuickFav,
 }) => {
   const navigate = useNavigate();
-  const { setHoverContext, openQuickLook, prefs, cardTitleFields, authUser } = useApp();
-  const tonight = useTonight();
-  const inTonight = tonight.has(item.id);
+  const { setHoverContext, prefs, cardTitleFields, authUser } = useApp();
+  const onlyInfo = item.source_count === 0;
 
   const accountScope = getArtworkAccountScope(authUser);
   const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
@@ -108,7 +107,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
     setHovered(true);
     hoveredRef.current = true;
     setHoverContext(item, list);
-    if (!prefs.hoverScrub) return;
+    if (!prefs.hoverScrub || item.is_online === false || item.source_count === 0) return;
 
     clearHoverTimer();
     const reqToken = ++hoverTokenRef.current;
@@ -212,11 +211,11 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
 
         {/* 左上角统一 Marks 徽标（严格只消费服务端 compute_marks，零前端私推） */}
-        <div className="absolute top-2 left-2 z-10 flex items-center gap-1">
+        <div className={`absolute top-2 left-2 z-10 flex flex-wrap items-center gap-1 max-w-[calc(100%-1rem)] ${hovered ? "pr-16" : ""}`}>
           <MarkBadges
             marks={item.marks}
             hasChapters={Boolean(item.has_chapters)}
-            isOffline={item.is_online === false}
+            isOffline={!onlyInfo && item.is_online === false}
             size="xs"
             max={4}
           />
@@ -236,70 +235,11 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           ) : null}
         </div>
 
-        {/* 右上角悬停快捷按钮 */}
-        <div
-          className={[
-            'absolute top-2 right-2 flex flex-wrap justify-end items-center gap-1 max-w-[calc(100%-3rem)] z-20 transition-opacity duration-150',
-            hovered ? 'opacity-100' : 'opacity-0 pointer-events-none focus-within:opacity-100 focus-within:pointer-events-auto',
-          ].join(' ')}
-        >
-          <button
-            type="button"
-            title="空格 QuickLook 预览"
-            onClick={(e) => {
-              e.stopPropagation();
-              openQuickLook(item, list);
-            }}
-            className="w-7 h-7 rounded-lg bg-black/65 backdrop-blur-md border border-white/20 text-white hover:text-[var(--ink)] flex items-center justify-center cursor-pointer"
-          >
-            <Eye className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            title="立即播放"
-            onClick={(e) => {
-              e.stopPropagation();
-              navigate(`/play/${item.id}`);
-            }}
-            className="w-7 h-7 rounded-lg cta-gem flex items-center justify-center cursor-pointer"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-          </button>
-          {onQuickFav ? (
-            <button
-              type="button"
-              title="收藏 (F)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onQuickFav(item);
-              }}
-              className="w-7 h-7 rounded-lg bg-black/65 backdrop-blur-md border border-white/20 text-white hover:text-[var(--ink)] flex items-center justify-center cursor-pointer"
-            >
-              <Heart className={`w-3.5 h-3.5 ${item.favorite ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-            </button>
-          ) : null}
-          {tonight.available ? (
-            <button
-              type="button"
-              title={inTonight ? '移出今晚候选' : '加入今晚候选'}
-              aria-label={inTonight ? '移出今晚候选' : '加入今晚候选'}
-              aria-pressed={inTonight}
-              onClick={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                tonight.toggle(item.id);
-              }}
-              className={[
-                'w-7 h-7 rounded-lg backdrop-blur-md border flex items-center justify-center cursor-pointer transition-colors',
-                inTonight
-                  ? 'bg-[rgba(var(--accent-rgb),0.85)] border-[rgba(var(--ink-rgb),0.6)] text-[var(--on-accent)]'
-                  : 'bg-black/65 border-white/20 text-white hover:text-[var(--ink)]',
-              ].join(' ')}
-            >
-              {inTonight ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-            </button>
-          ) : null}
-        </div>
+        <QuickActions key={scopeKey} item={item} list={list} hovered={hovered} onQuickFav={onQuickFav} />
+
+        {onlyInfo && (
+          <span className="absolute left-2 bottom-8 px-2 py-1 rounded-full text-[11px] font-semibold bg-[var(--bg-root)]/90 border border-[var(--stroke-hi)] text-[var(--gold)]">仅有资料</span>
+        )}
 
         {/* 左下角番号 + 右下角评分 */}
         <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2 z-10">

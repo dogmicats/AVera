@@ -300,6 +300,17 @@ def upsert_catalog_item(
     return item_id
 
 
+# Explicit manual associations survive a rescan and repeated legacy imports.
+# A known replacement at the same path must be identified again.
+_KEEP_MANUAL = """(
+    CASE WHEN json_valid(catalog_sources.media_info_json) THEN
+        json_extract(catalog_sources.media_info_json, '$.manual_assignment.to')=catalog_sources.item_id
+    ELSE 0 END
+    AND (excluded.file_size=0 OR catalog_sources.file_size=0 OR catalog_sources.file_size=excluded.file_size)
+    AND (excluded.oshash='' OR catalog_sources.oshash='' OR excluded.oshash=catalog_sources.oshash)
+)"""
+
+
 def upsert_catalog_source(
     conn: sqlite3.Connection,
     *,
@@ -326,7 +337,7 @@ def upsert_catalog_source(
     vtags_json = json.dumps(sorted(set(version_tags or [])), ensure_ascii=False)
     minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
     row = conn.execute(
-        """
+        f"""
         INSERT INTO catalog_sources(
             item_id, provider, external_id, library_key, file_path, stream_ref,
             is_online, is_strm, disc_part, file_size, duration_sec,
@@ -335,7 +346,7 @@ def upsert_catalog_source(
             created_at, updated_at
         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(provider, library_key, file_path, external_id) DO UPDATE SET
-            item_id=excluded.item_id,
+            item_id=CASE WHEN {_KEEP_MANUAL} THEN catalog_sources.item_id ELSE excluded.item_id END,
             stream_ref=excluded.stream_ref,
             is_online=excluded.is_online,
             is_strm=excluded.is_strm,
@@ -343,7 +354,10 @@ def upsert_catalog_source(
             file_size=excluded.file_size,
             duration_sec=CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE catalog_sources.duration_sec END,
             version_tags_json=excluded.version_tags_json,
-            media_info_json=excluded.media_info_json,
+            media_info_json=CASE WHEN {_KEEP_MANUAL} THEN
+                json_set(excluded.media_info_json, '$.manual_assignment',
+                         json_extract(catalog_sources.media_info_json, '$.manual_assignment'))
+                ELSE excluded.media_info_json END,
             has_external_sub=excluded.has_external_sub,
             oshash=CASE WHEN excluded.oshash != '' THEN excluded.oshash ELSE catalog_sources.oshash END,
             rel_path=CASE WHEN excluded.rel_path != '' THEN excluded.rel_path ELSE catalog_sources.rel_path END,

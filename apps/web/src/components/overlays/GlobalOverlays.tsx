@@ -9,7 +9,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Clock,
+  Layers as TonightIcon,
   Film,
   Heart,
   Image as ImageIcon,
@@ -64,12 +64,12 @@ import {
   runSmartSearch,
   setItemCollections,
   toggleFavorite,
-  toggleWatchLater,
   type SearchExpandNearRow,
   type SearchSuggestItem,
 } from '@/api/client';
 import { fetchPublicUsers } from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
+import { useTonight } from '@/components/Tonight';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { LightboxModal } from './LightboxModal';
@@ -105,7 +105,7 @@ export const GlobalOverlays: React.FC = () => {
       <ShortcutsModal />
 
       {/* Toast 提示栈 */}
-      <div className="fixed bottom-6 right-6 z-[90] flex flex-col gap-2 pointer-events-none">
+      <div className="fixed bottom-20 md:bottom-6 right-3 md:right-6 max-w-[calc(100vw-1.5rem)] z-[90] flex flex-col gap-2 pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -1064,9 +1064,11 @@ const QuickLookModal: React.FC = () => {
   });
 
   const jumpChapter = useChapterJump(String(quickLookItem?.id));
+  const tonight = useTonight();
   if (!quickLookItem) return null;
 
   const merged = detail ?? quickLookItem;
+  const findSource = merged.source_count === 0 || merged.is_online === false;
   const canShowStory = Boolean(merged.has_story || expCap.cached_story_styles.length > 0 || expCap.story);
   const imgUrl = transport.resolveMediaUrl(merged.fanart || merged.poster);
   const idx = quickLookList.findIndex((x) => x.id === quickLookItem.id);
@@ -1184,10 +1186,10 @@ const QuickLookModal: React.FC = () => {
                 size="sm"
                 onClick={() => {
                   closeQuickLook();
-                  navigate(`/play/${merged.id}`);
+                  navigate(findSource ? `/item/${merged.id}?tab=files` : `/play/${merged.id}`);
                 }}
               >
-                <Play className="w-3.5 h-3.5 fill-current" /> 立即播放
+                {findSource ? '找片源' : <><Play className="w-3.5 h-3.5 fill-current" /> 立即播放</>}
               </PrimaryCta>
               <GlassCapsule
                 size="sm"
@@ -1222,14 +1224,12 @@ const QuickLookModal: React.FC = () => {
               </GlassCapsule>
               <GlassCapsule
                 size="sm"
-                active={Boolean(merged.watch_later)}
-                onClick={async () => {
-                  await toggleWatchLater(merged.id, !merged.watch_later);
-                  pushToast(merged.watch_later ? '已移出稍后再看' : '已加入稍后再看', 'accent');
-                  void qc.invalidateQueries();
-                }}
+                active={tonight.has(merged.id)}
+                title={tonight.has(merged.id) ? '移出今晚候选' : '加入今晚候选'}
+                disabled={!tonight.available}
+                onClick={() => tonight.toggle(merged.id)}
               >
-                <Clock className="w-3.5 h-3.5" />
+                <TonightIcon className="size-3.5" />
               </GlassCapsule>
             </div>
           </div>

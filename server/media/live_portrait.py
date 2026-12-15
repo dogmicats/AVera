@@ -533,7 +533,8 @@ def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int, pat
         return removed
 
 
-def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0, *, exact: bool = False) -> tuple[int, Path, int] | None:
+def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0, *, exact: bool = False,
+                             allowed_keys: set[str] | None = None) -> tuple[int, Path, int] | None:
     """Resolve a strictly local, online, non-cloud, non-strm video file for an item (fails closed on cloud)."""
     try:
         cloud_keys, cloud_roots = get_cloud_mount_scope(db)
@@ -559,6 +560,8 @@ def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0, *, exact
                 (int(item_id),),
             ).fetchall()
     for sid, raw, duration, key, root in rows:
+        if allowed_keys is not None and key not in allowed_keys:
+            continue
         if key in cloud_keys or str(raw).startswith(("//", "\\\\")):
             continue
         path = Path(str(raw))

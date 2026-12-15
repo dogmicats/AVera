@@ -26,7 +26,7 @@ export const SHORTCUT_META: Array<{ action: ShortcutAction; label: string; desc:
   { action: 'quickLook', label: '悬停卡片速览', desc: '指针悬停影片卡弹出 QuickLook（←/→ 连翻）' },
   { action: 'toggleRail', label: '无干扰画布（侧栏开关）', desc: '收起或展开左侧玻璃导轨' },
   { action: 'favorite', label: '悬停快捷收藏', desc: '指针悬停影片卡直接加入/取消收藏' },
-  { action: 'watchLater', label: '悬停稍后再看', desc: '指针悬停影片卡直接加入/移出稍后再看' },
+  { action: 'watchLater', label: '悬停加入今晚候选', desc: '悬停影片卡，加入或移出今晚候选' },
   { action: 'tagModal', label: '悬停归类到清单', desc: '指针悬停影片卡弹出自创清单选择' },
   { action: 'bossKey', label: '全局老板键', desc: '瞬间静音暂停并最小化（桌面）/ 黑屏（网页）' },
   { action: 'shortcutsHelp', label: '快捷键指南与设置', desc: '打开本快捷键配置面板' },

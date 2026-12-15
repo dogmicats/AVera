@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Search, SlidersHorizontal, Star, Users } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { defaultActors } from '@/api/warmRoutes';
 import { fetchActors } from '@/api/client';
 import { EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
 
@@ -63,11 +64,11 @@ function ageBandToBirthday(bandKey: string): { birthdayMin?: string; birthdayMax
 export const ActorsPage: React.FC = () => {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
-  const [gender, setGender] = useState<'female' | 'male' | 'all'>('female');
-  const [contentType, setContentType] = useState<string>('jav');
+  const [gender, setGender] = useState<'female' | 'male' | 'all'>(defaultActors.gender);
+  const [contentType, setContentType] = useState<string>(defaultActors.contentType);
   const [favOnly, setFavOnly] = useState(false);
-  const [sort, setSort] = useState('count');
-  const [order, setOrder] = useState<'desc' | 'asc'>('desc');
+  const [sort, setSort] = useState<string>(defaultActors.sort);
+  const [order, setOrder] = useState<'desc' | 'asc'>(defaultActors.order);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [rating, setRating] = useState('');
   const [hasImageOnly, setHasImageOnly] = useState(false);
@@ -279,6 +280,9 @@ export const ActorsPage: React.FC = () => {
               return (
                 <div
                   key={actor.id}
+                  data-actor-id={actor.id}
+                  role="link" tabIndex={0}
+                  onKeyDown={(e) => { if (e.key === 'Enter') navigate(`/actors/${actor.id}`); }}
                   onClick={() => navigate(`/actors/${actor.id}`)}
                   onMouseEnter={() => livePortrait && setHoveredActorId(actor.id)}
                   onMouseLeave={() => setHoveredActorId((cur) => (cur === actor.id ? null : cur))}

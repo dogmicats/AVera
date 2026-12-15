@@ -213,3 +213,27 @@ def test_wish_before_channel_queue_is_still_followed_without_dispatch(api):
     arrived, = feed(c)["items"]
     assert arrived["kind"] == "ready" and arrived["source_id"] == sid
     assert _item(c, key)["state"] == "fulfilled"
+
+
+def test_tonight_preserves_browsable_records_without_offering_phantom_playback(api):
+    c, ctx = api
+    info = _catalog(ctx, "SUN-634")
+    local = _catalog(ctx, "SUN-635")
+    offline = _catalog(ctx, "SUN-636")
+    _source(ctx, local, "found", library="open")
+    _source(ctx, offline, "offline", library="open")
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_sources SET is_online=0 WHERE item_id=?", (offline,))
+    assert c.post(f"/api/user/watch_later/{info}").is_success
+    ids = [info, local, offline, 99999]
+    page = c.post(ROOT + "/tonight", json={"ids": ids}).json()["items"]
+    assert [i["id"] for i in page] == ids[:3]
+    assert [i["source_count"] for i in page] == [0, 1, 1]
+    assert [i["is_online"] for i in page] == [False, True, False]
+    assert [i["watch_later"] for i in page] == [True, False, False]
+    assert "preview_source_id" not in page[0] and "preview_source_id" not in page[2]
+    visitor = dict(username="viewer", password=secrets.token_urlsafe(22), allowed_library_ids=["open"])
+    assert c.post("/api/v1/users", json=visitor).is_success
+    scoped = c.post(ROOT + "/tonight", json={"ids": ids}, headers=_login(c, visitor)).json()["items"]
+    assert [i["id"] for i in scoped] == [local, offline]
+    assert not any(i["watch_later"] for i in scoped)

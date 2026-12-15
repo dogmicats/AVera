@@ -181,6 +181,7 @@ export interface BrowseQueryParams {
   excludeDirector?: string;
   myRatingNone?: boolean;
   singleVersion?: boolean;
+  criteria?: Record<string, string>;
 }
 
 /** 严格对齐 amane-user/core/filters.py 与各扩展 browse_where 钩子的真实参数名 */
@@ -225,9 +226,16 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
     return { items: list, total: list.length, offset: params.offset || 0, limit: params.limit || 48 };
   }
 
+  return transport.request<BrowseResult>(`/api/user/browse?${browseParams(params)}`);
+}
+
+export function browseParams(params: BrowseQueryParams): URLSearchParams {
   const sp = new URLSearchParams();
   sp.set('limit', String(params.limit ?? 48));
   sp.set('offset', String(params.offset ?? 0));
+  for (const [key, value] of Object.entries(params.criteria ?? {})) {
+    if (value && /^(stock|has_metadata|has_cover|has_stills|has_plot|has_cast|has_tags|has_episode|has_trailer|orientation|duration_bucket|sub|non_standard)$/.test(key)) sp.set(key, value);
+  }
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
   if (params.contentType) sp.set('content_type', params.contentType);
@@ -281,7 +289,7 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   if (params.maleN && params.maleN.length > 0) sp.set('male_n', params.maleN.join(','));
   if (params.maleMin && params.maleMin > 0) sp.set('male_min', String(params.maleMin));
 
-  return transport.request<BrowseResult>(`/api/user/browse?${sp.toString()}`);
+  return sp;
 }
 
 export interface CastFindParams {

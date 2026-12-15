@@ -32,11 +32,12 @@ import { THEME_PALETTES } from '@/design/palettes';
 import { DEFAULT_SHORTCUTS, eventMatchesShortcut, formatShortcutLabel } from '@/design/shortcuts';
 import { isTauriRuntime, transport } from '@/adapters/transport';
 import { desktopBridge } from '@/adapters/desktop';
-import { useApp } from '@/state/appStore';
-import { setMyRating, toggleFavorite, toggleWatchLater } from '@/api/client';
+import { useNavigationWarmup } from '@/api/warmRoutes';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { setMyRating, toggleFavorite } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
-import { TonightDock, TonightProvider, useTonight } from '@/components/Tonight';
+import { TonightDock, TonightEntry, TonightProvider, useTonight } from '@/components/Tonight';
 
 const NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
@@ -90,6 +91,8 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     capabilities,
     openConnectModal,
   } = useApp();
+  useNavigationWarmup(connected && authUser && !bossMode && !transport.isDemoMode()
+    ? getAccountSessionKey(authUser, transportCfg) : '', location.pathname);
 
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
   const paletteMenuRef = useRef<HTMLDivElement | null>(null);
@@ -227,7 +230,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         return;
       }
 
-      // 悬停卡片快捷键整理：收藏 / 稍后再看 / 1-5 快速打分 / 归类清单
+      // 悬停卡片快捷键整理：收藏 / 今晚候选 / 1-5 快速打分 / 归类清单
       if (hoveredItem && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (eventMatchesShortcut(e, sc.favorite)) {
           e.preventDefault();
@@ -241,14 +244,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           }
         } else if (eventMatchesShortcut(e, sc.watchLater)) {
           e.preventDefault();
-          const next = !hoveredItem.watch_later;
-          try {
-            await toggleWatchLater(hoveredItem.id, next);
-            pushToast(`${hoveredItem.number} ${next ? '已加入稍后再看' : '已移出稍后再看'}`, 'accent');
-            void qc.invalidateQueries();
-          } catch {
-            pushToast('稍后再看操作失败', 'danger');
-          }
+          tonight.toggle(hoveredItem.id);
         } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
           e.preventDefault();
           const score = Number(e.key);
@@ -289,6 +285,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     stepQuickLook,
     toggleBossMode,
     toggleRail,
+    tonight.toggle,
     tonight.closeDrawer,
     tonight.drawerOpen,
   ]);
@@ -436,10 +433,10 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 void desktopBridge.startDragging();
               }
             }}
-            className="sticky top-0 z-40 px-4 md:px-7 py-3 flex items-center justify-between gap-3 bg-gradient-to-b from-[#0B0B0F]/92 via-[#0B0B0F]/65 to-transparent backdrop-blur-md tauri-drag-region"
+            className="sticky top-0 z-40 px-2.5 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 sm:gap-3 bg-gradient-to-b from-[#0B0B0F]/92 via-[#0B0B0F]/65 to-transparent backdrop-blur-md tauri-drag-region"
           >
             {/* 左侧：全局后退/前进历史导航 + 三维智能搜索入口 */}
-            <div className="tauri-no-drag flex items-center gap-2.5 flex-1 min-w-0 max-w-2xl">
+            <div className="tauri-no-drag flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-[82px] max-w-2xl">
               <div className="inline-flex items-center p-0.5 rounded-full glass-bar edge-light-subtle edge-light shrink-0">
                 <button
                   type="button"
@@ -463,7 +460,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   title="前进到下一页 (Alt+→)"
                   aria-label="前进到下一页"
                   className={[
-                    'w-8 h-8 rounded-full flex items-center justify-center transition-colors',
+                    'w-8 h-8 rounded-full hidden sm:flex items-center justify-center transition-colors',
                     canGoForward
                       ? 'text-white/85 hover:text-white hover:bg-white/12 cursor-pointer'
                       : 'text-white/25 cursor-not-allowed',
@@ -479,20 +476,22 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   tonight.closeDrawer();
                   setSearchOpen(true);
                 }}
-                className="flex-1 min-w-0 max-w-xl h-10 px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                title="搜索影片、演员、番号" aria-label="全局搜索"
+                className="flex-1 min-w-9 overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
               >
                 <span className="inline-flex items-center gap-2.5 min-w-0">
                   <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
                   <span className="truncate">大白话找片 · 剧情 / 氛围 / 演员 / 番号（自然语言搜索）…</span>
                 </span>
-                <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
+                <kbd className="hidden lg:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
                   {formatShortcutLabel(sc.search)}
                 </kbd>
               </button>
             </div>
 
             {/* 右侧快捷控制区 */}
-            <div className="tauri-no-drag flex items-center gap-2 shrink-0 relative">
+            <div className="tauri-no-drag flex items-center gap-1 sm:gap-2 shrink-0 relative">
+              <TonightEntry />
               {/* 连接状态与成员头像胶囊 */}
               <button
                 type="button"
@@ -527,7 +526,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                     ].join(' ')}
                   />
                 )}
-                <span className="max-w-[96px] truncate">
+                <span className="hidden lg:inline max-w-[96px] truncate">
                   {transportCfg.mode === 'demo'
                     ? '离线预览'
                     : connected
@@ -657,7 +656,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               {/* 快捷键指南与自定义 */}
               <GlassIconButton
                 round
-                className="hidden sm:inline-flex"
+                className="max-lg:!hidden"
                 title={`快捷键设置与指南 (${formatShortcutLabel(sc.shortcutsHelp)})`}
                 onClick={() => {
                   tonight.closeDrawer();

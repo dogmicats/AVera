@@ -3778,7 +3778,21 @@ class DiscoveryDomainService:
             if plib_keys or allowed_library_keys is not None:
                 for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources"):
                     item_libs.setdefault(int(s["item_id"]), set()).add(str(s["library_key"]))
-            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items WHERE id IN (SELECT id FROM catalog_items ORDER BY RANDOM() LIMIT 240) ORDER BY RANDOM()").fetchall()]
+            # Sample a playable library first. A metadata-heavy import must not
+            # dominate the stage. A brand-new metadata-only install still has
+            # a useful static selection with an explicit "find sources" action.
+            from server.ingest.inventory import source_condition
+            visible, args = source_condition(allowed_library_keys)
+            ids = [r[0] for r in cconn.execute(
+                f"SELECT DISTINCT cs.item_id FROM catalog_sources cs WHERE cs.is_online=1 AND {visible} "
+                "ORDER BY RANDOM() LIMIT 240", args,
+            )]
+            if not ids and allowed_library_keys is None:
+                ids = [r[0] for r in cconn.execute("SELECT id FROM catalog_items ORDER BY RANDOM() LIMIT 240")]
+            rows = [dict(r) for r in cconn.execute(
+                "SELECT * FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) ORDER BY RANDOM()",
+                (json.dumps(ids),),
+            )]
             if allowed_library_keys is not None:
                 rows = [r for r in rows if item_libs.get(int(r["id"]), set()) & allowed_library_keys]
 

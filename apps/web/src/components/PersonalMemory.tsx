@@ -203,7 +203,7 @@ function MemoryShell({ title, meta, summary, open, onToggle, notice, regionLabel
 function buildSummary(item: WorkMemory): string {
   const parts: string[] = [];
   if (item.favorite) parts.push('已收藏');
-  if (item.score > 0) parts.push(`${item.score}★`);
+  if (item.score > 0) parts.push(`我的评分 ${item.score} 星`);
   if (item.collections.length) parts.push(`「${item.collections[0].name}」${item.collections.length > 1 ? `+${item.collections.length - 1}` : ''}`);
   if (item.comment_count > 0) parts.push(`${item.comment_count} 条评价`);
   if (item.moment_count > 0) parts.push(`${item.moment_count} 处标记`);
@@ -238,7 +238,7 @@ export function PersonalMemory({ itemId, onLists, onNotes, onHighlights, initial
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             {item.favorite && <span className={CHIP}><Heart className="w-3 h-3" aria-hidden="true" />已收藏</span>}
-            {item.score > 0 && <span className={CHIP}><Star className="w-3 h-3" aria-hidden="true" />{item.score} / 5</span>}
+            {item.score > 0 && <span className={CHIP}><Star className="w-3 h-3" aria-hidden="true" />我的评分 {item.score} / 5</span>}
             {item.collections.map((c) => <span key={c.id} className={`${CHIP} max-w-[11rem] truncate`}>{c.name}</span>)}
           </div>
           {onLists && <button type="button" onClick={onLists} className={`${LINK} shrink-0`}>管理清单</button>}

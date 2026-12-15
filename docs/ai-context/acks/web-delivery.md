@@ -372,3 +372,68 @@
 - 验证　真实 NAS 通过独立镜像恢复、临时库与浏览器断网回退、真实资料副本升降演练，16:04:12 切入现用入口。实际服务只读核对两份修订，不代替用户决定。隔离实例的签名试读、安装、重启、离线撤回与重新启用分别判定。最终用实际网络接口及路由校验断网，临时实例与临时卷已移除。真实站点访问到列表、详情与分集，未实播。真实服务与隔离核对数字见开发日志。
 - 留存　独立保留 Windows 本机端、桌面端、NAS 离线镜像、APK、HAP、25 张实屏、维护指南、随附签名包和脱离仓库运行的离线工具。整包与解压文件逐项核对，上一份保留。移动端验证用专用模拟器，HarmonyOS 的 ARM 签名包与测试用 x86 模拟器包分别保管。原有五处页面工作区变动只随本机包验证。无对外推送、正式版本、公开发布或新端口。
 - 后续　优先复核外站身份、分集和原功能效果，保持更新与启用分离。真实维护频道的托管、具名维护者与密钥交接另行决定。私人网盘、模型和带账号连接仍留在原设置。正式发行前补主责复核、真机及 iOS 证据。
+
+### 05R4 · 2026-12-15 16:54 主线接单，网页版 22 条实测整改
+
+- 归属　用户授权按 22 项原反馈直接整改并分批备份、复核后更新 NAS 指定入口，保留原数据。本轮 Codex 开发角色暂代客户端与后端，Neon 高额度恢复前暂停，待独立复核。
+- 任务　A 先做首页与首次进入、返回、可见动态、今晚候选与旧待看、片库与分组、筛选和个人评分。B 核对待审来源、等待与资源获取、资料与手动挂接、创作者与短剧。C 肖像、预热、剧照探索、片段章节。D 分集、远端读取、本地保存与入库管理。逐项用真实入口检验，包括新用户。不扩展至发布、改主规划或更换播放内核。
+- 公共件与并发　主线以 430a9d7 为基线。原有五个非本轮的客户端差异单独留存并随工作区验，独立验证干净树。共用登记、首页、用户状态、查询与卡片按批串行整合。保护外部文档和发布目录。获锁后用隔离实例及介质副本演练，原媒体挂载权限不变，不写原件、不改鉴权、隧道或旧版。以下为 A 初始路径，增量先补登记。
+
+- `docs/ai-context/CURRENT_STATE.md`。
+- `CHANGELOG.md`、`CHANGELOG.user.md`。
+- `apps/web/src/App.tsx`、`apps/web/src/api/client.ts`、`apps/web/src/types/amane.ts`、`apps/web/src/design/shortcuts.ts`、`apps/web/src/state/appStore.tsx`。
+- `apps/web/src/components/Tonight.tsx`、`apps/web/src/components/Arrivals.tsx`、`apps/web/src/components/layout/AppShell.tsx`、`apps/web/src/components/media/PosterCard.tsx`、`apps/web/src/components/discover/DiscoverParityPanels.tsx`、`apps/web/src/components/overlays/GlobalOverlays.tsx`。
+- `apps/web/src/pages/HomePage.tsx`、`apps/web/src/pages/LibraryPage.tsx`、`apps/web/src/pages/DetailPage.tsx`、`apps/web/src/pages/DiscoverPage.tsx`、`apps/web/src/pages/MinePage.tsx`、`apps/web/src/pages/ActorDetailPage.tsx`、`apps/web/src/pages/ActorsPage.tsx`、`apps/web/src/pages/AdvancedFilterPage.tsx`、`apps/web/src/pages/FacetsPage.tsx`、`apps/web/src/pages/RadarPage.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`。
+- `server/api/v1/personal_updates.py`、`server/domains/query_builder.py`、`server/domains/discovery.py`、`server/compat/router.py`、`server/domains/personal_updates.py`。
+- `tests/test_personal_updates.py`、`tests/test_feedback_filters.py`。
+
+### 05R4 · A 补登记
+
+- 同一筛选条件应在片库、分组预览和分组重开中一致。首页与缓存、影片清晰预览、切页等待和资料状态沿用既有组件。应用内预览无远端读取，继续遵守缓存上限。
+
+- `server/domains/smart_groups.py`、`server/domains/library_traits.py`、`server/media/live_portrait.py`、`server/compat/m35_compat.py`。
+- `apps/web/src/api/averaV1.ts`、`apps/web/src/api/warmRoutes.ts`、`apps/web/src/components/media/SourceBadge.tsx`、`apps/web/src/components/media/QuickActions.tsx`、`apps/web/src/components/home/HeroPreview.tsx`、`apps/web/src/components/LibraryFilters.tsx`。
+- `tests/test_home_preview.py`。
+
+### 05R4 · A 个人记录
+
+- 评分在「我的」可查最近评分时间与分数，详情保留原评分与可回看的个人记录。
+
+- `apps/web/src/components/PersonalMemory.tsx`。
+
+### 05R4 · A 首屏短预览
+
+- 已完整重读 STRM 专项及旧 self 对应入库、设备离线和整理入口。短预览走既有本地选源和资源限额，保留手选画面与原有动图通路，跳过远端，不动播放内核。
+
+- `server/media/hero_preview.py`。
+
+### 05R4 · A 导航与选择范围
+
+- 实测窄屏顶栏挤压。统一频道与分组呈现，保留原跳转和用户自建项，按需收起低频项。新增分组复用片库条件，旧分组语义与私密范围不动。
+
+- `apps/web/src/components/media/ContentChannels.tsx`。
+- `server/api/v1/groups_router.py`。
+
+### 05R4 · A 首次进入与返回路径
+
+- 仅在能浏览的账号中预取小份页面数据，页面离开和账号切换取消未发任务。回退保持当前条件，新保存的视图按账户分开。
+
+- `apps/web/src/api/warmRoutes.ts`、`apps/web/src/pages/ActorsPage.tsx`、`apps/web/src/state/appStore.tsx`。
+
+### 05R4 · A 补充反馈 23
+
+- 用户追加分类页主切换胶囊过小。继续由开发主线代前端，保留六类语义、排序、收藏和标签归属。
+
+- `apps/web/src/pages/FacetsPage.tsx`。
+
+### 05R4 · A 指定已有文件
+
+- 待资料可在文件页查既有嗅探与主动找链接，由管理员核对文件原归属和新条目再改、可撤销。只动文件关联，不重写媒体、合并条目或迁走个人记录。纳入原扫描器复查。
+
+- `server/domains/source_assignment.py`、`server/providers/local_dir.py`、`server/providers/base.py`。
+- `apps/web/src/components/SourceFinder.tsx`、`apps/web/src/api/averaV1.ts`。
+- `tests/test_source_assignment.py`。
+
+### 05R4-A · 2026-12-15 18:03:52 · 首屏、片库、今晚候选、动态和评分
+
+首屏与片库等第一批已更新 NAS，独立成品 05R4-A。实测见对应开发台账。剩余包括订阅提前补资料、创作者与短剧、待审与下载、演员与收藏、分集及本地保存，新增小说改进。按用户安排由 Codex 暂代前端，高额度 Neon 恢复后独立复核。
