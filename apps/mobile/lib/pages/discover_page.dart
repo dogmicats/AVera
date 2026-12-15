@@ -68,6 +68,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   // Subscription Pool + Radar
   String _poolChannel = '';
+  final _poolSearch = TextEditingController();
+  String _poolQuery = '';
+  int _poolOffset = 0;
+  int _poolTotal = 0;
+  int _poolSerial = 0;
+  bool _poolSaving = false;
+  List<Map<String, dynamic>> _poolTools = const [];
   String _poolState = '';
   bool _swipeMode = false;
   bool _batchMode = false;
@@ -94,6 +101,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _poolSerial++;
+      _poolSearch.clear();
+      _poolOffset = _poolTotal = 0;
+      _poolQuery = _poolChannel = _poolState = '';
+      _poolItems = _poolTools = _radarFollows = const [];
+      _poolChannels = const [];
+      _selectedPoolIds.clear();
       _resetSearch();
       _aiAvailable = false;
       _searchCtrl.clear();
@@ -113,6 +127,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   @override
   void dispose() {
     _facetSeq++;
+    _poolSearch.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -350,33 +365,202 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   Future<void> _loadPoolAndRadar() async {
     final app = AveraAppScope.of(context);
+    final serial = ++_poolSerial;
+    final owner = _scopeKey(app);
     try {
       final results = await Future.wait([
         app.api.listPoolChannels().catchError((_) => <PoolChannelInfo>[]),
         app.api.getJson('/api/v1/pool/items', query: {
           if (_poolChannel.isNotEmpty) 'source_channel': _poolChannel,
           if (_poolState.isNotEmpty) 'state': _poolState,
-          'limit': '60',
-        }).catchError((_) => <String, dynamic>{}),
+          'limit': '36',
+          'offset': '$_poolOffset',
+          if (_poolQuery.isNotEmpty) 'search': _poolQuery,
+        }),
         app.api.getJson('/api/v1/radar').catchError((_) => <String, dynamic>{}),
+        app.api.getJson('/api/v1/pool/tools').catchError((_) => <String, dynamic>{}),
       ]);
-      if (!mounted) return;
+      if (!mounted || serial != _poolSerial || owner != _scopeKey(app)) return;
       final channels = results[0] as List<PoolChannelInfo>;
       final poolRes = results[1] as Map<String, dynamic>;
       final radarRes = results[2] as Map<String, dynamic>;
       final items = ((poolRes['items'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .toList();
+      final total = (poolRes['total'] as num?)?.toInt() ?? items.length;
+      if (_poolOffset > 0 && items.isEmpty && total <= _poolOffset) {
+        _poolOffset = total > 0 ? ((total - 1) ~/ 36) * 36 : 0;
+        await _loadPoolAndRadar();
+        return;
+      }
+      final tools = results[3] as Map<String, dynamic>;
       final validIds = items.map((e) => (e['id'] as num?)?.toInt() ?? -1).toSet();
       setState(() {
         _poolChannels = channels;
         _poolItems = items;
+        _poolTotal = total;
+        _poolTools = ((tools['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
         _selectedPoolIds.removeWhere((id) => !validIds.contains(id));
         _radarFollows = ((radarRes['follows'] as List?) ?? const [])
             .whereType<Map<String, dynamic>>()
             .toList();
       });
+    } catch (_) {
+      if (mounted && owner == _scopeKey(app) && serial == _poolSerial) {
+        _poolNote('订阅池暂时加载失败，保留上一次结果');
+      }
+    }
+  }
+
+  String _targetLabel(Map? target, bool met) {
+    if (target == null) return '等特定版本';
+    final quality = target['min_resolution'] as num? ?? 0;
+    final parts = [
+      if (target['require_local'] == true) '本地',
+      if (quality > 0) quality == 2160 ? '4K' : '${quality}p 以上',
+      if (target['subtitled'] == true) '中字',
+    ];
+    return '${met ? "已找到" : "等"} ${parts.join(" · ")}';
+  }
+
+  void _poolNote(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> _waitForEdition(int id, Map? target) async {
+    if (_poolSaving) return;
+    final app = AveraAppScope.of(context);
+    final owner = _scopeKey(app);
+    var local = target?['require_local'] == true;
+    var sub = target?['subtitled'] == true;
+    var quality = target?['min_resolution'] as num? ?? 0;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheet) => StatefulBuilder(builder: (sheet, change) {
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('等特定版本', style: Theme.of(sheet).textTheme.titleLarge),
+            const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text(
+                '加入想看后，等同一份文件满足全部条件才算找到。只等本地会排除网盘和 STRM。这里不会发起下载。')),
+            Wrap(spacing: 8, children: [
+              FilterChip(label: const Text('只等本地'), selected: local, onSelected: (v) => change(() => local = v)),
+              FilterChip(label: const Text('中文字幕'), selected: sub, onSelected: (v) => change(() => sub = v)),
+            ]),
+            Wrap(spacing: 8, children: [
+              for (final q in [0, 720, 1080, 2160])
+                ChoiceChip(label: Text(q == 0 ? '不限' : q == 2160 ? '4K' : '${q}p+'),
+                  selected: quality == q, onSelected: (_) => change(() => quality = q)),
+            ]),
+            const SizedBox(height: 14),
+            Wrap(spacing: 12, children: [
+              FilledButton(onPressed: local || sub || quality > 0 ? () => Navigator.pop(sheet, 'save') : null,
+                child: const Text('加入想看并等待')),
+              if (target != null)
+                TextButton(onPressed: () => Navigator.pop(sheet, 'clear'), child: const Text('改等任意版本')),
+            ]),
+          ]),
+        );
+      }),
+    );
+    if (!mounted || owner != _scopeKey(app) || choice == null || _poolSaving) return;
+    _poolSaving = true;
+    try {
+      final response = await app.api.putJson('/api/v1/pool/items/$id/target', body: {
+        'target': choice == 'clear' ? null : {'require_local': local, 'subtitled': sub, 'min_resolution': quality},
+      });
+      if (!mounted || owner != _scopeKey(app)) return;
+      _poolNote(response['target_met'] == true ? '已找到符合条件的文件' : choice == 'clear' ? '继续等任意版本' : '已加入想看，等符合条件的文件入库');
+      await _loadPoolAndRadar();
+    } catch (_) {
+      if (owner == _scopeKey(app)) _poolNote('没有保存等待条件，请刷新后再试');
+    } finally {
+      _poolSaving = false;
+    }
+  }
+
+  List<String> _candidateLinks(Map<String, dynamic> item) {
+    final payload = item['payload'];
+    if (payload is! Map || payload['links'] is! List) return const [];
+    return (payload['links'] as List).whereType<String>().where((s) =>
+        s.toLowerCase().startsWith('magnet:?') || s.toLowerCase().startsWith('ed2k://|file|')).toSet().toList();
+  }
+
+  String _resourceName(String link) {
+    final ed = link.toLowerCase().startsWith('ed2k:');
+    try {
+      final name = ed ? Uri.decodeComponent(link.split('|')[2]) : Uri.parse(link).queryParameters['dn'];
+      if (name != null && name.isNotEmpty && !RegExp(r'(https?|magnet|ed2k):', caseSensitive: false).hasMatch(name)) return name;
     } catch (_) {}
+    return ed ? 'ED2K' : '磁力链接';
+  }
+
+  Future<void> _deliver(int id, List<String> links, {bool retry = false}) async {
+    if (_poolSaving) return;
+    final app = AveraAppScope.of(context);
+    final owner = _scopeKey(app);
+    String? uri;
+    String? tool;
+    final tools = _poolTools;
+    final confirmed = await showModalBottomSheet<bool>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (sheet) => StatefulBuilder(builder: (sheet, change) => SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(retry ? '重试交付' : '交给下载工具', style: Theme.of(sheet).textTheme.titleLarge),
+          const SizedBox(height: 12),
+          if (retry) const Text('把上次选择的链接重新发给原接收工具。')
+          else ...[
+            const Text('从以下链接里选一条'),
+            for (final (i, link) in links.indexed)
+              ListTile(contentPadding: EdgeInsets.zero,
+                leading: Icon(uri == link ? Icons.check_circle : Icons.radio_button_unchecked),
+                title: Text('${i + 1}. ${_resourceName(link)}', maxLines: 3, overflow: TextOverflow.ellipsis),
+                onTap: () => change(() => uri = link)),
+            const Text('接收工具'),
+            Wrap(spacing: 8, children: [
+              for (final t in tools)
+                ChoiceChip(label: Text('${t["label"]}'), selected: tool == '${t["plugin_id"]}:${t["id"]}',
+                    onSelected: (_) => change(() => tool = '${t["plugin_id"]}:${t["id"]}')),
+            ]),
+          ],
+          const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Text('工具接收后会继续等待文件入库。')),
+          FilledButton(onPressed: retry || (tool != null && uri != null) ? () => Navigator.pop(sheet, true) : null,
+              child: Text(retry ? '确认重试' : '确认交给工具')),
+        ]),
+      )),
+    );
+    if (!mounted || confirmed != true || owner != _scopeKey(app) || _poolSaving) return;
+    _poolSaving = true;
+    try {
+      final response = retry
+          ? await app.api.postJson('/api/v1/pool/items/$id/retry-delivery', body: {})
+          : await app.api.postJson('/api/v1/pool/items/batch-decide', body: {
+            'item_ids': [id], 'decision': 'want', 'trigger_action': tool, 'selected_uri': uri,
+          });
+      if (mounted && owner == _scopeKey(app) && !retry && response['succeeded'] != 1) {
+        _poolNote('未能提交，请刷新后重新选择');
+      }
+    } catch (_) {
+      if (owner == _scopeKey(app)) _poolNote('未收到回执，请先在工具里核对，避免重复提交');
+    } finally {
+      _poolSaving = false;
+      if (mounted && owner == _scopeKey(app)) await _loadPoolAndRadar();
+    }
+  }
+
+  void _queryPool({int offset = 0}) {
+    setState(() {
+      _poolOffset = offset;
+      _poolQuery = _poolSearch.text.trim();
+      _selectedPoolIds.clear();
+    });
+    _loadPoolAndRadar();
   }
 
   Future<void> _decidePoolItem(int itemId, String decision) async {
@@ -398,7 +582,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
         'reason': '',
       });
       if (!mounted) return;
-      final updated = (res['updated'] as num?)?.toInt() ?? ids.length;
+      final updated = ((res['succeeded'] ?? res['updated']) as num?)?.toInt() ?? 0;
       setState(() {
         _selectedPoolIds.clear();
         _batchMode = false;
@@ -767,15 +951,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _ => state.isEmpty ? '待审' : state,
       };
 
-  Future<void> _copyMagnetLinks(String ck) async {
+  Future<void> _copyMagnetLinks(String ck, List<String> local) async {
     final app = AveraAppScope.of(context);
+    final owner = _scopeKey(app);
     try {
-      final res = await app.api.getJson('/api/v1/ingest/sniff/${Uri.encodeComponent(ck)}');
-      final links = ((res['items'] ?? res['links'] ?? const []) as List)
-          .take(3)
-          .map((e) => e is Map ? '${e['uri'] ?? e['url'] ?? ''}' : '$e')
-          .where((s) => s.isNotEmpty)
-          .toList();
+      final res = local.isEmpty
+          ? await app.api.getJson('/api/v1/ingest/sniff/${Uri.encodeComponent(ck)}')
+          : <String, dynamic>{};
+      if (!mounted || owner != _scopeKey(app)) return;
+      final links = <String>{
+        ...local,
+        for (final e in (res['items'] ?? res['links'] ?? const []) as List)
+          e is Map ? '${e['uri'] ?? e['url'] ?? ''}' : '$e',
+      }.where((s) => s.isNotEmpty).take(3).toList();
       if (links.isEmpty) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1295,7 +1483,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   padH: 10,
                   padV: 6,
                   onTap: () {
-                    setState(() => _poolChannel = '');
+                    setState(() { _poolChannel = ''; _poolOffset = 0; _selectedPoolIds.clear(); });
                     _loadPoolAndRadar();
                   },
                 ),
@@ -1313,7 +1501,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                       padH: 10,
                       padV: 6,
                       onTap: () {
-                        setState(() => _poolChannel = ch.channel);
+                        setState(() { _poolChannel = ch.channel; _poolOffset = 0; _selectedPoolIds.clear(); });
                         _loadPoolAndRadar();
                       },
                     ),
@@ -1338,7 +1526,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     padH: 9,
                     padV: 5,
                     onTap: () {
-                      setState(() => _poolState = s.$1);
+                      setState(() { _poolState = s.$1; _poolOffset = 0; _selectedPoolIds.clear(); });
                       _loadPoolAndRadar();
                     },
                   ),
@@ -1384,7 +1572,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
           ),
         ),
         // Active bucket status bar + admin strategy trigger
-        if (activeBucket != null) ...[
+        if (activeBucket?.readOnly == true)
+          const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text(
+            '历史批量导入。没有足够的记录确定来源，条目和选择都保留。', style: TextStyle(color: AveraTokens.textDim)))
+        else if (activeBucket != null) ...[
           const SizedBox(height: 10),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -1501,8 +1692,25 @@ class _DiscoverPageState extends State<DiscoverPage> {
         ],
         SectionHead(
           title: activeBucket == null ? '全部分来源订阅池' : '${activeBucket.name} · 候选条目',
-          count: '${_poolItems.length} 条',
+          count: '$_poolTotal 条',
         ),
+        TextField(
+          controller: _poolSearch,
+          maxLength: 96,
+          textInputAction: TextInputAction.search,
+          onSubmitted: (_) => _queryPool(),
+          decoration: InputDecoration(hintText: '搜番号或片名', counterText: '',
+            prefixIcon: IconButton(icon: const Icon(Icons.search), tooltip: '搜索', onPressed: () => _queryPool()),
+            suffixIcon: _poolQuery.isEmpty ? null : IconButton(icon: const Icon(Icons.close), tooltip: '清空',
+               onPressed: () { _poolSearch.clear(); _queryPool(); })),
+        ),
+        if (_poolTotal > 36 || _poolOffset > 0)
+          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            TextButton(onPressed: _poolOffset > 0 ? () => _queryPool(offset: _poolOffset - 36) : null, child: const Text('上一页')),
+            Text('第 ${_poolOffset ~/ 36 + 1} 页'),
+            TextButton(onPressed: _poolOffset + 36 < _poolTotal ? () => _queryPool(offset: _poolOffset + 36) : null,
+                child: const Text('下一页')),
+          ]),
         const SizedBox(height: 8),
         if (_poolItems.isEmpty)
           const AveraEmptyState(
@@ -1526,6 +1734,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final sourceChannel = '${item['source_channel'] ?? item['channel'] ?? ''}';
     final note = '${item['ingest_note'] ?? ''}';
     final selected = _selectedPoolIds.contains(id);
+    final target = item['wait_target'] as Map?;
+    final delivery = item['delivery'] as Map?;
+    final links = _candidateLinks(item);
+    final origin = '${item['source_label'] ?? ''}'.trim();
 
     return GestureDetector(
       onTap: _batchMode && id > 0
@@ -1584,7 +1796,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            '${_stateDisplayName(state)} · ${_channelDisplayName(sourceChannel)}',
+                            '${_stateDisplayName(state)} · ${origin.isEmpty ? _channelDisplayName(sourceChannel) : origin}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 10, color: AveraTokens.textDim),
@@ -1596,7 +1808,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 ),
                 const SizedBox(width: 8),
                 GestureDetector(
-                  onTap: () => _copyMagnetLinks(ck),
+                  onTap: () => _copyMagnetLinks(ck, links),
                   child: Text(
                     '复制磁力/ED2K',
                     style: TextStyle(fontSize: 11, color: pal.ink),
@@ -1621,6 +1833,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
               ),
+            ],
+            if (delivery != null)
+              Text('${delivery["message"] ?? ""}', style: const TextStyle(color: AveraTokens.textDim, fontSize: 12)),
+            if (!_batchMode && state != 'fulfilled') ...[
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                GlassCapsule(label: _targetLabel(target, item['target_met'] == true), active: target != null,
+                  fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
+                if (delivery?['can_retry'] == true)
+                  GlassCapsule(label: '重试交付', onTap: () => _deliver(id, links, retry: true))
+                else if (delivery == null && _poolTools.isNotEmpty && links.isNotEmpty)
+                  GlassCapsule(label: '交给下载工具', onTap: () => _deliver(id, links)),
+              ]),
             ],
             if (!_batchMode) ...[
               const SizedBox(height: 8),

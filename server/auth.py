@@ -1089,6 +1089,22 @@ class AuthService:
     def resolve_cookie_session(self, raw: str) -> AuthPrincipal | None:
         return self._resolve_session(raw, auth_mode="cookie")
 
+    def owned_grants(self, user_id: int) -> list[dict[str, str]]:
+        """Connection labels and activity only. Issued credentials cannot be read back."""
+        with self.db.user_db() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT token_id AS id,name,scope,created_at,last_used_at FROM scoped_tokens "
+                "WHERE user_id=? AND revoked_at='' ORDER BY created_at DESC,token_id",
+                (user_id,),
+            )]
+
+    def revoke_own_grant(self, user_id: int, grant_id: str) -> bool:
+        with self.db.user_db() as conn:
+            return conn.execute(
+                "UPDATE scoped_tokens SET revoked_at=? WHERE token_id=? AND user_id=? AND revoked_at=''",
+                (utc_now_iso(), grant_id, user_id),
+            ).rowcount == 1
+
     def create_scoped_token(self, user_id: int, name: str, scope: str) -> dict[str, Any]:
         scope_map = {"read": "mcp:read", "curate": "mcp:curate", "admin": "mcp:admin"}
         norm_scope = scope_map.get(scope.strip(), scope.strip())

@@ -732,6 +732,22 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"ok": True, "revoked": True}
 
+    def own_grants(principal: AuthPrincipal = Depends(require_admin)) -> AuthPrincipal:
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请用自己的管理员账号管理连接。")
+        return principal
+
+    @router.get("/auth/tokens")
+    def auth_list_grants(principal: AuthPrincipal = Depends(own_grants), ctx: AppContext = Depends(get_ctx)):
+        return {"items": ctx.auth.owned_grants(principal.user_id)}
+
+    @router.delete("/auth/tokens/{grant_id}")
+    def auth_revoke_grant(grant_id: str, principal: AuthPrincipal = Depends(own_grants),
+                          ctx: AppContext = Depends(get_ctx)):
+        if not ctx.auth.revoke_own_grant(principal.user_id, grant_id):
+            raise HTTPException(404, "这项授权已不存在，请刷新连接列表。")
+        return {"ok": True, "revoked": True}
+
     @router.post("/auth/tokens")
     def auth_create_token(
         payload: ScopedTokenPayload,

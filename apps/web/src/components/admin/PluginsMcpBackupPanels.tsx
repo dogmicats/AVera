@@ -1,13 +1,14 @@
+import { Link, useSearchParams } from 'react-router-dom';
 import { SiteRulesPanel } from './SiteRulesPanel';
+import { useMemoryAccess } from '@/components/PersonalMemory';
+import { ExternalAccess } from './ExternalAccess';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
-  ClipboardCopy,
   Cpu,
   Download,
   HardDrive,
-  KeyRound,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -20,14 +21,10 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  createScopedToken,
   executeBackupRollback,
   exportV1Backup,
-  fetchAuthSessions,
   fetchBackupList,
   fetchBackupRollbackInfo,
-  fetchMcpInfo,
-  fetchMcpSettings,
   fetchPlugins,
   fetchTranslatePlan,
   fetchUpdateManifest,
@@ -36,7 +33,6 @@ import {
   importV1Backup,
   reloadPlugins,
   resetV1LlmBreaker,
-  revokeAuthSession,
   runPluginAction,
   runTranslateBackfill,
   saveV1LlmConfig,
@@ -47,7 +43,6 @@ import {
   type V1LlmProfileItem,
   toggleV1LlmPause,
   triggerHotBackup,
-  updateMcpSettings,
   updatePluginConfig,
   type PluginDescriptor,
 } from '@/api/averaV1';
@@ -55,28 +50,49 @@ import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
-import { copyToClipboard } from '@/utils/clipboard';
 
 /* =========================================================================
  * 插件市场（按 config_schema 自动渲染设置表单）+ 原生 MCP + 设备会话与作用域令牌
  * ========================================================================= */
 export const PluginsAndMcpPanel: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: pluginsRes, refetch: refetchPlugins } = useQuery({ queryKey: ['v1-plugins'], queryFn: fetchPlugins });
-  const { data: mcpInfo, refetch: refetchMcpInfo } = useQuery({ queryKey: ['v1-mcp-info'], queryFn: fetchMcpInfo });
-  const { data: mcpSettings, refetch: refetchMcpSettings } = useQuery({ queryKey: ['v1-mcp-settings'], queryFn: fetchMcpSettings });
-  const { data: sessions = [], refetch: refetchSessions } = useQuery({ queryKey: ['v1-sessions'], queryFn: fetchAuthSessions });
+  const { data: pluginsRes, refetch: refetchPlugins, isError: pluginError } = useQuery({ queryKey: ['v1-plugins'], queryFn: fetchPlugins });
+  const [params, setParams] = useSearchParams();
+  const { scope } = useMemoryAccess();
+  const tab = params.get('tab') === 'mcp' ? 'mcp' : (params.get('group') || params.get('site')) ? 'sites' : params.get('sub');
+  const access = tab === 'mcp' || tab === 'userscript';
+  const download = tab === 'downloads';
+  const current = access ? 'mcp' : download ? 'downloads' : tab === 'sites' ? 'sites' : 'extensions';
+  const [changing, setChanging] = useState('');
+  const [configError, setConfigError] = useState('');
+  const save = async (p: PluginDescriptor, enable: boolean, config: Record<string, unknown>) => {
+    if (changing) return;
+    if (enable && p.id === 'download_bridge' && !Object.values(config).some(v => typeof v === 'string' && v.trim())) {
+      setConfigError('请先填写一个自己的接收脚本地址。只复制链接时不用启用。');
+      return;
+    }
+    setConfigError(''); setChanging(p.id);
+    try {
+      await updatePluginConfig(p.id, { enabled: enable, config });
+      const refreshed = await refetchPlugins();
+      const updated = refreshed.data?.items?.find(v => (v.plugin_id || v.id) === p.id);
+      if (refreshed.isError || !updated || updated.enabled !== enable || (enable && updated.status !== 'loaded')) {
+        throw new Error('已提交设置，但未能确认生效。请刷新后检查插件状态。');
+      }
+      setDrafts(prev => { const copy = { ...prev }; delete copy[p.id]; return copy; });
+      pushToast(enable === p.enabled ? '配置已保存' : enable ? '插件已启用' : '插件已停用', 'accent');
+    } catch (error) {
+      const text = error instanceof Error ? error.message : '暂时无法保存，请检查设置后重试。';
+      if (p.id === 'download_bridge') setConfigError(text);
+      else pushToast(text, 'danger');
+    } finally { setChanging(''); }
+  };
 
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const [expandedPluginId, setExpandedPluginId] = useState('');
   const [runningActionKey, setRunningActionKey] = useState('');
   const [actionResults, setActionResults] = useState<Record<string, { label: string; data: Record<string, unknown> }>>({});
   const [pickedNums, setPickedNums] = useState<Record<string, string[]>>({});
-  const [tokName, setTokName] = useState('Tampermonkey 伴侣');
-  const [tokScope, setTokScope] = useState<'userscript' | 'mcp:read' | 'mcp:curate' | 'mcp:admin'>('mcp:admin');
-  const [mintedToken, setMintedToken] = useState('');
-  const [tokenCopied, setTokenCopied] = useState(false);
-
   const plugins = useMemo(() => {
     const raw = Array.isArray(pluginsRes?.items) ? pluginsRes.items : [];
     return raw.map((item) => {
@@ -144,13 +160,23 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SiteRulesPanel />
-      {/* 六槽位插件市场（Schema 驱动自动表单） */}
-      <div className="glass-card p-6 space-y-4">
+      <nav aria-label="插件与连接" className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        {[['extensions', '插件管理', '功能与来源'], ['sites', '站点规则', '检查与修复'],
+          ['downloads', '下载工具', '115 · PikPak · 脚本'], ['mcp', '连接 AI（MCP）', '外部访问与授权']].map(([id, title, desc]) =>
+          <button type="button" key={id} aria-pressed={current === id} onClick={() => {
+            setConfigError('');
+            setParams({ tab: 'plugins', sub: id });
+          }} className={`rounded-2xl border text-left px-3 sm:px-4 py-3 transition-colors ${current === id ? 'border-[var(--accent)] bg-[var(--soft)] text-[var(--ink)]' : 'border-[var(--stroke)] hover:bg-[var(--hover)]'}`}>
+            <span className="block font-semibold text-sm">{title}</span>
+            <span className="block mt-1 text-xs text-[var(--text-dim)]">{desc}</span>
+          </button>)}
+      </nav>
+      {current === 'sites' ? <SiteRulesPanel/> : access ? <ExternalAccess key={scope + '-' + tab} script={tab === 'userscript'}/>
+        : <div className="glass-card p-4 sm:p-6 space-y-4">
         <SectionHeader
-          title="插件与扩展"
-          badge={`${plugins.length} 款`}
-          subtitle="管理已安装的扩展功能，或交给外部 AI 帮你新增个人私有插件"
+          title={download ? '下载工具' : '插件与扩展'}
+          badge={download ? undefined : `${plugins.filter(p => p.id !== 'download_bridge').length} 款`}
+          subtitle={download ? '手动复制链接无需设置。' : '管理已安装的功能与内容来源。'}
           action={
             <GlassCapsule
               size="sm"
@@ -165,8 +191,20 @@ export const PluginsAndMcpPanel: React.FC = () => {
           }
         />
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {plugins.map((p) => {
+        {pluginError && <button className="text-sm text-[var(--ink)]" onClick={() => void refetchPlugins()}>暂时读不到插件列表，点此重试</button>}
+        {download && <div className="text-sm leading-relaxed space-y-3 max-w-3xl">
+          <p>请填入你自己的接收脚本地址，由运行 AVera 的设备访问。脚本负责登录网盘、离线下载或转存。这里只接收地址，不填网盘官网、账号或 Cookie。</p>
+          <details className="text-[var(--text-dim)] text-xs rounded-xl bg-[var(--soft)] p-3">
+            <summary className="cursor-pointer text-[var(--ink)]">给接收脚本的接口说明</summary>
+            <p className="mt-3">AVera 向所选地址发送一次 JSON POST。脚本按 request_id 去重，收到重复请求也要确认原任务状态。</p>
+            <pre className="whitespace-pre-wrap break-all my-3">{JSON.stringify({ schema: 'avera.download.v1', target: '115', canonical_key: 'DEMO-001', request_id: '同一条任务的稳定标识', uri: '选中的一条磁力或 ED2K 链接' }, null, 2)}</pre>
+            <p>target 可为 115、pikpak 或 other。已接收请返回 HTTP 200 与 <code>{'{"accepted":true}'}</code>，明确拒绝请返回 <code>{'{"accepted":false}'}</code>。结果不明时请先到工具核对，系统不会自动重发。</p>
+          </details>
+          {configError && <p role="alert" className="text-[var(--danger)]">{configError}</p>}
+          {pluginsRes && !plugins.some(p => p.id === 'download_bridge') && <p>没有找到接收插件，仍可到订阅池复制链接。</p>}
+        </div>}
+        <div className={download ? 'max-w-3xl' : 'grid grid-cols-1 lg:grid-cols-2 gap-4'}>
+          {plugins.filter(p => (p.id === 'download_bridge') === download).map((p) => {
             const props = p.config_schema?.properties ?? {};
             const cfg = getDraft(p);
             const actRes = actionResults[p.id];
@@ -181,14 +219,14 @@ export const PluginsAndMcpPanel: React.FC = () => {
             const hasPickAction = Boolean(p.actions?.some((a) => a.id === 'pick_numbers'));
             const curPicked = pickedNums[p.id] ?? [];
             return (
-              <div key={p.id} className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+              <div key={p.id} className="min-w-0 p-3 sm:p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+                <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 basis-48">
                     <div className="flex flex-wrap items-center gap-2">
                       <Puzzle className="w-4 h-4 text-[var(--ink)] shrink-0" />
                       <span className="text-sm font-bold text-white">{p.name}</span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)]">
-                        {p.slot}
+                        {({ sources: '来源', scrapers: '刮削', enrichers: '补全', actions: '操作', automations: '自动任务', themes_widgets: '外观' } as Record<string, string>)[p.slot] || p.slot}
                       </span>
                       {p.source_type === 'local' ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80">
@@ -197,11 +235,11 @@ export const PluginsAndMcpPanel: React.FC = () => {
                       ) : null}
                       <span className="text-[10px] text-[var(--text-faint)]">v{p.version}</span>
                     </div>
-                    {p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
+                    {!download && p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
                     {p.error ? <p className="text-xs text-[var(--danger)] mt-1">加载异常：{p.error}</p> : null}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {Object.keys(props).length > 0 ? (
+                    {!download && Object.keys(props).length > 0 ? (
                       <GlassCapsule
                         size="sm"
                         active={expandedPluginId === p.id}
@@ -210,22 +248,19 @@ export const PluginsAndMcpPanel: React.FC = () => {
                         {expandedPluginId === p.id ? '收起配置' : '配置'}
                       </GlassCapsule>
                     ) : null}
-                    <GlassCapsule
+                    {download && !p.enabled ? <span className="text-xs text-[var(--text-dim)]">未启用</span> : <GlassCapsule
                       size="sm"
                       active={p.enabled}
-                      onClick={async () => {
-                        await updatePluginConfig(p.id, { enabled: !p.enabled, config: cfg });
-                        pushToast(`${p.name} 已${p.enabled ? '禁用' : '启用'}`, 'accent');
-                        await refetchPlugins();
-                      }}
+                      disabled={!!changing}
+                      onClick={() => void save(p, !p.enabled, download && p.enabled ? p.config ?? {} : cfg)}
                     >
-                      {p.enabled ? '已启用' : '已禁用'}
-                    </GlassCapsule>
+                      {download ? '停用接收' : (p.enabled ? '已启用' : '已禁用')}
+                    </GlassCapsule>}
                   </div>
                 </div>
 
                 {/* Schema 自动渲染表单（渐进披露：点「配置」才展开，平时零表单噪音） */}
-                {Object.keys(props).length > 0 && expandedPluginId === p.id ? (
+                {Object.keys(props).length > 0 && (download || expandedPluginId === p.id) ? (
                   <div className="space-y-2.5 pt-2 border-t border-[var(--stroke)] text-xs">
                     {Object.entries(props).map(([k, spec]) => {
                       const val = cfg[k] ?? spec.default ?? '';
@@ -265,9 +300,9 @@ export const PluginsAndMcpPanel: React.FC = () => {
                         String(val).includes('\n');
                       return (
                         <div key={k}>
-                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">{spec.title || k}</label>
+                          <label htmlFor={`cfg-${p.id}-${k}`} className="block text-[11px] text-[var(--text-dim)] mb-1">{spec.title || k}</label>
                           {isLongText && spec.format !== 'password' ? (
-                            <textarea
+                            <textarea id={`cfg-${p.id}-${k}`}
                               rows={4}
                               value={typeof val === 'string' ? val : JSON.stringify(val, null, 2)}
                               onChange={(e) => patchDraft(p.id, k, e.target.value, p.config ?? {})}
@@ -275,7 +310,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                               className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
                             />
                           ) : (
-                            <input
+                            <input id={`cfg-${p.id}-${k}`}
                               type={spec.format === 'password' ? 'password' : spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'}
                               value={String(val)}
                               onChange={(e) =>
@@ -289,7 +324,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                               placeholder={
                                 spec.format === 'password' && cfg[`_has_${k}`]
                                   ? '已保存（留空则保持不变）'
-                                  : spec.description || ''
+                                  : download ? '接收脚本地址（可选）' : spec.description || ''
                               }
                               className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
                             />
@@ -300,20 +335,17 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     <div className="flex justify-end pt-1">
                       <PrimaryCta
                         size="sm"
-                        onClick={async () => {
-                          await updatePluginConfig(p.id, { enabled: p.enabled, config: cfg });
-                          pushToast(`插件「${p.name}」配置已保存`, 'accent');
-                          await refetchPlugins();
-                        }}
+                        disabled={!!changing}
+                        onClick={() => void save(p, download || p.enabled, cfg)}
                       >
-                        保存插件配置
+                        {download ? (p.enabled ? '保存接收地址' : '保存并启用接收') : '保存插件配置'}
                       </PrimaryCta>
                     </div>
                   </div>
                 ) : null}
 
                 {/* 插件动作按钮 */}
-                {p.actions && p.actions.length > 0 ? (
+                {!download && p.actions && p.actions.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--stroke)]">
                     {p.actions.map((a) => {
                       const busy = runningActionKey === `${p.id}:${a.id}`;
@@ -413,135 +445,8 @@ export const PluginsAndMcpPanel: React.FC = () => {
             );
           })}
         </div>
-      </div>
-
-      {/* 连接外部 AI（MCP）与访问令牌 + 已登录设备 */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <div className="glass-card p-6 space-y-4">
-          <SectionHeader
-            title="连接外部 AI（MCP）"
-            badge={`${String(mcpInfo?.tools_count ?? 28)} 项能力`}
-            subtitle="签发访问令牌交给外部 AI 客户端或浏览器脚本，令牌仅在签发时显示一次"
-          />
-          <div className="p-3 rounded-xl bg-black/40 text-xs text-[var(--text-dim)] space-y-2">
-            <div>连接地址：<code className="text-[var(--ink)]">{String(mcpInfo?.endpoint || '/mcp')}</code></div>
-            <label className="flex items-center justify-between gap-3 pt-1 border-t border-white/10 cursor-pointer">
-              <div>
-                <div className="text-white font-medium">允许外部 AI 编写私有插件</div>
-                <div className="text-[11px] text-[var(--text-faint)]">
-                  开启后，授权的 AI 客户端可经你确认帮你创建或修改个人插件
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={Boolean(mcpSettings?.allow_plugin_write ?? mcpInfo?.plugin_write_enabled)}
-                disabled={Boolean(mcpSettings?.env_locked)}
-                onChange={async (e) => {
-                  try {
-                    const next = await updateMcpSettings(e.target.checked);
-                    pushToast(next.allow_plugin_write ? '已允许外部 AI 编写私有插件' : '已关闭外部 AI 编写插件', 'accent');
-                    await Promise.all([refetchMcpSettings(), refetchMcpInfo()]);
-                  } catch (err) {
-                    pushToast(err instanceof Error ? err.message : '保存设置失败', 'danger');
-                  }
-                }}
-                className="w-4 h-4 accent-[var(--accent)] shrink-0"
-              />
-            </label>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-            <input
-              value={tokName}
-              onChange={(e) => setTokName(e.target.value)}
-              placeholder="令牌备注名"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-            />
-            <select
-              value={tokScope}
-              onChange={(e) => setTokScope(e.target.value as typeof tokScope)}
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-            >
-              <option value="userscript" className="bg-[#161215]">油猴伴侣（浏览器采集）</option>
-              <option value="mcp:read" className="bg-[#161215]">AI 只读访问</option>
-              <option value="mcp:curate" className="bg-[#161215]">AI 片单与订阅管理</option>
-              <option value="mcp:admin" className="bg-[#161215]">AI 完全管理（可写插件）</option>
-            </select>
-            <PrimaryCta
-              size="sm"
-              onClick={async () => {
-                const res = await createScopedToken(tokName.trim() || 'AVera Token', tokScope);
-                setMintedToken(res.token);
-                setTokenCopied(false);
-                pushToast('令牌已签发，请立即复制保存', 'accent');
-              }}
-            >
-              <KeyRound className="w-3.5 h-3.5" /> 签发令牌
-            </PrimaryCta>
-          </div>
-          {mintedToken ? (
-            <div className="p-3 rounded-xl bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.45)] flex items-center justify-between gap-2 text-xs">
-              <code className="text-[var(--ink)] break-all select-all">{mintedToken}</code>
-              <GlassCapsule
-                size="sm"
-                onClick={async () => {
-                  const ok = await copyToClipboard(mintedToken);
-                  if (ok) {
-                    setTokenCopied(true);
-                    pushToast('令牌已复制到剪贴板（页面刷新后不再显示）', 'accent');
-                    window.setTimeout(() => setTokenCopied(false), 2500);
-                  } else {
-                    pushToast('浏览器限制自动复制，请直接双击上方令牌按 Ctrl+C 复制', 'info');
-                  }
-                }}
-              >
-                {tokenCopied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <ClipboardCopy className="w-3.5 h-3.5" />}
-                {tokenCopied ? '已复制' : '复制'}
-              </GlassCapsule>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="glass-card p-6 space-y-4">
-          <SectionHeader
-            title="已登录设备"
-            badge={`${sessions.length} 台`}
-            subtitle="可随时让任意设备退出登录"
-            action={
-              <GlassCapsule size="sm" onClick={() => void refetchSessions()}>
-                <RefreshCw className="w-3.5 h-3.5" />
-              </GlassCapsule>
-            }
-          />
-          <div className="space-y-2 max-h-64 overflow-y-auto">
-            {sessions.map((s) => {
-              const refKey = s.session_ref || s.session_id || '';
-              return (
-                <div key={refKey} className="px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-white truncate">
-                      {s.device_name} <span className="text-[10px] text-[var(--ink)]">({s.device_type})</span>
-                    </div>
-                    <div className="text-[11px] text-[var(--text-faint)]">
-                      {s.display_name || s.username} · {s.ip} · {s.created_at?.slice(0, 16)}
-                    </div>
-                  </div>
-                  <GlassCapsule
-                    size="sm"
-                    onClick={async () => {
-                      if (!refKey) return;
-                      await revokeAuthSession(refKey);
-                      pushToast(`已让设备退出登录：${s.device_name}`, 'accent');
-                      await refetchSessions();
-                    }}
-                  >
-                    <Trash2 className="w-3 h-3" /> 退出登录
-                  </GlassCapsule>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
+        {download && <Link to="/radar?mode=pool" className="text-sm inline-flex text-[var(--ink)]">前往订阅池选择链接 ›</Link>}
+      </div>}
     </div>
   );
 };

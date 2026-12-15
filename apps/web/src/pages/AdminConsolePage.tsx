@@ -118,7 +118,7 @@ const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.Componen
   { key: 'logs', label: '任务日志', icon: ScrollText },
   { key: 'ai', label: 'AI 模型', icon: Cpu },
   { key: 'subtitles', label: '字幕', icon: Subtitles },
-  { key: 'plugins', label: '插件', icon: Puzzle },
+  { key: 'plugins', label: '插件与连接', icon: Puzzle },
   { key: 'system', label: '系统', icon: ShieldCheck },
 ];
 

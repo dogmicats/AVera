@@ -1,7 +1,7 @@
 import { curves, promptAction, router } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
-  ApiClient, PoolAutoPushFilters, PoolBatchDecideResult, PoolChannelInfo, PoolChannelsResult, PoolItem, PoolTombstone
+  ApiClient, PoolAutoPushFilters, PoolBatchDecideResult, PoolChannelInfo, PoolChannelsResult, PoolItem, PoolTombstone, PoolTool, PoolTarget
 } from '../common/ApiClient';
 import { Haptics } from '../common/Haptics';
 import { setPageFullScreen } from '../common/PageFullscreen';
@@ -40,6 +40,18 @@ struct SubscriptionPoolPage {
   @State viewMode: string = 'cards'; // cards | swipe | tombstones
   @State channel: string = '';
   @State channels: PoolChannelInfo[] = [];
+  @State poolOffset: number = 0;
+  @State total: number = 0;
+  @State entry: string = '';
+  @State query: string = '';
+  @State tools: PoolTool[] = [];
+  @State targetId: number = -1;
+  @State deliveryId: number = -1;
+  @State localOnly: boolean = false;
+  @State needSub: boolean = false;
+  @State quality: number = 0;
+  @State uri: string = '';
+  private requestNo: number = 0;
   @State items: PoolItem[] = [];
   @State tombstones: PoolTombstone[] = [];
   @State counts: Record<string, number> = {};
@@ -82,21 +94,38 @@ struct SubscriptionPoolPage {
   }
 
   private async load(): Promise<void> {
+    const req = ++this.requestNo;
+    this.deliveryId = -1;
+    this.targetId = -1;
+    this.uri = '';
     this.loading = true;
     this.errMsg = '';
     try {
       // 同步拉取全部分池清单与各自策略
       try {
         const chRes: PoolChannelsResult = await ApiClient.listPoolChannels();
+        if (req !== this.requestNo) return;
         this.channels = chRes.channels;
         this.syncChannelEditor();
       } catch (_ignored) {
         // 兼容老服务端无 /api/v1/pool/channels
       }
       if (this.viewMode === 'tombstones') {
-        this.tombstones = await ApiClient.listPoolTombstones();
+        const tombstones = await ApiClient.listPoolTombstones();
+        if (req !== this.requestNo) return;
+        this.tombstones = tombstones;
       } else {
-        const res = await ApiClient.listPoolItems(this.channel, '', 100);
+        const res = await ApiClient.listPoolItems(this.channel, '', 36, this.poolOffset, this.query);
+        if (req !== this.requestNo) return;
+        if (!res.items.length && this.poolOffset > 0) {
+          this.changePage(Math.max(0, Math.ceil(res.total / 36) - 1) * 36);
+          return;
+        }
+        this.total = res.total;
+        let tools: PoolTool[] = [];
+        try { tools = await ApiClient.listReceivingTools(); } catch (_e) {}
+        if (req !== this.requestNo) return;
+        this.tools = tools;
         this.items = res.items;
         this.counts = res.counts_by_state;
         this.selectedIds = [];
@@ -105,9 +134,190 @@ struct SubscriptionPoolPage {
         }
       }
     } catch (_err) {
+      if (req !== this.requestNo) return;
       this.errMsg = '加载订阅池失败，请检查服务器连接与登录状态';
     }
     this.loading = false;
+  }
+
+  private changePage(next: number): void {
+    this.poolOffset = next;
+    this.swipeIdx = 0;
+    this.selectedIds = [];
+    this.load();
+  }
+
+  private setSearch(): void {
+    this.query = this.entry.trim();
+    this.changePage(0);
+  }
+
+  private targetLabel(item: PoolItem): string {
+    const t = item.wait_target;
+    if (!t) return '等特定版本';
+    const parts: string[] = [];
+    if (t.require_local) parts.push('本地');
+    if (t.min_resolution > 0) parts.push(t.min_resolution === 2160 ? '4K' : `${t.min_resolution}p 以上`);
+    if (t.subtitled) parts.push('中字');
+    return (item.target_met ? '已找到 · ' : '等 ') + parts.join(' · ');
+  }
+
+  private editTarget(item: PoolItem): void {
+    this.deliveryId = -1;
+    this.targetId = this.targetId === item.id ? -1 : item.id;
+    this.localOnly = item.wait_target?.require_local ?? false;
+    this.quality = item.wait_target?.min_resolution ?? 0;
+    this.needSub = item.wait_target?.subtitled ?? false;
+  }
+
+  private async saveTarget(item: PoolItem, clear: boolean): Promise<void> {
+    if (this.busyId !== -1) return;
+    const spec: PoolTarget = { min_resolution: this.quality, subtitled: this.needSub, require_local: this.localOnly };
+    this.busyId = item.id;
+    try {
+      const met = await ApiClient.setPoolTarget(item.id, clear ? null : spec);
+      this.toast(met ? '已找到符合条件的文件' : clear ? '继续等任意版本' : '已加入想看，等符合条件的文件入库');
+      await this.load();
+    } catch (_e) {
+      this.toast('没有保存等待条件，请刷新后再试');
+    } finally {
+      this.busyId = -1;
+    }
+  }
+
+  private sendable(item: PoolItem): string[] {
+    return (item.payload.links || []).filter((l: string) => l.toLowerCase().startsWith('magnet:?') ||
+      l.toLowerCase().startsWith('ed2k://|file|'));
+  }
+
+  private sourceName(uri: string): string {
+    const ed = uri.toLowerCase().startsWith('ed2k:');
+    try {
+      const name = ed ? uri.split('|')[2] : (uri.split('dn=')[1] || '').split('&')[0];
+      if (name) return decodeURIComponent(name).slice(0, 160);
+    } catch (_e) {}
+    return ed ? 'ED2K' : '磁力链接';
+  }
+
+  private async sendPool(item: PoolItem, tool?: PoolTool): Promise<void> {
+    if (this.busyId !== -1 || (tool && !this.uri)) return;
+    const selected = this.uri;
+    try {
+      const confirm = await promptAction.showDialog({
+        title: tool ? tool.label : '重试交付',
+        message: (tool ? this.sourceName(selected) : '重新发送上次选择的链接给原工具') +
+          '。接收后仍会等待文件入库。',
+        buttons: [{ text: '取消', color: Theme.TEXT_DIM }, { text: tool ? '确认交给工具' : '确认重试', color: Theme.ACCENT }]
+      });
+      if (confirm.index !== 1 || this.busyId !== -1) return;
+    } catch (_e) { return; }
+    this.busyId = item.id;
+    try {
+      if (tool) {
+        const result = await ApiClient.batchDecidePoolItems([item.id], 'want', 'harmony_handoff',
+          tool.plugin_id + ':' + tool.id, selected);
+        if (result.failed_ids.length) this.toast('未能提交，请刷新后重新选择');
+      } else {
+        await ApiClient.retryPoolDelivery(item.id);
+      }
+    } catch (_e) {
+      this.toast('未收到回执，请先去工具核对，避免重复提交');
+    } finally {
+      await this.load();
+      this.busyId = -1;
+    }
+  }
+
+  @Builder
+  PoolNavigation() {
+    Row({ space: 8 }) {
+      TextInput({ text: this.entry, placeholder: '搜番号或片名' }).layoutWeight(1).height(36).maxLength(96)
+        .backgroundColor(Theme.CARD_HI).fontColor(Theme.TEXT).fontSize(13)
+        .onChange((v: string) => { this.entry = v; })
+        .onSubmit(() => { this.setSearch(); })
+      GlassCapsule({ label: '搜索', active: this.query.length > 0, onTap: () => { this.setSearch(); } })
+      if (this.query.length > 0) {
+        GlassCapsule({ label: '清空', onTap: () => { this.entry = ''; this.setSearch(); } })
+      }
+    }.width('100%')
+    if (this.total > 36 || this.poolOffset > 0) {
+      Row({ space: 10 }) {
+        if (this.poolOffset > 0) {
+          GlassCapsule({ label: '上一页', onTap: () => { this.changePage(Math.max(0, this.poolOffset - 36)); } })
+        }
+        Text(`第 ${Math.floor(this.poolOffset / 36) + 1} 页 · 共 ${this.total} 部`)
+          .layoutWeight(1).textAlign(TextAlign.Center).fontColor(Theme.TEXT_DIM).fontSize(12)
+        if (this.poolOffset + 36 < this.total) {
+          GlassCapsule({ label: '下一页', onTap: () => { this.changePage(this.poolOffset + 36); } })
+        }
+      }.width('100%')
+    }
+    if (this.currentChannelInfo()?.read_only) {
+      Text('历史批量导入。没有足够记录确定来源，原始条目和选择均保留。')
+        .fontColor(Theme.TEXT_DIM).fontSize(12)
+    }
+  }
+
+  @Builder
+  WaitingAndDelivery(item: PoolItem) {
+    if (item.state !== 'fulfilled' && !this.batchMode) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+        GlassCapsule({ label: this.targetLabel(item), active: this.targetId === item.id || !!item.wait_target,
+          onTap: () => { this.editTarget(item); } })
+        if (this.sendable(item).length > 0 && this.tools.length > 0 && !item.delivery) {
+          GlassCapsule({ label: '交给下载工具', active: this.deliveryId === item.id,
+            onTap: () => {
+              this.targetId = -1;
+              this.uri = '';
+              this.deliveryId = this.deliveryId === item.id ? -1 : item.id;
+            } })
+        }
+      }
+      if (this.targetId === item.id) {
+        Text('同一份文件需满足全部条件。本地不含网盘或 STRM。只加入想看，文件入库后自动核对，不会开始下载。')
+          .fontSize(12).fontColor(Theme.TEXT_DIM)
+        Flex({ wrap: FlexWrap.Wrap }) {
+          GlassCapsule({ label: '只等本地', active: this.localOnly, onTap: () => { this.localOnly = !this.localOnly; } })
+          GlassCapsule({ label: '中文字幕', active: this.needSub, onTap: () => { this.needSub = !this.needSub; } })
+        }
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach([0, 720, 1080, 2160], (q: number) => {
+            GlassCapsule({ label: q === 0 ? '不限' : q === 2160 ? '4K' : `${q}p+`, active: this.quality === q,
+              onTap: () => { this.quality = q; } })
+          }, (q: number) => String(q))
+        }
+        Row({ space: 6 }) {
+          if (this.quality > 0 || this.localOnly || this.needSub) {
+            GlassCapsule({ label: '加入想看并等待', active: true, onTap: () => { this.saveTarget(item, false); } })
+          }
+          if (item.wait_target) {
+            GlassCapsule({ label: '改等任意版本', onTap: () => { this.saveTarget(item, true); } })
+          }
+        }
+      }
+      if (item.delivery) {
+        Text(item.delivery.message).fontSize(12).fontColor(Theme.TEXT_DIM)
+        if (item.delivery.can_retry) {
+          GlassCapsule({ label: '重试交付', onTap: () => { this.sendPool(item); } })
+        }
+      } else if (this.deliveryId === item.id) {
+        Text('先选择一条链接，再选择接收工具。').fontSize(12).fontColor(Theme.TEXT_DIM)
+        ForEach(this.sendable(item), (link: string, idx: number) => {
+          Text(`${idx + 1}. ${this.sourceName(link)}`).fontSize(13).maxLines(3)
+            .fontColor(this.uri === link ? Theme.ACCENT_INK : Theme.TEXT)
+            .width('100%').padding(10).borderRadius(10)
+            .backgroundColor(this.uri === link ? Theme.accentAlpha(0.2) : Theme.CARD_HI)
+            .onClick(() => { this.uri = link; })
+        }, (link: string) => link)
+        if (this.uri.length > 0) {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.tools, (tool: PoolTool) => {
+              GlassCapsule({ label: tool.label, onTap: () => { this.sendPool(item, tool); } })
+            }, (tool: PoolTool) => tool.plugin_id + ':' + tool.id)
+          }
+        }
+      }
+    }
   }
 
   private currentChannelInfo(): PoolChannelInfo | undefined {
@@ -542,7 +752,7 @@ struct SubscriptionPoolPage {
               .backgroundColor('#18FFFFFF')
               .borderRadius(Theme.R_PILL)
             Blank()
-            Text(this.channelLabel(item.source_channel))
+            Text(item.source_label || this.channelLabel(item.source_channel))
               .fontSize(10)
               .fontColor(Theme.TEXT_FAINT)
           }
@@ -572,6 +782,7 @@ struct SubscriptionPoolPage {
 
       this.UpgradeCompareBar(item)
       this.LinksSection(item)
+      this.WaitingAndDelivery(item)
 
       if (item.state !== 'fulfilled') {
         Row({ space: 8 }) {
@@ -1078,6 +1289,7 @@ struct SubscriptionPoolPage {
                         .borderRadius(Theme.R_PILL)
                         .onClick(() => {
                           this.channel = ch.key;
+                          this.poolOffset = 0;
                           this.configOpen = false;
                           this.swipeIdx = 0;
                           this.selectedIds = [];
@@ -1091,7 +1303,8 @@ struct SubscriptionPoolPage {
                 .scrollBar(BarState.Off)
                 .width('100%')
 
-                if (this.currentChannelInfo() !== undefined) {
+                this.PoolNavigation()
+                if (this.currentChannelInfo() !== undefined && !this.currentChannelInfo()?.read_only) {
                   this.ChannelPolicyCard(this.currentChannelInfo() as PoolChannelInfo)
                 }
 
@@ -1103,7 +1316,7 @@ struct SubscriptionPoolPage {
                       .fontColor(Theme.TEXT)
                       .fontFeature('"tnum" 1')
                     Blank()
-                    Text('全选待审')
+                    Text('全选本页待审')
                       .fontSize(11.5)
                       .fontColor(Theme.ACCENT_INK)
                       .onClick(() => {
@@ -1199,7 +1412,7 @@ struct SubscriptionPoolPage {
             } else {
               ForEach(this.items, (it: PoolItem) => {
                 this.PoolItemCard(it)
-              }, (it: PoolItem) => `pool-${it.id}-${it.state}-${it.updated_at}-${this.batchMode ? 1 : 0}-${this.isSelected(it.id) ? 1 : 0}`)
+              }, (it: PoolItem) => `pool-${it.id}-${it.state}-${it.updated_at}-${it.delivery?.state}-${this.targetLabel(it)}-${this.batchMode ? 1 : 0}-${this.isSelected(it.id) ? 1 : 0}`)
             }
 
             if (this.batchMode && this.selectedIds.length > 0) {

@@ -25,13 +25,21 @@ def install_source(service, monkeypatch, calls, block=None):
         if block:
             block(canonical_key)
         return {"items": [{
-            "provider": "xunlei", "lang_tag": "chs", "name": "test.srt",
+            "provider": "xunlei", "lang_tag": "chs", "name": f"{canonical_key}.chs.srt", "lang": "简体中文",
             "score": 80 if canonical_key == "demo-3" else 100,
             "ref": sign_candidate_ref("xunlei", {"fixture": canonical_key}),
         }]}
 
     def download(ref):
-        return ("1\n00:00:01,000 --> 00:00:03,000\n" + ref["fixture"] + "\n").encode()
+        key = ref["fixture"]
+        # Real cues now determine the score. Only demo-3 is missing the rest of the film.
+        return "\n".join(
+            f"{i+1}\n00:{i//2:02d}:{(i%2)*30:02d},000 --> 00:{i//2:02d}:{(i%2)*30+3:02d},000\n"
+            f"今晚留在图书馆整理一封来自远方的信。{key} 第{i+1}行\n"
+            for i in range(1 if key == "demo-3" else 20)
+        ).encode()
+
+    monkeypatch.setattr(service, "_item_meta", lambda key: {"number": key, "title": "", "runtime_sec": 600})
 
     monkeypatch.setattr(service, "search_online", search)
     monkeypatch.setattr(service.providers.get("xunlei"), "download", download)

@@ -15,8 +15,9 @@ from typing import Any
 
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.ingest import pool_sources
 from server.ingest.inventory import Edition, OwnedEdition, inventory_scope, library_aliases, remote_key, source_condition
-from server.ingest.source_clues import add_clue, clue_label, dedup_links, delivery_info, public_notes, send_to_tool
+from server.ingest.source_clues import add_clue, chosen_resource, clue_label, dedup_links, delivery_info, public_notes, send_to_tool
 from server.media.cloud_guard import get_cloud_mount_scope
 from server.scraper.quality import quality_score_of
 
@@ -129,6 +130,9 @@ def normalize_channel_slug(raw: str) -> str:
         return s
     if _CUSTOM_CHANNEL_RE.match(s):
         return s
+    # A localized RSS name is a display label, not an arbitrary slug or a hand entry.
+    if s.startswith("rss:"):
+        return pool_sources.RSS
     return "manual_mcp"
 
 
@@ -279,6 +283,8 @@ class SubscriptionPoolService:
             ).fetchall():
                 counts_by_ch.setdefault(str(r["channel"]), {})[str(r["decision"])] = int(r["n"])
 
+            older = pool_sources.archive(uconn, user_id)
+            older.adjust(counts_by_ch, uconn, user_id)
         order_idx = {ch: i for i, ch in enumerate(POOL_CHANNELS)}
         channels = []
         for r in rows:
@@ -296,6 +302,15 @@ class SubscriptionPoolService:
                 "pending_count": sum(int(c_map.get(state, 0)) for state in ("new", "pending", "upgrade_available")),
                 "wanted_count": int(c_map.get("wanted", 0)),
                 "updated_at": str(r["updated_at"] or ""),
+            })
+        if older.uncertain:
+            c_map = counts_by_ch.get(pool_sources.BATCH, {})
+            channels.append({
+                "channel": pool_sources.BATCH, "name": "历史批量", "is_builtin": True, "read_only": True,
+                "enabled": True, "dispatch_mode": "manual_review", "poll_interval_minutes": 0,
+                "auto_push_filters": {}, "counts": c_map,
+                "pending_count": sum(c_map.get(s, 0) for s in ("new", "pending", "upgrade_available")),
+                "wanted_count": c_map.get("wanted", 0), "updated_at": "",
             })
         channels.sort(key=lambda x: (0 if x["is_builtin"] else 1, order_idx.get(x["channel"], 999), x["channel"]))
         return {"ok": True, "channels": channels, "total": len(channels)}
@@ -524,6 +539,7 @@ class SubscriptionPoolService:
                 "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,)
             )}
             paused = radar_paused(uconn, user_id) if channel in _RADAR_CHANNELS else set()
+            legacy = pool_sources.archive(uconn, user_id).keys if channel == pool_sources.RSS else {}
             sniffed_cks = {r[0] for r in uconn.execute(
                 "SELECT DISTINCT canonical_key FROM sniff_scoped WHERE user_id=?", (user_id,)
             )} if require_links else set()
@@ -551,6 +567,10 @@ class SubscriptionPoolService:
                     "links": entry_links,
                 }
 
+                if channel in (pool_sources.MANUAL, pool_sources.RSS):
+                    meta_extra["pool_origin"] = channel
+                    if channel == pool_sources.RSS and (source_channel or "").lower().startswith("rss:"):
+                        meta_extra["feed_name"] = pool_sources.feed_label(source_channel)
                 if clue_origin:
                     meta_extra.update(origins=[clue_label(clue_origin)],
                                       clue_notes=[note_txt[:400]] if note_txt else [],
@@ -578,10 +598,16 @@ class SubscriptionPoolService:
                         skipped_filtered += 1
                         results.append({"canonical_key": ck, "status": "deferred"})
                         continue
-                    previous = uconn.execute(
-                        "SELECT decision, meta_json, ingest_note FROM subscription_pool_items "
-                        "WHERE user_id=? AND canonical_key=? AND channel=?", (user_id, ck, channel),
-                    ).fetchone()
+                    # A poll after upgrading AVera must not re-import or re-dispatch
+                    # a known feed record as a new request under a second item id.
+                    storage = channel
+                    find = ("SELECT decision, meta_json, ingest_note FROM subscription_pool_items "
+                            "WHERE user_id=? AND canonical_key=? AND channel=?")
+                    previous = uconn.execute(find, (user_id, ck, storage)).fetchone()
+                    is_legacy = previous is None and ck in legacy
+                    if is_legacy:
+                        storage = pool_sources.MANUAL
+                        previous = uconn.execute(find, (user_id, ck, storage)).fetchone()
                     # A periodic refresh is not another user decision. Keep the chosen
                     # edition, even when a subsequent post omits the version tags.
                     if previous and previous["decision"] in ("wanted", "deferred", "tombstoned"):
@@ -605,7 +631,7 @@ class SubscriptionPoolService:
                     # Per-channel auto_push evaluation with safety filters
                     auto_push_reason = ""
                     promoted_auto = False
-                    if dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available"):
+                    if not is_legacy and dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available"):
                         if skip_compilations and is_compilation:
                             auto_push_reason = "filtered_compilation"
                         elif require_links and not (has_inline_links or ck in sniffed_cks):
@@ -657,7 +683,7 @@ class SubscriptionPoolService:
                         (
                             user_id,
                             ck,
-                            channel,
+                            storage,
                             pool_state,
                             note_txt[:400],
                             json.dumps(payload, ensure_ascii=False),
@@ -701,13 +727,17 @@ class SubscriptionPoolService:
         state: str = "",
         limit: int = 80,
         user_id: int = 1,
+        offset: int = 0,
+        search: str = "",
     ) -> dict[str, Any]:
         self.reconcile_fulfilled(user_id=user_id)
         where = ["user_id = ?"]
         params: list[Any] = [user_id]
-        if source_channel:
-            where.append("channel = ?")
-            params.append(source_channel)
+        needle = search.strip()[:96]
+        if needle:
+            where.append("(instr(lower(canonical_key),lower(?))>0 OR instr(lower(CASE WHEN json_valid(meta_json)"
+                         " THEN json_extract(meta_json,'$.title') END),lower(?))>0)")
+            params.extend([needle, needle])
         if state == "new":
             # Radar and imported legacy candidates use pending for the same review tab.
             where.append("decision IN ('new','pending')")
@@ -718,9 +748,17 @@ class SubscriptionPoolService:
             where.append("decision NOT IN ('tombstoned', 'owned_sufficient')")
 
         with self.db.user_db() as uconn:
+            older = pool_sources.archive(uconn, user_id)
+            if source_channel:
+                condition, extra = older.condition(source_channel)
+                where.append(condition)
+                params.extend(extra)
+            clause = " AND ".join(where)
+            total = uconn.execute(f"SELECT count(*) FROM subscription_pool_items WHERE {clause}", params).fetchone()[0]
+            offset = max(0, offset)
             rows = uconn.execute(
-                f"SELECT * FROM subscription_pool_items WHERE {' AND '.join(where)} ORDER BY updated_at DESC, id DESC LIMIT ?",
-                (*params, limit),
+                f"SELECT * FROM subscription_pool_items WHERE {clause} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
             ).fetchall()
             deliveries = {r["item_id"]: r["state"] for r in uconn.execute(
                 "SELECT item_id,state FROM pool_deliveries WHERE user_id=? AND "
@@ -737,8 +775,12 @@ class SubscriptionPoolService:
         items = []
         for r in rows:
             d = dict(r)
-            meta = json.loads(d.pop("meta_json", "{}") or "{}")
-            d["source_channel"] = d.get("channel", "")
+            try:
+                payload = json.loads(d.pop("meta_json", "{}") or "{}")
+            except (ValueError, TypeError):
+                payload = None
+            meta = payload if isinstance(payload, dict) else {}
+            d["source_channel"], d["source_label"] = older.source(d, meta)
             d["state"] = d.get("decision", "new")
             d["title"] = str(meta.get("title") or d["canonical_key"])
             d["payload"] = meta
@@ -753,7 +795,11 @@ class SubscriptionPoolService:
                 else:
                     meta["compare"] = {}
             items.append(d)
-        return {"ok": True, "items": items, "total": len(items), "counts_by_state": counts, "counts": counts}
+        return {
+            "ok": True, "items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total,
+            "counts_by_state": counts, "counts": counts,
+            "legacy_sources": {"matched": len(older.rss), "unconfirmed": len(older.uncertain)},
+        }
 
     @staticmethod
     def _normalize_decision(decision: str) -> str:
@@ -813,6 +859,7 @@ class SubscriptionPoolService:
         *,
         reason: str = "user_batch",
         trigger_action: str = "",
+        selected_uri: str = "",
         user_id: int = 1,
         action_runner: Any | None = None,
     ) -> dict[str, Any]:
@@ -835,6 +882,10 @@ class SubscriptionPoolService:
         succeeded = 0
         failed = 0
         act_spec = (trigger_action or "").strip()
+        if act_spec.startswith("download_bridge:") and not selected_uri:
+            raise ValueError("请先选中要交给工具的一条资源。")
+        if selected_uri and (len(uniq_ids) != 1 or not act_spec or decision != "want"):
+            raise ValueError("请每次为一部作品选择一个接收工具。")
 
         for iid in uniq_ids:
             try:
@@ -844,6 +895,9 @@ class SubscriptionPoolService:
                         "FROM subscription_pool_items WHERE id = ? AND user_id = ?",
                         (iid, user_id),
                     ).fetchone()
+                    if row and selected_uri:
+                        chosen_resource(uconn, user_id, row["canonical_key"], json.loads(row["meta_json"] or "{}"),
+                                        uri=selected_uri)
                 if not row:
                     failed += 1
                     receipts.append({"item_id": iid, "ok": False, "error": f"订阅池条目 #{iid} 不存在"})
@@ -875,7 +929,8 @@ class SubscriptionPoolService:
                         except Exception:
                             pass
                     if act_spec and callable(action_runner):
-                        outcome = send_to_tool(self.db, user_id, iid, action_runner, action=act_spec)
+                        outcome = send_to_tool(self.db, user_id, iid, action_runner, action=act_spec,
+                                               selected_uri=selected_uri)
                         rec["delivery"] = outcome
                         rec["action_triggered"] = act_spec
                         rec["action_result"] = {"ok": outcome["state"] == "sent"}

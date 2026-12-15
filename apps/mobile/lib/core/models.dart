@@ -1245,6 +1245,7 @@ class PoolChannelInfo {
     required this.channel,
     required this.name,
     this.isBuiltin = true,
+    this.readOnly = false,
     this.enabled = true,
     this.dispatchMode = 'manual_review',
     this.pollIntervalMinutes = 0,
@@ -1257,6 +1258,7 @@ class PoolChannelInfo {
   final String channel;
   final String name;
   final bool isBuiltin;
+  final bool readOnly;
   final bool enabled;
   final String dispatchMode; // manual_review | auto_push
   final int pollIntervalMinutes;
@@ -1277,6 +1279,7 @@ class PoolChannelInfo {
       channel: '${j['channel'] ?? ''}',
       name: '${j['name'] ?? j['channel'] ?? ''}',
       isBuiltin: j['is_builtin'] != false,
+      readOnly: j['read_only'] == true,
       enabled: j['enabled'] != false,
       dispatchMode: '${j['dispatch_mode'] ?? 'manual_review'}',
       pollIntervalMinutes: (j['poll_interval_minutes'] as num?)?.toInt() ?? 0,

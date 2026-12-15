@@ -125,7 +125,8 @@ class PluginManager:
                 kw["proxy"] = px
         return httpx.Client(**kw)
 
-    def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "") -> SimpleNamespace:
+    def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "",
+                  declarations: list[dict] | None = None) -> SimpleNamespace:
         def ingest_creator_trends(items: list[dict], *, source_name: str = "",
                                   distill_with_llm: bool = False) -> dict:
             if self.creator_trends_ingestor is None:
@@ -160,10 +161,16 @@ class PluginManager:
             }
 
         def register_action(action_id: str, fn: Any) -> None:
+            spec = next((entry for entry in declarations or [] if isinstance(entry, dict)
+                         and entry.get("id") == action_id), {})
+            mount = spec.get("placement") or spec.get("mount")
             self._action_handlers[f"{plugin_id}:{action_id}"] = {
                 "plugin_id": plugin_id,
                 "action_id": action_id,
                 "fn": fn,
+                "requires_admin": bool(spec.get("requires_admin")),
+                "delivery": spec.get("delivery") is True or mount in ("pool", "pool_batch", "wanted"),
+                "mount": mount,
             }
 
         def on_event(event_name: str, fn: Any) -> None:
@@ -497,7 +504,7 @@ class PluginManager:
                     spec.loader.exec_module(mod)
                     setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
                     if callable(setup_fn):
-                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"]))
+                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], declarations=manifest["actions"]))
                     self._loaded_modules[pid] = mod
                     status = "loaded"
                     loaded_n += 1
@@ -837,6 +844,10 @@ class PluginManager:
                     # Keep existing write-only secret when left blank
                     continue
                 merged_cfg[k] = v
+            if plugin_id == "download_bridge":
+                from server.plugins.available.download_bridge.plugin import valid_config
+                if not valid_config(merged_cfg):
+                    raise PluginManifestError("请填写你控制的接收脚本地址。外网用 HTTPS，不要附带账号、参数或签名。")
             if plugin_id == "owned_http_export":
                 from server.ingest.copy_files import ExportProvider
                 prefix = merged_cfg.get("export_prefix", "")
@@ -935,7 +946,10 @@ class PluginManager:
         actions = []
         for p in loaded:
             for a in (p["manifest"].get("actions") or []):
-                actions.append({"plugin_id": p["plugin_id"], **a})
+                handler = self._action_handlers.get(f"{p['plugin_id']}:{a.get('id')}")
+                if p["plugin_id"] == "download_bridge" and not handler:
+                    continue
+                actions.append({**a, "plugin_id": p["plugin_id"], "delivery": bool(handler and handler.get("delivery"))})
         return {
             "slots": list(VALID_SLOTS),
             "loaded_count": len(loaded),

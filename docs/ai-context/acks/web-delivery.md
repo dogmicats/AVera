@@ -554,3 +554,64 @@
 ### 05R4-Z · 2026-12-15 21:43:37 · 恢复原写法与原片上下文
 
 原 05R4-B 中小说改进按用户修订独立为 Z，恢复旧版文风和四项润色原则，不强制照抄梗概。片库两稿不变，实际文笔未再付费试写。NAS 及双份离线成品留存，后续 B 继续下载、外接授权及自动补字幕。Neon 待复核。
+
+### 05R4-V · 画面证据与设备实际能力
+
+等待 B 切换时继续下一批，B 已打包路径和 5 份既存改动不碰。对照 self-3.0.1.0 的 SigLIP 2 软硬件选档、文本与图片输入及模型管理，让状态和真实执行一致。保留独立外接服务、离线降档、迁入索引和可见范围。按单张剧照的画面元素找，不用影片标签充数。不擅自为用户下载模型或批量重算。
+
+- `server/ai/vision.py`、`server/ai/retrieval.py`、`server/ai/siglip_engine.py`、`server/ai/siglip_models.py`。
+- `server/context.py`、`server/app.py`。
+- `server/compat/m35_compat.py`。
+- `server/domains/still_exploration.py`。
+- `apps/web/src/components/overlays/ExploreStill.tsx`、`apps/web/src/components/admin/BatchAiBackfillPanels.tsx`、`apps/web/src/components/admin/VisionEngine.tsx`、`apps/web/src/api/visionEngine.ts`。
+- `apps/harmony/entry/src/main/ets/pages/SettingsAiPage.ets`。
+- `apps/mobile/lib/pages/tools_settings_pages.dart`、`apps/mobile/lib/widgets/vision_engine.dart`。
+- `tests/test_siglip_engine.py`、`tests/test_still_exploration.py`。
+- `pyproject.toml`。
+
+### 05R4-V · 旧图对应
+
+旧迁入索引以剧照标识保存，当前片库以实际路径引用。增补只读定位与分批比对，仅在同片中有唯一对应时使用，不改旧索引、不读云盘、不混模型。
+
+- `server/ai/still_index.py`。
+
+### 剧照识别 V · 历史回归数据
+
+旧断言给两部片塞进了目录中不存在的图。增加失效引用拒绝验证，再把同样的两张图挂回当前剧照清单，原向量命中与相似分数断言照跑。
+
+- `tests/test_m351_audit_remediation.py`。
+
+### 剧照识别 V · 外接视觉服务用例
+
+原外接模型用纯色 WebP 当成功样本，实际会命中产品已有占位图保护。先断言占位图不会再外发，再用有纹理的图片保持原外接召回和分数断言。
+
+- `tests/test_m3_ai_caretaker_eco.py`。
+
+### 剧照识别 V · 详情到画廊
+
+实测详情「找相似」发送 view 与所选剧照，画廊只认 tab 且未接收目标。兼容既有入口，空结果与网络失败区分，继续沿用原画廊与弹窗。
+
+- `apps/web/src/pages/DiscoverPage.tsx`。
+
+### 新片字幕 · 原生中文说明
+
+观察新片任务发现，原生中文本身按既定规则免查字幕，但此前仍记成候选分不够。更正后续批次的阶段记录，保持外语片、已有字幕和既往任务不变。
+
+- `server/ingest/pipeline.py`。
+- `tests/test_native_subtitle_stage.py`。
+
+### 05R4 V · 演员剧照墙 05.04 与 05.05
+
+剧照优先取已有作品动态，分散轮播，同一时刻限制可见动图；静态偏好、减少动态、高光和首页一次播放保持。男演员隐藏写真与衣橱入口，不删除旧内容。网页、鸿蒙和 Flutter 同步。动态肖像分批查找、独立预热管理及观影记忆另批继续。
+
+- `apps/web/src/pages/ActorDetailPage.tsx`、`apps/web/src/components/ActorMotion.ts`。
+- `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`。
+- `apps/mobile/lib/pages/actors_page.dart`、`apps/mobile/lib/widgets/still_motion.dart`。
+- `server/domains/discovery.py`。
+- `server/media/scene_art.py`。
+- `tests/test_scene_art.py`。
+- `apps/mobile/test/actor_motion_test.dart`。
+
+### 05R4-B · 2026-12-15 23:44:53 · 先核对字幕正文，分清订阅来源、交付与外部授权
+
+订阅来源、交付和授权分开，自动寻字按正文挑选。下载桥需自备接收端，未向真实网盘发任务。两份新库保持用户配置，两处媒体挂载仍可写。Neon 额度期内由 Codex 代办、独立实测，待交叉复核。下一批核对本机视觉换挡、按图找图和剧照墙。

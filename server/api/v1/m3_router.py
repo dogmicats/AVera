@@ -157,6 +157,7 @@ class PoolBatchDecidePayload(BaseModel):
     decision: str  # want | tombstone | defer
     reason: str = "user_batch"
     trigger_action: str = ""
+    selected_uri: str = Field(default="", max_length=8192)
 
 
 class CreatorSniffPayload(BaseModel):
@@ -1232,16 +1233,34 @@ def build_m3_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/pool/tools")
+    def pool_tools(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        """Return permitted receiving actions without connection settings or unrelated plugin buttons."""
+        handlers = ctx.plugins._action_handlers.copy()
+        items = []
+        for action in ctx.plugins.capabilities_summary()["actions"]:
+            pid, aid = str(action.get("plugin_id") or ""), str(action.get("id") or "")
+            handler = handlers.get(f"{pid}:{aid}")
+            if not handler or not handler.get("delivery") or pid == "local_delete":
+                continue
+            if handler.get("requires_admin") and not principal.is_admin:
+                continue
+            items.append({"plugin_id": pid, "id": aid, "label": str(action.get("label") or aid),
+                          "single_link": pid == "download_bridge"})
+        return {"items": items}
+
     @router.get("/pool/items")
     def pool_list(
         source_channel: str = "",
         state: str = "",
         limit: int = Query(default=80, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=2147483647),
+        search: str = Query(default="", max_length=96),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.pool.list_pool(
-            source_channel=source_channel, state=state, limit=limit, user_id=principal.user_id
+            source_channel=source_channel, state=state, limit=limit, offset=offset, search=search, user_id=principal.user_id
         )
 
     @router.post("/pool/import-batch")
@@ -1280,7 +1299,8 @@ def build_m3_router() -> APIRouter:
             if len(matches) != 1:
                 raise FileNotFoundError("未能确定唯一的接收工具")
             pid, aid = matches[0]["plugin_id"], matches[0]["action_id"]
-            if pid == "local_delete" or matches[0].get("requires_admin") and not principal.is_admin:
+            if (pid == "local_delete" or (matches[0].get("delivery") is False)
+                    or matches[0].get("requires_admin") and not principal.is_admin):
                 raise PermissionError("此操作不能用于交付")
             result = ctx.plugins.invoke_action(pid, aid, data)
             # An exception after sending is not evidence that nothing reached the tool.
@@ -1310,9 +1330,17 @@ def build_m3_router() -> APIRouter:
                 if len(candidates) != 1:
                     raise HTTPException(409, detail="请重新选择接收工具，原选择已不可用或有重名。")
                 act_spec = candidates[0]
-            pid_part = act_spec.split(":", 1)[0]
-            if pid_part in ("local_delete",) and principal.role != "admin":
-                raise HTTPException(status_code=403, detail="危险插件动作需要管理员权限")
+            handler = ctx.plugins._action_handlers.get(act_spec)
+            if not handler:
+                raise HTTPException(409, detail="接收工具不可用，请检查插件配置。")
+            if handler.get("requires_admin") and not principal.is_admin:
+                raise HTTPException(403, detail="当前账号没有使用这项接收工具的权限。")
+            if handler["plugin_id"] == "local_delete" or (handler.get("delivery") is False):
+                raise HTTPException(400, detail="这项操作不能接收下载任务。")
+            if handler["plugin_id"] == "download_bridge" and not payload.selected_uri:
+                raise HTTPException(400, detail="请先选中要交给工具的一条资源。")
+        if payload.selected_uri and (not act_spec or payload.decision != "want" or len(payload.item_ids) != 1):
+            raise HTTPException(400, detail="请为这一部作品选择接收工具。")
 
         try:
             return ctx.pool.batch_decide(
@@ -1320,6 +1348,7 @@ def build_m3_router() -> APIRouter:
                 payload.decision,
                 reason=payload.reason,
                 trigger_action=act_spec,
+                selected_uri=payload.selected_uri,
                 user_id=principal.user_id,
                 action_runner=_delivery_runner(ctx, principal) if act_spec else None,
             )
@@ -1565,6 +1594,10 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         items = ctx.plugins.list_plugins()
+        if not _user.is_admin:
+            for item in items:
+                if item["plugin_id"] == "download_bridge":
+                    item["config"] = {}
         return {"ok": True, "items": items, "summary": ctx.plugins.capabilities_summary()}
 
     @router.post("/plugins/reload")
@@ -1626,6 +1659,8 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        if plugin_id == "download_bridge":
+            raise HTTPException(400, detail="请到订阅池选定一条链接再交给接收工具。")
         # Enforce admin role for destructive/privileged plugin actions (e.g. local_delete, manifest requires_admin)
         plugin_meta = next((p for p in ctx.plugins.list_plugins() if p["plugin_id"] == plugin_id), None)
         action_meta = None

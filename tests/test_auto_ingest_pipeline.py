@@ -62,10 +62,13 @@ def _setup_admin(client: TestClient) -> dict[str, str]:
     return {"Authorization": f"Bearer {lr.json()['bearer_token']}"}
 
 
-def _build_srt(num_lines: int = 36) -> bytes:
+def _build_srt(num_lines: int = 36, *, step: int = 10) -> bytes:
+    def clock(total: int) -> str:
+        return f"{total // 3600:02d}:{total // 60 % 60:02d}:{total % 60:02d},000"
+
     lines: list[str] = []
     for i in range(1, num_lines + 1):
-        s_sec = i * 10
+        s_sec = i * step
         e_sec = s_sec + 6
         txt = (
             f"第{i}句：今天加班留在公司一起整理文件，窗外下着细雨。"
@@ -73,7 +76,7 @@ def _build_srt(num_lines: int = 36) -> bytes:
             else f"第{i}句：好舒服不要停，太喜欢今晚的氛围了。"
         )
         lines.append(
-            f"{i}\n00:{s_sec // 60:02d}:{s_sec % 60:02d},000 --> 00:{e_sec // 60:02d}:{e_sec % 60:02d},000\n{txt}\n"
+            f"{i}\n{clock(s_sec)} --> {clock(e_sec)}\n{txt}\n"
         )
     return "\n".join(lines).encode("utf-8")
 
@@ -122,12 +125,12 @@ def _install_fake_external_transports(ctx, tmp_path: Path, srt_bytes: bytes) -> 
                 extrafanart=[str(fanart_img)],
                 community_score=4.5,
             )
-            return {"javdb": rec}, {}, {"sources_tried": ["javdb"], "tier_hits": {"tier0": 1}}
-        return {}, {"javdb": "未命中该番号"}, {"sources_tried": ["javdb"], "tier_hits": {}}
+            return {"javdb": rec}, {}, [{"source_id": "javdb", "status": "hit", "latency_ms": 1}]
+        return {}, {"javdb": "未命中该番号"}, [{"source_id": "javdb", "status": "miss", "latency_ms": 1}]
 
     ctx.scraper.fetch_sources_with_telemetry = _fake_fetch
 
-    # 2. Deterministic external Xunlei subtitle HTTP transport (v3 meta score >= 85)
+    # 2. A complete, sparse 120-minute online cut alongside the short local fixture.
     def _sub_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if "api-shoulei-ssl.xunlei.com/oracle/subtitle" in url:
@@ -159,6 +162,10 @@ def _install_fake_external_transports(ctx, tmp_path: Path, srt_bytes: bytes) -> 
     javzimu = ctx.subtitles.providers.get("javzimu")
     if javzimu is not None:
         javzimu._transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []}))
+
+    for provider in ctx.subtitles.providers.all():
+        if provider.provider_id not in ("xunlei", "javzimu"):
+            provider._transport = httpx.MockTransport(lambda req: httpx.Response(404))
 
     # 3. Configure LLM + deterministic chat_complete transport (translation + chapter analysis)
     ctx.llm.save_config(
@@ -219,7 +226,7 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     ctx = app.state.ctx
     srt_bytes = _build_srt(36)
-    _install_fake_external_transports(ctx, tmp_path, srt_bytes)
+    _install_fake_external_transports(ctx, tmp_path, _build_srt(36, step=195))
 
     # Create real local media directory with 3 real test cases:
     # 1) Bare standard-number -C hardsub video (no NFO) -> Tier 0 scrape + pool fulfill + online sub (analysis_only=1) + chapters

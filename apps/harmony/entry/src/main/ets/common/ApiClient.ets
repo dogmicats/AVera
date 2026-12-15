@@ -134,6 +134,7 @@ export interface PoolAutoPushFilters {
 }
 
 export interface PoolChannelInfo {
+  read_only?: boolean;
   channel: string;
   name: string;
   is_builtin: boolean;
@@ -157,6 +158,7 @@ export interface PoolBatchDecideBody {
   decision: string;
   reason: string;
   trigger_action?: string;
+  selected_uri?: string;
 }
 
 export interface PoolBatchDecideResult {
@@ -254,8 +256,35 @@ export interface PoolItemPayload {
   compare?: PoolCompareInfo;
 }
 
+export interface PoolTool {
+  plugin_id: string;
+  id: string;
+  label: string;
+  single_link: boolean;
+}
+
+export interface PoolTarget {
+  min_resolution: number;
+  subtitled: boolean;
+  require_local: boolean;
+}
+
+interface PoolTargetBody {
+  target: PoolTarget | null;
+}
+
+export interface PoolReceipt {
+  state: string;
+  message: string;
+  can_retry: boolean;
+}
+
 export interface PoolItem {
   id: number;
+  wait_target?: PoolTarget;
+  target_met?: boolean;
+  delivery?: PoolReceipt;
+  source_label?: string;
   canonical_key: string;
   source_channel: string;
   state: string;
@@ -835,6 +864,7 @@ export class ApiClient {
           channel: asStr(r['channel']),
           name: asStr(r['name']) || asStr(r['channel']),
           is_builtin: asBool(r['is_builtin']),
+          read_only: asBool(r['read_only']),
           enabled: r['enabled'] === undefined ? true : asBool(r['enabled']),
           dispatch_mode: asStr(r['dispatch_mode']) || 'manual_review',
           poll_interval_minutes: asNum(r['poll_interval_minutes']),
@@ -870,7 +900,8 @@ export class ApiClient {
     itemIds: number[],
     decision: string,
     reason: string = 'batch_triage',
-    triggerAction: string = ''
+    triggerAction: string = '',
+    selectedUri: string = ''
   ): Promise<PoolBatchDecideResult> {
     const body: PoolBatchDecideBody = {
       item_ids: itemIds,
@@ -879,6 +910,7 @@ export class ApiClient {
     };
     if (triggerAction.length > 0) {
       body.trigger_action = triggerAction;
+      if (selectedUri) body.selected_uri = selectedUri;
     }
     const text: string = await httpPost(
       `${ApiClient.base()}/api/v1/pool/items/batch-decide`,
@@ -887,7 +919,12 @@ export class ApiClient {
     );
     const raw = JSON.parse(text) as Record<string, Object>;
     const failed: number[] = [];
-    if (Array.isArray(raw['failed_ids'])) {
+    if (Array.isArray(raw['receipts'])) {
+      const receipts = raw['receipts'] as Record<string, Object>[];
+      for (const receipt of receipts) {
+        if (!asBool(receipt['ok'])) failed.push(asNum(receipt['item_id']));
+      }
+    } else if (Array.isArray(raw['failed_ids'])) {
       const fArr = raw['failed_ids'] as Object[];
       for (let i = 0; i < fArr.length; i++) {
         failed.push(asNum(fArr[i]));
@@ -896,17 +933,37 @@ export class ApiClient {
     return {
       ok: asBool(raw['ok']),
       decision: asStr(raw['decision']) || decision,
-      updated_count: asNum(raw['updated_count']),
+      updated_count: asNum(raw['succeeded'] ?? raw['updated_count']),
       failed_ids: failed
     };
+  }
+
+  static async listReceivingTools(): Promise<PoolTool[]> {
+    const text = await httpGet(`${ApiClient.base()}/api/v1/pool/tools`, Store.I.token);
+    const row = JSON.parse(text) as Record<string, Object>;
+    return Array.isArray(row['items']) ? row['items'] as PoolTool[] : [];
+  }
+
+  static async setPoolTarget(id: number, target: PoolTarget | null): Promise<boolean> {
+    const body: PoolTargetBody = { target };
+    const text = await httpPut(`${ApiClient.base()}/api/v1/pool/items/${id}/target`,
+      Store.I.token, JSON.stringify(body));
+    return asBool((JSON.parse(text) as Record<string, Object>)['target_met']);
+  }
+
+  static async retryPoolDelivery(id: number): Promise<void> {
+    await httpPost(`${ApiClient.base()}/api/v1/pool/items/${id}/retry-delivery`, Store.I.token, '{}');
   }
 
   static async listPoolItems(
     sourceChannel: string = '',
     state: string = '',
-    limit: number = 80
+    limit: number = 80,
+    offset: number = 0,
+    search: string = ''
   ): Promise<PoolListResult> {
-    const qs: string[] = [`limit=${limit}`];
+    const qs: string[] = [`limit=${limit}`, `offset=${offset}`];
+    if (search.trim()) qs.push(`search=${encodeURIComponent(search.trim())}`);
     if (sourceChannel.length > 0) {
       qs.push(`source_channel=${encodeURIComponent(sourceChannel)}`);
     }
@@ -938,6 +995,10 @@ export class ApiClient {
           id: asNum(r['id']),
           canonical_key: asStr(r['canonical_key']),
           source_channel: asStr(r['source_channel']),
+          source_label: asStr(r['source_label']),
+          wait_target: r['wait_target'] ? r['wait_target'] as PoolTarget : undefined,
+          target_met: asBool(r['target_met']),
+          delivery: r['delivery'] ? r['delivery'] as PoolReceipt : undefined,
           state: asStr(r['state']),
           title: asStr(r['title']),
           ingest_note: asStr(r['ingest_note']),

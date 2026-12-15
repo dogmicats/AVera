@@ -1412,6 +1412,8 @@ export function setPoolTarget(itemId: number, target: WaitTarget | null) {
 }
 
 export interface PoolItem {
+  source_label?: string;
+  payload?: {links?: string[]; title?: string; feed_name?: string};
   wait_target?: WaitTarget | null;
   origins?: string[];
   delivery?: {state: 'sent' | 'failed' | 'unknown' | 'sending'; message: string; can_retry: boolean};
@@ -1445,9 +1447,14 @@ export async function fetchPoolItems(params: {
   source_channel?: string;
   state?: string;
   limit?: number;
-} = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number> }> {
+  offset?: number;
+  search?: string;
+} = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number>;
+  legacy_sources?: { matched: number; unconfirmed: number }; has_more: boolean }> {
   const sp = new URLSearchParams();
   if (params.source_channel) sp.set('source_channel', params.source_channel);
+  if (params.search) sp.set('search', params.search);
+  if (params.offset) sp.set('offset', String(params.offset));
   if (params.state) sp.set('state', params.state);
   if (params.limit) sp.set('limit', String(params.limit));
   return transport.request(`/api/v1/pool/items?${sp.toString()}`);
@@ -1632,11 +1639,13 @@ export interface PluginDescriptor {
       }
     >;
   };
-  actions?: Array<{ id: string; label: string; placement?: string; mount?: string; requires_admin?: boolean }>;
+  actions?: Array<{ id: string; label: string; placement?: string; mount?: string; requires_admin?: boolean; delivery?: boolean }>;
   manifest?: Record<string, unknown>;
 }
 
-export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; summary?: Record<string, unknown> }> {
+export type PluginAction = { plugin_id: string; id: string; label: string; delivery?: boolean; requires_admin?: boolean; placement?: string; mount?: string };
+
+export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; summary?: Record<string, unknown> & { actions?: PluginAction[] } }> {
   return transport.request('/api/v1/plugins');
 }
 
@@ -1853,6 +1862,18 @@ export async function changeMyPassword(
     method: 'POST',
     body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
   });
+}
+
+export type ConnectionGrant = {
+  id: string; name: string; scope: string; created_at: string; last_used_at: string;
+};
+
+export async function listConnections() {
+  return (await transport.request<{ items: ConnectionGrant[] }>('/api/v1/auth/tokens')).items;
+}
+
+export function disconnectGrant(id: string) {
+  return transport.request('/api/v1/auth/tokens/' + encodeURIComponent(id), { method: 'DELETE' });
 }
 
 export async function createScopedToken(
@@ -2441,6 +2462,7 @@ export async function retryIngestPipelineJobs(payload: {
 
 // --- 16. Pool Channels (`auto_push` / `manual_review`) & Batch Decide ---
 export interface PoolChannelConfig {
+  read_only?: boolean;
   channel: string;
   name?: string;
   is_builtin?: boolean;
@@ -2481,6 +2503,12 @@ export async function updatePoolChannel(channel: string, patch: Partial<PoolChan
   });
 }
 
+export type ReceivingTool = Pick<PluginAction, 'plugin_id' | 'id' | 'label'> & { single_link?: boolean };
+
+export async function listReceivingTools() {
+  return (await transport.request<{ items: ReceivingTool[] }>('/api/v1/pool/tools')).items;
+}
+
 export function retryPoolDelivery(itemId: number) {
   return transport.request<{state: string; message: string}>('/api/v1/pool/items/' + itemId + '/retry-delivery', {
     method: 'POST', body: '{}',
@@ -2492,6 +2520,7 @@ export async function batchDecidePoolItems(payload: {
   decision: 'want' | 'tombstone' | 'defer';
   reason?: string;
   trigger_action?: string;
+  selected_uri?: string;
 }): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/pool/items/batch-decide', {
     method: 'POST',

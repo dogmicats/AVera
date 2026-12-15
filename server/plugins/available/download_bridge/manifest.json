@@ -1,0 +1,57 @@
+{
+  "id": "download_bridge",
+  "name": "下载工具接收器",
+  "version": "1.0.0",
+  "slot": "actions",
+  "default_enabled": false,
+  "description": "接入你的 115、PikPak 或下载器脚本。填写已由你控制的接收地址，不填网盘登录信息。只在你选中链接并确认后发送，实际入库另行核对。",
+  "author": "AVera",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "to_115": {
+        "type": "string",
+        "title": "115 接收脚本地址",
+        "description": "可留空。由 AVera 服务端访问，只支持 HTTP(S) JSON 接收端。不要填写网盘官网、账号、Cookie 或带签名的网址。",
+        "default": ""
+      },
+      "to_pikpak": {
+        "type": "string",
+        "title": "PikPak 接收脚本地址",
+        "description": "可留空。由 AVera 服务端访问，只支持 HTTP(S) JSON 接收端。不要填写网盘官网、账号、Cookie 或带签名的网址。",
+        "default": ""
+      },
+      "to_other": {
+        "type": "string",
+        "title": "其他下载工具 接收脚本地址",
+        "description": "可留空。由 AVera 服务端访问，只支持 HTTP(S) JSON 接收端。不要填写网盘官网、账号、Cookie 或带签名的网址。",
+        "default": ""
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "send_115",
+      "label": "交给 115 脚本",
+      "placement": "pool_batch",
+      "requires_admin": true,
+      "delivery": true
+    },
+    {
+      "id": "send_pikpak",
+      "label": "交给 PikPak 脚本",
+      "placement": "pool_batch",
+      "requires_admin": true,
+      "delivery": true
+    },
+    {
+      "id": "send_other",
+      "label": "交给其他下载工具",
+      "placement": "pool_batch",
+      "requires_admin": true,
+      "delivery": true
+    }
+  ],
+  "hooks": []
+}

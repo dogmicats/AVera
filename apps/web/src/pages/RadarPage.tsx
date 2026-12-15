@@ -1,3 +1,4 @@
+import { PoolHandoff, describeResource } from '@/components/PoolHandoff';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import type { SniffSource } from '@/api/averaV1';
 import React, { useEffect, useState } from 'react';
@@ -40,6 +41,7 @@ import {
   decidePoolItem,
   fetchPoolChannels,
   fetchPoolItems,
+  listReceivingTools,
   fetchPoolTombstones,
   restoreTombstone,
   retryPoolDelivery,
@@ -325,11 +327,11 @@ function radarError(err: unknown) {
 const CHANNEL_LABELS: Record<string, string> = {
   actor_radar: '雷达发现',
   userscript: '油猴导入',
-  rss: 'RSS 订阅',
+  rss: 'RSS 订阅', rss_forum: 'RSS 订阅', '@history': '历史批量', userscript_import: '浏览器导入',
   javdb_watchlist: 'JavDB 想看',
   manual_mcp: '手动添加',
 };
-const FALLBACK_CHANNELS: PoolChannelConfig[] = Object.entries(CHANNEL_LABELS).map(([channel, name]) => ({
+const FALLBACK_CHANNELS: PoolChannelConfig[] = Object.entries(CHANNEL_LABELS).filter(([key]) => !['rss', 'userscript', '@history'].includes(key)).map(([channel, name]) => ({
   channel, name, is_builtin: true, enabled: true, dispatch_mode: 'manual_review',
 }));
 
@@ -345,6 +347,7 @@ const POOL_FILTERS = [
   { key: 'upgrade_available', label: '可洗版' },
   { key: 'wanted', label: '想看' },
   { key: 'deferred', label: '延后' },
+  { key: 'fulfilled', label: '已入库' },
 ];
 
 const STATE_LABELS: Record<string, string> = {
@@ -695,13 +698,19 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   );
 }
 
+const pageSize = 36;
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { pushToast, authUser, capabilities, openLightbox } = useApp();
+  const { pushToast, authUser, openLightbox } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
-  const [mode, setMode] = useState<MainMode>('radar');
+  const [mode, setMode] = useState<MainMode>(() => searchParams.get('mode') === 'pool' ? 'pool' : 'radar');
+  const [offset, setOffset] = useState(0);
+  const [query, setQuery] = useState('');
+  const [poolSearch, setPoolSearch] = useState('');
+  const [handingOff, setHandingOff] = useState(false);
+  const poolTop = React.useRef<HTMLElement>(null);
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [poolView, setPoolView] = useState<PoolView>('cards');
@@ -720,7 +729,7 @@ export const RadarPage: React.FC = () => {
   const [retryConfirmId, setRetryConfirmId] = useState<number | null>(null);
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
-  const busy = deciding || batchBusy || savingTargetId !== null || retryingId !== null;
+  const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null;
   const sniffSequence = React.useRef(0);
   const [sniffIssues, setSniffIssues] = useState<Record<string, SniffSource[]>>({});
   const [sniffedMap, setSniffedMap] = useState<Record<string, PoolLink[]>>({});
@@ -752,8 +761,8 @@ export const RadarPage: React.FC = () => {
   const [sniffing, setSniffing] = useState('');
 
   const { data: poolRes, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
-    queryKey: ['v1-pool-items', channel, stateFilter],
-    queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: 120 }),
+    queryKey: ['v1-pool-items', channel, stateFilter, poolSearch, offset],
+    queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: pageSize, offset, search: poolSearch }),
     enabled: !transport.isDemoMode() && mode === 'pool',
   });
 
@@ -770,12 +779,22 @@ export const RadarPage: React.FC = () => {
     : poolRes?.counts && Object.keys(poolRes.counts).length
       ? (poolRes.counts.new ?? 0) + (poolRes.counts.upgrade_available ?? 0)
       : poolRes?.total;
-  const poolPluginActions = (capabilities?.plugins?.actions || []).filter(
-    (a) => !a.requires_admin || isAdmin,
-  );
+  const tools = useQuery({
+    queryKey: ['pool-tools', authUser?.role], queryFn: listReceivingTools,
+    enabled: !transport.isDemoMode() && mode === 'pool', staleTime: 0, refetchOnMount: 'always',
+  });
+  const destinations = tools.isError ? [] : tools.data ?? [];
+  const poolPluginActions = destinations.filter(a => !a.single_link);
+  const total = poolRes?.total ?? 0;
+  const legacy = poolRes?.legacy_sources;
+  const pageCount = Math.ceil(total / pageSize);
+  const pageNumber = Math.floor(offset / pageSize) + 1;
+  useEffect(() => {
+    if (poolRes && offset > 0 && offset >= total) setOffset(Math.max(0, pageCount - 1) * pageSize);
+  }, [poolRes, offset, total, pageCount]);
 
   useEffect(() => {
-    if (!activeChannelObj) {
+    if (!activeChannelObj || activeChannelObj.read_only) {
       setPolicyOpen(false);
       return;
     }
@@ -802,7 +821,24 @@ export const RadarPage: React.FC = () => {
     setReviewedIds([]);
     setPoolView(view);
   };
+  const pageTo = (next: number) => {
+    setOffset(next);
+    setReviewedIds([]); exitBatch();
+    setTargetOpenId(null); setRetryConfirmId(null);
+    poolTop.current?.scrollIntoView({ block: 'start' });
+  };
+  const pager = pageCount > 1 && (
+    <div className="flex flex-wrap items-center justify-center gap-2 text-xs tabular-nums">
+      <GlassCapsule size="sm" disabled={busy || offset === 0} onClick={() => pageTo(offset - pageSize)}>上一页</GlassCapsule>
+      <label>第 <select value={pageNumber} aria-label="待审池页码" disabled={busy}
+        className="rounded-lg px-2 py-1 bg-[var(--bg-raised)]" onChange={e => pageTo((Number(e.target.value) - 1) * pageSize)}>
+        {Array.from({ length: pageCount }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+      </select> / {pageCount} 页</label>
+      <GlassCapsule size="sm" disabled={busy || !poolRes?.has_more} onClick={() => pageTo(offset + pageSize)}>下一页</GlassCapsule>
+    </div>
+  );
   const selectChannel = (next: string) => {
+    setOffset(0);
     setChannel(next);
     setPolicyOpen(false);
     setCreatePoolOpen(false);
@@ -888,7 +924,7 @@ export const RadarPage: React.FC = () => {
     }
   };
 
-  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); }, [mode, channel, stateFilter, poolView, currentSwipe?.id, authUser]);
+  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); }, [mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
   useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
   useEffect(() => {
     if (targetOpenId !== null && !poolItems.some(x => x.id === targetOpenId && canEditWaitTarget(x))) setTargetOpenId(null);
@@ -1204,7 +1240,7 @@ export const RadarPage: React.FC = () => {
         if (!added && !skipped) throw new Error('没有识别到番号，请使用 ABC-123 格式');
         pushToast(`已添加 ${added} 条，跳过已入库或已过滤的 ${skipped} 条`, added ? 'accent' : 'info');
         setPost('');
-        selectChannel('manual_mcp');
+        setQuery(''); setPoolSearch(''); selectChannel('manual_mcp');
         setStateFilter('');
         setPoolView('cards');
         setMode('pool');
@@ -1435,6 +1471,7 @@ export const RadarPage: React.FC = () => {
               {canOpenFiles && <button type="button" onClick={() => navigate(`/item/${it.matched_item_id}?tab=files`)} className="ml-auto shrink-0 cursor-pointer text-[var(--ink)] hover:underline">查看文件 ›</button>}
             </div>
           )}
+          {it.source_label && <div className="text-[11px] text-[var(--text-dim)] break-words">{it.source_label}</div>}
           {extraOrigins.length > 0 && <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-dim)]" title={uniqueOrigins.join(' · ')}><span className="max-w-full truncate rounded-full bg-[var(--stroke)] px-2 py-0.5">另见：{extraOrigins.slice(0, 2).join(' · ')}{extraOrigins.length > 2 ? ` +${extraOrigins.length - 2}` : ''}</span></div>}
           {clueNotes.length > 0 && <p className="truncate text-[11px] text-[var(--text-dim)]" title={clueNotes.join(' · ')}>线索：{clueNotes.slice(0, 2).join(' · ')}{clueNotes.length > 2 ? ` +${clueNotes.length - 2}` : ''}</p>}
           {sniffNotice(it.canonical_key)}
@@ -1460,11 +1497,13 @@ export const RadarPage: React.FC = () => {
             {resources.slice(0, 3).map((link, index) => (
               <button type="button" key={index} onClick={() => void copy(link.uri, '已复制资源链接')}
                 className="flex w-full cursor-pointer items-center gap-2 rounded-lg bg-[var(--bg-root)]/50 px-2.5 py-2 text-left hover:bg-[var(--soft)]">
-                <span className="flex-1 truncate">{index + 1}. {link.label || (link.kind?.toLowerCase() === 'ed2k' || /^ed2k:/i.test(link.uri) ? 'ED2K' : '磁力链接')}</span>
+                <span className="flex-1 truncate">{index + 1}. {describeResource(link)}</span>
                 <span className="text-[var(--text-dim)]">{link.size_text}</span>
                 <span className="inline-flex shrink-0 items-center gap-1 text-[var(--ink)]"><ClipboardCopy className="size-3" />复制</span>
               </button>
             ))}
+            {!swipe && <PoolHandoff item={it} links={resources} tools={destinations} busy={busy}
+              onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
 
           {swipe ? <div className="space-y-3">
@@ -1485,13 +1524,14 @@ export const RadarPage: React.FC = () => {
             <div className="border-t border-[var(--stroke)]/60 pt-2">
               <button type="button" aria-expanded={targetOpen} disabled={busy || transport.isDemoMode()} onClick={() => toggleTargetEditor(it)}
                 className="flex w-full cursor-pointer items-center justify-between text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50">
-                <span>等特定版本</span>
+                <span className="py-1 text-xs">{targetSummary ? '修改等待条件' : '等特定版本'}</span>
                 <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
               </button>
               {targetOpen && (
                 <div className="mt-2 space-y-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/55 p-2.5 text-xs">
+                  <p className="leading-relaxed text-[var(--text-dim)]">先加入想看。片库扫描到同一份文件同时符合以下条件，才算等到。这里不会启动下载。</p>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[var(--text-primary)]">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.require_local} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, require_local: e.target.checked }))} className="accent-[var(--accent)]" />只等本地文件</label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.require_local} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, require_local: e.target.checked }))} className="accent-[var(--accent)]" />须有本地副本</label>
                     <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.subtitled} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, subtitled: e.target.checked }))} className="accent-[var(--accent)]" />有中文字幕</label>
                   </div>
                   <div className="flex flex-wrap items-center gap-1" role="group" aria-label="最低画质">
@@ -1500,10 +1540,13 @@ export const RadarPage: React.FC = () => {
                         className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] ${targetDraft.min_resolution === val ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'bg-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)]'}`}>{label}</button>
                     ))}
                   </div>
-                  <p className="text-[10px] leading-4 text-[var(--text-dim)]">选填 · 仅同一版本同时满足，仅影响本账号此条</p>
+                  <p className="leading-relaxed text-[var(--text-dim)]">{targetDraft.require_local
+                    ? '只有网盘挂载或 STRM 时会继续等，直到本地片库有符合条件的文件。'
+                    : '网盘挂载和 STRM 也可以。只想等文件存到家里，请勾选「须有本地副本」。'}</p>
+                  {formatWaitTarget(targetDraft) && <p className="text-[var(--ink)]">等待 · {formatWaitTarget(targetDraft)}</p>}
                   <div className="flex flex-wrap items-center gap-1.5">
                     <PrimaryCta size="sm" disabled={busy || !(targetDraft.require_local || targetDraft.min_resolution > 0 || targetDraft.subtitled) || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, targetDraft)}>
-                      {savingTargetId === it.id ? '提交中…' : isOwned || it.state === 'wanted' ? '只等目标版' : '加入等待'}
+                      {savingTargetId === it.id ? '提交中…' : isOwned || it.state === 'wanted' ? '保存等待条件' : '加入想看并等待'}
                     </PrimaryCta>
                     {Boolean(it.wait_target) && <GlassCapsule size="sm" disabled={busy || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, null)}>恢复普通想看</GlassCapsule>}
                     <GlassCapsule size="sm" disabled={busy} onClick={() => setTargetOpenId(null)}>取消</GlassCapsule>
@@ -1595,7 +1638,23 @@ export const RadarPage: React.FC = () => {
       )}
 
       {mode === 'pool' && (
-        <section className="relative min-w-0 space-y-4">
+        <section ref={poolTop} className="relative min-w-0 space-y-4 scroll-mt-24">
+          <div className="flex flex-wrap gap-3 items-center">
+            <form className="flex min-w-0 flex-1 basis-60 items-center gap-2" onSubmit={e => {
+              e.preventDefault();
+              if (busy) return;
+              setOffset(0); setPoolSearch(query.trim()); setReviewedIds([]); exitBatch();
+            }}>
+              <input type="search" aria-label="搜索订阅池" placeholder="在订阅池搜番号或标题" maxLength={96}
+                className="min-w-0 w-full max-w-lg text-sm bg-[var(--bg-raised)] rounded-xl border border-[var(--stroke)] px-3 py-2"
+                value={query} onChange={e => { setQuery(e.target.value); if (!e.target.value) {
+                  setOffset(0); setPoolSearch(''); setReviewedIds([]); exitBatch();
+                }}}/>
+              <GlassCapsule size="sm" type="submit" disabled={busy}><Search className="size-4"/>查找</GlassCapsule>
+            </form>
+            {isAdmin && !transport.isDemoMode() && <GlassCapsule size="sm"
+              onClick={() => navigate('/admin?tab=plugins&sub=downloads')}>下载工具{destinations.length ? ` · ${destinations.length}` : '设置'}</GlassCapsule>}
+          </div>
           <div className="space-y-1">
             <div data-testid="pool-channels-bar" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] pb-2">
               <div role="group" aria-label="来源" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 py-1">
@@ -1621,7 +1680,7 @@ export const RadarPage: React.FC = () => {
                   </GlassCapsule>
                 )}
               </div>
-              {activeChannelObj && <GlassCapsule size="sm" className="shrink-0" active={policyOpen} aria-expanded={policyOpen}
+              {activeChannelObj && !activeChannelObj.read_only && <GlassCapsule size="sm" className="shrink-0" active={policyOpen} aria-expanded={policyOpen}
                 onClick={() => {
                   setDrawer(null);
                   setCreatePoolOpen(false);
@@ -1631,13 +1690,13 @@ export const RadarPage: React.FC = () => {
               </GlassCapsule>}
             </div>
 
-            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-              <div role="group" aria-label="作品状态" className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 whitespace-nowrap">
+              <div role="group" aria-label="作品状态" className="flex min-w-0 flex-wrap items-center gap-1.5 py-2">
                 {POOL_FILTERS.map(st => (
                   <GlassCapsule key={st.key} size="sm" active={stateFilter === st.key} aria-pressed={stateFilter === st.key}
                     onClick={() => {
                       if (stateFilter === st.key) return;
-                      setStateFilter(st.key);
+                      setOffset(0); setStateFilter(st.key);
                       setReviewedIds([]);
                       exitBatch();
                     }}>
@@ -1673,6 +1732,21 @@ export const RadarPage: React.FC = () => {
             </div>
           </div>
 
+          {poolRes && !poolError && <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-dim)]">
+            <div className="min-w-0 flex flex-wrap gap-3 items-center">
+              <span>{poolSearch && <button className="text-[var(--ink)] mr-2 break-all" onClick={() => {
+                setOffset(0); setQuery(''); setPoolSearch(''); setReviewedIds([]); exitBatch();
+              }}>“{poolSearch}” ×</button>}共 {total.toLocaleString()} 部</span>
+              {!!legacy && legacy.matched + legacy.unconfirmed > 0 && <details className="max-w-lg">
+                <summary className="cursor-pointer">这些历史记录从哪来？</summary>
+                <p className="pt-2 leading-relaxed">全池有 {legacy.matched.toLocaleString()} 条旧记录与 RSS 资源对应，已归到「RSS 订阅」。
+                  {legacy.unconfirmed > 0 && `另有 ${legacy.unconfirmed.toLocaleString()} 条与订阅同批到达，具体来源无法确认，单列在「历史批量」。`}
+                  原来的处理决定和备注保持不变。</p>
+              </details>}
+            </div>
+            {pager}
+          </div>}
+          {tools.isError && <button type="button" className="text-xs text-[var(--ink)]" onClick={() => void tools.refetch()}>暂时读不到接收工具，仍可复制。点此重试。</button>}
           {/* 管理员新建子池表单 */}
           {createPoolOpen && isAdmin ? (
             <form
@@ -1749,7 +1823,7 @@ export const RadarPage: React.FC = () => {
           ) : null}
 
           {/* 当前子池分池策略 + 过滤规则配置（manual_review / auto_push + auto_push_filters） */}
-          {activeChannelObj && policyOpen ? (
+          {activeChannelObj && !activeChannelObj.read_only && policyOpen ? (
             (() => {
               const chObj = activeChannelObj;
               const isAuto = chObj.dispatch_mode === 'auto_push';
@@ -1941,10 +2015,10 @@ export const RadarPage: React.FC = () => {
               action={<GlassCapsule onClick={() => void refetchPool()}>重新加载</GlassCapsule>} />
             : !poolItems.length ? (
               <EmptyGlassState icon={<Layers className="size-6" />}
-                title={channel || stateFilter ? '没有符合筛选条件的作品' : '待审池还是空的'}
+                title={channel || poolSearch || stateFilter ? '没有符合筛选条件的作品' : '待审池还是空的'}
                 desc="可以追更新作、粘贴番号，或用油猴伴侣导入想看片单"
-                action={channel || stateFilter
-                  ? <GlassCapsule onClick={() => { selectChannel(''); setStateFilter(''); }}>清除筛选</GlassCapsule>
+                action={channel || poolSearch || stateFilter
+                  ? <GlassCapsule onClick={() => { selectChannel(''); setStateFilter(''); setQuery(''); setPoolSearch(''); }}>清除筛选</GlassCapsule>
                   : <PrimaryCta size="sm" onClick={() => switchTab('radar')}>前往追更雷达</PrimaryCta>} />
             ) : poolView === 'cards' ? (
               <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] gap-4">
@@ -1954,6 +2028,7 @@ export const RadarPage: React.FC = () => {
               <EmptyGlassState icon={<CheckCircle2 className="size-6" />} title="这组卡片看完了"
                 action={<GlassCapsule onClick={() => changePoolView('cards')}>查看卡片</GlassCapsule>} />
             )}
+          {poolView === 'cards' && !poolError && poolItems.length > 6 && pager}
         </section>
       )}
 

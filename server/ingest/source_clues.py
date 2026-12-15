@@ -147,7 +147,22 @@ def delivery_info(state: str, decision: str) -> dict | None:
     return {"state": state, "message": REPORT[state], "can_retry": state == "failed"}
 
 
-def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: str = "", retry=False):
+def chosen_resource(conn, user_id: int, key: str, meta: dict, *, uri: str = "", prior: str = "") -> tuple[str, str]:
+    """Resolve a selection against the live entry, including its account's sniff results."""
+    digest = prior or hashlib.sha256(uri.encode()).hexdigest()
+    def known_links():
+        yield from (meta.get("links") or [])
+        for row in conn.execute("SELECT uri FROM sniff_scoped WHERE user_id=? AND canonical_key=?", (user_id, key)):
+            yield row["uri"]
+    for candidate in known_links():
+        if (isinstance(candidate, str) and candidate.lower().startswith(("magnet:?", "ed2k://|file|"))
+                and resource_identity(candidate) and hashlib.sha256(candidate.encode()).hexdigest() == digest):
+            return candidate, digest
+    raise ValueError("所选链接已变化，请刷新后重新选择。")
+
+
+def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: str = "", retry=False,
+                 selected_uri: str = ""):
     """Reserve one explicit handoff. A timeout or a restart never silently resends it."""
     with db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -170,9 +185,23 @@ def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: st
         if previous in ("sending", "sent", "unknown"):
             return delivery_info(previous, row["decision"])
         meta = json.loads(row["meta_json"] or "{}")
+        links = list(meta.get("links") or [])
+        prior_choice = meta.get("delivery_link_digest") if retry else ""
+        if selected_uri or prior_choice or action.startswith("download_bridge:"):
+            # A saved choice is addressed by its digest. A replacement result in
+            # the first position must not redirect a retry to a different file.
+            picked, digest = chosen_resource(conn, user_id, row["canonical_key"], meta, uri=selected_uri,
+                                             prior=prior_choice or "")
+            links = [picked]
+            meta["delivery_link_digest"] = digest
+        else:
+            meta.pop("delivery_link_digest", None)
+        if not retry and (links or previous == "failed"):
+            conn.execute("UPDATE subscription_pool_items SET meta_json=? WHERE id=? AND user_id=?",
+                         (json.dumps(meta, ensure_ascii=False), item_id, user_id))
         payload = {"item_id": item_id, "canonical_key": row["canonical_key"], "channel": row["channel"],
                    "ingest_note": row["ingest_note"], "title": str(meta.get("title") or row["canonical_key"]),
-                   "links": list(meta.get("links") or [])}
+                   "links": links}
         attempt = (row["attempts"] or 0) + 1
         conn.execute(
             "INSERT OR REPLACE INTO pool_deliveries(user_id,item_id,action,state,attempts,updated_at) "
