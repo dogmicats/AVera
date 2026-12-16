@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -216,7 +217,8 @@ def delete_actor_live_portrait(assets_dir: Path, actor_id: int) -> bool:
 
 
 def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
-                      *, exclude: set[int] | None = None, solo_only: bool = False) -> list[tuple[int, Path, int]]:
+                      *, exclude: set[int] | None = None, solo_only: bool = False,
+                      cast_sizes: dict[int, int] | None = None) -> list[tuple[int, Path, int]]:
     """Check library metadata and overlapping cloud roots before touching any file."""
     try:
         cloud_keys, cloud_roots = get_cloud_mount_scope(db)
@@ -224,14 +226,15 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
         return []  # Ambiguous cloud configuration must fail closed.
     with db.catalog_db() as conn:
         rows = conn.execute(
-            "SELECT ia.item_id, s.file_path, s.duration_sec, l.library_key, l.root_path "
+            "SELECT ia.item_id, s.file_path, s.duration_sec, l.library_key, l.root_path, "
+            "(SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id) AS cast_size "
             "FROM item_actors ia JOIN catalog_sources s ON s.item_id=ia.item_id "
             "JOIN libraries l ON l.library_key=s.library_key "
             "WHERE ia.actor_id=? AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
             "AND s.provider IN ('local','legacy_amane') AND l.provider IN ('local','legacy_amane') "
             "AND (?=0 OR NOT EXISTS (SELECT 1 FROM item_actors co WHERE co.item_id=ia.item_id "
             "AND co.actor_id!=ia.actor_id)) "
-            "ORDER BY (SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id), "
+            "ORDER BY cast_size, "
             "s.duration_sec DESC, s.id", (actor_id, int(solo_only)),
         ).fetchall()
     if exclude:
@@ -249,7 +252,7 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
             rows = [r for group in grouped[start:] + grouped[:start] for r in group]
     films = []
     seen = set()
-    for iid, raw, duration, key, root in rows:
+    for iid, raw, duration, key, root, size in rows:
         if len(films) >= limit:
             break
         if key in cloud_keys or iid in seen or raw.startswith(("//", "\\\\")):
@@ -268,6 +271,8 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
                 continue
         except (OSError, RuntimeError, ValueError):
             continue
+        if cast_sizes is not None:
+            cast_sizes[iid] = size
         films.append((iid, path, int(duration or 0)))
         seen.add(iid)
     return films
@@ -301,57 +306,172 @@ def _local_duration(path: Path, duration: int) -> int:
     return int(probe_video_meta(path, timeout=1.5).get("duration_sec") or 0)
 
 
-def _crop(face, w: int, h: int) -> str:
+@lru_cache(maxsize=256)
+def _portrait_length(path: Path, size: int, mtime_ns: int) -> int:
+    # Called only after local_actor_films checked library and mount boundaries.
+    # Revalidate the file signature on each visit. Never cache a probe timeout.
+    length = _local_duration(path, 0)
+    if not length:
+        raise ValueError("unknown duration")
+    return length
+
+
+def _sample_length(path: Path, known: int) -> int:
+    if known > 0:
+        return known
+    try:
+        stat = path.stat()
+        return _portrait_length(path, stat.st_size, stat.st_mtime_ns)
+    except (OSError, ValueError):
+        return 0
+
+
+def _portrait_rect(face, w: int, h: int) -> tuple[int, int, int, int]:
     # Multiples of 6x8 preserve 3:4 with even dimensions for chroma subsampling.
     unit = min(w // 6, h // 8, max(1, round(float(face[3]) * 2.9 / 8)))
     cw, ch = 6 * unit, 8 * unit
     eye_y = float(face[5] + face[7]) / 2
     x = max(0, min(w - cw, round(float(face[0] + face[2] / 2) - cw / 2)))
     y = max(0, min(h - ch, round(eye_y - .32 * ch)))
-    return f"crop={cw}:{ch}:{x // 2 * 2}:{y // 2 * 2}"
+    return cw, ch, x // 2 * 2, y // 2 * 2
+
+
+def _crop(face, w: int, h: int) -> str:
+    return "crop=" + ":".join(map(str, _portrait_rect(face, w, h)))
+
+
+def _portrait_detail(bgr, rect, bounds) -> float:
+    """Assess the face in the actual 300x400 crop. Neither subtitles nor a 4K background count."""
+    import cv2
+
+    cw, ch, left, top = rect
+    x, y, width, height = bounds
+    if not cw or not ch or min(width, height) < 1:
+        return 0.
+    if x < left or y < top or x + width > left + cw or y + height > top + ch:
+        return 0.
+    gray = cv2.cvtColor(bgr[top:top + ch, left:left + cw], cv2.COLOR_BGR2GRAY)
+    preview = cv2.resize(gray, (300, 400), interpolation=cv2.INTER_AREA)
+    face = preview[round((y-top)*400/ch):round((y-top+height)*400/ch),
+                   round((x-left)*300/cw):round((x-left+width)*300/cw)]
+    if face.size < 64:
+        return 0.
+    return float(cv2.Laplacian(face, cv2.CV_64F).var())
+
+
+def _group_target(refs, bgr, faces, assets_dir):
+    """Verify each box independently. The most prominent person can be somebody else."""
+    if not refs or not 2 <= len(faces) <= 4:
+        return None
+    scores = []
+    for i, face in enumerate(faces):
+        ok, sim = verify_actor_identity(refs, bgr, [face], assets_dir, min_cos=.36)
+        if (ok and sim < 0) or not -1 <= sim <= 1.00001:
+            return None  # identity model unavailable or invalid observation
+        scores.append((sim, i, ok))
+    scores.sort(reverse=True)
+    best, idx, matched = scores[0]
+    if not matched or best < .36 or best - scores[1][0] < .06:
+        return None
+    cw, ch, left, top = _portrait_rect(faces[idx], bgr.shape[1], bgr.shape[0])
+    for i, other in enumerate(faces):
+        x, y, w, h = other[:4]
+        if (i != idx and x < left + cw and x + w > left and y < top + ch and y + h > top):
+            return None
+    return faces[idx], best
 
 
 def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
     limit_cv2_threads()
     info = info if info is not None else inspect_portrait_bytes(jpg, video_frame=True)
-    if not info["ok"] and info.get("reject_reason") != "face_too_small":
+    if not info["ok"] and info.get("reject_reason") not in ("face_too_small", "too_many_faces"):
         return None
-    if info["face_count"] != 1 or info["max_face_score"] < .70:
+    count = info["face_count"]
+    faces = info["all_faces"]
+    if not count or len(faces) != count or info["max_face_score"] < .70:
+        info["skip"] = "unclear"
         return None
-    import cv2
-
     bgr = info["best_bgr"]
-    sharpness_region = bgr
-    if info["max_face_ratio"] < .022:
-        # Relative area alone penalizes widescreen/4K. _crop uses 2.9 face
-        # heights for a 300x400 result. At 144px the portrait needs no upscale.
-        # Only admit a complete, high-confidence detection; backgrounds and
-        # captions must not make a blurry small face appear sharp.
-        if info["max_face_score"] < .80:
+    h, w = bgr.shape[:2]
+    if count > 1:
+        target = _group_target(ref_features, bgr, faces, assets_dir)
+        if target is None:
+            info["skip"] = "group"
             return None
-        x, y, width, height = (round(float(n)) for n in info["best_face"][:4])
-        if (width < 105 or height < 144 or x < 0 or y < 0
-                or x + width > bgr.shape[1] or y + height > bgr.shape[0]):
+        face, sim = target
+    else:
+        face = info["best_face"]
+    confidence = min(float(face[-1]), info["max_face_score"])
+    area = float(face[2] * face[3]) / (w * h)
+    bounds = tuple(round(float(v)) for v in face[:4])
+    if (confidence < .70 or (area < .022 and
+            (confidence < .80 or bounds[2] < 105 or bounds[3] < 144))):
+        info["skip"] = "unclear"
+        return None
+    detail = _portrait_detail(bgr, _portrait_rect(face, w, h), bounds)
+    if detail < 30:
+        info["skip"] = "unclear"
+        return None
+    if count == 1:
+        match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=.28)
+        if not match or (ref_features and sim < 0):
+            info["skip"] = "identity"
             return None
-        sharpness_region = bgr[y:y + height, x:x + width]
-    gray = cv2.cvtColor(sharpness_region, cv2.COLOR_BGR2GRAY)
-    if cv2.Laplacian(gray, cv2.CV_64F).var() < 30:
-        return None
-    match, sim = verify_actor_identity(ref_features or [], bgr, info["all_faces"], assets_dir, min_cos=.28)
-    if not match or (ref_features and sim < 0):
-        return None
-    score = info["max_face_score"] * min(info["max_face_ratio"], .25) * (1 + max(0., sim))
-    return score, _crop(info["best_face"], bgr.shape[1], bgr.shape[0])
+    score = confidence * min(area, .25) * (1 + max(0., sim))
+    return score, _crop(face, w, h)
+
+
+def _portrait_order(ids: list[int], cast_sizes: dict[int, int]) -> list[tuple[int, int]]:
+    """One look at every work first. Then favor less crowded credits, never extra reads."""
+    costs = [max(1, min(12, cast_sizes.get(iid, 1))) for iid in ids]
+    visits = [0] * len(ids)
+    order = []
+    for _ in range(min(24, 12 * len(ids))):
+        i = min((k for k in range(len(ids)) if visits[k] < 12), key=lambda k: visits[k] * costs[k])
+        order.append((visits[i], i))
+        visits[i] += 1
+    return order
+
+
+def _clip_matches(path: Path, refs, assets_dir: Path) -> bool:
+    """A safe first frame does not guarantee the other face stays outside the crop."""
+    from PIL import Image
+    from server.media.portrait_verify import _detect
+    import cv2
+    import numpy as np
+
+    matches = 0
+    try:
+        with Image.open(path, formats=["WEBP"]) as src:
+            for frame in sorted({src.n_frames // 3, 2 * src.n_frames // 3, src.n_frames - 1}):
+                src.seek(frame)
+                bgr = cv2.cvtColor(np.asarray(src.convert("RGB")), cv2.COLOR_RGB2BGR)
+                faces = _detect(bgr)
+                if not faces:
+                    continue  # a blink or a profile
+                if len(faces) != 1:
+                    return False
+                ok, sim = verify_actor_identity(refs, bgr, faces, assets_dir, min_cos=.28)
+                if ok and sim >= .28:
+                    matches += 1
+                elif not .12 <= sim <= 1.00001:
+                    return False  # different person, or no reliable identity model
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError, cv2.error):
+        return False
+    return matches >= 2
 
 
 def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  ref_features: list[Any] | None = None, seed_offset: int = 0,
                                  max_films: int = 12, exclude: set[int] | None = None,
                                  sampled=None, stop: threading.Event | None = None,
-                                 expected: int | None = None, yielding=None) -> dict[str, Any]:
+                                 expected: int | None = None, yielding=None,
+                                 sample_window: dict | None = None, checkpoint=None) -> dict[str, Any]:
+    cast_sizes: dict[int, int] = {}
+    options = {"cast_sizes": cast_sizes} if ref_features else {}
     films = (local_actor_films(db, actor_id, max_films, 0, exclude=exclude,
-                               solo_only=not ref_features) if exclude is not None
-             else local_actor_films(db, actor_id, max_films, seed_offset))
+                               solo_only=not ref_features, **options) if exclude is not None
+             else local_actor_films(db, actor_id, max_films, seed_offset, **options))
     if not films and exclude:
         return {"ok": False, "reason": "exhausted"}
     if not films and sampled is not None and not ref_features:
@@ -363,13 +483,22 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     deadline = time.monotonic() + 14
     # Open the next title only when we actually need a frame. In particular, never
     # spend the whole deadline probing unknown durations before looking at film one.
-    todo = deque(films)
+    # Keep the 24-shot budget across short queue slices. A slow source can use
+    # the next idle turn without marking all its remaining moments as visited.
+    ids = [iid for iid, _, _ in films]
+    order = _portrait_order(ids, cast_sizes)
+    resumed = sample_window and sample_window["ids"] == ids
+    start = sample_window["offset"] if resumed else 0
+    turns = sample_window["turns"] if sample_window else 0
+    encoded = sample_window.get("encoded", 0) if sample_window else 0
+    slot = start
     moments: dict[int, list[float]] = {}
     candidates = []
+    skips = Counter()
     attempted = decoded = busy = 0
     visited: set[int] = set()
     limit_cv2_threads()
-    while todo and attempted < 24 and len(candidates) < 3 and busy < 2:
+    while slot < len(order) and len(candidates) + encoded < 3 and busy < 2:
         if yielding is not None and yielding():
             return {"ok": False, "busy": True, "reason": "busy"}
         if stop is not None and stop.is_set():
@@ -377,17 +506,23 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         remaining = deadline - time.monotonic()
         if remaining < .2:
             break
-        iid, path, length = todo.popleft()
+        if checkpoint is not None and not candidates and not busy:
+            # Keep the first unencoded candidate eligible if the queue is
+            # paused between finding a face and validating the whole clip.
+            checkpoint({"ids": ids, "offset": slot, "turns": turns, "encoded": encoded})
+        nth, index = order[slot]
+        iid, path, length = films[index]
         if iid not in moments:
             if length <= 0 and remaining < 1.7:
-                continue
-            moments[iid] = _timestamps(_local_duration(path, length), seed_offset)
+                break
+            moments[iid] = _timestamps(_sample_length(path, length), seed_offset)
             remaining = deadline - time.monotonic()
             if remaining < .2:
                 break
-        ts = moments[iid].pop(0)
-        if moments[iid]:
-            todo.append((iid, path, length))
+        slot += 1
+        if nth >= len(moments[iid]):
+            continue
+        ts = moments[iid][nth]
         attempted += 1
         try:
             jpg = run_ffmpeg_guarded(
@@ -423,15 +558,28 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         if result:
             score, crop = result
             candidates.append((score, iid, path, ts, crop))
+        else:
+            key = "absent" if info.get("reject_reason") == "no_face" else info.get("skip", "unclear")
+            skips[key] += 1
+    def next_window():
+        if (sampled is None or slot >= len(order) or slot <= start or not decoded
+                or turns >= 2 or encoded >= 3):
+            return None
+        return {"ok": False, "reason": "more_samples", "skips": dict(skips),
+                "window": {"ids": ids, "offset": slot, "turns": turns + 1, "encoded": encoded}}
+
     if not candidates:
         if busy:
             return {"ok": False, "busy": True, "reason": "busy", "error": "正在处理其他视频，请稍后重试。"}
-        if not attempted and sampled is not None:
+        if more := next_window():
+            return more
+        if not attempted and slot < len(order) and sampled is not None:
             return {"ok": False, "busy": True, "reason": "busy"}
         if not decoded:
             return {"ok": False, "reason": "no_frames", "error": "未能读取本地画面。请确认影片能正常播放，再试一次。"}
         return {"ok": False, "reason": "no_match", "sampled_films": len(visited), "sampled_frames": decoded,
-                "error": f"这次查看了 {len(visited)} 部作品的 {decoded} 个画面，暂时没选到合适的肖像。可以换一批画面重试，或从播放器手选。"}
+                "skips": dict(skips),
+                "error": f"这次抽看了 {len(visited)} 部作品的 {decoded} 个画面，暂时没选到合适的肖像。可以换一批画面重试，或从播放器手选。"}
 
     # Rotating the probe order alone would always select the same highest score.
     candidates.sort(key=lambda c: c[0], reverse=True)
@@ -463,11 +611,16 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                     check=True,
                 )
                 size = tmp.stat().st_size
-                if 4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp):
+                if (4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp)
+                        and (not ref_features or _clip_matches(tmp, ref_features, assets_dir))):
                     break
             else:
-                return {"ok": False, "reason": "no_motion",
-                        "error": "这次没选到能动起来的片段，原图已保留。可以换一批画面再试。"}
+                encoded += len(candidates)
+                skips["unstable"] += len(candidates)
+                if more := next_window():
+                    return more
+                return {"ok": False, "reason": "no_motion", "skips": dict(skips),
+                        "error": "这次没选到能稳定看清本人的片段，原图已保留。可以换一批画面再试。"}
             with _cache_lock:
                 if yielding is not None and yielding():
                     return {"ok": False, "busy": True, "reason": "busy"}

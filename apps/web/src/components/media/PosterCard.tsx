@@ -7,7 +7,8 @@ import { ensureItemLiveCover } from '@/api/client';
 import { observePosterCardFocus } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
-import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
+import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
+import { DEFAULT_CARD_TITLE_FIELDS, formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { QuickActions } from './QuickActions';
 import type { MediaItem } from '@/types/amane';
 
@@ -45,8 +46,11 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   onQuickFav,
 }) => {
   const navigate = useNavigate();
-  const { setHoverContext, prefs, cardTitleFields, authUser } = useApp();
+  const app = useApp();
+  const { setHoverContext, prefs, cardTitleFields, authUser } = app;
   const onlyInfo = item.source_count === 0;
+  const privacyMasked = app.bossMode;
+  const coverHint = privacyMasked ? null : normalizeCoverHint(item.cover_hint);
 
   const accountScope = getArtworkAccountScope(authUser);
   const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
@@ -79,7 +83,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 
   const staticSources = variant === 'landscape' ? [item.fanart, item.poster] : [item.poster, item.fanart];
   const artworkSig = `${scopeKey}|${staticSources[0] || ''}|${staticSources[1] || ''}`;
-  const hasArtwork = Boolean(liveActive || ((staticSources[0]?.trim() || staticSources[1]?.trim()) && exhaustedSig !== artworkSig));
+  const hasStaticArt = Boolean((staticSources[0]?.trim() || staticSources[1]?.trim()) && exhaustedSig !== artworkSig);
+  const hasArtwork = Boolean(liveActive || hasStaticArt);
 
   useEffect(() => {
     if (serverLiveUrl) rememberLiveCover(cacheKey, serverLiveUrl);
@@ -167,11 +172,34 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 
   const aspectClass =
     variant === 'landscape' ? 'aspect-video' : variant === 'compact' ? 'aspect-[3/4]' : 'aspect-[116/164]';
+  // A missing poster already prints its identifying facts. Only suppress exact
+  // duplicates in the default template, leaving custom captions and real art alone.
+  const fullTitle = formatDisplayTitle(item, cardTitleFields);
+  const dedupCover = coverHint && !hasStaticArt &&
+    cardTitleFields.length === DEFAULT_CARD_TITLE_FIELDS.length &&
+    cardTitleFields.every((field, i) => field === DEFAULT_CARD_TITLE_FIELDS[i]) ? coverHint : null;
+  const displayed = dedupCover
+    ? [dedupCover.title, dedupCover.group, ...(dedupCover.creator || '').split('、')]
+    : [];
+  const inCover = (value?: string) => !!value && displayed.includes(value.trim());
+  const title = (item.title || item.original_title || '').trim();
+  const belowTitle = !dedupCover ? fullTitle : inCover(title) || title === item.number ? '' : title;
+  const rawYear = (item.release_date || item.release || '').slice(0, 4);
+  const belowYear = dedupCover?.detail?.split(' · ').some(value => value.slice(0, 4) === rawYear) ? '' : rawYear;
+  const names = item.actors?.length ? item.actors : item.studio ? [item.studio] : [];
+  const extraNames = dedupCover ? names.filter(name => !inCover(name)) : names;
+  const belowSub = extraNames.slice(0, 2).join(' · ') || (dedupCover ? '' :
+    hasArtwork && item.local_hint ? [
+      item.local_hint.filename,
+      item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
+      item.local_hint.folder,
+    ].filter(Boolean).join(' · ') : '—');
 
   return (
     <div
       ref={cardRef}
       data-item-id={item.id}
+      title={dedupCover ? fullTitle : undefined} aria-label={dedupCover ? fullTitle : undefined}
       className="group relative flex flex-col cursor-pointer select-none"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -191,7 +219,9 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           liveSrc={liveActive ? liveUrl : ''}
           loading="lazy"
           imgClassName={`transition-transform duration-500 group-hover:scale-[1.03] ${variant === 'landscape' ? 'object-[50%_18%]' : 'object-top'}`}
-          fallback={item.local_hint ? (
+          fallback={coverHint ? (
+            <LibraryCoverHint hint={coverHint} layout={variant} />
+          ) : !privacyMasked && item.local_hint ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-xs text-[var(--text-dim)]">
               <span className="max-w-full truncate text-[var(--text-faint)]">{item.local_hint.folder}</span>
               <span className="line-clamp-2 break-all font-semibold text-[var(--text-primary)]">{item.local_hint.filename}</span>
@@ -244,7 +274,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         {/* 左下角番号 + 右下角评分 */}
         <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2 z-10">
           <span className="text-[11px] font-bold tracking-wide text-white pill-shadow-text truncate tabular-nums">
-            {item.number}
+            {inCover(item.number) ? '' : item.number}
           </span>
           {(item.my_rating || 0) > 0 ? (
             <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--gold)] pill-shadow-text tabular-nums">
@@ -273,28 +303,20 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       </div>
 
       {/* 标题与副信息（统一由 /api/v1/user/preferences card_title_fields 模板实时渲染） */}
-      <div className="mt-2 px-0.5 space-y-0.5">
-        <div
-          title={formatDisplayTitle(item, cardTitleFields)}
-          className="text-[13px] font-medium text-[var(--text-primary)] line-clamp-2 leading-snug group-hover:text-[var(--ink)] transition-colors"
-        >
-          {formatDisplayTitle(item, cardTitleFields)}
-        </div>
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
-          <span className="truncate">
-            {(item.actors && item.actors.length > 0 ? item.actors.slice(0, 2).join(' · ') : item.studio) ||
-              (hasArtwork && item.local_hint ? [
-                item.local_hint.filename,
-                item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
-                item.local_hint.folder,
-              ].filter(Boolean).join(' · ') : '—')}
-          </span>
-          {(item.release_date || item.release) ? (
-            <span className="shrink-0 tabular-nums text-[var(--text-faint)]">
-              {(item.release_date || item.release || '').slice(0, 4)}
-            </span>
-          ) : null}
-        </div>
+      <div className={(belowTitle || belowSub || belowYear || (showReason && item.reason_text)) ? 'mt-2 px-0.5 space-y-0.5' : 'px-0.5'}>
+        {belowTitle ? (
+          <div title={fullTitle} className='text-[13px] font-medium text-[var(--text-primary)] line-clamp-2 leading-snug group-hover:text-[var(--ink)] transition-colors'>
+            {belowTitle}
+          </div>
+        ) : null}
+        {(belowSub || belowYear) ? (
+          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+            <span className="truncate">{belowSub}</span>
+            {belowYear ? (
+              <span className="shrink-0 tabular-nums text-[var(--text-faint)]">{belowYear}</span>
+            ) : null}
+          </div>
+        ) : null}
         {showReason && item.reason_text ? (
           <div className="mt-1 pl-2 border-l-2 border-[var(--gold)] text-[11px] text-[var(--gold)]/95 line-clamp-2 leading-snug">
             {item.reason_text}

@@ -13,10 +13,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { useExperienceCapabilities } from '@/api/firstRun';
+import { TransportError } from '@/adapters/transport';
 import {
   controlPortraitTask,
   getWarmupStatus,
   setWarmupLanePaused,
+  startPortraitTask,
   type ChapterWarmMode,
   type PortraitTaskAction,
   type PortraitTaskState,
@@ -33,6 +35,7 @@ export interface WarmupPanelProps {
 }
 
 type BadgeTone = 'active' | 'paused' | 'done' | 'warn' | 'error' | 'muted';
+type PendingActorAction = PortraitTaskAction | 'retry';
 
 const LANE_ORDER: readonly WarmupLaneKey[] = ['covers', 'portraits', 'photos', 'creators', 'vision'];
 const DEFAULT_HISTORY_LIMIT = 5;
@@ -40,7 +43,7 @@ const ACTIVE_POLL_INTERVAL_MS = 5000;
 
 const LANE_META: Record<WarmupLaneKey, { title: string; desc: string }> = {
   covers: { title: '动态封面', desc: '提前生成影片的动态预览' },
-  portraits: { title: '演员动态肖像', desc: '从本地作品中挑选清晰的单人镜头' },
+  portraits: { title: '演员动态肖像', desc: '从本地作品中挑选清晰的本人画面' },
   photos: { title: '演员写真', desc: '提前加载演员详情页的写真' },
   creators: { title: '创作者图片', desc: '为站外创作者补齐头像和代表作品预览' },
   vision: { title: '剧照找图', desc: '按剧照里的画面寻找相似作品' },
@@ -68,6 +71,10 @@ const PORTRAIT_STATE_META: Record<PortraitTaskState, { label: string; tone: Badg
 const ACTIVE_STATES = new Set<PortraitTaskState>(['running', 'pending', 'paused']);
 const HISTORY_STATES = new Set<PortraitTaskState>(['ready', 'stopped', 'changed', 'miss', 'error', 'full']);
 
+function validActorId(id?: number): number | null {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 function omitKey<K extends string | number, V>(record: Partial<Record<K, V>>, key: K): Partial<Record<K, V>> {
   if (!(key in record)) return record;
   const next = { ...record };
@@ -77,7 +84,11 @@ function omitKey<K extends string | number, V>(record: Partial<Record<K, V>>, ke
 
 function toFriendlyError(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : '';
-  if (/401|403|forbidden|unauthorized|权限/i.test(message)) return '需要管理员权限，请确认当前账号。';
+  const status = error instanceof TransportError ? error.status : 0;
+  if (status === 401 || /401|unauthorized|未登录|登录.*过期/i.test(message)) {
+    return '登录已过期，请刷新页面重新登录。';
+  }
+  if (status === 403 || /403|forbidden|权限/i.test(message)) return '当前账号没有操作权限，请确认登录账号。';
   if (/network|fetch|timeout|502|503|504|超时|网络/i.test(message)) return '连接中断，进度可能有变。请刷新查看。';
   return fallback;
 }
@@ -248,7 +259,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
   const [loadError, setLoadError] = useState('');
   const [pendingLanes, setPendingLanes] = useState<Partial<Record<WarmupLaneKey, boolean>>>({});
   const [laneErrors, setLaneErrors] = useState<Partial<Record<WarmupLaneKey, string>>>({});
-  const [pendingActors, setPendingActors] = useState<Partial<Record<number, PortraitTaskAction>>>({});
+  const [pendingActors, setPendingActors] = useState<Partial<Record<number, PendingActorAction>>>({});
   const [jobErrors, setJobErrors] = useState<Partial<Record<number, string>>>({});
   const [showAllHistory, setShowAllHistory] = useState(false);
   // Reads may arrive after a write. Only the latest read with no intervening
@@ -272,7 +283,29 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
       setStatus(next);
       setLoadError('');
       setLaneErrors({});
-      setJobErrors({});
+      if (!silent) {
+        setJobErrors({});
+      } else {
+        setJobErrors(prev => {
+          const keys = Object.keys(prev);
+          if (!keys.length) return prev;
+          const missIds = new Set(
+            next.jobs
+              .filter(j => j.state === 'miss')
+              .map(j => validActorId(j.actor_id))
+              .filter((id): id is number => id !== null),
+          );
+          let changed = false;
+          const kept: Partial<Record<number, string>> = {};
+          for (const rawKey of keys) {
+            const id = Number(rawKey);
+            const msg = prev[id];
+            if (missIds.has(id) && msg) kept[id] = msg;
+            else changed = true;
+          }
+          return changed ? kept : prev;
+        });
+      }
     } catch (err) {
       if (seq === generation.current) setLoadError(toFriendlyError(err, '暂时读不到最新进度，请重试。'));
     } finally {
@@ -383,6 +416,57 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
     }
   }
 
+  async function handleRetryJob(job: WarmupPortraitJob) {
+    const id = validActorId(job.actor_id);
+    if (id === null || job.state !== 'miss' || !begin(id)) return;
+    setPendingActors(prev => ({ ...prev, [id]: 'retry' }));
+    setJobErrors(prev => omitKey(prev, id));
+    try {
+      const task = await startPortraitTask(id, false);
+      if (!mounted.current) return;
+      if (!task || !PORTRAIT_STATE_META[task.state] || (task.actor_id != null && task.actor_id !== id)) {
+        throw new Error();
+      }
+      if (task.state === 'full') {
+        setJobErrors(prev => ({ ...prev, [id]: '当前任务队列已满，未能加入执行，请稍后再试。' }));
+        return;
+      }
+      if (task.state === 'error') {
+        setJobErrors(prev => ({ ...prev, [id]: '未能重新开始查找，请稍后重试。' }));
+        return;
+      }
+      if (!task.ok || task.state === 'idle') {
+        throw new Error();
+      }
+      const actorName = job.name?.trim() || `演员 #${id}`;
+      const nextJob: WarmupPortraitJob = {
+        name: job.name,
+        actor_id: id,
+        state: task.state,
+        message: task.message ?? '',
+        auto: typeof task.auto === 'boolean' ? task.auto : false,
+        ...(typeof task.updated === 'number' ? { updated: task.updated } : {}),
+        ...(typeof task.checked === 'number' ? { checked: task.checked } : {}),
+        ...(typeof task.frames === 'number' ? { frames: task.frames } : {}),
+      };
+      setStatus(prev => prev && ({
+        ...prev,
+        jobs: [nextJob, ...prev.jobs.filter(j => j.actor_id !== id)],
+      }));
+      pushToast(`${actorName} · ${PORTRAIT_STATE_META[task.state].label}`, 'accent');
+    } catch (err) {
+      if (mounted.current) {
+        const message = err instanceof TransportError && err.status === 404
+          ? '演员资料已经变动，请刷新列表。'
+          : toFriendlyError(err, '未能重新加入队列，请稍后重试。');
+        setJobErrors(prev => ({ ...prev, [id]: message }));
+      }
+    } finally {
+      if (mounted.current) setPendingActors(prev => omitKey(prev, id));
+      end(id);
+    }
+  }
+
   const { activeJobs, historyJobs, portraitAutoRunning } = useMemo(() => {
     const active: WarmupPortraitJob[] = [];
     const history: WarmupPortraitJob[] = [];
@@ -437,7 +521,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
   };
 
   const renderJobRow = (job: WarmupPortraitJob, index: number, interactive: boolean) => {
-    const actorId = typeof job.actor_id === 'number' && job.actor_id > 0 ? job.actor_id : null;
+    const actorId = validActorId(job.actor_id);
     const actorName = job.name?.trim() || (actorId ? `演员 #${actorId}` : '未命名演员');
     const stateMeta = PORTRAIT_STATE_META[job.state] ?? PORTRAIT_STATE_META.idle;
     const busyAction = actorId !== null ? pendingActors[actorId] : undefined;
@@ -502,6 +586,12 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                   {busyAction === 'stop' ? '停止中…' : '停止'}
                 </GlassCapsule>
               </>
+            ) : null}
+            {!interactive && isAdmin && actorId !== null && job.state === 'miss' ? (
+              <GlassCapsule size="sm" disabled={busy} onClick={() => void handleRetryJob(job)}>
+                <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'retry' ? 'animate-spin' : ''}`} />
+                {busyAction === 'retry' ? '排队中…' : '再找一批'}
+              </GlassCapsule>
             ) : null}
             {actorId !== null ? (
               <GlassCapsule size="sm" onClick={() => navigate(`/actors/${actorId}`)}>

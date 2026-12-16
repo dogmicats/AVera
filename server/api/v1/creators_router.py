@@ -258,6 +258,7 @@ def build_creators_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.creators.list_unassigned_items(
+            show_folder=principal.role == "admin",
             content_type=content_type,
             q=q,
             limit=limit,
@@ -306,7 +307,7 @@ def build_creators_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.creators.get_creator_detail(
-                creator_id, owned_only=owned_only,
+                creator_id, owned_only=owned_only, show_folder=principal.role == "admin",
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
             )

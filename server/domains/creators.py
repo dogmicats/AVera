@@ -27,7 +27,8 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
 from server.domains.creator_visuals import is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
-from server.media.metadata_common import ascii_tag_matches
+from server.domains.library_art import cached_stills, cover_hint, creator_facts
+from server.media.metadata_common import ascii_tag_matches, is_address_token
 
 VALID_CREATOR_KINDS = ("jav_actor", "western_star", "western_performer", "comic_creator", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
 
@@ -251,9 +252,9 @@ def parse_sidecar_social_meta(video_path: Path) -> dict[str, Any]:
 def _alias_matches_text(alias: str, text_hay: str) -> bool:
     """Case-insensitive boundary-safe match so `XYHH` hits `[91]推特XYHH酒店.mp4` & `XYHH合集/01.mp4` without false positives."""
     a = (alias or "").strip()
-    if not a or len(a) < 2:
+    if len(a) < 2 or is_address_token(a):
         return False
-    low_hay = (text_hay or "").lower()
+    low_hay = strip_ad_domains(text_hay or "").lower()
     low_a = a.lower()
     if low_a.startswith("@"):
         bare = low_a[1:]
@@ -358,6 +359,7 @@ class CreatorMatchIndex:
         return self.rows[min(matches)] if matches else None
 
     def match(self, hay: str, only_non_jav: bool, *, unique: bool = False) -> list[str]:
+        hay = strip_ad_domains(hay)
         text = to_simplified_zh(hay).casefold() if unique else hay.lower()
         candidates = set()
         for size, aliases in self._by_length.items():
@@ -381,7 +383,7 @@ class CreatorMatchIndex:
                     self._canonical.get(_identity(v)) or self._terms.get(_identity(v))) == {aid}]
             else:
                 available = self._aliases[aid]
-            if name and any(_alias_matches_text(a, text) for a in available):
+            if name and not is_address_token(name) and any(_alias_matches_text(a, text) for a in available):
                 matches.append(name)
         return list(dict.fromkeys(matches))
 
@@ -396,7 +398,7 @@ def _seed_terms(seed: dict[str, Any]) -> list[str]:
 
 
 def match_cn_seeds(text: str, blocked: set[str]) -> list[dict[str, Any]]:
-    hay = to_simplified_zh(text).casefold()
+    hay = to_simplified_zh(strip_ad_domains(text)).casefold()
     matches = []
     for seed in load_cn_creators_seed():
         terms = _seed_terms(seed)
@@ -469,7 +471,7 @@ def match_creators_for_path(
             parts.append(p.parent.parent.name)
     if title:
         parts.append(title)
-    hay = " / ".join(x for x in parts if x)
+    hay = " / ".join(strip_ad_domains(x) for x in parts if x)
     if not hay.strip():
         return []
 
@@ -495,7 +497,7 @@ def match_creators_for_path(
     matched: list[str] = []
     for r in rows:
         cname = str(r["canonical_name"] or "").strip()
-        if not cname:
+        if is_address_token(cname):
             continue
         cands = [cname]
         sh = str(r["social_handle"] or "").strip()
@@ -627,7 +629,7 @@ class CreatorHubService:
             actor_items: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for row in cconn.execute(
                 "SELECT ia.actor_id, ci.id AS item_id, ci.content_type, "
-                "ci.runtime_sec, ci.poster_path, ci.fanart_path "
+                "ci.runtime_sec, ci.poster_path, ci.fanart_path, ci.title, ci.release_date, ci.tags_json "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
                 f"WHERE {visible} ORDER BY ci.updated_at DESC", params,
             ):
@@ -673,6 +675,11 @@ class CreatorHubService:
             aid = int(a["id"])
             ckind = str(a.get("creator_kind") or "jav_actor")
             items = actor_items.get(aid, [])
+            if (not items and a.get("profile_source") == "local_parser"
+                    and not _parse_aliases_json(a.get("locked_fields_json"))
+                    and not _parse_bio_text(a.get("bio_json")) and not a.get("avatar_path")
+                    and is_address_token(a.get("canonical_name")) and not q_low):
+                continue
             if (owned_only or ct_filter or allowed_library_keys is not None) and not items:
                 continue
             cname = str(a.get("canonical_name") or "")
@@ -744,6 +751,9 @@ class CreatorHubService:
 
         total = len(out)
         page = out[offset : offset + limit]
+        for card in page:
+            if card["creator_kind"] in CATALOG_KINDS and not card["bio"] and card["item_count"]:
+                card["_library_facts"] = creator_facts(actor_items[card["id"]], card["item_count"])
         if kind_filter in ("cn_selfie", "creators"):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
@@ -754,6 +764,46 @@ class CreatorHubService:
                 card.pop("_works", None)
         return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit, "kind_counts": kind_counts}
 
+    def _work_art(self, works, allowed_library_keys, *, show_folder=False):
+        """Fill visible work cards from the same catalog scope, without reading source files."""
+        from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+        from server.domains.library_art import label
+
+        bare = {work["id"]: work for work in works if not (work.get("poster") or work.get("fanart"))}
+        if not bare:
+            return
+        scope, params = _library_scope(allowed_library_keys)
+        mounted, roots = get_cloud_mount_scope(self.db)
+        sources = defaultdict(list)
+        with self.db.catalog_db() as conn:
+            for row in conn.execute(
+                "SELECT item_id, file_size, library_key, provider, is_strm, file_path, rel_path "
+                "FROM catalog_sources WHERE item_id IN (SELECT value FROM json_each(?)) "
+                f"AND ({scope})", (json.dumps(list(bare)), *params),
+            ):
+                sources[row["item_id"]].append(row)
+        stills = cached_stills(self.db, list(bare))
+        for iid, work in bare.items():
+            if iid in stills:
+                work["poster"] = self._pub_url(stills[iid])
+            files = sources[iid]
+            cloud = bool(files) and all(
+                not f["is_strm"] and f["provider"] in ("local", "legacy_amane")
+                and (f["library_key"] in mounted or is_path_on_cloud_mount(f["file_path"], roots))
+                for f in files
+            )
+            source = files[0] if len(files) == 1 else None
+            size = int(source["file_size"] or 0) if source is not None else 0
+            hint = cover_hint(work, cloud=cloud, size=size)
+            if not hint:
+                continue
+            if show_folder and cloud and source is not None and not hint["group"]:
+                parts = str(source["rel_path"] or "").replace(chr(92), "/").split("/")
+                parent = label(parts[-2], 32) if len(parts) > 1 else ""
+                if parent not in {".", "..", hint["title"], hint["creator"]}:
+                    hint["group"] = parent
+            work["cover_hint"] = hint
+
     def get_creator_detail(
         self,
         creator_id: int,
@@ -761,6 +811,7 @@ class CreatorHubService:
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
         owned_only: bool = False,
+        show_folder: bool = False,
     ) -> dict[str, Any]:
         visible, params = _visible_work(allowed_library_keys, owned_only)
         works_sql = ("SELECT ia.item_id FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
@@ -776,7 +827,8 @@ class CreatorHubService:
                 dict(r)
                 for r in cconn.execute(
                     "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.content_type, ci.runtime_sec, "
-                    "ci.release_date, ci.studio, ci.poster_path, ci.fanart_path, ci.updated_at FROM catalog_items ci "
+                    "ci.release_date, ci.studio, ci.tags_json, ci.poster_path, ci.fanart_path, ci.updated_at "
+                    "FROM catalog_items ci "
                     f"WHERE ci.id IN ({works_sql}) "
                     "ORDER BY ci.release_date DESC, ci.updated_at DESC, ci.id DESC LIMIT 120",
                     work_params,
@@ -785,12 +837,20 @@ class CreatorHubService:
             if (owned_only or allowed_library_keys is not None) and not items:
                 raise FileNotFoundError(f"创作者不存在：#{creator_id}")
             total = cconn.execute(f"SELECT COUNT(*) FROM ({works_sql})", work_params).fetchone()[0]
+            fact_items = items
+            if (row["creator_kind"] in CATALOG_KINDS and total > len(items)
+                    and not _parse_bio_text(row["bio_json"])):
+                fact_items = [dict(r) for r in cconn.execute(
+                    f"SELECT id, title, release_date, tags_json FROM catalog_items WHERE id IN ({works_sql})",
+                    work_params,
+                )]
             open_dups = cconn.execute(
                 f"WITH works AS ({works_sql}) "
                 "SELECT COUNT(*) FROM duplicate_candidates WHERE status='open' "
                 "AND (item_a_id IN works OR item_b_id IN works)" + dup_scope, (*work_params, *dup_params),
             ).fetchone()[0]
 
+        local = row["creator_kind"] in CATALOG_KINDS
         works = []
         for it in items:
             iid = int(it["id"])
@@ -799,6 +859,8 @@ class CreatorHubService:
                 if sign_fn
                 else self._pub_url(str(it.get("poster_path") or it.get("fanart_path") or ""))
             )
+            if local and not (it["poster_path"] or it["fanart_path"]):
+                poster = ""
             works.append({
                 "id": iid,
                 "canonical_key": str(it["canonical_key"]),
@@ -835,6 +897,9 @@ class CreatorHubService:
         }
         card = result["creator"]
         if card["creator_kind"] in CATALOG_KINDS:
+            if not card["bio"] and total:
+                card["_library_facts"] = creator_facts(fact_items, total)
+            self._work_art(works, allowed_library_keys, show_folder=show_folder)
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
             with self.db.catalog_db() as conn:
@@ -1234,6 +1299,7 @@ class CreatorHubService:
         offset: int = 0,
         allowed_library_keys: set[str] | None = None,
         sign_fn: Any | None = None,
+        show_folder: bool = False,
     ) -> dict[str, Any]:
         """List standalone / unrecognized videos with NO creator linked yet, scoped by RBAC."""
         lim = max(1, min(200, int(limit or 80)))
@@ -1278,11 +1344,14 @@ class CreatorHubService:
                 "number": it["number"] or it["canonical_key"],
                 "title": it["title"] or it["number"] or it["canonical_key"],
                 "release": it["release_date"] or "",
+                "content_type": ct_low,
                 "studio": it["studio"] or "",
                 "runtime_sec": int(it["runtime_sec"] or 0),
                 "poster": urls.get("thumb_md", "") if urls else "",
                 "fanart": urls.get("thumb_md", "") if urls else "",
             })
+        if ct_low in {"cn", "cn_selfie", "cn_studio"}:
+            self._work_art(out, allowed_library_keys, show_folder=show_folder)
         return {"ok": True, "items": out, "total": total, "limit": lim, "offset": off}
 
     def claim_item_to_creator(self, creator_id: int, item_id: int) -> dict[str, Any]:
@@ -1454,11 +1523,6 @@ class CreatorHubService:
             "剧情", "探花", "合集", "自拍", "国产", "欧美", "里番", "小视频", "未分类", "杂项",
             "其他", "视频", "收藏", "归档", "v", "video", "videos", "clips", "new", "old", "tmp",
         }
-        tld_ban = {
-            "com", "net", "org", "cc", "tv", "xyz", "vip", "top", "club", "site", "cn", "io",
-            "me", "co", "info", "app", "gg", "hd", "uhd", "4k", "2k", "ai", "mp4", "mkv", "mov",
-        }
-
         with self.db.catalog_db() as cconn:
             known_names: set[str] = set()
             for r in cconn.execute("SELECT canonical_name, aliases_json, social_handle FROM actors").fetchall():
@@ -1505,7 +1569,7 @@ class CreatorHubService:
             norm = simp.casefold()
             if not norm or not any(ch.isalpha() for ch in norm):
                 return None
-            if norm in _CLUSTER_STOPWORDS or norm in tld_ban or norm in generic_folders or norm in known_names:
+            if norm in _CLUSTER_STOPWORDS or is_address_token(norm) or norm in {"hd", "uhd", "4k", "2k", "ai"} or norm in generic_folders or norm in known_names:
                 return None
             if _PURE_DATE_OR_CODE_RE.match(norm):
                 return None

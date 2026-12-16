@@ -26,6 +26,7 @@ from server.media.fingerprint import compute_rel_path
 from server.media.cloud_guard import get_cloud_mount_scope
 from server.ingest.inventory import source_condition
 from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
+from server.domains.library_art import cached_stills, cover_hint
 from server.providers.base import compute_marks
 
 _SQLITE_IN_BATCH = 500
@@ -301,7 +302,7 @@ class UnifiedQueryBuilder:
             owned, _ = source_condition(None)
             via_virtual = allowed is not None and any(key in allowed for key, _ in virtual_libs)
             for s in cconn.execute(
-                "SELECT item_id, library_key, file_path, rel_path, duration_sec, is_online, version_tags_json, "
+                "SELECT item_id, library_key, file_path, rel_path, duration_sec, file_size, is_online, version_tags_json, "
                 f"has_external_sub, media_info_json, provider, is_strm, {owned} AS owned FROM catalog_sources cs" + only,
                 arg,
             ):
@@ -328,6 +329,8 @@ class UnifiedQueryBuilder:
                     continue
                 slot.setdefault("kinds", set()).add(kind)
                 slot["count"] += 1
+                if kind == "remote" and s["provider"] in ("local", "legacy_amane"):
+                    slot["mounted_bytes"] = int(s["file_size"] or 0)
                 slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
                 if s["is_online"]:
                     slot["online"] = True
@@ -1420,6 +1423,11 @@ class UnifiedQueryBuilder:
                     ):
                         temp_cov_map[str(tcr["canonical_key"])] = str(tcr["updated_at"] or "")
 
+        stills = cached_stills(self.db, [
+            int(r["id"]) for e in page if (r := e["row"]).get("has_stills")
+            and not (r["poster_path"] or r["fanart_path"] or r["canonical_key"] in temp_cov_map)
+            and r["content_type"] in {"cn", "cn_selfie", "cn_studio"}
+        ])
         items_out: list[dict[str, Any]] = []
         for e in page:
             r = e["row"]
@@ -1523,6 +1531,13 @@ class UnifiedQueryBuilder:
                 card["poster"] = self._pub_url(cov_ov[0], cache_v=cv_tag)
                 card["fanart"] = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
                 card["poster_is_custom"] = True
+            kinds = sinfo.get("kinds") or set()
+            mounted_only = kinds == {"remote"} and "mounted_bytes" in sinfo
+            size = sinfo.get("mounted_bytes", 0) if sinfo["count"] == 1 else 0
+            if not (card.get("poster") or card.get("fanart")) and iid in stills:
+                card["poster"] = card["fanart"] = self._pub_url(stills[iid])
+            if hint := cover_hint(card, cloud=mounted_only, size=size):
+                card["cover_hint"] = hint
             from server.media.live_portrait import get_live_cover_path
 
             _assets_dir = self.db.db_dir.parent / "assets"

@@ -29,9 +29,37 @@ def revision(assets: Path, aid: int) -> int:
         return 0
 
 
+_SKIP_LABELS = {
+    "unstable": "所在的片段无法持续看清本人",
+    "absent": "没检测到人脸", "unclear": "脸部不够清晰或完整",
+    "identity": "没能与原头像匹配", "group": "同框时无法单独确认本人",
+}
+
+
+def _window(raw):
+    if not isinstance(raw, dict):
+        return None
+    ids = raw.get("ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 12
+            or not all(type(i) is int and i > 0 for i in ids)
+            or type(raw.get("offset")) is not int or not 0 <= raw["offset"] < 24
+            or type(raw.get("turns")) is not int or not 0 <= raw["turns"] < 3):
+        return None
+    encoded = raw.get("encoded", 0)
+    if type(encoded) is not int or not 0 <= encoded < 3:
+        return None
+    return {"ids": ids, "offset": raw["offset"], "turns": raw["turns"], "encoded": encoded}
+
+
+def _counts(raw):
+    if not isinstance(raw, dict):
+        return {}
+    return {k: n for k, n in raw.items() if k in _SKIP_LABELS and type(n) is int and 0 < n <= 24000}
+
+
 def message(job):
     n = len(job.get("visited", ()))
-    count = f"已查看 {n} 部本地作品" if n else "正在准备本地画面"
+    count = f"已抽看 {n} 部本地作品" if n else "正在准备本地画面"
     if job.get("frames"):
         count += f" · {job['frames']} 个画面"
     state = job["state"]
@@ -40,6 +68,8 @@ def message(job):
     if state == "pending":
         if job.get("busy"):
             return (count + "。" if n else "") + "正在为播放或其他任务让路，空闲后自动继续。"
+        if job.get("window"):
+            return count + "，空闲时会接着看这批作品。"
         if job.get("tried") or job.get("round"):
             return count + "，会自动换一批画面继续找。"
         return "已加入制作队列，可以离开页面。"
@@ -54,7 +84,16 @@ def message(job):
     if state == "miss":
         if not n:
             return "暂时读不到可用画面。可以先播放本地作品，或继续用原头像。"
-        return count + "，仍没有足够把握。保留原头像，也可以播放时自行选取。"
+        if job.get("still_only"):
+            return count + "，没能在整段画面里持续看清本人。已保留原头像，可以换一批画面。"
+        counts = _counts(job.get("skips"))
+        if counts:
+            if len(counts) == 1 and sum(counts.values()) == job.get("frames"):
+                return f"{count}，都{_SKIP_LABELS[next(iter(counts))]}。已保留原头像，可以换一批画面。"
+            ranked = sorted(counts, key=counts.get, reverse=True)[:2]
+            detail = "，".join(f"{counts[k]} 个画面{_SKIP_LABELS[k]}" for k in ranked)
+            return f"{count}。其中 {detail}。已保留原头像，可以换一批画面。"
+        return count + "。这批画面里暂时没选到合适的片段，已保留原头像，可以换一批画面。"
     return job.get("error") or "暂时无法制作，原头像保留。可稍后重试。"
 
 
@@ -100,6 +139,8 @@ class ActorWarmup:
                         continue
                     j["visited"] = j["visited"][:500]
                     j["tried"] = j["tried"][:500]
+                    j["skips"] = _counts(j.get("skips"))
+                    j["window"] = _window(j.get("window"))
                     self._jobs[j["actor_id"]] = j
             except (TypeError, ValueError, AttributeError, KeyError):
                 _LOG.warning("无法完整读取肖像制作进度，已保留原头像。")
@@ -110,6 +151,7 @@ class ActorWarmup:
                           key=lambda r: r["updated"], reverse=True)[:RECENT]
         for old in finished:
             old["tried"] = []
+            old.pop("window", None)
             if len(old["visited"]) > 500:
                 old["visited"] = old["visited"][:500]
         self._jobs = {j["actor_id"]: j for j in active+finished}
@@ -291,14 +333,26 @@ class ActorWarmup:
                 if fresh or (decoded and job["frames"] % 4 == 0):
                     self._save()
 
+        def checkpoint(cursor):
+            # Persist with the next progress update, pause or shutdown. If a
+            # probe is interrupted, resume that moment, not the next title.
+            with self._gate:
+                if self._jobs.get(aid) is job and not cancel.is_set() and (saved := _window(cursor)):
+                    job["window"] = saved
+
         previous_n = len(job["tried"])
+        window = _window(job.get("window"))
+        exclude = set(job["tried"])
+        if window:
+            exclude.difference_update(window["ids"])
         if self.is_playing():
             result = {"busy": True}
         elif revision(self.assets, aid) != job["before"]:
             result = {"reason": "changed"}
         else:
-            result = self.generate(aid, regenerate=job["regenerate"], exclude=set(job["tried"]),
-                                   sampled=sampled, stop=cancel, expected=job["before"],
+            result = self.generate(aid, regenerate=job["regenerate"], exclude=exclude,
+                                   **({"sample_window": window} if window else {}),
+                                   sampled=sampled, checkpoint=checkpoint, stop=cancel, expected=job["before"],
                                    yielding=self.is_playing)
         with self._gate:
             if self._jobs.get(aid) is not job:
@@ -306,6 +360,11 @@ class ActorWarmup:
             why = result.get("reason")
             if job["state"] != "running":
                 return
+            if not cancel.is_set():
+                counts = _counts(job.get("skips"))
+                for key, value in _counts(result.get("skips")).items():
+                    counts[key] = min(counts.get(key, 0) + value, 24000)
+                job["skips"] = counts
             if result.get("ok"):
                 job["state"] = "ready"
             elif cancel.is_set():
@@ -317,8 +376,13 @@ class ActorWarmup:
                 # Give the interrupted titles another chance, same seed.
                 del job["tried"][previous_n:]
                 job.update(busy=True, ready_at=time.time()+max(10., self.interval))
+            elif why == "more_samples" and _window(result.get("window")):
+                job.update(window=_window(result["window"]), errors=0, ready_at=time.time()+self.interval)
             elif why in ("exhausted", "no_motion", "no_match", "no_frames"):
-                if why != "exhausted" and len(job["tried"]) == previous_n:
+                job.pop("window", None)
+                if why == "no_motion":
+                    job["still_only"] = True
+                if why != "exhausted" and not window and len(job["tried"]) == previous_n:
                     job["errors"] += 1
                     if job["errors"] >= 3:
                         job["state"] = "miss"

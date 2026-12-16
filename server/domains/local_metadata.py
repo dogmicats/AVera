@@ -10,7 +10,7 @@ from server.db.connection import utc_now_iso
 from server.domains.creator_profiles import Directory
 from server.domains.creators import CreatorMatchIndex, match_creators_for_path
 from server.media.cn_parser import parse_cn_metadata
-from server.media.metadata_common import ascii_tag_matches
+from server.media.metadata_common import ascii_tag_matches, is_address_token
 from server.media.western_parser import parse_western_metadata
 
 LOCAL_TYPES = {"western", "cn", "cn_studio", "cn_selfie"}
@@ -84,6 +84,9 @@ def register_local_creators(
     cache = actor_cache if actor_cache is not None else CreatorMatchIndex(conn)
     for name in metadata.get("actors") or []:
         aliases = metadata.get("creator_aliases", []) if name == metadata.get("creator_name") else []
+        if is_address_token(name):
+            continue
+        aliases = [v for v in aliases if not is_address_token(v)]
         terms = {n.casefold() for n in [name, *aliases]}
         if terms & cache.blocked:
             continue

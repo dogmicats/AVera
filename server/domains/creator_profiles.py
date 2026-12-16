@@ -5,7 +5,7 @@ import hashlib
 from collections import defaultdict
 from functools import lru_cache
 
-from server.media.cn_parser import to_simplified_zh
+from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 
 PEOPLE = frozenset(("cn_selfie", "onlyfans", "onlyfans_creator", "twitter_creator"))
 CATALOG_KINDS = PEOPLE | {"cn_studio"}
@@ -102,7 +102,7 @@ class Directory:
 
     def from_text(self, text, blocked):
         from server.domains.creators import _alias_matches_text
-        value = to_simplified_zh(text).casefold()
+        value = to_simplified_zh(strip_ad_domains(text)).casefold()
         hits = set()
         for width in self.lengths:
             for i in range(len(value) - width + 1):
@@ -147,5 +147,10 @@ class Directory:
                 from server.domains.creator_visuals import qualified_image
                 verified = [u for u in p.get("preview_images", []) if qualified_image(u, p["canonical_key"])]
                 actor["preview_images"] = list(dict.fromkeys([*actor["preview_images"], *verified]))[:3]
+        # A missing profile is not permission to invent a biography. Use the
+        # same visible works as the count, never write these facts into actors.
+        facts = actor.pop("_library_facts", "")
+        if facts and not bio and not {"bio", "bio_json"} & locked:
+            bio, source = facts, "片库记录"
         actor.update(display_bio=bio, display_platform=platform, style_tags=tags,
                      signature_works=signature, profile_label=source)

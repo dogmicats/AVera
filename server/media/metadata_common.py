@@ -7,6 +7,43 @@ from datetime import date
 from pathlib import Path, PurePosixPath
 
 
+# An old library may still have a person called "Com" from earlier imports.
+# Never turn a web address, media extension or its suffix into an automatic
+# credit. Real manual and sidecar credits are intentionally outside this path.
+_DOMAIN_SUFFIXES = frozenset(
+    "com net org cc tv xyz vip me top site icu club cn io co info app gg tw hk jp "
+    "shop online fun live link run mobi biz tech".split()
+)
+_SUFFIX = "|".join(sorted(_DOMAIN_SUFFIXES, key=lambda term: (-len(term), term)))
+AD_DOMAIN = rf"[a-z0-9][a-z0-9.-]{{0,251}}\.(?:{_SUFFIX})(?![a-z0-9])"
+_ADDRESS = re.compile(rf"[\[【(（]\s*{AD_DOMAIN}\s*[\]】)）]|(?:https?://)?{AD_DOMAIN}", re.I)
+_DOTS = str.maketrans("．。｡", "...")
+
+
+def without_domains(value: str) -> str:
+    """Mask addresses, preserving punctuation in the rest of the title."""
+    if not any(mark in value for mark in ".．。｡"):
+        return value
+    # Map punctuation for matching only. Replacing the original text would
+    # turn unrelated Chinese full stops into western periods.
+    normalized = value.translate(_DOTS)
+    if normalized == value:
+        return _ADDRESS.sub(" ", value)
+    chunks = []
+    start = 0
+    for part in _ADDRESS.finditer(normalized):
+        chunks.append(value[start:part.start()])
+        start = part.end()
+    return " ".join([*chunks, value[start:]])
+
+
+def is_address_token(value: str) -> bool:
+    raw = str(value or "").translate(_DOTS).strip(" @＠.-_").casefold()
+    return (not raw or raw in _DOMAIN_SUFFIXES or raw in {
+        "www", "http", "https", "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v",
+    } or bool(_ADDRESS.fullmatch(raw)))
+
+
 def ascii_tag_matches(tag: str, text: str) -> bool:
     """ASCII letters delimit abbreviations, including next to Chinese or digits."""
     return bool(re.search(r"(?<![A-Za-z])" + re.escape(tag) + r"(?![A-Za-z])", text, re.I))

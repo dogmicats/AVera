@@ -7,12 +7,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from server.media.metadata_common import ascii_tag_matches, extract_date, path_context
+from server.media.metadata_common import AD_DOMAIN, ascii_tag_matches, extract_date, is_address_token, path_context, without_domains
 
 
-_DOMAIN = r"[a-z0-9][a-z0-9.-]*\.(?:com|net|cc|org|tv|xyz|vip|me|top|site|icu|club)(?![a-z0-9])"
-_AD_DOMAIN = re.compile(rf"[\[【(（]\s*{_DOMAIN}\s*[\]】)）]|{_DOMAIN}", re.I)
-_AD_SERIAL = re.compile(rf"{_DOMAIN}[\s_-]*(?:[(（]\s*(\d+)\s*[)）]|(\d+))", re.I)
+_AD_SERIAL = re.compile(rf"{AD_DOMAIN}[\s_-]*(?:[(（]\s*(\d+)\s*[)）]|(\d+))", re.I)
 _PROMO_BRACKET_RE = re.compile(
     r"[【\[][^】\]]*(?:推荐|推薦|稀缺|资源|資源|画质|畫質|增强|增強|修复|修復|超清|高清|中文字幕|无水印|無水印|原版|收藏|泄密|降噪|帧率|幀率|至尊|极品探花\s*AI|AI高清|\b\d{8}\b)[^】\]]*[】\]]",
     re.I,
@@ -33,8 +31,8 @@ def to_simplified_zh(text: str) -> str:
 
 
 def strip_ad_domains(text: str) -> str:
-    cleaned, count = _AD_DOMAIN.subn(" ", text)
-    if count:
+    cleaned = without_domains(text)
+    if cleaned != text:
         cleaned = re.sub(r"(?:号上传)?HD增强版", " ", cleaned, flags=re.I)
         cleaned = cleaned.strip(" -_").lstrip(".")
     return cleaned
@@ -116,7 +114,8 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
         name, aliases, platform = _creator(text)
         if platform and not result["platform"]:
             result["platform"] = platform
-        if name:
+        if name and not is_address_token(name):
+            aliases = [v for v in aliases if not is_address_token(v)]
             result.update(creator_name=name, creator_aliases=aliases, platform=platform, actors=[name])
             break
     for tag in ("肉丝", "白丝", "黑丝", "JK", "OL", "泳装", "反差", "调教", "白虎", "蜜桃臀", "酒店", "NTR", "ASMR", "纯爱", "寸止", "探花", "OnlyFans", "国语对白", "制服", "女仆", "学妹", "人妻", "御姐"):

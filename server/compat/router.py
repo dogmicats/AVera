@@ -688,6 +688,16 @@ def build_compat_router() -> APIRouter:
                             "folder": parts[-2] if len(parts) > 1 else source["name"].replace(chr(92), "/").split("/")[-1],
                             "size": source["file_size"], "seconds": source["duration_sec"],
                         })
+                        card = bare[source["item_id"]]
+                        hint = card.get("cover_hint")
+                        # Only the administrator already sees this relative folder.
+                        # Never attach it to the shared card or infer a cast credit from it.
+                        if (hint and hint["cloud"] and not hint["group"]
+                                and card.get("source_count") == 1 and len(parts) > 1):
+                            from server.domains.library_art import label
+                            folder = label(parts[-2], 32)
+                            if folder and folder not in {".", "..", hint["title"], hint["creator"]}:
+                                card["cover_hint"] = {**hint, "group": folder}
         if folded and res["items"]:
             keys = [card["canonical_key"] for card in res["items"]]
             with ctx.db.user_db() as uconn:

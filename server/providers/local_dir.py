@@ -1137,7 +1137,7 @@ class LocalDirProvider:
                     can_parse = not authoritative and not ({"actors", "actors_json"} & existing_locks)
                     matched_creators = (
                         match_creators_for_path(
-                            conn, file_path, creator_index=creator_index, title=creator_title,
+                            conn, file_path.relative_to(root), creator_index=creator_index, title=creator_title,
                             claim_seeds=cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip") and can_parse,
                         )
                         if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")

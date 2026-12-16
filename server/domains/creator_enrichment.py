@@ -931,7 +931,14 @@ class AutoCreatorBootstrapService:
 
     def reparse_non_jav_catalog(self, library_key: str = "") -> dict[str, Any]:
         """Reparse stored paths only: zero network and zero media/mount reads."""
+        from server.domains.credit_repair import address_credits, correct_address_credits
+
         with self.db.catalog_db() as conn:
+            # Otherwise the existing cast prevents the offline parser from ever
+            # correcting old suffix credits, even when the evidence is unambiguous.
+            if plan := address_credits(conn, library_key):
+                conn.execute("BEGIN IMMEDIATE")
+                correct_address_credits(conn, plan, library_key)
             ids = [int(r[0]) for r in conn.execute(
                 "SELECT DISTINCT item_id FROM catalog_sources WHERE file_path!='' "
                 "AND provider IN ('local','strm') AND (?='' OR library_key=?) ORDER BY item_id",

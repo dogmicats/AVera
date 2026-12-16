@@ -34,6 +34,13 @@ import {
   PrimaryCta,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import {
+  getLibraryCoverSurface,
+  LibraryCoverHint,
+  pickCoverVariant,
+  normalizeCoverHint,
+  type NormalizedCoverHint,
+} from '@/components/media/LibraryCoverHint';
 import { useApp } from '@/state/appStore';
 
 interface CreatorWallViewProps {
@@ -88,7 +95,11 @@ function getCreatorPlatform(creator?: CreatorV1 | null): string {
 
 function getCreatorBio(creator?: CreatorV1 | null): string {
   const raw = creator?.display_bio ?? creator?.bio ?? '';
-  return typeof raw === 'string' ? raw.trim() : '';
+  if (typeof raw !== 'string') return '';
+  // The work count already has its own badge. Never trim a person's biography.
+  return creator?.profile_label === LIBRARY_RECORD_LABEL && !creator.bio
+    ? raw.replace(/^片库中有 \d+ 部作品(?: · )?/, '').trim()
+    : raw.trim();
 }
 
 function getCreatorStyleTags(creator?: CreatorV1 | null): string[] {
@@ -101,9 +112,32 @@ function getCreatorSignatureWorks(creator?: CreatorV1 | null): string[] {
   return normalizeStringList(creator?.signature_works);
 }
 
+const LIBRARY_RECORD_LABEL = '片库记录';
+
 function getCreatorProfileLabel(creator?: CreatorV1 | null): string {
   const raw = creator?.profile_label ?? '';
   return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function buildCreatorLibraryCoverHint(
+  creator: CreatorV1,
+  displayPlatform: string,
+  socialHandle: string,
+  aliases: string[],
+): NormalizedCoverHint {
+  const safeMeta = [
+    displayPlatform,
+    socialHandle && socialHandle !== displayPlatform ? socialHandle : '',
+    !displayPlatform && !socialHandle && aliases[0] ? aliases[0] : '',
+  ].filter(Boolean).join(' · ');
+  return {
+    creator: '',
+    title: (creator.name || '').trim(),
+    group: '',
+    detail: [safeMeta, getCreatorBio(creator)].filter(Boolean).join(' · '),
+    variant: pickCoverVariant(creator.id || creator.name || 0),
+    cloud: false,
+  };
 }
 
 function getCreatorAliases(creator?: CreatorV1 | null): string[] {
@@ -157,7 +191,8 @@ const SafeWorkThumb: React.FC<{
   src: string;
   alt: string;
   className?: string;
-}> = ({ src, alt, className = '' }) => {
+  fallback?: React.ReactNode;
+}> = ({ src, alt, className = '', fallback }) => {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -165,6 +200,7 @@ const SafeWorkThumb: React.FC<{
   }, [src]);
 
   if (!src || failed) {
+    if (fallback) return <>{fallback}</>;
     return (
       <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
         暂无封面
@@ -308,6 +344,7 @@ interface LocalInfluencerCardProps {
   creator: CreatorV1;
   isSubscribed: boolean;
   subscribeBusy: boolean;
+  privacyMasked: boolean;
   onToggleSubscribe: (creatorId: number, creatorName: string) => void;
   onCopySearchTerm: (term: string) => void;
   onSelect: (creatorId: number) => void;
@@ -317,6 +354,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   creator,
   isSubscribed,
   subscribeBusy,
+  privacyMasked,
   onToggleSubscribe,
   onCopySearchTerm,
   onSelect,
@@ -352,11 +390,16 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   const aliases = getCreatorAliases(creator);
   const socialHandle = getCreatorHandle(creator);
   const copySearchTerm = getCreatorCopySearchTerm(creator);
+  const useLibraryRecordCover =
+    visiblePreviews.length === 0 &&
+    profileLabel === LIBRARY_RECORD_LABEL &&
+    Boolean(creator.name?.trim()) &&
+    !privacyMasked;
   const hasProfileBody =
-    Boolean(displayBio) ||
+    (Boolean(displayBio) && !useLibraryRecordCover) ||
     styleTags.length > 0 ||
     signatureWorks.length > 0 ||
-    aliases.length > 0 ||
+    (aliases.length > 0 && !useLibraryRecordCover) ||
     (visiblePreviews.length > 0 && Boolean(socialHandle && socialHandle !== displayPlatform));
 
   return (
@@ -366,7 +409,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
     >
       <div
         className={
-          visiblePreviews.length > 0
+          visiblePreviews.length > 0 || useLibraryRecordCover
             ? 'relative aspect-[16/10] grow w-full bg-[var(--card)] overflow-hidden'
             : 'relative min-h-[120px] w-full bg-[var(--card)] overflow-hidden'
         }
@@ -404,6 +447,12 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
               </div>
             </div>
           </>
+        ) : useLibraryRecordCover ? (
+          <LibraryCoverHint
+            hint={buildCreatorLibraryCoverHint(creator, displayPlatform, socialHandle, aliases)}
+            layout="creator"
+            badge={profileLabel}
+          />
         ) : (
           <div
             className="w-full h-full p-3.5 flex flex-col justify-between gap-2 min-w-0"
@@ -448,7 +497,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
 
       {hasProfileBody ? (
         <div className="px-3.5 pt-2.5 pb-2 space-y-1.5 min-w-0 flex-1">
-          {displayBio ? (
+          {displayBio && !useLibraryRecordCover ? (
             <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
               {displayBio}
             </p>
@@ -616,7 +665,6 @@ const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> 
   const copySearchTerm = getCreatorCopySearchTerm(creator);
   const shownTags = tagsExpanded ? styleTags : styleTags.slice(0, 6);
   const shownSignatureWorks = worksExpanded ? signatureWorks : signatureWorks.slice(0, 4);
-
   return (
     <div className="glass-card p-3.5 sm:p-4 space-y-3 min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
@@ -807,7 +855,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
-  const { pushToast, authUser } = useApp();
+  const app = useApp();
+  const { pushToast, authUser } = app;
+  const privacyMasked = app.bossMode;
   const isInfluencer = creatorKind === 'cn_selfie';
   const viewer = authUser?.id;
 
@@ -1064,6 +1114,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {unassignedItems.map((w) => {
               const thumb = w.fanart || w.poster || '';
+              const coverHint = privacyMasked ? null : normalizeCoverHint(w.cover_hint);
               return (
                 <div key={w.id} className="glass-card overflow-hidden flex flex-col">
                   <div
@@ -1074,15 +1125,18 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       src={thumb ? transport.resolveMediaUrl(thumb) : ''}
                       alt={w.title || w.number}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      fallback={coverHint ? <LibraryCoverHint hint={coverHint} layout="landscape" safeOverlay={false} /> : undefined}
                     />
                   </div>
                   <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
-                    <div
-                      onClick={() => navigate(`/item/${w.id}`)}
-                      className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)] break-words"
-                    >
-                      {w.title || w.number}
-                    </div>
+                  {thumb || !coverHint ? (
+                      <div
+                        onClick={() => navigate(`/item/${w.id}`)}
+                        className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)] break-words"
+                      >
+                        {w.title || w.number}
+                      </div>
+                  ) : null}
                     {isAdmin && creators.length > 0 ? (
                       <select
                         defaultValue=""
@@ -1338,6 +1392,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {works.map((w) => {
               const thumb = w.fanart || w.poster || '';
+              const coverHint = privacyMasked ? null : normalizeCoverHint(w.cover_hint);
               return (
                 <div
                   key={w.id}
@@ -1349,6 +1404,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       src={thumb ? transport.resolveMediaUrl(thumb) : ''}
                       alt={w.title || w.number}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      fallback={coverHint ? <LibraryCoverHint hint={coverHint} layout="landscape" safeOverlay={false} /> : undefined}
                     />
                     {isAdmin ? (
                       <button
@@ -1374,15 +1430,17 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       </button>
                     ) : null}
                   </div>
-                  <div className="p-3 space-y-1">
-                    <div className="text-xs font-semibold text-white line-clamp-2 leading-snug break-words">
-                      {w.title || w.number}
+                  {thumb || !coverHint ? (
+                    <div className="p-3 space-y-1">
+                      <div className="text-xs font-semibold text-white line-clamp-2 leading-snug break-words">
+                        {w.title || w.number}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums">
+                        <span>{w.release || w.release_date || '—'}</span>
+                        {w.studio ? <span className="truncate">{w.studio}</span> : null}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums">
-                      <span>{w.release || w.release_date || '—'}</span>
-                      {w.studio ? <span className="truncate">{w.studio}</span> : null}
-                    </div>
-                  </div>
+                  ) : null}
                 </div>
               );
             })}
@@ -1786,6 +1844,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               creator={c}
               isSubscribed={subscribedIds.has(c.id)}
               subscribeBusy={busyKey === `sub-${c.id}`}
+              privacyMasked={privacyMasked}
               onToggleSubscribe={(id, name) => void handleToggleSubscribe(id, name)}
               onCopySearchTerm={(term) => void handleCopySearchTerm(term)}
               onSelect={setSelectedId}
@@ -1822,6 +1881,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {creators.map((c: CreatorV1) => {
             const img = c.avatar_url || c.preview_posters?.[0] || '';
+            const isLibraryRecord = getCreatorProfileLabel(c) === LIBRARY_RECORD_LABEL && !privacyMasked;
+            const monogram = (c.name || '?').trim().slice(0, isLibraryRecord ? 2 : 1).toUpperCase() || '?';
             return (
               <div
                 key={c.id}
@@ -1834,8 +1895,16 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                     alt={c.name}
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                     fallback={
-                      <div className="w-full h-full flex items-center justify-center text-xl font-bold text-[var(--ink)]">
-                        {(c.name || '?').slice(0, 1).toUpperCase()}
+                      <div
+                        className={`w-full h-full flex flex-col items-center justify-center px-2 font-bold text-[var(--ink)] ${
+                          isLibraryRecord && monogram.length > 1 ? 'text-sm tracking-wide' : 'text-xl'
+                        }`}
+                        style={isLibraryRecord ? getLibraryCoverSurface(pickCoverVariant(c.id || c.name || 0)) : undefined}
+                      >
+                        <span className="truncate max-w-full">{monogram}</span>
+                        {isLibraryRecord ? (
+                          <span className="mt-0.5 text-[9px] font-normal text-[var(--text-dim)]">片库记录</span>
+                        ) : null}
                       </div>
                     }
                   />

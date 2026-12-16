@@ -8,6 +8,14 @@ export interface MediaPalette {
 
 export interface MediaItem {
   match_reasons?: string[];
+  cover_hint?: {
+    creator: string;
+    title: string;
+    group: string;
+    detail: string;
+    variant: number;
+    cloud: boolean;
+  };
   local_hint?: { filename: string; folder: string; seconds: number; size: number };
   id: number;
   canonical_key?: string;

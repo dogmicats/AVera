@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from server.media.metadata_common import ascii_tag_matches, clean_technical, extract_date, path_context
+from server.media.metadata_common import (
+    ascii_tag_matches, clean_technical, extract_date, is_address_token, path_context, without_domains,
+)
 
 # Canonical display spellings; longest match wins (BlackedRaw before Blacked).
 STUDIOS = (
@@ -39,13 +41,16 @@ def _performers(text: str) -> list[str]:
         compact = re.sub(r"\s+", "", value)
         if not _NAME_RE.fullmatch(value) or _STUDIO_RE.search(value) or _STUDIO_RE.search(compact):
             return []
-        if any(w.lower() in _NOT_NAMES for w in value.split()):
+        if is_address_token(value) or any(
+            w.lower() in _NOT_NAMES or w.lower() in {"com", "www", "https", "http"} for w in value.split()
+        ):
             return []
         names.append(value.title())
     return names
 
 
 def _parse_scene(raw: str) -> dict[str, Any]:
+    raw = without_domains(raw).strip()
     result: dict[str, Any] = {"title": "", "studio": "", "actors": [], "release_date": "", "tags": [], "series": ""}
     for tag in ("Anal", "Cosplay", "OnlyFans", "Casting", "POV", "MILF", "Blonde", "Threesome", "Homemade"):
         if ascii_tag_matches(tag, raw) or (tag == "Casting" and "castingcouch" in raw.lower()):

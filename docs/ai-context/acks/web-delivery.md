@@ -929,3 +929,17 @@ P 合用 server/media/scene_art.py 已有单片本地取景函数。仅公开内
 桌面、安卓和鸿蒙包与两稿导出独立证据已留存。安卓与鸿蒙实测为模拟器，iOS 仅源码。
 
 国产片后续开发登记 `server/domains/{creators,creator_profiles,creator_enrichment,credit_repair,library_art,local_metadata,query_builder}.py`、`server/media/{cn_parser,western_parser,metadata_common}.py`、`server/providers/local_dir.py`、`server/compat/router.py` 和对应测试。域名旧关联先预览，再在副本核对回退，不自动打开云视频或写回媒体。
+
+Q 追加用户反馈的动态肖像误拒。开发角色接手 `server/media/live_portrait.py`、`server/domains/actor_warmup.py`、`tests/test_portrait_selection.py`。先核实本地取样、目标本人和头像尺寸的实际清晰度。仅复查数值，保留存量、手选、网盘跳过和播放优先，队列不批量重排。
+
+Neon 前端分工补记，管理面板 `apps/web/src/components/admin/WarmupPanel.tsx` 仅为未命中的条目补充单次继续找，复用现有任务和行内状态。网页无图卡、创作者墙与类型只做扩展，不取代有封面卡片。影像、队列和用户库资料均不交由 CLI。
+
+Q 客户端另批登记。鸿蒙 `common/Types.ets`、`view/PosterCard.ets`、`pages/MediaWarmup.ets`，Flutter `core/models.dart`、`widgets/{poster_card,glass_kit,media_warmup}.dart`。无图卡只显示服务端片库事实，沿用已有创作者事实展示。未命中任务按单条继续找。交由 Neon 高额度订阅 CLI 候选，逐端复核，禁止改播放器。
+
+无图卡实拍追补 `server/api/v1/creators_router.py`。创作者名下和未归属列表按同一权限范围显示索引信息，目录提示只给管理员，禁止从目录猜测作者。
+
+### 05R4-Q · 2026-12-16 12:52:29 · 动态肖像取样、国产导入署名与无图浏览
+
+网页版与服务已到 8780，国产旧误关联已按限定范围订正，历史头像不批量重做。本机包、镜像与回退点留存，移动客户端另批。
+
+Neon 提交网页卡片、任务入口和模板候选，Codex 修正会话异常、署名精确判重、窄屏与续查。Neon 两次独立复核要求检查队满、隐藏库、切号及真人成品。主线已补证三标签和直链、既有 15 个成品全帧回放及满队列实测。对未重制三位真人就关闭入口的建议不采纳，维持已有功能，明确候选与成片的证据边界。原有自动任务按原策略运行。移动候选另验，未命中不应出现停止，队满不得显示成功。
