@@ -45,6 +45,7 @@ const List<ChipOption> kMosaicOptions = [
   ChipOption('', '全部'),
   ChipOption('uncensored', '无码'),
   ChipOption('cracked', '破解'),
+  ChipOption('ltx', 'LTX'),
   ChipOption('leaked', '流出'),
 ];
 

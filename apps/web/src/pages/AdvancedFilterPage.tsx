@@ -13,7 +13,7 @@ import { PosterCard } from '@/components/media/PosterCard';
 import type { ActorItem, MediaItem } from '@/types/amane';
 
 const pageSize = 48;
-const MARKS = ['中字', '无码', '破解', '流出'];
+const MARKS = ['中字', '无码', '破解', 'LTX', '流出'];
 const STATES = { unwatched: '未看', watched: '已看', fav: '收藏' };
 const SORTS = { recent: '最新入库', release: '发行日期', score: '评分最高', duration: '片长', random: '随机' };
 const AGES = [

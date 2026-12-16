@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from server.db.connection import utc_now_iso
+from server.db.ltx import has_ltx_filename
 
 # Authoritative display order for unified server-side marks (DESIGN_UI_RULES.md §2.2 & DESIGN_DATA_SCRAPER.md §8)
 MARK_ORDER: tuple[str, ...] = ("无码", "流出", "LTX", "破解", "中字", "4K")
@@ -64,6 +65,59 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
     if has_external_sub:
         normalized.add("中字")
     return [m for m in MARK_ORDER if m in normalized]
+
+
+def accumulate_source_tags(slot: dict[str, Any], source: sqlite3.Row, *,
+                           location: tuple[str, str], kind: str = "") -> None:
+    """Keep per-file evidence for filters alongside the work's combined badges."""
+    tags = json.loads(source["version_tags_json"] or "[]")
+    slot["vtags"].update(tags)
+    subtitled = bool(source["has_external_sub"]) or any(t in ("中字", "CHS", "CHT", "SUB") for t in tags)
+    marks = tuple(compute_marks(tags, has_external_sub=subtitled))
+    slot.setdefault("file_marks", set()).add(marks)
+    if "LTX" in marks:
+        slot.setdefault("ltx_sources", []).append((marks, bool(source["is_online"]), kind, *location))
+    if subtitled:
+        slot["has_sub"] = True
+    mosaic = str(json.loads(source["media_info_json"] or "{}").get("mosaic") or "").upper()
+    if mosaic:
+        slot["mosaics"].add(mosaic)
+    for t in tags:
+        name = str(t).upper()
+        if name == "LTX":
+            slot["mosaics"].add("LTX")
+        elif t == "破解" or name in ("CRACKED", "UC"):
+            slot["mosaics"].add("CRACKED")
+        elif t == "流出" or name == "LEAKED":
+            slot["mosaics"].add("LEAKED")
+        elif t == "无码" or name in ("UNCENSORED", "U"):
+            slot["mosaics"].add("UNCENSORED")
+
+
+def matches_ltx_edition(
+    info: dict, marks: list[str], subtitles: bool | None, *, online: bool,
+    folders: list[tuple[str, str]], stock: str = "", libraries: tuple[str, ...] = (),
+) -> bool:
+    """Check edition constraints on the same source. Multiple selected libraries are ANDed."""
+    required = {"LTX", *marks}
+    remaining = set(libraries).intersection(info.get("base_libs", ()))
+    for row, available, kind, library, path in info.get("ltx_sources", ()):
+        if not required.issubset(row) or (subtitles is not None and ("中字" in row) != subtitles):
+            continue
+        if (online or stock == "online") and not available:
+            continue
+        if stock in ("local", "strm") and kind != stock:
+            continue
+        if stock == "remote" and kind not in ("strm", "remote"):
+            continue
+        if folders and not any((not key or key == library) and
+                               (not prefix or path == prefix or path.startswith(prefix + "/"))
+                               for key, prefix in folders):
+            continue
+        remaining.discard(library)
+        if not remaining:
+            return True
+    return False
 
 
 def upsert_catalog_item(
@@ -334,7 +388,10 @@ def upsert_catalog_source(
     video_height: int = 0,
 ) -> int:
     now = utc_now_iso()
-    vtags_json = json.dumps(sorted(set(version_tags or [])), ensure_ascii=False)
+    tags = set(version_tags or [])
+    if provider in {"local", "legacy_amane", "strm"} and has_ltx_filename(file_path):
+        tags.add("LTX")
+    vtags_json = json.dumps(sorted(tags), ensure_ascii=False)
     minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
     row = conn.execute(
         f"""

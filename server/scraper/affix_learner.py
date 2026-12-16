@@ -177,7 +177,7 @@ class AffixLearner:
         synthetic_path = p.with_name(f"{cleaned_stem or p.stem}{p.suffix}")
         identity = parse_media_identity(synthetic_path, explicit_number=explicit_number)
         if hits:
-            identity.version_tags = extract_version_tags(f"{p.parent.name} {p.stem}")
+            identity.version_tags = extract_version_tags(f"{p.parent.name} {p.stem}", filename=p.name)
             identity.disc_part = extract_disc_part(p.stem)
         return identity, hits
 

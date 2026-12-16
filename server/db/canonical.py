@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from server.db.ltx import has_ltx_filename
 from server.media.metadata_common import without_numbered_hosts
 
 AD_PREFIXES = (
@@ -53,7 +54,7 @@ _GLUED_AD_PREFIX_RE = re.compile(
 )
 
 # Keep the three catalog digits before a glued version (HMN-7880.11.2LtX) or counter (SONE-2001発).
-_INLINE_LTX = r"(?<=\d)\d+\.\d+(?:\.\d+)*\s*ltx\b"
+_INLINE_LTX = r"(?<=\d)\d+\.\d+(?:\.\d+)*\s*ltx(?![a-z0-9])"
 _LTX_SUFFIX_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}[-_\s]?\d{3})" + _INLINE_LTX, re.I)
 _COUNTER_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}-\d{3})\d+(?=[発人本番時間回名連歳才日枚個度弾作選位割倍%％])")
 
@@ -101,7 +102,6 @@ _KEEP_2DIGIT_PREFIXES = {
 
 _VERSION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("中字", re.compile(r"(?:[-_\s\.\[\(](?:C|CH|CHS|CHT|CN|SUB)(?=$|[-_\s\.\]\)\b])|中字|中文|字幕)", re.I)),
-    ("LTX", re.compile(r"[-_\s\.\[\(]LTX(?=$|[-_\s\.\]\)\b])|\bLTX\b|" + _INLINE_LTX, re.I)),
     ("破解", re.compile(r"(?:[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])|破解|无码破解|無碼破解|cracked)", re.I)),
     ("无码流出", re.compile(r"(?:流出|leaked|uncensored[\s_-]?leak)", re.I)),
     ("无码", re.compile(r"(?:[-_\s\.\[\(]U(?=$|[-_\s\.\]\)\b])|无码|無碼|uncensored)", re.I)),
@@ -173,12 +173,12 @@ def normalize_number(raw: str) -> str:
     return cleaned
 
 
-def extract_version_tags(text: str) -> list[str]:
-    tags: list[str] = []
+def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]:
+    tags = ["LTX"] if has_ltx_filename(filename if filename is not None else text) else []
     for label, pat in _VERSION_RULES:
         if pat.search(text):
             tags.append(label)
-    # "破解" implies "无码" if not already tagged; keep distinct & deterministic
+    # UC includes Chinese subtitles. Never infer LTX from UC or a generic U tag.
     if "破解" in tags and "中字" not in tags:
         if re.search(r"[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])", text, re.I):
             tags.append("中字")
@@ -205,7 +205,7 @@ def parse_media_identity(
     stem = p.stem
     parent_name = p.parent.name if p.parent else ""
     combined_for_tags = f"{parent_name} {stem}"
-    version_tags = extract_version_tags(combined_for_tags)
+    version_tags = extract_version_tags(combined_for_tags, filename=p.name)
     disc_part = extract_disc_part(stem)
 
     if explicit_number and explicit_number.strip():

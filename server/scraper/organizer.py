@@ -96,6 +96,8 @@ def build_version_suffix(version_tags: list[str]) -> str:
     parts: list[str] = []
     has_u = any(t in tags for t in ("破解", "无码破解", "无码流出", "无码", "UNCENSORED", "U", "UC"))
     has_c = any(t in tags for t in ("中字", "中文字幕", "字幕", "C", "UC", "CH"))
+    if "LTX" in tags:
+        parts.append("LTX")
     if has_u and has_c:
         parts.append("UC")
     elif has_u:

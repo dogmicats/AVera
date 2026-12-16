@@ -119,7 +119,7 @@ export const MarkBadges: React.FC<MarkBadgesProps> = ({
     if (m === '无码' || m === '流出') {
       return 'bg-black/82 backdrop-blur-md text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.55)] shadow-[0_2px_8px_rgba(0,0,0,0.5)] font-semibold';
     }
-    if (m === '破解') {
+    if (m === '破解' || m === 'LTX') {
       return 'bg-black/82 backdrop-blur-md text-amber-300 border border-amber-400/55 shadow-[0_2px_8px_rgba(0,0,0,0.5)] font-semibold';
     }
     return 'bg-black/80 backdrop-blur-md text-white border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.45)] font-semibold';

@@ -33,7 +33,7 @@ from server.media.classifier import (
     parse_episode_info,
 )
 from server.media.fingerprint import compute_rel_path
-from server.providers.base import canonical_source_path, compute_marks
+from server.providers.base import accumulate_source_tags, canonical_source_path, compute_marks, matches_ltx_edition
 
 VALID_VISIBILITY_MODES = ("normal", "hide_home", "private")
 VALID_VIEW_MODES = ("auto", "poster_2x3", "landscape_16x9", "shorts_9x16")
@@ -183,9 +183,15 @@ def evaluate_filter_on_item(
 
     # 6. Subtitles
     has_sub_flt = flt.get("has_sub")
-    if has_sub_flt is True and not sinfo.get("has_sub"):
+    if "LTX" in req_marks or req_mosaics == ["LTX"]:
+        if not matches_ltx_edition(
+            sinfo, req_marks, has_sub_flt if isinstance(has_sub_flt, bool) else None,
+            online=bool(flt.get("online_only")), folders=scopes,
+        ):
+            return False
+    elif has_sub_flt is True and not sinfo.get("has_sub"):
         return False
-    if has_sub_flt is False and sinfo.get("has_sub"):
+    elif has_sub_flt is False and sinfo.get("has_sub"):
         return False
 
     # 7. Duration bucket & orientation & has_metadata
@@ -352,22 +358,7 @@ class SmartGroupService:
             if s["is_online"]:
                 slot["online"] = True
             slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
-            vtags = json.loads(s["version_tags_json"] or "[]")
-            slot["vtags"].update(vtags)
-            if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
-                slot["has_sub"] = True
-            mi = json.loads(s["media_info_json"] or "{}")
-            mos = str(mi.get("mosaic") or "").upper()
-            if mos:
-                slot["mosaics"].add(mos)
-            for t in vtags:
-                tu = str(t).upper()
-                if t in ("破解",) or tu in ("CRACKED", "UC"):
-                    slot["mosaics"].add("CRACKED")
-                elif t in ("流出",) or tu == "LEAKED":
-                    slot["mosaics"].add("LEAKED")
-                elif t in ("无码",) or tu in ("UNCENSORED", "U"):
-                    slot["mosaics"].add("UNCENSORED")
+            accumulate_source_tags(slot, s, location=(lk, rp))
 
         rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
         return rows, src_info
@@ -522,22 +513,7 @@ class SmartGroupService:
                 if s["is_online"]:
                     sinfo["online"] = True
                 sinfo["max_duration"] = max(sinfo["max_duration"], int(s["duration_sec"] or 0))
-                vtags = json.loads(s["version_tags_json"] or "[]")
-                sinfo["vtags"].update(vtags)
-                if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
-                    sinfo["has_sub"] = True
-                mi = json.loads(s["media_info_json"] or "{}")
-                mos = str(mi.get("mosaic") or "").upper()
-                if mos:
-                    sinfo["mosaics"].add(mos)
-                for t in vtags:
-                    tu = str(t).upper()
-                    if t in ("破解",) or tu in ("CRACKED", "UC"):
-                        sinfo["mosaics"].add("CRACKED")
-                    elif t in ("流出",) or tu == "LEAKED":
-                        sinfo["mosaics"].add("LEAKED")
-                    elif t in ("无码",) or tu in ("UNCENSORED", "U"):
-                        sinfo["mosaics"].add("UNCENSORED")
+                accumulate_source_tags(sinfo, s, location=(lk, rp))
 
             changed = 0
             resolve = self._library_rules(cconn, user_id, focus=item_id)

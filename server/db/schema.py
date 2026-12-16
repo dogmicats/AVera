@@ -1287,6 +1287,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     # Data-only migration. Run the same Python predicate used by interactive filtering.
     (7, "Apply saved release years to existing rule-based group members", ""),
     (8, "Retired catalog IDs and indexed metadata provenance", CATALOG_SCHEMA_V8),
+    (9, "Recover missing LTX marks from registered source names", ""),
 ]
 
 USER_SCHEMA_V7 = """

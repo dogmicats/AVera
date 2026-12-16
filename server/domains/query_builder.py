@@ -29,7 +29,7 @@ from server.media.creator_titles import locked_title, presentation_title
 from server.ingest.inventory import source_condition
 from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
 from server.domains.library_art import cached_stills, cover_hint
-from server.providers.base import compute_marks
+from server.providers.base import accumulate_source_tags, compute_marks, matches_ltx_edition
 
 _SQLITE_IN_BATCH = 500
 _PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
@@ -336,24 +336,7 @@ class UnifiedQueryBuilder:
                 slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
                 if s["is_online"]:
                     slot["online"] = True
-                vtags = json.loads(s["version_tags_json"] or "[]")
-                slot["vtags"].update(vtags)
-                subtitled = bool(s["has_external_sub"]) or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags)
-                slot.setdefault("file_marks", set()).add(tuple(compute_marks(vtags, has_external_sub=subtitled)))
-                if subtitled:
-                    slot["has_sub"] = True
-                mi = json.loads(s["media_info_json"] or "{}")
-                mos = str(mi.get("mosaic") or "").upper()
-                if mos:
-                    slot["mosaics"].add(mos)
-                for t in vtags:
-                    tu = str(t).upper()
-                    if t in ("破解",) or tu in ("CRACKED", "UC"):
-                        slot["mosaics"].add("CRACKED")
-                    elif t in ("流出",) or tu == "LEAKED":
-                        slot["mosaics"].add("LEAKED")
-                    elif t in ("无码",) or tu in ("UNCENSORED", "U"):
-                        slot["mosaics"].add("UNCENSORED")
+                accumulate_source_tags(slot, s, location=(lk_s, rp_s), kind=kind)
 
             item_actor_ids: dict[int, list[int]] = {}
             for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors" + only, arg):
@@ -1210,9 +1193,17 @@ class UnifiedQueryBuilder:
 
                 if ctype_vals and str(r["content_type"] or "").upper() not in ctype_vals:
                     continue
-                if sub_raw in ("1", "true", "yes") and not sinfo["has_sub"]:
+                if "LTX" in req_marks_filter or mosaic_vals == ["LTX"]:
+                    subtitles = (True if sub_raw in ("1", "true", "yes") else
+                                 False if sub_raw in ("0", "false", "no") else None)
+                    if not matches_ltx_edition(
+                        sinfo, req_marks_filter, subtitles, online=online_only, stock=stock,
+                        folders=folder_scopes_parsed, libraries=tuple(req_lib_keys),
+                    ):
+                        continue
+                elif sub_raw in ("1", "true", "yes") and not sinfo["has_sub"]:
                     continue
-                if sub_raw in ("0", "false", "no") and sinfo["has_sub"]:
+                elif sub_raw in ("0", "false", "no") and sinfo["has_sub"]:
                     continue
                 if multi_raw == "1" and sinfo["count"] < 2:
                     continue

@@ -878,6 +878,7 @@ function Collections() {
                 <option value="中字">中字</option>
                 <option value="无码">无码</option>
                 <option value="破解">破解</option>
+                <option value="LTX">LTX</option>
               </select>
             </>
           )}

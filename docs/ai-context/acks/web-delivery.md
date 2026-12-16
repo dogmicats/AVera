@@ -1172,3 +1172,21 @@ Neon 独立建议补标签、相似片、组合筛选、改动记录、撤销与
 
 ### 05R8-L · 2026-12-17 00:44:27 · 模型兼容性小范围复核
 用户同意专门增加一位排障协作者。复核指出没有 param 的服务商文字可同时出现温度与推理，不能误判成开关不支持。继续限定 server/ai/llm_core.py 与 tests/test_llm_response_diagnostics.py，只对明确字段错误兼容。仍无模型调用。沿用同批前端与数据回退点，仅补受影响的服务端。
+
+### 05R8 验收 · 2026-12-17 00:54:55
+- 8780 备份、旧版恢复与隔离验证后切换。接收目录权限不变，额外两项业务云盘只读，样片目录单独隔离。全库有片源 12974、仅资料 4662、全部 17636。订阅池和原选择、队列摘要原样。主页资源、账号鉴权与补选规模使用真实服务核对。主站和子路径曾收到 1033，按既有授权仅恢复共享隧道，内网及公网均再次验到本批网页。
+- 当前模型路径、接口、温度、禁用推理及凭据是否存在和独立读库预期相符，旧版没有保存四次失败的返回细分。临时协作只跑隔离真实 HTTP，模型调用没有增加。记录独立复核的后续测试隔离、等待期间暂停等风险。
+
+### 05R9-A · 2026-12-17 01:04:03 · LTX 文件识别
+开发主线整合接单。用户明确同意把三种 restored 后缀按 LTX 识别。修正 server/db/canonical.py、server/providers/local_dir.py、server/providers/base.py 与必要查询、筛选、旧库修复的最小适配及测试；网页 apps/web/src/pages/LibraryPage.tsx、移动 apps/mobile/lib/ 对应已有筛选与版本入口另行登记具体文件。沿用本人和来源权限，不改文件与已确认归属，不把普通破解一概视作 LTX。鸿蒙冻结，当前线上不启用新订阅派发。
+
+### 05R9-B · 2026-12-17 01:06:47 · 多端与独立候选登记
+- LTX 影片与演员筛选、标记颜色、常用条件，候选修改网页 apps/web/src/pages/{LibraryPage,ActorDetailPage,AdvancedFilterPage,MinePage}.tsx、components/media/MarkBadges.tsx，Flutter apps/mobile/lib/core/{browse_options,formatters}.dart。MinePage 的原批并行差异继续单独保留。服务端同源标签及旧资料补齐登记 server/domains/{query_builder,smart_groups}.py、server/scraper/{organizer,quality}.py、server/db/{canonical,connection,schema}.py、server/ingest/{inventory,sniffer}.py 以及 tests/test_ltx*.py，实际按影响范围调整，不重写个人选择。
+- 另一个已授权会话的版本升级请求只在隔离副本核对，预留 server/downloads/*、server/plugins/manager.py、server/api/v1/downloads.py、server/db/schema.py、tests/test_download_upgrade.py。与本次 NAS 不共用工作树，不开投递。用户停止小说专项，该方向不继续。鸿蒙仍冻结。
+
+### 05R9-C · 2026-12-17 01:10:39 · 历史片源标记
+服务端新增 server/db/ltx.py 与 tests/test_ltx_sources.py，复用既有目录标签和数据库迁移入口，按文件名判定，资源库上不取媒体、不接入下载。多端候选 nine-ltx-filter 仅增加七处常用选项与原配色复用。额外核对 server/scraper/affix_learner.py 避免学习时剔除版本证据。旧标签只增补，不把标题、人名或文件夹误当成该文件的新版证据。
+
+### 05R9-D · 2026-12-17 01:23:56 · 版本组合与升级边界独立复核
+- Neon 高额度以脱敏摘要独立复核，要求核对同文件、叶名边界、刷新和回执卡住等风险，同意识别部分在前两类补测后交付。Codex 赞同并追加可播性和目录反例。旧判断复现原版在线导致离线 LTX 被列入。改为限定 LTX 那份文件。两条合成作品仅一条同时含 LTX 和中字，网页选择保存、重进、窄屏均一致。全量及增量分组、时间戳、断电回退、大小写和普通破解的反例通过。识别改动只读文件名。
+- 上一批单条授权取回已核对，一次真实发送和一条回执，独立本地副本与原资源字节和摘要一致，外部进程已关闸。原队列与待核实摘要未变。版本升级留独立工作区，仅供合成联调，首发条件、回执丢失及停权仍需复核，不随识别功能启用。

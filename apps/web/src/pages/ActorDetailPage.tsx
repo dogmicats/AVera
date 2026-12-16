@@ -1283,7 +1283,7 @@ export const ActorDetailPage: React.FC = () => {
                 className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36 max-w-full"
               />
             </div>
-            {(['中字', '破解', '4K'] as const).map((mk) => (
+            {(['中字', '破解', 'LTX', '4K'] as const).map((mk) => (
               <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
                 {mk}
               </GlassCapsule>

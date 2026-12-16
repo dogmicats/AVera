@@ -141,6 +141,7 @@ String remainText(double position, double duration) {
 Color markColor(String label) {
   switch (label) {
     case '破解':
+    case 'LTX':
       return const Color(0xFFFF6B8A);
     case '流出':
       return const Color(0xFFFFB454);
