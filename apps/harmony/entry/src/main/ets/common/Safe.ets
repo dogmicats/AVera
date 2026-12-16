@@ -1,5 +1,5 @@
 import {
-  CommentItem, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
+  CommentItem, CoverHint, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
   SourceLabel, MediaFile, MediaItem, MediaPalette, ResumeVersion, StatKV,
   PosterRef, StreamItem, StreamList, SuggestItem, SuggestResult, SuggestTotals, emptySuggestTotals,
   SearchHistoryItem, SearchHistoryList
@@ -131,6 +131,24 @@ function strList(value: string[]): string[] {
   return out;
 }
 
+function safeCoverHint(raw: CoverHint | undefined): CoverHint | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object') {
+    return undefined;
+  }
+  const title: string = typeof raw.title === 'string' ? raw.title.trim() : '';
+  const creator: string = typeof raw.creator === 'string' ? raw.creator.trim() : '';
+  const group: string = typeof raw.group === 'string' ? raw.group.trim() : '';
+  if (title.length === 0 && creator.length === 0 && group.length === 0) {
+    return undefined;
+  }
+  const variant: number = typeof raw.variant === 'number' ? Math.trunc(num(raw.variant)) : 0;
+  return {
+    title: title, creator: creator, group: group,
+    detail: typeof raw.detail === 'string' ? raw.detail.trim() : '',
+    variant: ((variant % 6) + 6) % 6, cloud: raw.cloud === true
+  };
+}
+
 export function safeItem(raw: MediaItem): MediaItem {
   const item: MediaItem = {
     id: 0, number: '', title: '', plot: '', actors: [], tags: [], studio: '', series: '',
@@ -154,6 +172,7 @@ export function safeItem(raw: MediaItem): MediaItem {
   item.content_type = str(raw.content_type);
   item.score = num(raw.score);
   item.poster = str(raw.poster);
+  item.cover_hint = safeCoverHint(raw.cover_hint);
   item.fanart = str(raw.fanart);
   const rawLiveWide: string | undefined = raw.live_cover_wide;
   item.live_cover_wide = rawLiveWide !== undefined && rawLiveWide !== null &&
@@ -307,6 +326,7 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.content_type = str(raw.content_type);
   d.score = num(raw.score);
   d.poster = str(raw.poster);
+  d.cover_hint = safeCoverHint(raw.cover_hint);
   d.fanart = str(raw.fanart);
   const rawLiveWide: string | undefined = raw.live_cover_wide;
   d.live_cover_wide = rawLiveWide !== undefined && rawLiveWide !== null &&

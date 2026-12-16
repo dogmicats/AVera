@@ -14,7 +14,17 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  for (final mode in ['control', 'offline', 'identity', 'viewer']) {
+  for (final mode in [
+    'control',
+    'offline',
+    'identity',
+    'viewer',
+    'retry',
+    'wrong',
+    'malformed',
+    'full',
+    'badId',
+  ]) {
     testWidgets('Media warmup settings · $mode', (tester) async {
       const endpoint = '/api/user/warmup';
       const actorTask = '/api/user/actors/7/live-portrait/task';
@@ -23,7 +33,14 @@ void main() {
       final posts = <Map<String, dynamic>>[];
       final coverResponse = Completer<void>();
       var paused = false;
-      var state = 'paused';
+      final isMiss = const {
+        'retry',
+        'wrong',
+        'malformed',
+        'full',
+        'badId',
+      }.contains(mode);
+      var state = isMiss ? 'miss' : 'paused';
       var error = false;
       var hold = false;
       var otherUser = false;
@@ -34,7 +51,7 @@ void main() {
         final previousUser = !otherUser;
         final job = <String, dynamic>{
           'state': state,
-          'actor_id': 7,
+          'actor_id': mode == 'badId' ? 7.2 : 7,
           'checked': 1,
           'frames': 2,
           'auto': false,
@@ -47,6 +64,23 @@ void main() {
           posts.add(data);
           if (path == endpoint) {
             if (data['lane'] == 'covers') paused = data['paused'] as bool;
+          } else if (path == '/api/user/actors/7/live-portrait') {
+            if (mode == 'retry') {
+              await coverResponse.future;
+              state = 'pending';
+            }
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'ok': true,
+                  'state': mode == 'full' ? 'full' : 'pending',
+                  if (mode != 'malformed') 'actor_id': mode == 'wrong' ? 8 : 7,
+                  'message': '已接受新任务',
+                }),
+              ),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
           } else if (path == actorTask) {
             state =
                 const {
@@ -166,7 +200,49 @@ void main() {
       }
       expect(find.textContaining('空闲 · 自动预热已开启'), findsOneWidget);
       expect(find.textContaining('本轮有失败'), findsOneWidget);
-      if (mode == 'control') {
+      if (isMiss) {
+        final retry = find.widgetWithText(TextButton, '再找一批');
+        expect(find.widgetWithText(TextButton, '停止'), findsNothing);
+        if (mode == 'badId') {
+          expect(retry, findsNothing);
+          expect(posts, isEmpty);
+        } else {
+          expect(retry, findsOneWidget);
+          await tester.ensureVisible(retry);
+          await tester.pumpAndSettle();
+          await tester.tap(retry);
+          if (mode == 'retry') {
+            await tester.tap(retry);
+            await tester.pump(const Duration(milliseconds: 30));
+            expect(posts, hasLength(1));
+            coverResponse.complete();
+          }
+          await tester.pumpAndSettle();
+          expect(posts, [
+            {'background': true, 'regenerate': false},
+          ]);
+          expect(paths[1], '/api/user/actors/7/live-portrait');
+          if (mode == 'retry') {
+            expect(retry, findsNothing);
+            expect(find.widgetWithText(TextButton, '停止'), findsOneWidget);
+            state = 'miss';
+            await tap(find.widgetWithText(TextButton, '刷新进度'));
+            expect(retry, findsOneWidget);
+            expect(find.widgetWithText(TextButton, '停止'), findsNothing);
+            expect(posts, hasLength(1));
+            expect(paths.last, endpoint);
+          } else {
+            expect(retry, findsOneWidget);
+            expect(find.widgetWithText(TextButton, '停止'), findsNothing);
+            expect(find.textContaining('已接受新任务'), findsNothing);
+            expect(
+              find.textContaining(mode == 'full' ? '队列已满' : '无法确认'),
+              findsOneWidget,
+            );
+            expect(paths, hasLength(2));
+          }
+        }
+      } else if (mode == 'control') {
         await tap(find.widgetWithText(TextButton, '暂停').first);
         expect(paused, isTrue);
         await tap(find.widgetWithText(TextButton, '恢复').first);

@@ -818,6 +818,7 @@ class AveraCachedImage extends StatelessWidget {
     this.width,
     this.height,
     this.borderRadius,
+    this.errorWidget,
   });
 
   final String url;
@@ -825,13 +826,14 @@ class AveraCachedImage extends StatelessWidget {
   final double? width;
   final double? height;
   final BorderRadius? borderRadius;
+  final Widget? errorWidget;
 
   @override
   Widget build(BuildContext context) {
     final pal = AveraThemeScope.paletteOf(context);
     Widget img;
     if (url.isEmpty) {
-      img = _placeholder(pal);
+      img = errorWidget ?? _placeholder(pal);
     } else {
       img = CachedNetworkImage(
         imageUrl: url,
@@ -840,7 +842,7 @@ class AveraCachedImage extends StatelessWidget {
         fit: fit,
         fadeInDuration: const Duration(milliseconds: 180),
         placeholder: (_, _) => _placeholder(pal),
-        errorWidget: (_, _, _) => _placeholder(pal),
+        errorWidget: (_, _, _) => errorWidget ?? _placeholder(pal),
       );
     }
     if (borderRadius != null) {

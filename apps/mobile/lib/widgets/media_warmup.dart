@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../core/api_client.dart' show ApiException;
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 
@@ -36,7 +37,7 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
     'paused': '已暂停',
     'stopped': '已停止',
     'changed': '素材已变更',
-    'miss': '未找到可用画面',
+    'miss': '未找到合适画面',
     'error': '制作失败',
     'full': '队列已满',
     'ready': '已完成',
@@ -48,6 +49,7 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
   bool _showAllJobs = false;
   bool _noticeIsError = false;
   String _notice = '';
+  int? _jobNoticeActor;
   final Set<String> _expandedReasons = <String>{};
 
   bool _stillValid() {
@@ -65,6 +67,7 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
     final endpoint = app.api;
     final isPost = lane != null && paused != null;
     setState(() {
+      _jobNoticeActor = null;
       _busy = true;
       _notice = '';
       _noticeIsError = false;
@@ -102,33 +105,56 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
   }
 
   Future<void> _controlJob(int actorId, String name, String action) async {
-    if (!mounted || _busy) return;
+    if (!mounted || _busy || actorId <= 0) return;
+    final isRetry = action == 'retry';
+    if (isRetry &&
+        !_jobs().any(
+          (job) =>
+              _actorId(job['actor_id']) == actorId && job['state'] == 'miss',
+        )) {
+      return;
+    }
     final app = AveraAppScope.of(context);
     if (!_stillValid()) return;
     final endpoint = app.api;
     setState(() {
+      _jobNoticeActor = actorId;
       _busy = true;
       _notice = '';
       _noticeIsError = false;
     });
     try {
       final res = await endpoint.postJson(
-        '/api/user/actors/$actorId/live-portrait/task',
-        body: {'action': action},
+        isRetry
+            ? '/api/user/actors/$actorId/live-portrait'
+            : '/api/user/actors/$actorId/live-portrait/task',
+        body:
+            isRetry
+                ? <String, dynamic>{'background': true, 'regenerate': false}
+                : <String, dynamic>{'action': action},
       );
       if (!_stillValid()) return;
-      if (res['ok'] != true ||
-          res['state'] is! String ||
-          (res['state'] != 'idle' && _toInt(res['actor_id']) != actorId)) {
+      final state = (res['state'] ?? '').toString();
+      if (state == 'full') {
+        _notice = '制作队列已满，未加入新任务。可以先处理排队中的任务。';
+        _noticeIsError = true;
+        return;
+      }
+      const accepted = {'pending', 'running', 'paused', 'ready'};
+      if (res['ok'] != true) {
         _notice = _errorText(res, '任务操作未生效，请稍后重试。');
         _noticeIsError = true;
         return;
       }
-      final state = (res['state'] ?? '').toString();
-      final label = _stateLabel(state);
-      final msg = (res['message'] ?? '').toString().trim();
+      if (res['state'] is! String ||
+          (state != 'idle' && _actorId(res['actor_id']) != actorId) ||
+          (isRetry && !accepted.contains(state))) {
+        _notice = '暂时无法确认任务状态，请刷新查看。';
+        _noticeIsError = true;
+        return;
+      }
       _mergeJobResult(actorId, res);
-      _notice = msg.isNotEmpty ? '$name（$label）：$msg' : '$name：当前状态为$label';
+      _notice = '$name：${_stateLabel(state)}';
       _noticeIsError = false;
 
       try {
@@ -137,13 +163,25 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
         if (latest['ok'] == true && latest['lanes'] is Map) {
           _data = Map<String, dynamic>.from(latest);
           _loaded = true;
+          // A very short job may have advanced since the POST.
+          for (final row in _jobs()) {
+            if (_actorId(row['actor_id']) == actorId) {
+              _notice = '$name：${_stateLabel((row['state'] ?? '').toString())}';
+              break;
+            }
+          }
         }
       } catch (_) {
         // Keep authoritative task state if follow-up refresh fails.
       }
-    } catch (_) {
+    } catch (err) {
       if (_stillValid()) {
-        _notice = '暂时无法确认进度，请刷新查看。';
+        _notice = switch (err is ApiException ? err.statusCode : 0) {
+          401 => '登录已过期，请重新登录。',
+          403 => '当前账号没有操作权限，请确认登录账号。',
+          404 => '演员资料已有变化，请刷新列表。',
+          _ => '暂时无法确认进度，请刷新查看。',
+        };
         _noticeIsError = true;
       }
     } finally {
@@ -161,10 +199,10 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
               (item) =>
                   task['state'] != 'idle' ||
                   item is! Map ||
-                  _toInt(item['actor_id']) != actorId,
+                  _actorId(item['actor_id']) != actorId,
             )
             .map((item) {
-              if (item is Map && _toInt(item['actor_id']) == actorId) {
+              if (item is Map && _actorId(item['actor_id']) == actorId) {
                 final merged = Map<String, dynamic>.from(item);
                 for (final k in const [
                   'state',
@@ -205,7 +243,10 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
     return raw.whereType<Map>().map(Map<String, dynamic>.from).toList();
   }
 
-  int? _toInt(dynamic value) => value is num ? value.toInt() : null;
+  int? _actorId(dynamic value) => value is int && value > 0 ? value : null;
+
+  int? _toInt(dynamic value) =>
+      value is num && value.isFinite ? value.toInt() : null;
 
   String _stateLabel(String state) =>
       _stateLabels[state] ?? (state.isNotEmpty ? state : '未知状态');
@@ -428,11 +469,12 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
     final name = rawName.isNotEmpty ? rawName : '未命名演员';
     final state = (job['state'] ?? '').toString();
     final message = (job['message'] ?? '').toString().trim();
-    final actorId = _toInt(job['actor_id']);
+    final actorId = _actorId(job['actor_id']);
     final auto = job['auto'];
     final updated = _formatUpdated(job['updated']);
     final isRunning = state == 'running' || state == 'pending';
     final isPaused = state == 'paused';
+    final isMiss = state == 'miss';
     final reasonKey = '${actorId ?? index}:$name';
     final longMsg = message.length > 72;
     final expanded = _expandedReasons.contains(reasonKey);
@@ -531,6 +573,15 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
                 ),
               ),
           ],
+          if (_noticeIsError &&
+              actorId != null &&
+              actorId == _jobNoticeActor) ...[
+            const SizedBox(height: 6),
+            Text(
+              _notice,
+              style: const TextStyle(fontSize: 12, color: AveraTokens.danger),
+            ),
+          ],
           if (isPaused && auto == true) ...[
             const SizedBox(height: 4),
             Text(
@@ -538,7 +589,9 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
               style: TextStyle(fontSize: 11, color: ink),
             ),
           ],
-          if (actorId != null && actorId > 0 && (isRunning || isPaused)) ...[
+          if (actorId != null &&
+              actorId > 0 &&
+              (isRunning || isPaused || isMiss)) ...[
             const SizedBox(height: 4),
             Wrap(
               spacing: 6,
@@ -553,6 +606,15 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
                             : () => _controlJob(actorId, name, 'pause'),
                     child: const Text('暂停'),
                   ),
+                if (isMiss)
+                  TextButton(
+                    style: _btnStyle(ink),
+                    onPressed:
+                        _busy
+                            ? null
+                            : () => _controlJob(actorId, name, 'retry'),
+                    child: const Text('再找一批'),
+                  ),
                 if (isPaused)
                   TextButton(
                     style: _btnStyle(ink),
@@ -562,12 +624,19 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
                             : () => _controlJob(actorId, name, 'resume'),
                     child: Text(auto == true ? '继续（转手动）' : '继续'),
                   ),
-                TextButton(
-                  style: _btnStyle(AveraTokens.danger),
-                  onPressed:
-                      _busy ? null : () => _controlJob(actorId, name, 'stop'),
-                  child: const Text('停止'),
-                ),
+                if (isRunning)
+                  TextButton(
+                    style: _btnStyle(ink),
+                    onPressed: _busy ? null : () => _requestWarmup(),
+                    child: const Text('刷新进度'),
+                  ),
+                if (isRunning || isPaused)
+                  TextButton(
+                    style: _btnStyle(AveraTokens.danger),
+                    onPressed:
+                        _busy ? null : () => _controlJob(actorId, name, 'stop'),
+                    child: const Text('停止'),
+                  ),
               ],
             ),
           ],
@@ -652,7 +721,12 @@ class _MediaWarmupCardState extends State<_SessionWarmup> {
               cardHi: pal.cardHi,
               textColor: pal.ink,
             ),
-          if (_notice.isNotEmpty)
+          if (_notice.isNotEmpty &&
+              !visibleJobs.any(
+                (j) =>
+                    _jobNoticeActor != null &&
+                    _actorId(j['actor_id']) == _jobNoticeActor,
+              ))
             _banner(
               _notice,
               cardHi: pal.cardHi,

@@ -97,17 +97,151 @@ class _PosterCardState extends State<PosterCard> {
     );
   }
 
+  Widget _coverHintBox(
+    CoverHint h,
+    AveraPalette pal, {
+    bool hasCaption = false,
+  }) {
+    final v = h.variant % 6;
+    const b = [Alignment.topLeft, Alignment.topCenter, Alignment.topRight];
+    const e = [
+      Alignment.bottomRight,
+      Alignment.bottomCenter,
+      Alignment.bottomLeft,
+    ];
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.25,
+      child: LayoutBuilder(
+        builder: (_, c) {
+          final compact = c.maxWidth < 110 || c.maxHeight < 155;
+          final sub =
+              hasCaption || compact
+                  ? h.creator
+                  : [
+                    h.creator,
+                    h.group,
+                  ].where((s) => s.isNotEmpty).toSet().join(' · ');
+          final tiny = c.maxHeight < 100 || c.maxWidth < 72;
+          final highlight = Color.alphaBlend(pal.soft, pal.cardHi);
+          return Container(
+            padding: EdgeInsets.fromLTRB(
+              compact ? 7 : 10,
+              tiny ? 6 : 24,
+              compact ? 7 : 10,
+              compact ? 10 : 14,
+            ),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: b[v % 3],
+                end: e[v % 3],
+                colors:
+                    v.isEven ? [highlight, pal.card] : [pal.card, highlight],
+              ),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (!tiny)
+                  Row(
+                    children: [
+                      Container(
+                        width: compact ? 18 : 24,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: v.isEven ? pal.accent : pal.accent2,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      if (h.cloud) ...[
+                        const SizedBox(width: 4),
+                        Container(
+                          width: 6,
+                          height: 3,
+                          decoration: BoxDecoration(
+                            color: v.isEven ? pal.accent2 : pal.accent,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                if (sub.isNotEmpty && (c.maxHeight >= 80 || h.title.isEmpty)) ...[
+                  const SizedBox(height: 5),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: compact ? 9.5 : 10.5,
+                      color: pal.ink,
+                    ),
+                  ),
+                ],
+                if (h.title.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Flexible(
+                    child: Text(
+                      h.title,
+                      maxLines: compact ? 3 : 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: compact ? 11.5 : 13,
+                        fontWeight: FontWeight.w700,
+                        height: 1.25,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+                if (!hasCaption && !compact && h.detail.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    h.detail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final item = widget.item;
-    final posterUrl = app.api.resolveUrl(item.bestPoster);
+    final hint = item.coverHint;
+    final explicit =
+        item.poster.trim().isNotEmpty ? item.poster.trim() : item.fanart.trim();
+    final posterUrl =
+        hint != null
+            ? (explicit.isEmpty ? '' : app.api.resolveUrl(explicit))
+            : app.api.resolveUrl(item.bestPoster);
     final displayTitle = formatDisplayTitle(
       item,
       fields: app.preferences.cardTitleFields,
       separator: app.preferences.cardTitleSeparator,
     );
+    final simpleCaption =
+        hint != null &&
+        posterUrl.isEmpty &&
+        app.preferences.cardTitleFields.join(',') == 'number,title,actors';
+    final coverCaption =
+        simpleCaption
+            ? [
+              if (item.number != hint.title) item.number,
+              hint.group,
+            ].where((part) => part.isNotEmpty).toSet().join(' · ')
+            : '';
     final ratio = item.history.progressRatio;
     final sc = scoreText(item.score);
 
@@ -122,7 +256,15 @@ class _PosterCardState extends State<PosterCard> {
         children: [
           AspectRatio(
             aspectRatio: 0.704,
-            child: AveraCachedImage(url: posterUrl, fit: BoxFit.cover),
+            child:
+                hint != null && posterUrl.isEmpty
+                    ? _coverHintBox(hint, pal, hasCaption: simpleCaption)
+                    : AveraCachedImage(
+                      url: posterUrl,
+                      fit: BoxFit.cover,
+                      errorWidget:
+                          hint != null ? _coverHintBox(hint, pal) : null,
+                    ),
           ),
 
           // Offline cold-drive indicator (top-left)
@@ -248,32 +390,84 @@ class _PosterCardState extends State<PosterCard> {
         mainAxisSize: MainAxisSize.min,
         children: [
           posterBox,
-          const SizedBox(height: 6),
-          Text(
-            item.number.isNotEmpty ? item.number : displayTitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: AveraTokens.textPrimary,
+          if (simpleCaption) ...[
+            if (coverCaption.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                coverCaption,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: AveraTokens.textPrimary,
+                ),
+              ),
+            ],
+            if (hint.detail.isNotEmpty || hint.cloud) ...[
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  if (hint.cloud) ...[
+                    const Icon(
+                      Icons.cloud_outlined,
+                      size: 12,
+                      color: AveraTokens.textDim,
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  Flexible(
+                    child: Text(
+                      hint.detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ] else ...[
+            const SizedBox(height: 6),
+            Text(
+              item.number.isNotEmpty ? item.number : displayTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: AveraTokens.textPrimary,
+              ),
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            item.number.isNotEmpty
-                ? (displayTitle.startsWith(item.number)
-                    ? displayTitle.replaceFirst(RegExp('^${RegExp.escape(item.number)}\\s*[·\\-]?\\s*'), '').trim()
-                    : displayTitle)
-                : (item.actors.isNotEmpty ? item.actors.join(' / ') : ' '),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 10.5,
-              color: AveraTokens.textDim,
+            const SizedBox(height: 2),
+            Text(
+              item.number.isNotEmpty
+                  ? (displayTitle.startsWith(item.number)
+                      ? displayTitle
+                          .replaceFirst(
+                            RegExp(
+                              '^${RegExp.escape(item.number)}\\s*[·\\-]?\\s*',
+                            ),
+                            '',
+                          )
+                          .trim()
+                      : displayTitle)
+                  : (item.actors.isNotEmpty ? item.actors.join(' / ') : ' '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 10.5,
+                color: AveraTokens.textDim,
+              ),
             ),
-          ),
-          if (widget.showDate && item.releaseDate.length >= 4) ...[
+          ],
+          if (widget.showDate &&
+              item.releaseDate.length >= 4 &&
+              (!simpleCaption ||
+                  !hint.detail.contains(dateText(item.releaseDate)))) ...[
             const SizedBox(height: 2),
             Text(
               dateText(item.releaseDate),

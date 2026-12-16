@@ -131,6 +131,41 @@ class MediaHistory {
   }
 }
 
+class CoverHint {
+  const CoverHint({
+    this.creator = '',
+    this.title = '',
+    this.group = '',
+    this.detail = '',
+    this.variant = 0,
+    this.cloud = false,
+  });
+  final String creator, title, group, detail;
+  final int variant;
+  final bool cloud;
+  static CoverHint? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    String field(String key) {
+      final value = raw[key];
+      return value is String ? value.trim() : '';
+    }
+
+    final v = _parseFiniteNum(raw['variant'])?.toInt() ?? 0;
+    final hint = CoverHint(
+      creator: field('creator'),
+      title: field('title'),
+      group: field('group'),
+      detail: field('detail'),
+      variant: v % 6,
+      cloud: raw['cloud'] == true || raw['cloud'] == 1,
+    );
+    if (hint.title.isEmpty && hint.creator.isEmpty && hint.group.isEmpty) {
+      return null;
+    }
+    return hint;
+  }
+}
+
 class MediaItem {
   const MediaItem({
     required this.id,
@@ -152,6 +187,7 @@ class MediaItem {
     this.poster = '',
     this.fanart = '',
     this.liveCoverWide = '',
+    this.coverHint,
     this.isOnline = true,
     this.favorite = false,
     this.sourceCount = 1,
@@ -181,6 +217,7 @@ class MediaItem {
   final String poster;
   final String fanart;
   final String liveCoverWide;
+  final CoverHint? coverHint;
   final bool isOnline;
   final bool favorite;
   final int sourceCount;
@@ -264,6 +301,7 @@ class MediaItem {
       poster: '${json['poster'] ?? json['poster_path'] ?? ''}',
       fanart: '${json['fanart'] ?? json['fanart_path'] ?? ''}',
       liveCoverWide: '${json['live_cover_wide'] ?? ''}'.trim(),
+      coverHint: CoverHint.fromJson(json['cover_hint']),
       isOnline: json['is_online'] != false && json['is_online'] != 0,
       favorite: json['favorite'] == true || json['favorite'] == 1,
       sourceCount: (json['source_count'] as num?)?.toInt() ?? 1,

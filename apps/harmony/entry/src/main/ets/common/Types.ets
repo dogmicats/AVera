@@ -1,5 +1,14 @@
 /** 与 amane-user / amane 交互的数据模型。字段名与服务端 JSON 一一对应。 */
 
+export interface CoverHint {
+  creator: string;
+  title: string;
+  group: string;
+  detail: string;
+  variant: number;
+  cloud: boolean;
+}
+
 export interface MediaItem {
   id: number;
   number: string;
@@ -22,6 +31,7 @@ export interface MediaItem {
   fanart: string;
   /** 16:9 横版 8 秒单播动图封面（服务端签名地址，缺省/空串时退回静态图）。 */
   live_cover_wide?: string;
+  cover_hint?: CoverHint;
   updated_at: string;
   position: number;
   duration: number;
@@ -156,6 +166,7 @@ export interface ItemDetail {
   fanart: string;
   /** 16:9 横版 8 秒单播动图封面（服务端签名地址，缺省/空串时退回静态图）。 */
   live_cover_wide?: string;
+  cover_hint?: CoverHint;
   favorite: boolean;
   position: number;
   duration: number;

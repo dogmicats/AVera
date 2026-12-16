@@ -46,6 +46,7 @@ export struct PosterCard {
   @State private shown: boolean = false;
   /** 按下态（缩放反馈）。 */
   @State private press: boolean = false;
+  @State private imgErrKey: string = '';
   @StorageProp('amaneFx') private fx: number = 2;
   @StorageProp('averaCardTitleFields') private titleFieldsRaw: string = 'number,title,actors';
   @StorageProp('averaCardTitleSep') private titleSep: string = ' · ';
@@ -115,6 +116,102 @@ export struct PosterCard {
     return 0;
   }
 
+  private trimTxt(v?: string): string {
+    return typeof v === 'string' ? v.trim() : '';
+  }
+
+  private coverSrc(): string {
+    const poster: string = this.trimTxt(this.item.poster);
+    return poster.length === 0 && this.item.cover_hint ? this.trimTxt(this.item.fanart) : poster;
+  }
+
+  private coverKey(): string {
+    return `${this.item.id}|${this.coverSrc()}`;
+  }
+
+  private useTextCover(): boolean {
+    return !!this.item.cover_hint && (this.coverSrc().length === 0 || this.imgErrKey === this.coverKey());
+  }
+
+  private isCompact(): boolean {
+    return !this.fluid && this.cardWidth <= 104;
+  }
+
+  private hintVar(): number {
+    return this.item.cover_hint?.variant ?? 0;
+  }
+
+  private simpleCaption(): boolean {
+    return this.useTextCover() && this.showTitle && this.titleFieldsRaw === 'number,title,actors';
+  }
+
+  private hintSub(): string {
+    const creator: string = this.trimTxt(this.item.cover_hint?.creator);
+    const group: string = this.trimTxt(this.item.cover_hint?.group);
+    if (this.simpleCaption()) {
+      return creator;
+    }
+    return creator.length > 0 && group.length > 0 && creator !== group && !this.isCompact()
+      ? `${creator} · ${group}` : (creator.length > 0 ? creator : group);
+  }
+
+  private primaryCaption(): string {
+    if (!this.simpleCaption()) {
+      return this.showNumber ? this.formattedTitle().primary
+        : (this.item.title.length > 0 ? this.item.title : this.formattedTitle().primary);
+    }
+    const code: string = this.showNumber ? this.trimTxt(this.item.number) : '';
+    const group: string = this.trimTxt(this.item.cover_hint?.group);
+    const title: string = this.trimTxt(this.item.cover_hint?.title);
+    const creator: string = this.trimTxt(this.item.cover_hint?.creator);
+    const parts: string[] = [];
+    if (code.length > 0 && code !== title && code !== creator) {
+      parts.push(code);
+    }
+    if (group.length > 0 && group !== title && group !== creator && group !== code) {
+      parts.push(group);
+    }
+    return parts.length > 0 ? parts.join(' · ') : ' ';
+  }
+
+  private secondaryCaption(): string {
+    if (!this.simpleCaption()) {
+      const secondary: string = this.showNumber ? this.formattedTitle().secondary : '';
+      return secondary.length > 0 ? secondary : ' ';
+    }
+    const detail: string = this.trimTxt(this.item.cover_hint?.detail);
+    if (this.item.cover_hint?.cloud) {
+      return detail.length > 0 ? `网盘 · ${detail}` : '网盘';
+    }
+    return detail.length > 0 ? detail : ' ';
+  }
+
+  @Builder
+  private textCover() {
+    Column({ space: this.isCompact() ? 4 : 5 }) {
+      Row().width(this.isCompact() ? 18 : 24).height(3).borderRadius(1.5).backgroundColor(this.hintVar() % 2 === 0 ? Theme.ACCENT : Theme.ACCENT2)
+      if (this.hintSub().length > 0) {
+        Text(this.hintSub()).fontSize(this.isCompact() ? 9 : 10).fontColor(Theme.ACCENT_INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      }
+      if (this.trimTxt(this.item.cover_hint?.title).length > 0) {
+        Text(this.trimTxt(this.item.cover_hint?.title)).fontSize(this.isCompact() ? 11 : 12).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT).maxLines(3).lineHeight(this.isCompact() ? 15 : 16).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      }
+      if (!this.isCompact() && !this.simpleCaption() && this.trimTxt(this.item.cover_hint?.detail).length > 0) {
+        Text(this.trimTxt(this.item.cover_hint?.detail)).fontSize(10).fontColor(Theme.TEXT_DIM).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      }
+    }
+    .width('100%').layoutWeight(1).justifyContent(FlexAlign.End).alignItems(HorizontalAlign.Start).backgroundColor(Theme.CARD).clip(true)
+    .padding({ top: this.isCompact() ? 22 : 24, bottom: this.isCompact() ? 10 : 12, left: this.isCompact() ? 7 : 9, right: this.isCompact() ? 7 : 9 })
+    .border({ width: 0.5, color: this.item.cover_hint?.cloud ? Theme.ACCENT2 : Theme.CARD_HI })
+    .linearGradient({
+      angle: 135 + this.hintVar() * 30,
+      colors: [
+        [this.hintVar() % 2 === 0 ? Theme.ACCENT_SOFT : Theme.CARD, 0],
+        [this.hintVar() % 2 === 0 ? Theme.CARD : Theme.ACCENT_SOFT, 1]
+      ]
+    })
+  }
+
   build() {
     Column() {
       Stack({ alignContent: Alignment.TopEnd }) {
@@ -123,20 +220,28 @@ export struct PosterCard {
         // 之前那层 100% 高的 Column 在 Grid 里没有确定父高，会把整个单元格撑到
         // 一屏高——带播放记录的影片出现在中间时，元素就「乱飞」（网格行高被它顶开）。
         Stack({ alignContent: Alignment.BottomStart }) {
-          if (this.fluid) {
-            Image(Store.I.img(this.item.poster))
+          if (this.useTextCover()) {
+            if (this.fluid) {
+              Column() { this.textCover() }.width('100%').aspectRatio(0.704).clip(true)
+            } else {
+              Column() { this.textCover() }.width(this.cardWidth).height(this.cardWidth * 1.42).clip(true)
+            }
+          } else if (this.fluid) {
+            Image(Store.I.img(this.coverSrc()))
               .width('100%')
               .aspectRatio(0.704)
               .objectFit(ImageFit.Cover)
               .backgroundColor(Theme.CARD)
               .alt($r('app.media.placeholder'))
+              .onError(() => { if (this.item.cover_hint) { this.imgErrKey = this.coverKey(); } })
           } else {
-            Image(Store.I.img(this.item.poster))
+            Image(Store.I.img(this.coverSrc()))
               .width(this.cardWidth)
               .height(this.cardWidth * 1.42)
               .objectFit(ImageFit.Cover)
               .backgroundColor(Theme.CARD)
               .alt($r('app.media.placeholder'))
+              .onError(() => { if (this.item.cover_hint) { this.imgErrKey = this.coverKey(); } })
           }
 
           if (this.ratio() > 0) {
@@ -218,7 +323,7 @@ export struct PosterCard {
       .width(this.fluid ? '100%' : this.cardWidth)
       .borderRadius(Theme.RADIUS)
 
-      Text(this.showNumber ? this.formattedTitle().primary : (this.item.title.length > 0 ? this.item.title : this.formattedTitle().primary))
+      Text(this.primaryCaption())
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
         .fontColor(Theme.TEXT)
@@ -228,9 +333,7 @@ export struct PosterCard {
         .margin({ top: 6 })
 
       if (this.showTitle) {
-        Text(this.showNumber
-          ? (this.formattedTitle().secondary.length > 0 ? this.formattedTitle().secondary : ' ')
-          : ' ')
+        Text(this.secondaryCaption())
           .fontSize(10.5)
           .fontColor(Theme.TEXT_DIM)
           .maxLines(1)
@@ -238,7 +341,8 @@ export struct PosterCard {
           .width(this.fluid ? '100%' : this.cardWidth)
           .margin({ top: 2 })
       }
-      if (this.showDate && this.item.release.length >= 4) {
+      if (this.showDate && this.item.release.length >= 4 &&
+        (!this.simpleCaption() || !this.secondaryCaption().includes(this.item.release.substring(0, 10)))) {
         Text(this.item.release.substring(0, 10))
           .fontSize(9.5)
           .fontColor(Theme.TEXT_FAINT)

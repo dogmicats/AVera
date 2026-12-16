@@ -89,6 +89,11 @@ interface PortraitTaskReq {
   action: string;
 }
 
+interface PortraitRetryReq {
+  background: boolean;
+  regenerate: boolean;
+}
+
 interface BadgeStyle {
   text: string;
   color: string;
@@ -122,6 +127,7 @@ export struct MediaWarmup {
   @State actingKey: string = '';
   @State data: WarmupResp | null = null;
   @State errorText: string = '';
+  @State private jobNoticeActor: number = 0;
   @State noticeText: string = '';
   @State lastLoadedAt: number = 0;
   @State showAllJobs: boolean = false;
@@ -157,6 +163,7 @@ export struct MediaWarmup {
     this.actingKey = '';
     this.data = null;
     this.errorText = '';
+    this.jobNoticeActor = 0;
     this.noticeText = '';
     this.lastLoadedAt = 0;
     this.showAllJobs = false;
@@ -317,6 +324,7 @@ export struct MediaWarmup {
     const seq: number = ++this.reqSeq;
     const reqSession: AccountSession = this.boundSession;
     this.loading = true;
+    this.jobNoticeActor = 0;
     this.errorText = '';
     if (clearNotice) {
       this.noticeText = '';
@@ -341,6 +349,14 @@ export struct MediaWarmup {
       this.loadedOnce = true;
       this.lastLoadedAt = Math.floor(Date.now() / 1000);
       this.errorText = '';
+      if (this.jobNoticeActor > 0) {
+        for (const row of this.allJobs()) {
+          if (row.actor_id === this.jobNoticeActor) {
+            this.noticeText = `${this.jobDisplayName(row)} · ${this.jobStateLabel(row.state)}`;
+            break;
+          }
+        }
+      }
       this.loading = false;
     } catch (e) {
       if (!this.canKeepResponse(seq, reqSession)) {
@@ -400,6 +416,7 @@ export struct MediaWarmup {
     const reqSession: AccountSession = this.boundSession;
     this.actingKey = `lane:${laneKey}`;
     this.errorText = '';
+    this.jobNoticeActor = 0;
     this.noticeText = '';
 
     try {
@@ -494,40 +511,55 @@ export struct MediaWarmup {
     if (job.actor_id === undefined || job.actor_id <= 0) {
       return;
     }
+    if (action === 'retry' && !this.canRetryJob(job)) {
+      return;
+    }
     const actorId: number = job.actor_id;
     const seq: number = ++this.reqSeq;
     const reqSession: AccountSession = this.boundSession;
     this.actingKey = `job:${actorId}:${action}`;
     this.errorText = '';
+    this.jobNoticeActor = actorId;
     this.noticeText = '';
 
     try {
-      const payload: PortraitTaskReq = { action: action };
-      const raw: string = await httpPost(
-        `${this.serverBase()}/api/user/actors/${actorId}/live-portrait/task`,
-        Store.I.token,
-        JSON.stringify(payload),
-        REQ_TIMEOUT_MS
-      );
+      let url: string = `${this.serverBase()}/api/user/actors/${actorId}/live-portrait/task`;
+      let body: string = '';
+      if (action === 'retry') {
+        const retryPayload: PortraitRetryReq = { background: true, regenerate: false };
+        url = `${this.serverBase()}/api/user/actors/${actorId}/live-portrait`;
+        body = JSON.stringify(retryPayload);
+      } else {
+        const payload: PortraitTaskReq = { action: action };
+        body = JSON.stringify(payload);
+      }
+      const raw: string = await httpPost(url, Store.I.token, body, REQ_TIMEOUT_MS);
       if (!this.canKeepResponse(seq, reqSession)) {
         return;
       }
       const parsed: PortraitTaskResp | null = raw && raw.trim().length > 0 ? JSON.parse(raw) as PortraitTaskResp : null;
+      if (parsed?.state === 'full') {
+        this.errorText = '制作队列已满，未加入新任务。可以先处理排队中的任务。';
+        this.actingKey = '';
+        return;
+      }
       if (!parsed || parsed.ok !== true) {
         const srvMsg: string = parsed ? this.respError(parsed.message, parsed.error, parsed.detail) : '服务返回为空';
         this.errorText = this.friendlyError(srvMsg, '操作制作任务失败，原有数据已保留');
         this.actingKey = '';
         return;
       }
-      if (!parsed.state || (parsed.actor_id !== undefined && parsed.actor_id !== actorId)) {
+      const accepted: boolean = parsed.state === 'pending' || parsed.state === 'running' ||
+        parsed.state === 'paused' || parsed.state === 'ready';
+      if (!parsed.state || (parsed.actor_id !== undefined && parsed.actor_id !== actorId) ||
+        (action === 'retry' && (!accepted || parsed.actor_id !== actorId))) {
         this.errorText = '暂时无法确认任务状态，请刷新查看。';
         this.actingKey = '';
         return;
       }
       const who: string = this.jobDisplayName(job);
       const stLabel: string = this.jobStateLabel(parsed.state);
-      const detail: string = parsed.message ? parsed.message.trim() : '';
-      this.noticeText = detail.length > 0 ? `${who}（${stLabel}）：${detail}` : `${who}当前状态：${stLabel}`;
+      this.noticeText = `${who} · ${stLabel}`;
       this.patchLocalJob(job, parsed);
       this.loading = true;
       this.actingKey = '';
@@ -726,6 +758,11 @@ export struct MediaWarmup {
     return this.showAllJobs || list.length <= DEFAULT_JOB_LIMIT ? list : list.slice(0, DEFAULT_JOB_LIMIT);
   }
 
+  private noticeInRow(): boolean {
+    return this.jobNoticeActor > 0 &&
+      this.visibleJobs().some((job: PortraitJob) => job.actor_id === this.jobNoticeActor);
+  }
+
   private jobDisplayName(job: PortraitJob): string {
     if (job.name && job.name.trim().length > 0) {
       return job.name.trim();
@@ -747,7 +784,7 @@ export struct MediaWarmup {
       return '已完成';
     }
     if (state === 'full') {
-      return '已就绪';
+      return '队列已满';
     }
     if (state === 'stopped') {
       return '已停止';
@@ -756,7 +793,7 @@ export struct MediaWarmup {
       return '素材变动';
     }
     if (state === 'miss') {
-      return '未命中';
+      return '未找到合适画面';
     }
     if (state === 'error') {
       return '失败';
@@ -767,12 +804,17 @@ export struct MediaWarmup {
     return '未知';
   }
 
+  private canRetryJob(job: PortraitJob): boolean {
+    return this.isAdminNow && job.actor_id !== undefined && Number.isInteger(job.actor_id) &&
+      job.actor_id > 0 && job.state === 'miss';
+  }
+
   private jobStateBadge(state: string | undefined): BadgeStyle {
     const text: string = this.jobStateLabel(state);
-    if (state === 'running' || state === 'ready' || state === 'full') {
+    if (state === 'running' || state === 'ready') {
       return { text: text, color: this.accentInk(), bg: this.accentSoftBg() };
     }
-    if (state === 'pending' || state === 'paused' || state === 'changed') {
+    if (state === 'pending' || state === 'paused' || state === 'changed' || state === 'full') {
       return { text: text, color: Theme.GOLD, bg: Theme.alphaOf(Theme.GOLD, 0.16) };
     }
     if (state === 'error') {
@@ -803,10 +845,11 @@ export struct MediaWarmup {
     const aid: number = job.actor_id !== undefined ? job.actor_id : -1;
     const st: string = job.state ? job.state : '';
     const upd: number = job.updated !== undefined ? job.updated : 0;
-    const msgLen: number = job.message ? job.message.length : 0;
+    const content: string = this.jobMessageText(job);
+    const error: string = this.jobNoticeActor === aid ? this.errorText : '';
     const exp: string = this.expandedReasonId === this.jobStableId(job, idx) ? 'e' : 'c';
     const act: string = this.actingKey.length > 0 ? this.actingKey : (this.loading ? 'l' : 'i');
-    return `${idx}_${aid}_${st}_${upd}_${msgLen}_${exp}_${act}_${this.themeEpoch}`;
+    return `${idx}_${aid}_${st}_${upd}_${content}_${error}_${exp}_${act}_${this.themeEpoch}`;
   }
 
   private isActingJob(job: PortraitJob, action: string): boolean {
@@ -964,6 +1007,13 @@ export struct MediaWarmup {
           .width('100%')
       }
 
+      if (this.jobNoticeActor === job.actor_id && this.errorText.length > 0) {
+        Text(this.errorText)
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.DANGER)
+          .width('100%')
+      }
+
       if (job.auto === true && job.state === 'paused') {
         Text('点继续将转为本次手动执行')
           .fontSize(Theme.T_META)
@@ -971,7 +1021,7 @@ export struct MediaWarmup {
           .width('100%')
       }
 
-      if (this.canPauseJob(job) || this.canResumeJob(job) || this.canStopJob(job)) {
+      if (this.canPauseJob(job) || this.canResumeJob(job) || this.canStopJob(job) || this.canRetryJob(job)) {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
           if (this.canPauseJob(job)) {
             Text(this.isActingJob(job, 'pause') ? '暂停中' : '暂停')
@@ -985,6 +1035,37 @@ export struct MediaWarmup {
               .opacity(this.isBusy() ? 0.5 : 1)
               .onClick(() => {
                 this.onJobAction(job, 'pause');
+              })
+          }
+
+          if (this.canPauseJob(job)) {
+            Text('刷新进度')
+              .fontSize(Theme.T_META)
+              .fontColor(this.accentInk())
+              .backgroundColor(this.accentSoftBg())
+              .borderRadius(Theme.R_PILL)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .margin({ top: 2, right: Theme.G_XS })
+              .opacity(this.isBusy() ? 0.5 : 1)
+              .enabled(!this.isBusy())
+              .onClick(() => {
+                this.onRefreshTap();
+              })
+          }
+
+          if (this.canRetryJob(job)) {
+            Text(this.isActingJob(job, 'retry') ? '查找中' : '再找一批')
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT)
+              .backgroundColor(this.cardHiBg())
+              .border({ width: 1, color: Theme.STROKE_HI })
+              .borderRadius(Theme.R_PILL)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .margin({ right: Theme.G_XS, top: 2 })
+              .opacity(this.isBusy() ? 0.5 : 1)
+              .enabled(!this.isBusy())
+              .onClick(() => {
+                this.onJobAction(job, 'retry');
               })
           }
 
@@ -1111,7 +1192,7 @@ export struct MediaWarmup {
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
-            if (this.errorText.length > 0) {
+            if (this.errorText.length > 0 && !this.noticeInRow()) {
               Text(this.errorText)
                 .fontSize(Theme.T_META)
                 .fontColor(Theme.DANGER)
@@ -1122,7 +1203,7 @@ export struct MediaWarmup {
                 .border({ width: 1, color: Theme.alphaOf(Theme.DANGER, 0.35) })
             }
 
-            if (this.noticeText.length > 0) {
+            if (this.noticeText.length > 0 && !this.noticeInRow()) {
               Text(this.noticeText)
                 .fontSize(Theme.T_META)
                 .fontColor(this.accentInk())
