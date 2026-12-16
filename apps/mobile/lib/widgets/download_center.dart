@@ -49,6 +49,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   int _seq = 0, _offset = 0, _total = 0;
   String _tab = 'active';
   bool _dispatchEnabled = true, _canDownload = true, _loading = false;
+  String _editionNotice = '';
   List<_Task> _items = const [];
   Map<String, int> _counts = const {};
   final Set<String> _busy = <String>{};
@@ -62,7 +63,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final key = '${app.api.sessionKey}|${app.username}|${app.role}|$authed';
     if (key == _sessionKey) return;
     _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0;
-    _dispatchEnabled = true; _canDownload = true; _items = const []; _counts = const {}; _busy.clear();
+    _dispatchEnabled = true; _editionNotice = ''; _canDownload = true; _items = const []; _counts = const {}; _busy.clear();
     _err = authed ? null : _Err.unauth; _loading = authed;
     if (authed) _load(fromLifecycle: true);
   }
@@ -91,6 +92,12 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       setState(() {
         _items = parsed; _counts = counts; _total = total;
         _dispatchEnabled = data['dispatch_enabled'] is bool ? data['dispatch_enabled'] as bool : true;
+        final upgrades = data['edition_dispatch'];
+        _editionNotice = upgrades is List && upgrades.isNotEmpty
+            ? (upgrades.whereType<Map>().any((e) => e['delayed'] == true)
+                ? '版本来源暂时无法核实，已暂停送出，恢复后会自动核对。'
+                : '只接收已授权的版本更新，普通任务不派发。')
+            : '';
         _canDownload = data['can_download'] is bool ? data['can_download'] as bool : true;
         _loading = false; _err = null;
       });
@@ -141,7 +148,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (RegExp(r'\b403\b').hasMatch(s) || s.contains('forbidden')) return _Err.forbidden;
     if (RegExp(r'\b(404|405|501)\b').hasMatch(s) || s.contains('not found')) return _Err.unsupported;
     if (s.contains('socket') || s.contains('timeout') || s.contains('timed out') || s.contains('connection') ||
-        s.contains('network') || s.contains('offline') || s.contains('failed host') || s.contains('handshake')) return _Err.offline;
+        s.contains('network') || s.contains('offline') || s.contains('failed host') || s.contains('handshake')) {
+      return _Err.offline;
+    }
     return _Err.failed;
   }
 
@@ -192,7 +201,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
           decoration: BoxDecoration(color: cs.secondaryContainer, borderRadius: BorderRadius.circular(10)),
           child: Row(children: [
             Icon(Icons.info_outline, size: 16, color: cs.onSecondaryContainer), const SizedBox(width: 8),
-            Expanded(child: Text(!_canDownload ? '当前账号仅可查看服务器队列状态' : '自动派发已关闭，新任务只排队。',
+            Expanded(child: Text(!_canDownload ? '当前账号仅可查看服务器队列状态' : (_editionNotice.isNotEmpty ? _editionNotice : '自动派发已关闭，新任务只排队。'),
                 maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSecondaryContainer, fontSize: 12))),
           ]),
         ),

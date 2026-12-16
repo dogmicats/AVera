@@ -286,7 +286,8 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   const [tab, setTab] = useState<DownloadTab>(initial);
   const [loadedTab, setLoadedTab] = useState<DownloadTab>(initial);
   const [offset, setOffset] = useState<number>(0);
-  const [data, setData] = useState<DownloadList | null>(null);
+  const [snapshot, setData] = useState<(DownloadList & { session: string }) | null>(null);
+  const data = snapshot?.session === sessionKey ? snapshot : null;
   const [loading, setLoading] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<{
@@ -352,14 +353,16 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     async (
       targetTab: DownloadTab,
       targetOffset: number,
-      options?: { allowRewind?: boolean; showToastOnError?: boolean },
+      options?: { allowRewind?: boolean; showToastOnError?: boolean; silent?: boolean },
     ) => {
       if (!authUser) return;
       const isSameSession = captureSession();
       const seq = ++listSeqRef.current;
 
-      setLoading(true);
-      setLoadError(null);
+      if (!options?.silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
 
       try {
         const res = await listDownloads(targetTab, targetOffset, PAGE_SIZE);
@@ -378,7 +381,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
           }
         }
 
-        setData(res);
+        setData({ ...res, session: sessionKey });
         setLoadedTab(targetTab);
         setLoadError(null);
       } catch {
@@ -394,7 +397,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
         }
       }
     },
-    [authUser, captureSession, pushToast],
+    [authUser, captureSession, pushToast, sessionKey],
   );
 
   useEffect(() => {
@@ -406,6 +409,37 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     }
     void fetchList(tab, offset, { allowRewind: true, showToastOnError: false });
   }, [authUser, sessionKey, tab, offset, fetchList]);
+
+  // Refresh the host's queue, never a provider or a login ticket. Leave
+  // confirmations, background tabs and account selection undisturbed.
+  useEffect(() => {
+    if (!authUser || !data || loading || isBossMode || cancelTarget || busyAction ||
+        settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length)) return;
+    const active = data.items.some(t => !t.paused && !t.migration_hold &&
+      ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
+      (data.dispatch_enabled || !!t.target_mark));
+    const due = data.edition_check_in;
+    if (!active && typeof due !== 'number') return;
+    const delay = loadError ? 60 : active ? 15 : Math.min(300, Math.max(0, due ?? 300)) + 18;
+    let timer: number | undefined;
+    let requested = false;
+    const refresh = () => {
+      if (requested || document.hidden || actionLockRef.current || !mountedRef.current) return;
+      requested = true;
+      void fetchList(tabRef.current, offsetRef.current, { silent: true });
+    };
+    const onVisibility = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) refresh();
+    };
+    if (!document.hidden) timer = window.setTimeout(refresh, delay * 1000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
+      settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -717,8 +751,30 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                   >
                     <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
                     <span className="text-[var(--text-primary)]">
-                      <strong className="font-medium text-[var(--ink)]">自动派发已关闭。</strong>
-                      新选择会留在这里，可调整顺序、暂停或取消。
+                      {data.edition_dispatch?.length ? (
+                        <>
+                          <strong className="font-medium text-[var(--ink)]">
+                            只接收已授权的版本更新 · {data.edition_dispatch.map(e => e.target_mark).join('、')}
+                          </strong>
+                          <span className="block mt-1">
+                            {data.edition_dispatch.some(e => e.delayed)
+                              ? '来源暂时无法核实，已暂停送出。请检查来源插件，恢复后会自动核对。'
+                              : '每 5 分钟核验一次，首次同步可能需要两轮。原片保留，普通任务不派发。'}
+                            {data.providers.some(p => p.state === 'unavailable')
+                              ? ' 原服务暂不可用，请检查对应插件。'
+                              : data.providers.some(p => p.state === 'waiting_login' ||
+                                !p.destinations.length || p.destinations.some(d => !d.name)) && (
+                                <button type="button" className="ml-1 underline underline-offset-2"
+                                  onClick={handleOpenSettingsPanel}>连接账号并选定目录</button>
+                              )}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <strong className="font-medium text-[var(--ink)]">自动派发已关闭。</strong>
+                          新选择会留在这里，可调整顺序、暂停或取消。
+                        </>
+                      )}
                     </span>
                   </div>
                 )}
@@ -825,7 +881,15 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                 <div className="border-t border-[var(--stroke)] p-4 space-y-3">
                   {data.providers.length > 0 ? (
                     <>
-                      <RoutePreferences providers={data.providers} routes={data.routes} onRefresh={handleManualRefresh} />
+                      {data.edition_dispatch?.length ? (
+                        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[var(--text-dim)]">
+                          {data.edition_routes?.map((r, i) => (
+                            <span key={i}>
+                              {r.protocol === 'magnet' ? '磁力' : 'ED2K'} → {data.providers.find(p => p.id === r.provider)?.name ?? r.provider} · {r.label}
+                            </span>
+                          ))}
+                        </div>
+                      ) : <RoutePreferences providers={data.providers} routes={data.routes} onRefresh={handleManualRefresh} />}
                       <ProviderAccess
                         providers={data.providers}
                         onProviderUpdated={handleProviderUpdated}

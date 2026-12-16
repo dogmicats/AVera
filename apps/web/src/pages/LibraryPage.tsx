@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HiddenMetadata } from '@/components/HiddenMetadata';
+import { listHiddenMetadata, restoreHiddenMetadata } from '@/api/catalogMetadata';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { useWindowVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
@@ -146,6 +148,14 @@ export const LibraryPage: React.FC = () => {
   const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected } = useApp();
   const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
+  const owner = authUser?.user_id ?? authUser?.id ?? 0;
+  const listHidden = useCallback((query: string, start: number, signal: AbortSignal) =>
+    listHiddenMetadata(owner, query, start, signal), [owner]);
+  const restoreHidden = useCallback(async (id: number) => {
+    await restoreHiddenMetadata(owner, id);
+    await Promise.all(['client-config', 'browse', 'smart-groups', 'group-preview', 'lib-hot-tags', 'home']
+      .map(key => qc.invalidateQueries({ queryKey: [key] })));
+  }, [owner, qc]);
   const prevPersonalTagScopeRef = useRef(memoryAccess.scope);
   useEffect(() => {
     if (!memoryAccess.enabled || (prevPersonalTagScopeRef.current && prevPersonalTagScopeRef.current !== memoryAccess.scope)) {
@@ -1557,7 +1567,13 @@ export const LibraryPage: React.FC = () => {
           <div className="flex items-start gap-2">
             <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">片源</span>
             <div className="min-w-0 flex-1">
-              <StockFilter values={selectedCriteria} change={setCriterion} />
+              <div className="flex flex-wrap items-center gap-2">
+                <StockFilter values={selectedCriteria} change={setCriterion} />
+                {stock === 'missing' && owner > 0 && !transport.isDemoMode() && (
+                  <HiddenMetadata key={memoryAccess.scope} total={cfg?.hidden_metadata_count ?? 0}
+                    list={listHidden} restore={restoreHidden} />
+                )}
+              </div>
             </div>
           </div>
         )}

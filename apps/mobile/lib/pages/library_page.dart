@@ -12,6 +12,7 @@ import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/list_sheets.dart';
+import '../widgets/hidden_metadata.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
@@ -60,6 +61,7 @@ class _LibraryPageState extends State<LibraryPage> {
   // Unified sort & filters
   String _sort = 'recent';
   String _order = 'desc';
+  String _stock = '';
   String _fState = '';
   String _fSub = '';
   String _fMosaic = '';
@@ -107,6 +109,7 @@ class _LibraryPageState extends State<LibraryPage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _stock = '';
       _loadSeq++;
       _gachaStills = const [];
       _items = const [];
@@ -146,7 +149,7 @@ class _LibraryPageState extends State<LibraryPage> {
     }
     if (widget.initialLibraryKey != oldWidget.initialLibraryKey &&
         widget.initialLibraryKey != null) {
-      _libraryKey = widget.initialLibraryKey!;
+      _pickLibrary(widget.initialLibraryKey!);
       _load(reset: true);
     }
   }
@@ -178,6 +181,7 @@ class _LibraryPageState extends State<LibraryPage> {
   int get _filterCount {
     var n = 0;
     for (final v in [
+      if (!_isUserTagMode) _stock,
       _fState,
       _fSub,
       _fMosaic,
@@ -210,13 +214,18 @@ class _LibraryPageState extends State<LibraryPage> {
     return _libraryKey;
   }
 
+  void _pickLibrary(String key) {
+    _libraryKey = key;
+    if (key.isNotEmpty && _stock == 'missing') _stock = '';
+  }
+
   void _cycleLibrary(AveraAppState app, int dir) {
     final keys = ['', ...app.libraries.map((l) => l.libraryKey)];
     if (keys.length <= 1) return;
     final cur = keys.indexOf(_libraryKey);
     final next = (cur + dir).clamp(0, keys.length - 1);
     if (next == cur) return;
-    setState(() => _libraryKey = keys[next]);
+    setState(() => _pickLibrary(keys[next]));
     _load(reset: true);
   }
 
@@ -273,6 +282,7 @@ class _LibraryPageState extends State<LibraryPage> {
         if (_isUserTagMode) 'facet_name': '${widget.userTagId}',
         if (!_isUserTagMode && _libraryKey.isNotEmpty) 'library_key': _libraryKey,
         if (_keyword.isNotEmpty) 'q': _keyword,
+        if (!_isUserTagMode && _stock.isNotEmpty) 'stock': _stock,
         if (_fState.isNotEmpty) 'state': _fState,
         if (_fSub.isNotEmpty) 'sub': _fSub,
         if (_fMosaic.isNotEmpty) 'mosaic': _fMosaic,
@@ -445,7 +455,7 @@ class _LibraryPageState extends State<LibraryPage> {
                     active: _libraryKey == lib.libraryKey,
                     onTap: () {
                       Navigator.of(ctx).pop();
-                      setState(() => _libraryKey = lib.libraryKey);
+                      setState(() => _pickLibrary(lib.libraryKey));
                       _load(reset: true);
                     },
                   ),
@@ -474,12 +484,25 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _openFilterSheet() {
+    final app = AveraAppScope.of(context);
+    final scope = _scopeKey(app);
+    Future<int>? hiddenCount;
+    Future<int> countHidden() async {
+      try {
+        final config = await app.api.getJson('/api/user/config');
+        if (!mounted || scope != _scopeKey(app)) return 0;
+        return (config['hidden_metadata_count'] as num?)?.toInt() ?? 0;
+      } catch (_) {
+        return 0;
+      }
+    }
+
     showAveraFilterSheet(
       context,
       title: '片库筛选',
       onReset: () {
         setState(() {
-          _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+          _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
         });
         Navigator.of(context).pop();
         _load(reset: true);
@@ -488,10 +511,53 @@ class _LibraryPageState extends State<LibraryPage> {
         builder: (ctx, setModal) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (!_isUserTagMode) ...[
+              ChipGroup(
+                title: '片源',
+                current: _stock,
+                options: const [
+                  ChipOption('owned', '有片源'),
+                  ChipOption('missing', '仅资料'),
+                  ChipOption('', '全部条目'),
+                ],
+                onPick: (value) {
+                  setModal(() {
+                    _stock = value;
+                    if (value == 'missing') {
+                      _libraryKey = _fSub = _fMosaic = _fMulti = '';
+                      if (_fState == 'online' || _fState == 'offline') _fState = '';
+                    }
+                  });
+                  setState(() {});
+                  _load(reset: true);
+                },
+              ),
+              if (_stock == 'missing')
+                FutureBuilder<int>(
+                  future: hiddenCount ??= countHidden(),
+                  builder: (context, result) {
+                    final total = result.data ?? 0;
+                    if (total == 0 || scope != _scopeKey(app)) return const SizedBox.shrink();
+                    return TextButton.icon(
+                      icon: const Icon(Icons.visibility_off_outlined, size: 17),
+                      label: Text('已隐藏 $total'),
+                      onPressed: () async {
+                        if (!mounted || scope != _scopeKey(app)) return;
+                        Navigator.of(ctx).pop();
+                        final changed = await showHiddenMetadata(this.context);
+                        if (changed && mounted && scope == _scopeKey(app)) _load(reset: true);
+                      },
+                    );
+                  },
+                ),
+              const SizedBox(height: 14),
+            ],
             ChipGroup(
               title: '播放状态',
               current: _fState,
-              options: kStateOptions,
+              options: _stock == 'missing'
+                  ? kStateOptions.where((o) => o.key != 'online' && o.key != 'offline').toList()
+                  : kStateOptions,
               onPick: (k) {
                 setModal(() => _fState = k);
                 setState(() {});
@@ -499,39 +565,41 @@ class _LibraryPageState extends State<LibraryPage> {
               },
             ),
             const SizedBox(height: 14),
-            ChipGroup(
-              title: '字幕',
-              current: _fSub,
-              options: kSubOptions,
-              onPick: (k) {
-                setModal(() => _fSub = k);
-                setState(() {});
-                _load(reset: true);
-              },
-            ),
-            const SizedBox(height: 14),
-            ChipGroup(
-              title: '清晰度 / 类型',
-              current: _fMosaic,
-              options: kMosaicOptions,
-              onPick: (k) {
-                setModal(() => _fMosaic = k);
-                setState(() {});
-                _load(reset: true);
-              },
-            ),
-            const SizedBox(height: 14),
-            ChipGroup(
-              title: '版本数',
-              current: _fMulti,
-              options: kVersionOptions,
-              onPick: (k) {
-                setModal(() => _fMulti = k);
-                setState(() {});
-                _load(reset: true);
-              },
-            ),
-            const SizedBox(height: 14),
+            if (_stock != 'missing') ...[
+              ChipGroup(
+                title: '字幕',
+                current: _fSub,
+                options: kSubOptions,
+                onPick: (k) {
+                  setModal(() => _fSub = k);
+                  setState(() {});
+                  _load(reset: true);
+                },
+              ),
+              const SizedBox(height: 14),
+              ChipGroup(
+                title: '清晰度 / 类型',
+                current: _fMosaic,
+                options: kMosaicOptions,
+                onPick: (k) {
+                  setModal(() => _fMosaic = k);
+                  setState(() {});
+                  _load(reset: true);
+                },
+              ),
+              const SizedBox(height: 14),
+              ChipGroup(
+                title: '版本数',
+                current: _fMulti,
+                options: kVersionOptions,
+                onPick: (k) {
+                  setModal(() => _fMulti = k);
+                  setState(() {});
+                  _load(reset: true);
+                },
+              ),
+              const SizedBox(height: 14),
+            ],
             ChipGroup(
               title: '我的评分',
               current: _fMyRating,
@@ -1021,7 +1089,7 @@ class _LibraryPageState extends State<LibraryPage> {
         onAction: () {
           if (_filterCount > 0) {
             setState(() {
-              _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+              _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
             });
           }
           _load(reset: true);

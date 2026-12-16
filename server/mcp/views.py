@@ -331,7 +331,7 @@ class Views:
                     smart=[fields(r, "id name updated_at") for r in s.list_smart_collections(user_id=self.uid)],
                     moments=[fields(r, "id name updated_at") for r in s.list_moment_playlists(
                         user_id=self.uid, allowed_library_keys=self.allowed,
-                        private_hidden_ids=self.ctx.smart_groups.get_hidden_item_ids())])
+                        private_hidden_ids=self.ctx.smart_groups.get_hidden_item_ids(user_id=self.uid))])
 
     def dramas(self, args):
         rows = self.ctx.drama_tracker.read(self.me)["items"]

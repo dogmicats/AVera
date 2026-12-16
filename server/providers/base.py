@@ -67,6 +67,16 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
     return [m for m in MARK_ORDER if m in normalized]
 
 
+def source_edition_marks(source: sqlite3.Row) -> set[str]:
+    """Read per-file evidence, never aggregate another copy's badges."""
+    tags = json.loads(source["version_tags_json"] or "[]")
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise ValueError("片源版本资料不完整。")
+    if source["provider"] in ("local", "legacy_amane", "strm"):
+        tags.extend(ltx_filename_tags(source["file_path"]))
+    return set(compute_marks(tags, has_external_sub=bool(source["has_external_sub"])))
+
+
 def accumulate_source_tags(slot: dict[str, Any], source: sqlite3.Row, *,
                            location: tuple[str, str], kind: str = "") -> None:
     """Keep per-file evidence for filters alongside the work's combined badges."""

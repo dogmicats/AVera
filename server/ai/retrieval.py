@@ -223,7 +223,7 @@ class Retrieval:
 
     def scope(self, builder, user_id, allowed):
         snap = builder._catalog_snapshot(allowed=allowed)
-        hidden = builder.smart_groups.get_hidden_item_ids(scope="catalog") if builder.smart_groups else set()
+        hidden = builder.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user_id) if builder.smart_groups else set()
         key = user_id, None if allowed is None else tuple(sorted(allowed)), frozenset(hidden)
         version = self.db.version("catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
                                   "smart_groups", "group_members", "name_variant", "search_alias")

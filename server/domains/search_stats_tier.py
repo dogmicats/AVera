@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from server.config import FINISH_RATIO, VERSION
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.db.text_norm import norm_query
+from server.db.text_norm import DATA_DIR as _DATA_DIR, norm_query
 from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import UnifiedQueryBuilder, _best_score_of
 from server.domains.keyword import words
@@ -42,7 +42,6 @@ _NUMBER_LIKE_RE = re.compile(r"^(?:[a-z]{1,8}-?\d{2,6}|\d{3,})$", re.I)
 _BRAND_TAG_RE = re.compile(r"^(?:dmm|fanza|jav|mgstage|sod|prestige|moodyz|ideapocket)$", re.I)
 _ASCII_BRAND_RE = re.compile(r"^[A-Za-z0-9_.\-& ]{3,}$")
 _LOWER4_RE = re.compile(r"[a-z]{4,}")
-_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
 def looks_like_number(raw: str) -> bool:
@@ -384,7 +383,7 @@ class SearchStatsTierService:
                     if len(seen_actor_alias) >= 16:
                         break
         private_hidden_ids = (
-            self.smart_groups.get_hidden_item_ids(scope="catalog")
+            self.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user_id)
             if getattr(self, "smart_groups", None) is not None
             else set()
         )
@@ -838,7 +837,7 @@ class SearchStatsTierService:
         """Exact legacy rebuild_stats(): <0.5s dup, >1800s jump, <=0 rewind, 0.95 finish, 20-bucket heat."""
         cutoff = (dt.date.today() - dt.timedelta(days=STATS_KEEP_DAYS)).isoformat()
         hidden_stats_cks = (
-            self.smart_groups.get_hidden_canonical_keys(scope="stats")
+            self.smart_groups.get_hidden_canonical_keys(scope="stats", user_id=user_id)
             if getattr(self, "smart_groups", None) is not None
             else set()
         )

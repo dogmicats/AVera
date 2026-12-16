@@ -105,7 +105,7 @@ def browse(ctx, uid: int, allowed, query: str, offset: int):
     candidates = _works(ctx.db, allowed, keys={r["canonical_key"] for r in rows})
     # The personal search surface follows the same private-group rule as catalog search.
     # Direct access to an authorized work from its own group still shows its full record.
-    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=uid)
     candidates = {key: work for key, work in candidates.items() if work["id"] not in hidden}
     versions = playback_history.sources_for(ctx.db, candidates, allowed) if allowed is not None else {}
     ordered, hits = {}, set()

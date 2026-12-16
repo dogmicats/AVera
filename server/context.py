@@ -225,7 +225,8 @@ class AppContext:
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
         self.smart_groups = SmartGroupService(self.db)
         self.downloads = DownloadCenter(self.db, self.plugins, self.smart_groups,
-                                        dispatch=settings.download_dispatch_enabled)
+                                        dispatch=settings.download_dispatch_enabled,
+                                        upgrade_dispatch=settings.upgrade_dispatch_enabled)
         self.creators = CreatorHubService(self.db)
         self.perceptual_dedup = PerceptualDedupService(self.db, settings.assets_dir, quality_mgr=self.quality)
         self.ingest_pipeline.perceptual_dedup = self.perceptual_dedup

@@ -923,6 +923,8 @@
       "POST /api/v1/ai/story/{canonical_key}",
       "POST /api/v1/annotations/{canonical_key}",
       "POST /api/v1/comments/{canonical_key}",
+      "POST /api/v1/hidden-metadata/list",
+      "POST /api/v1/hidden-metadata/restore",
       "POST /api/v1/memories/search",
       "POST /api/v1/memories/{item_id}/bookmarks",
       "POST /api/v1/memories/{item_id}/preview",

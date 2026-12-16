@@ -1825,6 +1825,44 @@ END;
 """
 
 
+USER_SCHEMA_V25 = """
+-- Existing work keys, receipts and migration holds remain authoritative.
+ALTER TABLE download_tasks ADD COLUMN target_mark TEXT NOT NULL DEFAULT '';
+ALTER TABLE download_tasks ADD COLUMN upgrade_grant TEXT NOT NULL DEFAULT '';
+ALTER TABLE download_tasks ADD COLUMN original_item_id INTEGER;
+CREATE TABLE IF NOT EXISTS download_upgrade_permissions (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    plugin_id TEXT NOT NULL,
+    target_mark TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    grant_id TEXT NOT NULL UNIQUE,
+    routes_json TEXT NOT NULL DEFAULT '{}',
+    next_refresh INTEGER NOT NULL DEFAULT 0,
+    last_success INTEGER NOT NULL DEFAULT 0,
+    refresh_error INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, plugin_id, target_mark)
+);
+-- A confirmed, finished copy may precede another edition, never two active orders.
+DROP INDEX uq_download_work;
+CREATE UNIQUE INDEX uq_download_work ON download_tasks(user_id, work_key)
+    WHERE state NOT IN ('cancelled','completed');
+CREATE UNIQUE INDEX uq_download_edition ON download_tasks(user_id, work_key, target_mark)
+    WHERE state != 'cancelled';
+"""
+
+
+USER_SCHEMA_V26 = """
+CREATE TABLE IF NOT EXISTS personal_hidden_metadata (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_id INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    hidden_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, item_id, canonical_key)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1850,4 +1888,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (22, "Save chapters and video ranges with their exact edition", USER_SCHEMA_V22),
     (23, "Per-account download queue, destinations and provider receipts", USER_SCHEMA_V23),
     (24, "Last twenty assistant changes to personal saves and ratings", USER_SCHEMA_V24),
+    (25, "Owner grants and exact editions for requested upgrades", USER_SCHEMA_V25),
+    (26, "Personal list of hidden metadata without an owned source", USER_SCHEMA_V26),
 ]

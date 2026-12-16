@@ -1,6 +1,20 @@
 import { transport } from '@/adapters/transport';
 import type { MediaItem } from '@/types/amane';
 
+import type { HiddenMetadataPage } from '@/components/HiddenMetadata';
+
+export function listHiddenMetadata(owner: number, q: string, offset: number, signal: AbortSignal) {
+  return transport.request<HiddenMetadataPage>('/api/v1/hidden-metadata/list', {
+    method: 'POST', signal, body: JSON.stringify({ expected_user_id: owner, q, offset }),
+  });
+}
+
+export function restoreHiddenMetadata(owner: number, id: number) {
+  return transport.request<{ok: boolean}>('/api/v1/hidden-metadata/restore', {
+    method: 'POST', body: JSON.stringify({ expected_user_id: owner, item_id: id }),
+  });
+}
+
 export function describeOrigin(item: MediaItem) {
   const origin = item.metadata_origin;
   if (!origin) return '来源未记录';

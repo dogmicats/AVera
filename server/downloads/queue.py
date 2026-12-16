@@ -38,6 +38,12 @@ REASONS = {
     "already_owned": "片库已有可用片源，未重复提交",
     "query_later": "已收到回执，等原服务恢复后再核对",
     "access": "下载权限已暂停，保留原选择",
+    "upgrade_permission": "版本更新授权已失效，未提交。核对来源后可取消此任务",
+    "upgrade_changed": "原作品或目标版本有变化，未提交。请核对片源",
+    "upgrade_owned": "已收录目标版本，无需再次下载",
+    "upgrade_offline": "已收录目标版本，暂时离线。请检查原片源",
+    "upgrade_wait": "版本来源暂不可用，恢复后会重新核对，未提交",
+    "upgrade_unverified": "无法确认这份资源的版本，未提交。请核对来源",
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}\Z")
 _SOURCE_NAMES = {"companion": "浏览器伴侣", "creator": "创作者", "drama": "短剧", "pool": "订阅池",
@@ -165,6 +171,8 @@ def present(row, *, internal=False):
                                "priority", "progress", "legacy_order", "revision", "created_at", "updated_at")}
     out.update(paused=bool(row["paused"]), migration_hold=bool(row["migration_hold"]),
                actions=actions(row), reason=REASONS.get(row["issue"], REASONS[row["state"]]), sources=json.loads(row["sources_json"]))
+    if row["target_mark"]:
+        out["target_mark"] = row["target_mark"]
     if internal:
         out.update(resource_id=row["resource_id"], source_ref=row["source_ref"])
     else:
@@ -256,10 +264,15 @@ def matches(c, uid, provider, entry):
     return bool(entry and not (pinned(c, uid, provider) - {entry["plugin_id"]}))
 
 
-def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin=""):
+def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None):
     require_write(c)
     uid = payload["user_id"]
     check_user(c, uid)
+    if {"target_mark", "upgrade_grant", "original_item_id"}.intersection(payload):
+        raise ValueError("请通过本人已授权的版本来源添加任务。")
+    mark, grant, original = upgrade or ("", "", None)
+    if upgrade and (legacy or not mark or not grant or not original):
+        raise PermissionError("旧记录不能变更下载版本。")
     value = payload.get("canonical_key")
     ck = value.strip() if isinstance(value, str) else ""
     wk = work_key(ck)
@@ -301,10 +314,25 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin=""):
         "(work_key=? OR (resource_id<>'' AND resource_id=?) OR (origin=? AND source_ref<>'' AND source_ref=?))",
         (uid, wk, rk, origin, ref),
     ).fetchall()
+    if upgrade:
+        # The sole exception to the work lock is a *completed* older copy of
+        # this very item. Never relax resource, source, receipt or migration locks.
+        matches = [r for r in matches if not (
+            r["state"] == "completed" and r["item_id"] == original and r["work_key"] == wk
+            and r["resource_id"] != rk and r["target_mark"] != mark and not r["migration_hold"]
+            and (r["origin"], r["source_ref"]) != (origin, ref)
+        )]
     if len(matches) > 1 or matches and matches[0]["work_key"] != wk:
         raise ValueError("作品编号与原有资源不一致，请保留原任务并核对来源。")
     if matches:
         task = dict(matches[0])
+        if task["target_mark"] or upgrade:
+            if (not upgrade or task["target_mark"] != mark or task["upgrade_grant"] != grant
+                    or task["original_item_id"] != original or task["migration_hold"]
+                    or (task["resource_id"], task["origin"], task["source_ref"], task["provider"],
+                        task["canonical_key"], task["destination_key"]) != (rk, origin, ref, provider, ck, dest)):
+                raise ValueError("作品已有选择或待核实的回执，请保留原任务。")
+            return dict(present(task, internal=True), created=False, resource_added=False)
         assigning = bool(task["provider"] == "pending" and not task["resource_id"] and rk
                          and not task["migration_hold"] and not legacy)
         same = task["origin"] == origin and task["source_ref"] == ref and (
@@ -340,6 +368,8 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin=""):
         state = "waiting_destination" if legacy else prerequisite(c, uid, provider, dest)
     if legacy_state == "needs_review" or old_receipt(c, uid, wk, rk):
         state = "needs_review"
+    if upgrade and state == "needs_review":
+        raise ValueError("已有接收记录，请先核实原回执。")
     if legacy_state == "queued" and state == "needs_review":
         raise ValueError("旧任务存在已提交记录，请先核实原回执。")
     now = utc_now_iso()
@@ -347,10 +377,12 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin=""):
     c.execute(
         "INSERT INTO download_tasks(user_id,task_id,work_key,canonical_key,resource_id,uri,provider,destination_key,"
         "origin,source_ref,sources_json,title,state,priority,paused,migration_hold,legacy_order,created_at,updated_at,"
-        "not_before,remote_id,provider_plugin,destination_label) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "not_before,remote_id,provider_plugin,destination_label,target_mark,upgrade_grant,original_item_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (uid, tid, wk, ck, rk, uri, provider, dest, origin, ref, json.dumps(sources), safe_text(payload.get("title"), 220),
          state, priority, int(bool(legacy or payload.get("paused"))), int(legacy), order, now, now,
-         int(time.time()) + 60, identifier(payload["remote_id"]) if payload.get("remote_id") else "", provider_plugin, dest_label),
+         int(time.time()) + 60, identifier(payload["remote_id"]) if payload.get("remote_id") else "", provider_plugin,
+         dest_label, mark, grant, original),
     )
     task = get_task(c, uid, tid)
     event(c, task, "import" if legacy else "selected")
@@ -412,6 +444,8 @@ def reserve_bridge(c, *, user_id, item_id, canonical_key, title, links, action, 
         task = dict(existing[0])
         if len(existing) != 1 or task["work_key"] != wk:
             raise ValueError("这份资源已有其他作品的记录，请先到下载中心核对。")
+        if task["target_mark"]:
+            raise ValueError("已有版本更新任务，请到下载中心核对。")
         if rk and task["resource_id"] and rk != task["resource_id"]:
             raise ValueError("此作品已选定另一份资源，请先到下载中心核对。")
         if task["state"] in ("submitted", "running", "downloaded", "completed"):

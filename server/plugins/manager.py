@@ -120,6 +120,8 @@ class PluginManager:
         self._loaded_modules: dict[str, Any] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._download_providers: dict[str, dict[str, Any]] = {}
+        self._upgrade_targets: dict[tuple[int, str, str], Any] = {}
+        self._upgrade_center = None
         self._creator_trend_providers: dict[str, Any] = {}
         self._media_exports: dict[str, dict[str, Any]] = {}
         self._mounted_exports: dict[str, dict[tuple[str, int], Any]] = {}
@@ -150,7 +152,7 @@ class PluginManager:
 
     def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "", version: str = "",
                   declarations: list[dict] | None = None,
-                  registrations: set[str] | None = None) -> SimpleNamespace:
+                  registrations: set[str] | None = None, code_digest: str = "") -> SimpleNamespace:
         labels = registrations if registrations is not None else set()
 
         def ingest_creator_trends(items: list[dict], *, source_name: str = "",
@@ -201,6 +203,28 @@ class PluginManager:
                 "distill": config.get("distill_with_llm") is True,
             }
 
+        declared_upgrades = {}
+
+        def register_upgrade_target(mark, verify, *, owner, refresh=None):
+            from server.downloads.upgrades import Target, key_for
+            from server.ingest.copy_files import stamp
+
+            key = key_for(owner, plugin_id, mark)
+            if not version or not code_digest or not callable(verify) or (refresh is not None and not callable(refresh)):
+                raise ValueError("版本更新需要已安装的插件和核对方法。")
+            if key in self._upgrade_targets:
+                raise ValueError("同一账号不可重复登记该目标版本。")
+            rev = stamp(key, version, config, code_digest)
+            declared_upgrades[key] = self._upgrade_targets[key] = Target(owner, mark, rev, verify, refresh)
+            labels.add("transfer")
+
+        def enqueue_upgrade(conn, payload, *, target_mark):
+            if self._upgrade_center is None:
+                raise PermissionError("版本更新尚未就绪。")
+            key = (payload.get("user_id"), plugin_id, target_mark)
+            return self._upgrade_center.enqueue(conn, payload, plugin_id=plugin_id, mark=target_mark,
+                                                registration=declared_upgrades.get(key))
+
         def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr") -> None:
             if authorization not in ("qr", "external"):
                 raise ValueError("请选择扫码或在外部完成授权。")
@@ -208,7 +232,9 @@ class PluginManager:
                 raise ValueError("下载服务需要有效标识和处理函数。")
             if provider_id in self._download_providers or provider_id in ("bridge", "pending"):
                 raise ValueError("该下载服务名称已被占用。")
+            from server.ingest.copy_files import stamp
             self._download_providers[provider_id] = {
+                "revision": stamp(plugin_id, provider_id, version, config, code_digest, authorization),
                 "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
                 "authorization": authorization,
             }
@@ -475,6 +501,8 @@ class PluginManager:
             query_catalog_status=query_catalog_status,
             register_action=register_action,
             register_download_provider=register_download_provider,
+            register_upgrade_target=register_upgrade_target,
+            enqueue_upgrade=enqueue_upgrade,
             **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {}).get("plugin_id", "")),
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
@@ -511,6 +539,7 @@ class PluginManager:
         self._loaded_modules.clear()
         self._action_handlers.clear()
         self._download_providers.clear()
+        self._upgrade_targets.clear()
         self._creator_trend_providers.clear()
         self._media_exports.clear()
         self._mounted_exports.clear()
@@ -576,7 +605,8 @@ class PluginManager:
                     labels: set[str] = set()
                     if callable(setup_fn):
                         setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], version=manifest["version"],
-                                                declarations=manifest["actions"], registrations=labels))
+                                                declarations=manifest["actions"], registrations=labels,
+                                                code_digest=hashlib.sha256(entry_file.read_bytes()).hexdigest()))
                     if labels:
                         manifest["_registered_purposes"] = sorted(labels)
                     self._loaded_modules[pid] = mod
@@ -790,6 +820,8 @@ class PluginManager:
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
             register_download_provider=lambda provider_id, handler, *, authorization="qr": None,
+            register_upgrade_target=lambda mark, verify, *, owner, refresh=None: None,
+            enqueue_upgrade=host_proto.enqueue_upgrade,
             **plugin_methods(pid),
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
@@ -878,6 +910,9 @@ class PluginManager:
         self._download_providers = {k: v for k, v in self._download_providers.items() if v["plugin_id"] != pid}
         self._media_exports.pop(pid, None)
         self._mounted_exports.pop(pid, None)
+        for key in tuple(self._upgrade_targets):
+            if key[1] == pid:
+                self._upgrade_targets.pop(key, None)
         self._action_handlers = {k: v for k, v in self._action_handlers.items() if not k.startswith(pid + ":")}
         self._schedule_handlers = {k: v for k, v in self._schedule_handlers.items() if v["plugin_id"] != pid}
         self._wash_filters = [p for p in self._wash_filters if p[0] != pid]

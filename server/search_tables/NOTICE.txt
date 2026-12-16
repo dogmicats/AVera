@@ -1,0 +1,16 @@
+AVera offline search tables
+
+These read-only tables ship with the application. Keep user aliases and
+personal search history in the user database.
+
+t2s.tsv and jp2s.tsv contain modified OpenCC dictionary data distributed
+with opencc-python-reimplemented 0.1.7. The former keeps the first
+single-character simplified variant of each nonidentity TSCharacters
+entry. The latter reverses unambiguous JPVariants entries and applies
+that simplified mapping. See OpenCC-NOTICE.txt and OpenCC-LICENSE.txt.
+
+pinyin.tsv contains unaccented readings and initials computed one character
+at a time with pypinyin 0.55.0 for the GB2312 levels 1 and 2 and the
+additional input characters above. See pypinyin-LICENSE.txt.
+
+alias.tsv contains the project's built-in search aliases.
