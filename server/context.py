@@ -43,6 +43,7 @@ from server.domains.query_builder import UnifiedQueryBuilder
 from server.domains.search_stats_tier import SearchStatsTierService
 from server.domains.smart_groups import SmartGroupService
 from server.domains.task_logs import TaskLogService
+from server.downloads.service import DownloadCenter
 from server.ingest.local_copies import LocalCopyService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
@@ -223,6 +224,8 @@ class AppContext:
 
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
         self.smart_groups = SmartGroupService(self.db)
+        self.downloads = DownloadCenter(self.db, self.plugins, self.smart_groups,
+                                        dispatch=settings.download_dispatch_enabled)
         self.creators = CreatorHubService(self.db)
         self.perceptual_dedup = PerceptualDedupService(self.db, settings.assets_dir, quality_mgr=self.quality)
         self.ingest_pipeline.perceptual_dedup = self.perceptual_dedup

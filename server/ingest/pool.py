@@ -189,6 +189,11 @@ class SubscriptionPoolService:
 
     def interrupt_deliveries(self) -> None:
         with self.db.user_db() as conn:
+            from server.downloads.queue import update as record_change
+
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT * FROM download_tasks WHERE state='sending'").fetchall():
+                record_change(conn, dict(row), "interrupted", state="needs_review")
             conn.execute("UPDATE pool_deliveries SET state='unknown',updated_at=? WHERE state='sending'",
                          (utc_now_iso(),))
 

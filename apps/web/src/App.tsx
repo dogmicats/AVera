@@ -1,8 +1,8 @@
 import React from 'react';
-import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { HashRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
-import { AppProvider } from '@/state/appStore';
+import { AppProvider, getAccountSessionKey, useApp } from '@/state/appStore';
 import { AppShell } from '@/components/layout/AppShell';
 import { HomePage } from '@/pages/HomePage';
 import { LibraryPage } from '@/pages/LibraryPage';
@@ -19,6 +19,16 @@ import { PlayerPage } from '@/pages/PlayerPage';
 import { StoryModePage } from '@/pages/StoryModePage';
 import { AdminConsolePage } from '@/pages/AdminConsolePage';
 import { AdvancedFilterPage } from '@/pages/AdvancedFilterPage';
+
+import { DownloadsPage } from '@/components/downloads/DownloadsPage';
+
+function DownloadsRoute() {
+  const { authUser, transportCfg } = useApp();
+  const navigate = useNavigate();
+  const owner = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
+  return <DownloadsPage key={JSON.stringify([owner, transportCfg.serverBase])}
+    onBack={() => window.history.state?.idx > 0 ? navigate(-1) : navigate('/radar', { replace: true })} />;
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -45,6 +55,7 @@ export const App: React.FC = () => (
               <Route path="/actors/:id" element={<ActorDetailPage />} />
               <Route path="/discover" element={<DiscoverPage />} />
               <Route path="/radar" element={<RadarPage />} />
+              <Route path="/downloads" element={<DownloadsRoute />} />
               <Route path="/radar/shelf" element={<RadarShelf />} />
               <Route path="/shorts" element={<ShortsPage />} />
               <Route path="/mine" element={<MinePage />} />

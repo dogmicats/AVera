@@ -277,6 +277,7 @@ class AveraSettings:
     ml_model: str = "ViT-B-32"
     ml_api_key: str = ""
     mcp_allow_plugin_write: bool = False
+    download_dispatch_enabled: bool = False
     discovery_enabled: bool = True
     discovery_udp_port: int = DISCOVERY_UDP_PORT
     discovery_mdns_enabled: bool = True
@@ -378,6 +379,8 @@ class AveraSettings:
             ml_base_url=os.environ.get("AVERA_ML_BASE_URL", "").strip(),
             ml_model=os.environ.get("AVERA_ML_MODEL", "ViT-B-32").strip() or "ViT-B-32",
             ml_api_key=os.environ.get("AVERA_ML_API_KEY", "").strip(),
+            download_dispatch_enabled=os.environ.get("AVERA_DOWNLOAD_DISPATCH_ENABLED", "0").lower()
+            in ("1", "true", "yes"),
             mcp_allow_plugin_write=os.environ.get("AVERA_MCP_ALLOW_PLUGIN_WRITE", "0").lower()
             in ("1", "true", "yes"),
             discovery_enabled=os.environ.get("AVERA_DISCOVERY_ENABLED", "1").lower()

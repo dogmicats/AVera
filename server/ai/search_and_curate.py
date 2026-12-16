@@ -649,9 +649,16 @@ class SearchAndCurateService:
         plot_axis: Counter[str] = Counter()
 
         with self.db.catalog_db() as cconn:
-            all_items = cconn.execute(
-                "SELECT canonical_key, number, title, actors_json, tags_json, scores_json FROM catalog_items"
-            ).fetchall()
+            sql = ("SELECT canonical_key,number,title,actors_json,tags_json,scores_json FROM catalog_items ci "
+                   "WHERE NOT EXISTS (SELECT 1 FROM group_members gm JOIN smart_groups sg ON sg.id=gm.group_id "
+                   "WHERE gm.item_id=ci.id AND sg.visibility_mode='private')")
+            params = ()
+            if allowed_library_keys is not None:
+                sql += (" AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
+                        "AND cs.library_key IN (SELECT value FROM json_each(?)))")
+                params = (json.dumps(sorted(allowed_library_keys)),)
+            all_items = cconn.execute(sql, params).fetchall()
+        visible = {r["canonical_key"] for r in all_items}
 
         for r in all_items:
             ck = r["canonical_key"]
@@ -664,7 +671,8 @@ class SearchAndCurateService:
                 mood_scores[classify_palette_mood(pal_map[ck])] += w
 
         for pt in plot_tags:
-            plot_axis[pt["name"]] += weights.get(pt["canonical_key"], 1.0)
+            if pt["canonical_key"] in visible:
+                plot_axis[pt["name"]] += weights.get(pt["canonical_key"], 1.0)
 
         daily_films = self.build_daily_recommendations(
             limit=12, preset=preset, explore_ratio=explore_ratio, user_id=user_id, allowed_library_keys=allowed_library_keys

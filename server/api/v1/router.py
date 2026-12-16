@@ -43,6 +43,7 @@ from server.rbac import (
     assert_can_download,
     assert_can_edit_meta,
     assert_item_allowed,
+    assert_library_allowed,
     assert_source_allowed,
     resolve_allowed_library_keys,
 )
@@ -1507,6 +1508,7 @@ def build_v1_router() -> APIRouter:
         _auth: AuthPrincipal = Depends(require_admin_or_curate),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_library_allowed(ctx, _auth, library_key)
         body = payload or LibraryNotifyPayload()
         try:
             res = ctx.ingest_pipeline.notify_library(
@@ -1539,6 +1541,14 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        if principal.auth_mode == "scoped_token" and principal.scope.startswith("mcp:"):
+            # The compatibility listing returns the same projection as the search
+            # tool, never a signed image or a media handle.
+            from server.mcp.views import Views
+            view = Views(ctx, principal.user_id, resolve_allowed_library_keys(ctx, principal), "read")
+            result = view.search({"query": q, "library_key": library_key, "actor": actor, "tag": tag,
+                                  "online_only": online_only, "limit": limit, "offset": offset})
+            return {**result, "limit": limit, "offset": offset, "q_norm": q.strip()}
         # Delegate unified filtering & sorting to M3.5 UnifiedQueryBuilder (preserves full M1 contract)
         qp = dict(request.query_params)
         qp["q"] = q

@@ -27,6 +27,27 @@ function sharedBrowserLogin() {
   return !isTauriRuntime() && transport.getConfig().mode === 'proxy';
 }
 
+// A reload can cancel the POST while the browser still holds an HttpOnly
+// cookie. Only an explicit new login may resume automatic account restore.
+function browserSignedOut(set?: boolean) {
+  if (!sharedBrowserLogin()) return false;
+  const key = 'avera.web.signed-out:' + window.location.pathname.replace(/\/+$/, '');
+  for (const bin of ['localStorage', 'sessionStorage'] as const) {
+    try {
+      const storage = window[bin];
+      if (set === undefined) {
+        if (storage.getItem(key) === '1') return true;
+      } else if (set) {
+        storage.setItem(key, '1');
+        return true;
+      } else {
+        storage.removeItem(key);
+      }
+    } catch { /* Private WebViews may limit storage to one tab. */ }
+  }
+  return false;
+}
+
 const THEME_STORAGE_KEY = 'avera.web.theme';
 const SAVED_VIEWS_KEY = 'avera.web.savedViews.v1';
 const RAIL_COLLAPSED_KEY = 'avera.web.railCollapsed';
@@ -469,7 +490,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!isCurrentSession(seq)) return false;
         setSetupRequired(Boolean(caps.setup_required));
 
-        if (caps.setup_required) {
+        if (caps.setup_required || browserSignedOut()) {
           if (activeSessionKeyRef.current !== null) {
             clearSessionCache('wipe');
             activeSessionKeyRef.current = null;
@@ -576,6 +597,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!isCurrentSession(seq)) return false;
         const res = await transport.login(username, password);
         if (!isCurrentSession(seq)) return false;
+        browserSignedOut(false);
         if (res.session_notice) {
           pushToast(res.session_notice, 'accent');
         }
@@ -607,6 +629,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!isCurrentSession(seq)) return false;
         await transport.login(username, password);
         if (!isCurrentSession(seq)) return false;
+        browserSignedOut(false);
         setSetupRequired(false);
         return await connectServer({});
       } catch (err) {
@@ -624,6 +647,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const completeQrLogin = useCallback(
     async (bearerToken?: string): Promise<boolean> => {
+      browserSignedOut(false);
       if (bearerToken) {
         return connectServer({ token: bearerToken });
       }
@@ -668,6 +692,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logoutSession = useCallback(async () => {
     if (sharedBrowserLogin()) {
+      browserSignedOut(true);
       try {
         if (loginChannel.current) loginChannel.current.postMessage('end');
         else {
@@ -682,19 +707,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clearSessionCache('wipe');
     setAuthUser(null);
     setConnected(false);
-    setConnecting(false);
+    setConnecting(true);
     setConnectionError('');
-    try {
-      await transport.logout();
-    } catch {
-      // ignore logout network failure
-    }
+    const acknowledged = await transport.logout().catch(() => false);
     if (!isCurrentSession(seq)) return;
     clearSessionCache('wipe');
     setAuthUser(null);
     setConnected(false);
+    setConnecting(false);
     setConnectModalOpen(true);
-    pushToast('已安全退出当前会话', 'info');
+    if (acknowledged) pushToast('已安全退出当前会话', 'info');
+    else pushToast('已在本机退出，服务器未确认。联网后可以在账号安全里核对设备。', 'info');
   }, [clearSessionCache, isCurrentSession, nextSessionSeq, pushToast]);
 
   const enterDemoMode = useCallback(() => {

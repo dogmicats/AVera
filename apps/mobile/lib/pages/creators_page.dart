@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
@@ -31,9 +32,18 @@ class _LibCreator {
 }
 
 class _CreatorWork {
-  const _CreatorWork(this.id, this.canonicalKey, this.number, this.title);
+  const _CreatorWork({
+    required this.id,
+    required this.canonicalKey,
+    required this.number,
+    required this.title,
+    this.coverHint,
+    this.hasExplicitCover = false,
+  });
   final int id;
   final String canonicalKey, number, title;
+  final CoverHint? coverHint;
+  final bool hasExplicitCover;
 }
 
 class _DiscoverCreator {
@@ -347,7 +357,18 @@ List<_LibCreator> _parseLib(AveraApiClient api, Map<String, dynamic> obj) {
   return out;
 }
 
-List<_CreatorWork> _parseWorks(Map<String, dynamic> obj) {
+bool _shouldShowNumber(String number, String title) {
+  final n = number.trim();
+  final t = title.trim();
+  if (n.isEmpty || n.toLowerCase() == t.toLowerCase()) return false;
+  if (n.length > 28 || n.contains('/') || n.contains('\\')) return false;
+  if (n.length >= 4 && t.toLowerCase().startsWith(n.toLowerCase())) {
+    return false;
+  }
+  return true;
+}
+
+List<_CreatorWork> _parseWorks(AveraApiClient api, Map<String, dynamic> obj) {
   final raw = obj['works'];
   if (raw is! List) return const [];
   final out = <_CreatorWork>[];
@@ -357,14 +378,38 @@ List<_CreatorWork> _parseWorks(Map<String, dynamic> obj) {
     final numStr = _cleanText(m['number']);
     final title = _cleanText(m['title']);
     final id = _safeInt(m['id']);
+    final rawHint = CoverHint.fromJson(m['cover_hint']);
+    final hint =
+        rawHint == null
+            ? null
+            : CoverHint(
+              creator: _cleanText(rawHint.creator),
+              title: _cleanText(rawHint.title),
+              group: _cleanText(rawHint.group),
+              detail: _cleanText(rawHint.detail),
+              variant: rawHint.variant,
+              cloud: rawHint.cloud,
+            );
+    final hasExplicitCover =
+        _safeMediaUrl(
+          api,
+          '${m['poster'] ?? m['poster_path'] ?? ''}',
+        ).isNotEmpty ||
+        _safeMediaUrl(
+          api,
+          '${m['fanart'] ?? m['fanart_path'] ?? ''}',
+        ).isNotEmpty;
     out.add(
       _CreatorWork(
-        id < 0 ? 0 : id,
-        m['canonical_key'] is String
-            ? (m['canonical_key'] as String).trim()
-            : '',
-        numStr,
-        title.isNotEmpty ? title : (numStr.isNotEmpty ? numStr : '未命名作品'),
+        id: id < 0 ? 0 : id,
+        canonicalKey:
+            m['canonical_key'] is String
+                ? (m['canonical_key'] as String).trim()
+                : '',
+        number: numStr,
+        title: title.isNotEmpty ? title : (numStr.isNotEmpty ? numStr : '未命名作品'),
+        coverHint: hint,
+        hasExplicitCover: hasExplicitCover,
       ),
     );
   }
@@ -815,6 +860,7 @@ class CreatorsPage extends StatefulWidget {
 }
 
 class _CreatorsPageState extends State<CreatorsPage> {
+  static const int _kWorksPageSize = 120;
   String _sniffTitle = '', _sniffError = '', _sniffNote = '';
   bool _sniffOpen = false, _sniffLoading = false;
   int _sniffSeq = 0;
@@ -823,6 +869,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
   String _activeTab = 'library',
       _libError = '',
       _worksError = '',
+      _worksMoreError = '',
       _discError = '',
       _expandedDiscKey = '',
       _busyKey = '',
@@ -832,9 +879,15 @@ class _CreatorsPageState extends State<CreatorsPage> {
       _libLoading = false,
       _libLoaded = false,
       _worksLoading = false,
+      _worksLoadingMore = false,
+      _worksLoaded = false,
+      _worksHasMore = false,
+      _worksHasTotal = false,
       _discLoading = false,
       _discLoaded = false;
   int _expandedLibId = -1,
+      _worksTotal = 0,
+      _worksOffset = 0,
       _epoch = 0,
       _tabEpoch = 0,
       _libSeq = 0,
@@ -908,8 +961,25 @@ class _CreatorsPageState extends State<CreatorsPage> {
     }
   }
 
+  void _clearWorksState() {
+    _worksSeq++;
+    _expandedLibId = -1;
+    _expandedLibDetail = null;
+    _worksList = const [];
+    _worksLoading = false;
+    _worksLoadingMore = false;
+    _worksLoaded = false;
+    _worksHasMore = false;
+    _worksHasTotal = false;
+    _worksTotal = 0;
+    _worksOffset = 0;
+    _worksError = '';
+    _worksMoreError = '';
+  }
+
   void _resetState() {
     _closeSniff(notify: false);
+    _clearWorksState();
     _libTotal = _discTotal = _libOffset = _discOffset = 0;
     _epoch++;
     _tabEpoch++;
@@ -919,11 +989,6 @@ class _CreatorsPageState extends State<CreatorsPage> {
     _libError = '';
     _libLoaded = false;
     _subscribedIds.clear();
-    _expandedLibId = -1;
-    _expandedLibDetail = null;
-    _worksList = const [];
-    _worksLoading = false;
-    _worksError = '';
     _discItems = const [];
     _subscribedDiscKeys.clear();
     _discLoading = false;
@@ -948,7 +1013,13 @@ class _CreatorsPageState extends State<CreatorsPage> {
       _feedbackText = '';
       _libLoading = false;
       _discLoading = false;
-      _worksLoading = false;
+      if (_expandedLibId != -1 && !_worksLoaded) {
+        _clearWorksState();
+      } else {
+        _worksSeq++;
+        _worksLoading = false;
+        _worksLoadingMore = false;
+      }
     });
     if ((next == 'library' && !_libLoaded) ||
         (next == 'discover' && !_discLoaded)) {
@@ -1055,12 +1126,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
           if (!append &&
               _expandedLibId != -1 &&
               !_libItems.any((item) => item.id == _expandedLibId)) {
-            _worksSeq++;
-            _expandedLibId = -1;
-            _expandedLibDetail = null;
-            _worksList = const [];
-            _worksError = '';
-            _worksLoading = false;
+            _clearWorksState();
           }
           _libTotal = total;
           _libOffset = consumed;
@@ -1116,57 +1182,146 @@ class _CreatorsPageState extends State<CreatorsPage> {
     }
   }
 
-  Future<void> _toggleLibExpand(_LibCreator item) async {
-    if (_expandedLibId == item.id) {
-      _worksSeq++;
-      setState(() {
-        _expandedLibId = -1;
-        _expandedLibDetail = null;
-        _worksList = const [];
-        _worksError = '';
-        _worksLoading = false;
-      });
-      return;
-    }
+  String _workKey(_CreatorWork w) {
+    if (w.id > 0) return 'id:${w.id}';
+    if (w.canonicalKey.isNotEmpty) return 'ck:${w.canonicalKey}';
+    return 'nt:${w.number}|${w.title}';
+  }
+
+  Future<void> _loadWorks(_LibCreator item, {bool append = false}) async {
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
-    final e = _epoch, t = _tabEpoch, scope = _scopeKey(app), seq = ++_worksSeq;
+    if (append) {
+      if (_expandedLibId != item.id ||
+          _worksLoading ||
+          _worksLoadingMore ||
+          !_worksHasMore) {
+        return;
+      }
+    }
+    final e = _epoch,
+        t = _tabEpoch,
+        scope = _scopeKey(app),
+        seq = ++_worksSeq,
+        targetId = item.id,
+        offset = append ? _worksOffset : 0;
     setState(() {
-      _expandedLibId = item.id;
-      _expandedLibDetail = item;
-      _worksList = const [];
-      _worksError = '';
-      _worksLoading = true;
+      if (append) {
+        _worksLoadingMore = true;
+        _worksMoreError = '';
+      } else {
+        _expandedLibId = targetId;
+        _expandedLibDetail = item;
+        _worksList = const [];
+        _worksLoading = true;
+        _worksLoadingMore = false;
+        _worksLoaded = false;
+        _worksHasMore = false;
+        _worksHasTotal = false;
+        _worksTotal = 0;
+        _worksOffset = 0;
+        _worksError = '';
+        _worksMoreError = '';
+      }
     });
     try {
       final res = await app.api.getJson(
-        '/api/v1/creators/${item.id}',
-        query: const {'owned_only': 'true'},
+        '/api/v1/creators/$targetId',
+        query: {
+          'owned_only': 'true',
+          'limit': '$_kWorksPageSize',
+          'offset': '$offset',
+        },
       );
-      if (!_reqAlive(e, scope) || t != _tabEpoch || seq != _worksSeq) return;
+      if (!_reqAlive(e, scope) ||
+          t != _tabEpoch ||
+          seq != _worksSeq ||
+          _expandedLibId != targetId) {
+        return;
+      }
       if (!mounted) return;
       final curApp = AveraAppScope.of(context);
       final rawCreator = res['creator'];
+      final baseCreator = _expandedLibDetail ?? item;
       final detailCreator =
           rawCreator is Map
               ? _parseLibCreator(
                 curApp.api,
                 Map<String, dynamic>.from(rawCreator),
-                fallback: item,
+                fallback: baseCreator,
               )
-              : item;
+              : baseCreator;
+      final rawWorks = res['works'];
+      final batchCount = rawWorks is List ? rawWorks.length : 0;
+      final parsed = _parseWorks(curApp.api, res);
+      final seen = append ? _worksList.map(_workKey).toSet() : <String>{};
+      final added = parsed.where((w) => seen.add(_workKey(w))).toList();
+      final nextList = append ? [..._worksList, ...added] : added;
+      final nextOffset = offset + batchCount;
+      final rawTotalVal = res['total'];
+      final int? parsedTotal =
+          rawTotalVal is int
+              ? rawTotalVal
+              : (rawTotalVal is num && rawTotalVal.isFinite
+                  ? rawTotalVal.toInt()
+                  : (rawTotalVal is String
+                      ? int.tryParse(rawTotalVal.trim())
+                      : null));
+      final int? declaredTotal =
+          parsedTotal != null && parsedTotal >= 0 ? parsedTotal : null;
+      final hasMore =
+          res['has_more'] == true &&
+          batchCount > 0 &&
+          (!append || added.isNotEmpty) &&
+          (declaredTotal == null || nextOffset < declaredTotal);
+      final nextTotal =
+          declaredTotal != null
+              ? (declaredTotal < nextList.length
+                  ? nextList.length
+                  : declaredTotal)
+              : nextList.length;
       setState(() {
-        _expandedLibDetail = detailCreator ?? item;
-        _worksList = _parseWorks(res);
+        _expandedLibDetail = detailCreator ?? baseCreator;
+        _worksList = nextList;
+        _worksOffset = nextOffset;
+        _worksHasTotal = declaredTotal != null;
+        _worksTotal = nextTotal;
+        _worksHasMore = hasMore;
+        _worksLoaded = true;
         _worksLoading = false;
+        _worksLoadingMore = false;
+        _worksError = '';
+        _worksMoreError = '';
       });
     } catch (err) {
-      if (!_reqAlive(e, scope) || t != _tabEpoch || seq != _worksSeq) return;
+      if (!_reqAlive(e, scope) ||
+          t != _tabEpoch ||
+          seq != _worksSeq ||
+          _expandedLibId != targetId) {
+        return;
+      }
+      final msg = _safeError(
+        err,
+        append ? '更多作品加载失败，请稍后重试。' : '作品列表加载失败，请稍后重试。',
+      );
       setState(() {
-        _worksError = _safeError(err, '作品列表加载失败，请稍后重试。');
-        _worksLoading = false;
+        if (append) {
+          _worksMoreError = msg;
+          _worksLoadingMore = false;
+        } else {
+          _worksError = msg;
+          _worksLoading = false;
+        }
       });
     }
+  }
+
+  Future<void> _toggleLibExpand(_LibCreator item) async {
+    if (_expandedLibId == item.id) {
+      setState(_clearWorksState);
+      return;
+    }
+    await _loadWorks(item);
   }
 
   void _openWork(_CreatorWork work) {
@@ -1601,6 +1756,212 @@ class _CreatorsPageState extends State<CreatorsPage> {
     );
   }
 
+  String _worksCountLabel() {
+    if (_worksLoading && _worksList.isEmpty) return '';
+    if (_worksError.isNotEmpty && _worksList.isEmpty) return '';
+    if (!_worksLoaded && _worksList.isEmpty) return '';
+    if (_worksHasTotal) {
+      if (_worksHasMore || _worksTotal > _worksList.length) {
+        return '已显示 ${_worksList.length} / $_worksTotal 部';
+      }
+      return _worksTotal > 0 ? '共 $_worksTotal 部' : '';
+    }
+    return _worksList.isNotEmpty ? '已显示 ${_worksList.length} 部' : '';
+  }
+
+  Widget _buildWorkRow(AveraPalette pal, _CreatorWork w) {
+    final hint = w.hasExplicitCover ? null : w.coverHint;
+    final primaryTitle =
+        hint != null && hint.title.isNotEmpty ? hint.title : w.title;
+    final primaryNorm = primaryTitle.trim().toLowerCase();
+    final groupText =
+        hint != null &&
+                hint.group.isNotEmpty &&
+                hint.group.trim().toLowerCase() != primaryNorm
+            ? hint.group
+            : '';
+    final detailText =
+        hint != null &&
+                hint.detail.isNotEmpty &&
+                hint.detail.trim().toLowerCase() != primaryNorm &&
+                hint.detail.trim().toLowerCase() !=
+                    groupText.trim().toLowerCase()
+            ? hint.detail
+            : '';
+    final isCloud = hint?.cloud == true;
+    final showCloudOnly =
+        hint != null && isCloud && groupText.isEmpty && detailText.isEmpty;
+    final showHintMeta =
+        hint != null &&
+        (groupText.isNotEmpty || detailText.isNotEmpty || showCloudOnly);
+    final showNumber =
+        hint == null && _shouldShowNumber(w.number, primaryTitle);
+    final accentBarColor =
+        hint != null ? (hint.variant.isEven ? pal.accent : pal.accent2) : null;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: GestureDetector(
+        onTap: () => _openWork(w),
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: pal.cardHi,
+            borderRadius: BorderRadius.circular(AveraTokens.rImg),
+            border: Border.all(color: AveraTokens.stroke, width: 0.5),
+          ),
+          child: Row(
+            children: [
+              if (accentBarColor != null) ...[
+                Container(
+                  width: 3,
+                  height: showHintMeta ? 30 : 18,
+                  decoration: BoxDecoration(
+                    color: accentBarColor,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      primaryTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                    if (showHintMeta) ...[
+                      const SizedBox(height: 2),
+                      LayoutBuilder(
+                        builder: (_, box) {
+                          final hasGroup = groupText.isNotEmpty;
+                          final hasDetail = detailText.isNotEmpty;
+                          final iconReserve = isCloud ? 16.0 : 0.0;
+                          final sepReserve = hasGroup && hasDetail ? 24.0 : 0.0;
+                          final avail =
+                              (box.maxWidth - iconReserve - sepReserve).clamp(
+                                0.0,
+                                double.infinity,
+                              );
+                          final detailMax =
+                              hasGroup
+                                  ? (avail * 0.45).clamp(0.0, 120.0)
+                                  : avail;
+                          return Row(
+                            children: [
+                              if (isCloud) ...[
+                                const Icon(
+                                  Icons.cloud_outlined,
+                                  size: 11.5,
+                                  color: AveraTokens.textDim,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              if (hasGroup)
+                                Flexible(
+                                  child: Text(
+                                    groupText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: pal.ink,
+                                    ),
+                                  ),
+                                ),
+                              if (hasGroup && hasDetail)
+                                const Text(
+                                  ' · ',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: AveraTokens.textFaint,
+                                  ),
+                                ),
+                              if (hasDetail)
+                                hasGroup
+                                    ? ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth: detailMax,
+                                      ),
+                                      child: Text(
+                                        detailText,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: AveraTokens.textFaint,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    )
+                                    : Flexible(
+                                      child: Text(
+                                        detailText,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: AveraTokens.textFaint,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                              if (showCloudOnly)
+                                const Flexible(
+                                  child: Text(
+                                    '网盘',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: AveraTokens.textFaint,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ] else if (showNumber) ...[
+                      const SizedBox(height: 1),
+                      Text(
+                        w.number,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          color: AveraTokens.textFaint,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              const Text(
+                '›',
+                style: TextStyle(fontSize: 16, color: AveraTokens.textDim),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildLibCard(AveraPalette pal, Color danger, _LibCreator item) {
     final expanded = _expandedLibId == item.id, subbed = _isLibSub(item.id);
     final active =
@@ -1609,13 +1970,20 @@ class _CreatorsPageState extends State<CreatorsPage> {
                 _expandedLibDetail!.id == item.id
             ? _expandedLibDetail!
             : item;
+    final visibleCount =
+        expanded && _worksHasTotal ? _worksTotal : active.itemCount;
+    final worksCountLabel = expanded ? _worksCountLabel() : '';
+    final remainingWorks =
+        _worksHasTotal && _worksTotal > _worksList.length
+            ? _worksTotal - _worksList.length
+            : 0;
     final profileBlock =
         !expanded
             ? null
             : _buildProfileBlock(
               pal,
               inLibrary: true,
-              itemCount: active.itemCount,
+              itemCount: visibleCount,
               profileLabel: active.profileLabel,
               displayName: active.name,
               canonicalName: active.name,
@@ -1634,7 +2002,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
         urls: active.previews,
         title: active.name,
         subline: _libSubline(active),
-        badge: '${active.itemCount} 部',
+        badge: '$visibleCount 部',
         subBadge: subbed ? '追更中' : active.profileLabel,
         subBadgeAccent: subbed,
         fallbackTags: active.styleTags,
@@ -1691,18 +2059,55 @@ class _CreatorsPageState extends State<CreatorsPage> {
                     profileBlock,
                     const SizedBox(height: 10),
                   ],
-                  Text(
-                    '${active.name} · 片库作品',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: AveraTokens.textDim,
-                    ),
+                  LayoutBuilder(
+                    builder:
+                        (_, box) => SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: box.maxWidth,
+                                ),
+                                child: Text(
+                                  '${active.name} · 片库作品',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: AveraTokens.textDim,
+                                  ),
+                                ),
+                              ),
+                              if (worksCountLabel.isNotEmpty)
+                                ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: box.maxWidth,
+                                  ),
+                                  child: Text(
+                                    worksCountLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: AveraTokens.textFaint,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
                   ),
                   const SizedBox(height: 8),
-                  if (_worksLoading)
+                  if (_worksLoading && _worksList.isEmpty)
                     const Text(
                       '正在加载作品…',
                       style: TextStyle(
@@ -1710,10 +2115,22 @@ class _CreatorsPageState extends State<CreatorsPage> {
                         color: AveraTokens.textFaint,
                       ),
                     )
-                  else if (_worksError.isNotEmpty)
-                    Text(
-                      _worksError,
-                      style: TextStyle(fontSize: 12, color: danger),
+                  else if (_worksError.isNotEmpty && _worksList.isEmpty)
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          _worksError,
+                          style: TextStyle(fontSize: 12, color: danger),
+                        ),
+                        _pillBtn(
+                          '重试',
+                          pal,
+                          onTap: () => _loadWorks(active),
+                        ),
+                      ],
                     )
                   else if (_worksList.isEmpty)
                     const Text(
@@ -1723,69 +2140,46 @@ class _CreatorsPageState extends State<CreatorsPage> {
                         color: AveraTokens.textFaint,
                       ),
                     )
-                  else
-                    for (final w in _worksList)
+                  else ...[
+                    for (final w in _worksList) _buildWorkRow(pal, w),
+                    if (_worksMoreError.isNotEmpty)
                       Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: GestureDetector(
-                          onTap: () => _openWork(w),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              _worksMoreError,
+                              style: TextStyle(fontSize: 12, color: danger),
                             ),
-                            decoration: BoxDecoration(
-                              color: pal.cardHi,
-                              borderRadius: BorderRadius.circular(
-                                AveraTokens.rImg,
-                              ),
-                              border: Border.all(
-                                color: AveraTokens.stroke,
-                                width: 0.5,
-                              ),
+                            _pillBtn(
+                              '重试',
+                              pal,
+                              busy: _worksLoadingMore,
+                              onTap: () => _loadWorks(active, append: true),
                             ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        w.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 12.5,
-                                          color: AveraTokens.textPrimary,
-                                        ),
-                                      ),
-                                      if (w.number.isNotEmpty &&
-                                          w.number != w.title)
-                                        Text(
-                                          w.number,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 10.5,
-                                            color: AveraTokens.textFaint,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                const Text(
-                                  '›',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    color: AveraTokens.textDim,
-                                  ),
-                                ),
-                              ],
-                            ),
+                          ],
+                        ),
+                      )
+                    else if (_worksHasMore)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Center(
+                          child: _pillBtn(
+                            _worksLoadingMore
+                                ? '加载中…'
+                                : (remainingWorks > 0
+                                    ? '加载更多（剩余 $remainingWorks 部）'
+                                    : '加载更多'),
+                            pal,
+                            busy: _worksLoadingMore,
+                            onTap: () => _loadWorks(active, append: true),
                           ),
                         ),
                       ),
+                  ],
                 ],
               ),
     );

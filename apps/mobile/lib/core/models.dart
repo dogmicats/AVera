@@ -166,12 +166,90 @@ class CoverHint {
   }
 }
 
+class MetadataOrigin {
+  const MetadataOrigin({
+    this.via = '',
+    this.titleSource = '',
+    this.sites = const [],
+    this.label = '',
+  });
+
+  final String via;
+  final String titleSource;
+  final List<String> sites;
+  final String label;
+
+  bool get isEmpty =>
+      via.isEmpty && titleSource.isEmpty && sites.isEmpty && label.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  /// Short server-provided badge text for list cards.
+  String get badgeLabel => label;
+
+  /// Human-readable origin summary for detail view & confirmation dialog.
+  String get readableSummary {
+    final parts = <String>[];
+    bool overlapsAny(String candidate) {
+      final low = candidate.toLowerCase();
+      return parts.any((existing) {
+        final e = existing.toLowerCase();
+        return e == low || e.contains(low) || low.contains(e);
+      });
+    }
+
+    if (label.isNotEmpty) {
+      parts.add(label);
+    }
+    final viaText = _readableOriginCode(via);
+    if (viaText.isNotEmpty && !overlapsAny(viaText)) {
+      parts.add(viaText);
+    }
+    final uniqueSites = sites.where((s) => s.isNotEmpty && !overlapsAny(s)).toList();
+    if (uniqueSites.isNotEmpty) {
+      parts.add('来源站点：${uniqueSites.join('、')}');
+    }
+    final tsText = _readableOriginCode(titleSource, isTitleSource: true);
+    final sameAsSingleSite =
+        uniqueSites.length == 1 && uniqueSites.first.toLowerCase() == tsText.toLowerCase();
+    if (tsText.isNotEmpty && !sameAsSingleSite && !overlapsAny(tsText)) {
+      parts.add('标题来源：$tsText');
+    }
+    return parts.join(' · ');
+  }
+
+  static MetadataOrigin? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final via = _sanitizeOriginText(raw['via']);
+    final titleSource = _sanitizeOriginText(raw['title_source']);
+    final label = _sanitizeOriginText(raw['label']);
+    final rawSites = raw['sites'];
+    final sites = <String>[];
+    if (rawSites is List) {
+      for (final entry in rawSites) {
+        final cleaned = _sanitizeOriginText(entry);
+        if (cleaned.isNotEmpty &&
+            !sites.any((s) => s.toLowerCase() == cleaned.toLowerCase())) {
+          sites.add(cleaned);
+        }
+      }
+    }
+    final origin = MetadataOrigin(
+      via: via,
+      titleSource: titleSource,
+      sites: List.unmodifiable(sites),
+      label: label,
+    );
+    return origin.isEmpty ? null : origin;
+  }
+}
+
 class MediaItem {
   const MediaItem({
     required this.id,
     required this.canonicalKey,
     required this.number,
     required this.title,
+    this.displayTitle = '',
     this.originalTitle = '',
     this.plot = '',
     this.actors = const [],
@@ -188,6 +266,8 @@ class MediaItem {
     this.fanart = '',
     this.liveCoverWide = '',
     this.coverHint,
+    this.metadataOrigin,
+    this.removalRevision = '',
     this.isOnline = true,
     this.favorite = false,
     this.sourceCount = 1,
@@ -202,6 +282,7 @@ class MediaItem {
   final String canonicalKey;
   final String number;
   final String title;
+  final String displayTitle;
   final String originalTitle;
   final String plot;
   final List<String> actors;
@@ -218,6 +299,8 @@ class MediaItem {
   final String fanart;
   final String liveCoverWide;
   final CoverHint? coverHint;
+  final MetadataOrigin? metadataOrigin;
+  final String removalRevision;
   final bool isOnline;
   final bool favorite;
   final int sourceCount;
@@ -226,6 +309,16 @@ class MediaItem {
   final MediaUrls urls;
   final String matchedChapterTitle;
   final int matchedChapterMs;
+
+  String get effectiveTitle {
+    final dt = displayTitle.trim();
+    if (dt.isNotEmpty) return dt;
+    final t = title.trim();
+    if (t.isNotEmpty) return t;
+    final n = number.trim();
+    if (n.isNotEmpty) return n;
+    return canonicalKey;
+  }
 
   String get bestPoster {
     if (poster.isNotEmpty) return poster;
@@ -284,6 +377,7 @@ class MediaItem {
       canonicalKey: '${json['canonical_key'] ?? json['number'] ?? json['id'] ?? ''}',
       number: '${json['number'] ?? ''}',
       title: '${json['title'] ?? ''}',
+      displayTitle: _optTrimmedString(json['display_title']),
       originalTitle: '${json['original_title'] ?? ''}',
       plot: '${json['plot'] ?? ''}',
       actors: _strList(json['actors']),
@@ -302,6 +396,8 @@ class MediaItem {
       fanart: '${json['fanart'] ?? json['fanart_path'] ?? ''}',
       liveCoverWide: '${json['live_cover_wide'] ?? ''}'.trim(),
       coverHint: CoverHint.fromJson(json['cover_hint']),
+      metadataOrigin: MetadataOrigin.fromJson(json['metadata_origin']),
+      removalRevision: _optTrimmedString(json['removal_revision']),
       isOnline: json['is_online'] != false && json['is_online'] != 0,
       favorite: json['favorite'] == true || json['favorite'] == 1,
       sourceCount: (json['source_count'] as num?)?.toInt() ?? 1,
@@ -541,6 +637,8 @@ class MediaDetail {
     required this.item,
     this.contentType = '',
     this.sourcesReported = false,
+    this.reportedSourceCount,
+    this.removalRevision = '',
     this.publisher = '',
     this.stills = const [],
     this.stillRatios = const [],
@@ -559,6 +657,8 @@ class MediaDetail {
   final List<double> stillRatios;
   final String contentType;
   final bool sourcesReported;
+  final int? reportedSourceCount;
+  final String removalRevision;
   final List<String> trailers;
   final List<MediaSource> sources;
   final List<MediaComment> comments;
@@ -566,6 +666,11 @@ class MediaDetail {
   final List<String> lockedFields;
   final ItemPalette palette;
   final bool watchLater;
+
+  bool get hasNoPhysicalSources =>
+      sourcesReported &&
+      sources.isEmpty &&
+      (reportedSourceCount == null || reportedSourceCount == 0);
 
   bool get hasPartSources =>
       sources.any((s) => s.isPart || s.sourceTitle.trim().isNotEmpty);
@@ -688,10 +793,17 @@ class MediaDetail {
     final ratios = ((json['still_ratios'] as List?) ?? const [])
         .map((e) => (e as num?)?.toDouble() ?? 1.5)
         .toList();
+    final rawSourceCount = _parseFiniteNum(json['source_count'])?.toInt();
+    final nestedItem = json['item'] is Map ? json['item'] as Map : null;
+    final removalRev = item.removalRevision.isNotEmpty
+        ? item.removalRevision
+        : _optTrimmedString(nestedItem?['removal_revision']);
     return MediaDetail(
       item: item,
       contentType: json['content_type'] is String ? (json['content_type'] as String).trim() : '',
       sourcesReported: json['sources'] is List && rawSources.length == rawSources.whereType<Map<String, dynamic>>().length,
+      reportedSourceCount: rawSourceCount,
+      removalRevision: removalRev,
       publisher: '${json['publisher'] ?? ''}',
       stills: stills,
       stillRatios: ratios,
@@ -1253,6 +1365,74 @@ int _parseRuntimeSec(Map<String, dynamic> json) {
 }
 
 String _optTrimmedString(dynamic raw) => raw is String ? raw.trim() : '';
+
+/// Strip private filesystem paths and URLs before surfacing origin metadata.
+String _sanitizeOriginText(dynamic raw) {
+  if (raw is! String) return '';
+  final text = raw.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+  if (text.isEmpty) return '';
+  if (text.contains('://') ||
+      text.contains('\\') ||
+      RegExp(r'^[A-Za-z]:').hasMatch(text) ||
+      RegExp(r'(^|\s)[~.]?/\S').hasMatch(text) ||
+      RegExp(r'\S+/\S+/\S+').hasMatch(text) ||
+      RegExp(r'\bwww\.\S+', caseSensitive: false).hasMatch(text)) {
+    return '';
+  }
+  return text;
+}
+
+String _readableOriginCode(String raw, {bool isTitleSource = false}) {
+  final s = _sanitizeOriginText(raw);
+  if (s.isEmpty) return '';
+  switch (s.toLowerCase()) {
+    case 'pool':
+    case 'subscription':
+    case 'subscription_pool':
+      return '订阅池';
+    case 'scrape':
+    case 'scraper':
+    case 'scraped':
+    case 'online':
+    case 'online_scrape':
+      return isTitleSource ? '在线刮削' : '刮削入库';
+    case 'nfo':
+    case 'local_nfo':
+      return 'NFO 资料';
+    case 'manual':
+    case 'user':
+    case 'user_edit':
+      return '手动录入';
+    case 'watchlist':
+    case 'watch_later':
+      return '稍后再看';
+    case 'import':
+    case 'imported':
+      return '导入资料';
+    case 'legacy':
+    case 'amane':
+    case 'legacy_amane':
+    case 'migration':
+    case 'migrated':
+      return '旧库迁移';
+    case 'plugin':
+      return '插件同步';
+    case 'filename':
+    case 'file':
+      return '文件名解析';
+    case 'number':
+    case 'code':
+      return '番号';
+    case 'metadata':
+    case 'catalog':
+      return '片库资料';
+    case 'unknown':
+    case 'none':
+      return '';
+    default:
+      return s;
+  }
+}
 
 /// Only the leaf belongs in a source picker, including for signed links.
 String mediaDisplayName(String raw) {

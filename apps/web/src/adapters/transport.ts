@@ -582,13 +582,17 @@ class TransportAdapterImpl {
     return me;
   }
 
-  async logout(): Promise<void> {
+  async logout(): Promise<boolean> {
     try {
-      await this.request('/api/v1/auth/logout', { method: 'POST', body: '{}' });
-    } catch {
-      // ignore logout network errors
+      await this.request('/api/v1/auth/logout', {
+        method: 'POST', body: '{}', timeoutMs: 8000, keepalive: !isTauriRuntime(),
+      });
+      return true;
+    } catch (error) {
+      return error instanceof TransportError && error.status === 401;
+    } finally {
+      await this.clearSession();
     }
-    await this.clearSession();
   }
 
   async createQrLogin(deviceName?: string): Promise<{ ok: boolean; code: string; expires_in: number; qr_payload?: string }> {

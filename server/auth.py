@@ -918,15 +918,20 @@ class AuthService:
         scope = (principal.scope or "").strip().lower()
         path = (request.url.path or "").rstrip("/")
         method = request.method.upper()
-        if scope in ("mcp:read", "read"):
-            if path == "/mcp" or path.startswith("/mcp/"):
+        if scope in ("mcp:read", "mcp:curate", "mcp:admin", "read", "curate", "admin"):
+            # A dedicated assistant grant is not a general REST session.
+            # Keep the two documented compatibility calls, by actual route.
+            route = getattr(request.scope.get("route"), "path", "") or path
+            if method in ("GET", "HEAD") and route in {
+                "/api/v1/catalog/items", "/api/v1/mcp/capabilities", "/api/v1/health", "/api/v1/capabilities", "/mcp/info",
+            }:
                 return
-            if method in ("GET", "HEAD"):
+            if method == "POST" and route == "/mcp":
                 return
-            raise HTTPException(
-                status_code=403,
-                detail="Read-only scoped token cannot perform write operations outside /mcp",
-            )
+            if (method == "POST" and route == "/api/v1/libraries/{library_key}/notify"
+                    and scope in ("mcp:curate", "mcp:admin", "curate", "admin")):
+                return
+            raise HTTPException(status_code=403, detail="此授权仅供助手工具使用，请本人登录 AVera 处理。")
         if scope == "userscript":
             allowed_paths = {
                 "/api/v1/catalog/check-batch",

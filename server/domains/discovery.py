@@ -3218,32 +3218,13 @@ class DiscoveryDomainService:
         with self.db.catalog_db() as cconn:
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, "
-                "release_date, runtime_sec, content_type, scores_json, locked_fields_json, poster_path, fanart_path, updated_at "
+                "release_date, runtime_sec, content_type, scores_json, poster_path, fanart_path, updated_at "
                 f"FROM catalog_items WHERE id IN ({','.join('?' * len(ids))}){scope}", (*ids, *keys),
             )
             cards = {r["id"]: dict(r) for r in rows}
         items = [self._row_to_simple_card(cards[i], sign_fn=sign_fn) for i in ids if i in cards]
-        # Personal art and edited titles are applied to the selected cards only.
-        domestic = [it for it in items if it["content_type"] == "cn_selfie"]
-        if domestic:
-            from server.domains.library_art import cover_hint, reader_art
-            from server.media.creator_titles import locked_title, presentation_title
-
-            card_keys = [it["canonical_key"] for it in domestic]
-            overrides = self.qb.load_overrides_map(card_keys, user_id=user_id)
-            art = reader_art(self.db, user_id, card_keys)
-            for item in domestic:
-                key = item["canonical_key"]
-                ov = overrides.get(key) or {}
-                self.qb.apply_overrides_to_card(item, ov)
-                if not locked_title(cards[item["id"]]["locked_fields_json"]) and not (ov.get("fields") or {}).get("title"):
-                    item["title"] = presentation_title(item["title"], item["actors"]) or item["title"]
-                if hint := cover_hint(item):
-                    item["cover_hint"] = hint
-                selected = art.get(key)
-                if selected and (selected[2] or not (item["poster"] or item["fanart"])):
-                    item["poster"] = self.qb._pub_url(selected[0])
-                    item["fanart"] = self.qb._pub_url(selected[1])
+        from server.domains.library_art import style_domestic_cards
+        style_domestic_cards(self.db, self.qb, items, user_id=user_id, allowed_library_keys=allowed_library_keys)
         return {"items": items}
 
     def get_item_siblings(
@@ -3251,6 +3232,7 @@ class DiscoveryDomainService:
         canonical_key: str,
         *,
         limit: int = 40,
+        user_id: int = 0,
         allowed_library_keys: list[str] | set[str] | None = None,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -3264,7 +3246,7 @@ class DiscoveryDomainService:
                 return {"series_id": 0, "name": "", "items": [], "total": 0}
             sname = str(base["series"]).strip()
             rows = cconn.execute(
-                "SELECT id, canonical_key, number, title, release_date, poster_path, scores_json, actors_json "
+                "SELECT id, canonical_key, number, title, release_date, poster_path, scores_json, actors_json, content_type "
                 f"FROM catalog_items WHERE series = ?{scope} ORDER BY release_date DESC, id DESC LIMIT ?",
                 (sname, *keys, lim),
             ).fetchall()
@@ -3278,10 +3260,13 @@ class DiscoveryDomainService:
                 "poster": sign_fn(int(r["id"])).get("thumb_md", "") if (sign_fn and r["poster_path"]) else "",
                 "score": _best_score_of(str(r["scores_json"] or "{}")),
                 "actors": json.loads(r["actors_json"] or "[]")[:3],
+                "content_type": str(r["content_type"] or ""),
                 "current": str(r["canonical_key"]) == canonical_key,
             }
             for r in rows
         ]
+        from server.domains.library_art import style_domestic_cards
+        style_domestic_cards(self.db, self.qb, items, user_id=user_id, allowed_library_keys=allowed_library_keys)
         return {"series_id": stable_facet_id("series", sname), "name": sname, "items": items, "total": len(items)}
 
     def get_item_facets(
@@ -3784,6 +3769,9 @@ class DiscoveryDomainService:
                 for r in cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))
             }
 
+        from server.domains.library_art import style_domestic_cards
+        from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+        _, cloud_roots = get_cloud_mount_scope(self.db)
         verified: list[dict[str, Any]] = []
         plain: list[dict[str, Any]] = []
         now = utc_now_iso()
@@ -3802,7 +3790,8 @@ class DiscoveryDomainService:
             else:
                 # Probe local fanart/stills zero-decode (128KB header)
                 cand_ref = str(row.get("fanart_path") or "")
-                dims = self.vision.probe_image_dims(cand_ref, allow_remote=False) if cand_ref else None
+                dims = (self.vision.probe_image_dims(cand_ref, allow_remote=False)
+                        if cand_ref and not is_path_on_cloud_mount(cand_ref, cloud_roots) else None)
                 if dims and dims[0] >= 720 and dims[1] > 0 and (dims[0] / float(dims[1])) >= 1.25:
                     ratio = round(dims[0] / float(dims[1]), 3)
                     with self.db.user_db() as uconn:
@@ -3817,7 +3806,9 @@ class DiscoveryDomainService:
                     card["banner_ok"] = bool(rec.get("banner_ok", False))
                     plain.append(card)
 
-        return {"day": day_s, "items": (verified + plain)[:lim]}
+        chosen = (verified + plain)[:lim]
+        style_domestic_cards(self.db, self.qb, chosen, user_id=user_id, allowed_library_keys=allowed_library_keys)
+        return {"day": day_s, "items": chosen}
 
     def clear_history(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:

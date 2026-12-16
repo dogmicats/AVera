@@ -240,12 +240,14 @@ def test_04_mcp_25_tools_sse_present_to_client_and_onboarding(tmp_path: Path):
     app, client, headers = _make_app(tmp_path)
     ctx = app.state.ctx
 
-    # Original 25 tools plus the three plugin operations from e720e16.
+    # Preserve all original 28 operations, including plugin co-creation.
     admin_tools = ctx.mcp.allowed_tools("admin")
     plugins = {"list_plugins", "configure_plugin", "invoke_plugin_action"}
     names = {item["name"] for item in admin_tools}
-    assert len(names) == len(admin_tools) == 28
-    assert plugins <= names and len(names - plugins) == 25
+    from server.mcp.capabilities import NEW
+    assert len(names) == len(admin_tools) == 52
+    assert plugins <= names and len(names - plugins - NEW.keys()) == 25
+    assert len(NEW) == 24 and NEW.keys() <= names
     assert plugins.intersection(t["name"] for t in ctx.mcp.allowed_tools("curate")) == {"list_plugins"}
 
     # Sync live client context

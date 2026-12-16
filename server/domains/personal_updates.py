@@ -146,7 +146,7 @@ def _card(pool, row, matches, owned):
     }
 
 
-def updates(ctx, uid, *, period, offset_min, before):
+def updates(ctx, uid, *, period, offset_min, before, read_only=False, visible_keys=None):
     start = _day_start(offset_min)
     active, incomplete = _subjects(ctx, uid)
     # Some scans run under a different administrator. Reuse the original
@@ -156,7 +156,7 @@ def updates(ctx, uid, *, period, offset_min, before):
             "SELECT DISTINCT canonical_key FROM subscription_pool_items WHERE user_id=? AND decision='wanted'",
             (uid,),
         )}
-    if pending:
+    if pending and not read_only:
         owned = ctx.pool._inventory_snapshot(uid, pending)
         if owned:
             ctx.pool._reconcile(uid, owned, only_wanted=True)
@@ -176,6 +176,8 @@ def updates(ctx, uid, *, period, offset_min, before):
         paused = radar_paused(conn, uid)
         followed = _followed(conn, uid, active, rows)
     keys = {r["canonical_key"] for r in rows if r["canonical_key"] not in paused}
+    if visible_keys is not None and keys:
+        keys = visible_keys(keys)
     inventory = ctx.pool._inventory_snapshot(uid, keys) if keys else {}
     unread = today = 0
     page = []

@@ -9,6 +9,13 @@ export interface CoverHint {
   cloud: boolean;
 }
 
+export interface MetadataOrigin {
+  via?: string;
+  title_source?: string;
+  sites?: string[];
+  label?: string;
+}
+
 export interface MediaItem {
   id: number;
   number: string;
@@ -52,6 +59,8 @@ export interface MediaItem {
   /** 只在上游提供库存资料时使用。旧列表没有返回文件数不等于零部。 */
   source_count?: number;
   is_online?: boolean;
+  metadata_origin?: MetadataOrigin;
+  display_title?: string;
 }
 
 export interface SourceLabel {
@@ -227,6 +236,9 @@ export interface ItemDetail {
   story_styles?: string[];
   plot_summary?: string;
   plot_tags?: string[];
+  metadata_origin?: MetadataOrigin;
+  display_title?: string;
+  removal_revision?: string;
 }
 
 export interface HomeRow {

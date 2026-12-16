@@ -2,15 +2,17 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, ClipboardCopy, KeyRound, RefreshCw } from 'lucide-react';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import { createScopedToken, disconnectGrant, fetchMcpInfo, fetchMcpSettings, listConnections, updateMcpSettings } from '@/api/averaV1';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { copyToClipboard } from '@/utils/clipboard';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import { AccessGuide } from './AccessGuide';
+import { AssistantHistory } from './AssistantHistory';
 
 const permissions = {
-  'mcp:read': ['只读', '查影片、演员和片单，首次连接建议选这一项。'],
-  'mcp:curate': ['整理片库', '可管理片单和订阅，适合日常整理。'],
+  'mcp:read': ['只读', '可查影片、片单、观看记录和下载状态。仅连接信任的助手。'],
+  'mcp:curate': ['整理片库', '可改个人收藏、评分和订阅，能暂停未投递的下载。'],
   'mcp:admin': ['管理服务', '可更改服务设置。允许 AI 写插件还需要单独开启。'],
   userscript: ['浏览器伴侣', '供油猴脚本将网页里的线索带回 AVera。'],
 } as const;
@@ -74,22 +76,40 @@ function GrantForm({ script, refresh }: { script: boolean; refresh: () => void }
 }
 
 export function ExternalAccess({ script = false }: { script?: boolean }) {
-  const { pushToast } = useApp();
-  const grants = useQuery({ queryKey: ['own-connections'], queryFn: listConnections });
+  const { captureSession, pushToast, authUser, transportCfg, bossMode } = useApp();
+  const owner = authUser ? JSON.stringify([getAccountSessionKey(authUser, transportCfg), transportCfg.serverBase]) : 'anon';
+  const grants = useQuery({ queryKey: ['own-connections', owner], queryFn: listConnections, gcTime: 0 });
+  const [review, setReview] = useState('');
+  const [trusted, setTrusted] = useState(false);
   const info = useQuery({ queryKey: ['v1-mcp-info'], queryFn: fetchMcpInfo, enabled: !script });
-  const settings = useQuery({ queryKey: ['v1-mcp-settings'], queryFn: fetchMcpSettings, enabled: !script });
+  const settings = useQuery({
+    queryKey: ['v1-mcp-settings', owner], queryFn: fetchMcpSettings,
+    enabled: !script && authUser?.role === 'admin', gcTime: 0, refetchOnWindowFocus: 'always',
+  });
   const [changing, setChanging] = useState(false);
   const [confirm, setConfirm] = useState('');
   const endpoint = transport.resolveAbsoluteUrl('/mcp');
   const items = (grants.data || []).filter(item => (item.scope === 'userscript') === script);
+  const revision = settings.data?.revision;
   const toggle = async (allow: boolean) => {
+    if (changing || !settings.data || settings.data.env_locked || settings.isError || bossMode) return;
+    const current = captureSession();
     setChanging(true);
     try {
-      await updateMcpSettings(allow);
+      const saved = await updateMcpSettings(allow, allow ? (review === 'legacy' ? undefined : review) : revision);
+      if (!current()) return;
       await Promise.all([info.refetch(), settings.refetch()]);
-      pushToast(allow ? '已允许经确认后编写插件' : '已关闭 AI 编写插件', 'accent');
-    } catch { pushToast('没能更改插件权限，请稍后再试。', 'danger'); }
-    finally { setChanging(false); }
+      if (current()) pushToast(saved.allow_plugin_write ? '已允许经确认后编写插件' : '已关闭 AI 编写插件', 'accent');
+    } catch (error) {
+      if (!current()) return;
+      const changed = error instanceof TransportError && error.status === 409;
+      pushToast(changed ? '权限已在别处更改，本次没有覆盖。' : '未确认插件权限，请核对当前设置。', 'danger');
+      void settings.refetch();
+    } finally {
+      setChanging(false);
+      setReview('');
+      setTrusted(false);
+    }
   };
   return <section className="space-y-5 min-w-0 text-sm">
     <div className="glass-card p-4 sm:p-6 space-y-5">
@@ -113,10 +133,12 @@ export function ExternalAccess({ script = false }: { script?: boolean }) {
         </div>}
         <div className="min-w-0 space-y-4">
           {!script && <h4 className="font-semibold">2　授予访问权限</h4>}
-          <GrantForm script={script} refresh={() => void grants.refetch()}/>
+          {!bossMode && <GrantForm key={owner} script={script} refresh={() => void grants.refetch()}/>}
         </div>
       </div>
     </div>
+    {!script && <AccessGuide key={owner} />}
+    {!script && !bossMode && <AssistantHistory key={owner} />}
     <div className="glass-card p-4 sm:p-6 space-y-3">
       <SectionHeader title="我的授权" badge={grants.data ? `${items.length} 项` : undefined}
         subtitle="名称和最近使用时间可以帮你认出每个连接。撤销只影响选中的工具。"
@@ -138,14 +160,35 @@ export function ExternalAccess({ script = false }: { script?: boolean }) {
         </div> : <GlassCapsule size="sm" onClick={() => setConfirm(item.id)}>撤销</GlassCapsule>}
       </div>)}
     </div>
-    {!script && <details className="glass-card p-4 sm:p-5">
+    {!script && authUser?.role === 'admin' && <details className="glass-card p-4 sm:p-5">
       <summary className="cursor-pointer">高级设置 · 允许外部 AI 编写私有插件</summary>
       <label className="flex gap-3 mt-4">
-        <input type="checkbox" className="accent-[var(--accent)]" disabled={changing || !settings.data || settings.data.env_locked}
+        <input type="checkbox" className="accent-[var(--accent)]" disabled={changing || !settings.data || settings.isError || settings.data.env_locked || !!review || bossMode}
           checked={settings.data?.allow_plugin_write ?? !!info.data?.plugin_write_enabled}
-          onChange={e => void toggle(e.target.checked)} />
+          onChange={e => {
+            if (e.target.checked) { setReview(revision ?? 'legacy'); setTrusted(false); }
+            else void toggle(false);
+          }} />
         <span>{settings.isError ? '未能读取插件权限，请稍后刷新。' : settings.data?.env_locked ? '由服务器启动配置控制。' : '仅对有管理权限的连接生效。需要编写插件时再打开。'}</span>
       </label>
+      <p className="mt-2 text-xs leading-relaxed text-[var(--text-dim)]">
+        Python 插件和 AVera 在同一个进程中运行，有机会访问服务能读取的文件和配置。试跑只模拟部分接口，不隔离代码。请只允许可信连接开发，结束后关闭。
+      </p>
+      {review && !bossMode && <div className="mt-3 space-y-3 rounded-xl bg-[var(--soft)] p-3">
+        <p>开启后，持有管理授权的助手可以写入和加载代码。请先核对上方的授权列表。</p>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" className="mt-0.5" checked={trusted} onChange={e => setTrusted(e.target.checked)} />
+          我信任这些管理连接，了解插件可以读取服务能访问的文件。
+        </label>
+        {review !== (revision ?? 'legacy') && <p role="alert">设置已在别处更改，请重新核对。</p>}
+        <div className="flex gap-2 flex-wrap">
+          <GlassCapsule size="sm" disabled={changing} onClick={() => { setReview(''); setTrusted(false); }}>
+            {settings.data?.allow_plugin_write ? '取消' : '保持关闭'}
+          </GlassCapsule>
+          <GlassCapsule size="sm" disabled={!trusted || changing || settings.isError || settings.isFetching || review !== (revision ?? 'legacy')}
+            onClick={() => void toggle(true)}>允许可信插件开发</GlassCapsule>
+        </div>
+      </div>}
     </details>}
     <Link to="/admin?tab=system" className="inline-flex items-center text-[var(--ink)]">到系统管理已登录设备 <ArrowUpRight className="size-4"/></Link>
   </section>;

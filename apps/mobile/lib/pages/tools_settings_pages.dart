@@ -8,6 +8,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/local_copies.dart';
 import '../widgets/media_warmup.dart';
+import '../widgets/recent_preview.dart';
 import '../widgets/vision_engine.dart';
 import '../widgets/glass_kit.dart';
 import 'player_page.dart';
@@ -617,6 +618,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             activeThumbColor: pal.accent,
                             onChanged: (v) => app.setShortsPosterBg(v),
                           ),
+                          const RecentPreviewTile(),
                         ],
                       ),
                     ),

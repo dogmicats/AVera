@@ -615,7 +615,7 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
         t_curate = client.post("/api/v1/auth/tokens", headers=hdrs, json={"name": "mcp-curate", "scope": "curate"}).json()["token"]
         t_admin = client.post("/api/v1/auth/tokens", headers=hdrs, json={"name": "mcp-admin", "scope": "admin"}).json()["token"]
 
-        # Read token: initialize + tools/list (only 9 read tools including get_plugin_sdk_spec) + search_smart succeeds + trigger_caretaker_job denied!
+        # Read token: initialize + tools/list (read tools including get_plugin_sdk_spec) + search_smart succeeds + trigger_caretaker_job denied!
         m_init = client.post(
             "/mcp",
             headers={"Authorization": f"Bearer {t_read}"},
@@ -629,8 +629,10 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
         read_names = {item["name"] for item in m_list_read["result"]["tools"]}
-        assert len(read_names) == len(m_list_read["result"]["tools"]) == 14
-        assert "list_plugins" in read_names and len(read_names - {"list_plugins"}) == 13
+        from server.mcp.capabilities import NEW
+        assert len(read_names) == len(m_list_read["result"]["tools"]) == 34
+        assert "list_plugins" in read_names and len(read_names - {"list_plugins"} - NEW.keys()) == 13
+        assert read_names & NEW.keys() == {k for k, v in NEW.items() if v["scope"] == "read"}
         assert not read_names.intersection({"configure_plugin", "invoke_plugin_action"})
 
         m_deny = client.post(
@@ -647,6 +649,7 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
             json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "trigger_caretaker_job", "arguments": {"job_id": "ai_warmup"}}},
         ).json()
         assert m_cur_ok["result"]["structuredContent"]["ok"] is True
+        assert m_cur_ok["result"]["structuredContent"]["executed"] is False
 
         m_cur_deny = client.post(
             "/mcp",

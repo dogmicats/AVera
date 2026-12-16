@@ -1,0 +1,300 @@
+"""Interactive, per-user download service bindings. Never return provider payloads."""
+from __future__ import annotations
+
+import base64
+from collections import Counter
+import hashlib
+import io
+import secrets
+import threading
+import time
+
+from PIL import Image
+
+from server.db.connection import utc_now_iso
+from server.downloads import queue as q
+
+BOUND = ("ready", "waiting_quota", "waiting_space")
+LIMITS = ("quota_total", "quota_left", "free_bytes")
+DEFAULT_DIRECTORY = "default"
+PROTOCOLS = ("magnet", "ed2k")
+
+
+class Unavailable(Exception):
+    """A provider could not give a verifiable reply."""
+
+
+def call(entry, op, uid, *, request_id=None, **fields):
+    try:
+        result = entry["handler"](op, {"user_id": uid, "request_id": request_id or secrets.token_hex(16), **fields})
+    except Exception:
+        # A message, traceback or object returned by plugin code can contain secrets.
+        raise Unavailable from None
+    if not isinstance(result, dict) or not isinstance(result.get("state"), str):
+        raise Unavailable
+    return result
+
+
+def counter(value):
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def png_url(value):
+    prefix = "data:image/png;base64,"
+    if not isinstance(value, str) or not value.startswith(prefix) or len(value) > 512 * 1024:
+        raise Unavailable
+    try:
+        raw = base64.b64decode(value[len(prefix):], validate=True)
+        with Image.open(io.BytesIO(raw), formats=("PNG",)) as img:
+            if max(img.size) > 1200 or min(img.size) < 16 or getattr(img, "is_animated", False):
+                raise Unavailable
+            # Strip embedded data, profiles, ancillary chunks and anything appended.
+            clean = img.convert("RGBA")
+            clean.info.clear()
+            dest = io.BytesIO()
+            clean.save(dest, format="PNG")
+            if dest.tell() > 384 * 1024:
+                raise Unavailable
+        return prefix + base64.b64encode(dest.getvalue()).decode("ascii")
+    except Exception:
+        raise Unavailable from None
+
+
+def account(conn, uid, provider):
+    row = conn.execute("SELECT * FROM download_accounts WHERE user_id=? AND provider=?", (uid, provider)).fetchone()
+    return dict(row) if row else {}
+
+
+def destination(conn, uid, provider, ref, key):
+    row = conn.execute(
+        "SELECT folder_id FROM download_destinations WHERE user_id=? AND provider=? AND account_ref=? "
+        "AND destination_key=?", (uid, provider, ref, key),
+    ).fetchone()
+    return row[0] if row else ""
+
+
+def _opaque(value, maximum=256):
+    if (not isinstance(value, str) or not 0 < len(value) <= maximum or not value.isprintable()
+            or value != value.strip()):
+        raise Unavailable
+    return value
+
+
+def _folder(value):
+    try:
+        return q.identifier(value)
+    except ValueError:
+        raise Unavailable from None
+
+
+def _clock():
+    return time.monotonic()
+
+
+class InteractiveServices:
+    """Only direct AVera sessions can create a login or pick a returned folder."""
+
+    def __init__(self, db, plugins):
+        self.db, self.plugins = db, plugins
+        self._guards = tuple(threading.RLock() for _ in range(64))
+        self._session_lock = threading.Lock()
+        self._sessions = {}
+
+    def guard(self, uid, provider):
+        return self._guards[hash((uid, provider)) % len(self._guards)]
+
+    def _entry(self, uid, provider):
+        entry = self.plugins.download_providers().get(provider)
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            if not q.matches(c, uid, provider, entry):
+                raise Unavailable
+            bound = account(c, uid, provider)
+        return entry, bound
+
+    def _unchanged(self, provider, entry):
+        current = self.plugins.download_providers().get(provider)
+        if not current or entry["handler"] is not current["handler"]:
+            raise Unavailable
+
+    @staticmethod
+    def describe(c, uid, provider, entry, *, private=False):
+        bound = account(c, uid, provider)
+        enabled = q.matches(c, uid, provider, entry)
+        label = q.safe_text(entry.get("name"), 48) if enabled else ""
+        out = {"id": provider, "name": label or provider, "destinations": [],
+               "state": bound.get("state", "waiting_login") if enabled else "unavailable"}
+        if enabled:
+            out["authorization"] = entry.get("authorization", "qr")
+        if not private:
+            return out
+        if bound:
+            out.update({k: bound[k] for k in LIMITS if bound[k] is not None})
+            out["account_label"] = bound["account_label"]
+        names = dict(c.execute("SELECT destination_key,name FROM download_destinations WHERE user_id=? "
+                               "AND provider=? AND account_ref=?", (uid, provider, bound.get("account_ref", ""))))
+        labels = {DEFAULT_DIRECTORY: "默认保存目录"}
+        for key, label in c.execute(
+            "SELECT destination_key,destination_label FROM download_tasks WHERE user_id=? AND provider=? "
+            "AND state NOT IN ('completed','cancelled') ORDER BY id", (uid, provider),
+        ):
+            # The label is optional. It can never select or rename a remote folder.
+            labels.setdefault(key, label or key)
+        repeats = Counter(labels.values())
+        for key in sorted(labels.keys() | names.keys(), key=lambda k: (k != DEFAULT_DIRECTORY, k)):
+            label = labels.get(key, key)
+            if repeats[label] > 1:
+                label = f"{label} ({key})"
+            out["destinations"].append({"key": key, "label": label, "name": names.get(key, "")})
+        return out
+
+    def _session(self, uid, provider, session, entry):
+        if not session:
+            raise PermissionError
+        key = uid, provider, hashlib.sha256(session.encode()).digest()
+        with self._session_lock:
+            now = _clock()
+            for old in list(self._sessions):
+                if self._sessions[old]["until"] < now:
+                    self._sessions.pop(old)
+            if key not in self._sessions or self._sessions[key]["handler"] is not entry["handler"]:
+                if len(self._sessions) >= 256:
+                    self._sessions.pop(next(iter(self._sessions)))
+                self._sessions[key] = {"handler": entry["handler"], "folders": {}, "until": now + 300}
+            return self._sessions[key]
+
+    def _remember(self, uid, provider, entry, result, *, interactive):
+        state = result["state"]
+        if state not in (*BOUND, "waiting_login") or result.get("code") == "account_mismatch":
+            raise Unavailable
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            q.check_user(c, uid)
+            if not q.matches(c, uid, provider, entry):
+                raise Unavailable
+            prev = account(c, uid, provider)
+            ref = prev.get("account_ref")
+            if prev and (prev["plugin_id"] != entry["plugin_id"] or
+                         result.get("account_ref", ref) != ref):
+                raise Unavailable
+            if state in BOUND:
+                ref = _opaque(result.get("account_ref"))
+            if not prev:
+                if not interactive or not ref:
+                    return self.describe(c, uid, provider, entry, private=True)
+                c.execute(
+                    "INSERT INTO download_accounts(user_id,provider,account_ref,plugin_id,updated_at) VALUES(?,?,?,?,?)",
+                    (uid, provider, ref, entry["plugin_id"], utc_now_iso()),
+                )
+            safe = q.safe_text(result.get("account_label"), 48) or prev.get("account_label", "")
+            if safe == ref or "@" in safe or any(i.isdecimal() and len(i) > 6 for i in safe.split()):
+                safe = ""
+            c.execute(
+                "UPDATE download_accounts SET state=?,account_label=?,quota_total=?,quota_left=?,free_bytes=?,"
+                "updated_at=? WHERE user_id=? AND provider=?",
+                (state, safe, *(counter(result.get(k)) for k in LIMITS), utc_now_iso(), uid, provider),
+            )
+            q.ready_after_change(c, uid, provider)
+            return self.describe(c, uid, provider, entry, private=True)
+
+    def status(self, uid, provider, *, interactive=True):
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            if not interactive and not bound:
+                raise Unavailable
+            result = call(entry, "status", uid, **({"account_ref": bound["account_ref"]} if bound else {}))
+            self._unchanged(provider, entry)
+            return self._remember(uid, provider, entry, result, interactive=interactive)
+
+    def login(self, uid, provider, session, login_id=None):
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            if entry.get("authorization", "qr") != "qr":
+                raise PermissionError
+            active = self._session(uid, provider, session, entry)
+            if login_id is None:
+                active.pop("login", None)
+                result = call(entry, "login_start", uid)
+                self._unchanged(provider, entry)
+                if result["state"] != "waiting_login":
+                    raise Unavailable
+                handle = _opaque(result.get("login_id"))
+                ttl = counter(result.get("expires_in"))
+                if not ttl:
+                    raise Unavailable
+                qr = png_url(result.get("qr_data_url"))
+                ttl = min(ttl, 300)
+                key = secrets.token_hex(20)
+                active.update(login=(key, handle, _clock() + ttl), until=_clock() + ttl)
+                return dict(state="waiting_login", login_id=key, qr_data_url=qr, expires_in=ttl)
+            pending = active.get("login")
+            if not pending or pending[2] <= _clock() or pending[0] != login_id:
+                return dict(state="waiting_login", code="expired")
+            result = call(entry, "login_poll", uid, login_id=pending[1])
+            self._unchanged(provider, entry)
+            state, code = result["state"], result.get("code")
+            if code in ("expired", "account_mismatch") or state != "waiting_login":
+                active.pop("login", None)
+            if code in ("expired", "account_mismatch"):
+                return dict(state="waiting_login", code=code)
+            if state == "waiting_login":
+                return dict(state="waiting_login")
+            if state != "ready":
+                raise Unavailable
+            if bound and result.get("account_ref") != bound["account_ref"]:
+                return dict(state="waiting_login", code="account_mismatch")
+            self._remember(uid, provider, entry, result, interactive=True)
+            active["folders"].clear()
+            return dict(state=state)
+
+    def folders(self, uid, provider, session, parent):
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            if bound.get("state") not in BOUND:
+                raise Unavailable
+            active = self._session(uid, provider, session, entry)
+            ref = bound["account_ref"]
+            seen = active["folders"]
+            if parent != "0" and seen.get(parent, (None,))[0] != ref:
+                raise ValueError("请重新打开目录列表。")
+            reply = call(entry, "folders", uid, parent_id=parent, account_ref=ref)
+            self._unchanged(provider, entry)
+            items = reply.get("items")
+            if (reply["state"] != "ready" or reply.get("account_ref", ref) != ref
+                    or not isinstance(items, list) or len(items) > 2000):
+                raise Unavailable
+            fresh = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    raise Unavailable
+                key, name = _folder(item.get("id")), q.safe_text(item.get("name"), 128)
+                if not name or key in ("0", parent):
+                    continue
+                if key in fresh and fresh[key] != name:
+                    raise Unavailable
+                fresh[key] = name
+            if len(seen) + len(fresh) > 4096:
+                seen.clear()
+            seen.update({key: (ref, value) for key, value in fresh.items()})
+            return {"items": [{"id": k, "name": v} for k, v in fresh.items()]}
+
+    def bind_folder(self, uid, provider, session, key, folder_id):
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            folder = self._session(uid, provider, session, entry)["folders"].get(folder_id)
+            if not folder or folder[0] != bound["account_ref"] or bound["state"] not in BOUND:
+                raise ValueError("目录已过期，请重新选择。")
+            with self.db.user_db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                q.check_user(c, uid)
+                offered = self.describe(c, uid, provider, entry, private=True)["destinations"]
+                if key not in {d["key"] for d in offered}:
+                    raise ValueError("没有对应的保存位置。")
+                c.execute(
+                    "INSERT INTO download_destinations(user_id,provider,account_ref,destination_key,folder_id,name)"
+                    " VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,provider,account_ref,destination_key) DO UPDATE SET "
+                    "folder_id=excluded.folder_id,name=excluded.name",
+                    (uid, provider, folder[0], key, folder_id, folder[1]),
+                )
+                q.ready_after_change(c, uid, provider, key)
+                return self.describe(c, uid, provider, entry, private=True)

@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.creators_router import build_creators_router
+from server.api.v1.downloads import build_downloads_router
 from server.api.v1.groups_router import build_groups_router
 from server.api.v1.local_copies import build_local_copies_router
 from server.api.v1.personal_memory import build_personal_memory_router
@@ -104,6 +105,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         ctx.creator_enrichment.resume_sweeps()
         ctx.local_copies.start()
         ctx.pool.interrupt_deliveries()
+        ctx.downloads.start()
         ctx.ingest_pipeline.start_worker()
         ctx.lan_discovery.start()
         ctx.discovery.warmup.resume(allow_automatic=interval >= 1.0 and ctx.discovery.background_allowed())
@@ -119,6 +121,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
             await asyncio.to_thread(ctx.drama_tracker.close)
             await asyncio.to_thread(ctx.scraper.r18.close)
+            await asyncio.to_thread(ctx.downloads.close)
             await asyncio.to_thread(ctx.local_copies.close)
             ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.discovery.warmup.close)
@@ -158,6 +161,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         )
 
     app.include_router(build_v1_router())
+    app.include_router(build_downloads_router())
     app.include_router(build_local_copies_router())
     app.include_router(build_personal_updates_router())
     app.include_router(build_personal_memory_router())

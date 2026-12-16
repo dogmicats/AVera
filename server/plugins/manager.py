@@ -22,6 +22,7 @@ import httpx
 
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.plugins import purposes
+from server.downloads import action_scope, action_user, plugin_methods
 from server.media.classifier import (
     clear_all_custom_content_types,
     register_custom_content_type,
@@ -118,6 +119,7 @@ class PluginManager:
         self.sniffer = sniffer
         self._loaded_modules: dict[str, Any] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
+        self._download_providers: dict[str, dict[str, Any]] = {}
         self._creator_trend_providers: dict[str, Any] = {}
         self._media_exports: dict[str, dict[str, Any]] = {}
         self.creator_trends_ingestor: Any = None
@@ -185,6 +187,18 @@ class PluginManager:
                 "distill": config.get("distill_with_llm") is True,
             }
 
+        def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr") -> None:
+            if authorization not in ("qr", "external"):
+                raise ValueError("请选择扫码或在外部完成授权。")
+            if not isinstance(provider_id, str) or not _SLUG_RE.fullmatch(provider_id) or not callable(handler):
+                raise ValueError("下载服务需要有效标识和处理函数。")
+            if provider_id in self._download_providers or provider_id in ("bridge", "pending"):
+                raise ValueError("该下载服务名称已被占用。")
+            self._download_providers[provider_id] = {
+                "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
+                "authorization": authorization,
+            }
+
         def register_action(action_id: str, fn: Any) -> None:
             spec = next((entry for entry in declarations or [] if isinstance(entry, dict)
                          and entry.get("id") == action_id), {})
@@ -212,6 +226,7 @@ class PluginManager:
         ) -> dict[str, Any]:
             if self.pool is None:
                 raise RuntimeError("SubscriptionPoolService 未挂载到 PluginManager")
+            user_id = action_user(user_id)
             eff_channel = (channel or "").strip() or f"custom:{plugin_id}"
             entries = list(items or [])
             if self.sniffer is not None:
@@ -285,7 +300,7 @@ class PluginManager:
         def get_resources(canonical_key: str, *, limit: int = 20) -> list[dict[str, Any]]:
             if self.sniffer is None:
                 return []
-            return self.sniffer.list_resources(canonical_key, limit=max(1, min(100, int(limit or 20))))
+            return self.sniffer.list_resources(canonical_key, user_id=action_user(), limit=max(1, min(100, int(limit or 20))))
 
         def register_content_type(spec: dict[str, Any]) -> dict[str, Any]:
             """Register a custom content_type category (dynamically visible in Classifier, Onboarding Picker & Filters)."""
@@ -445,6 +460,8 @@ class PluginManager:
             fetch_rss_items=fetch_rss_items,
             query_catalog_status=query_catalog_status,
             register_action=register_action,
+            register_download_provider=register_download_provider,
+            **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {}).get("plugin_id", "")),
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
             ingest_creator_trends=ingest_creator_trends,
@@ -478,6 +495,7 @@ class PluginManager:
         """Scan plugin directories, validate manifests, load enabled plugins with full fault isolation."""
         self._loaded_modules.clear()
         self._action_handlers.clear()
+        self._download_providers.clear()
         self._creator_trend_providers.clear()
         self._media_exports.clear()
         self._event_hooks.clear()
@@ -639,6 +657,11 @@ class PluginManager:
             for entry in self._schedule_handlers.values()
         ]
 
+    def download_providers(self) -> dict[str, dict[str, Any]]:
+        # Ordinary plugin actions cannot call these handlers.
+        with self._installation_lock:
+            return {k: dict(v) for k, v in self._download_providers.items()}
+
     def has_schedule(self, job_id: str) -> bool:
         return job_id in self._schedule_handlers
 
@@ -732,7 +755,7 @@ class PluginManager:
         def _sb_get_resources(canonical_key: str, *, limit: int = 20) -> list[dict[str, Any]]:
             if self.sniffer is None:
                 return []
-            return self.sniffer.list_resources(canonical_key, limit=limit)
+            return self.sniffer.list_resources(canonical_key, user_id=action_user(), limit=max(1, min(100, limit)))
 
         sb_cfg = dict(config_override or {})
         host_proto = self._host_api(pid, sb_cfg)
@@ -745,6 +768,8 @@ class PluginManager:
             fetch_rss_items=host_proto.fetch_rss_items,
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
+            register_download_provider=lambda provider_id, handler, *, authorization="qr": None,
+            **plugin_methods(pid),
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
@@ -828,6 +853,7 @@ class PluginManager:
         if module and sys.modules.get(module.__name__) is module:
             sys.modules.pop(module.__name__, None)
         self._creator_trend_providers.pop(pid, None)
+        self._download_providers = {k: v for k, v in self._download_providers.items() if v["plugin_id"] != pid}
         self._media_exports.pop(pid, None)
         self._action_handlers = {k: v for k, v in self._action_handlers.items() if not k.startswith(pid + ":")}
         self._schedule_handlers = {k: v for k, v in self._schedule_handlers.items() if v["plugin_id"] != pid}
@@ -1009,7 +1035,8 @@ class PluginManager:
         if expected_version is not None and entry.get("version") != expected_version:
             raise ValueError("插件版本已经变化，请回到原页面重新打开。")
         try:
-            res = entry["fn"](payload)
+            with action_scope(plugin_id, payload.get("user_id")):
+                res = entry["fn"](payload)
             return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res}
         except Exception as exc:
             return {"ok": False, "plugin_id": plugin_id, "action_id": action_id, "error": f"{type(exc).__name__}: {exc}"}

@@ -11,6 +11,7 @@ import '../widgets/glass_kit.dart';
 import '../widgets/plot_wall.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/radar_shelf.dart';
+import '../widgets/download_center.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
 import 'library_page.dart';
@@ -24,6 +25,8 @@ import 'library_page.dart';
 /// - Contrast 3D Flip Card Blindbox (反差盲盒)
 /// - Facets Directory (分类: 标签 / 系列 / 导演 / 片商)
 /// - Multi-Source Subscription Pool + Swipe Triage + Actor Radar + Magnet/ED2K Copy
+enum _SearchMode { none, keyword, local, ai }
+
 class DiscoverPage extends StatefulWidget {
   const DiscoverPage({super.key, this.initialTab = 0});
   final int initialTab;
@@ -37,10 +40,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   // 3D Search state
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
   bool _searching = false;
-  int _searchSeq = 0, _searchTotal = 0;
-  bool _spoken = false, _searched = false, _anyWord = false, _aiUsed = false;
-  bool _aiAvailable = false;
+  int _searchSeq = 0, _capsSeq = 0, _searchTotal = 0;
+  bool _searched = false, _anyWord = false, _aiUsed = false;
+  bool _aiAvailable = false, _aiArmed = false;
+  _SearchMode _resultMode = _SearchMode.none;
+  String _submittedQuery = '', _lastInputText = '', _inFlightKey = '';
   String _searchNotice = '';
   List<Map<String, dynamic>> _parsedChips = const [];
   final Set<String> _droppedChips = <String>{};
@@ -65,7 +71,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   String _loadedScopeKey = '';
 
   String _scopeKey(AveraAppState app) =>
-      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}|${app.role}';
 
   // Subscription Pool + Radar
   String _poolChannel = '';
@@ -74,7 +80,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
   int _poolOffset = 0;
   int _poolTotal = 0;
   int _poolSerial = 0;
+  int _poolSaveSeq = 0;
   bool _poolSaving = false;
+  DownloadChoices? _downloadChoices;
+  bool _downloadChoicesAttempted = false;
+  int _downloadChoicesSeq = 0;
   List<Map<String, dynamic>> _poolTools = const [];
   String _poolState = '';
   bool _swipeMode = false;
@@ -105,6 +115,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _poolSerial++;
+      _poolSaveSeq++;
+      _poolSaving = false;
+      _downloadChoicesSeq++;
+      _downloadChoices = null;
+      _downloadChoicesAttempted = false;
       _poolSearch.clear();
       _poolOffset = _poolTotal = 0;
       _poolQuery = _poolChannel = _poolState = '';
@@ -114,7 +129,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
       _poolChannels = const [];
       _selectedPoolIds.clear();
       _resetSearch();
+      ++_capsSeq;
       _aiAvailable = false;
+      _aiArmed = false;
+      _lastInputText = '';
       _searchCtrl.clear();
       _facetSeq++;
       _facets = const [];
@@ -131,9 +149,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   @override
   void dispose() {
+    ++_searchSeq;
+    ++_capsSeq;
     _facetSeq++;
     _poolSerial++;
+    _poolSaveSeq++;
+    _downloadChoicesSeq++;
     _poolSearch.dispose();
+    _searchFocus.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -143,12 +166,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (!app.isLoggedIn) return;
     switch (_seg) {
       case 0:
-        final scope = _loadedScopeKey;
+        final capsSeq = ++_capsSeq;
+        final scope = _scopeKey(app);
+        _loadedScopeKey = scope;
         final caps = await app.api.getJson('/api/v1/experience/capabilities')
             .catchError((_) => <String, dynamic>{});
-        if (mounted && scope == _loadedScopeKey) {
-          setState(() => _aiAvailable = caps['search'] == true);
-        }
+        if (!mounted) return;
+        final curApp = AveraAppScope.of(context);
+        if (capsSeq != _capsSeq || scope != _scopeKey(curApp) || !curApp.isLoggedIn) return;
+        final avail = caps['search'] == true;
+        setState(() {
+          _aiAvailable = avail;
+          if (!avail) _aiArmed = false;
+        });
         break;
       case 1:
         break;
@@ -170,6 +200,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   void _resetSearch() {
     ++_searchSeq;
+    _inFlightKey = '';
+    _submittedQuery = '';
+    _resultMode = _SearchMode.none;
     _searchFilms = const [];
     _searchStills = const [];
     _parsedChips = const [];
@@ -179,51 +212,138 @@ class _DiscoverPageState extends State<DiscoverPage> {
     _searched = _searching = _anyWord = _aiUsed = false;
   }
 
-  Future<void> _search({bool any = false, bool more = false, bool ai = false, String? drop}) async {
-    final app = AveraAppScope.of(context);
+  void _onSearchChanged(String value) {
+    if (value == _lastInputText) return;
+    _lastInputText = value;
+    setState(_resetSearch);
+  }
+
+  void _toggleAiArmed() {
+    if (!_aiAvailable) return;
+    setState(() => _aiArmed = !_aiArmed);
+  }
+
+  void _triggerLocalSmartSearch() {
+    if (_searching) return;
     final q = _searchCtrl.text.trim();
-    if (q.isEmpty) return;
-    final seq = ++_searchSeq;
-    final priorDrops = {..._droppedChips};
-    if (drop == null) {
-      _droppedChips.clear();
-    } else {
-      _droppedChips.add(drop);
+    if (q.isEmpty) {
+      _searchFocus.requestFocus();
+      setState(() => _searchNotice = '请先输入想看的条件或画面，例如“2023 年后有中字的，不要合集”。');
+      return;
     }
+    _search(mode: _SearchMode.local);
+  }
+
+  bool get _canRetryWithAi =>
+      _aiAvailable &&
+      _searched &&
+      !_searching &&
+      _resultMode == _SearchMode.keyword &&
+      !_anyWord &&
+      _searchTotal >= 0 &&
+      _searchTotal <= 3;
+
+  Future<void> _search({
+    _SearchMode? mode,
+    bool any = false,
+    bool more = false,
+    String? drop,
+  }) async {
+    final app = AveraAppScope.of(context);
+    final useSubmitted = (more || drop != null || any || mode == _SearchMode.ai) &&
+        _searched &&
+        _submittedQuery.isNotEmpty;
+    final q = useSubmitted ? _submittedQuery : _searchCtrl.text.trim();
+    if (q.isEmpty) return;
+
+    final resolvedMode = mode ??
+        (_aiAvailable && _aiArmed ? _SearchMode.ai : _SearchMode.keyword);
+    if (resolvedMode == _SearchMode.ai && !_aiAvailable) return;
+    if (more && _resultMode != _SearchMode.keyword) return;
+    if (drop != null && (drop.isEmpty || _droppedChips.contains(drop))) return;
+
+    final nextDrops = drop == null ? <String>{} : {..._droppedChips, drop};
+    final dropKey = (nextDrops.toList()..sort()).join(',');
+    final reqKey =
+        '${resolvedMode.name}|$any|$more|${more ? _searchFilms.length : 0}|$q|$dropKey';
+    if (_searching && _inFlightKey == reqKey) return;
+
+    final seq = ++_searchSeq;
+    final scope = _scopeKey(app);
+    final preserveOnError = _searched && _submittedQuery == q;
+    _inFlightKey = reqKey;
+
     setState(() {
       _searchNotice = '';
       _searching = true;
     });
     try {
-      if (!_spoken) {
+      if (resolvedMode == _SearchMode.keyword) {
         final page = await app.api.listCatalogItems({
-          'q': q, 'qmode': any ? 'or' : 'and', 'limit': '36',
+          'q': q,
+          'qmode': any ? 'or' : 'and',
+          'limit': '36',
           'offset': more ? '${_searchFilms.length}' : '0',
         });
-        if (!mounted || seq != _searchSeq) return;
+        if (!mounted) return;
+        final curApp = AveraAppScope.of(context);
+        if (seq != _searchSeq || scope != _scopeKey(curApp)) return;
         _searchFilms = more ? [..._searchFilms, ...page.items] : page.items;
+        _searchStills = const [];
+        _parsedChips = const [];
+        _droppedChips.clear();
         _searchTotal = page.total;
         _anyWord = any;
+        _aiUsed = false;
+        _resultMode = _SearchMode.keyword;
+        _submittedQuery = q;
+        _searched = true;
       } else {
-        final res = await app.api.smartSearch(q, dropChips: _droppedChips.toList(), interpret: ai);
-        if (!mounted || seq != _searchSeq) return;
+        final interpret = resolvedMode == _SearchMode.ai && drop == null;
+        final res = await app.api.smartSearch(
+          q,
+          dropChips: nextDrops.toList(),
+          interpret: interpret,
+        );
+        if (!mounted) return;
+        final curApp = AveraAppScope.of(context);
+        if (seq != _searchSeq || scope != _scopeKey(curApp)) return;
         List<Map<String, dynamic>> readList(String key) =>
             ((res[key] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
         _parsedChips = readList('parsed_chips');
+        _droppedChips
+          ..clear()
+          ..addAll(nextDrops);
         _searchFilms = readList('films').map(MediaItem.fromJson).toList();
         _searchStills = readList('stills');
         _searchTotal = (res['total'] as num?)?.toInt() ?? _searchFilms.length;
         _searchNotice = res['notice']?.toString() ?? '';
-        _aiUsed = res['parsed']?['llm_decomposed'] == true;
+        final parsed = res['parsed'];
+        _aiUsed = parsed is Map && parsed['llm_decomposed'] == true;
+        _anyWord = false;
+        _resultMode = _aiUsed ? _SearchMode.ai : _SearchMode.local;
+        _submittedQuery = q;
+        _searched = true;
       }
-      _searched = true;
     } catch (_) {
-      if (mounted && seq == _searchSeq) {
-        _droppedChips..clear()..addAll(priorDrops);
-        _searchNotice = '这次没能查完，请检查连接后再试。';
-      }
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (seq != _searchSeq || scope != _scopeKey(curApp)) return;
+      _searchNotice = preserveOnError
+          ? (resolvedMode == _SearchMode.ai
+              ? 'AI 再搜失败，已保留原结果，请稍后再试。'
+              : '这次没能查完，已保留原结果，请检查连接后再试。')
+          : '这次没能查完，请检查连接后再试。';
     } finally {
-      if (mounted && seq == _searchSeq) setState(() => _searching = false);
+      if (mounted) {
+        final curApp = AveraAppScope.of(context);
+        if (seq == _searchSeq && scope == _scopeKey(curApp)) {
+          setState(() {
+            _searching = false;
+            _inFlightKey = '';
+          });
+        }
+      }
     }
   }
 
@@ -421,6 +541,27 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (_radarFollows.length <= 3) _radarLimit = 3;
   }
 
+  Future<void> _loadDownloadChoicesOnce(AveraAppState app) async {
+    if (_downloadChoicesAttempted || !app.isLoggedIn || !app.api.hasAuth) return;
+    _downloadChoicesAttempted = true;
+    final seq = ++_downloadChoicesSeq;
+    final owner = _scopeKey(app);
+    try {
+      final choices = await app.api.getDownloadChoices();
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (seq != _downloadChoicesSeq ||
+          owner != _scopeKey(curApp) ||
+          !curApp.isLoggedIn ||
+          !curApp.api.hasAuth) {
+        return;
+      }
+      setState(() => _downloadChoices = choices);
+    } catch (_) {
+      // 失败保留旧操作与旧工具，不阻断订阅池加载
+    }
+  }
+
   Future<void> _loadPoolAndRadar() async {
     final app = AveraAppScope.of(context);
     final serial = ++_poolSerial;
@@ -429,6 +570,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
       if (mounted) setState(() { _radarFollows = const []; _radarLoaded = _radarUnavailable = false; _radarLimit = 3; });
       return;
     }
+    _loadDownloadChoicesOnce(app);
     final radarFuture = _fetchRadarFollows(app);
     try {
       final results = await Future.wait([
@@ -488,9 +630,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
     return '${met ? "已找到" : "等"} ${parts.join(" · ")}';
   }
 
-  void _poolNote(String text) {
+  void _poolNote(String text, {SnackBarAction? action}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text), action: action));
   }
 
   Future<void> _waitForEdition(int id, Map? target) async {
@@ -506,7 +650,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
       useSafeArea: true,
       builder: (sheet) => StatefulBuilder(builder: (sheet, change) {
         return SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
+          // Modal sheets leave the lower edge to the child on three-key navigation.
+          padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('等特定版本', style: Theme.of(sheet).textTheme.titleLarge),
             const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text(
@@ -547,75 +692,305 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
   }
 
-  List<String> _candidateLinks(Map<String, dynamic> item) {
+  static final _rawSchemeRe = RegExp(r'(https?|magnet|ed2k):', caseSensitive: false);
+
+  List<({String uri, String label, String sizeText})> _candidateLinkEntries(Map<String, dynamic> item) {
+    final seen = <String>{};
+    final out = <({String uri, String label, String sizeText})>[];
+    bool isValidUri(String s) {
+      final lower = s.toLowerCase();
+      return lower.startsWith('magnet:?') || lower.startsWith('ed2k://|file|');
+    }
+
+    void addEntry(String rawUri, {String label = '', String sizeText = ''}) {
+      final uri = rawUri.trim();
+      if (!isValidUri(uri) || !seen.add(uri)) return;
+      out.add((uri: uri, label: label.trim(), sizeText: sizeText.trim()));
+    }
+
+    final rawLinks = item['links'];
+    if (rawLinks is List) {
+      for (final e in rawLinks) {
+        if (e is Map) {
+          addEntry(
+            '${e['uri'] ?? ''}',
+            label: '${e['label'] ?? ''}',
+            sizeText: '${e['size_text'] ?? ''}',
+          );
+        } else if (e is String) {
+          addEntry(e);
+        }
+      }
+      if (out.isNotEmpty) return out;
+    }
     final payload = item['payload'];
-    if (payload is! Map || payload['links'] is! List) return const [];
-    return (payload['links'] as List).whereType<String>().where((s) =>
-        s.toLowerCase().startsWith('magnet:?') || s.toLowerCase().startsWith('ed2k://|file|')).toSet().toList();
+    if (payload is Map && payload['links'] is List) {
+      for (final e in (payload['links'] as List)) {
+        if (e is String) addEntry(e);
+      }
+    }
+    return out;
   }
 
-  String _resourceName(String link) {
+  bool _hasDownloadChoiceForLinks(List<({String uri, String label, String sizeText})> entries) {
+    final choices = _downloadChoices;
+    if (choices == null || entries.isEmpty) return false;
+    if (choices.hasServices) return true;
+    return entries.any((e) => choices.routeForUri(e.uri) != null);
+  }
+
+  String _resourceName(String link, {String label = '', String sizeText = ''}) {
     final ed = link.toLowerCase().startsWith('ed2k:');
-    try {
-      final name = ed ? Uri.decodeComponent(link.split('|')[2]) : Uri.parse(link).queryParameters['dn'];
-      if (name != null && name.isNotEmpty && !RegExp(r'(https?|magnet|ed2k):', caseSensitive: false).hasMatch(name)) return name;
-    } catch (_) {}
-    return ed ? 'ED2K' : '磁力链接';
+    var baseName = '';
+    final cleanLabel = label.trim();
+    if (cleanLabel.isNotEmpty && !_rawSchemeRe.hasMatch(cleanLabel)) {
+      baseName = cleanLabel;
+    }
+    if (baseName.isEmpty) {
+      try {
+        final name = ed ? Uri.decodeComponent(link.split('|')[2]) : Uri.parse(link).queryParameters['dn'];
+        if (name != null && name.isNotEmpty && !_rawSchemeRe.hasMatch(name)) {
+          baseName = name;
+        }
+      } catch (_) {}
+    }
+    if (baseName.isEmpty) baseName = ed ? 'ED2K' : '磁力链接';
+    if (baseName.length > 180) baseName = baseName.substring(0, 180);
+    final cleanSize = sizeText.trim();
+    if (cleanSize.isNotEmpty && !_rawSchemeRe.hasMatch(cleanSize)) {
+      return '$baseName · $cleanSize';
+    }
+    return baseName;
   }
 
-  Future<void> _deliver(int id, List<String> links, {bool retry = false}) async {
+  Future<void> _deliver(
+    int id,
+    List<({String uri, String label, String sizeText})> entries, {
+    bool retry = false,
+  }) async {
     if (_poolSaving) return;
     final app = AveraAppScope.of(context);
     final owner = _scopeKey(app);
+    bool sameOwner() {
+      if (!mounted) return false;
+      final cur = AveraAppScope.of(context);
+      return cur.isLoggedIn && owner == _scopeKey(cur);
+    }
+
     String? uri;
-    String? tool;
+    String? spec;
     final tools = _poolTools;
+    final choices = _downloadChoices;
+    final hasAnyRoute = choices != null && choices.routes.isNotEmpty;
+
+    ({String? provider, bool useRoute, String? legacyTool}) resolveSelection() {
+      final route = uri == null ? null : choices?.routeForUri(uri!);
+      if (spec == 'preferred' && route != null) {
+        return (provider: route, useRoute: true, legacyTool: null);
+      }
+      if (spec != null && spec!.startsWith('service/')) {
+        final sid = spec!.substring('service/'.length);
+        final match = choices?.serviceById(sid);
+        if (match != null) {
+          return (provider: match.id, useRoute: false, legacyTool: null);
+        }
+      }
+      if (spec != null && spec!.startsWith('tool:')) {
+        final tid = spec!.substring('tool:'.length);
+        if (tools.any((t) => '${t["plugin_id"]}:${t["id"]}' == tid)) {
+          return (provider: null, useRoute: false, legacyTool: tid);
+        }
+      }
+      return (provider: null, useRoute: false, legacyTool: null);
+    }
+
     final confirmed = await showModalBottomSheet<bool>(
       context: context,
       useSafeArea: true,
       isScrollControlled: true,
-      builder: (sheet) => StatefulBuilder(builder: (sheet, change) => SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(retry ? '重试交付' : '交给下载工具', style: Theme.of(sheet).textTheme.titleLarge),
-          const SizedBox(height: 12),
-          if (retry) const Text('把上次选择的链接重新发给原接收工具。')
-          else ...[
-            const Text('从以下链接里选一条'),
-            for (final (i, link) in links.indexed)
-              ListTile(contentPadding: EdgeInsets.zero,
-                leading: Icon(uri == link ? Icons.check_circle : Icons.radio_button_unchecked),
-                title: Text('${i + 1}. ${_resourceName(link)}', maxLines: 3, overflow: TextOverflow.ellipsis),
-                onTap: () => change(() => uri = link)),
-            const Text('接收工具'),
-            Wrap(spacing: 8, children: [
-              for (final t in tools)
-                ChoiceChip(label: Text('${t["label"]}'), selected: tool == '${t["plugin_id"]}:${t["id"]}',
-                    onSelected: (_) => change(() => tool = '${t["plugin_id"]}:${t["id"]}')),
-            ]),
-          ],
-          const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Text('工具接收后会继续等待文件入库。')),
-          FilledButton(onPressed: retry || (tool != null && uri != null) ? () => Navigator.pop(sheet, true) : null,
-              child: Text(retry ? '确认重试' : '确认交给工具')),
-        ]),
-      )),
+      builder: (sheet) => StatefulBuilder(builder: (sheet, change) {
+        if (!mounted || owner != _scopeKey(AveraAppScope.of(sheet))) {
+          return TextButton(
+            onPressed: () => Navigator.pop(sheet, false),
+            child: const Text('账号已切换，返回订阅池'),
+          );
+        }
+        final route = uri == null ? null : choices?.routeForUri(uri!);
+        final assigned = choices?.serviceById(route);
+        final resolved = resolveSelection();
+        final isService = resolved.provider != null;
+        final dispatchEnabled = choices?.dispatchEnabled == true;
+        final canConfirm = retry || (uri != null && (resolved.provider != null || resolved.legacyTool != null));
+
+        void selectLink(String nextUri) {
+          change(() {
+            if (uri == nextUri) return;
+            uri = nextUri;
+            // A selection belongs to one resource only.
+            spec = choices?.routeForUri(nextUri) != null ? 'preferred' : null;
+          });
+        }
+
+        final services = (choices?.services ?? const <DownloadServiceChoice>[])
+            .where((s) => s.id != route)
+            .toList(growable: false);
+
+        final hintText = isService
+            ? (dispatchEnabled
+                ? (resolved.useRoute && assigned == null
+                    ? '同时加入想看。所选偏好服务暂未就绪，确认后将保留偏好等待恢复。'
+                    : '同时加入想看。确认后留出一分钟撤回，准备好后只交给所选服务。')
+                : '同时加入想看。自动派发未启用，确认后仅排队，暂不自动发送。')
+            : '工具接收后会继续等待文件入库。';
+
+        final confirmLabel = retry
+            ? '确认重试'
+            : (isService ? (dispatchEnabled ? '加入下载中心' : '加入下载中心（仅排队）') : '确认交给工具');
+
+        final preferredLabel = assigned?.name ?? '$route（等服务恢复）';
+        final noReceiverForUri = uri != null && route == null && services.isEmpty && tools.isEmpty;
+
+        return SingleChildScrollView(
+          // Modal sheets leave the lower edge to the child on three-key navigation.
+          padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(retry ? '重试交付' : '交给下载工具', style: Theme.of(sheet).textTheme.titleLarge),
+            const SizedBox(height: 12),
+            if (retry)
+              const Text('把上次选择的链接重新发给原接收工具。')
+            else ...[
+              const Text('从以下链接里选一条'),
+              for (final (i, entry) in entries.indexed)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(uri == entry.uri ? Icons.check_circle : Icons.radio_button_unchecked),
+                  title: Text(
+                    '${i + 1}. ${_resourceName(entry.uri, label: entry.label, sizeText: entry.sizeText)}',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: () => selectLink(entry.uri),
+                ),
+              const SizedBox(height: 8),
+              const Text('接收工具'),
+              if (uri == null && hasAnyRoute)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    '先选择一条链接，即可按协议使用我的偏好。',
+                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                  ),
+                ),
+              if (noReceiverForUri)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    '该链接协议暂无可用服务或已存偏好，请改选其他链接。',
+                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                  ),
+                ),
+              const SizedBox(height: 6),
+              Wrap(spacing: 8, runSpacing: 6, children: [
+                if (route != null)
+                  ChoiceChip(
+                    label: Text(
+                      '我的偏好 · $preferredLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    selected: spec == 'preferred',
+                    onSelected: (_) => change(() => spec = 'preferred'),
+                  ),
+                for (final s in services)
+                  ChoiceChip(
+                    label: Text(
+                      '下载中心 · ${s.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    selected: spec == 'service/${s.id}',
+                    onSelected: (_) => change(() => spec = 'service/${s.id}'),
+                  ),
+                for (final t in tools)
+                  ChoiceChip(
+                    label: Text(
+                      '${t["label"]}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    selected: spec == 'tool:${t["plugin_id"]}:${t["id"]}',
+                    onSelected: (_) => change(() => spec = 'tool:${t["plugin_id"]}:${t["id"]}'),
+                  ),
+              ]),
+            ],
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Text(hintText),
+            ),
+            FilledButton(
+              onPressed: canConfirm ? () => Navigator.pop(sheet, true) : null,
+              child: Text(confirmLabel),
+            ),
+          ]),
+        );
+      }),
     );
-    if (!mounted || confirmed != true || owner != _scopeKey(app) || _poolSaving) return;
+    if (confirmed != true || !sameOwner() || _poolSaving) return;
+    final resolved = resolveSelection();
+    if (!retry && (uri == null || (resolved.provider == null && resolved.legacyTool == null))) return;
+
     _poolSaving = true;
+    final saveSeq = ++_poolSaveSeq;
+    final canOpenCenter = app.role.trim().toLowerCase() != 'demo';
+    SnackBarAction? centerAction() =>
+        canOpenCenter ? SnackBarAction(label: '下载中心', onPressed: _openDownloadCenter) : null;
+
     try {
+      if (!retry && resolved.provider != null) {
+        final result = await app.api.selectDownload(
+          itemId: id,
+          selectedUri: uri!,
+          provider: resolved.provider!,
+          useRoute: resolved.useRoute,
+        );
+        if (!sameOwner()) return;
+        final safeTitle = result.taskTitle.isNotEmpty && !_rawSchemeRe.hasMatch(result.taskTitle)
+            ? '「${result.taskTitle}」'
+            : '';
+        if (!result.created) {
+          _poolNote('$safeTitle下载中心已有记录，保留原选择和排位，未重复提交', action: centerAction());
+        } else if (result.taskState == 'needs_review') {
+          _poolNote('$safeTitle发现原交付记录，已留待核实，不会重发', action: centerAction());
+        } else if (choices?.dispatchEnabled != true) {
+          _poolNote('$safeTitle已加入下载中心（仅排队），可在下载中心查看或撤回', action: centerAction());
+        } else {
+          _poolNote('$safeTitle已加入下载中心，可在下载中心查看或撤回', action: centerAction());
+        }
+        return;
+      }
+
       final response = retry
           ? await app.api.postJson('/api/v1/pool/items/$id/retry-delivery', body: {})
           : await app.api.postJson('/api/v1/pool/items/batch-decide', body: {
-            'item_ids': [id], 'decision': 'want', 'trigger_action': tool, 'selected_uri': uri,
-          });
-      if (mounted && owner == _scopeKey(app) && !retry && response['succeeded'] != 1) {
+              'item_ids': [id],
+              'decision': 'want',
+              'trigger_action': resolved.legacyTool,
+              'selected_uri': uri,
+            });
+      if (sameOwner() && !retry && response['succeeded'] != 1) {
         _poolNote('未能提交，请刷新后重新选择');
       }
     } catch (_) {
-      if (owner == _scopeKey(app)) _poolNote('未收到回执，请先在工具里核对，避免重复提交');
+      if (sameOwner()) {
+        if (!retry && resolved.provider != null) {
+          _poolNote('未确认加入结果，请先在下载中心核对原任务，避免重复提交', action: centerAction());
+        } else {
+          _poolNote('未收到回执，请先在工具里核对，避免重复提交');
+        }
+      }
     } finally {
-      _poolSaving = false;
-      if (mounted && owner == _scopeKey(app)) await _loadPoolAndRadar();
+      if (saveSeq == _poolSaveSeq) _poolSaving = false;
+      if (sameOwner()) await _loadPoolAndRadar();
     }
   }
 
@@ -1115,43 +1490,68 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   Widget _buildSmartSearch() {
     final pal = AveraThemeScope.paletteOf(context);
+    final aiOn = _aiAvailable && _aiArmed;
+    final inputBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: BorderSide(
+        color: aiOn ? pal.ink.withValues(alpha: 0.55) : AveraTokens.stroke,
+      ),
+    );
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
       children: [
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          for (final spoken in [false, true])
-            GlassCapsule(
-              label: spoken ? '按描述找' : '关键词',
-              active: _spoken == spoken,
-              onTap: () {
-                if (_spoken == spoken) return;
-                setState(() {
-                  _resetSearch();
-                  _spoken = spoken;
-                });
-              },
-            ),
-        ]),
-        const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
               child: TextField(
                 controller: _searchCtrl,
+                focusNode: _searchFocus,
+                textInputAction: TextInputAction.search,
                 style: const TextStyle(fontSize: 13.5, color: AveraTokens.textPrimary),
-                onChanged: (_) => setState(_resetSearch),
+                onChanged: _onSearchChanged,
                 onSubmitted: (_) => _search(),
                 decoration: InputDecoration(
-                  hintText: _spoken ? '想看2023 年后有中字的，不要合集' : '番号、演员、片名，空格分词',
+                  hintText: aiOn ? '描述想看的情节、画面或条件（提交时由 AI 细读）' : '番号、演员、片名，空格分词',
                   hintStyle: const TextStyle(fontSize: 12.5, color: AveraTokens.textFaint),
-                  prefixIcon: Icon(_spoken ? Icons.auto_awesome_rounded : Icons.search_rounded, size: 18, color: AveraTokens.textDim),
+                  prefixIcon: const Icon(Icons.search_rounded, size: 18, color: AveraTokens.textDim),
+                  suffixIcon: _aiAvailable
+                      ? Semantics(
+                          toggled: _aiArmed,
+                          label: _aiArmed ? 'AI 细读已开启' : 'AI 细读已关闭',
+                          child: IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: _aiArmed
+                                ? 'AI 细读已开启（仅提交时生效，点按关闭）'
+                                : '开启 AI 细读（仅提交时生效）',
+                            onPressed: _toggleAiArmed,
+                            icon: AnimatedContainer(
+                              duration: const Duration(milliseconds: 160),
+                              padding: const EdgeInsets.all(5),
+                              decoration: BoxDecoration(
+                                color: _aiArmed
+                                    ? pal.accent.withValues(alpha: 0.22)
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(9),
+                                border: Border.all(
+                                  color: _aiArmed
+                                      ? pal.ink.withValues(alpha: 0.55)
+                                      : Colors.transparent,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.auto_fix_high_rounded,
+                                size: 18,
+                                color: _aiArmed ? pal.ink : AveraTokens.textDim,
+                              ),
+                            ),
+                          ),
+                        )
+                      : null,
                   filled: true,
                   fillColor: pal.card,
                   isDense: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: const BorderSide(color: AveraTokens.stroke),
-                  ),
+                  border: inputBorder,
+                  enabledBorder: inputBorder,
                 ),
               ),
             ),
@@ -1160,25 +1560,63 @@ class _DiscoverPageState extends State<DiscoverPage> {
               label: '搜',
               height: 44,
               busy: _searching,
-              onTap: () => _search(),
+              onTap: _searching ? null : () => _search(),
             ),
           ],
         ),
-        if (_searched && !_spoken)
-          Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-            Text('${_anyWord ? "任一词符合" : "全部词符合"} · $_searchTotal 部',
-                style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
-            if (RegExp(r'\s').hasMatch(_searchCtrl.text.trim()))
-              TextButton(onPressed: _searching ? null : () => _search(any: !_anyWord),
-                child: Text(_anyWord ? '改回全部符合' : '放宽为任一词符合')),
-          ]),
-        if (_searched && _spoken && _aiAvailable && !_aiUsed && _droppedChips.isEmpty)
-          Align(alignment: Alignment.centerLeft, child: TextButton(
-            onPressed: _searching ? null : () => _search(ai: true),
-            child: const Text('用 AI 细读 · 仅发送搜索词'),
-          )),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (aiOn)
+              Text(
+                'AI 细读已开启 · 提交时仅发送搜索词',
+                style: TextStyle(fontSize: 11.5, color: pal.ink),
+              ),
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: _searching ? null : _triggerLocalSmartSearch,
+              icon: const Icon(Icons.tune_rounded, size: 15),
+              label: Text(_aiAvailable ? '本地按描述找' : '本地按描述找（仅本地解析）'),
+            ),
+          ],
+        ),
+        if (_searched && _resultMode == _SearchMode.keyword)
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '${_anyWord ? "任一词符合" : "全部词符合"} · $_searchTotal 部',
+                style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+              ),
+              if (RegExp(r'\s').hasMatch(_submittedQuery))
+                TextButton(
+                  onPressed: _searching
+                      ? null
+                      : () => _search(mode: _SearchMode.keyword, any: !_anyWord),
+                  child: Text(_anyWord ? '改回全部符合' : '放宽为任一词符合'),
+                ),
+              if (_canRetryWithAi)
+                TextButton.icon(
+                  onPressed: () => _search(mode: _SearchMode.ai),
+                  icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                  label: const Text('用 AI 再搜一次'),
+                ),
+            ],
+          ),
         if (_searchNotice.isNotEmpty)
-          Text(_searchNotice, style: const TextStyle(color: AveraTokens.textDim, fontSize: 13)),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(_searchNotice, style: const TextStyle(color: AveraTokens.textDim, fontSize: 13)),
+          ),
         if (_parsedChips.isNotEmpty) ...[
           const SizedBox(height: 10),
           Wrap(
@@ -1192,7 +1630,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 fontSize: 11,
                 padH: 9,
                 padV: 4,
-                onTap: () { if (!_searching) _search(drop: id); },
+                onTap: () {
+                  if (!_searching && id.isNotEmpty) {
+                    _search(mode: _SearchMode.local, drop: id);
+                  }
+                },
               );
             }).toList(),
           ),
@@ -1201,13 +1643,37 @@ class _DiscoverPageState extends State<DiscoverPage> {
         if (_searchFilms.isEmpty && _searchStills.isEmpty)
           AveraEmptyState(
             icon: Icons.travel_explore_rounded,
-            title: _searching ? '正在查找…' : _searched ? '没有同时符合的影片' : _spoken ? '说说你想看的情节或画面' : '在片库里查找',
-            subtitle: _spoken ? '先在本地识别条件，点条件可以移除。' : '输入演员和片名片段，默认需要每个词都符合。',
+            title: _searching
+                ? '正在查找…'
+                : _searched
+                    ? (_resultMode == _SearchMode.keyword
+                        ? (_anyWord ? '没有符合任一词的影片' : '没有同时符合的影片')
+                        : '没有找到符合条件的影片')
+                    : aiOn
+                        ? '说说你想看的情节或画面'
+                        : '在片库里查找',
+            subtitle: _searching
+                ? (aiOn ? '正在按描述细读片库…' : '正在检索片库…')
+                : _searched
+                    ? (_resultMode == _SearchMode.keyword
+                        ? (_canRetryWithAi
+                            ? '可调整关键词、放宽条件，或点上方「用 AI 再搜一次」/「本地按描述找」。'
+                            : '可调整关键词、放宽条件，或点上方「本地按描述找」在本地识别条件。')
+                        : '点上方条件可移除部分限制，或换个说法再试。')
+                    : aiOn
+                        ? '已开启 AI 细读，提交搜索时生效，点条件可移除筛选。'
+                        : _aiAvailable
+                            ? '输入演员和片名片段，默认全部词符合；也可点魔法棒开启 AI 细读，或用本地按描述找。'
+                            : '输入演员和片名片段，默认全部词符合；也可点「本地按描述找」在本地识别条件与剧照。',
           )
         else ...[
           if (_searchFilms.isNotEmpty) ...[
-            SectionHead(title: _aiUsed ? 'AI 细读' : '命中影片', count: _spoken && _searchTotal > _searchFilms.length
-                ? '前 ${_searchFilms.length} / $_searchTotal 部' : '${_searchFilms.length} 部'),
+            SectionHead(
+              title: _aiUsed ? 'AI 细读' : '命中影片',
+              count: _resultMode != _SearchMode.keyword && _searchTotal > _searchFilms.length
+                  ? '前 ${_searchFilms.length} / $_searchTotal 部'
+                  : '${_searchFilms.length} 部',
+            ),
             const SizedBox(height: 8),
             GridView.builder(
               shrinkWrap: true,
@@ -1236,9 +1702,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
               },
             ),
           ],
-          if (!_spoken && _searchFilms.length < _searchTotal)
-            TextButton(onPressed: _searching ? null : () => _search(more: true, any: _anyWord),
-                child: const Text('加载更多')),
+          if (_resultMode == _SearchMode.keyword && _searchFilms.length < _searchTotal)
+            TextButton(
+              onPressed: _searching
+                  ? null
+                  : () => _search(mode: _SearchMode.keyword, more: true, any: _anyWord),
+              child: const Text('加载更多'),
+            ),
           if (_searchStills.isNotEmpty) ...[
             const SizedBox(height: 18),
             SectionHead(title: '命中剧照瀑布流', count: '${_searchStills.length} 张'),
@@ -1800,6 +2270,22 @@ class _DiscoverPageState extends State<DiscoverPage> {
     );
   }
 
+  void _openDownloadCenter() {
+    if (!mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
+      return;
+    }
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => const DownloadCenterPage()))
+        .then((_) {
+      if (mounted && _seg == 5) {
+        _downloadChoicesAttempted = false;
+        _loadPoolAndRadar();
+      }
+    });
+  }
+
   Widget _buildRadarFollowsSection(AveraPalette pal) {
     final app = AveraAppScope.of(context);
     final canOpenShelf =
@@ -1851,6 +2337,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
+                if (canOpenShelf)
+                  GlassCapsule(
+                    label: '下载中心',
+                    icon: Icons.downloading_outlined,
+                    fontSize: 11,
+                    padH: 9,
+                    padV: 4,
+                    onTap: _openDownloadCenter,
+                  ),
                 if (canOpenShelf)
                   GlassCapsule(
                     label: '订阅资料',
@@ -1956,7 +2451,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final selected = _selectedPoolIds.contains(id);
     final target = item['wait_target'] as Map?;
     final delivery = item['delivery'] as Map?;
-    final links = _candidateLinks(item);
+    final linkEntries = _candidateLinkEntries(item);
+    final links = linkEntries.map((e) => e.uri).toList(growable: false);
+    final canUseDownloadChoice = _hasDownloadChoiceForLinks(linkEntries);
+    final canHandoff = state != 'deferred' && state != 'fulfilled' &&
+        linkEntries.isNotEmpty &&
+        (_poolTools.isNotEmpty || canUseDownloadChoice) &&
+        (delivery == null || delivery['state'] == 'failed');
     final origin = '${item['source_label'] ?? ''}'.trim();
 
     return GestureDetector(
@@ -2062,9 +2563,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 GlassCapsule(label: _targetLabel(target, item['target_met'] == true), active: target != null,
                   fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
                 if (delivery?['can_retry'] == true)
-                  GlassCapsule(label: '重试交付', onTap: () => _deliver(id, links, retry: true))
-                else if (delivery == null && _poolTools.isNotEmpty && links.isNotEmpty)
-                  GlassCapsule(label: '交给下载工具', onTap: () => _deliver(id, links)),
+                  GlassCapsule(label: '重试交付', onTap: () => _deliver(id, linkEntries, retry: true)),
+                if (canHandoff && (delivery?['can_retry'] != true || canUseDownloadChoice))
+                  GlassCapsule(label: '交给下载工具', onTap: () => _deliver(id, linkEntries)),
               ]),
             ],
             if (!_batchMode) ...[

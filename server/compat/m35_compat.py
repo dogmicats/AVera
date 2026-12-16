@@ -315,7 +315,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.get_item_siblings(
-            ck, limit=limit, sign_fn=_sign_fn(ctx),
+            ck, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 

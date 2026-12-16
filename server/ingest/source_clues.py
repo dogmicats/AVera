@@ -8,6 +8,7 @@ import re
 from typing import Callable
 
 from server.db.connection import utc_now_iso
+from server.downloads.queue import finish_bridge, reserve_bridge, resource_identity
 from server.ingest.sniffer import parse_resource_links
 
 
@@ -16,16 +17,6 @@ def _safe_label(text: str) -> str:
     if re.search(r"(?i)(?:[a-z]+://|magnet:|[?&](?:key|token|auth|sign)\s*=|cookie\s*:)", text):
         return ""
     return text[:240]
-
-
-def resource_identity(link: str) -> str:
-    bt = re.search(r"[?&]xt=urn:btih:([A-Za-z0-9]{32,40})(?:&|$)", link, re.I)
-    if bt:
-        return "bt:" + bt.group(1).lower()
-    ed = re.match(r"ed2k://\|file\|[^|]+\|(\d+)\|([a-f0-9]{32})\|", link, re.I)
-    if ed:
-        return "ed:" + ed.group(1) + ":" + ed.group(2).lower()
-    return ""
 
 
 def dedup_links(links: list[str]) -> list[str]:
@@ -196,6 +187,17 @@ def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: st
             meta["delivery_link_digest"] = digest
         else:
             meta.pop("delivery_link_digest", None)
+        task, known = reserve_bridge(
+            conn, user_id=user_id, item_id=item_id, canonical_key=row["canonical_key"],
+            title=meta.get("title") or row["canonical_key"], links=links, action=action, retry=retry,
+        )
+        if known:
+            if known in ("sent", "unknown"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO pool_deliveries(user_id,item_id,action,state,attempts,updated_at) "
+                    "VALUES(?,?,?,?,0,?)", (user_id, item_id, action, known, utc_now_iso()),
+                )
+            return delivery_info(known, "wanted")
         if not retry and (links or previous == "failed"):
             conn.execute("UPDATE subscription_pool_items SET meta_json=? WHERE id=? AND user_id=?",
                          (json.dumps(meta, ensure_ascii=False), item_id, user_id))
@@ -227,6 +229,8 @@ def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: st
     except Exception:
         state = "unknown"
     with db.user_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        finish_bridge(conn, task, state)
         conn.execute(
             "UPDATE pool_deliveries SET state=?,updated_at=? WHERE user_id=? AND item_id=? "
             "AND state='sending' AND attempts=?", (state, utc_now_iso(), user_id, item_id, attempt),

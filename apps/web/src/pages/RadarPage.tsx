@@ -1,3 +1,4 @@
+import { downloadChoices } from '@/api/downloads';
 import { PoolHandoff, describeResource } from '@/components/PoolHandoff';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import type { SniffSource } from '@/api/averaV1';
@@ -1283,6 +1284,11 @@ export const RadarPage: React.FC = () => {
     queryKey: ['pool-tools', authUser?.role], queryFn: listReceivingTools,
     enabled: !transport.isDemoMode() && mode === 'pool', staleTime: 0, refetchOnMount: 'always',
   });
+  const choices = useQuery({
+    queryKey: ['download-choices', authKey, transportCfg.serverBase], queryFn: downloadChoices,
+    enabled: canOpenShelf && (isAdmin || authUser?.can_download !== false),
+    staleTime: 0, refetchOnMount: 'always', gcTime: 0, retry: false,
+  });
   const destinations = tools.isError ? [] : tools.data ?? [];
   const poolPluginActions = destinations.filter(a => !a.single_link);
   const total = poolRes?.total ?? 0;
@@ -2115,7 +2121,8 @@ export const RadarPage: React.FC = () => {
                 <span className="inline-flex shrink-0 items-center gap-1 text-[var(--ink)]"><ClipboardCopy className="size-3" />复制</span>
               </button>
             ))}
-            {!swipe && <PoolHandoff item={it} links={resources} tools={destinations} busy={busy}
+            {!swipe && <PoolHandoff key={JSON.stringify([authKey, it.id])}
+              choices={choices.isError || choices.isFetching ? undefined : choices.data} item={it} links={resources} tools={destinations} busy={busy}
               onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
 
@@ -2195,6 +2202,11 @@ export const RadarPage: React.FC = () => {
             </GlassCapsule>
           </nav>
           <ArrivalsEntry variant="radar" />
+          {canOpenShelf && <GlassCapsule size="sm" onClick={() => navigate(!choices.isError && choices.data?.attention ? '/downloads?tab=review' : '/downloads')}>
+            下载中心{!choices.isError && Boolean(choices.data?.attention) && (
+              <span className="text-[var(--gold)] ml-1.5">{choices.data?.attention} 待核实</span>
+            )}
+          </GlassCapsule>}
           {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
           {canOpenShelf && (
             <GlassCapsule size="sm" title="查看追更订阅资料" onClick={() => navigate('/radar/shelf')}>

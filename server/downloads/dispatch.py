@@ -1,0 +1,219 @@
+"""One durable reservation per task. Provider calls run without SQLite write locks."""
+from __future__ import annotations
+
+import logging
+import math
+import secrets
+import sqlite3
+import threading
+import time
+
+from server.downloads import queue as q
+from server.downloads.providers import BOUND, Unavailable, account, call, destination
+from server.ingest.inventory import inventory_scope, source_condition
+
+log = logging.getLogger(__name__)
+TRACKED = {"submitted", "running", "downloaded"}
+FRESH = q.WAIT - {"waiting_resource"}
+RETRYABLE = {"waiting_login", "waiting_quota", "waiting_space"}
+STATUSES = sorted(TRACKED | FRESH)
+
+
+def _delay(c, task, seconds, **changes):
+    """A poll without a visible change must not grow the history or stale the UI."""
+    next_at = int(time.time()) + seconds
+    if all(task[key] == value for key, value in changes.items()):
+        c.execute("UPDATE download_tasks SET checked_at=?,not_before=? WHERE task_id=? AND revision=?",
+                  (int(time.time()), next_at, task["task_id"], task["revision"]))
+        return task
+    return q.update(c, task, "refresh", checked_at=int(time.time()), not_before=next_at, **changes)
+
+
+def _progress(value):
+    if type(value) not in (float, int) or not 0 <= value <= 100 or not math.isfinite(value):
+        return None
+    return int(value)
+
+
+def _receipt(task, answer, *, query):
+    """Only a definite refusal before acceptance may go back on the send queue."""
+    state, accepted = answer.get("state"), task["remote_id"]
+    if task["account_ref"] != answer.get("account_ref", task["account_ref"]):
+        return dict(state="needs_review", issue="")
+    if state in TRACKED:
+        try:
+            remote = q.identifier(answer.get("remote_id", accepted))
+        except ValueError:
+            return dict(state="needs_review", issue="")
+        if accepted and remote != accepted:
+            return dict(state="needs_review", issue="")
+        progress = _progress(answer.get("progress"))
+        if state == "downloaded":
+            progress = 100
+        elif task["state"] == "running" and state == "submitted":
+            state = "running"
+        if progress is None:
+            progress = task["progress"]
+        return dict(state=state, remote_id=remote, progress=progress, issue="")
+    if query and state in (*RETRYABLE, "unavailable"):
+        return dict(issue="waiting_login" if state == "waiting_login" else "query_later")
+    if not query and not accepted and not answer.get("remote_id") and state in (*RETRYABLE, "waiting_resource", "failed"):
+        return dict(state=state, issue="")
+    return dict(state="needs_review", issue="")
+
+
+class Dispatch:
+    def __init__(self, center, *, enabled):
+        self.center = center
+        self.db = center.db
+        self.enabled = enabled
+        self._stop = threading.Event()
+        self._worker = None
+
+    def start(self):
+        if self.enabled and not self._worker:
+            self._stop.clear()
+            self._worker = threading.Thread(target=self._run, name="avera-download-center", daemon=True)
+            self._worker.start()
+
+    def close(self):
+        self._stop.set()
+        if self._worker:
+            self._worker.join(timeout=20)
+            if not self._worker.is_alive():
+                self._worker = None
+
+    def _run(self):
+        while not self._stop.wait(15):
+            try:
+                self.tick()
+            except Exception as exc:
+                log.warning("Download check deferred (%s)", type(exc).__name__)
+
+    def tick(self, limit=8):
+        if not self.enabled or self._stop.is_set():
+            return 0
+        # Fair across accounts, one send per service per cycle. Never let slow
+        # confirmations block a different account behind all historical tasks.
+        with self.db.user_db() as c:
+            due = c.execute(
+                "WITH due AS (SELECT t.user_id,t.task_id,t.provider,t.priority,t.not_before,t.id,"
+                "ROW_NUMBER() OVER(PARTITION BY t.user_id,t.provider,t.state IN ('submitted','running','downloaded') "
+                "ORDER BY t.priority DESC,t.legacy_order IS NULL,t.legacy_order,t.id) AS seq "
+                "FROM download_tasks t JOIN users u ON u.id=t.user_id WHERE u.is_disabled=0 "
+                "AND (u.role='admin' OR u.can_download=1) AND t.migration_hold=0 AND t.paused=0 AND t.not_before<=? "
+                "AND t.state IN (" + ",".join("?" for _ in STATUSES) + ")) "
+                "SELECT user_id,task_id FROM due WHERE seq=1 ORDER BY not_before,id LIMIT ?",
+                (int(time.time()), *STATUSES, min(25, max(1, limit))),
+            ).fetchall()
+        attempts = 0
+        for uid, task_id in due:
+            if self._stop.is_set():
+                break
+            try:
+                self.step(uid, task_id)
+                attempts += 1
+            except (ValueError, PermissionError, sqlite3.Error):
+                continue
+        return attempts
+
+    def _in_library(self, task):
+        visible, args = source_condition(inventory_scope(self.db, task["user_id"]))
+        # Require a unique item with a real online source. Never probe a file or
+        # a remote mount, and do not trust names for matching.
+        with self.db.catalog_db() as c:
+            rows = c.execute(
+                "SELECT DISTINCT ci.id FROM catalog_items ci JOIN catalog_sources cs ON ci.id=cs.item_id "
+                "WHERE (ci.canonical_key=? OR (ci.number=? AND ci.number<>'')) AND cs.is_online=1 AND " + visible +
+                " AND lower(cs.file_path) NOT GLOB '*.part' AND lower(cs.file_path) NOT GLOB '*.tmp' "
+                "AND lower(cs.file_path) NOT GLOB '*.downloading' LIMIT 2",
+                (task["canonical_key"], task["canonical_key"], *args),
+            ).fetchall()
+        if len(rows) == 1 and rows[0][0] not in self.center.smart_groups.get_hidden_item_ids():
+            return rows[0][0]
+        return None
+
+    def step(self, uid, task_id, *, check_revision=None):
+        manual = check_revision is not None
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            task = q.get_task(c, uid, task_id)
+        provider = task["provider"]
+        access = self.center.access
+        with access.guard(uid, provider):
+            if manual:
+                if task["revision"] != check_revision or "check" not in q.actions(task):
+                    raise ValueError("请刷新后再核对。")
+            elif (not self.enabled or self._stop.is_set() or task["not_before"] > time.time()
+                  or task["state"] not in STATUSES or task["migration_hold"] or task["paused"]):
+                return task
+            iid = self._in_library(task)
+            query = task["state"] in TRACKED or task["state"] == "needs_review"
+            entry = self.center.plugins.download_providers().get(provider)
+            if entry and not query and not iid and task["state"] in ("waiting_quota", "waiting_space"):
+                with self.db.user_db() as c:
+                    bound = account(c, uid, provider)
+                if bound.get("state") in ("waiting_quota", "waiting_space"):
+                    try:
+                        # Refresh account availability, never bind a new identity in the background.
+                        access.status(uid, provider, interactive=False)
+                    except Unavailable:
+                        pass
+            with self.db.user_db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                q.check_user(c, uid)
+                fresh = q.get_task(c, uid, task_id)
+                if task["revision"] != fresh["revision"] or task["provider"] != fresh["provider"]:
+                    raise ValueError("任务已变化，请刷新后再核对。")
+                if not manual and fresh["not_before"] > time.time():
+                    return fresh
+                if iid:
+                    if query:
+                        return _delay(c, task, 0, item_id=iid, state="completed", progress=100, issue="")
+                    return _delay(c, task, 0, state="needs_review", issue="already_owned")
+                if query and (not task["remote_id"] or task["state"] == "downloaded"):
+                    return _delay(c, task, 300)
+                bound = account(c, uid, provider)
+                if not q.matches(c, uid, provider, entry):
+                    return _delay(c, task, 300, issue="unavailable")
+                ref = bound.get("account_ref")
+                if not ref or (task["account_ref"] and ref != task["account_ref"]) or bound["state"] not in BOUND:
+                    if query:
+                        return _delay(c, task, 300, issue="waiting_login")
+                    return _delay(c, task, 300, state="waiting_login", issue="")
+                if not query:
+                    target = destination(c, uid, provider, ref, task["destination_key"])
+                    if not target:
+                        return _delay(c, task, 120, state="waiting_destination", issue="")
+                    if task["folder_id"] and task["folder_id"] != target:
+                        return _delay(c, task, 300, state="waiting_destination", issue="folder_changed")
+                    if not task["uri"] or q.resource_key(task["uri"]) != task["resource_id"]:
+                        return _delay(c, task, 0, state="waiting_resource", issue="")
+                    if bound["state"] != "ready":
+                        return _delay(c, task, 300, state=bound["state"], issue="")
+                    if self._stop.is_set() or not self.enabled:
+                        return task
+                    task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
+                                    request_id=task["request_id"] or secrets.token_hex(16), issue="")
+                elif not task["request_id"]:
+                    return _delay(c, task, 300, state="needs_review", issue="")
+            payload = {k: task[k] for k in ("request_id", "task_id", "account_ref", "resource_id", "canonical_key")}
+            if query:
+                payload["remote_id"] = task["remote_id"]
+            else:
+                payload.update(uri=task["uri"], destination=task["folder_id"], destination_key=task["destination_key"])
+            try:
+                access._unchanged(provider, entry)
+                response = call(entry, "query" if query else "submit", uid, **payload)
+            except Unavailable:
+                response = dict(state="unavailable")
+            changes = _receipt(task, response, query=query)
+            with self.db.user_db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                current = q.get_task(c, uid, task_id)
+                if (current["request_id"] != task["request_id"] or current["state"] != task["state"]
+                        or current["migration_hold"]):
+                    return current
+                delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
+                         "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
+                return _delay(c, current, delay, **changes)

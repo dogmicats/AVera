@@ -14,6 +14,97 @@ class ApiException implements Exception {
   String toString() => 'HTTP $statusCode: $message';
 }
 
+class DownloadServiceChoice {
+  const DownloadServiceChoice({required this.id, required this.name});
+
+  final String id;
+  final String name;
+}
+
+class DownloadChoices {
+  const DownloadChoices({
+    this.routes = const {},
+    this.services = const [],
+    this.dispatchEnabled = false,
+  });
+
+  final Map<String, String> routes;
+  final List<DownloadServiceChoice> services;
+  final bool dispatchEnabled;
+
+  bool get hasServices => services.isNotEmpty;
+
+  String? routeForUri(String uri) {
+    final lower = uri.trim().toLowerCase();
+    if (lower.startsWith('ed2k:')) return routes['ed2k'];
+    if (lower.startsWith('magnet:')) return routes['magnet'];
+    return null;
+  }
+
+  DownloadServiceChoice? serviceById(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final s in services) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  factory DownloadChoices.fromJson(Map<String, dynamic> json) {
+    final parsedRoutes = <String, String>{};
+    final rawRoutes = json['routes'];
+    if (rawRoutes is Map) {
+      for (final key in const ['magnet', 'ed2k']) {
+        final rawVal = rawRoutes[key];
+        if (rawVal is String) {
+          final v = rawVal.trim();
+          if (v.isNotEmpty) parsedRoutes[key] = v;
+        }
+      }
+    }
+    final parsedServices = <DownloadServiceChoice>[];
+    final seenIds = <String>{};
+    final rawServices = json['services'];
+    if (rawServices is List) {
+      for (final entry in rawServices) {
+        if (entry is! Map) continue;
+        final id = '${entry['id'] ?? ''}'.trim();
+        if (id.isEmpty || !seenIds.add(id)) continue;
+        final name = '${entry['name'] ?? ''}'.trim();
+        parsedServices.add(
+          DownloadServiceChoice(id: id, name: name.isEmpty ? id : name),
+        );
+      }
+    }
+    return DownloadChoices(
+      routes: Map<String, String>.unmodifiable(parsedRoutes),
+      services: List<DownloadServiceChoice>.unmodifiable(parsedServices),
+      dispatchEnabled: json['dispatch_enabled'] == true,
+    );
+  }
+}
+
+class DownloadSelectionResult {
+  const DownloadSelectionResult({
+    required this.created,
+    required this.taskState,
+    required this.taskTitle,
+  });
+
+  final bool created;
+  final String taskState;
+  final String taskTitle;
+
+  factory DownloadSelectionResult.fromJson(Map<String, dynamic> json) {
+    final rawTask = json['task'];
+    final task = rawTask is Map ? rawTask : const <dynamic, dynamic>{};
+    return DownloadSelectionResult(
+      created: json['created'] == true,
+      taskState: '${task['state'] ?? ''}'.trim(),
+      taskTitle: '${task['title'] ?? ''}'.trim(),
+    );
+  }
+}
+
 /// AVera `/api/v1/*` typed HTTP client with LAN/WAN dual-line switching.
 ///
 /// Security invariant:
@@ -342,6 +433,44 @@ class AveraApiClient {
   Future<MediaDetail> getItemDetail(String canonicalKey) async {
     final res = await getJson('/api/v1/catalog/items/${Uri.encodeComponent(canonicalKey)}');
     return MediaDetail.fromJson(res);
+  }
+
+  Future<({bool ok, String undoKey})> removeCatalogMetadata({
+    required int itemId,
+    required String revision,
+  }) async {
+    final rev = revision.trim();
+    if (itemId <= 0 || rev.isEmpty) {
+      throw ArgumentError('Invalid catalog metadata removal parameters');
+    }
+    final res = await postJson(
+      '/api/v1/catalog/$itemId/remove-metadata',
+      body: {
+        'revision': rev,
+        'confirm': true,
+      },
+    );
+    final ok = res['ok'] == true;
+    final undoKey =
+        res['undo_key'] is String ? (res['undo_key'] as String).trim() : '';
+    return (ok: ok, undoKey: undoKey);
+  }
+
+  Future<bool> undoRemoveCatalogMetadata({
+    required int itemId,
+    required String undoKey,
+  }) async {
+    final key = undoKey.trim();
+    if (itemId <= 0 || key.isEmpty) {
+      throw ArgumentError('Invalid undo metadata removal parameters');
+    }
+    final res = await postJson(
+      '/api/v1/catalog/$itemId/remove-metadata/undo',
+      body: {
+        'undo_key': key,
+      },
+    );
+    return res['ok'] == true;
   }
 
   Future<List<MediaItem>> getSimilarItems(String canonicalKey, {int limit = 12}) async {
@@ -751,5 +880,30 @@ class AveraApiClient {
     } catch (_) {
       return '';
     }
+  }
+
+  // --- Downloads ---
+
+  Future<DownloadChoices> getDownloadChoices() async {
+    final res = await getJson('/api/v1/downloads/choices');
+    return DownloadChoices.fromJson(res);
+  }
+
+  Future<DownloadSelectionResult> selectDownload({
+    required int itemId,
+    required String selectedUri,
+    required String provider,
+    required bool useRoute,
+  }) async {
+    final res = await postJson(
+      '/api/v1/downloads/selections',
+      body: {
+        'item_id': itemId,
+        'selected_uri': selectedUri,
+        'provider': provider,
+        'use_route': useRoute,
+      },
+    );
+    return DownloadSelectionResult.fromJson(res);
   }
 }

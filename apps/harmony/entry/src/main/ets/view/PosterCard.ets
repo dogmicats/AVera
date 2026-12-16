@@ -5,6 +5,7 @@ import { Theme } from '../common/Theme';
 import { Motion } from '../common/Motion';
 import { scoreText } from '../common/Util';
 import { formatDisplayTitle, FormattedCardTitle, parseTitleFields } from '../common/CardTitle';
+import { metadataOriginBadge } from '../common/Safe';
 import { rateLabel, rateColor } from '../ext/ratings/RatingStars';
 import { MarkBadges } from './MarkBadges';
 import { ExperienceFocus } from '../common/ExperienceFocus';
@@ -103,8 +104,49 @@ export struct PosterCard {
     }
   }
 
+  private preferredTitle(): string {
+    const dt: string = this.trimTxt(this.item.display_title);
+    return dt.length > 0 ? dt : this.trimTxt(this.item.title);
+  }
+
+  private titleSourceItem(): MediaItem {
+    const dt: string = this.trimTxt(this.item.display_title);
+    if (dt.length === 0 || dt === this.item.title) {
+      return this.item;
+    }
+    const copy: MediaItem = {
+      id: this.item.id,
+      number: this.item.number,
+      title: dt,
+      original_title: this.item.original_title,
+      plot: this.item.plot,
+      actors: this.item.actors,
+      tags: this.item.tags,
+      studio: this.item.studio,
+      series: this.item.series,
+      release: this.item.release,
+      runtime: this.item.runtime,
+      content_type: this.item.content_type,
+      score: this.item.score,
+      poster: this.item.poster,
+      fanart: this.item.fanart,
+      updated_at: this.item.updated_at,
+      position: this.item.position,
+      duration: this.item.duration
+    };
+    return copy;
+  }
+
+  private availabilityBadge(): string {
+    if (this.item.source_count === 0) {
+      const label: string = metadataOriginBadge(this.item.metadata_origin);
+      return label.length > 0 ? label : '只有资料';
+    }
+    return '离线';
+  }
+
   private formattedTitle(): FormattedCardTitle {
-    return formatDisplayTitle(this.item, parseTitleFields(this.titleFieldsRaw), this.titleSep);
+    return formatDisplayTitle(this.titleSourceItem(), parseTitleFields(this.titleFieldsRaw), this.titleSep);
   }
 
   private itemMarks(): string[] {
@@ -168,8 +210,9 @@ export struct PosterCard {
 
   private primaryCaption(): string {
     if (!this.simpleCaption()) {
+      const preferred: string = this.preferredTitle();
       return this.showNumber ? this.formattedTitle().primary
-        : (this.item.title.length > 0 ? this.item.title : this.formattedTitle().primary);
+        : (preferred.length > 0 ? preferred : this.formattedTitle().primary);
     }
     const code: string = this.showNumber ? this.trimTxt(this.item.number) : '';
     const group: string = this.trimTxt(this.item.cover_hint?.group);
@@ -336,8 +379,10 @@ export struct PosterCard {
 
       Row({ space: 4 }) {
         if (this.showAvailability && this.item.is_online === false) {
-          Text(this.item.source_count === 0 ? '只有资料' : '离线')
+          Text(this.availabilityBadge())
             .fontSize(10).fontWeight(FontWeight.Medium).fontColor(Theme.GOLD).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: '60%' })
         }
         Text(this.primaryCaption())
           .fontSize(12)

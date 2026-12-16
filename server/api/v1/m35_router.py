@@ -390,7 +390,7 @@ def build_m35_router() -> APIRouter:
     def v1_item_siblings(canonical_key: str, limit: int = 40, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.discovery.get_item_siblings(
-            canonical_key, limit=limit, sign_fn=_sign_fn(ctx),
+            canonical_key, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 

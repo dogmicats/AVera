@@ -9,6 +9,52 @@ import 'glass_kit.dart';
 import 'mark_badges.dart';
 import 'tonight.dart';
 
+BoxDecoration coverHintDecoration(CoverHint h, AveraPalette pal) {
+  final v = h.variant % 6;
+  const b = [Alignment.topLeft, Alignment.topCenter, Alignment.topRight];
+  const e = [
+    Alignment.bottomRight,
+    Alignment.bottomCenter,
+    Alignment.bottomLeft,
+  ];
+  final highlight = Color.alphaBlend(pal.soft, pal.cardHi);
+  return BoxDecoration(
+    gradient: LinearGradient(
+      begin: b[v % 3],
+      end: e[v % 3],
+      colors: v.isEven ? [highlight, pal.card] : [pal.card, highlight],
+    ),
+  );
+}
+
+Widget coverHintAccentBar(CoverHint h, AveraPalette pal, {bool compact = false}) {
+  final v = h.variant % 6;
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Container(
+        width: compact ? 18 : 24,
+        height: 3,
+        decoration: BoxDecoration(
+          color: v.isEven ? pal.accent : pal.accent2,
+          borderRadius: BorderRadius.circular(2),
+        ),
+      ),
+      if (h.cloud) ...[
+        const SizedBox(width: 4),
+        Container(
+          width: 6,
+          height: 3,
+          decoration: BoxDecoration(
+            color: v.isEven ? pal.accent2 : pal.accent,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+      ],
+    ],
+  );
+}
+
 /// Unified media poster card (1:1 from amane-hap PosterCard.ets + DESIGN_UI_RULES.md §2).
 ///
 /// Features:
@@ -108,13 +154,6 @@ class _PosterCardState extends State<PosterCard> {
     AveraPalette pal, {
     bool hasCaption = false,
   }) {
-    final v = h.variant % 6;
-    const b = [Alignment.topLeft, Alignment.topCenter, Alignment.topRight];
-    const e = [
-      Alignment.bottomRight,
-      Alignment.bottomCenter,
-      Alignment.bottomLeft,
-    ];
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.25,
       child: LayoutBuilder(
@@ -128,50 +167,23 @@ class _PosterCardState extends State<PosterCard> {
                     h.group,
                   ].where((s) => s.isNotEmpty).toSet().join(' · ');
           final tiny = c.maxHeight < 100 || c.maxWidth < 72;
-          final highlight = Color.alphaBlend(pal.soft, pal.cardHi);
           return Container(
             padding: EdgeInsets.fromLTRB(
               compact ? 7 : 10,
               tiny ? 6 : 24,
               compact ? 7 : 10,
-              widget.showAvailability && !widget.item.isOnline && !tiny ? 29 : (compact ? 10 : 14),
+              widget.showAvailability &&
+                      (widget.item.sourceCount == 0 || !widget.item.isOnline) &&
+                      !tiny
+                  ? 29
+                  : (compact ? 10 : 14),
             ),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: b[v % 3],
-                end: e[v % 3],
-                colors:
-                    v.isEven ? [highlight, pal.card] : [pal.card, highlight],
-              ),
-            ),
+            decoration: coverHintDecoration(h, pal),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.end,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (!tiny)
-                  Row(
-                    children: [
-                      Container(
-                        width: compact ? 18 : 24,
-                        height: 3,
-                        decoration: BoxDecoration(
-                          color: v.isEven ? pal.accent : pal.accent2,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      if (h.cloud) ...[
-                        const SizedBox(width: 4),
-                        Container(
-                          width: 6,
-                          height: 3,
-                          decoration: BoxDecoration(
-                            color: v.isEven ? pal.accent2 : pal.accent,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+                if (!tiny) coverHintAccentBar(h, pal, compact: compact),
                 if (sub.isNotEmpty && (c.maxHeight >= 80 || h.title.isEmpty)) ...[
                   const SizedBox(height: 5),
                   Text(
@@ -232,11 +244,63 @@ class _PosterCardState extends State<PosterCard> {
         hint != null
             ? (explicit.isEmpty ? '' : app.api.resolveUrl(explicit))
             : app.api.resolveUrl(item.bestPoster);
-    final displayTitle = formatDisplayTitle(
+    final rawDisplayTitle = formatDisplayTitle(
       item,
       fields: app.preferences.cardTitleFields,
       separator: app.preferences.cardTitleSeparator,
     );
+    final serverTitle = item.displayTitle.trim();
+    final cleanedServerTitle =
+        item.number.isNotEmpty && serverTitle.startsWith(item.number)
+            ? serverTitle
+                .replaceFirst(
+                  RegExp('^${RegExp.escape(item.number)}\\s*[·\\-]?\\s*'),
+                  '',
+                )
+                .trim()
+            : serverTitle;
+    final displayTitle = (() {
+      if (serverTitle.isEmpty) return rawDisplayTitle;
+      if (!app.preferences.cardTitleFields.contains('title')) {
+        return rawDisplayTitle.isNotEmpty ? rawDisplayTitle : serverTitle;
+      }
+      final rawTitle = item.title.trim();
+      if (rawTitle.isNotEmpty && rawDisplayTitle.contains(rawTitle)) {
+        final replacement =
+            cleanedServerTitle.isNotEmpty ? cleanedServerTitle : serverTitle;
+        return rawDisplayTitle.replaceFirst(rawTitle, replacement);
+      }
+      if (rawTitle.isEmpty) {
+        final parts = <String>[];
+        for (final f in app.preferences.cardTitleFields) {
+          switch (f) {
+            case 'number':
+              if (item.number.trim().isNotEmpty) parts.add(item.number.trim());
+              break;
+            case 'title':
+              final t = cleanedServerTitle.isNotEmpty
+                  ? cleanedServerTitle
+                  : serverTitle;
+              if (t.isNotEmpty && !parts.contains(t)) parts.add(t);
+              break;
+            case 'actors':
+              if (item.actors.isNotEmpty) parts.add(item.actors.join(' / '));
+              break;
+            default:
+              break;
+          }
+        }
+        if (parts.isNotEmpty) {
+          return parts.join(app.preferences.cardTitleSeparator);
+        }
+      }
+      return rawDisplayTitle.isNotEmpty ? rawDisplayTitle : serverTitle;
+    })();
+    final isMetadataOnly = item.sourceCount == 0;
+    final originBadge = item.metadataOrigin?.badgeLabel ?? '';
+    final availabilityLabel = isMetadataOnly
+        ? (originBadge.isNotEmpty ? originBadge : '只有资料')
+        : '离线';
     final simpleCaption =
         hint != null &&
         posterUrl.isEmpty &&
@@ -273,23 +337,29 @@ class _PosterCardState extends State<PosterCard> {
                     ),
           ),
 
-          if (widget.showAvailability && !item.isOnline)
+          if (widget.showAvailability && (isMetadataOnly || !item.isOnline))
             Positioned(
               bottom: ratio > 0 ? 8 : 6,
               left: 6,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC0B0B0F),
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: AveraTokens.strokeHi, width: 0.5),
-                ),
-                child: Text(
-                  item.sourceCount == 0 ? '只有资料' : '离线',
-                  style: const TextStyle(
-                    fontSize: 8.5,
-                    fontWeight: FontWeight.w600,
-                    color: AveraTokens.textDim,
+              right: 6,
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xCC0B0B0F),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: AveraTokens.strokeHi, width: 0.5),
+                  ),
+                  child: Text(
+                    availabilityLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textDim,
+                    ),
                   ),
                 ),
               ),
@@ -455,7 +525,9 @@ class _PosterCardState extends State<PosterCard> {
           ] else ...[
             const SizedBox(height: 6),
             Text(
-              item.number.isNotEmpty ? item.number : displayTitle,
+              item.number.isNotEmpty
+                  ? item.number
+                  : (serverTitle.isNotEmpty ? serverTitle : displayTitle),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(

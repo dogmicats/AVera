@@ -1708,6 +1708,122 @@ ALTER TABLE moment_playlist_items ADD COLUMN file_revision TEXT NOT NULL DEFAULT
 CREATE INDEX moment_edition_range ON moment_playlist_items(playlist_id,canonical_key,file_key,start_ms,end_ms);
 """
 
+USER_SCHEMA_V23 = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS download_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL UNIQUE,
+    work_key TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    resource_id TEXT NOT NULL DEFAULT '',
+    uri TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL,
+    provider_plugin TEXT NOT NULL DEFAULT '',
+    destination_key TEXT NOT NULL DEFAULT '',
+    destination_label TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    title TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    migration_hold INTEGER NOT NULL DEFAULT 0,
+    legacy_order INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    progress INTEGER,
+    not_before INTEGER NOT NULL DEFAULT 0,
+    request_id TEXT NOT NULL DEFAULT '',
+    remote_id TEXT NOT NULL DEFAULT '',
+    account_ref TEXT NOT NULL DEFAULT '',
+    folder_id TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    issue TEXT NOT NULL DEFAULT '',
+    item_id INTEGER,
+    CHECK (paused IN (0,1) AND migration_hold IN (0,1) AND priority BETWEEN 0 AND 100)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_download_work ON download_tasks(user_id, work_key)
+    WHERE state != 'cancelled';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_download_resource ON download_tasks(user_id, resource_id)
+    WHERE state != 'cancelled' AND resource_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_download_source ON download_tasks(user_id, origin, source_ref)
+    WHERE state != 'cancelled' AND source_ref != '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_download_legacy_order ON download_tasks(user_id, provider, legacy_order)
+    WHERE legacy_order IS NOT NULL AND state != 'cancelled';
+CREATE INDEX IF NOT EXISTS idx_download_pending ON download_tasks(user_id, provider, state, paused, not_before);
+CREATE TABLE IF NOT EXISTS download_accounts (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    account_ref TEXT NOT NULL,
+    plugin_id TEXT NOT NULL,
+    account_label TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'waiting_login',
+    quota_total INTEGER,
+    quota_left INTEGER,
+    free_bytes INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id,provider)
+);
+CREATE TABLE IF NOT EXISTS download_destinations (
+    user_id INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    account_ref TEXT NOT NULL,
+    destination_key TEXT NOT NULL,
+    folder_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (user_id,provider,account_ref,destination_key),
+    FOREIGN KEY(user_id,provider) REFERENCES download_accounts(user_id,provider) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS download_routes (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    protocol TEXT NOT NULL CHECK (protocol IN ('magnet', 'ed2k')),
+    provider TEXT NOT NULL,
+    plugin_id TEXT NOT NULL,
+    PRIMARY KEY(user_id, protocol)
+);
+CREATE TABLE IF NOT EXISTS download_receipts (
+    user_id INTEGER NOT NULL,
+    task_id TEXT NOT NULL REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    event TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    PRIMARY KEY (user_id,task_id,revision)
+);
+"""
+
+USER_SCHEMA_V24 = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS assistant_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('favorite','later','rating')),
+    before INTEGER NOT NULL,
+    after INTEGER NOT NULL,
+    original_stamp TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    stale INTEGER NOT NULL DEFAULT 0,
+    undone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_user_changes ON assistant_changes(user_id,id DESC);
+"""
+# Invalidate old undo handles even on a manual change back to the same value.
+# All clients and migration paths share these three tables.
+for _table, _kind in (("favorites", "favorite"), ("watch_later", "later"), ("user_ratings", "rating")):
+    for _event, _ref in (("INSERT", "new"), ("UPDATE", "old"), ("DELETE", "old")):
+        USER_SCHEMA_V24 += f"""
+CREATE TRIGGER IF NOT EXISTS assistant_{_table}_{_event} AFTER {_event} ON {_table}
+BEGIN
+    UPDATE assistant_changes SET stale=1
+    WHERE user_id={_ref}.user_id AND canonical_key={_ref}.canonical_key AND kind='{_kind}' AND stale=0;
+END;
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1731,4 +1847,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (20, "Resumable subtitle batches with per-item progress", USER_SCHEMA_V20),
     (21, "Reader-owned chapter perspectives bound to a saved manuscript", USER_SCHEMA_V21),
     (22, "Save chapters and video ranges with their exact edition", USER_SCHEMA_V22),
+    (23, "Per-account download queue, destinations and provider receipts", USER_SCHEMA_V23),
+    (24, "Last twenty assistant changes to personal saves and ratings", USER_SCHEMA_V24),
 ]

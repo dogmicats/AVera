@@ -294,125 +294,6 @@ function tierLabel(tier: number): string {
   return '更多';
 }
 
-/**
- * 智能搜索专属魔法胶囊：显式固定紧凑胶囊宽高（避免子层 width:100% 撑爆顶栏比例），
- * 融合魔法棒星标 + 极光渐变 + 轻盈星光粒子闪烁 + 流光扫过，离页即停零开销。
- */
-@Component
-struct SmartSearchCapsule {
-  @Prop busy: boolean = false;
-  onTap: () => void = () => {};
-
-  @State private twinkle: number = 0;
-  @State private sheenX: number = -46;
-  private animTimer: number = -1;
-  private step: number = 0;
-
-  aboutToAppear(): void {
-    this.startLoop();
-  }
-
-  aboutToDisappear(): void {
-    if (this.animTimer >= 0) {
-      clearInterval(this.animTimer);
-      this.animTimer = -1;
-    }
-  }
-
-  private startLoop(): void {
-    if (this.animTimer >= 0) {
-      return;
-    }
-    this.animTimer = setInterval(() => {
-      this.step = (this.step + 1) % 6;
-      animateTo({ duration: 900, curve: Curve.EaseInOut }, () => {
-        this.twinkle = this.step % 2 === 0 ? 1 : 0;
-      });
-      if (this.step === 0 || this.step === 3) {
-        this.sheenX = -44;
-        animateTo({ duration: 1050, curve: Curve.EaseInOut }, () => {
-          this.sheenX = 88;
-        });
-      }
-    }, 950);
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      // 1) 扫过胶囊的斜向流光条（高度严格 <= 38，绝不撑破胶囊）
-      Column()
-        .width(20)
-        .height(38)
-        .rotate({ angle: 20 })
-        .translate({ x: this.sheenX })
-        .linearGradient({
-          angle: 90,
-          colors: [['#00FFFFFF', 0], ['#4DFFFFFF', 0.5], ['#00FFFFFF', 1]]
-        })
-        .hitTestBehavior(HitTestMode.None)
-
-      // 2) 4 颗轻盈星光粒子（严格落在 78x38 胶囊内）
-      Text('✦')
-        .fontSize(6.5)
-        .fontColor('#FFF8D6')
-        .opacity(0.28 + this.twinkle * 0.72)
-        .scale({ x: 0.78 + this.twinkle * 0.35, y: 0.78 + this.twinkle * 0.35 })
-        .position({ x: 7, y: 3 })
-        .hitTestBehavior(HitTestMode.None)
-      Column()
-        .width(2.5)
-        .height(2.5)
-        .borderRadius(1.25)
-        .backgroundColor('#E9D5FF')
-        .opacity(0.92 - this.twinkle * 0.60)
-        .position({ x: 23, y: 5 })
-        .hitTestBehavior(HitTestMode.None)
-      Text('✦')
-        .fontSize(6)
-        .fontColor('#FFFFFF')
-        .opacity(0.90 - this.twinkle * 0.58)
-        .scale({ x: 1.05 - this.twinkle * 0.30, y: 1.05 - this.twinkle * 0.30 })
-        .position({ x: 63, y: 4 })
-        .hitTestBehavior(HitTestMode.None)
-      Column()
-        .width(2.5)
-        .height(2.5)
-        .borderRadius(1.25)
-        .backgroundColor('#FDE68A')
-        .opacity(0.32 + this.twinkle * 0.65)
-        .position({ x: 52, y: 29 })
-        .hitTestBehavior(HitTestMode.None)
-
-      // 3) 前景：魔法棒图标 + 智搜文案
-      Row({ space: 4 }) {
-        SymbolGlyph($r('sys.symbol.wand_and_stars'))
-          .fontSize(13.5)
-          .fontColor(['#FFFFFF'])
-          .rotate({ angle: this.twinkle > 0.5 ? -8 : 4 })
-        Text(this.busy ? '探索中' : '搜索')
-          .fontSize(12.5)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#FFFFFF')
-          .maxLines(1)
-      }
-      .alignItems(VerticalAlign.Center)
-    }
-    .width(this.busy ? 86 : 76)
-    .height(38)
-    .borderRadius(19)
-    .linearGradient({
-      angle: 125,
-      colors: [[Theme.ACCENT, 0.0], ['#8B5CF6', 0.56], ['#C084FC', 1.0]]
-    })
-    .clip(true)
-    .border({ width: 0.75, color: '#66FFFFFF' })
-    .shadow({ radius: 12, color: Theme.accentAlpha(0.42), offsetY: 2 })
-    .onClick(() => {
-      this.onTap();
-    })
-  }
-}
-
 /** 搜索结果纯净剧照瓦片：画面零文字遮挡，轻点进影片，长按呼出「找类似画面 / 查看大图 / 查看影片」。 */
 @Component
 struct SmartStillTile {
@@ -512,11 +393,17 @@ struct SearchPage {
   /** 排序 / 筛选抽屉（2.5.6.13 起与媒体库、分类墙、收藏同一套）。 */
   @State showSort: boolean = false;
   @State showFilter: boolean = false;
-  // Only an explicit second action can use the optional model.
+  // 当前结果视图是否为 smart 结果（含 AI 搜索与无 AI 时的本地按描述找）。
   @State smartMode: boolean = false;
+  // 输入框旁 AI 魔法棒开关（仅 aiAvailable 时可用，默认关闭；开灯不发请求，仅明确提交时使用 interpret=true）。
+  @State aiMode: boolean = false;
+  // 无 AI 时的本地按描述找开关（明确本地，永不传 interpret=true）。
+  @State localSmartMode: boolean = false;
   @State aiAvailable: boolean = false;
   @State canConfigure: boolean = false;
   @State aiUsed: boolean = false;
+  @State aiRetrying: boolean = false;
+  @State aiRetryNote: string = '';
   @State unifiedSearch: boolean = false;
   @State veNeedOnboard: boolean = false;
   @State veTierLabel: string = '';
@@ -544,6 +431,8 @@ struct SearchPage {
   private sugTimer: number = -1;
   private clearTimer: number = -1;
   private phTimer: number = -1;
+  private hasKeywordResult: boolean = false;
+  private lastKeywordQuery: string = '';
   /**
    * 联想的两个「看得见」的状态（2026-11-17 九改）。
    *
@@ -705,12 +594,18 @@ struct SearchPage {
   private reflow(): void {
     this.seq++;
     this.loading = false;
+    this.smartLoading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
     this.searched = false;
+    this.smartMode = false;
+    this.hasKeywordResult = false;
+    this.lastKeywordQuery = '';
     this.ents = [];
     this.relaxed = false;
     this.strictTotal = 0;
     const text: string = this.keyword.trim();
-    if (text.length === 0) {
+    if (this.aiMode || this.localSmartMode || text.length === 0) {
       return;
     }
     this.suggest(text);
@@ -732,8 +627,18 @@ struct SearchPage {
     // 否则它回来以后会把「搜索结果」又铺回去，把联想列表顶掉。
     this.seq++;
     this.searched = false;
+    this.smartMode = false;
     this.loading = false;
     this.smartLoading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
+    this.aiUsed = false;
+    this.droppedChips = [];
+    this.smartChipObjs = [];
+    this.smartIntentChips = [];
+    this.smartRelaxedReason = '';
+    this.hasKeywordResult = false;
+    this.lastKeywordQuery = '';
     this.searchError = '';
     // 词变了，「放宽」这件事就不再成立：旧提示留着会让人以为新结果也是放宽来的
     this.relaxed = false;
@@ -742,7 +647,8 @@ struct SearchPage {
     this.sugError = '';
 
     const text: string = value.trim();
-    if (this.smartMode || text.length === 0) {
+    if (this.aiMode || this.localSmartMode || text.length === 0) {
+      this.sugSeq++;
       this.sugs = [];
       this.totals = emptySuggestTotals();
       this.sugLoading = false;
@@ -810,26 +716,118 @@ struct SearchPage {
   }
 
   private async probeAiConfig(): Promise<void> {
-    this.aiAvailable = false;
-    this.canConfigure = false;
-    this.unifiedSearch = false;
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/v1/experience/capabilities`, Store.I.token);
       const caps = JSON.parse(raw) as Record<string, Object>;
+      const nextAvailable: boolean = caps.search === true;
+      const nextCanConfigure: boolean = caps.can_configure === true;
       this.unifiedSearch = true;
-      this.aiAvailable = caps.search === true;
-      this.canConfigure = caps.can_configure === true;
+      this.aiAvailable = nextAvailable;
+      this.canConfigure = nextCanConfigure;
+      if (nextAvailable) {
+        if (this.localSmartMode && !this.searched && !this.smartLoading) {
+          this.localSmartMode = false;
+        }
+      } else if (this.aiMode) {
+        this.returnToKeywordMode();
+      }
     } catch (_err) {
-      // 本地检索不依赖配置探测。
+      // 本地检索不依赖配置探测；探测失败时不打断当前页面状态。
     }
   }
 
-  private chooseMode(spoken: boolean): void {
-    if (spoken === this.smartMode) return;
-    this.smartMode = spoken;
+  /** 有 AI 时点击魔法棒开关：开灯不发请求；关灯切回关键词并递增 seq 保护乱序。 */
+  private toggleAiMode(): void {
+    if (!this.aiAvailable) {
+      return;
+    }
+    if (!this.aiMode) {
+      this.aiMode = true;
+      this.localSmartMode = false;
+      this.aiRetryNote = '';
+      if (this.sugTimer >= 0) {
+        clearTimeout(this.sugTimer);
+        this.sugTimer = -1;
+      }
+      this.sugSeq++;
+      this.sugLoading = false;
+      this.sugs = [];
+      this.totals = emptySuggestTotals();
+      this.sugError = '';
+      return;
+    }
+    this.returnToKeywordMode();
+  }
+
+  /** 关闭魔法棒或退出本地按描述找，切回关键词模式并保护乱序。 */
+  private returnToKeywordMode(): void {
+    this.seq++;
+    this.aiMode = false;
+    this.localSmartMode = false;
+    this.smartMode = false;
+    this.smartLoading = false;
+    this.loading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
+    this.aiUsed = false;
     this.droppedChips = [];
     this.smartChipObjs = [];
-    this.onKeyword(this.keyword);
+    this.smartIntentChips = [];
+    this.smartRelaxedReason = '';
+    this.searchError = '';
+    const text: string = this.keyword.trim();
+    if (this.hasKeywordResult && text.length > 0 && this.lastKeywordQuery === text) {
+      this.searched = true;
+      return;
+    }
+    this.searched = false;
+    this.items = [];
+    this.ents = [];
+    this.total = 0;
+    this.relaxed = false;
+    this.strictTotal = 0;
+    this.nearRows = [];
+    if (text.length > 0) {
+      this.suggest(text);
+    }
+  }
+
+  /** 无 AI 时切换本地按描述找（明确本地，不触发 AI）。 */
+  private toggleLocalSmart(enable: boolean): void {
+    if (this.aiAvailable) {
+      return;
+    }
+    if (enable === this.localSmartMode) {
+      return;
+    }
+    if (!enable) {
+      this.returnToKeywordMode();
+      this.loadRecommendations(false);
+      return;
+    }
+    this.seq++;
+    this.localSmartMode = true;
+    this.aiMode = false;
+    this.smartMode = false;
+    this.searched = false;
+    this.loading = false;
+    this.smartLoading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
+    this.searchError = '';
+    this.droppedChips = [];
+    this.smartChipObjs = [];
+    this.smartIntentChips = [];
+    this.smartRelaxedReason = '';
+    if (this.sugTimer >= 0) {
+      clearTimeout(this.sugTimer);
+      this.sugTimer = -1;
+    }
+    this.sugSeq++;
+    this.sugs = [];
+    this.totals = emptySuggestTotals();
+    this.sugLoading = false;
+    this.sugError = '';
     this.loadRecommendations(false);
   }
 
@@ -912,7 +910,7 @@ struct SearchPage {
     }
     this.recLoading = true;
     try {
-      const mode: string = this.smartMode ? 'smart' : 'classic';
+      const mode: string = this.localSmartMode ? 'smart' : 'classic';
       const exclList: string[] = [];
       if (isRefresh) {
         for (let i = 0; i < this.recFeatured.length; i++) {
@@ -945,11 +943,14 @@ struct SearchPage {
   }
 
   private activeGrayPlaceholder(): string {
+    if (this.aiMode) {
+      return '描述你想看的画面、演员或剧情（提交后 AI 理解）';
+    }
     const rec: string = this.currentSearchablePlaceholder();
     if (rec.length > 0) {
       return rec;
     }
-    return this.smartMode ? '输入你想看的画面、演员或剧情' : '搜番号、片名、演员或标签';
+    return this.localSmartMode ? '本地按描述找：输入画面、演员或剧情' : '搜番号、片名、演员或标签';
   }
 
   private recBucketColor(bucket: string): string {
@@ -1200,15 +1201,24 @@ struct SearchPage {
       this.items = [];
       this.ents = [];
       this.searched = false;
+      this.smartMode = false;
       this.relaxed = false;
       this.loading = false;
+      this.smartLoading = false;
+      this.aiRetrying = false;
+      this.aiRetryNote = '';
+      this.hasKeywordResult = false;
+      this.lastKeywordQuery = '';
       this.searchError = '';
       return;
     }
     this.seq++;
     const mine: number = this.seq;
+    this.smartMode = false;
     this.loading = true;
     this.smartLoading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
     this.searchError = '';
     const strict: number = this.relaxed ? this.strictTotal : this.total;
     this.relaxed = anyWord;
@@ -1247,6 +1257,8 @@ struct SearchPage {
       }
       this.ents = entList;
       this.searched = true;
+      this.hasKeywordResult = true;
+      this.lastKeywordQuery = query;
       // 有结果才值得问「是不是还漏了谁」：一条都没有的情况走「待处理」那条线
       if (this.total > 0 && this.filmOn()) {
         this.probeNear(query);
@@ -1262,6 +1274,8 @@ struct SearchPage {
       this.items = [];
       this.ents = [];
       this.total = 0;
+      this.hasKeywordResult = false;
+      this.lastKeywordQuery = '';
       this.searchError = '没有查完，请检查连接后重试。';
       this.searched = true;
     } finally {
@@ -1271,7 +1285,7 @@ struct SearchPage {
     }
   }
 
-  /** 点「搜索」按钮或回车：空输入时自动按灰色推荐词一键直搜（成熟搜索栏体验）。 */
+  /** 点「搜索」按钮或回车：仅明确提交且已开启 AI 魔法棒时传 interpret=true；空输入推荐词不自动调 AI。 */
   private commitSearch(): void {
     if (this.sugTimer >= 0) {
       clearTimeout(this.sugTimer);
@@ -1279,6 +1293,10 @@ struct SearchPage {
     }
     let q: string = this.keyword.trim();
     if (q.length === 0) {
+      if (this.aiMode) {
+        this.toast('请输入想找的内容');
+        return;
+      }
       const ph: string = this.currentSearchablePlaceholder();
       if (ph.length === 0) {
         return;
@@ -1287,11 +1305,44 @@ struct SearchPage {
       q = ph;
     }
     this.recordHistory(q);
-    if (this.smartMode) {
-      this.runSmartSearch(q);
+    if (this.aiAvailable && this.aiMode) {
+      this.runSmartSearch(q, true, true);
       return;
     }
-    this.search(q);
+    if (!this.aiAvailable && this.localSmartMode) {
+      this.runSmartSearch(q, true, false);
+      return;
+    }
+    this.search(q, false);
+  }
+
+  /** 是否满足在关键词结果旁显示「用 AI 再搜一次」的全部条件。 */
+  private canAiRetry(): boolean {
+    return this.aiAvailable
+      && this.searched
+      && !this.smartMode
+      && this.filmOn()
+      && !this.loading
+      && !this.smartLoading
+      && !this.aiRetrying
+      && !this.relaxed
+      && this.searchError.length === 0
+      && this.keyword.trim().length > 0
+      && this.total >= 0
+      && this.total <= 3;
+  }
+
+  /** 是否满足在关键词结果旁显示「放宽为任一词符合」。 */
+  private canRelaxStrict(): boolean {
+    return this.searched
+      && !this.smartMode
+      && !this.loading
+      && !this.smartLoading
+      && this.searchError.length === 0
+      && !this.relaxed
+      && this.filmOn()
+      && /\s/.test(this.keyword.trim())
+      && (this.unifiedSearch || this.searchPlus());
   }
 
   private reportSmartFeedback(mid: number): void {
@@ -1482,6 +1533,84 @@ struct SearchPage {
     return out;
   }
 
+  private applySmartResponse(data: SmartSearchResp): void {
+    this.smartMovies = Array.isArray(data.movies) ? data.movies : [];
+    this.smartStills = Array.isArray(data.stills) ? data.stills : [];
+    this.smartEntities = Array.isArray(data.entities) ? data.entities : [];
+    this.smartSuggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+    this.smartScenes = Array.isArray(data.scenes) ? data.scenes : [];
+    this.aiUsed = data.parsed?.llm_decomposed === true;
+    this.smartRelaxedReason = (data.notice || data.relaxed_reason || '').trim();
+    const chips: string[] = [];
+    const objs: SmartChipObj[] = [];
+    if (data.parsed !== undefined) {
+      const ps: SmartParsedQuery = data.parsed;
+      if (ps.chip_objs !== undefined && ps.chip_objs.length > 0) {
+        for (let i = 0; i < ps.chip_objs.length; i++) {
+          objs.push(ps.chip_objs[i]);
+          chips.push(ps.chip_objs[i].label);
+        }
+      } else if (ps.chips !== undefined && ps.chips.length > 0) {
+        for (let i = 0; i < ps.chips.length; i++) {
+          chips.push(ps.chips[i]);
+          objs.push({ id: `c:${i}`, kind: 'tag', label: ps.chips[i], negated: false });
+        }
+      }
+    }
+    this.smartIntentChips = chips;
+    this.smartChipObjs = objs;
+  }
+
+  /** 在关键词结果旁点击「用 AI 再搜一次」：直接发一次 interpret=true，失败保留原关键词结果。 */
+  private async retryWithAi(): Promise<void> {
+    if (!this.canAiRetry()) {
+      return;
+    }
+    const query: string = this.keyword.trim();
+    if (query.length === 0) {
+      return;
+    }
+    this.seq++;
+    const mine: number = this.seq;
+    this.aiRetrying = true;
+    this.aiRetryNote = '';
+    try {
+      const reqBody: SmartSearchBody = { q: query, limit: 45, interpret: true };
+      const raw: string = await httpPost(`${Store.I.user}/api/user/search/smart`, Store.I.token,
+        JSON.stringify(reqBody), 24000);
+      if (mine !== this.seq) {
+        return;
+      }
+      const data = JSON.parse(raw) as SmartSearchResp;
+      if (data === undefined || data === null || data.ok === false) {
+        this.aiRetryNote = 'AI 搜索未能完成，已保留原结果';
+        this.toast(this.aiRetryNote);
+        return;
+      }
+      this.applySmartResponse(data);
+      this.droppedChips = [];
+      this.smartTab = 'movies';
+      this.showPartial = false;
+      this.searchError = '';
+      this.aiRetryNote = '';
+      this.aiMode = true;
+      this.smartMode = true;
+      this.searched = true;
+    } catch (err) {
+      if (mine !== this.seq) {
+        return;
+      }
+      const e = err as BusinessError;
+      console.error(`[amane] ai retry search: ${e.code} ${e.message}`);
+      this.aiRetryNote = 'AI 搜索未能完成，已保留原结果';
+      this.toast(this.aiRetryNote);
+    } finally {
+      if (mine === this.seq) {
+        this.aiRetrying = false;
+      }
+    }
+  }
+
   private async runSmartSearch(q: string, resetDrops: boolean = true, interpret: boolean = false): Promise<void> {
     const query: string = q.trim();
     if (query.length === 0) {
@@ -1490,58 +1619,64 @@ struct SearchPage {
     }
     this.seq++;
     const mine: number = this.seq;
+    this.smartMode = true;
     this.searched = true;
     this.loading = false;
+    this.aiRetrying = false;
+    this.aiRetryNote = '';
     this.smartLoading = true;
     this.smartTab = 'movies';
     this.showPartial = false;
     if (resetDrops) {
       this.droppedChips = [];
+      this.smartMovies = [];
+      this.smartStills = [];
+      this.smartEntities = [];
+      this.smartSuggestions = [];
+      this.smartScenes = [];
+      this.smartIntentChips = [];
+      this.smartChipObjs = [];
     }
+    this.aiUsed = false;
+    this.smartRelaxedReason = '';
     this.searchError = '';
+    const effectiveInterpret: boolean = this.droppedChips.length > 0 ? false : interpret;
     try {
       const reqBody: SmartSearchBody = this.droppedChips.length > 0
-        ? { q: query, limit: 45, drop_chips: this.droppedChips }
-        : { q: query, limit: 45, interpret: interpret };
+        ? { q: query, limit: 45, drop_chips: this.droppedChips, interpret: false }
+        : { q: query, limit: 45, interpret: effectiveInterpret };
       const raw: string = await httpPost(`${Store.I.user}/api/user/search/smart`, Store.I.token,
         JSON.stringify(reqBody), 24000);
       if (mine !== this.seq) {
         return;
       }
       const data = JSON.parse(raw) as SmartSearchResp;
-      this.smartMovies = Array.isArray(data.movies) ? data.movies : [];
-      this.smartStills = Array.isArray(data.stills) ? data.stills : [];
-      this.smartEntities = Array.isArray(data.entities) ? data.entities : [];
-      this.smartSuggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
-      this.smartScenes = Array.isArray(data.scenes) ? data.scenes : [];
-      this.aiUsed = data.parsed?.llm_decomposed === true;
-      this.smartRelaxedReason = (data.notice || data.relaxed_reason || '').trim();
-      const chips: string[] = [];
-      const objs: SmartChipObj[] = [];
-      if (data.parsed !== undefined) {
-        const ps: SmartParsedQuery = data.parsed;
-        if (ps.chip_objs !== undefined && ps.chip_objs.length > 0) {
-          for (let i = 0; i < ps.chip_objs.length; i++) {
-            objs.push(ps.chip_objs[i]);
-            chips.push(ps.chip_objs[i].label);
-          }
-        } else if (ps.chips !== undefined && ps.chips.length > 0) {
-          for (let i = 0; i < ps.chips.length; i++) {
-            chips.push(ps.chips[i]);
-            objs.push({ id: `c:${i}`, kind: 'tag', label: ps.chips[i], negated: false });
-          }
+      if (data === undefined || data === null || data.ok === false) {
+        if (!resetDrops) {
+          this.smartRelaxedReason = '调整条件未能完成，已保留当前结果。';
+          return;
         }
+        this.smartMovies = [];
+        this.smartStills = [];
+        this.smartEntities = [];
+        this.smartSuggestions = [];
+        this.smartScenes = [];
+        this.smartChipObjs = [];
+        this.searchError = effectiveInterpret
+          ? 'AI 搜索未能完成，请检查连接后重试。'
+          : '没有查完，请检查连接后重试。';
+        this.smartRelaxedReason = this.searchError;
+        return;
       }
-      this.smartIntentChips = chips;
-      this.smartChipObjs = objs;
+      this.applySmartResponse(data);
     } catch (err) {
       if (mine !== this.seq) {
         return;
       }
       const e = err as BusinessError;
       console.error(`[amane] smart search: ${e.code} ${e.message}`);
-      if (interpret) {
-        this.smartRelaxedReason = '这次未能细读，已保留本地结果。';
+      if (!resetDrops) {
+        this.smartRelaxedReason = '调整条件未能完成，已保留当前结果。';
         return;
       }
       this.smartMovies = [];
@@ -1550,8 +1685,9 @@ struct SearchPage {
       this.smartSuggestions = [];
       this.smartScenes = [];
       this.smartChipObjs = [];
-      this.smartRelaxedReason = '';
-      this.searchError = '没有查完，请检查连接后重试。';
+      this.searchError = effectiveInterpret
+        ? 'AI 搜索未能完成，请检查连接后重试。'
+        : '没有查完，请检查连接后重试。';
       this.smartRelaxedReason = this.searchError;
     } finally {
       if (mine === this.seq) {
@@ -1570,7 +1706,8 @@ struct SearchPage {
     const next: string[] = this.droppedChips.slice(0);
     next.push(chipId);
     this.droppedChips = next;
-    this.runSmartSearch(this.keyword, false);
+    // 去条件不能自动调 AI，强制 interpret=false
+    this.runSmartSearch(this.keyword, false, false);
   }
 
   private restoreSmartChips(): void {
@@ -1578,7 +1715,8 @@ struct SearchPage {
       return;
     }
     this.droppedChips = [];
-    this.runSmartSearch(this.keyword, true);
+    // 还原条件不能自动调 AI，强制 interpret=false
+    this.runSmartSearch(this.keyword, true, false);
   }
 
   /** 「改回严格」：重跑一次不带 qmode 的搜索，提示条随之消失。 */
@@ -1666,10 +1804,40 @@ struct SearchPage {
       });
   }
 
-  /** 点历史词：填回搜索框并直接搜。 */
+  /** 点历史词或推荐词：填回搜索框并执行非 AI 检索，绝不自动调用 AI。 */
   private useHistory(q: string): void {
-    this.keyword = q;
-    this.commitSearch();
+    const query: string = q.trim();
+    if (query.length === 0) {
+      return;
+    }
+    if (this.sugTimer >= 0) {
+      clearTimeout(this.sugTimer);
+      this.sugTimer = -1;
+    }
+    this.keyword = query;
+    this.recordHistory(query);
+    if (!this.aiAvailable && this.localSmartMode) {
+      this.runSmartSearch(query, true, false);
+      return;
+    }
+    this.aiMode = false;
+    this.smartMode = false;
+    this.search(query, false);
+  }
+
+  /** 点 smart 结果底部「继续探索」推荐句：纯本地检索，不自动调用 AI。 */
+  private useSmartSuggestion(q: string): void {
+    const query: string = q.trim();
+    if (query.length === 0) {
+      return;
+    }
+    if (this.sugTimer >= 0) {
+      clearTimeout(this.sugTimer);
+      this.sugTimer = -1;
+    }
+    this.keyword = query;
+    this.recordHistory(query);
+    this.runSmartSearch(query, true, false);
   }
 
   private openDetail(id: number): void {
@@ -1788,7 +1956,7 @@ struct SearchPage {
       }, (opt: KindOption) => `sk-${opt.key}-${this.scope.indexOf(opt.key) >= 0 ? 1 : 0}`)
     }
     .width('100%')
-    .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 8 })
+    .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 6, bottom: 8 })
   }
 
   /** 生效中的筛选条数：年龄 / 评分 / 清单各算一条，与媒体库、分类墙、收藏同一口径。 */
@@ -2379,9 +2547,11 @@ struct SearchPage {
               .width('100%')
             }
 
-            Text(this.smartMode
-              ? '空输入直接点搜索可搜上方灰色词 · 支持自然语言、实拍年龄罩杯、桥段与「不要」排除'
-              : '空输入直接点搜索可搜上方灰色词 · 点击任意推荐词立即检索库存')
+            Text(this.aiMode
+              ? 'AI 搜索已开启 · 输入描述后点搜索提交，点击历史或推荐不会自动调用 AI'
+              : (this.localSmartMode
+                ? '本地按描述找 · 空输入直接点搜索可搜上方灰色词，支持自然语言、实拍年龄罩杯、桥段与「不要」排除'
+                : '空输入直接点搜索可搜上方灰色词 · 点击任意推荐词立即检索库存'))
               .fontSize(10.5)
               .fontColor(Theme.TEXT_FAINT)
               .lineHeight(16)
@@ -2391,7 +2561,7 @@ struct SearchPage {
           .padding({ top: 2 })
         }
 
-        if (this.smartMode && !this.aiAvailable && this.canConfigure) {
+        if (this.localSmartMode && !this.aiAvailable && this.canConfigure) {
           Text('按描述找默认在本地完成。配置可选的 AI 细读 ›')
             .fontColor(Theme.TEXT_DIM)
             .fontSize(12)
@@ -2521,7 +2691,7 @@ struct SearchPage {
             .backgroundColor(Theme.accentAlpha(0.18))
             .borderRadius(8)
             .onClick(() => {
-              this.commitSearch();
+              this.search(this.keyword, this.relaxed);
             })
         }
         .width('100%')
@@ -2532,6 +2702,82 @@ struct SearchPage {
       }
       if (this.relaxed) {
         this.RelaxBar()
+      }
+      if (this.canAiRetry() || this.aiRetrying) {
+        Row({ space: 8 }) {
+          if (this.aiRetrying) {
+            LoadingProgress()
+              .width(13)
+              .height(13)
+              .color(Theme.ACCENT_INK)
+            Text('正在用 AI 再搜一次…')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .layoutWeight(1)
+          } else {
+            Text(this.total === 0 ? '关键词未找到影片' : `关键词找到 ${this.total} 部影片`)
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .layoutWeight(1)
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                .fontSize(11.5)
+                .fontColor([Theme.ACCENT_INK])
+              Text('用 AI 再搜一次')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.ACCENT_INK)
+            }
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor(Theme.accentAlpha(0.18))
+            .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+            .borderRadius(12)
+            .accessibilityGroup(true)
+            .accessibilityText('用 AI 再搜一次')
+            .onClick(() => {
+              this.retryWithAi();
+            })
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .backgroundColor(Theme.CARD)
+        .border({ width: 0.5, color: Theme.inkAlpha(0.28) })
+        .borderRadius(9)
+        .margin({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 8 })
+      }
+      if (this.aiRetryNote.length > 0 && !this.aiRetrying) {
+        Row({ space: 8 }) {
+          Text(this.aiRetryNote)
+            .fontSize(10.5)
+            .fontColor('#FFB74D')
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .backgroundColor('#1FFFB74D')
+        .borderRadius(8)
+        .margin({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 8 })
+      }
+      if (this.canRelaxStrict()) {
+        Row({ space: 6 }) {
+          Text('当前按全部关键词严格匹配')
+            .fontSize(10.5)
+            .fontColor(Theme.TEXT_FAINT)
+            .layoutWeight(1)
+          Text('放宽为任一词符合')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ACCENT_INK)
+            .padding({ left: 6, right: 2, top: 3, bottom: 3 })
+            .onClick(() => {
+              this.search(this.keyword, true);
+            })
+        }
+        .alignItems(VerticalAlign.Center)
+        .width('100%')
+        .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 6 })
       }
       if (this.nearRows.length > 0) {
         this.NearBar()
@@ -2615,12 +2861,12 @@ struct SearchPage {
   @Builder
   TitleBar() {
     Column() {
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         // 四十一改：返回钮换成基底的字形胶囊（与二级页标准头同一颗）
         GlassBack({
           mat: true,
           onTap: () => {
-          router.back();
+            router.back();
           }
         })
         TextInput({
@@ -2650,27 +2896,52 @@ struct SearchPage {
           .onSubmit(() => {
             this.commitSearch();
           })
-        if (this.smartMode) {
-          SmartSearchCapsule({
-            busy: this.smartLoading,
-            onTap: () => {
-              this.commitSearch();
-            }
+        if (this.aiAvailable) {
+          Row({ space: 3 }) {
+            SymbolGlyph($r('sys.symbol.wand_and_stars'))
+              .fontSize(13.5)
+              .fontColor([this.aiMode ? Theme.ON_ACCENT : Theme.TEXT_DIM])
+            Text('AI')
+              .fontSize(11.5)
+              .fontWeight(this.aiMode ? FontWeight.Bold : FontWeight.Medium)
+              .fontColor(this.aiMode ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+          }
+          .height(38)
+          .padding({ left: 9, right: 9 })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(this.aiMode ? Theme.ACCENT : '#1FFFFFFF')
+          .border({
+            width: this.aiMode ? 0.75 : 0.5,
+            color: this.aiMode ? '#66FFFFFF' : '#33FFFFFF'
           })
-        } else {
-          Text('搜索')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Theme.ON_ACCENT)
-            .textAlign(TextAlign.Center)
-            .width(62)
-            .height(38)
-            .backgroundColor(Theme.ACCENT)
-            .borderRadius(19)
-            .onClick(() => {
-              this.commitSearch();
-            })
+          .borderRadius(19)
+          .shadow({
+            radius: this.aiMode ? 10 : 0,
+            color: this.aiMode ? Theme.accentAlpha(0.42) : '#00000000',
+            offsetY: this.aiMode ? 2 : 0
+          })
+          .accessibilityGroup(true)
+          .accessibilityText(this.aiMode ? 'AI 搜索开关，已开启' : 'AI 搜索开关，已关闭')
+          .accessibilityDescription(this.aiMode
+            ? '已开启 AI 搜索，提交时由 AI 理解搜索词；点击关闭并切回关键词搜索'
+            : '当前为关键词严格匹配，点击开启 AI 搜索，开启不会立即请求')
+          .onClick(() => {
+            this.toggleAiMode();
+          })
         }
+        Text('搜索')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.ON_ACCENT)
+          .textAlign(TextAlign.Center)
+          .width(58)
+          .height(38)
+          .backgroundColor(Theme.ACCENT)
+          .borderRadius(19)
+          .onClick(() => {
+            this.commitSearch();
+          })
       }
       .height(46)
       .alignItems(VerticalAlign.Center)
@@ -2718,35 +2989,67 @@ struct SearchPage {
   // 六十改：让出浮层标题栏的高度
   Blank().height(this.barH())
 
-        Row({ space: 6 }) {
-          ForEach(['关键词', '按描述找'], (label: string, idx: number) => {
-            Text(label)
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.smartMode === (idx === 1) ? Theme.ACCENT_INK : Theme.TEXT_DIM)
-              .backgroundColor(this.smartMode === (idx === 1) ? Theme.accentAlpha(0.16) : Color.Transparent)
-              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-              .borderRadius(16)
-              .onClick(() => this.chooseMode(idx === 1))
-          })
-          Blank()
-          if (this.searched && !this.loading && !this.smartLoading && this.searchError.length === 0) {
-            if (this.smartMode && this.aiAvailable && !this.aiUsed && this.droppedChips.length === 0) {
-              Text('AI 细读 · 仅发搜索词')
-                .fontSize(11).fontColor(Theme.ACCENT_INK)
-                .padding({ top: 9, bottom: 9 })
-                .onClick(() => { this.runSmartSearch(this.keyword, true, true); })
-            } else if (!this.smartMode && !this.relaxed && this.filmOn() &&
-              /\s/.test(this.keyword.trim()) && (this.unifiedSearch || this.searchPlus())) {
-              Text('放宽为任一词符合')
-                .fontSize(11).fontColor(Theme.ACCENT_INK)
-                .padding({ top: 9, bottom: 9 })
-                .onClick(() => { this.search(this.keyword, true); })
-            }
+        if (this.aiAvailable && this.aiMode) {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.wand_and_stars'))
+              .fontSize(11.5)
+              .fontColor([Theme.ACCENT_INK])
+            Text(!this.smartMode
+              ? 'AI 搜索已开启 · 提交后由 AI 理解'
+              : (this.smartLoading
+                ? '正在用 AI 理解搜索词…'
+                : (this.aiUsed ? '已由 AI 理解搜索词' : 'AI 搜索已开启 · 当前为本地细化')))
+              .fontSize(11)
+              .fontColor(Theme.ACCENT_INK)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text('切回关键词')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+              .onClick(() => {
+                this.returnToKeywordMode();
+              })
           }
+          .alignItems(VerticalAlign.Center)
+          .width('100%')
+          .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 6, bottom: 6 })
+        } else if (!this.aiAvailable) {
+          Row({ space: 8 }) {
+            Row({ space: 4 }) {
+              Text(this.localSmartMode ? '按描述找 · 本地已开启' : '按描述找（本地）')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.localSmartMode ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+            }
+            .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+            .backgroundColor(this.localSmartMode ? Theme.accentAlpha(0.18) : Theme.CARD)
+            .border({
+              width: 0.5,
+              color: this.localSmartMode ? Theme.inkAlpha(0.45) : '#20FFFFFF'
+            })
+            .borderRadius(14)
+            .accessibilityGroup(true)
+            .accessibilityText(this.localSmartMode ? '本地按描述找，已开启' : '本地按描述找，已关闭')
+            .onClick(() => {
+              this.toggleLocalSmart(!this.localSmartMode);
+            })
+            if (this.localSmartMode) {
+              Text('切回关键词')
+                .fontSize(11)
+                .fontColor(Theme.TEXT_DIM)
+                .padding({ left: 4, right: 4, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.toggleLocalSmart(false);
+                })
+            }
+            Blank()
+          }
+          .alignItems(VerticalAlign.Center)
+          .width('100%')
+          .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 4, bottom: 6 })
         }
-        .width('100%')
-        .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 4, bottom: 4 })
         if (this.searched && this.smartMode) {
           Row({ space: 8 }) {
             if (this.smartMode) {
@@ -2784,7 +3087,7 @@ struct SearchPage {
         }
 
         // 搜索前先定范围：多选，勾什么搜什么
-        if (!this.smartMode) {
+        if (!this.smartMode && !this.aiMode && !this.localSmartMode) {
           this.ScopeBar()
         }
         // 结果工具条：与媒体库 / 分类墙 / 收藏同一件，只在有结果时出现
@@ -2875,7 +3178,20 @@ struct SearchPage {
               .layoutWeight(1)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.searchError.length > 0) {
+              Text('重试')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .backgroundColor(Theme.accentAlpha(0.18))
+                .borderRadius(8)
+                .onClick(() => {
+                  this.commitSearch();
+                })
+            }
           }
+          .alignItems(VerticalAlign.Center)
           .width('100%')
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
           .backgroundColor('#1FFFB74D')
@@ -3176,7 +3492,7 @@ struct SearchPage {
                           .alignItems(VerticalAlign.Center)
                           .onClick(() => {
                             if (sug.query.length > 0) {
-                              this.useHistory(sug.query);
+                              this.useSmartSuggestion(sug.query);
                             }
                           })
                         }, (sug: SmartSuggestionItem, si: number) => `ssug-${si}-${sug.label}`)

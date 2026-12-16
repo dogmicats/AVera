@@ -349,3 +349,66 @@ def test_picked_frame_is_personal_and_visible_across_creator_pages_without_cloud
     assert client.delete(url).is_success
     assert name not in client.get(album).text
     assert not attempts
+
+
+def test_home_daily_banners_and_rows_keep_personal_titles_off_mount(api, monkeypatch):
+    client, ctx = api
+    keys = ["NONSTD-00000009", "NONSTD-00000010", "NONSTD-00000011"]
+    names = ["最快更新S級網紅資源-V (9)", "最快更新S級網紅資源-V (10)", "作品原名 (11)"]
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        ids = [_work(c, key, title=name) for key, name in zip(keys, names)]
+        c.execute("UPDATE catalog_items SET number=''")
+        c.execute("UPDATE catalog_items SET locked_fields_json=? WHERE id=?", ('["title"]', ids[1]))
+        c.execute("UPDATE catalog_items SET fanart_path=? WHERE id=?", ("/sample-remote/scene.jpg", ids[2]))
+        _creator(c, ids)
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) VALUES(1,?,?,'now')",
+                  (keys[2], json.dumps(dict(title="旅途随笔", number="C-083"))))
+    monkeypatch.setattr(ctx.search_curate, "build_daily_recommendations",
+                        lambda **kw: [dict(canonical_key=key, reason_text='已收录') for key in keys])
+    attempts = _prevent_remote_reads(monkeypatch)
+    home = client.get("/api/user/home").json()
+    for page in (home["daily"], home["banners"], client.get("/api/user/banners").json()["items"]):
+        by_key = {item["canonical_key"]: item for item in page}
+        assert [by_key[key]["title"] for key in keys] == ["作品 09", names[1], "旅途随笔"]
+        assert by_key[keys[0]]["number"] == "" and by_key[keys[2]]["number"] == "C-083"
+        hint = by_key[keys[0]]["cover_hint"]
+        assert hint["title"] == "作品 09" and hint["cloud"] and "14 MB" in hint["detail"]
+    assert not attempts
+    with ctx.db.catalog_db() as c:
+        assert [r[0] for r in c.execute("SELECT title FROM catalog_items ORDER BY id")] == names
+
+
+def test_detail_recommendations_use_viewers_own_labels_and_source_hints(api, monkeypatch):
+    import secrets
+    from test_subscription_inventory import _login
+
+    client, ctx = api
+    keys = ["NONSTD-00000019", "NONSTD-00000020", "NONSTD-00000021"]
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        ids = [_work(c, key, title=f"最快更新S級網紅資源-V ({n})") for n, key in enumerate(keys, 19)]
+        _creator(c, ids)
+        _work(c, "HIDDEN", key="hidden")
+        c.execute("UPDATE catalog_items SET series='同系列',number=''")
+        c.execute("UPDATE catalog_items SET locked_fields_json=? WHERE id=?", ('["title"]', ids[2]))
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) VALUES(1,?,?,'now')",
+                  (keys[1], json.dumps(dict(title="个人题名", number="C-020"))))
+    attempts = _prevent_remote_reads(monkeypatch)
+    other = {"username": "other-reader", "password": secrets.token_urlsafe(18)}
+    assert client.post("/api/v1/users", json={**other, "allowed_library_ids": ["cloud"]}).is_success
+    limited = _login(client, other)
+    for base in (f"/api/user/item/{ids[0]}", f"/api/v1/catalog/items/{keys[0]}"):
+        for relation in ("similar", "siblings"):
+            path = f"{base}/{relation}"
+            private = {r["canonical_key"]: r for r in client.get(path).json()["items"]}
+            assert private[keys[1]]["title"] == "个人题名" and private[keys[1]]["number"] == "C-020"
+            guest = {r["canonical_key"]: r for r in client.get(path, headers=limited).json()["items"]}
+            assert "HIDDEN" not in guest and "个人题名" not in str(guest)
+            assert guest[keys[1]]["title"] == "作品 20" and guest[keys[1]]["number"] == ""
+            assert "最快更新" in guest[keys[2]]["title"]
+            hint = guest[keys[1]]["cover_hint"]
+            assert hint["cloud"] and "14 MB" in hint["detail"]
+    assert not attempts

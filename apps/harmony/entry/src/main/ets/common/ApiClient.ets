@@ -126,6 +126,66 @@ export interface LanDiscoveryAdminStatus {
   runtime: LanDiscoveryRuntime;
 }
 
+interface DownloadTaskAction {
+  action: string;
+  revision: number;
+}
+
+export interface DownloadQueueEntry {
+  task_id: string;
+  title: string;
+  canonical_key: string;
+  state: string;
+  reason: string;
+  paused: boolean;
+  migration_hold: boolean;
+  priority: number;
+  progress: number;
+  revision: number;
+  actions: string[];
+}
+
+export interface DownloadQueuePage {
+  items: DownloadQueueEntry[];
+  total: number;
+  can_download: boolean;
+  dispatch_enabled: boolean;
+  counts: Record<string, number>;
+}
+
+export interface DownloadServiceOption {
+  id: string;
+  name: string;
+}
+
+export interface DownloadRouteMap {
+  magnet: string;
+  ed2k: string;
+}
+
+export interface DownloadChoices {
+  routes: DownloadRouteMap;
+  services: DownloadServiceOption[];
+  dispatch_enabled: boolean;
+}
+
+interface DownloadSelectionBody {
+  item_id: number;
+  selected_uri: string;
+  provider: string;
+  use_route: boolean;
+}
+
+export interface DownloadSelectionTask {
+  state: string;
+  title: string;
+}
+
+export interface DownloadSelectionResult {
+  created: boolean;
+  task: DownloadSelectionTask;
+}
+
 export interface PoolAutoPushFilters {
   blocked_keywords: string[];
   skip_compilations: boolean;
@@ -279,11 +339,18 @@ export interface PoolReceipt {
   can_retry: boolean;
 }
 
+export interface PoolLinkCandidate {
+  uri: string;
+  label: string;
+  size_text: string;
+}
+
 export interface PoolItem {
   id: number;
   wait_target?: PoolTarget;
   target_met?: boolean;
   delivery?: PoolReceipt;
+  links?: PoolLinkCandidate[];
   source_label?: string;
   canonical_key: string;
   source_channel: string;
@@ -849,6 +916,117 @@ export class ApiClient {
 
   // ---------- 分来源订阅池、子池策略与墓碑台账 ----------
 
+  static async downloadQueue(tab: string, offset: number, limit: number): Promise<DownloadQueuePage> {
+    const data: string = await httpGet(`${ApiClient.base()}/api/v1/downloads?tab=${encodeURIComponent(tab)}&offset=${offset}&limit=${limit}`, Store.I.token);
+    const raw = JSON.parse(data) as Record<string, Object>;
+    if (!Array.isArray(raw['items'])) {
+      throw new Error('unsupported 404');
+    }
+    const items: DownloadQueueEntry[] = [];
+    const rows = raw['items'] as Record<string, Object>[];
+    for (const row of rows) {
+      const progress: number = typeof row['progress'] === 'number' ? asNum(row['progress']) : -1;
+      items.push({
+        task_id: asStr(row['task_id']), title: asStr(row['title']), canonical_key: asStr(row['canonical_key']),
+        state: asStr(row['state']), reason: asStr(row['reason']), paused: asBool(row['paused']),
+        migration_hold: asBool(row['migration_hold']), priority: asNum(row['priority']),
+        progress: progress, revision: asNum(row['revision']), actions: asStrArr(row['actions'])
+      });
+    }
+    const counts = raw['counts'] as Record<string, number>;
+    return {
+      items: items, total: asNum(raw['total']), can_download: asBool(raw['can_download']),
+      dispatch_enabled: asBool(raw['dispatch_enabled']), counts: counts
+    };
+  }
+
+  static async changeDownload(id: string, action: string, revision: number): Promise<void> {
+    const body: DownloadTaskAction = { action: action, revision: revision };
+    const text: string = await httpPost(`${ApiClient.base()}/api/v1/downloads/tasks/${encodeURIComponent(id)}`,
+      Store.I.token, JSON.stringify(body));
+    const task = JSON.parse(text) as Record<string, Object>;
+    if (asStr(task['task_id']) !== id) {
+      throw new Error('未确认处理结果，请刷新后核对');
+    }
+  }
+
+  static async downloadChoices(): Promise<DownloadChoices> {
+    const text: string = await httpGet(`${ApiClient.base()}/api/v1/downloads/choices`, Store.I.token);
+    const raw = JSON.parse(text) as Record<string, Object>;
+    if (raw === undefined || raw === null || typeof raw !== 'object') {
+      throw new Error('unsupported 404');
+    }
+    const hasServices: boolean = Array.isArray(raw['services']);
+    const hasRoutes: boolean = raw['routes'] !== undefined && raw['routes'] !== null && typeof raw['routes'] === 'object';
+    if (!hasServices && !hasRoutes) {
+      throw new Error('unsupported 404');
+    }
+    const emptyRec: Record<string, Object> = {};
+    const rObj: Record<string, Object> = hasRoutes ? (raw['routes'] as Record<string, Object>) : emptyRec;
+    const services: DownloadServiceOption[] = [];
+    if (hasServices) {
+      const arr = raw['services'] as Object[];
+      for (let i = 0; i < arr.length; i++) {
+        const entry = arr[i];
+        if (entry !== undefined && entry !== null && typeof entry === 'object') {
+          const rec = entry as Record<string, Object>;
+          const id: string = asStr(rec['id']).trim();
+          const name: string = asStr(rec['name']).trim() || id;
+          if (id.length > 0) {
+            services.push({ id, name });
+          }
+        }
+      }
+    }
+    return {
+      routes: {
+        magnet: asStr(rObj['magnet']).trim(),
+        ed2k: asStr(rObj['ed2k']).trim()
+      },
+      services,
+      dispatch_enabled: asBool(raw['dispatch_enabled'])
+    };
+  }
+
+  static async selectDownload(
+    itemId: number,
+    selectedUri: string,
+    provider: string,
+    useRoute: boolean
+  ): Promise<DownloadSelectionResult> {
+    const body: DownloadSelectionBody = {
+      item_id: itemId,
+      selected_uri: selectedUri,
+      provider: provider,
+      use_route: useRoute
+    };
+    const text: string = await httpPost(
+      `${ApiClient.base()}/api/v1/downloads/selections`,
+      Store.I.token,
+      JSON.stringify(body)
+    );
+    const raw = JSON.parse(text) as Record<string, Object>;
+    if (raw === undefined || raw === null || typeof raw !== 'object' || typeof raw['created'] !== 'boolean') {
+      throw new Error('未确认加入结果，请先在下载中心核对原任务');
+    }
+    const taskRaw = raw['task'];
+    if (taskRaw === undefined || taskRaw === null || typeof taskRaw !== 'object') {
+      throw new Error('未确认加入结果，请先在下载中心核对原任务');
+    }
+    const taskRec = taskRaw as Record<string, Object>;
+    const state: string = asStr(taskRec['state']).trim();
+    if (state.length === 0) {
+      throw new Error('未确认加入结果，请先在下载中心核对原任务');
+    }
+    return {
+      created: asBool(raw['created']),
+      task: {
+        state,
+        title: asStr(taskRec['title'])
+      }
+    };
+  }
+
   static async listPoolChannels(): Promise<PoolChannelsResult> {
     const text: string = await httpGet(`${ApiClient.base()}/api/v1/pool/channels`, Store.I.token);
     const raw = JSON.parse(text) as Record<string, Object>;
@@ -991,6 +1169,30 @@ export class ApiClient {
           incoming_label: asStr(cmpObj['incoming_label']),
           incoming_score: asNum(cmpObj['incoming_score'])
         };
+        let parsedLinks: PoolLinkCandidate[] | undefined = undefined;
+        if (Array.isArray(r['links'])) {
+          parsedLinks = [];
+          const lArr = r['links'] as Object[];
+          for (let j = 0; j < lArr.length; j++) {
+            const entry = lArr[j];
+            if (typeof entry === 'string') {
+              const u: string = (entry as string).trim();
+              if (u.length > 0) {
+                parsedLinks.push({ uri: u, label: '', size_text: '' });
+              }
+            } else if (entry !== undefined && entry !== null && typeof entry === 'object') {
+              const lRec = entry as Record<string, Object>;
+              const u: string = asStr(lRec['uri']).trim();
+              if (u.length > 0) {
+                parsedLinks.push({
+                  uri: u,
+                  label: asStr(lRec['label']).trim(),
+                  size_text: asStr(lRec['size_text']).trim()
+                });
+              }
+            }
+          }
+        }
         items.push({
           id: asNum(r['id']),
           canonical_key: asStr(r['canonical_key']),
@@ -999,6 +1201,7 @@ export class ApiClient {
           wait_target: r['wait_target'] ? r['wait_target'] as PoolTarget : undefined,
           target_met: asBool(r['target_met']),
           delivery: r['delivery'] ? r['delivery'] as PoolReceipt : undefined,
+          links: parsedLinks,
           state: asStr(r['state']),
           title: asStr(r['title']),
           ingest_note: asStr(r['ingest_note']),

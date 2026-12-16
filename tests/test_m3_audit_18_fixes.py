@@ -729,7 +729,7 @@ def test_item17_compat_and_mcp_fixes(tmp_path: Path) -> None:
     )
     assert r_h2.status_code == 200 and r_h2.json()["position"] == 120.0 and r_h2.json()["client_ts"] == 2000
 
-    # MCP: get_item_detail includes sources & completeness; tombstone normalizes number; 7 jobs copy
+    # MCP: get_item_detail includes sources & completeness; tombstone normalizes number; job access and cost boundaries
     det = ctx.mcp.call_tool("get_item_detail", {"canonical_key": "CMP-100"}, scope="read")
     assert det["ok"] is True
     assert len(det["item"]["sources"]) == 1
@@ -742,4 +742,4 @@ def test_item17_compat_and_mcp_fixes(tmp_path: Path) -> None:
 
     tools = ctx.mcp.allowed_tools("admin")
     trig = next(t for t in tools if t["name"] == "trigger_caretaker_job")
-    assert "7 built-in" in trig["description"]
+    assert "Preview" in trig["description"] and "No external schedulers" in trig["description"]

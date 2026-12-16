@@ -29,6 +29,84 @@ class MainActivity : FlutterActivity() {
     private var autoPipEnabled: Boolean = false
     private var screenReceiverRegistered: Boolean = false
 
+    private val recentsFlag by lazy { java.io.File(noBackupFilesDir, "hide_recents") }
+    private var recentsChannel: MethodChannel? = null
+    private var hideRecents = false
+    private var taskShield: android.view.View? = null
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Apply before the first rendered frame. A storage error is not a
+            // reason to expose the last visible frame.
+            hideRecents = runCatching { recentsFlag.exists() }.getOrDefault(true)
+            setRecentsScreenshotEnabled(!hideRecents)
+        }
+    }
+
+    // Some launchers keep the destination task live in Overview. No snapshot
+    // is involved in that case. Shield only our own unfocused, full-size window.
+    private fun updateTaskShield(focused: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (focused || !hideRecents || isInMultiWindowMode || isInPictureInPictureMode) {
+            taskShield?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+            taskShield = null
+            return
+        }
+        if (taskShield != null || isFinishing || isDestroyed) return
+        val host = findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
+        val shield = android.widget.ImageView(this).apply {
+            setBackgroundResource(android.R.color.background_dark)
+            setImageResource(applicationInfo.icon)
+            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        host.addView(shield, android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+        taskShield = shield
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) updateTaskShield(false)
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) updateTaskShield(true)
+    }
+
+    override fun onPictureInPictureModeChanged(inPip: Boolean, config: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(inPip, config)
+        updateTaskShield(inPip || hasWindowFocus())
+    }
+
+    private fun configureRecents(engine: FlutterEngine) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        recentsChannel = MethodChannel(engine.dartExecutor.binaryMessenger,
+            "io.github.dogmicats.avera/recents").apply {
+            setMethodCallHandler { call, result ->
+                if (call.method != "getEnabled" && call.method != "setEnabled") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    if (call.method == "setEnabled") {
+                        val hide = call.arguments as? Boolean ?: throw IllegalArgumentException()
+                        if (hide) {
+                            check(recentsFlag.exists() || recentsFlag.createNewFile())
+                        } else {
+                            check(!recentsFlag.exists() || recentsFlag.delete())
+                        }
+                    }
+                    val hidden = recentsFlag.exists()
+                    hideRecents = hidden
+                    setRecentsScreenshotEnabled(!hidden)
+                    updateTaskShield(hasWindowFocus())
+                    result.success(hidden)
+                } catch (_: Exception) {
+                    result.error("recents_unavailable", "无法确认本机预览设置", null)
+                }
+            }
+        }
+    }
+
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
@@ -39,6 +117,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        configureRecents(flutterEngine)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         methodChannel = ch
         ch.setMethodCallHandler { call, result ->
@@ -211,6 +290,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        recentsChannel?.setMethodCallHandler(null)
+        recentsChannel = null
         pendingStoryExportResult = null
         pendingStoryExportBytes = null
         if (screenReceiverRegistered) {

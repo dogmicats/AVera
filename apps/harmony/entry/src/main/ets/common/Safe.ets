@@ -1,6 +1,6 @@
 import {
   CommentItem, CoverHint, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
-  SourceLabel, MediaFile, MediaItem, MediaPalette, ResumeVersion, StatKV,
+  SourceLabel, MediaFile, MediaItem, MediaPalette, MetadataOrigin, ResumeVersion, StatKV,
   PosterRef, StreamItem, StreamList, SuggestItem, SuggestResult, SuggestTotals, emptySuggestTotals,
   SearchHistoryItem, SearchHistoryList
 } from './Types';
@@ -57,6 +57,207 @@ function optStr(value: string | undefined): string | undefined {
   }
   const trimmed: string = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isPrivateOriginPath(value: string): boolean {
+  if (value.indexOf('://') >= 0 || value.indexOf('\\') >= 0) {
+    return true;
+  }
+  if (/^[a-zA-Z]:[\\/]/.test(value) || /^(\/|~\/|\.\.?\/)/.test(value)) {
+    return true;
+  }
+  if (/^www\./i.test(value) || /[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]+/.test(value)) {
+    return true;
+  }
+  if (/(?:^|[\s(])(?:[a-zA-Z0-9._-]+\/){2,}[a-zA-Z0-9._-]+/.test(value)) {
+    return true;
+  }
+  if (/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/|$)/.test(value)) {
+    return true;
+  }
+  return false;
+}
+
+function safeOriginText(value: string | undefined): string | undefined {
+  const trimmed: string | undefined = optStr(value);
+  if (trimmed === undefined || isPrivateOriginPath(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function safeMetadataOrigin(raw: MetadataOrigin | undefined): MetadataOrigin | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object') {
+    return undefined;
+  }
+  const via: string | undefined = safeOriginText(raw.via);
+  const titleSource: string | undefined = safeOriginText(raw.title_source);
+  const label: string | undefined = safeOriginText(raw.label);
+  const sites: string[] = [];
+  if (Array.isArray(raw.sites)) {
+    for (let i = 0; i < raw.sites.length; i++) {
+      const s: string | undefined = safeOriginText(raw.sites[i]);
+      if (s !== undefined && sites.indexOf(s) < 0) {
+        sites.push(s);
+      }
+    }
+  }
+  if (via === undefined && titleSource === undefined && label === undefined && sites.length === 0) {
+    return undefined;
+  }
+  const out: MetadataOrigin = {};
+  if (via !== undefined) {
+    out.via = via;
+  }
+  if (titleSource !== undefined) {
+    out.title_source = titleSource;
+  }
+  if (sites.length > 0) {
+    out.sites = sites;
+  }
+  if (label !== undefined) {
+    out.label = label;
+  }
+  return out;
+}
+
+export function itemDisplayTitle(
+  displayTitle: string | undefined,
+  title: string,
+  number: string
+): string {
+  const dt: string | undefined = optStr(displayTitle);
+  if (dt !== undefined) {
+    return dt;
+  }
+  const t: string = str(title).trim();
+  if (t.length > 0) {
+    return t;
+  }
+  return str(number).trim();
+}
+
+function mapOriginVia(via: string | undefined): string {
+  const v: string | undefined = safeOriginText(via);
+  if (v === undefined) {
+    return '';
+  }
+  const lower: string = v.toLowerCase();
+  if (lower === 'unknown' || lower === 'none') {
+    return '';
+  }
+  if (lower === 'scrape' || lower === 'scraper' || lower === 'metadata_scrape') {
+    return '网络刮削';
+  }
+  if (lower === 'nfo' || lower === 'local_nfo') {
+    return '本地 NFO';
+  }
+  if (lower === 'legacy' || lower === 'legacy_amane' || lower === 'migrate' || lower === 'migration') {
+    return '旧版迁移';
+  }
+  if (lower === 'manual' || lower === 'user' || lower === 'edit') {
+    return '手动录入';
+  }
+  if (lower === 'import' || lower === 'batch_import') {
+    return '外部导入';
+  }
+  if (lower === 'scan' || lower === 'file_scan' || lower === 'library_scan') {
+    return '片库扫描';
+  }
+  if (lower === 'discovery' || lower === 'discover') {
+    return '发现收录';
+  }
+  if (lower === 'wishlist' || lower === 'pending' || lower === 'want') {
+    return '待下载清单';
+  }
+  if (lower === 'subscribe' || lower === 'subscription') {
+    return '订阅收录';
+  }
+  return v;
+}
+
+function mapOriginTitleSource(src: string | undefined): string {
+  const v: string | undefined = safeOriginText(src);
+  if (v === undefined) {
+    return '';
+  }
+  const lower: string = v.toLowerCase();
+  if (lower === 'unknown' || lower === 'none') {
+    return '';
+  }
+  if (lower === 'scrape' || lower === 'scraper' || lower === 'site' || lower === 'metadata') {
+    return '刮削站点';
+  }
+  if (lower === 'nfo' || lower === 'local_nfo') {
+    return 'NFO';
+  }
+  if (lower === 'manual' || lower === 'override' || lower === 'user') {
+    return '手动编辑';
+  }
+  if (lower === 'filename' || lower === 'file') {
+    return '文件名';
+  }
+  if (lower === 'number' || lower === 'code' || lower === 'canonical_key') {
+    return '番号';
+  }
+  if (lower === 'legacy' || lower === 'legacy_amane') {
+    return '旧版记录';
+  }
+  return v;
+}
+
+function hasOriginFragment(parts: string[], needle: string): boolean {
+  const target: string = needle.trim().toLowerCase();
+  if (target.length === 0) {
+    return true;
+  }
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].toLowerCase().indexOf(target) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function metadataOriginBadge(origin: MetadataOrigin | undefined): string {
+  if (origin === undefined || origin === null) {
+    return '';
+  }
+  const label: string | undefined = safeOriginText(origin.label);
+  return label !== undefined ? label : '';
+}
+
+export function metadataOriginSummary(origin: MetadataOrigin | undefined): string {
+  if (origin === undefined || origin === null) {
+    return '';
+  }
+  const parts: string[] = [];
+  const label: string = metadataOriginBadge(origin);
+  if (label.length > 0) {
+    parts.push(label);
+  }
+  const via: string = mapOriginVia(origin.via);
+  if (via.length > 0 && !hasOriginFragment(parts, via) &&
+    !(via === '网络刮削' && hasOriginFragment(parts, '刮削'))) {
+    parts.push(via);
+  }
+  if (Array.isArray(origin.sites) && origin.sites.length > 0) {
+    const freshSites: string[] = [];
+    for (let i = 0; i < origin.sites.length; i++) {
+      const s: string | undefined = safeOriginText(origin.sites[i]);
+      if (s !== undefined && !hasOriginFragment(parts, s) && freshSites.indexOf(s) < 0) {
+        freshSites.push(s);
+      }
+    }
+    if (freshSites.length > 0) {
+      parts.push(`站点：${freshSites.join('、')}`);
+    }
+  }
+  const titleSource: string = mapOriginTitleSource(origin.title_source);
+  if (titleSource.length > 0 && !hasOriginFragment(parts, titleSource)) {
+    parts.push(`标题来自 ${titleSource}`);
+  }
+  return parts.join(' · ');
 }
 
 function optPosInt(value: number | undefined): number | undefined {
@@ -172,6 +373,8 @@ export function safeItem(raw: MediaItem): MediaItem {
   item.content_type = str(raw.content_type);
   item.score = num(raw.score);
   item.poster = str(raw.poster);
+  item.display_title = optStr(raw.display_title);
+  item.metadata_origin = safeMetadataOrigin(raw.metadata_origin);
   item.cover_hint = safeCoverHint(raw.cover_hint);
   if (typeof raw.source_count === 'number' && Number.isInteger(raw.source_count) && raw.source_count >= 0) {
     item.source_count = raw.source_count;
@@ -183,8 +386,10 @@ export function safeItem(raw: MediaItem): MediaItem {
     // The generic image placeholder is a play icon. A known unavailable title is a
     // reference card. Keep any existing artwork, including the secondary image.
     if (item.is_online === false && !item.cover_hint) {
-      item.cover_hint = { creator: '', title: item.title || item.number, group: '', detail: '',
-        variant: item.id % 6, cloud: false };
+      item.cover_hint = {
+        creator: '', title: itemDisplayTitle(item.display_title, item.title, item.number), group: '', detail: '',
+        variant: item.id % 6, cloud: false
+      };
     }
   }
   item.fanart = str(raw.fanart);
@@ -340,6 +545,9 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.content_type = str(raw.content_type);
   d.score = num(raw.score);
   d.poster = str(raw.poster);
+  d.display_title = optStr(raw.display_title);
+  d.metadata_origin = safeMetadataOrigin(raw.metadata_origin);
+  d.removal_revision = optStr(raw.removal_revision);
   d.cover_hint = safeCoverHint(raw.cover_hint);
   d.fanart = str(raw.fanart);
   const rawLiveWide: string | undefined = raw.live_cover_wide;

@@ -482,6 +482,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _primaryWideRaw(MediaItem item) {
     final f = item.fanart.trim();
     if (f.isNotEmpty) return f;
+    if (item.coverHint != null) return '';
     final lg = item.urls.thumbLg.trim();
     if (lg.isNotEmpty) return lg;
     return '';
@@ -490,11 +491,219 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _primaryPosterRaw(MediaItem item) {
     final p = item.poster.trim();
     if (p.isNotEmpty) return p;
+    if (item.coverHint != null) return '';
     final md = item.urls.thumbMd.trim();
     if (md.isNotEmpty) return md;
     final sm = item.urls.thumbSm.trim();
     if (sm.isNotEmpty) return sm;
     return '';
+  }
+
+  ({String headline, String eyebrow, String detail}) _coverHintCopy(
+    CoverHint h, {
+    String number = '',
+  }) {
+    final numText = number.trim();
+    final title = h.title.trim();
+    final creator = h.creator.trim();
+    final group = h.group.trim();
+    final detail = h.detail.trim();
+    final headline = title.isNotEmpty
+        ? title
+        : (creator.isNotEmpty ? creator : group);
+    final eyebrowParts = <String>[
+      if (numText.isNotEmpty && numText != headline) numText,
+      if (creator.isNotEmpty && creator != headline && creator != numText)
+        creator,
+      if (group.isNotEmpty &&
+          group != headline &&
+          group != creator &&
+          group != numText)
+        group,
+    ];
+    final eyebrow = eyebrowParts.join(' · ');
+    final safeDetail = (detail.isNotEmpty &&
+            detail != headline &&
+            detail != eyebrow &&
+            !eyebrowParts.contains(detail))
+        ? detail
+        : '';
+    return (headline: headline, eyebrow: eyebrow, detail: safeDetail);
+  }
+
+  // The title belongs to the information panel, even when both images are absent.
+  String _stageCreator(MediaItem item) {
+    final hint = item.coverHint;
+    if (hint == null || item.number.trim().isNotEmpty) return '';
+    final name = hint.creator.trim();
+    return name == _coverHintCopy(hint).headline ? '' : name;
+  }
+
+  Widget _hintStage(MediaItem item, AveraPalette pal) {
+    final hint = item.coverHint!;
+    final creator = _stageCreator(item);
+    final accent = hint.variant.isEven ? pal.accent : pal.accent2;
+    return DecoratedBox(
+      decoration: coverHintDecoration(hint, pal),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Align(
+            alignment: Alignment(0.68, hint.variant % 3 * 0.25 - 0.25),
+            child: FractionallySizedBox(
+              heightFactor: 0.86,
+              child: AspectRatio(
+                aspectRatio: 1,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        accent.withValues(alpha: 0.06),
+                        accent.withValues(alpha: 0.24),
+                        accent.withValues(alpha: 0.04),
+                      ],
+                      stops: const [0, 0.78, 1],
+                    ),
+                  ),
+                  child: Center(
+                    child: Icon(Icons.movie_filter_outlined,
+                        size: 62, color: pal.ink.withValues(alpha: 0.25)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (creator.isNotEmpty)
+            Align(
+              alignment: const Alignment(-0.72, 0),
+              child: FractionallySizedBox(
+                widthFactor: 0.56,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    coverHintAccentBar(hint, pal),
+                    const SizedBox(height: 8),
+                    Flexible(
+                      child: Text(
+                        creator,
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 2,
+                        style: const TextStyle(
+                          color: AveraTokens.textPrimary,
+                          fontSize: 23,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _hintPoster(CoverHint hint, AveraPalette pal) => DecoratedBox(
+        decoration: coverHintDecoration(hint, pal),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(hint.cloud ? Icons.cloud_outlined : Icons.theaters_outlined,
+                  color: pal.ink, size: 23),
+              if (hint.cloud)
+                const Text('网盘',
+                    style: TextStyle(fontSize: 11, color: AveraTokens.textDim)),
+            ],
+          ),
+        ),
+      );
+
+  Widget _buildCoverHintSurface(
+    CoverHint h,
+    AveraPalette pal, {
+    String number = '',
+    Widget? topTrailing,
+  }) {
+    final copy = _coverHintCopy(h, number: number);
+    final sub = copy.eyebrow;
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.25,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: coverHintDecoration(h, pal),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: topTrailing != null
+              ? MainAxisAlignment.spaceBetween
+              : MainAxisAlignment.end,
+          children: [
+            if (topTrailing != null)
+              Row(
+                children: [
+                  coverHintAccentBar(h, pal),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: topTrailing,
+                    ),
+                  ),
+                ],
+              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (topTrailing == null)
+                  coverHintAccentBar(h, pal),
+                if (sub.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: pal.ink,
+                    ),
+                  ),
+                ],
+                if (copy.headline.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    copy.headline,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      height: 1.25,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
+                ],
+                if (copy.detail.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    copy.detail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AveraTokens.textDim,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   String _staticStageRaw(MediaItem item) {
@@ -1151,12 +1360,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   return const SizedBox.shrink();
                 },
               )
+            else if (item.coverHint != null)
+              _hintStage(item, pal)
             else
               Center(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: Text(
-                    item.number.isNotEmpty ? item.number : item.title,
+                    item.number.isNotEmpty
+                        ? item.number
+                        : (item.displayTitle.isNotEmpty
+                            ? item.displayTitle
+                            : item.title),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -1226,21 +1441,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   return const SizedBox.shrink();
                 },
               )
-            : Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Text(
-                    item.number.isNotEmpty ? item.number : item.title,
-                    maxLines: 2,
-                    textAlign: TextAlign.center,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 10,
-                      color: AveraTokens.textFaint,
+            : item.coverHint != null
+                ? _hintPoster(item.coverHint!, pal)
+                : Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Text(
+                        item.number.isNotEmpty
+                            ? item.number
+                            : (item.displayTitle.isNotEmpty
+                                ? item.displayTitle
+                                : item.title),
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          color: AveraTokens.textFaint,
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
       ),
     );
   }
@@ -1427,8 +1648,48 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     required Color glow,
     required bool isWide,
     required double containerW,
+    required bool showLive,
   }) {
-    final metaLine = _heroMetaLine(item);
+    final hint = item.coverHint;
+    final hasNumber = item.number.trim().isNotEmpty;
+    final useHintMeta = !hasNumber && hint != null;
+    final hintCopy = useHintMeta ? _coverHintCopy(hint) : null;
+    final headline = useHintMeta
+        ? (hintCopy!.headline.isNotEmpty
+            ? hintCopy.headline
+            : (item.displayTitle.isNotEmpty ? item.displayTitle : item.title))
+        : (item.title.isNotEmpty
+            ? item.title
+            : (hasNumber ? item.number : item.displayTitle));
+    final stageCreator = !showLive && _staticStageRaw(item).isEmpty
+        ? _stageCreator(item)
+        : '';
+    final badgeText = hasNumber
+        ? item.number
+        : (useHintMeta
+            ? (hint.creator.trim().isNotEmpty &&
+                    hint.creator.trim() != headline &&
+                    hint.creator.trim() != stageCreator
+                ? hint.creator.trim()
+                : (hint.group.trim().isNotEmpty &&
+                        hint.group.trim() != headline &&
+                        hint.group.trim() != stageCreator
+                    ? hint.group.trim()
+                    : ''))
+            : '');
+    final metaLine = useHintMeta
+        ? [
+            if (hint.group.trim().isNotEmpty &&
+                hint.group.trim() != headline &&
+                hint.group.trim() != stageCreator &&
+                hint.group.trim() != badgeText)
+              hint.group.trim(),
+            if (hintCopy!.detail.isNotEmpty &&
+                hintCopy.detail != headline &&
+                hintCopy.detail != badgeText)
+              hintCopy.detail,
+          ].join(' · ')
+        : _heroMetaLine(item);
     final titleFontSize = isWide ? (containerW >= 900 ? 18.0 : 16.0) : 15.5;
     final titleLineHeight = isWide
         ? (containerW >= 900 ? 24.0 / 18.0 : 21.0 / 16.0)
@@ -1439,7 +1700,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          item.title.isNotEmpty ? item.title : item.number,
+          headline,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
@@ -1449,14 +1710,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             color: AveraTokens.textPrimary,
           ),
         ),
-        if (item.number.isNotEmpty || item.marks.isNotEmpty) ...[
+        if (badgeText.isNotEmpty || item.marks.isNotEmpty) ...[
           const SizedBox(height: 5),
           Wrap(
             spacing: isWide ? 6 : 5,
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (item.number.isNotEmpty)
+              if (badgeText.isNotEmpty)
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -1465,7 +1726,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(
-                    item.number,
+                    badgeText,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -1545,6 +1806,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     final metaText = _buildHeroMetaTextBlock(
       item: item,
+      showLive: showLive,
       glow: glow,
       isWide: isWide,
       containerW: containerW,
@@ -2159,9 +2421,48 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 itemBuilder: (_, idx) {
                   final item = _dailyFilms[idx];
                   const cardW = 264.0;
-                  final imgUrl = app.api.resolveUrl(
-                    item.bestBanner.isNotEmpty ? item.bestBanner : item.bestPoster,
-                  );
+                  final hint = item.coverHint;
+                  final rawImg = hint != null
+                      ? (item.fanart.trim().isNotEmpty
+                          ? item.fanart.trim()
+                          : item.poster.trim())
+                      : (item.bestBanner.isNotEmpty
+                          ? item.bestBanner
+                          : item.bestPoster);
+                  final imgUrl =
+                      rawImg.isNotEmpty ? app.api.resolveUrl(rawImg) : '';
+                  final useHintCard = hint != null && imgUrl.isEmpty;
+                  final hasNumber = item.number.trim().isNotEmpty;
+                  final hintCopy =
+                      !useHintCard && !hasNumber && hint != null
+                          ? _coverHintCopy(hint)
+                          : null;
+                  final fallbackTitle = item.displayTitle.trim().isNotEmpty
+                      ? item.displayTitle.trim()
+                      : item.title.trim();
+                  final topLine = hasNumber
+                      ? item.number
+                      : (hintCopy != null
+                          ? (hintCopy.headline.isNotEmpty
+                              ? hintCopy.headline
+                              : fallbackTitle)
+                          : (fallbackTitle.isNotEmpty
+                              ? fallbackTitle
+                              : item.canonicalKey));
+                  final rawSubLine = hasNumber
+                      ? (item.title.isNotEmpty ? item.title : item.number)
+                      : (hintCopy != null
+                          ? [
+                              if (hintCopy.eyebrow.isNotEmpty) hintCopy.eyebrow,
+                              if (hintCopy.detail.isNotEmpty) hintCopy.detail,
+                            ].join(' · ')
+                          : (fallbackTitle.isNotEmpty
+                              ? (item.actors.isNotEmpty
+                                  ? item.actors.join(' / ')
+                                  : item.studio.trim())
+                              : ''));
+                  final subLine =
+                      hasNumber || rawSubLine != topLine ? rawSubLine : '';
                   return ExperienceFocusItem(
                     itemId: item.id,
                     priority: 1,
@@ -2183,74 +2484,122 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               border: Border.all(color: AveraTokens.stroke, width: 0.75),
                             ),
                             clipBehavior: Clip.antiAlias,
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                AveraCachedImage(url: imgUrl, fit: BoxFit.cover),
-                                Container(
-                                  decoration: const BoxDecoration(
-                                    gradient: LinearGradient(
-                                      begin: Alignment.topCenter,
-                                      end: Alignment.bottomCenter,
-                                      colors: [Colors.transparent, Color(0xCC000000)],
-                                      stops: [0.35, 1.0],
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 10,
-                                  right: 10,
-                                  bottom: 10,
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
+                            child: useHintCard
+                                ? _buildCoverHintSurface(
+                                    hint,
+                                    pal,
+                                    number: item.number,
+                                    topTrailing:
+                                        (item.marks.isNotEmpty || item.score > 0)
+                                            ? Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  if (item.marks.isNotEmpty)
+                                                    MarkBadges(
+                                                      marks: item.marks,
+                                                      max: 2,
+                                                      badgeSize: 8,
+                                                      onDark: true,
+                                                    ),
+                                                  if (item.score > 0) ...[
+                                                    if (item.marks.isNotEmpty)
+                                                      const SizedBox(width: 6),
+                                                    Text(
+                                                      scoreText(item.score),
+                                                      style: const TextStyle(
+                                                        fontSize: 10,
+                                                        color: AveraTokens.gold,
+                                                        fontFeatures: [
+                                                          FontFeature.tabularFigures(),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              )
+                                            : null,
+                                  )
+                                : Stack(
+                                    fit: StackFit.expand,
                                     children: [
-                                      Row(
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              item.number.isNotEmpty ? item.number : item.canonicalKey,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w500,
-                                                color: Colors.white,
-                                              ),
-                                            ),
-                                          ),
-                                          if (item.marks.isNotEmpty) ...[
-                                            const SizedBox(width: 6),
-                                            MarkBadges(marks: item.marks, max: 2, badgeSize: 8, onDark: true),
-                                          ],
-                                          if (item.score > 0) ...[
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              scoreText(item.score),
-                                              style: const TextStyle(
-                                                fontSize: 10,
-                                                color: AveraTokens.gold,
-                                                fontFeatures: [FontFeature.tabularFigures()],
-                                              ),
-                                            ),
-                                          ],
-                                        ],
+                                      AveraCachedImage(
+                                        url: imgUrl,
+                                        fit: BoxFit.cover,
+                                        errorWidget: hint != null
+                                            ? DecoratedBox(
+                                                decoration: coverHintDecoration(
+                                                  hint,
+                                                  pal,
+                                                ),
+                                              )
+                                            : null,
                                       ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        item.title.isNotEmpty ? item.title : item.number,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 11,
-                                          color: Color(0xE6FFFFFF),
+                                      Container(
+                                        decoration: const BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: [Colors.transparent, Color(0xCC000000)],
+                                            stops: [0.35, 1.0],
+                                          ),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        left: 10,
+                                        right: 10,
+                                        bottom: 10,
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    topLine,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w500,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (item.marks.isNotEmpty) ...[
+                                                  const SizedBox(width: 6),
+                                                  MarkBadges(marks: item.marks, max: 2, badgeSize: 8, onDark: true),
+                                                ],
+                                                if (item.score > 0) ...[
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    scoreText(item.score),
+                                                    style: const TextStyle(
+                                                      fontSize: 10,
+                                                      color: AveraTokens.gold,
+                                                      fontFeatures: [FontFeature.tabularFigures()],
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            if (subLine.isNotEmpty) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                subLine,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 11,
+                                                  color: Color(0xE6FFFFFF),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
                                         ),
                                       ),
                                     ],
                                   ),
-                                ),
-                              ],
-                            ),
                           ),
                           if (item.tags.isNotEmpty) ...[
                             const SizedBox(height: 5),

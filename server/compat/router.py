@@ -616,9 +616,14 @@ def build_compat_router() -> APIRouter:
 
         from server.ingest.inventory import source_condition
         predicate, scoped = source_condition(allowed_libs)
-        on_home = [*hero_pool, *cards, *daily_cards, *banners]
+        on_home = [*hero_pool, *cards, *daily_cards, *cw_items]
         for row in [*category_rows, *lib_rows]:
             on_home.extend(row.get("items", []))
+        from server.domains.library_art import style_domestic_cards
+        style_domestic_cards(ctx.db, ctx.query_builder, on_home, user_id=principal.user_id,
+                             allowed_library_keys=allowed_libs)
+        # Banners are also served independently. Their presentation is applied there.
+        on_home.extend(banners)
         with ctx.db.catalog_db() as conn:
             inventory = {int(s[0]): (s[1], bool(s[2])) for s in conn.execute(
                 "SELECT cs.item_id,count(*),max(cs.is_online) FROM catalog_sources cs "

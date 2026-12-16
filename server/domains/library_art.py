@@ -130,6 +130,61 @@ def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> d
     }
 
 
+def style_domestic_cards(db, qb, items, *, user_id, allowed_library_keys):
+    """Unify sparse home and recommendation cards after library filtering.
+
+    All rows are already in the response. Get the lock state, size and mount
+    flag in batches. Never probe a mount or edit a catalog record here.
+    """
+    from server.ingest.inventory import source_condition
+    from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+
+    cards = [it for it in items if it.get("content_type") in _DOMESTIC]
+    if not cards:
+        return
+    ids = list({it["id"] for it in cards})
+    keys = list({it["canonical_key"] for it in cards})
+    cloud, roots = get_cloud_mount_scope(db)
+    condition, args = source_condition(allowed_library_keys)
+    frozen, sizes, all_cloud = {}, {}, {}
+    with db.catalog_db() as c:
+        for row in c.execute(
+            "SELECT ci.id,ci.locked_fields_json,cs.library_key,cs.file_path,cs.file_size "
+            "FROM catalog_items ci LEFT JOIN catalog_sources cs ON cs.item_id=ci.id AND " + condition +
+            " WHERE ci.id IN (SELECT value FROM json_each(?))", (*args, json.dumps(ids)),
+        ):
+            iid, locks, library, path, size = row
+            frozen[iid] = locked_title(locks)
+            mounted = library in cloud or is_path_on_cloud_mount(path or "", roots)
+            all_cloud[iid] = all_cloud.get(iid, True) and mounted
+            sizes[iid] = int(size or 0) if iid not in sizes else 0
+    overrides = qb.load_overrides_map(keys, user_id=user_id)
+    art = reader_art(db, user_id, keys)
+    missing = {it["id"] for it in cards if not it.get("poster") and not it.get("fanart")
+               and it["canonical_key"] not in art}
+    stills = cached_stills(db, list(missing)) if missing else {}
+    for item in cards:
+        iid, ck = item["id"], item["canonical_key"]
+        fields = (overrides.get(ck) or {}).get("fields") or {}
+        if fields:
+            qb.apply_overrides_to_card(item, {"fields": fields})
+        if item["content_type"] == "cn_selfie":
+            if not frozen.get(iid, True) and not fields.get("title"):
+                clean = presentation_title(item.get("title") or "", item.get("actors") or [])
+                item["title"] = clean or item.get("title", "")
+            if (not fields.get("number") and item.get("number") == ck
+                    and re.match(r"(?i)^(?:nonstd|file|local|path|sha\d*)[:_-]", ck)):
+                item["number"] = ""
+        selected = art.get(ck)
+        if selected and (selected[2] or not (item.get("poster") or item.get("fanart"))):
+            item["poster"] = qb._pub_url(selected[0])
+            item["fanart"] = qb._pub_url(selected[1])
+        elif iid in stills and not (item.get("poster") or item.get("fanart")):
+            item["poster"] = item["fanart"] = qb._pub_url(stills[iid])
+        if hint := cover_hint(item, cloud=all_cloud.get(iid, False), size=sizes.get(iid, 0)):
+            item["cover_hint"] = hint
+
+
 def creator_facts(items: list[dict], total: int, name: str = "") -> str:
     """Describe the visible works, never the person. No claims about their real life."""
     if not items or total <= 0:

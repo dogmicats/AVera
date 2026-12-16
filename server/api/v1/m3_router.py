@@ -1709,31 +1709,31 @@ def build_m3_router() -> APIRouter:
     def mcp_settings_get(
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
-    ) -> dict[str, Any]:
-        from server.mcp.server import is_mcp_plugin_write_enabled
-
-        return {
-            "ok": True,
-            "allow_plugin_write": is_mcp_plugin_write_enabled(ctx),
-            "env_locked": bool(ctx.settings.mcp_allow_plugin_write),
-        }
+    ):
+        from fastapi.responses import JSONResponse
+        from server.mcp.server import plugin_write_settings
+        if not _admin.session_id or _admin.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请本人登录后核对。")
+        return JSONResponse(plugin_write_settings(ctx), headers={"Cache-Control": "private, no-store"})
 
     @router.put("/mcp/settings")
-    async def mcp_settings_put(
-        request: Request,
+    def mcp_settings_put(
+        body: dict[str, Any],
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
-    ) -> dict[str, Any]:
+    ):
+        from fastapi.responses import JSONResponse
         from server.mcp.server import set_mcp_plugin_write_enabled
-
-        body = await request.json()
-        allow = bool((body or {}).get("allow_plugin_write", False))
-        effective = set_mcp_plugin_write_enabled(ctx, allow)
-        return {
-            "ok": True,
-            "allow_plugin_write": effective,
-            "env_locked": bool(ctx.settings.mcp_allow_plugin_write),
-        }
+        if not _admin.session_id or _admin.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请本人登录后核对。")
+        if (type(body.get("allow_plugin_write")) is not bool or set(body) - {"allow_plugin_write", "previous"}
+                or "previous" in body and not isinstance(body["previous"], str)):
+            raise HTTPException(400, "请明确选择是否允许可信插件开发。")
+        try:
+            current = set_mcp_plugin_write_enabled(ctx, body["allow_plugin_write"], previous=body.get("previous"))
+        except ValueError:
+            raise HTTPException(409, "开发权限已变化，请重新核对。") from None
+        return JSONResponse(current, headers={"Cache-Control": "private, no-store"})
 
     @router.put("/plugins/{plugin_id}")
     def plugins_update(

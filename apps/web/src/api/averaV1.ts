@@ -1715,16 +1715,18 @@ export async function fetchMcpInfo(): Promise<Record<string, unknown>> {
   return transport.request('/mcp/info');
 }
 
-export async function fetchMcpSettings(): Promise<{ ok: boolean; allow_plugin_write: boolean; env_locked: boolean }> {
+interface McpSettings { ok: boolean; allow_plugin_write: boolean; env_locked: boolean; revision?: string }
+
+export async function fetchMcpSettings(): Promise<McpSettings> {
   return transport.request('/api/v1/mcp/settings');
 }
 
 export async function updateMcpSettings(
-  allow_plugin_write: boolean,
-): Promise<{ ok: boolean; allow_plugin_write: boolean; env_locked: boolean }> {
+  allow_plugin_write: boolean, previous?: string,
+): Promise<McpSettings> {
   return transport.request('/api/v1/mcp/settings', {
     method: 'PUT',
-    body: JSON.stringify({ allow_plugin_write }),
+    body: JSON.stringify({ allow_plugin_write, previous }),
   });
 }
 

@@ -1,0 +1,135 @@
+"""Session-only download controls, never an arbitrary provider RPC relay."""
+from __future__ import annotations
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
+
+from server.api.v1.router import get_ctx, require_user
+from server.auth import AuthPrincipal
+from server.downloads.providers import Unavailable
+from server.rbac import assert_can_download
+
+
+class PrivateRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def wrapped(request: Request):
+            try:
+                response = await handle(request)
+            except RequestValidationError:
+                # Never echo a rejected input (link, folder, QR nonce) in a 422 response.
+                response = JSONResponse({"detail": "请重新选择有效的条目。"}, status_code=422)
+            except PermissionError:
+                response = JSONResponse({"detail": "请用自己的账号查看下载权限。"}, status_code=403)
+            except HTTPException as exc:
+                response = JSONResponse({"detail": "请登录自己的账号并确认下载权限。"}, status_code=exc.status_code)
+            except ValueError:
+                response = JSONResponse({"detail": "选择或状态已变化，请刷新后核对原记录。"}, status_code=409)
+            except Unavailable:
+                response = JSONResponse({"detail": "原服务暂时无法确认，请检查启用状态和账号。"}, status_code=503)
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+
+        return wrapped
+
+
+def _session(user: AuthPrincipal = Depends(require_user)):
+    if not user.session_id or user.auth_mode not in ("cookie", "bearer"):
+        raise PermissionError
+    return user
+
+
+def _writer(user: AuthPrincipal = Depends(_session)):
+    assert_can_download(user)
+    return user
+
+
+class _Payload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TaskAction(_Payload):
+    action: Literal["pause", "resume", "cancel", "prioritize", "normalize", "check"]
+    revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class LoginPoll(_Payload):
+    login_id: str = Field(min_length=1, max_length=64)
+
+
+class Parent(_Payload):
+    parent_id: str = Field(min_length=1, max_length=120)
+
+
+class Folder(_Payload):
+    key: str = Field(min_length=1, max_length=120)
+    folder_id: str = Field(min_length=1, max_length=120)
+
+
+class RoutePreference(_Payload):
+    protocol: Literal["magnet", "ed2k"]
+    provider: str = Field(max_length=49)
+    previous: str = Field(max_length=49)
+
+
+class PoolPick(_Payload):
+    item_id: int = Field(ge=1, le=2**53 - 1)
+    selected_uri: str = Field(min_length=1, max_length=8192)
+    provider: str = Field(min_length=1, max_length=49)
+    use_route: bool = False
+
+
+def build_downloads_router():
+    router = APIRouter(prefix="/api/v1/downloads", tags=["downloads"], route_class=PrivateRoute)
+
+    @router.get("")
+    def list_downloads(tab: Literal["active", "review", "completed", "all"] = "active",
+                       offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
+                       me=Depends(_session), ctx=Depends(get_ctx)):
+        return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset)
+
+    @router.get("/choices")
+    def download_choices(me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.choices(me.user_id)
+
+    @router.post("/routes")
+    def update_download_route(data: RoutePreference, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.route(me.user_id, data.protocol, data.provider, data.previous)
+
+    @router.post("/selections")
+    def select_download(data: PoolPick, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.from_pool(me.user_id, data.item_id, data.selected_uri, data.provider, use_route=data.use_route)
+
+    @router.post("/tasks/{task_id}")
+    def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.change(me.user_id, task_id, data.action, data.revision)
+
+    @router.post("/providers/{provider}/login")
+    def provider_login(provider: str, data: _Payload, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.access.login(me.user_id, provider, me.session_id)
+
+    @router.post("/providers/{provider}/login/poll")
+    def provider_poll(provider: str, data: LoginPoll, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.access.login(me.user_id, provider, me.session_id, data.login_id)
+
+    @router.post("/providers/{provider}/status")
+    def provider_status(provider: str, data: _Payload, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.access.status(me.user_id, provider)
+
+    @router.post("/providers/{provider}/folders")
+    def provider_folders(provider: str, data: Parent, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.access.folders(me.user_id, provider, me.session_id, data.parent_id)
+
+    @router.post("/providers/{provider}/destination")
+    def provider_destination(provider: str, data: Folder, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.access.bind_folder(me.user_id, provider, me.session_id, data.key, data.folder_id)
+
+    return router

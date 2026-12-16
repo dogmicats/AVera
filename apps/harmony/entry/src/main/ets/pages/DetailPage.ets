@@ -19,8 +19,9 @@ import {
 } from '../common/Types';
 import { clock, runtimeText, scoreText, sizeText, dateText } from '../common/Util';
 import {
-  fileSourceTitle, formatSourcePlayLabel, isFilePart, isStreamPart, matchStreamFile,
-  safeDetail, safeItems, safeStreams, streamSourceTitle, legacyPartOrder, summarizeStreams, summarizeParts
+  fileSourceTitle, formatSourcePlayLabel, isFilePart, isStreamPart, itemDisplayTitle, matchStreamFile,
+  metadataOriginBadge, metadataOriginSummary, safeDetail, safeItems, safeStreams, streamSourceTitle,
+  legacyPartOrder, summarizeStreams, summarizeParts
 } from '../common/Safe';
 import {
   DetailPlayPlan, EditionPosition, fileBaseName, fileKeyOfId, fileNameOfKey, findMediaFile,
@@ -86,6 +87,24 @@ interface BookmarkVersionOption {
   duration: number;
   definition: string;
   library: string;
+}
+
+interface RemoveMetadataBody {
+  revision: string;
+  confirm: boolean;
+}
+
+interface RemoveMetadataResp {
+  ok?: boolean;
+  undo_key?: string;
+}
+
+interface UndoRemoveMetadataBody {
+  undo_key: string;
+}
+
+interface UndoRemoveMetadataResp {
+  ok?: boolean;
 }
 
 @Entry
@@ -230,6 +249,27 @@ export struct DetailPage {
   @State localCopySourceId: number = 0;
   @State localCopyPageVisible: boolean = true;
   private localCopySession: AccountSession = Store.I.captureSession();
+  /** 仅保留本次活跃详情请求返回的服务端令牌，切账号/切影片/离页即失效，不落盘不进日志。 */
+  @State liveRemovalRevision: string = '';
+  private liveRemovalMid: number = 0;
+  private liveRemovalSession: AccountSession = Store.I.captureSession();
+  private hadRemovalBeforeHide: boolean = false;
+  private removeOpSeq: number = 0;
+  @State showRemoveConfirm: boolean = false;
+  @State removeBusy: boolean = false;
+  @State metaRemoved: boolean = false;
+  @State removedTitle: string = '';
+  @State removedNumber: string = '';
+  @State removedOrigin: string = '';
+  @State undoAvailable: boolean = false;
+  @State undoRemainSec: number = 0;
+  @State undoBusy: boolean = false;
+  private undoUsed: boolean = false;
+  private undoKey: string = '';
+  private undoMid: number = 0;
+  private undoDeadlineAt: number = 0;
+  private undoTimer: number = -1;
+  private undoSession: AccountSession = Store.I.captureSession();
   private detailActive: boolean = false;
   private bookmarkSeq: number = 0;
   private streamsLoadFailed: boolean = false;
@@ -469,6 +509,12 @@ export struct DetailPage {
       this.showLocalCopySheet = false;
       this.localCopySourceId = 0;
     }
+    if (!admin || !Store.I.isSessionCurrent(this.liveRemovalSession)) {
+      this.invalidateRemovalToken(true);
+    }
+    if (!admin || !Store.I.isSessionCurrent(this.undoSession)) {
+      this.clearUndoWindow();
+    }
     this.localCopyAdminNow = admin;
   }
 
@@ -496,6 +542,10 @@ export struct DetailPage {
     this.localCopyPageVisible = false;
     this.showLocalCopySheet = false;
     this.localCopySourceId = 0;
+    this.hadRemovalBeforeHide = false;
+    this.invalidateRemovalToken(true);
+    this.clearUndoWindow();
+    this.undoBusy = false;
     this.cancelBookmarkFlow();
     this.clearDetailFocus();
     this.focusKey = '';
@@ -715,13 +765,19 @@ export struct DetailPage {
    * 详情页这类 @State 对象统一走「整对象替换」最稳（见 FacetPage.setFav）。
    */
   private cloneDetail(files: MediaFile[], likes: string[]): ItemDetail {
+    const sameFiles: boolean = files === this.detail.files;
     const d: ItemDetail = {
+      lookup_code: this.detail.lookup_code,
+      source_count: this.detail.source_count,
+      parts_resolved: this.detail.parts_resolved,
       id: this.detail.id, number: this.detail.number, title: this.detail.title,
       plot: this.detail.plot, actors: this.detail.actors, tags: this.detail.tags,
       studio: this.detail.studio, series: this.detail.series,
       release: this.detail.release, runtime: this.detail.runtime,
       content_type: this.detail.content_type, score: this.detail.score,
       poster: this.detail.poster, fanart: this.detail.fanart,
+      live_cover_wide: this.detail.live_cover_wide,
+      cover_hint: this.detail.cover_hint,
       favorite: this.detail.favorite, position: this.detail.position,
       duration: this.detail.duration, finished: this.detail.finished,
       resume_status: this.detail.resume_status,
@@ -730,14 +786,31 @@ export struct DetailPage {
       resume_versions: this.detail.resume_versions,
       files: files, marks: this.detail.marks, stills: this.allStills(),
       still_ratios: this.mergedRatios(), still_likes: likes,
+      watch_later: this.detail.watch_later,
       comments: this.detail.comments,
       ingest: this.detail.ingest, ok: this.detail.ok,
-      palette: this.detail.palette
+      my_rating: this.detail.my_rating,
+      collection_ids: this.detail.collection_ids,
+      frame_cover: this.detail.frame_cover,
+      my_stills: this.detail.my_stills,
+      poster_is_custom: this.detail.poster_is_custom,
+      overridden: this.detail.overridden,
+      palette: this.detail.palette,
+      has_chapters: this.detail.has_chapters,
+      chapter_count: this.detail.chapter_count,
+      has_story: this.detail.has_story,
+      story_styles: this.detail.story_styles,
+      plot_summary: this.detail.plot_summary,
+      plot_tags: this.detail.plot_tags,
+      metadata_origin: this.detail.metadata_origin,
+      display_title: this.detail.display_title,
+      removal_revision: sameFiles ? this.detail.removal_revision : undefined
     };
     return d;
   }
 
   private withFiles(files: MediaFile[]): ItemDetail {
+    this.invalidateRemovalToken(false);
     return this.cloneDetail(files, this.likesOf());
   }
 
@@ -1427,6 +1500,10 @@ export struct DetailPage {
   onPageHide(): void {
     this.detailActive = false;
     this.localCopyPageVisible = false;
+    this.hadRemovalBeforeHide = !this.metaRemoved && this.liveRemovalRevision.length > 0;
+    this.invalidateRemovalToken(true);
+    this.clearUndoWindow();
+    this.undoBusy = false;
     this.cancelBookmarkFlow();
     this.clearDetailFocus();
   }
@@ -1471,12 +1548,16 @@ export struct DetailPage {
         this.toast = '';
       }, 2200);
     }
+    const refreshRemovalGate: boolean = this.hadRemovalBeforeHide;
+    this.hadRemovalBeforeHide = false;
     if (this.playedHere) {
       // 刚从播放页回来：进度/看完状态都变了，重拉一次详情（有页面缓存，秒出）。
       // 不重拉的话「继续播放 12:34」还停在进场前的那个时间。
       this.playedHere = false;
       this.load(true);
-    } else if (!this.embedded && this.metaId > 0) {
+    } else if (refreshRemovalGate && !this.metaRemoved && !this.embedded && this.metaId > 0) {
+      this.load(true);
+    } else if (!this.embedded && this.metaId > 0 && !this.metaRemoved) {
       this.loadExperienceCapabilities(false);
     }
   }
@@ -1487,6 +1568,12 @@ export struct DetailPage {
    * 下面露出来的就是详情，正好符合「退出全屏就该看到详情」。
    */
   onBackPress(): boolean {
+    if (this.showRemoveConfirm) {
+      if (!this.removeBusy) {
+        this.showRemoveConfirm = false;
+      }
+      return true;
+    }
     if (this.showLocalCopySheet) {
       this.showLocalCopySheet = false;
       this.localCopySourceId = 0;
@@ -1684,7 +1771,12 @@ export struct DetailPage {
   }
 
   private async load(skipCache: boolean = false): Promise<void> {
-    const thisRead: number = ++this.detailReadId;    // 今日推荐理由：按 id 从当天快照里取，所以从收藏 / 搜索 / 演员页进来也能看到。
+    const thisRead: number = ++this.detailReadId;
+    this.invalidateRemovalToken(false);
+    if (this.metaId !== this.undoMid) {
+      this.clearUndoWindow();
+    }
+    // 今日推荐理由：按 id 从当天快照里取，所以从收藏 / 搜索 / 演员页进来也能看到。
     // 跨天、开关关掉、没上推荐位都会得到 undefined，整张卡不渲染。
     this.todayReason = Reason.forId(this.metaId);
     this.loadExperienceCapabilities(skipCache);
@@ -1698,7 +1790,7 @@ export struct DetailPage {
     // ① 从剧照盲盒进来时已预取，先渲染出来，避免闪一次加载圈
     const cached: ItemDetail | undefined = skipCache ? undefined : Store.I.takeDetail(this.metaId);
     if (cached !== undefined) {
-      this.applyDetail(cached);
+      this.applyDetail(cached, false);
       this.loading = false;
     } else {
       // ② 页面级缓存（用户第 9 条）：这一页刚才看过就先把上次的数据铺上去，
@@ -1706,7 +1798,7 @@ export struct DetailPage {
       const stale: string | undefined = skipCache ? undefined : cachedBody(url);
       if (stale !== undefined) {
         try {
-          this.applyDetail(safeDetail(JSON.parse(stale) as ItemDetail));
+          this.applyDetail(safeDetail(JSON.parse(stale) as ItemDetail), false);
           this.loading = false;
           this.heroLoaded = true;
           this.tryReveal();
@@ -1725,7 +1817,7 @@ export struct DetailPage {
       if (thisRead !== this.detailReadId) { return; }
       const received: ItemDetail = safeDetail(JSON.parse(text) as ItemDetail);
       if (received.id !== reqMid) { throw new Error('Unexpected detail response'); }
-      this.applyDetail(received);
+      this.applyDetail(received, true, reqSess);
       this.awaitingSourceCheck = false;
       cachePut(url, text, 1800000);
       if (this.pendingAuto && this.pKey.length === 0) {
@@ -1958,8 +2050,23 @@ export struct DetailPage {
   }
 
   /** 把一次详情响应铺到界面上（首屏缓存与网络结果走同一条路，避免两处不一致）。 */
-  private applyDetail(detail: ItemDetail): void {
+  private applyDetail(detail: ItemDetail, fromLive: boolean = false, reqSess?: AccountSession): void {
     this.detail = detail;
+    if (fromLive && reqSess !== undefined && Store.I.isSessionCurrent(reqSess) &&
+      detail.id > 0 && Number.isInteger(detail.id) && detail.id === this.metaId &&
+      detail.source_count === 0 && detail.files.length === 0 &&
+      Store.I.me !== undefined && Store.I.isAdmin()) {
+      const rev: string = detail.removal_revision !== undefined ? detail.removal_revision.trim() : '';
+      if (rev.length > 0) {
+        this.liveRemovalRevision = rev;
+        this.liveRemovalMid = detail.id;
+        this.liveRemovalSession = reqSess;
+      } else {
+        this.invalidateRemovalToken(false);
+      }
+    } else {
+      this.invalidateRemovalToken(false);
+    }
     this.fav = detail.favorite;
     this.okMarked = detail.ok === true;
     this.myRating = detail.my_rating === undefined ? 0 : detail.my_rating;
@@ -2039,7 +2146,7 @@ export struct DetailPage {
     const params: StillParams = {
       urls: this.allStills(),
       index: index,
-      title: this.detail.number.length > 0 ? this.detail.number : this.detail.title
+      title: this.detail.number.length > 0 ? this.detail.number : this.detailDisplayTitle()
     };
     router.pushUrl({ url: 'pages/ImageViewerPage', params: params });
   }
@@ -2472,6 +2579,282 @@ export struct DetailPage {
     return this.detail.id > 0 && this.detail.source_count === 0 && this.detail.files.length === 0;
   }
 
+  private detailDisplayTitle(): string {
+    return itemDisplayTitle(this.detail.display_title, this.detail.title, this.detail.number);
+  }
+
+  private originBadge(): string {
+    return metadataOriginBadge(this.detail.metadata_origin);
+  }
+
+  private originSummary(): string {
+    return metadataOriginSummary(this.detail.metadata_origin);
+  }
+
+  private originConfirmText(): string {
+    const summary: string = this.originSummary();
+    return summary.length > 0 ? summary : '未标注具体来源（当前仅有片库资料）';
+  }
+
+  private invalidateRemovalToken(cancelPending: boolean = false): void {
+    this.liveRemovalRevision = '';
+    this.liveRemovalMid = 0;
+    this.showRemoveConfirm = false;
+    if (cancelPending) {
+      this.removeOpSeq++;
+      this.removeBusy = false;
+    }
+  }
+
+  private clearUndoWindow(): void {
+    if (this.undoTimer >= 0) {
+      clearInterval(this.undoTimer);
+      this.undoTimer = -1;
+    }
+    this.undoKey = '';
+    this.undoMid = 0;
+    this.undoDeadlineAt = 0;
+    this.undoRemainSec = 0;
+    this.undoAvailable = false;
+  }
+
+  private startUndoWindow(key: string, mid: number, sess: AccountSession): void {
+    this.clearUndoWindow();
+    if (key.length === 0 || mid <= 0 || !Store.I.isSessionCurrent(sess)) {
+      return;
+    }
+    this.undoKey = key;
+    this.undoMid = mid;
+    this.undoSession = sess;
+    this.undoUsed = false;
+    this.undoDeadlineAt = Date.now() + 15000;
+    this.undoRemainSec = 15;
+    this.undoAvailable = true;
+    this.undoTimer = setInterval(() => {
+      const leftMs: number = this.undoDeadlineAt - Date.now();
+      if (!this.detailActive || !this.metaRemoved || this.metaId !== this.undoMid ||
+        !Store.I.isSessionCurrent(this.undoSession) || Store.I.me === undefined ||
+        !Store.I.isAdmin() || leftMs <= 0) {
+        this.clearUndoWindow();
+        return;
+      }
+      const sec: number = Math.ceil(leftMs / 1000);
+      if (sec !== this.undoRemainSec) {
+        this.undoRemainSec = sec;
+      }
+    }, 250);
+  }
+
+  private canRemoveMetadata(): boolean {
+    return !this.embedded &&
+      !this.playerOn &&
+      this.detailActive &&
+      !this.loading &&
+      !this.metaRemoved &&
+      !this.awaitingSourceCheck &&
+      !this.needsSourceCheck() &&
+      this.metaId > 0 &&
+      Number.isInteger(this.metaId) &&
+      this.detail.id === this.metaId &&
+      this.detail.source_count === 0 &&
+      this.detail.files.length === 0 &&
+      this.streams.length === 0 &&
+      !this.offlineOnly() &&
+      this.localCopyAdminNow &&
+      Store.I.me !== undefined &&
+      Store.I.isAdmin() &&
+      Store.I.token.length > 0 &&
+      this.liveRemovalRevision.length > 0 &&
+      this.liveRemovalMid === this.metaId &&
+      Store.I.isSessionCurrent(this.liveRemovalSession);
+  }
+
+  private detailMoreMenu(): MenuElement[] {
+    const items: MenuElement[] = [];
+    if (this.canRemoveMetadata()) {
+      items.push({
+        value: '删除这条资料',
+        action: () => {
+          this.openRemoveConfirm();
+        }
+      });
+    }
+    return items;
+  }
+
+  private openRemoveConfirm(): void {
+    this.syncLocalCopyIdentity();
+    if (!this.canRemoveMetadata() || this.removeBusy || this.undoBusy) {
+      return;
+    }
+    this.showRemoveConfirm = true;
+  }
+
+  private async confirmRemoveMetadata(): Promise<void> {
+    this.syncLocalCopyIdentity();
+    if (this.removeBusy || this.undoBusy || this.metaRemoved) {
+      return;
+    }
+    if (!this.canRemoveMetadata()) {
+      this.showRemoveConfirm = false;
+      this.flashBookmark('当前状态已变化，未执行删除');
+      return;
+    }
+    const reqMid: number = this.metaId;
+    const reqRev: string = this.liveRemovalRevision;
+    const reqSess: AccountSession = this.liveRemovalSession;
+    const reqSeq: number = ++this.removeOpSeq;
+    const snapTitle: string = this.detailDisplayTitle();
+    const snapNumber: string = this.detail.number;
+    const snapOrigin: string = this.originConfirmText();
+    this.removeBusy = true;
+    try {
+      const payload: RemoveMetadataBody = {
+        revision: reqRev,
+        confirm: true
+      };
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/v1/catalog/${reqMid}/remove-metadata`,
+        Store.I.token,
+        JSON.stringify(payload)
+      );
+      if (!this.detailActive || reqSeq !== this.removeOpSeq || this.metaId !== reqMid ||
+        !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
+      let parsed: RemoveMetadataResp | undefined = undefined;
+      try {
+        parsed = JSON.parse(raw) as RemoveMetadataResp;
+      } catch (_) {
+        parsed = undefined;
+      }
+      if (parsed === undefined || parsed === null || parsed.ok !== true) {
+        this.removeBusy = false;
+        this.showRemoveConfirm = false;
+        this.flashBookmark('删除未完成，当前内容已保留');
+        return;
+      }
+      const undoKey: string = typeof parsed.undo_key === 'string' ? parsed.undo_key.trim() : '';
+      this.removeBusy = false;
+      this.invalidateRemovalToken(false);
+      this.removedTitle = snapTitle;
+      this.removedNumber = snapNumber;
+      this.removedOrigin = snapOrigin;
+      this.metaRemoved = true;
+      dropPageCache();
+      Store.I.itemRemoved = true;
+      Tonight.detailChanged(reqMid);
+      Haptics.tap();
+      if (undoKey.length > 0) {
+        this.startUndoWindow(undoKey, reqMid, reqSess);
+      } else {
+        this.clearUndoWindow();
+      }
+    } catch (err) {
+      if (!this.detailActive || reqSeq !== this.removeOpSeq || this.metaId !== reqMid ||
+        !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
+      const e = err as BusinessError;
+      const code: number = Number(e.code) || 0;
+      this.removeBusy = false;
+      this.showRemoveConfirm = false;
+      if (code === 401 || code === 403) {
+        this.invalidateRemovalToken(false);
+        this.flashBookmark('权限已变化，无法删除这条资料');
+      } else if (code === 409 || code === 412) {
+        this.invalidateRemovalToken(false);
+        this.flashBookmark('资料状态已更新，当前内容已保留');
+      } else if (code === 404) {
+        this.invalidateRemovalToken(false);
+        this.flashBookmark('未找到可删除的资料或服务端暂不支持');
+      } else {
+        this.flashBookmark('删除失败，当前内容已保留，请稍后再试');
+      }
+    }
+  }
+
+  private async undoRemoveMetadata(): Promise<void> {
+    this.syncLocalCopyIdentity();
+    if (this.undoBusy || this.removeBusy || !this.metaRemoved || !this.undoAvailable || this.undoUsed) {
+      return;
+    }
+    if (Date.now() >= this.undoDeadlineAt) {
+      this.clearUndoWindow();
+      this.flashBookmark('已超过 15 秒撤销时限');
+      return;
+    }
+    if (!this.detailActive || this.metaId <= 0 || this.metaId !== this.undoMid ||
+      !Store.I.isSessionCurrent(this.undoSession) || Store.I.me === undefined ||
+      !Store.I.isAdmin() || Store.I.token.length === 0) {
+      this.clearUndoWindow();
+      this.flashBookmark('当前账号或页面状态已变化，无法撤销');
+      return;
+    }
+    const key: string = this.undoKey;
+    if (key.length === 0) {
+      this.clearUndoWindow();
+      return;
+    }
+    const reqMid: number = this.undoMid;
+    const reqSess: AccountSession = this.undoSession;
+    const reqSeq: number = ++this.removeOpSeq;
+    this.undoUsed = true;
+    this.undoBusy = true;
+    this.clearUndoWindow();
+    try {
+      const payload: UndoRemoveMetadataBody = {
+        undo_key: key
+      };
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/v1/catalog/${reqMid}/remove-metadata/undo`,
+        Store.I.token,
+        JSON.stringify(payload)
+      );
+      if (!this.detailActive || reqSeq !== this.removeOpSeq || this.metaId !== reqMid ||
+        !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
+      let parsed: UndoRemoveMetadataResp | undefined = undefined;
+      try {
+        parsed = JSON.parse(raw) as UndoRemoveMetadataResp;
+      } catch (_) {
+        parsed = undefined;
+      }
+      if (parsed === undefined || parsed === null || parsed.ok !== true) {
+        this.undoBusy = false;
+        this.flashBookmark('未能撤销，已保留当前结果');
+        return;
+      }
+      this.undoBusy = false;
+      this.metaRemoved = false;
+      this.removedTitle = '';
+      this.removedNumber = '';
+      this.removedOrigin = '';
+      dropPageCache();
+      Store.I.itemRemoved = true;
+      Tonight.detailChanged(reqMid);
+      Haptics.tap();
+      this.flashBookmark('已撤销删除，正在恢复详情');
+      this.load(true);
+    } catch (err) {
+      if (!this.detailActive || reqSeq !== this.removeOpSeq || this.metaId !== reqMid ||
+        !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
+      const e = err as BusinessError;
+      const code: number = Number(e.code) || 0;
+      this.undoBusy = false;
+      if (code === 401 || code === 403) {
+        this.flashBookmark('权限已变化，无法撤销');
+      } else if (code === 404 || code === 409 || code === 410) {
+        this.flashBookmark('撤销已过期或失效，已保留当前结果');
+      } else {
+        this.flashBookmark('撤销失败，已保留当前结果');
+      }
+    }
+  }
+
   private offlineOnly(): boolean {
     if (this.detail.files.length === 0) { return false; }
     for (let i: number = 0; i < this.detail.files.length; i++) {
@@ -2505,6 +2888,7 @@ export struct DetailPage {
     if (this.finderChanged) {
       this.finderChanged = false;
       this.awaitingSourceCheck = true;
+      this.invalidateRemovalToken(false);
       this.pendingAuto = false;
       this.streams = [];
       this.streamsLoadFailed = false;
@@ -2524,7 +2908,7 @@ export struct DetailPage {
       itemId: this.metaId,
       code: this.lookupAllowed() ? this.detail.lookup_code ?? '' : this.detail.number,
       canSniff: this.lookupAllowed() && (this.hasOnlyMetadata() || this.offlineOnly()),
-      title: this.detail.title,
+      title: this.detailDisplayTitle(),
       onClose: () => { this.finderOpen = false; },
       onChanged: () => {
         if (Store.I.isSessionCurrent(this.finderSession) && this.finderMid === this.metaId) {
@@ -3733,7 +4117,7 @@ export struct DetailPage {
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(Theme.TEXT)
-        Text(this.detail.number.length > 0 ? this.detail.number : this.detail.title)
+        Text(this.detail.number.length > 0 ? this.detail.number : this.detailDisplayTitle())
           .fontSize(11)
           .fontColor(Theme.TEXT_FAINT)
           .maxLines(1)
@@ -3864,6 +4248,291 @@ export struct DetailPage {
     }
   }
 
+  @Builder
+  MetadataOriginCard() {
+    if (this.hasOnlyMetadata()) {
+      Column({ space: 5 }) {
+        Row({ space: 6 }) {
+          Text('资料来源')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.GOLD)
+          Blank()
+          if (this.originBadge().length > 0) {
+            Text(this.originBadge())
+              .fontSize(10)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '65%' })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Text(this.originSummary().length > 0
+          ? this.originSummary()
+          : '当前片库仅保留这条资料，暂未标注具体来源。')
+          .fontSize(12)
+          .fontColor(Theme.TEXT)
+          .lineHeight(18)
+          .width('100%')
+
+        Text('当前没有本地或网盘媒体文件，可在上方找片源。')
+          .fontSize(10.5)
+          .fontColor(Theme.TEXT_FAINT)
+          .lineHeight(16)
+          .width('100%')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .backgroundColor(Theme.CARD)
+      .borderRadius(14)
+      .border({ width: 0.75, color: Theme.alphaOf(Theme.GOLD, 0.30) })
+      .margin({ top: 12 })
+    }
+  }
+
+  @Builder
+  RemoveConfirmOverlay() {
+    Column() {
+      Column({ space: 12 }) {
+        Text('确认删除这条资料？')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Theme.TEXT)
+
+        Column({ space: 6 }) {
+          Text(`标题：${this.detailDisplayTitle()}`)
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .lineHeight(18)
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          if (this.detail.number.length > 0 && this.detailDisplayTitle().indexOf(this.detail.number) < 0) {
+            Text(`编号：${this.detail.number}`)
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+
+          Text(`来源：${this.originConfirmText()}`)
+            .fontSize(11.5)
+            .fontColor(Theme.TEXT_DIM)
+            .lineHeight(17)
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(Theme.CARD)
+        .borderRadius(10)
+        .border({ width: 0.5, color: Theme.STROKE })
+
+        Text('仅删除片库中的这条资料记录，不会删除任何媒体文件，也不会清除个人观看、收藏、评分等记录。')
+          .fontSize(11.5)
+          .fontColor(Theme.TEXT_DIM)
+          .lineHeight(18)
+          .width('100%')
+
+        Row({ space: 10 }) {
+          Text('取消')
+            .fontSize(13)
+            .fontColor(Theme.TEXT_DIM)
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+            .padding({ top: 10, bottom: 10 })
+            .backgroundColor(Theme.CARD)
+            .border({ width: 0.6, color: Theme.STROKE })
+            .borderRadius(Theme.R_PILL)
+            .opacity(this.removeBusy ? 0.5 : 1)
+            .onClick(() => {
+              if (!this.removeBusy) {
+                this.showRemoveConfirm = false;
+              }
+            })
+
+          Text(this.removeBusy ? '删除中…' : '确认删除')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.DANGER)
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+            .padding({ top: 10, bottom: 10 })
+            .backgroundColor(Theme.alphaOf(Theme.DANGER, 0.18))
+            .border({ width: 0.75, color: Theme.alphaOf(Theme.DANGER, 0.55) })
+            .borderRadius(Theme.R_PILL)
+            .opacity(this.removeBusy ? 0.55 : 1)
+            .onClick(() => {
+              this.confirmRemoveMetadata();
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .padding(18)
+      .backgroundColor(Theme.BG_RAISED)
+      .borderRadius(Theme.R_CARD)
+      .border({ width: 1, color: Theme.STROKE })
+      .alignItems(HorizontalAlign.Start)
+      .onClick(() => {
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(Theme.alphaOf(Theme.BG, 0.68))
+    .onClick(() => {
+      if (!this.removeBusy) {
+        this.showRemoveConfirm = false;
+      }
+    })
+  }
+
+  @Builder
+  RemovedResultView() {
+    Column() {
+      Column({ space: 14 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(22)
+            .fontColor([Theme.ACCENT_INK])
+        }
+        .width(48)
+        .height(48)
+        .borderRadius(24)
+        .backgroundColor(Theme.ACCENT_SOFT)
+        .border({ width: 0.75, color: Theme.inkAlpha(0.36) })
+
+        Text('已删除这条片库资料')
+          .fontSize(17)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Theme.TEXT)
+
+        Column({ space: 6 }) {
+          if (this.removedTitle.length > 0) {
+            Text(this.removedTitle)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.TEXT)
+              .lineHeight(19)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+          if (this.removedNumber.length > 0 && this.removedTitle.indexOf(this.removedNumber) < 0) {
+            Text(this.removedNumber)
+              .fontSize(11)
+              .fontColor(Theme.TEXT_FAINT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+          if (this.removedOrigin.length > 0) {
+            Text(`来源：${this.removedOrigin}`)
+              .fontSize(11.5)
+              .fontColor(Theme.TEXT_DIM)
+              .lineHeight(17)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(Theme.BG_RAISED)
+        .borderRadius(10)
+        .border({ width: 0.5, color: Theme.STROKE })
+
+        Text('未删除任何媒体文件，也不会清除个人观看、收藏或评分记录。')
+          .fontSize(12)
+          .fontColor(Theme.TEXT_DIM)
+          .lineHeight(18)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+
+        if (this.undoBusy) {
+          Text('正在撤销本次删除…')
+            .fontSize(11.5)
+            .fontColor(Theme.ACCENT_INK)
+            .textAlign(TextAlign.Center)
+            .width('100%')
+        } else if (this.undoAvailable && this.undoRemainSec > 0) {
+          Text(`可在 ${this.undoRemainSec} 秒内撤销，离开页面或切换账号后撤销失效。`)
+            .fontSize(11.5)
+            .fontColor(Theme.GOLD)
+            .lineHeight(17)
+            .textAlign(TextAlign.Center)
+            .width('100%')
+        } else {
+          Text('当前不可撤销，返回后列表将自动更新。')
+            .fontSize(11.5)
+            .fontColor(Theme.TEXT_FAINT)
+            .lineHeight(17)
+            .textAlign(TextAlign.Center)
+            .width('100%')
+        }
+
+        Row({ space: 10 }) {
+          if (this.undoAvailable && this.undoRemainSec > 0) {
+            Text(this.undoBusy ? '撤销中…' : `撤销删除（${this.undoRemainSec}s）`)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Center)
+              .padding({ top: 11, bottom: 11 })
+              .backgroundColor(Theme.ACCENT_SOFT)
+              .border({ width: 0.75, color: Theme.inkAlpha(0.42) })
+              .borderRadius(Theme.R_PILL)
+              .opacity(this.undoBusy ? 0.55 : 1)
+              .onClick(() => {
+                this.undoRemoveMetadata();
+              })
+          }
+
+          Text('返回')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ON_ACCENT)
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+            .padding({ top: 11, bottom: 11 })
+            .linearGradient(Theme.ctaGradient())
+            .borderRadius(Theme.R_PILL)
+            .opacity(this.undoBusy ? 0.5 : 1)
+            .onClick(() => {
+              if (!this.undoBusy) {
+                this.clearUndoWindow();
+                router.back();
+              }
+            })
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding(20)
+      .backgroundColor(Theme.CARD)
+      .borderRadius(Theme.R_CARD)
+      .border({ width: 0.75, color: Theme.STROKE })
+      .alignItems(HorizontalAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 56, bottom: 32 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+  }
+
   /**
    * 详情页主体（顶部大图 + 全部信息块）。
    *
@@ -3910,7 +4579,7 @@ export struct DetailPage {
                 .height(148)
 
                 Column({ space: 7 }) {
-                  Row({ space: 8 }) {
+                  Row({ space: 6 }) {
                     Text(this.detail.number)
                       .fontSize(11)
                       .fontColor(this.tintColor())
@@ -3919,6 +4588,22 @@ export struct DetailPage {
                       .backgroundColor(Theme.alphaOf(this.tintColor(), 0.18))
                       .borderRadius(8)
                       .border({ width: 0.5, color: Theme.alphaOf(this.tintColor(), 0.42) })
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
+                    if (this.hasOnlyMetadata()) {
+                      Text(this.originBadge().length > 0 ? this.originBadge() : '只有资料')
+                        .fontSize(10)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Theme.GOLD)
+                        .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                        .backgroundColor(Theme.alphaOf(Theme.GOLD, 0.14))
+                        .borderRadius(8)
+                        .border({ width: 0.5, color: Theme.alphaOf(Theme.GOLD, 0.36) })
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ maxWidth: 100 })
+                    }
                     Blank()
                     // 2.5.5：本地覆盖层可用才给编辑入口（老服务端 404 时整块不出现）
                     if (this.metaOk) {
@@ -3938,11 +4623,23 @@ export struct DetailPage {
                         this.openMetaEdit();
                       })
                     }
+                    if (this.canRemoveMetadata()) {
+                      Row({ space: 3 }) {
+                        Text('更多')
+                          .fontSize(11)
+                          .fontColor(Theme.TEXT_DIM)
+                      }
+                      .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                      .backgroundColor(Theme.CARD_HI)
+                      .borderRadius(11)
+                      .border({ width: 0.5, color: Theme.STROKE })
+                      .bindMenu(this.detailMoreMenu())
+                    }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
 
-                  Text(this.detail.title.length > 0 ? this.detail.title : this.detail.number)
+                  Text(this.detailDisplayTitle())
                     .fontSize(18)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Theme.TEXT)
@@ -4150,6 +4847,9 @@ export struct DetailPage {
 
               // 多段作品的紧凑选段条（仅在服务端返回分段元数据时显示，普通剪辑零改动）
               this.PartStrip()
+
+              // 仅有资料时在首屏说明资料来源，不展示私有路径或链接
+              this.MetadataOriginCard()
 
               // 今日推荐理由：紧跟主按钮 —— 从推荐位进来的人第一眼就看到「为什么是它」
               this.ReasonCard()
@@ -4914,6 +5614,24 @@ export struct DetailPage {
                   .alignItems(HorizontalAlign.Start)
                   .margin({ top: 16 })
                 }
+
+                if (!this.hasOnlyMetadata() && this.originSummary().length > 0) {
+                  Column({ space: 6 }) {
+                    SectionHead({ title: '资料来源' })
+                    Text(this.originSummary())
+                      .fontSize(12)
+                      .fontColor(Theme.TEXT_DIM)
+                      .lineHeight(18)
+                      .width('100%')
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .width('100%')
+                  .padding(12)
+                  .backgroundColor(Theme.CARD)
+                  .borderRadius(12)
+                  .border({ width: 0.5, color: Theme.STROKE })
+                  .margin({ top: 14 })
+                }
               }
 
               Blank().height(30)
@@ -5077,7 +5795,10 @@ export struct DetailPage {
         })
         .hitTestBehavior(HitTestMode.None)
 
-      Text(this.needsSourceCheck() ? '暂时无法确认片源' : '还没有本地 / 网盘资源')
+      Text(this.needsSourceCheck() ? '暂时无法确认片源' :
+        (this.hasOnlyMetadata() && this.originBadge().length > 0
+          ? `${this.originBadge()} · 暂无可播媒体`
+          : '还没有本地 / 网盘资源'))
         .fontSize(11)
         .fontColor('#B3FFFFFF')
         .padding({ left: 11, right: 11, top: 5, bottom: 5 })
@@ -5134,6 +5855,14 @@ export struct DetailPage {
         .width('100%')
         .height('100%')
       } else {
+        if (this.metaRemoved) {
+          this.RemovedResultView()
+
+          if (!this.embedded) {
+            GlassBack({ scrim: true })
+              .margin({ left: 12, top: this.topInset + 8 })
+          }
+        } else {
         // 3.0 动态氛围光背景层：极低不透明度双径向光斑，随滚动 280vp 内淡出，文字区零侵蚀
         if (this.ambientOn && this.fx >= 1 && this.ambientScrollFade > 0.02) {
           Stack({ alignContent: Alignment.TopStart }) {
@@ -5384,6 +6113,10 @@ export struct DetailPage {
           this.CommentEditor()
         }
 
+        if (this.showRemoveConfirm) {
+          this.RemoveConfirmOverlay()
+        }
+
         if (this.openCommentBody.length > 0) {
           CommentSheet({
             comment: {
@@ -5394,6 +6127,7 @@ export struct DetailPage {
               this.openCommentDate = '';
             }
           })
+        }
         }
 
         if (this.toast.length > 0) {

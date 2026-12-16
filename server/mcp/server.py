@@ -1,14 +1,18 @@
 """AVera Native MCP Server (JSON-RPC 2.0, 3-Tier Scoped RBAC, Mandatory Two-Phase Dry-Run).
 
-Exposes all 25 design-doc tools (including 9-view SSE real-time canvas `present_to_client`,
-5D follow radar, 3-source subtitles, housekeeping preview, and 4 plugin co-creation tools)
-over both Streamable HTTP (`POST /mcp`) and stdio (`python -m server.mcp`).
+Tool visibility, personal actions and host-only boundaries share one audited catalog.
 """
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import hashlib
 import json
+import os
 import re
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +20,9 @@ from server.config import REPO_ROOT, VERSION
 from server.db.canonical import normalize_number
 from server.plugins.manager import VALID_SLOTS, validate_plugin_manifest
 from server.providers.base import compute_marks
+from server.mcp.capabilities import EXTENSIONS, NEW
+from server.mcp.views import Views, fields, safe, SENSITIVE
+from server.downloads import action_scope, assistant_scope
 
 _PLUGIN_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,48}$")
 _SECRET_PROP_RE = re.compile(r"(cookie|token|secret|password|passwd|api_?key|auth)", re.I)
@@ -140,7 +147,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fix_item_match",
-        "scope": "curate",
+        "scope": "admin",
         "description": "Fix a triage inbox item with a corrected number and optional affix self-learning.",
         "inputSchema": {
             "type": "object",
@@ -155,7 +162,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "trigger_caretaker_job",
         "scope": "curate",
-        "description": "Trigger an immediate run of a built-in Caretaker job. External schedulers are not available.",
+        "description": "Preview a built-in Caretaker job. Only an authorized local warmup can run. No external schedulers.",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
@@ -234,6 +241,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "has_subtitles": {"type": "boolean"},
                 "min_rating": {"type": "number", "default": 0},
                 "unwatched_only": {"type": "boolean", "default": False},
+                "min_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+                "max_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+                "tag": {"type": "string", "description": "影片资料标签，不包含我的标签"},
                 "exclude_keywords": {"type": "array", "items": {"type": "string"}},
                 "limit": {"type": "integer", "default": 20},
             },
@@ -292,14 +302,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "search_and_fetch_subtitles",
         "scope": "curate",
-        "description": "Search subtitles across xunlei + javzimu + avsubtitles.com (JP), optionally score/save best candidate or trigger on-demand AI zh/bilingual translation.",
+        "description": "Search configured subtitle providers for an authorized work. Translation and saving require the main application.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "canonical_key": {"type": "string"},
                 "query": {"type": "string", "default": ""},
-                "action": {"type": "string", "enum": ["search", "translate"], "default": "search"},
-                "translate_mode": {"type": "string", "enum": ["zh", "bilingual"], "default": "zh"},
+                "action": {"type": "string", "enum": ["search"], "default": "search"},
             },
             "required": ["canonical_key"],
         },
@@ -363,44 +372,62 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+MCP_TOOLS.extend(EXTENSIONS)
 _TOOL_BY_NAME = {t["name"]: t for t in MCP_TOOLS}
 
 
+review_connection = ContextVar("review_connection", default=b"")
+
+
+def _permission_enabled(raw):
+    if str(raw).strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return value is True or isinstance(value, dict) and value.get("enabled") is True
+
+
+def _permission_snapshot(conn, locked):
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key='mcp_allow_plugin_write'").fetchone()
+    raw = (row[0] if row else "") or ""
+    revision = hashlib.sha256((str(locked) + ":" + raw).encode()).hexdigest()[:32]
+    return {"ok": True, "env_locked": locked, "allow_plugin_write": locked or _permission_enabled(raw),
+            "revision": revision}
+
+
+def plugin_write_settings(ctx):
+    with ctx.db.user_db() as c:
+        return _permission_snapshot(c, bool(ctx.settings.mcp_allow_plugin_write))
+
+
 def is_mcp_plugin_write_enabled(ctx: Any) -> bool:
-    """Allow MCP plugin draft writing via env var OR explicit Admin UI toggle in user.db app_settings."""
     if bool(getattr(getattr(ctx, "settings", None), "mcp_allow_plugin_write", False)):
         return True
     try:
-        with ctx.db.user_db() as uconn:
-            row = uconn.execute(
-                "SELECT value_json FROM app_settings WHERE key = 'mcp_allow_plugin_write'"
-            ).fetchone()
-            if row:
-                raw = str(row["value_json"] or "").strip().lower()
-                if raw in ("1", "true", "yes", "on"):
-                    return True
-                try:
-                    parsed = json.loads(raw)
-                    if parsed is True or (isinstance(parsed, dict) and parsed.get("enabled") is True):
-                        return True
-                except Exception:
-                    pass
+        return plugin_write_settings(ctx)["allow_plugin_write"]
     except Exception:
-        pass
-    return False
+        return False
 
 
-def set_mcp_plugin_write_enabled(ctx: Any, enabled: bool) -> bool:
+def set_mcp_plugin_write_enabled(ctx: Any, enabled: bool, *, previous=None):
     from server.db.connection import utc_now_iso
 
-    val = json.dumps({"enabled": bool(enabled)})
-    with ctx.db.user_db() as uconn:
-        uconn.execute(
+    # A read/modify/write in a single transaction prevents a stale confirmation
+    # in another admin's tab from re-enabling a permission that was revoked.
+    with ctx.plugins._installation_lock, ctx.db.user_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        snapshot = _permission_snapshot(c, bool(ctx.settings.mcp_allow_plugin_write))
+        if snapshot["env_locked"] or previous is not None and previous != snapshot["revision"]:
+            raise ValueError("权限已由其他管理员或服务器更新。")
+        value = json.dumps({"enabled": enabled, "nonce": os.urandom(16).hex()})
+        c.execute(
             "INSERT INTO app_settings(key, value_json, updated_at) VALUES('mcp_allow_plugin_write', ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            (val, utc_now_iso()),
+            (value, utc_now_iso()),
         )
-    return is_mcp_plugin_write_enabled(ctx)
+        return _permission_snapshot(c, False)
 
 
 def _plugin_capabilities(*, scope: str, writing_enabled: bool, requested: Any) -> dict[str, Any]:
@@ -408,6 +435,11 @@ def _plugin_capabilities(*, scope: str, writing_enabled: bool, requested: Any) -
     # This is advisory. Actions are authorized again by their actual handlers.
     available = {
         "plugin.action": ("available", "插件可注册动作，管理员通过 MCP 调用。当前账号由 AVera 指定。"),
+        "downloads.read": ("available", "get_download_queue 和 get_download_receipts 仅核实本账号的任务。"),
+        "downloads.pause": ("available" if scope in ("curate", "admin") else "requires_curate",
+                            "pause_download 只能暂停本人的待发任务。"),
+        "downloads.provider": ("host_integration", "插件可在宿主注册接收服务。登录、选目录及投递不能经 MCP 代办。"),
+        "downloads.submit": ("unsupported", "回到主站或可信插件核对所选资源，本人确认。"),
         "plugin.schedule": ("available", "插件可以注册自己的 AVera 内部任务，不会接管其他执行器。"),
         "plugin.write": (
             "requires_admin" if scope != "admin" else "available" if writing_enabled else "disabled",
@@ -453,9 +485,27 @@ class AveraMCPServer:
 
     def __init__(self, ctx: Any) -> None:
         self.ctx = ctx
+        self._gate = threading.RLock()
+        self._reviewed = {}
+
+    def _preview(self, uid, purpose, proposed, *, apply):
+        # An affirmative flag from an assistant must refer to a concrete,
+        # recently previewed change by this same principal.
+        digest = hashlib.sha256(json.dumps(proposed, ensure_ascii=False, sort_keys=True).encode()).digest()
+        now = time.monotonic()
+        with self._gate:
+            self._reviewed = {k: v for k, v in self._reviewed.items() if v[0] > now}
+            key = uid, review_connection.get(), purpose
+            if apply:
+                if self._reviewed.pop(key, (0, None))[1] != digest:
+                    raise PermissionError("请先预览本次改动，确认内容一致后再继续。")
+            else:
+                if len(self._reviewed) >= 128:
+                    self._reviewed.pop(next(iter(self._reviewed)))
+                self._reviewed[key] = (now + 900, digest)
 
     def allowed_tools(self, scope: str) -> list[dict[str, Any]]:
-        rank = SCOPE_RANK.get(scope, 1)
+        rank = SCOPE_RANK.get(scope, 0)
         return [
             {
                 "name": t["name"],
@@ -475,97 +525,70 @@ class AveraMCPServer:
         user_id: int = 1,
         allowed_library_keys: list[str] | None = None,
     ) -> dict[str, Any]:
+        with assistant_scope():
+            out = self._dispatch(name, arguments, scope, user_id, allowed_library_keys)
+        # The SDK is a host-authored constant example, never actual account settings.
+        if name == "get_plugin_sdk_spec":
+            return out
+        public = safe(out)
+        if name == "present_to_client" and re.fullmatch(r"stg_[a-f0-9]{12}", str(out.get("stage_id"))):
+            public["deep_link"] = "avera://ai-stage/" + out["stage_id"]
+            public["web_url"] = "/?ai_stage=" + out["stage_id"]
+        return public
+
+    def _dispatch(self, name, arguments, scope, user_id, allowed_library_keys):
         spec = _TOOL_BY_NAME.get(name)
         if not spec:
-            raise ValueError(f"Unknown MCP tool: {name}")
+            raise ValueError("没有这个工具。请查看当前能力清单。")
         if SCOPE_RANK.get(scope, 0) < SCOPE_RANK[spec["scope"]]:
             raise PermissionError(
                 f"当前 MCP 令牌权限为 '{scope}'，调用 {name} 需要 '{spec['scope']}' 权限。"
             )
         args = arguments or {}
+        if name == "test_plugin_sandbox" and isinstance(args, dict):
+            args = dict(args)
+            args.setdefault("action_payload", args.pop("payload", {}))
+        if not isinstance(args, dict) or set(args) - set(spec["inputSchema"]["properties"]):
+            raise ValueError("请按当前工具定义传入参数。")
+        view = Views(self.ctx, user_id, allowed_library_keys, scope)
+        if name in NEW:
+            return view.run(name, args)
 
         if name == "search_smart":
-            return self.ctx.search_curate.search_3d(
-                str(args.get("query") or ""),
-                limit=int(args.get("limit") or 15),
-                user_id=user_id,
-                allowed_library_keys=allowed_library_keys,
+            result = self.ctx.search_curate.search_3d(
+                str(args.get("query") or "")[:480], limit=max(1, min(60, int(args.get("limit") or 15))),
+                user_id=user_id, allowed_library_keys=view.allowed,
             )
+            for category in ("movies", "films", "stills", "scenes"):
+                items = [r for r in result.get(category, []) if isinstance(r, dict) and r.get("canonical_key")]
+                keys = view.visible([r["canonical_key"] for r in items])
+                result[category] = [fields(r, "canonical_key number title item_id id marks content_type release_date "
+                                           "score start_sec end_sec") for r in items if r["canonical_key"] in keys]
+            return fields(result, "ok movies films stills scenes total parsed_chips notice")
 
         if name == "get_item_detail":
-            ck = str(args.get("canonical_key") or "").strip()
-            with self.ctx.db.catalog_db() as cconn:
-                row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (ck,)).fetchone()
-                if not row:
-                    norm_ck = normalize_number(ck)
-                    if norm_ck and norm_ck != ck:
-                        row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (norm_ck,)).fetchone()
-                if not row:
-                    return {"ok": False, "detail": f"未找到影片 {ck}"}
-                srcs = [
-                    dict(s)
-                    for s in cconn.execute(
-                        "SELECT id, provider, library_key, file_path, is_online, is_strm, disc_part, "
-                        "file_size, duration_sec, version_tags_json, has_external_sub "
-                        "FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
-                        (row["id"],),
-                    ).fetchall()
-                ]
-                comp_row = cconn.execute(
-                    "SELECT * FROM item_completeness WHERE item_id = ?",
-                    (row["id"],),
-                ).fetchone()
-            if allowed_library_keys is not None:
-                srcs = [s for s in srcs if str(s["library_key"] or "") in allowed_library_keys]
-                if not srcs:
-                    raise PermissionError("Current user has no authorized source for this item")
-            real_ck = str(row["canonical_key"])
-            d = dict(row)
-            d["actors"] = json.loads(d.pop("actors_json", "[]") or "[]")
-            d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
-            raw_vtags: set[str] = set()
-            for s in srcs:
-                vt = json.loads(s.pop("version_tags_json", "[]") or "[]")
-                s["version_tags"] = vt
-                s["marks"] = compute_marks(vt, has_external_sub=bool(s.get("has_external_sub")))
-                raw_vtags.update(vt)
-            d["marks"] = compute_marks(raw_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
-            d["sources"] = srcs
-            if comp_row:
-                comp = dict(comp_row)
-                comp["tier1"] = json.loads(comp.pop("tier1_json", "{}") or "{}")
-                comp["tier2"] = json.loads(comp.pop("tier2_json", "{}") or "{}")
-                d["completeness"] = comp
-            else:
-                d["completeness"] = None
-            d["palette"] = self.ctx.palettes.get_or_extract(real_ck)
-            d["chapters"] = self.ctx.subtitles.get_chapters(real_ck)
-            return {"ok": True, "item": d}
-
+            return view.detail(args.get("canonical_key"))
         if name == "get_actor_profile":
-            return self.ctx.vision.actor_universe(str(args.get("actor_name") or ""))
-
+            return view.actor(str(args.get("actor_name") or "").strip())
         if name == "get_taste_profile":
-            return self.ctx.search_curate.build_taste_profile(user_id=user_id)
-
+            opts = {"allowed_library_keys": view.allowed} if view.allowed is not None else {}
+            profile = self.ctx.search_curate.build_taste_profile(user_id=user_id, **opts)
+            daily = profile.get("daily_picks")
+            if daily:
+                keys = view.visible([r.get("canonical_key") for r in daily["films"]])
+                daily["films"] = [fields(r, "id canonical_key number title marks release_date")
+                                  for r in daily["films"] if r.get("canonical_key") in keys]
+            return profile
         if name == "inspect_scrape_diagnostics":
-            tid = args.get("triage_id")
-            if tid:
-                return self.ctx.triage.get_sanitized_bundle(int(tid))
-            return {
-                "ok": True,
-                "open_triage": self.ctx.triage.list_items(status="open")[:20],
-                "source_health": self.ctx.scraper.breaker.snapshot_all(),
-            }
-
+            return view.triage(args.get("triage_id"))
         if name == "test_scraper_rules":
-            return self.ctx.scraper.recompute_from_cache(str(args.get("canonical_key") or ""), persist=False)
-
+            ck = view.item(args.get("canonical_key"))["canonical_key"]
+            preview = self.ctx.scraper.recompute_from_cache(ck, persist=False)
+            return fields(preview, "ok canonical_key number title studio actors tags release_date fields updated")
         if name == "get_caretaker_digest":
-            return self.ctx.caretaker.get_digest()
-
+            return view.jobs()
         if name == "get_sanitized_incident":
-            return self.ctx.caretaker.get_sanitized_incident(int(args.get("incident_id") or 0))
+            return view.incident(args)
 
         if name == "get_plugin_sdk_spec":
             spec_view = self._build_plugin_sdk_spec()
@@ -583,8 +606,8 @@ class AveraMCPServer:
                     user_id=user_id,
                 )
             if act == "list_moments":
-                return {"ok": True, "items": self.ctx.search_curate.list_moment_playlists(user_id=user_id)}
-            return {"ok": True, "items": self.ctx.search_curate.list_smart_collections(user_id=user_id)}
+                return {"ok": True, "items": view.playlists()["moments"]}
+            return {"ok": True, "items": view.playlists()["smart"]}
 
         if name == "manage_wanted":
             act = str(args.get("action") or "list")
@@ -603,12 +626,13 @@ class AveraMCPServer:
                 raw_num = str(args.get("number") or "").strip()
                 ck = normalize_number(raw_num) or raw_num
                 res = self.ctx.pool.ingest_items([{"number": ck}], source_channel="manual_mcp", user_id=user_id)
-                items = self.ctx.pool.list_pool(limit=100, user_id=user_id)["items"]
-                target = next((x for x in items if x["canonical_key"] == ck), None)
+                with self.ctx.db.user_db() as c:
+                    target = c.execute("SELECT id FROM subscription_pool_items WHERE user_id=? AND canonical_key=? "
+                                       "ORDER BY channel='manual_mcp' DESC,id LIMIT 1", (user_id, ck)).fetchone()
                 if target:
                     return self.ctx.pool.decide(int(target["id"]), "tombstone", reason="mcp_tombstone", user_id=user_id)
                 return res
-            return self.ctx.pool.list_pool(limit=40, user_id=user_id)
+            return view.pool({"limit": 40})
 
         if name == "fix_item_match":
             return self.ctx.triage.fix_with_number(
@@ -623,13 +647,20 @@ class AveraMCPServer:
             job = str(args.get("job_id") or "")
             if job not in {entry["job_id"] for entry in BUILTIN_CARETAKER_JOBS}:
                 raise PermissionError("这里只能触发 AVera 内置任务。外部任务请在原调度器核对。")
-            return self.ctx.caretaker.run_job(job)
+            if (scope != "admin" or job != "ai_warmup" or view.allowed is not None
+                    or self.ctx.llm.is_configured("plot_split")):
+                return {"ok": True, "dry_run": True, "executed": False, "job_id": job,
+                        "next": "请在主站管理页查看影响并手动启动。"}
+            return fields(self.ctx.caretaker.run_job(job), "ok job_id stats")
 
         if name == "update_scraper_config":
             action = str(args.get("action") or "")
             value = str(args.get("value") or "").strip()
-            dry_run = bool(args.get("dry_run", True))
-            confirm = bool(args.get("confirm", False))
+            if SENSITIVE.search(value) or len(value) > 120:
+                raise ValueError("仅接受规则文字或来源标识。")
+            dry_run = args.get("dry_run") is not False
+            confirm = args.get("confirm") is True
+            self._preview(user_id, "scraper", [action, value], apply=not dry_run and confirm)
             if dry_run or not confirm:
                 return {
                     "ok": True,
@@ -646,58 +677,56 @@ class AveraMCPServer:
             raise ValueError(f"Unsupported update_scraper_config action: {action}")
 
         if name == "write_plugin_draft":
-            return self._write_plugin_draft(args)
+            with self.ctx.plugins._installation_lock:
+                return self._write_plugin_draft(args, user_id=user_id)
 
         if name == "test_plugin_sandbox":
-            return self._test_plugin_sandbox(args, user_id=user_id)
+            with action_scope(str(args.get("plugin_id") or ""), user_id):
+                return self._test_plugin_sandbox(args, user_id=user_id)
 
         if name == "reload_plugins":
+            if not is_mcp_plugin_write_enabled(self.ctx):
+                raise PermissionError("重新加载插件需要在主站单独允许插件开发。")
             rel = self.ctx.plugins.reload_all()
-            return {
-                **rel,
-                "plugins": [
-                    {
-                        "plugin_id": p["plugin_id"],
-                        "name": p["name"],
-                        "slot": p["slot"],
-                        "status": p["status"],
-                        "last_error": p["last_error"],
-                    }
-                    for p in self.ctx.plugins.list_plugins()
-                ],
-            }
+            return {**fields(rel, "ok loaded failed registered_actions registered_schedules registered_events"),
+                    "plugins": [fields(p, "plugin_id name slot status") for p in self.ctx.plugins.list_plugins()]}
 
         if name == "list_plugins":
-            return {"ok": True, "items": self.ctx.plugins.list_plugins()}
+            items = []
+            for plugin in self.ctx.plugins.list_plugins():
+                item = fields(plugin, "plugin_id id name slot status version enabled purposes")
+                if scope == "admin":
+                    item["actions"] = [fields(action, "id label requires_admin") for action in plugin.get("actions", [])
+                                       if isinstance(action, dict)]
+                items.append(item)
+            return {"ok": True, "items": items}
 
         if name == "configure_plugin":
             pid = str(args.get("plugin_id") or "").strip()
-            if not pid:
-                raise ValueError("缺少 plugin_id")
-            cfg_in = args.get("config") if isinstance(args.get("config"), dict) else None
-            if cfg_in:
-                # Reject password/secret fields over MCP to preserve write-only credential hygiene
-                existing = next((p for p in self.ctx.plugins.list_plugins() if p["plugin_id"] == pid), None)
-                props = ((existing or {}).get("config_schema") or {}).get("properties") or {}
-                for k, v in cfg_in.items():
-                    if str(v or "") and (
-                        (isinstance(props.get(k), dict) and props[k].get("format") == "password")
-                        or _SECRET_PROP_RE.search(str(k))
-                    ):
-                        raise PermissionError(
-                            f"安全规范拦截：敏感字段 {k!r} 禁止经 MCP 对话传递，请引导用户在 AVera 前端插件设置密码框自行填写。"
-                        )
-            enabled_arg = args.get("enabled") if isinstance(args.get("enabled"), bool) else None
-            return self.ctx.plugins.update_plugin(pid, enabled=enabled_arg, config=cfg_in)
+            existing = next((p for p in self.ctx.plugins.list_plugins() if p["plugin_id"] == pid), None)
+            if not existing or pid == "download_bridge":
+                raise PermissionError("请到主站检查该插件的接收与授权设置。")
+            cfg_in = args.get("config")
+            if cfg_in is not None:
+                self._validate_config(existing, cfg_in)
+            enabled_arg = args.get("enabled")
+            if enabled_arg is not None and (type(enabled_arg) is not bool or not is_mcp_plugin_write_enabled(self.ctx)):
+                raise PermissionError("启停请在主站操作，或先允许可信插件开发。")
+            changed = self.ctx.plugins.update_plugin(pid, enabled=enabled_arg, config=cfg_in)
+            return fields(changed, "ok plugin_id enabled updated")
 
         if name == "invoke_plugin_action":
             pid = str(args.get("plugin_id") or "").strip()
             aid = str(args.get("action_id") or "").strip()
-            if not pid or not aid:
-                raise ValueError("缺少 plugin_id 或 action_id")
+            if not pid or not aid or pid == "download_bridge" or self._provider_plugin(pid):
+                raise PermissionError("下载和服务授权请在主站操作。")
             act_payload = dict(args.get("payload") or {}) if isinstance(args.get("payload"), dict) else {}
+            self._validate_action(act_payload)
             act_payload["user_id"] = int(user_id)
-            return self.ctx.plugins.invoke_action(pid, aid, act_payload)
+            answer = self.ctx.plugins.invoke_action(pid, aid, act_payload, is_admin=True)
+            if not answer.get("ok"):
+                return {"ok": False, "detail": "未能确认插件操作。请在原页面核对，避免重复提交。"}
+            return fields(answer, "ok plugin_id action_id result")
 
         if name == "query_catalog_advanced":
             q = str(args.get("query") or "").strip().lower()
@@ -705,6 +734,10 @@ class AveraMCPServer:
             want_mark = str(args.get("mark") or "").strip()
             min_r = float(args.get("min_rating") or 0)
             unwatched = bool(args.get("unwatched_only", False))
+            tag = str(args.get("tag") or "").strip().casefold()
+            low, high = args.get("min_minutes", 0), args.get("max_minutes", 0)
+            if any(type(x) is not int or not 0 <= x <= 1440 for x in (low, high)) or high and high < low:
+                raise ValueError("请核对影片时长范围。")
             has_sub = args.get("has_subtitles")
             excl = [str(x).strip().lower() for x in (args.get("exclude_keywords") or []) if str(x).strip()]
             lim = max(1, min(100, int(args.get("limit") or 20)))
@@ -727,7 +760,7 @@ class AveraMCPServer:
                 }
                 sub_cks = {
                     str(r["canonical_key"])
-                    for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned").fetchall()
+                    for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned WHERE analysis_only=0").fetchall()
                 }
                 u_states = {
                     ck: {
@@ -738,25 +771,25 @@ class AveraMCPServer:
                     for ck in (fav_cks | set(rating_map.keys()) | watched_cks)
                 }
 
-            sql = "SELECT id, canonical_key, title, studio, release_date, content_type, runtime_sec FROM catalog_items WHERE 1=1"
-            params: list[Any] = []
+            sql = ("SELECT ci.id,ci.canonical_key,ci.title,ci.studio,ci.release_date,ci.content_type,ci.runtime_sec,ci.actors_json,ci.tags_json "
+                   "FROM catalog_items ci WHERE " + view.condition)
+            params: list[Any] = list(view.params)
             if ct:
-                sql += " AND lower(content_type) = ?"
+                sql += " AND lower(ci.content_type)=?"
                 params.append(ct)
-            if allowed_library_keys is not None:
-                if not allowed_library_keys:
-                    return {"ok": True, "items": [], "total": 0, "stats": {"by_content_type": {}}}
-                ph = ",".join("?" for _ in allowed_library_keys)
-                sql += f" AND EXISTS (SELECT 1 FROM catalog_sources cs0 WHERE cs0.item_id = catalog_items.id AND cs0.library_key IN ({ph}))"
-                params.extend(allowed_library_keys)
-            sql += " ORDER BY updated_at DESC LIMIT 800"
+            sql += " ORDER BY ci.updated_at DESC"
 
             matched: list[dict[str, Any]] = []
             ct_counts: dict[str, int] = {}
             with self.ctx.db.catalog_db() as cconn:
                 rows = cconn.execute(sql, params).fetchall()
                 src_tags: dict[int, list[str]] = {}
-                for sr in cconn.execute("SELECT item_id, version_tags_json FROM catalog_sources WHERE is_online = 1").fetchall():
+                for sr in cconn.execute("SELECT item_id,version_tags_json,library_key,has_external_sub "
+                                        "FROM catalog_sources WHERE is_online=1"):
+                    if view.allowed is not None and sr["library_key"] not in view.allowed:
+                        continue
+                    if sr["has_external_sub"]:
+                        src_tags.setdefault(int(sr["item_id"]), []).append("中字")
                     try:
                         src_tags.setdefault(int(sr["item_id"]), []).extend(json.loads(sr["version_tags_json"] or "[]"))
                     except Exception:
@@ -766,8 +799,14 @@ class AveraMCPServer:
                 ck = str(r["canonical_key"])
                 title = str(r["title"] or "")
                 studio = str(r["studio"] or "")
-                blob = f"{ck} {title} {studio}".lower()
-                if q and q not in blob:
+                duration = r["runtime_sec"] or 0
+                if (low or high) and (not duration or duration < low * 60 or high and duration > high * 60):
+                    continue
+                tags = json.loads(r["tags_json"] or "[]")
+                if tag and tag not in {str(x).casefold() for x in tags}:
+                    continue
+                blob = " ".join([ck, title, studio, *map(str, tags), *map(str, json.loads(r["actors_json"] or "[]"))]).lower()
+                if q and not all(part in blob for part in q.split()):
                     continue
                 if excl and any(ek in blob for ek in excl):
                     continue
@@ -795,6 +834,7 @@ class AveraMCPServer:
                         "release_date": str(r["release_date"] or ""),
                         "content_type": c_key,
                         "marks": marks,
+                        "runtime_sec": duration,
                         "rating": float(st.get("rating") or 0),
                         "watched": bool(st.get("watched") or 0),
                         "favorite": bool(st.get("favorite") or 0),
@@ -802,22 +842,17 @@ class AveraMCPServer:
             return {"ok": True, "items": matched, "total": sum(ct_counts.values()), "stats": {"by_content_type": ct_counts}}
 
         if name == "list_libraries_and_groups":
-            with self.ctx.db.catalog_db() as cconn:
-                libs = [dict(r) for r in cconn.execute("SELECT library_key, name, provider, content_type, is_cloud_mount FROM libraries ORDER BY id ASC").fetchall()]
-            if allowed_library_keys is not None:
-                allow_set = set(allowed_library_keys)
-                libs = [l for l in libs if l["library_key"] in allow_set]
-            groups = self.ctx.smart_groups.list_groups(user_id=user_id, include_private=False)
-            creators = self.ctx.creators.list_creators(limit=25)
-            return {
-                "ok": True,
-                "libraries": libs,
-                "smart_groups": groups,
-                "creators_summary": {"total": creators.get("total", 0), "top": (creators.get("items") or [])[:12]},
-            }
+            return view.library()
 
         if name == "get_client_context":
-            return self.ctx.events.get_client_context(user_id=user_id)
+            result = self.ctx.events.get_client_context(user_id=user_id)
+            focus = result["context"]
+            key = focus.get("canonical_key")
+            if key and key not in view.visible([key], allow_missing=view.allowed is None):
+                result["context"] = {}
+            elif not key:
+                result["context"] = fields(focus, "page updated_at")
+            return result
 
         if name == "present_to_client":
             return self.ctx.events.present_to_client(
@@ -831,7 +866,7 @@ class AveraMCPServer:
         if name == "manage_subscriptions":
             act = str(args.get("action") or "list").strip().lower()
             if act == "list":
-                return self.ctx.search_curate.list_radar_subscriptions(user_id=user_id)
+                return view.subscriptions({"limit": 60})
             if act == "upsert":
                 return self.ctx.search_curate.upsert_radar_subscription(
                     kind=str(args.get("kind") or "actor"),
@@ -848,39 +883,55 @@ class AveraMCPServer:
         if name == "search_and_fetch_subtitles":
             ck = str(args.get("canonical_key") or "").strip()
             act = str(args.get("action") or "search").strip().lower()
-            if act == "translate":
-                return self.ctx.subtitles.translate_subtitle_on_demand(
-                    canonical_key=ck,
-                    mode=str(args.get("translate_mode") or "zh"),
-                )
-            return self.ctx.subtitles.search_online(query=str(args.get("query") or ck), canonical_key=ck)
+            if act != "search":
+                raise PermissionError("翻译涉及字幕外发，请本人在主站选择。")
+            ck = view.item(ck)["canonical_key"]
+            response = self.ctx.subtitles.search_online(query=str(args.get("query") or ck)[:120], canonical_key=ck)
+            return {**fields(response, "ok total"), "items": [
+                fields(r, "title language score quality provider")
+                for r in response.get("items", response.get("results", [])) if isinstance(r, dict)
+            ]}
 
         if name == "find_upgrade_and_dedup":
-            lim = max(1, min(100, int(args.get("limit") or 30)))
-            qual = self.ctx.quality.scan_redundant_versions()
-            dups = self.ctx.perceptual_dedup.list_candidates(status="open", limit=lim)
-            return {
-                "ok": True,
-                "upgrade_groups": (qual.get("groups") or [])[:lim],
-                "reclaimable_bytes": qual.get("total_reclaimable_bytes", 0),
-                "perceptual_duplicates": dups.get("items") or [],
-                "perceptual_duplicate_total": dups.get("total", 0),
-            }
+            return view.duplicates(max(1, min(100, int(args.get("limit") or 30))))
 
         if name == "run_housekeeping_preview":
-            hk = self.ctx.lib_housekeeping.preview_cleanup(
-                library_key=str(args.get("library_key") or ""),
-                include_cloud=bool(args.get("include_cloud", False)),
-            )
-            qual = self.ctx.quality.scan_redundant_versions()
-            return {
-                **hk,
-                "redundant_version_groups": len(qual.get("groups") or []),
-                "redundant_reclaimable_bytes": qual.get("total_reclaimable_bytes", 0),
-                "note": "仅返回干跑预览清单，绝不直接硬删任何文件。",
-            }
+            library_key = str(args.get("library_key") or "")
+            if args.get("include_cloud") or (view.allowed is not None and library_key not in view.allowed):
+                raise PermissionError("挂载目录和未授权片库不能通过助手检查。")
+            hk = self.ctx.lib_housekeeping.preview_cleanup(library_key=library_key, include_cloud=False)
+            return fields(hk, "ok dry_run libraries_scanned empty_dir_count orphan_file_count reclaimable_bytes scanned_at")
 
         raise ValueError(f"Unhandled MCP tool: {name}")
+
+    def _provider_plugin(self, pid):
+        return any(item["plugin_id"] == pid for item in self.ctx.plugins.download_providers().values())
+
+    @staticmethod
+    def _validate_action(data):
+        if isinstance(data, dict):
+            for name, value in data.items():
+                if _SECRET_PROP_RE.search(str(name)) or name in {"headers", "login_id", "qr_data_url"}:
+                    raise PermissionError("请在主站填写敏感字段。")
+                AveraMCPServer._validate_action(value)
+        elif isinstance(data, (list, tuple)):
+            for value in data:
+                AveraMCPServer._validate_action(value)
+        elif isinstance(data, str) and SENSITIVE.search(data):
+            raise PermissionError("请勿通过助手传递路径、资源链接或凭据。")
+
+    @staticmethod
+    def _validate_config(existing, config):
+        props = (existing.get("config_schema") or {}).get("properties") or {}
+        if not isinstance(config, dict):
+            raise ValueError("请输入已登记的设置。")
+        AveraMCPServer._validate_action(config)
+        for k, v in config.items():
+            prop = props.get(k)
+            if (not isinstance(prop, dict) or prop.get("format") in ("password", "url", "uri")
+                    or prop.get("writeOnly") or re.search(r"(?i)(?:url|endpoint|path|proxy|host|webhook|address|folder)", k)
+                    or isinstance(v, (dict, list))):
+                raise PermissionError("该设置请本人在插件页核对。")
 
     # --- Natural-Language Plugin Co-Creation Helpers (DESIGN_CARETAKER_ECOSYSTEM.md §6.2) ---
 
@@ -896,55 +947,27 @@ class AveraMCPServer:
             if plugins_root == fdir or fdir in plugins_root.parents:
                 raise PermissionError(f"安全护栏拦截：plugins_dir 不能指向主仓核心目录 {forbidden}/")
         target = (plugins_root / slug).resolve()
-        if target.parent != plugins_root:
+        if target.parent != plugins_root or target != plugins_root / slug or (plugins_root / slug).is_symlink():
             raise PermissionError("安全护栏拦截：检测到路径穿越，禁止越出外部 plugins 目录")
         return slug, target
 
     def _build_plugin_sdk_spec(self) -> dict[str, Any]:
         sample_manifest = {
-            "id": "demo_ltx_115",
-            "name": "LTX 破解订阅与 115 离线推送",
+            "id": "reading_notes",
+            "name": "我的片单助手",
             "version": "1.0.0",
-            "slot": "sources",
-            "description": "定时抓取破解源入独立订阅池，并提供一键推送 115 离线动作。",
+            "slot": "actions",
+            "description": "检查当前账号的下载状态，不读取链接、不投递。",
             "entry": "plugin.py",
-            "config_schema": {
-                "type": "object",
-                "properties": {
-                    "feed_url": {"type": "string", "title": "订阅源地址"},
-                    "cookie_115": {
-                        "type": "string",
-                        "title": "115 Cookie（仅在 AVera 前端密码框填写，严禁经 AI 对话明文传递）",
-                        "format": "password",
-                    },
-                },
-            },
-            "actions": [
-                {"id": "push_115", "label": "推送 115 离线", "mount": "pool_batch"},
-            ],
-            "hooks": ["on_wanted"],
+            "actions": [{"id": "overview", "label": "查看状态", "requires_admin": True}],
         }
         sample_plugin_py = (
             "def setup(api):\n"
-            "    def poll_feed():\n"
-            "        # 自动复用 AVera 四通道分流代理\n"
-            "        with api.get_http_client(channel='scraper_proxy') as client:\n"
-            "            _ = client  # client.get(api.config.get('feed_url', ''))\n"
-            "        items = [{'number': 'SSIS-888', 'title': 'SSIS-888 无码破解', 'version_tags': ['破解', '4K']}]\n"
-            "        res = api.ingest_pool(items, channel='ltx_cracked')\n"
-            "        return {'summary': f\"入池 {res['inserted_new']} 条\", 'affected': res['inserted_new']}\n"
-            "\n"
-            "    def push_115(payload):\n"
-            "        ck = payload.get('canonical_key', '')\n"
-            "        cookie = api.config.get('cookie_115', '')\n"
-            "        if not cookie:\n"
-            "            return {'ok': False, 'error': '请先在 AVera 插件设置页填写 115 Cookie'}\n"
-            "        resources = api.get_resources(ck, limit=5)\n"
-            "        return {'ok': True, 'canonical_key': ck, 'queued_links': len(resources)}\n"
-            "\n"
-            "    api.register_schedule('ltx_cracked_poll', poll_feed, sla_minutes=720, schedule_mode='night_only', name='LTX 破解源抓取')\n"
-            "    api.register_action('push_115', push_115)\n"
-            "    api.on_event('on_wanted', lambda ev: push_115(ev) if ev.get('channel') == 'ltx_cracked' else None)\n"
+            "    def overview(payload):\n"
+            "        with api.db.user_db() as c:\n"
+            "            rows = api.get_downloads(c, user_id=payload['user_id'], limit=1)\n"
+            "        return {'total': rows['total']}\n"
+            "    api.register_action('overview', overview)\n"
         )
         return {
             "ok": True,
@@ -978,6 +1001,14 @@ class AveraMCPServer:
                 },
             },
             "host_api_methods": [
+                {"name": "api.register_download_provider", "signature": "(provider_id, handler)",
+                 "description": "仅向下载中心注册 status、login_start、login_poll、folders、submit、query。不开放直接投递动作。"},
+                {"name": "api.get_downloads", "signature": "(conn, *, user_id, task_ids=None, limit=100, offset=0)",
+                 "description": "仅限当前动作的已认证账号，不代入固定账号。"},
+                {"name": "api.enqueue_download", "signature": "(conn, payload)",
+                 "description": "仅主站本人已选资源，需调用方写事务。按账号和作品或资源防重。不会改投。"},
+                {"name": "api.cancel_download", "signature": "(conn, *, user_id, task_id)",
+                 "description": "仅主站本人对本插件未投递且未冻结的任务操作。"},
                 {
                     "name": "api.register_action",
                     "signature": "api.register_action(action_id: str, fn: Callable[[dict], Any]) -> None",
@@ -1040,7 +1071,7 @@ class AveraMCPServer:
             },
         }
 
-    def _write_plugin_draft(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _write_plugin_draft(self, args: dict[str, Any], *, user_id: int) -> dict[str, Any]:
         if not is_mcp_plugin_write_enabled(self.ctx):
             raise PermissionError(
                 "MCP 插件写入已由安全总闸默认关闭。"
@@ -1069,6 +1100,11 @@ class AveraMCPServer:
                             "由用户在前端密码框自行填写，严禁经 AI 对话明文传递。"
                         )
 
+        if any(isinstance(prop, dict) and prop.get("format") == "password" and prop.get("default")
+               for prop in props.values()):
+            raise PermissionError("敏感字段不得设默认值。")
+        if not manifest["entry"].endswith(".py"):
+            raise ValueError("仅接受 Python 插件入口。")
         if not plugin_py.strip():
             raise ValueError("plugin_py 代码内容不能为空")
 
@@ -1082,6 +1118,8 @@ class AveraMCPServer:
             rn = str(rel_name or "").strip().replace("\\", "/")
             if not rn or rn.startswith("/") or ".." in rn.split("/"):
                 raise PermissionError(f"非法额外文件路径：{rel_name!r}")
+            if rn.casefold() in {k.casefold() for k in files_to_write}:
+                raise ValueError("附加内容不能覆盖清单或插件入口。")
             files_to_write[rn] = str(content or "")
 
         resolved_files: list[tuple[str, Path, bytes]] = []
@@ -1089,13 +1127,27 @@ class AveraMCPServer:
             raw_bytes = text_content.encode("utf-8")
             if len(raw_bytes) > 256 * 1024:
                 raise ValueError(f"文件 {rel_name} 超过 256KB 单文件上限")
-            dst = (target_dir / rel_name).resolve()
-            if target_dir not in dst.parents:
+            parts = rel_name.split("/")
+            if any(not re.fullmatch(r"[\w-][\w .-]{0,95}", p) or p.rstrip(" .") != p or ".." in p
+                   or re.fullmatch(r"(?i)(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\..*)?", p) for p in parts):
+                raise PermissionError("请使用普通相对文件名。")
+            original = target_dir.joinpath(*parts)
+            dst = original.resolve()
+            if target_dir not in dst.parents or dst != original or original.is_symlink():
                 raise PermissionError(f"安全护栏拦截：文件 {rel_name!r} 越出目标插件目录")
             resolved_files.append((rel_name, dst, raw_bytes))
 
-        dry_run = bool(args.get("dry_run", True))
-        confirm = bool(args.get("confirm", False))
+        dry_run = args.get("dry_run") is not False
+        confirm = args.get("confirm") is True
+        fingerprints = [(rn, hashlib.sha256(rb).hexdigest(),
+                         hashlib.sha256(dst.read_bytes()).hexdigest() if dst.is_file() and dst.stat().st_size <= 262144 else None)
+                        for rn, dst, rb in resolved_files]
+        if any(dst.exists() and (not dst.is_file() or dst.stat().st_size > 262144) for _, dst, _ in resolved_files):
+            raise PermissionError("已有内容不可直接替换。")
+        permission = plugin_write_settings(self.ctx)
+        if not permission["allow_plugin_write"]:
+            raise PermissionError("请在管理台核对开发权限。")
+        self._preview(user_id, "plugin/" + slug, [permission["revision"], fingerprints], apply=not dry_run and confirm)
         preview_list = [
             {
                 "rel_path": rn,
@@ -1110,21 +1162,42 @@ class AveraMCPServer:
                 "dry_run": True,
                 "requires_confirm": True,
                 "plugin_id": slug,
-                "target_dir": str(target_dir),
+                "target_dir": slug,
                 "manifest": manifest,
                 "files_preview": preview_list,
                 "note": "以上为写入预览（零落盘）；请经用户确认后传入 dry_run=false, confirm=true 正式写入外部插件目录。",
             }
 
+        # Stage into sibling temporary files. Publish the manifest last. A
+        # failed update restores only the files changed by this transaction.
         target_dir.mkdir(parents=True, exist_ok=True)
-        for _rn, dst, rb in resolved_files:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(rb)
+        staged, originals = {}, {}
+        try:
+            for _rn, dst, rb in reversed(resolved_files):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.resolve() != dst or dst.is_symlink():
+                    raise PermissionError("目标目录已变更。")
+                with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False, prefix=".draft-") as out:
+                    staged[dst] = Path(out.name)
+                    out.write(rb)
+            for dst, tmp in staged.items():
+                originals[dst] = dst.read_bytes() if dst.exists() else None
+                os.replace(tmp, dst)
+        except Exception:
+            for dst, prior in originals.items():
+                if prior is None:
+                    dst.unlink(missing_ok=True)
+                else:
+                    dst.write_bytes(prior)
+            raise
+        finally:
+            for tmp in staged.values():
+                tmp.unlink(missing_ok=True)
         return {
             "ok": True,
             "written": True,
             "plugin_id": slug,
-            "target_dir": str(target_dir),
+            "target_dir": slug,
             "files": [rn for rn, _dst, _rb in resolved_files],
             "next_step": "请先调用 test_plugin_sandbox 沙盒校验，通过后再调用 reload_plugins 热重载上线。",
         }
@@ -1133,7 +1206,20 @@ class AveraMCPServer:
         slug, target_dir = self._resolve_external_plugin_dir(str(args.get("plugin_id") or ""))
         if not target_dir.is_dir():
             raise FileNotFoundError(f"插件目录不存在：{slug}")
-        return self.ctx.plugins.sandbox_test_plugin(
+        if not is_mcp_plugin_write_enabled(self.ctx):
+            # With development off, do not import an inactive Python module,
+            # run an arbitrary timer, or expose real configuration via a dry run.
+            installed = next((p for p in self.ctx.plugins.list_plugins()
+                              if p["plugin_id"] == slug and p["enabled"] and p["status"] == "loaded"), None)
+            if not installed or args.get("schedule_job_id") or args.get("config_override"):
+                raise PermissionError("请先在主站允许可信插件开发。")
+        if slug == "download_bridge" or self._provider_plugin(slug):
+            raise PermissionError("接收服务只能在隔离环境使用合成资料试跑。")
+        self._validate_action(args.get("action_payload", {}))
+        if args.get("config_override"):
+            manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf8"))
+            self._validate_config(manifest, args["config_override"])
+        result = self.ctx.plugins.sandbox_test_plugin(
             target_dir,
             action_id=str(args.get("action_id") or ""),
             action_payload={**(args["action_payload"] if isinstance(args.get("action_payload"), dict) else {}),
@@ -1141,6 +1227,9 @@ class AveraMCPServer:
             schedule_job_id=str(args.get("schedule_job_id") or ""),
             config_override=args.get("config_override") if isinstance(args.get("config_override"), dict) else None,
         )
+
+        return fields(result, "ok plugin_id registered_actions registered_events registered_schedules "
+                      "sandbox_ingest_calls callback_output")
 
     def handle_jsonrpc(
         self,
@@ -1200,11 +1289,14 @@ class AveraMCPServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32003, "message": str(exc)},
+                "error": {"code": -32003, "message": "当前权限不允许此操作，请在主站核对权限和设置。"},
             }
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
+                "error": {"code": -32000, "message": (
+                    "请把敏感选项声明为 password，并在主站填写。" if isinstance(exc, ValueError) and "password" in str(exc)
+                    else "未能确认结果，请检查工具参数、可见范围与当前状态。"
+                )},
             }

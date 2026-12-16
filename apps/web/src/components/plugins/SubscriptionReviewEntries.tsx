@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Layers } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { fetchPlugins, runPluginAction } from '@/api/averaV1';
@@ -16,6 +17,7 @@ export type ReviewRegistration = {
   page: React.ComponentType<{
     run: (action: string, payload: Body) => Promise<Body>;
     onClose: () => void;
+    onOpenDownloads?: () => void;
   }>;
 };
 
@@ -33,6 +35,7 @@ function matches(result: Body, item: ReviewRegistration, userId: number): result
 }
 
 function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
+  const navigate = useNavigate();
   const { capabilities, captureSession, pushToast } = useApp();
   const session = useMemo(() => captureSession(), [captureSession]);
   const [mode, setMode] = useState<Mode | null>(null);
@@ -112,7 +115,9 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
       <Layers className="size-3.5" /> {item.label}{mode === 'shadow' ? ' · 只读' : ''}
     </GlassCapsule>
     {open && <HostedPage label={item.label} onClose={close}>
-      <Page run={run} onClose={close} />
+      <Page run={run} onClose={close} onOpenDownloads={() => {
+        if (active.current && session()) { close(); navigate('/downloads'); }
+      }} />
     </HostedPage>}
   </>;
 }

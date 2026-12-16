@@ -84,6 +84,20 @@ class _DetailPageState extends State<DetailPage> {
   bool _storyCapKnown = false;
   bool _storyCapEnabled = false;
   List<String> _cachedStoryStyles = const [];
+  int _removeSeq = 0;
+  bool _removingMetadata = false;
+  bool _undoingMetadata = false;
+  bool _metadataRemoved = false;
+  int _removedItemId = 0;
+  String _removedTitle = '';
+  String _removedOriginSummary = '';
+  String _removedScopeKey = '';
+  String _undoKey = '';
+  DateTime? _undoExpiresAt;
+  Timer? _undoTimer;
+  int _undoSecondsLeft = 0;
+  bool _removeMenuOpen = false;
+  String _loadedCanonicalKey = '';
 
   /// Single-consumption play start intent (`-1` = resume position, `>= 0` = explicit start).
   double _startAt = -1;
@@ -91,7 +105,29 @@ class _DetailPageState extends State<DetailPage> {
   String _scopeKey(AveraAppState app) =>
       '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
+  String _removeScopeKey(AveraAppState app) =>
+      '${_scopeKey(app)}|${app.isAdmin ? 1 : 0}|${widget.canonicalKey}';
+
+  void _invalidateRemovalTokens({bool clearRemovedView = false}) {
+    _removeSeq++;
+    _undoTimer?.cancel();
+    _undoTimer = null;
+    _undoKey = '';
+    _undoExpiresAt = null;
+    _undoSecondsLeft = 0;
+    _removingMetadata = false;
+    _undoingMetadata = false;
+    if (clearRemovedView) {
+      _metadataRemoved = false;
+      _removedItemId = 0;
+      _removedTitle = '';
+      _removedOriginSummary = '';
+      _removedScopeKey = '';
+    }
+  }
+
   int get _currentItemId {
+    if (_metadataRemoved) return 0;
     final id = _detail?.item.id ?? widget.previewItem?.id ?? 0;
     return id > 0 ? id : 0;
   }
@@ -132,6 +168,9 @@ class _DetailPageState extends State<DetailPage> {
         _bookmarkSeq++;
         _bookmarkBusyKey = '';
       }
+      if (!_removeMenuOpen) {
+        _invalidateRemovalTokens();
+      }
       if (widget.focusSourceId > 0) _autoPlayConsumed = true;
     }
     final app = AveraAppScope.of(context);
@@ -143,9 +182,11 @@ class _DetailPageState extends State<DetailPage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _loadedCanonicalKey = '';
       _jumpRequest++;
       _bookmarkSeq++;
       _bookmarkBusyKey = '';
+      _invalidateRemovalTokens(clearRemovedView: true);
       _autoPlayConsumed = true;
       _startAt = -1;
       _loadSeq++;
@@ -165,6 +206,11 @@ class _DetailPageState extends State<DetailPage> {
           if (mounted) _load();
         });
       }
+    } else if (_removedScopeKey.isNotEmpty &&
+        (!app.isLoggedIn ||
+            !app.isAdmin ||
+            _removedScopeKey != _removeScopeKey(app))) {
+      _invalidateRemovalTokens(clearRemovedView: !app.isLoggedIn);
     }
     _syncDetailFocus(app);
   }
@@ -173,9 +219,11 @@ class _DetailPageState extends State<DetailPage> {
   void didUpdateWidget(covariant DetailPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.canonicalKey != oldWidget.canonicalKey) {
+      _loadedCanonicalKey = '';
       _jumpRequest++;
       _bookmarkSeq++;
       _bookmarkBusyKey = '';
+      _invalidateRemovalTokens(clearRemovedView: true);
       _loadSeq++;
       _progressRefreshSeq++;
       _detail = null;
@@ -202,6 +250,7 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void dispose() {
     _bookmarkSeq++;
+    _invalidateRemovalTokens(clearRemovedView: true);
     if (_focusRegistered) {
       ExperienceFocusCoordinator.instance.clearDetailFocus(_focusToken);
       _focusRegistered = false;
@@ -292,10 +341,12 @@ class _DetailPageState extends State<DetailPage> {
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKey(app);
+    final reqKey = widget.canonicalKey;
     _loadedScopeKey = reqScope;
     if (!app.isLoggedIn) {
       _loadSeq++;
       setState(() {
+        _loadedCanonicalKey = '';
         _storyCapKnown = false;
         _storyCapEnabled = false;
         _cachedStoryStyles = const [];
@@ -313,10 +364,10 @@ class _DetailPageState extends State<DetailPage> {
     try {
       final previewId = widget.previewItem?.id ?? 0;
       final results = await Future.wait<dynamic>([
-        app.api.getItemDetail(widget.canonicalKey),
-        app.api.getChapters(widget.canonicalKey).catchError((_) => <PlotChapter>[]),
-        app.api.getSimilarItems(widget.canonicalKey).catchError((_) => <MediaItem>[]),
-        app.api.getStreamChoice(widget.canonicalKey).catchError((_) => ''),
+        app.api.getItemDetail(reqKey),
+        app.api.getChapters(reqKey).catchError((_) => <PlotChapter>[]),
+        app.api.getSimilarItems(reqKey).catchError((_) => <MediaItem>[]),
+        app.api.getStreamChoice(reqKey).catchError((_) => ''),
         if (previewId > 0)
           app.api
               .getExperienceCapabilities(previewId)
@@ -335,6 +386,8 @@ class _DetailPageState extends State<DetailPage> {
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq ||
+          _metadataRemoved ||
+          widget.canonicalKey != reqKey ||
           _scopeKey(currentApp) != reqScope ||
           !currentApp.isLoggedIn) {
         return;
@@ -343,6 +396,7 @@ class _DetailPageState extends State<DetailPage> {
       final parsedCap = _parseStoryCapabilities(expCap);
       setState(() {
         _detail = d;
+        _loadedCanonicalKey = reqKey;
         _chapters = results[1] as List<PlotChapter>;
         _similar = results[2] as List<MediaItem>;
         _defaultFileKey = choice.isNotEmpty
@@ -759,6 +813,7 @@ class _DetailPageState extends State<DetailPage> {
       final currentApp = AveraAppScope.of(context);
       if (capturedLoadSeq != _loadSeq ||
           refreshSeq != _progressRefreshSeq ||
+          _metadataRemoved ||
           !currentApp.isLoggedIn ||
           _scopeKey(currentApp) != expectedScope ||
           widget.canonicalKey != expectedCanonicalKey) {
@@ -1369,6 +1424,764 @@ class _DetailPageState extends State<DetailPage> {
     ctrl.dispose();
   }
 
+  bool _canRemoveMetadata(AveraAppState app, MediaDetail? d) {
+    if (_metadataRemoved || _removingMetadata || _undoingMetadata) return false;
+    if (!app.isLoggedIn || !app.isAdmin || !app.api.hasAuth) return false;
+    if (d == null || !identical(d, _detail)) return false;
+    if (_loadedScopeKey.isEmpty || _loadedScopeKey != _scopeKey(app)) {
+      return false;
+    }
+    if (_loadedCanonicalKey != widget.canonicalKey) return false;
+    if (d.item.id <= 0) return false;
+    if (!d.hasNoPhysicalSources) return false;
+    if (d.removalRevision.trim().isEmpty) return false;
+    return true;
+  }
+
+  String _friendlyRemoveError(Object error) {
+    if (error is ApiException) {
+      switch (error.statusCode) {
+        case 401:
+          return '登录状态已失效，请重新登录后再试。';
+        case 403:
+          return '当前账号无权删除片库资料。';
+        case 404:
+          return '这条资料已不存在，请刷新后查看。';
+        case 409:
+        case 412:
+        case 422:
+          return '资料状态或关联片源已变化，当前无法删除，请刷新后重新核对。';
+        default:
+          return '暂时无法删除这条资料，当前内容已保留。';
+      }
+    }
+    return '网络连接异常，未能删除这条资料，当前内容已保留。';
+  }
+
+  String _friendlyUndoError(Object error) {
+    if (error is ApiException) {
+      switch (error.statusCode) {
+        case 401:
+          return '登录状态已失效，无法撤销本次删除。';
+        case 403:
+          return '当前账号无权撤销本次删除。';
+        case 404:
+        case 409:
+        case 410:
+        case 422:
+          return '撤销令牌已失效或超过时限，无法撤销本次删除。';
+        default:
+          return '暂时无法撤销本次删除，请稍后刷新片库查看。';
+      }
+    }
+    return '网络连接异常，未能撤销本次删除。';
+  }
+
+  Future<void> _openMoreSheet(MediaDetail d) async {
+    final app = AveraAppScope.of(context);
+    if (_removeMenuOpen || !_canRemoveMetadata(app, d)) return;
+    final openedScope = _removeScopeKey(app);
+    final itemId = d.item.id;
+    final revision = d.removalRevision.trim();
+    _removeMenuOpen = true;
+    String? picked;
+    try {
+      picked = await showModalBottomSheet<String>(
+        context: context,
+        backgroundColor: Colors.transparent,
+        builder: (ctx) {
+          final pal = AveraThemeScope.paletteOf(ctx);
+          return Container(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            decoration: BoxDecoration(
+              color: pal.bgRaised,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+            ),
+            child: SafeArea(
+              top: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '更多',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Material(
+                    color: pal.card,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: const BorderSide(color: AveraTokens.stroke),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: ListTile(
+                      leading: const Icon(
+                        Icons.delete_outline_rounded,
+                        color: AveraTokens.danger,
+                      ),
+                      title: const Text(
+                        '删除这条资料',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: AveraTokens.danger,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        '仅删除片库资料，不删除媒体文件，也不会清除个人记录',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: AveraTokens.textDim,
+                        ),
+                      ),
+                      onTap: () => Navigator.of(ctx).pop('remove_metadata'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _removeMenuOpen = false;
+    }
+    if (picked != 'remove_metadata' || !mounted) return;
+    final curApp = AveraAppScope.of(context);
+    if (_removeScopeKey(curApp) != openedScope ||
+        !_canRemoveMetadata(curApp, d) ||
+        d.item.id != itemId ||
+        d.removalRevision.trim() != revision) {
+      return;
+    }
+    await _confirmAndRemoveMetadata(d, expectedScope: openedScope);
+  }
+
+  Future<void> _confirmAndRemoveMetadata(
+    MediaDetail d, {
+    required String expectedScope,
+  }) async {
+    final app = AveraAppScope.of(context);
+    if (_removeMenuOpen ||
+        _removeScopeKey(app) != expectedScope ||
+        !_canRemoveMetadata(app, d)) {
+      return;
+    }
+    final titleText = d.item.effectiveTitle;
+    final numberText = d.item.number.trim();
+    final originText = d.item.metadataOrigin?.readableSummary ?? '';
+    final itemId = d.item.id;
+    final revision = d.removalRevision.trim();
+
+    _removeMenuOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) {
+          final pal = AveraThemeScope.paletteOf(ctx);
+          return AlertDialog(
+            backgroundColor: pal.bgRaised,
+            title: const Text(
+              '确认删除这条资料？',
+              style: TextStyle(
+                color: AveraTokens.textPrimary,
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '标题：$titleText',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textPrimary,
+                      height: 1.4,
+                    ),
+                  ),
+                  if (numberText.isNotEmpty && !titleText.contains(numberText)) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '编号：$numberText',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 6),
+                  Text(
+                    '来源：${originText.isNotEmpty ? originText : '未记录具体来源'}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AveraTokens.textDim,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: pal.card,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: AveraTokens.stroke),
+                    ),
+                    child: const Text(
+                      '• 仅删除片库中的这条资料\n• 不会删除任何媒体文件\n• 不会清除个人观影记录、收藏、评分或笔记\n• 删除后可在 15 秒内点击撤销恢复',
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.55,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text(
+                  '删除这条资料',
+                  style: TextStyle(
+                    color: AveraTokens.danger,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      _removeMenuOpen = false;
+    }
+
+    if (confirmed != true || !mounted) return;
+    final curApp = AveraAppScope.of(context);
+    if (_removeScopeKey(curApp) != expectedScope ||
+        !_canRemoveMetadata(curApp, d) ||
+        d.item.id != itemId ||
+        d.removalRevision.trim() != revision) {
+      return;
+    }
+
+    final seq = ++_removeSeq;
+    setState(() => _removingMetadata = true);
+    try {
+      final res = await curApp.api.removeCatalogMetadata(
+        itemId: itemId,
+        revision: revision,
+      );
+      if (!mounted) return;
+      final afterApp = AveraAppScope.of(context);
+      if (seq != _removeSeq ||
+          _removeScopeKey(afterApp) != expectedScope ||
+          !afterApp.isLoggedIn ||
+          !afterApp.isAdmin ||
+          !identical(_detail, d)) {
+        return;
+      }
+      if (!res.ok) {
+        setState(() => _removingMetadata = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('暂时无法删除这条资料，当前内容已保留。')),
+        );
+        return;
+      }
+      afterApp.bumpRefresh();
+      _loadSeq++;
+      _progressRefreshSeq++;
+      _undoTimer?.cancel();
+      _undoTimer = null;
+      final undoKey = res.undoKey;
+      setState(() {
+        _removingMetadata = false;
+        _metadataRemoved = true;
+        _removedItemId = itemId;
+        _removedTitle = titleText;
+        _removedOriginSummary = originText;
+        _removedScopeKey = expectedScope;
+        _detail = null;
+        _undoKey = undoKey;
+        _undoExpiresAt = undoKey.isNotEmpty
+            ? DateTime.now().add(const Duration(seconds: 15))
+            : null;
+        _undoSecondsLeft = undoKey.isNotEmpty ? 15 : 0;
+      });
+      _syncDetailFocus(afterApp);
+      if (undoKey.isNotEmpty) {
+        _startUndoCountdown(seq: seq, expectedScope: expectedScope);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final afterApp = AveraAppScope.of(context);
+      if (seq != _removeSeq || _removeScopeKey(afterApp) != expectedScope) {
+        return;
+      }
+      setState(() => _removingMetadata = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_friendlyRemoveError(e))),
+      );
+    }
+  }
+
+  void _startUndoCountdown({
+    required int seq,
+    required String expectedScope,
+  }) {
+    _undoTimer?.cancel();
+    _undoTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      final app = AveraAppScope.of(context);
+      final exp = _undoExpiresAt;
+      if (seq != _removeSeq ||
+          !_metadataRemoved ||
+          _undoKey.isEmpty ||
+          exp == null ||
+          !app.isLoggedIn ||
+          !app.isAdmin ||
+          _removeScopeKey(app) != expectedScope) {
+        timer.cancel();
+        if (_undoTimer == timer) _undoTimer = null;
+        if (_undoKey.isNotEmpty || _undoSecondsLeft != 0) {
+          setState(() {
+            _undoKey = '';
+            _undoExpiresAt = null;
+            _undoSecondsLeft = 0;
+          });
+        }
+        return;
+      }
+      final remainingMs = exp.difference(DateTime.now()).inMilliseconds;
+      if (remainingMs <= 0) {
+        timer.cancel();
+        if (_undoTimer == timer) _undoTimer = null;
+        setState(() {
+          _undoKey = '';
+          _undoExpiresAt = null;
+          _undoSecondsLeft = 0;
+        });
+        return;
+      }
+      final nextSec = (remainingMs / 1000).ceil().clamp(1, 15);
+      if (nextSec != _undoSecondsLeft) {
+        setState(() => _undoSecondsLeft = nextSec);
+      }
+    });
+  }
+
+  Future<void> _undoRemoveMetadata() async {
+    if (_undoingMetadata || !_metadataRemoved) return;
+    final app = AveraAppScope.of(context);
+    final expectedScope = _removedScopeKey;
+    if (!app.isLoggedIn ||
+        !app.isAdmin ||
+        !app.api.hasAuth ||
+        expectedScope.isEmpty ||
+        _removeScopeKey(app) != expectedScope) {
+      setState(() => _invalidateRemovalTokens(clearRemovedView: true));
+      return;
+    }
+    final exp = _undoExpiresAt;
+    final undoKey = _undoKey.trim();
+    final itemId = _removedItemId;
+    if (undoKey.isEmpty ||
+        itemId <= 0 ||
+        exp == null ||
+        !DateTime.now().isBefore(exp)) {
+      _undoTimer?.cancel();
+      _undoTimer = null;
+      setState(() {
+        _undoKey = '';
+        _undoExpiresAt = null;
+        _undoSecondsLeft = 0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已超过 15 秒撤销时效，无法撤销。')),
+      );
+      return;
+    }
+    final seq = ++_removeSeq;
+    _undoTimer?.cancel();
+    _undoTimer = null;
+    setState(() {
+      _undoingMetadata = true;
+      _undoKey = '';
+      _undoExpiresAt = null;
+      _undoSecondsLeft = 0;
+    });
+    try {
+      final ok = await app.api.undoRemoveCatalogMetadata(
+        itemId: itemId,
+        undoKey: undoKey,
+      );
+      if (!mounted) return;
+      final afterApp = AveraAppScope.of(context);
+      if (seq != _removeSeq ||
+          !afterApp.isLoggedIn ||
+          !afterApp.isAdmin ||
+          _removeScopeKey(afterApp) != expectedScope) {
+        return;
+      }
+      if (!ok) {
+        setState(() => _undoingMetadata = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('未能撤销本次删除，请刷新片库查看。')),
+        );
+        return;
+      }
+      afterApp.bumpRefresh();
+      setState(() {
+        _metadataRemoved = false;
+        _undoingMetadata = false;
+        _removedItemId = 0;
+        _removedTitle = '';
+        _removedOriginSummary = '';
+        _removedScopeKey = '';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已撤销删除，片库资料已恢复')),
+      );
+      unawaited(_load());
+    } catch (e) {
+      if (!mounted) return;
+      final afterApp = AveraAppScope.of(context);
+      if (seq != _removeSeq || _removeScopeKey(afterApp) != expectedScope) {
+        return;
+      }
+      setState(() => _undoingMetadata = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_friendlyUndoError(e))),
+      );
+    }
+  }
+
+  String _displayField(String raw) {
+    final value = raw.trim();
+    if (value.toUpperCase() == widget.canonicalKey.trim().toUpperCase() &&
+        RegExp(r'^(?:nonstd|local|file|path|sha\d*)[:_-]', caseSensitive: false)
+            .hasMatch(value)) {
+      return '';
+    }
+    return value;
+  }
+
+  Widget _buildCoverHintPoster(
+    CoverHint h,
+    AveraPalette pal, {
+    required String headline,
+    required List<MediaSource> sources,
+  }) {
+    final titleNorm = headline.trim().toLowerCase();
+    final hintTitleNorm = h.title.trim().toLowerCase();
+    bool repeatsTitle(String s) {
+      final low = s.trim().toLowerCase();
+      if (low.isEmpty) return true;
+      return low == titleNorm ||
+          (hintTitleNorm.isNotEmpty && low == hintTitleNorm);
+    }
+
+    final facts = <String>[];
+    void addFact(String raw) {
+      final cleaned = raw.trim();
+      if (repeatsTitle(cleaned)) return;
+      if (facts.any((f) => f.toLowerCase() == cleaned.toLowerCase())) return;
+      facts.add(cleaned);
+    }
+
+    addFact(h.creator);
+    addFact(h.group);
+    addFact(h.detail);
+    if (h.detail.trim().isEmpty &&
+        facts.length < 2 &&
+        sources.length == 1 &&
+        sources.first.fileSize > 0) {
+      addFact(sizeText(sources.first.fileSize));
+    }
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.2,
+      child: Container(
+        width: 104,
+        height: 148,
+        padding: const EdgeInsets.fromLTRB(8, 26, 8, 9),
+        decoration: coverHintDecoration(h, pal).copyWith(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AveraTokens.stroke, width: 1),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.end,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            coverHintAccentBar(h, pal, compact: true),
+            if (h.cloud) ...[
+              const SizedBox(height: 5),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.cloud_outlined, size: 11, color: pal.ink),
+                  const SizedBox(width: 3),
+                  Flexible(
+                    child: Text(
+                      '网盘',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 10, color: pal.ink),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            if (facts.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              Text(
+                facts[0],
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  height: 1.25,
+                  color: AveraTokens.textPrimary,
+                ),
+              ),
+            ],
+            if (facts.length > 1) ...[
+              const SizedBox(height: 4),
+              Text(
+                facts[1],
+                maxLines: facts.length > 2 ? 1 : 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 10,
+                  height: 1.25,
+                  color: AveraTokens.textDim,
+                ),
+              ),
+            ],
+            if (facts.length > 2) ...[
+              const SizedBox(height: 3),
+              Text(
+                facts[2],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  height: 1.25,
+                  color: AveraTokens.textFaint,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetadataOriginBanner(
+    AveraPalette pal, {
+    required bool metadataOnly,
+    required String originSummary,
+  }) {
+    final String text;
+    if (metadataOnly) {
+      if (originSummary.isNotEmpty) {
+        text = originSummary.startsWith('只有资料') ||
+                originSummary.startsWith('仅有资料')
+            ? originSummary
+            : '仅有资料 · 来源：$originSummary';
+      } else {
+        text = '当前片库仅有资料，暂无关联媒体文件';
+      }
+    } else {
+      text = '资料来源：$originSummary';
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: pal.card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AveraTokens.stroke, width: 0.75),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(top: 1),
+            child: Icon(
+              Icons.info_outline_rounded,
+              size: 14.5,
+              color: AveraTokens.textDim,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              text,
+              style: const TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: AveraTokens.textDim,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRemovedSuccessView(AveraPalette pal, double top) {
+    final canUndo = _undoKey.isNotEmpty && _undoSecondsLeft > 0;
+    return Stack(
+      children: [
+        Center(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              AveraTokens.pagePad,
+              top + 64,
+              AveraTokens.pagePad,
+              32,
+            ),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: pal.card,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AveraTokens.stroke),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.check_circle_outline_rounded,
+                        size: 24,
+                        color: pal.accent,
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          '已删除这条资料',
+                          style: TextStyle(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.bold,
+                            color: AveraTokens.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_removedTitle.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      _removedTitle,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ],
+                  if (_removedOriginSummary.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '来源：$_removedOriginSummary',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  const Text(
+                    '仅删除了片库资料，未删除任何媒体文件，也不会清除个人观影记录、收藏、评分或笔记。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.5,
+                      color: AveraTokens.textDim,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    canUndo
+                        ? '可在 $_undoSecondsLeft 秒内点一次撤销恢复；离开此页或切换账号后撤销将失效。'
+                        : (_undoingMetadata
+                            ? '正在撤销本次删除…'
+                            : '撤销时效已结束，你可以返回上一页。'),
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      color: AveraTokens.textFaint,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      if (canUndo || _undoingMetadata)
+                        GlassCapsule(
+                          label: _undoingMetadata
+                              ? '正在撤销…'
+                              : '撤销删除 (${_undoSecondsLeft}s)',
+                          icon: Icons.undo_rounded,
+                          active: true,
+                          dim: _undoingMetadata,
+                          fontSize: 12.5,
+                          padH: 14,
+                          padV: 8,
+                          onTap: _undoingMetadata ? null : _undoRemoveMetadata,
+                        ),
+                      GlassCapsule(
+                        label: '返回上一页',
+                        icon: Icons.arrow_back_rounded,
+                        fontSize: 12.5,
+                        padH: 14,
+                        padV: 8,
+                        onTap: () => Navigator.of(context).maybePop(),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          top: top + 8,
+          left: 12,
+          child: const GlassBack(scrim: true),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
@@ -1378,6 +2191,16 @@ class _DetailPageState extends State<DetailPage> {
     final dom = parseHexColor(d?.palette.dominant);
     final sec = parseHexColor(d?.palette.secondary);
     final top = MediaQuery.paddingOf(context).top;
+    if (_metadataRemoved) {
+      return Scaffold(
+        backgroundColor: AveraTokens.bgRoot,
+        body: DynamicAmbientBackdrop(
+          dominant: dom,
+          secondary: sec,
+          child: _buildRemovedSuccessView(pal, top),
+        ),
+      );
+    }
     final playPlan = d != null ? _resolvePrimaryPlayPlan(app, d) : null;
     final metadataOnly = d != null && d.sourcesReported && d.sources.isEmpty;
     final offlineOnly = d != null && d.sources.isNotEmpty &&
@@ -1385,9 +2208,19 @@ class _DetailPageState extends State<DetailPage> {
     final unknownFiles = d == null || (!d.sourcesReported && d.sources.isEmpty);
     final hasNoPlayback = unknownFiles || metadataOnly || offlineOnly;
     final showResume = !hasNoPlayback && playPlan?.showResumeCta == true;
+    final origin = item?.metadataOrigin;
+    final originBadge = origin?.badgeLabel ?? '';
+    final originSummary = origin?.readableSummary ?? '';
+    final previewMetadataOnly =
+        d == null && item != null && item.sourceCount == 0 && originSummary.isNotEmpty;
+    final showOriginBanner =
+        metadataOnly || previewMetadataOnly || (d != null && originSummary.isNotEmpty);
+    final canRemoveMetadata = _canRemoveMetadata(app, d);
     final sourceLabel = unknownFiles
         ? (_loading ? '正在核对片源' : '暂时无法确认片源')
-        : metadataOnly ? '只有资料' : '文件暂时离线';
+        : metadataOnly
+            ? (originBadge.isNotEmpty ? originBadge : '只有资料')
+            : '文件暂时离线';
     final primaryLabel = unknownFiles
         ? (_loading ? '正在核对片源' : '重新核对片源')
         : metadataOnly ? '找片源' : '查看离线文件';
@@ -1414,6 +2247,39 @@ class _DetailPageState extends State<DetailPage> {
         d != null &&
         d.item.id > 0 &&
         d.sources.isNotEmpty;
+
+    final hint = item?.coverHint;
+    final visibleNumber = _displayField(item?.number ?? widget.canonicalKey);
+    final headlineText = [
+      item?.effectiveTitle,
+      item?.title,
+      hint?.title,
+      hint?.creator,
+      hint?.group,
+      visibleNumber,
+    ].whereType<String>().map(_displayField).firstWhere(
+      (text) => text.isNotEmpty, orElse: () => '',
+    );
+    final explicitBanner = item == null
+        ? ''
+        : (item.fanart.trim().isNotEmpty
+            ? item.fanart.trim()
+            : item.poster.trim());
+    final explicitPoster = item == null
+        ? ''
+        : (item.poster.trim().isNotEmpty
+            ? item.poster.trim()
+            : item.fanart.trim());
+    final heroBannerUrl = item == null
+        ? ''
+        : (hint != null
+            ? (explicitBanner.isEmpty ? '' : app.api.resolveUrl(explicitBanner))
+            : app.api.resolveUrl(item.bestBanner));
+    final headerPosterUrl = item == null
+        ? ''
+        : (hint != null
+            ? (explicitPoster.isEmpty ? '' : app.api.resolveUrl(explicitPoster))
+            : app.api.resolveUrl(item.bestPoster));
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -1445,8 +2311,11 @@ class _DetailPageState extends State<DetailPage> {
                                 fit: StackFit.expand,
                                 children: [
                                   AveraCachedImage(
-                                    url: app.api.resolveUrl(item?.bestBanner ?? ''),
+                                    url: heroBannerUrl,
                                     fit: BoxFit.cover,
+                                    errorWidget: hint == null
+                                        ? null
+                                        : DecoratedBox(decoration: coverHintDecoration(hint, pal)),
                                   ),
                                   DecoratedBox(
                                     decoration: BoxDecoration(
@@ -1564,9 +2433,17 @@ class _DetailPageState extends State<DetailPage> {
                                           ClipRRect(
                                             borderRadius: BorderRadius.circular(12),
                                             child: AveraCachedImage(
-                                              url: app.api.resolveUrl(item?.bestPoster ?? ''),
+                                              url: headerPosterUrl,
                                               width: 104,
                                               height: 148,
+                                              errorWidget: hint == null
+                                                  ? null
+                                                  : _buildCoverHintPoster(
+                                                      hint,
+                                                      pal,
+                                                      headline: headlineText,
+                                                      sources: d?.sources ?? const [],
+                                                    ),
                                             ),
                                           ),
                                           if (app.canEditMeta)
@@ -1602,25 +2479,28 @@ class _DetailPageState extends State<DetailPage> {
                                             spacing: 4,
                                             runSpacing: 4,
                                             children: [
-                                              Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                                                decoration: BoxDecoration(
-                                                  color: (dom ?? pal.accent).withValues(alpha: 0.2),
-                                                  borderRadius: BorderRadius.circular(8),
-                                                  border: Border.all(
-                                                    color: (dom ?? pal.accent).withValues(alpha: 0.45),
-                                                    width: 0.5,
+                                              if (visibleNumber.isNotEmpty)
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                                                  decoration: BoxDecoration(
+                                                    color: (dom ?? pal.accent).withValues(alpha: 0.2),
+                                                    borderRadius: BorderRadius.circular(8),
+                                                    border: Border.all(
+                                                      color: (dom ?? pal.accent).withValues(alpha: 0.45),
+                                                      width: 0.5,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    visibleNumber,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: dom ?? pal.ink,
+                                                    ),
                                                   ),
                                                 ),
-                                                child: Text(
-                                                  item?.number ?? widget.canonicalKey,
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: dom ?? pal.ink,
-                                                  ),
-                                                ),
-                                              ),
                                               GlassCapsule(
                                                 label: _rescraping ? '重刮中…' : '3秒重刮',
                                                 fontSize: 10.5,
@@ -1632,9 +2512,7 @@ class _DetailPageState extends State<DetailPage> {
                                           ),
                                           const SizedBox(height: 6),
                                           Text(
-                                            item?.title.isNotEmpty == true
-                                                ? item!.title
-                                                : (item?.number ?? widget.canonicalKey),
+                                            headlineText,
                                             maxLines: 3,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
@@ -1686,7 +2564,16 @@ class _DetailPageState extends State<DetailPage> {
                                   ],
                                 ),
 
-                                const SizedBox(height: 16),
+                                if (showOriginBanner) ...[
+                                  const SizedBox(height: 12),
+                                  _buildMetadataOriginBanner(
+                                    pal,
+                                    metadataOnly: metadataOnly || previewMetadataOnly,
+                                    originSummary: originSummary,
+                                  ),
+                                  const SizedBox(height: 12),
+                                ] else
+                                  const SizedBox(height: 16),
 
                                 // Primary Play CTA row:
                                 // STRICT CONTRACT (DESIGN_UI_RULES §2.1):
@@ -2385,6 +3272,53 @@ class _DetailPageState extends State<DetailPage> {
                         left: 12,
                         child: const GlassBack(scrim: true),
                       ),
+                      if (canRemoveMetadata || _removingMetadata)
+                        Positioned(
+                          top: top + 8,
+                          right: 12,
+                          child: Semantics(
+                            label: '更多',
+                            button: true,
+                            child: Tooltip(
+                              message: '更多',
+                              child: Material(
+                                color: const Color(0x59000000),
+                                shape: const CircleBorder(
+                                  side: BorderSide(
+                                    color: AveraTokens.strokeHi,
+                                    width: 0.75,
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: _removingMetadata || d == null
+                                      ? null
+                                      : () => _openMoreSheet(d),
+                                  child: SizedBox(
+                                    width: 38,
+                                    height: 38,
+                                    child: Center(
+                                      child: _removingMetadata
+                                          ? const SizedBox(
+                                              width: 16,
+                                              height: 16,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: Colors.white,
+                                              ),
+                                            )
+                                          : const Icon(
+                                              Icons.more_horiz_rounded,
+                                              size: 20,
+                                              color: Colors.white,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
       ),

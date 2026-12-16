@@ -492,6 +492,9 @@ export const PluginsAndMcpPanel: React.FC = () => {
         ) : null}
         {showDownloadHint ? <DownloadToolsHint onOpenDownloads={openDownloadsTab} /> : null}
         {download && <div className="text-sm leading-relaxed space-y-3 max-w-3xl">
+          <Link to="/downloads" className="inline-flex gap-2 items-center text-[var(--gold)] underline underline-offset-4">
+            <Download className="size-4" /> 打开下载中心，查看任务和我的接收服务
+          </Link>
           <p>请填入你自己的接收脚本地址，由运行 AVera 的设备访问。脚本负责登录网盘、离线下载或转存。这里只接收地址，不填网盘官网、账号或 Cookie。</p>
           <details className="text-[var(--text-dim)] text-xs rounded-xl bg-[var(--soft)] p-3">
             <summary className="cursor-pointer text-[var(--ink)]">给接收脚本的接口说明</summary>

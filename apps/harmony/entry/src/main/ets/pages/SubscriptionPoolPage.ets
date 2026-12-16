@@ -1,13 +1,16 @@
 import { curves, promptAction, router } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
-  ApiClient, PoolAutoPushFilters, PoolBatchDecideResult, PoolChannelInfo, PoolChannelsResult, PoolItem, PoolTombstone, PoolTool, PoolTarget
+  ApiClient, DownloadChoices, DownloadSelectionResult, DownloadServiceOption,
+  PoolAutoPushFilters, PoolBatchDecideResult, PoolChannelInfo, PoolChannelsResult,
+  PoolItem, PoolLinkCandidate, PoolTombstone, PoolTool, PoolTarget
 } from '../common/ApiClient';
 import { Haptics } from '../common/Haptics';
 import { setPageFullScreen } from '../common/PageFullscreen';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { GlassBack, GlassCapsule, PageTitle } from '../view/GlassKit';
+import { DownloadCenter } from '../view/DownloadCenter';
 import { SettingsAmbientGlow } from '../view/SettingsKit';
 
 interface PoolChannelPatchBody {
@@ -20,6 +23,17 @@ interface PoolChannelPatchBody {
 interface ChannelTab {
   key: string;
   label: string;
+}
+
+interface HandoffDest {
+  key: string;
+  label: string;
+  active: boolean;
+  kind: string;
+  provider: string;
+  useRoute: boolean;
+  missingService: boolean;
+  tool?: PoolTool;
 }
 
 const POOL_CHANNELS: ChannelTab[] = [
@@ -37,6 +51,7 @@ const POOL_CHANNELS: ChannelTab[] = [
 @Entry
 @Component
 struct SubscriptionPoolPage {
+  @State showDownloads: boolean = false;
   @State viewMode: string = 'cards'; // cards | swipe | tombstones
   @State channel: string = '';
   @State channels: PoolChannelInfo[] = [];
@@ -45,13 +60,19 @@ struct SubscriptionPoolPage {
   @State entry: string = '';
   @State query: string = '';
   @State tools: PoolTool[] = [];
+  @State choices: DownloadChoices | null = null;
   @State targetId: number = -1;
   @State deliveryId: number = -1;
   @State localOnly: boolean = false;
   @State needSub: boolean = false;
   @State quality: number = 0;
   @State uri: string = '';
+  @State uriLabel: string = '';
   private requestNo: number = 0;
+  private choicesSeq: number = 0;
+  private choicesRequested: boolean = false;
+  private boundSession: AccountSession | null = null;
+  private alive: boolean = true;
   @State items: PoolItem[] = [];
   @State tombstones: PoolTombstone[] = [];
   @State counts: Record<string, number> = {};
@@ -78,11 +99,73 @@ struct SubscriptionPoolPage {
   private navStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
-    this.load();
+    this.alive = true;
+    this.resetSession();
+    void this.load();
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    this.requestNo += 1;
+    this.choicesSeq += 1;
+  }
+
+  onBackPress(): boolean {
+    if (!this.showDownloads) return false;
+    this.showDownloads = false;
+    return true;
   }
 
   onPageShow(): void {
     setPageFullScreen(getContext(this), true);
+    if (this.boundSession !== null && !Store.I.isSessionCurrent(this.boundSession)) {
+      this.resetSession();
+      void this.load();
+    }
+  }
+
+  private resetSession(): void {
+    this.boundSession = Store.I.captureSession();
+    this.requestNo += 1;
+    this.choicesSeq += 1;
+    this.choicesRequested = false;
+    this.choices = null;
+    this.tools = [];
+    this.items = [];
+    this.tombstones = [];
+    this.deliveryId = -1;
+    this.targetId = -1;
+    this.uri = '';
+    this.uriLabel = '';
+    this.busyId = -1;
+  }
+
+  private ensureSession(): AccountSession {
+    if (this.boundSession === null || !Store.I.isSessionCurrent(this.boundSession)) {
+      this.resetSession();
+    }
+    return this.boundSession as AccountSession;
+  }
+
+  private async loadChoicesOnce(): Promise<void> {
+    const bound: AccountSession = this.ensureSession();
+    if (this.choicesRequested) {
+      return;
+    }
+    this.choicesRequested = true;
+    const seq: number = ++this.choicesSeq;
+    try {
+      const res: DownloadChoices = await ApiClient.downloadChoices();
+      if (!this.alive || seq !== this.choicesSeq || !Store.I.isSessionCurrent(bound)) {
+        return;
+      }
+      this.choices = res;
+    } catch (_e) {
+      if (!this.alive || seq !== this.choicesSeq || !Store.I.isSessionCurrent(bound)) {
+        return;
+      }
+      this.choices = null;
+    }
   }
 
   private toast(msg: string): void {
@@ -94,29 +177,35 @@ struct SubscriptionPoolPage {
   }
 
   private async load(): Promise<void> {
+    const bound: AccountSession = this.ensureSession();
+    if (!this.choicesRequested) {
+      void this.loadChoicesOnce();
+    }
     const req = ++this.requestNo;
     this.deliveryId = -1;
     this.targetId = -1;
     this.uri = '';
+    this.uriLabel = '';
     this.loading = true;
     this.errMsg = '';
     try {
       // 同步拉取全部分池清单与各自策略
       try {
         const chRes: PoolChannelsResult = await ApiClient.listPoolChannels();
-        if (req !== this.requestNo) return;
+        if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
         this.channels = chRes.channels;
         this.syncChannelEditor();
       } catch (_ignored) {
         // 兼容老服务端无 /api/v1/pool/channels
       }
+      if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
       if (this.viewMode === 'tombstones') {
         const tombstones = await ApiClient.listPoolTombstones();
-        if (req !== this.requestNo) return;
+        if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
         this.tombstones = tombstones;
       } else {
         const res = await ApiClient.listPoolItems(this.channel, '', 36, this.poolOffset, this.query);
-        if (req !== this.requestNo) return;
+        if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
         if (!res.items.length && this.poolOffset > 0) {
           this.changePage(Math.max(0, Math.ceil(res.total / 36) - 1) * 36);
           return;
@@ -124,7 +213,7 @@ struct SubscriptionPoolPage {
         this.total = res.total;
         let tools: PoolTool[] = [];
         try { tools = await ApiClient.listReceivingTools(); } catch (_e) {}
-        if (req !== this.requestNo) return;
+        if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
         this.tools = tools;
         this.items = res.items;
         this.counts = res.counts_by_state;
@@ -134,10 +223,12 @@ struct SubscriptionPoolPage {
         }
       }
     } catch (_err) {
-      if (req !== this.requestNo) return;
+      if (!this.alive || req !== this.requestNo || !Store.I.isSessionCurrent(bound)) return;
       this.errMsg = '加载订阅池失败，请检查服务器连接与登录状态';
     }
-    this.loading = false;
+    if (this.alive && req === this.requestNo && Store.I.isSessionCurrent(bound)) {
+      this.loading = false;
+    }
   }
 
   private changePage(next: number): void {
@@ -164,6 +255,8 @@ struct SubscriptionPoolPage {
 
   private editTarget(item: PoolItem): void {
     this.deliveryId = -1;
+    this.uri = '';
+    this.uriLabel = '';
     this.targetId = this.targetId === item.id ? -1 : item.id;
     this.localOnly = item.wait_target?.require_local ?? false;
     this.quality = item.wait_target?.min_resolution ?? 0;
@@ -185,46 +278,297 @@ struct SubscriptionPoolPage {
     }
   }
 
-  private sendable(item: PoolItem): string[] {
-    return (item.payload.links || []).filter((l: string) => l.toLowerCase().startsWith('magnet:?') ||
-      l.toLowerCase().startsWith('ed2k://|file|'));
+  private isSendableUri(uri: string): boolean {
+    const low: string = uri.toLowerCase();
+    return low.startsWith('magnet:?') || low.startsWith('ed2k://|file|');
   }
 
-  private sourceName(uri: string): string {
-    const ed = uri.toLowerCase().startsWith('ed2k:');
+  private sendableCandidates(item: PoolItem): PoolLinkCandidate[] {
+    const out: PoolLinkCandidate[] = [];
+    if (item.links !== undefined) {
+      for (let i = 0; i < item.links.length; i++) {
+        if (this.isSendableUri(item.links[i].uri)) {
+          out.push(item.links[i]);
+        }
+      }
+      return out;
+    }
+    const raw: string[] = item.payload.links !== undefined ? item.payload.links : [];
+    for (let i = 0; i < raw.length; i++) {
+      if (this.isSendableUri(raw[i])) {
+        out.push({ uri: raw[i], label: '', size_text: '' });
+      }
+    }
+    return out;
+  }
+
+  private sanitizeLabel(raw: string): string {
+    const trimmed: string = raw.trim();
+    if (trimmed.length === 0) return '';
+    if (/(?:https?|ed2k|magnet):/i.test(trimmed)) return '';
+    return trimmed.slice(0, 160);
+  }
+
+  private sourceName(uri: string, label: string = ''): string {
+    const cleanLabel: string = this.sanitizeLabel(label);
+    if (cleanLabel.length > 0) return cleanLabel;
+    const ed: boolean = uri.toLowerCase().startsWith('ed2k:');
     try {
-      const name = ed ? uri.split('|')[2] : (uri.split('dn=')[1] || '').split('&')[0];
-      if (name) return decodeURIComponent(name).slice(0, 160);
+      const name: string = ed ? (uri.split('|')[2] || '') : ((uri.split('dn=')[1] || '').split('&')[0] || '');
+      if (name.length > 0) {
+        const decoded: string = decodeURIComponent(name.replace(/\+/g, ' '));
+        const clean: string = this.sanitizeLabel(decoded);
+        if (clean.length > 0) return clean;
+      }
     } catch (_e) {}
     return ed ? 'ED2K' : '磁力链接';
   }
 
+  private candidateText(cand: PoolLinkCandidate): string {
+    const base: string = this.sourceName(cand.uri, cand.label);
+    const size: string = this.sanitizeLabel(cand.size_text);
+    return size.length > 0 ? `${base} · ${size}` : base;
+  }
+
+  private preferredRoute(uri: string): string {
+    const ch: DownloadChoices | null = this.choices;
+    if (uri.length === 0 || ch === null) return '';
+    return uri.toLowerCase().startsWith('ed2k:') ? ch.routes.ed2k : ch.routes.magnet;
+  }
+
+  private findService(id: string): DownloadServiceOption | undefined {
+    const ch: DownloadChoices | null = this.choices;
+    if (id.length === 0 || ch === null) return undefined;
+    for (let i = 0; i < ch.services.length; i++) {
+      if (ch.services[i].id === id) {
+        return ch.services[i];
+      }
+    }
+    return undefined;
+  }
+
+  private canHandoff(item: PoolItem): boolean {
+    const ch: DownloadChoices | null = this.choices;
+    if (item.state === 'fulfilled' || item.state === 'deferred') return false;
+    if (item.delivery !== undefined && item.delivery.state !== 'failed') return false;
+    const links: PoolLinkCandidate[] = this.sendableCandidates(item);
+    if (links.length === 0) return false;
+    if (this.tools.length > 0) return true;
+    if (ch !== null) {
+      if (ch.services.length > 0) return true;
+      for (let i = 0; i < links.length; i++) {
+        if (this.preferredRoute(links[i].uri).length > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  private destOptions(uri: string): HandoffDest[] {
+    const out: HandoffDest[] = [];
+    if (uri.length === 0) return out;
+    const ch: DownloadChoices | null = this.choices;
+    const route: string = this.preferredRoute(uri);
+    if (route.length > 0) {
+      const assigned: DownloadServiceOption | undefined = this.findService(route);
+      const missing: boolean = assigned === undefined;
+      out.push({
+        key: `route:${route}`,
+        label: assigned !== undefined ? `我的默认 · ${assigned.name}` : `我的默认 · ${route}（等服务恢复）`,
+        active: true,
+        kind: 'route',
+        provider: route,
+        useRoute: true,
+        missingService: missing
+      });
+    }
+    if (ch !== null) {
+      for (let i = 0; i < ch.services.length; i++) {
+        const svc: DownloadServiceOption = ch.services[i];
+        if (svc.id === route) continue;
+        out.push({
+          key: `service:${svc.id}`,
+          label: `下载中心 · ${svc.name}`,
+          active: false,
+          kind: 'service',
+          provider: svc.id,
+          useRoute: false,
+          missingService: false
+        });
+      }
+    }
+    for (let i = 0; i < this.tools.length; i++) {
+      const tool: PoolTool = this.tools[i];
+      out.push({
+        key: `tool:${tool.plugin_id}:${tool.id}`,
+        label: tool.label,
+        active: false,
+        kind: 'tool',
+        provider: '',
+        useRoute: false,
+        missingService: false,
+        tool
+      });
+    }
+    return out;
+  }
+
+  private hasDownloadCenterDest(uri: string): boolean {
+    if (uri.length === 0 || this.choices === null) return false;
+    return this.preferredRoute(uri).length > 0 || this.choices.services.length > 0;
+  }
+
+  private async sendSelection(item: PoolItem, dest: HandoffDest): Promise<void> {
+    if (this.busyId !== -1 || this.uri.length === 0 || dest.provider.length === 0) return;
+    if (this.boundSession === null || !Store.I.isSessionCurrent(this.boundSession)) {
+      this.resetSession();
+      void this.load();
+      return;
+    }
+    const bound: AccountSession = this.boundSession;
+    const selected: string = this.uri;
+    const selectedName: string = this.sourceName(selected, this.uriLabel);
+    const dispatchEnabled: boolean = this.choices !== null ? this.choices.dispatch_enabled : false;
+    const missingNote: string = dest.missingService ? '当前服务暂不可用，将保留默认偏好等待恢复。' : '';
+    const modeNote: string = dispatchEnabled
+      ? '同时加入想看，确认后留出一分钟撤回，准备好后只交给所选服务。'
+      : '同时加入想看。自动派发已关闭，确认后仅排队，不会自动发送。';
+    try {
+      const confirm = await promptAction.showDialog({
+        title: dispatchEnabled ? '加入下载中心' : '加入下载中心（仅排队）',
+        message: `${selectedName}。目标：${dest.label}。${missingNote}${modeNote}`,
+        buttons: [
+          { text: '取消', color: Theme.TEXT_DIM },
+          { text: dispatchEnabled ? '确认加入下载中心' : '确认仅排队', color: Theme.ACCENT }
+        ]
+      });
+      if (!this.alive) return;
+      if (!Store.I.isSessionCurrent(bound)) {
+        this.resetSession();
+        void this.load();
+        return;
+      }
+      if (confirm.index !== 1 || this.busyId !== -1) return;
+    } catch (_e) {
+      return;
+    }
+    this.busyId = item.id;
+    let stale: boolean = false;
+    try {
+      const res: DownloadSelectionResult = await ApiClient.selectDownload(
+        item.id, selected, dest.provider, dest.useRoute
+      );
+      if (!this.alive) return;
+      if (!Store.I.isSessionCurrent(bound)) {
+        stale = true;
+        return;
+      }
+      if (!res.created) {
+        this.toast('下载中心已有记录，保留原选择和排位。');
+      } else if (res.task.state === 'needs_review') {
+        this.toast('发现原交付记录，已留待核实，不会重发。');
+      } else if (!dispatchEnabled) {
+        this.toast('已加入下载中心（仅排队），可在下载中心查看或撤回。');
+      } else {
+        this.toast('已加入下载中心，可在下载中心查看或撤回。');
+      }
+    } catch (_e) {
+      if (!this.alive) return;
+      if (!Store.I.isSessionCurrent(bound)) {
+        stale = true;
+        return;
+      }
+      this.toast('未确认加入结果，请先在下载中心核对原任务。');
+    } finally {
+      if (this.alive) {
+        if (stale || !Store.I.isSessionCurrent(bound)) {
+          this.resetSession();
+          void this.load();
+        } else {
+          this.deliveryId = -1;
+          this.uri = '';
+          this.uriLabel = '';
+          try {
+            await this.load();
+          } finally {
+            if (this.alive && Store.I.isSessionCurrent(bound)) {
+              this.busyId = -1;
+            }
+          }
+        }
+      }
+    }
+  }
+
   private async sendPool(item: PoolItem, tool?: PoolTool): Promise<void> {
     if (this.busyId !== -1 || (tool && !this.uri)) return;
-    const selected = this.uri;
+    if (this.boundSession === null || !Store.I.isSessionCurrent(this.boundSession)) {
+      this.resetSession();
+      void this.load();
+      return;
+    }
+    const bound: AccountSession = this.boundSession;
+    const selected: string = this.uri;
+    const selectedName: string = this.sourceName(selected, this.uriLabel);
     try {
       const confirm = await promptAction.showDialog({
         title: tool ? tool.label : '重试交付',
-        message: (tool ? this.sourceName(selected) : '重新发送上次选择的链接给原工具') +
+        message: (tool ? selectedName : '重新发送上次选择的链接给原工具') +
           '。接收后仍会等待文件入库。',
         buttons: [{ text: '取消', color: Theme.TEXT_DIM }, { text: tool ? '确认交给工具' : '确认重试', color: Theme.ACCENT }]
       });
+      if (!this.alive) return;
+      if (!Store.I.isSessionCurrent(bound)) {
+        this.resetSession();
+        void this.load();
+        return;
+      }
       if (confirm.index !== 1 || this.busyId !== -1) return;
     } catch (_e) { return; }
     this.busyId = item.id;
+    let stale: boolean = false;
     try {
       if (tool) {
         const result = await ApiClient.batchDecidePoolItems([item.id], 'want', 'harmony_handoff',
           tool.plugin_id + ':' + tool.id, selected);
+        if (!this.alive) return;
+        if (!Store.I.isSessionCurrent(bound)) {
+          stale = true;
+          return;
+        }
         if (result.failed_ids.length) this.toast('未能提交，请刷新后重新选择');
       } else {
         await ApiClient.retryPoolDelivery(item.id);
+        if (!this.alive) return;
+        if (!Store.I.isSessionCurrent(bound)) {
+          stale = true;
+          return;
+        }
       }
     } catch (_e) {
+      if (!this.alive) return;
+      if (!Store.I.isSessionCurrent(bound)) {
+        stale = true;
+        return;
+      }
       this.toast('未收到回执，请先去工具核对，避免重复提交');
     } finally {
-      await this.load();
-      this.busyId = -1;
+      if (this.alive) {
+        if (stale || !Store.I.isSessionCurrent(bound)) {
+          this.resetSession();
+          void this.load();
+        } else {
+          this.deliveryId = -1;
+          this.uri = '';
+          this.uriLabel = '';
+          try {
+            await this.load();
+          } finally {
+            if (this.alive && Store.I.isSessionCurrent(bound)) {
+              this.busyId = -1;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -264,11 +608,12 @@ struct SubscriptionPoolPage {
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
         GlassCapsule({ label: this.targetLabel(item), active: this.targetId === item.id || !!item.wait_target,
           onTap: () => { this.editTarget(item); } })
-        if (this.sendable(item).length > 0 && this.tools.length > 0 && !item.delivery) {
+        if (this.canHandoff(item)) {
           GlassCapsule({ label: '交给下载工具', active: this.deliveryId === item.id,
             onTap: () => {
               this.targetId = -1;
               this.uri = '';
+              this.uriLabel = '';
               this.deliveryId = this.deliveryId === item.id ? -1 : item.id;
             } })
         }
@@ -300,20 +645,49 @@ struct SubscriptionPoolPage {
         if (item.delivery.can_retry) {
           GlassCapsule({ label: '重试交付', onTap: () => { this.sendPool(item); } })
         }
-      } else if (this.deliveryId === item.id) {
-        Text('先选择一条链接，再选择接收工具。').fontSize(12).fontColor(Theme.TEXT_DIM)
-        ForEach(this.sendable(item), (link: string, idx: number) => {
-          Text(`${idx + 1}. ${this.sourceName(link)}`).fontSize(13).maxLines(3)
-            .fontColor(this.uri === link ? Theme.ACCENT_INK : Theme.TEXT)
+      }
+      if (this.deliveryId === item.id && this.canHandoff(item)) {
+        Text('先选择一条已验证链接，再选择下载方式。').fontSize(12).fontColor(Theme.TEXT_DIM)
+        ForEach(this.sendableCandidates(item), (cand: PoolLinkCandidate, idx: number) => {
+          Text(`${idx + 1}. ${this.candidateText(cand)}`).fontSize(13).maxLines(3)
+            .fontColor(this.uri === cand.uri ? Theme.ACCENT_INK : Theme.TEXT)
             .width('100%').padding(10).borderRadius(10)
-            .backgroundColor(this.uri === link ? Theme.accentAlpha(0.2) : Theme.CARD_HI)
-            .onClick(() => { this.uri = link; })
-        }, (link: string) => link)
+            .backgroundColor(this.uri === cand.uri ? Theme.accentAlpha(0.2) : Theme.CARD_HI)
+            .onClick(() => {
+              this.uri = cand.uri;
+              this.uriLabel = cand.label;
+            })
+        }, (cand: PoolLinkCandidate, idx: number) => `${item.id}-cand-${idx}-${this.uri === cand.uri ? 1 : 0}`)
         if (this.uri.length > 0) {
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(this.tools, (tool: PoolTool) => {
-              GlassCapsule({ label: tool.label, onTap: () => { this.sendPool(item, tool); } })
-            }, (tool: PoolTool) => tool.plugin_id + ':' + tool.id)
+          if (this.hasDownloadCenterDest(this.uri)) {
+            Text(this.choices !== null && !this.choices.dispatch_enabled
+              ? '自动派发已关闭，选择下载中心或我的默认时仅排队，不会自动发送。'
+              : '选择下载中心或我的默认会同时加入想看，确认后只交给所选服务。')
+              .fontSize(12).fontColor(Theme.TEXT_DIM)
+          }
+          if (this.destOptions(this.uri).length === 0) {
+            Text('当前协议暂无可用服务或已保存默认路由。').fontSize(12).fontColor(Theme.TEXT_DIM)
+          } else {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.destOptions(this.uri), (dest: HandoffDest) => {
+                Row() {
+                  GlassCapsule({
+                    label: dest.label,
+                    active: dest.active,
+                    onTap: () => {
+                      if (dest.kind === 'tool' && dest.tool !== undefined) {
+                        void this.sendPool(item, dest.tool);
+                      } else {
+                        void this.sendSelection(item, dest);
+                      }
+                    }
+                  })
+                }
+                .opacity(this.busyId === item.id ? 0.45 : 1)
+                .enabled(this.busyId !== item.id)
+                .margin({ right: 6, bottom: 6 })
+              }, (dest: HandoffDest) => `${item.id}-${dest.key}-${dest.label}-${dest.active ? 1 : 0}-${this.busyId === item.id ? 1 : 0}`)
+            }
           }
         }
       }
@@ -574,12 +948,17 @@ struct SubscriptionPoolPage {
         GlassBack({
           mat: true,
           onTap: () => {
-            router.back();
+            if (this.showDownloads) {
+              this.showDownloads = false;
+            } else {
+              router.back();
+            }
           }
         })
-        PageTitle({ text: '分来源订阅池', fs: 18 })
+        PageTitle({ text: this.showDownloads ? '下载中心' : '分来源订阅池', fs: 18 })
         Blank()
-        GlassCapsule({
+        if (!this.showDownloads) {
+          GlassCapsule({
           label: this.viewMode === 'swipe' ? '卡片墙' : '极速滑卡',
           active: this.viewMode === 'swipe',
           mat: true,
@@ -588,7 +967,8 @@ struct SubscriptionPoolPage {
             this.dragX = 0;
             this.load();
           }
-        })
+          })
+        }
       }
       .height(46)
       .alignItems(VerticalAlign.Center)
@@ -1211,9 +1591,17 @@ struct SubscriptionPoolPage {
         Stack({ alignContent: Alignment.Top }) {
           SettingsAmbientGlow()
 
+          if (this.showDownloads) {
+            Column() {
+              DownloadCenter({ onClose: () => { this.showDownloads = false; } })
+            }.padding({ top: this.barH() + 6 }).width('100%').height('100%')
+          } else {
           Scroll() {
             Column({ space: 12 }) {
               Column().height(this.barH() + 6)
+              Row() {
+                GlassCapsule({ label: '下载中心', mat: true, onTap: () => { this.showDownloads = true; } })
+              }.width('100%').justifyContent(FlexAlign.End)
 
               // 库存物理分离提示条 + 视图三段切换 + 批量挑选开关
               Column({ space: 10 }) {
@@ -1412,7 +1800,7 @@ struct SubscriptionPoolPage {
             } else {
               ForEach(this.items, (it: PoolItem) => {
                 this.PoolItemCard(it)
-              }, (it: PoolItem) => `pool-${it.id}-${it.state}-${it.updated_at}-${it.delivery?.state}-${this.targetLabel(it)}-${this.batchMode ? 1 : 0}-${this.isSelected(it.id) ? 1 : 0}`)
+              }, (it: PoolItem) => `pool-${it.id}-${it.state}-${it.updated_at}-${it.delivery?.state}-${this.targetLabel(it)}-${this.batchMode ? 1 : 0}-${this.isSelected(it.id) ? 1 : 0}-${this.choices !== null ? 1 : 0}`)
             }
 
             if (this.batchMode && this.selectedIds.length > 0) {
@@ -1426,11 +1814,12 @@ struct SubscriptionPoolPage {
         .height('100%')
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
+          }
       }
       .width('100%')
       .height('100%')
 
-      if (this.batchMode && this.selectedIds.length > 0) {
+      if (!this.showDownloads && this.batchMode && this.selectedIds.length > 0) {
         Row({ space: 8 }) {
           Button(this.batchBusy ? '处理中…' : `想要 (${this.selectedIds.length})`)
             .layoutWeight(1)
