@@ -33,6 +33,7 @@ from server.db.connection import utc_now_iso
 from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import BadFilterError
 from server.ingest.inventory import owned_condition
+from server.media import story_art
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
 from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
@@ -578,13 +579,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 story_title = str(pg.get("_story_title"))
             if not epigraph and (pg.get("_epigraph") or pg.get("epigraph")):
                 epigraph = str(pg.get("_epigraph") or pg.get("epigraph"))
-            ftimes = pg.get("frame_times")
-            if isinstance(ftimes, list) and len(ftimes) >= 3:
-                t0, t1, t2 = int(ftimes[0]), int(ftimes[1]), int(ftimes[2])
-            else:
-                t0 = s_ms + max(0, (e_ms - s_ms) // 6)
-                t1 = s_ms + max(0, (e_ms - s_ms) // 2)
-                t2 = s_ms + max(0, (e_ms - s_ms) * 5 // 6)
+            t0, t1, t2 = story_art.frame_slots(pg, s_ms, e_ms)
             pg["idx"] = p_idx
             pg["start_ms"] = s_ms
             pg["end_ms"] = e_ms
@@ -675,6 +670,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         item_id: int,
         style: str = "ultimate",
         format: str = "html",
+        illustrated: bool = False,
         plot_only: int = 0,
         previous: bool = False,
         revision: str = "",
@@ -694,7 +690,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 revision=revision,
                 voice_revision=voice_revision,
                 user_id=principal.user_id,
+                illustrated=illustrated,
+                artwork=lambda pages: story_art.collect(ctx, cid, pages, resolve_allowed_library_keys(ctx, principal)),
             )
+        except story_art.NoIllustration as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except chapter_voice.Changed as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -702,7 +702,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return Response(
             content=body.encode("utf-8"),
             media_type=mime,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                     "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.post("/chapters/analyze")
@@ -974,21 +975,34 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.discovery.get_actor_co_actors(aid, limit=limit, offset=offset, search=search, gender=gender)
 
     @router.get("/vision/portrait")
-    def portrait(src: str, box: str = "", mode: str = "crop",
+    def portrait(src: str, box: str = "", mode: str = "crop", actor_id: int = 0, item_id: int = 0,
                  principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)):
+        if mode in ("wardrobe", "wardrobe-full"):
+            if not (0 < actor_id < 2**63 and 0 < item_id < 2**63):
+                raise HTTPException(400, "请从演员衣橱重新打开这张图")
+            assert_item_allowed(ctx, principal, item_id=item_id)
         try:
-            data = ctx.vision.render_portrait(src.strip(), box.strip(), mode)
+            if mode == "wardrobe-full":
+                if "." not in src:
+                    raise PermissionError("请从造型相册查看原图")
+                original, _ = ctx.vision.wardrobe_image(src.strip(), actor_id, item_id)
+                path = ctx.vision.local_image_path(original)
+                return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
+                                                   "X-Content-Type-Options": "nosniff"})
+            data = ctx.vision.render_portrait(src.strip(), box.strip(), mode, actor_id=actor_id, item_id=item_id)
         except PermissionError as exc:
             raise HTTPException(403, "请使用公开图片或媒体库内的图片") from exc
         except (OSError, httpx.HTTPError) as exc:
             raise HTTPException(404, "原图暂不可读，请检查挂载和代理") from exc
         except (ValueError, SyntaxError, Image.DecompressionBombError) as exc:
             raise HTTPException(400, "图片格式、尺寸或裁切范围无效") from exc
-        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+        cache = "private, max-age=86400" if mode == "wardrobe" else "public, max-age=604800"
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": cache})
 
     @router.get("/actors/{aid}/wardrobe")
     def compat_actor_wardrobe(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
-        return ctx.vision.build_actor_wardrobe(aid, user_id=principal.user_id)
+        return ctx.vision.build_actor_wardrobe(aid, user_id=principal.user_id,
+                                              allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.get("/actors/{aid}/contrast-box")
     def compat_actor_contrast_box(

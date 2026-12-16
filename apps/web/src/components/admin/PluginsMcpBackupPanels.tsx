@@ -2,7 +2,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { SiteRulesPanel } from './SiteRulesPanel';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 import { ExternalAccess } from './ExternalAccess';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -15,8 +15,10 @@ import {
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -44,21 +46,42 @@ import {
   toggleV1LlmPause,
   triggerHotBackup,
   updatePluginConfig,
+  updatePluginPurposes,
   type PluginDescriptor,
 } from '@/api/averaV1';
 import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import {
+  DownloadToolsHint,
+  PluginEmptyState,
+  PluginFilterBar,
+  PluginPurposeBadges,
+  PluginPurposeEditor,
+  SMALL_PLUGIN_THRESHOLD,
+  computePluginFacets,
+  filterPlugins,
+  formatPurposeSaveError,
+  getOrderedPurposes,
+  getPluginAuthor,
+  hasManualPurposeOverride,
+  isLocalPlugin,
+  isPluginError,
+  normalizePurposeOptions,
+  shouldShowDownloadHint,
+  type PluginFilterState,
+  type PluginViewItem,
+} from './PluginFilters';
 
 /* =========================================================================
  * 插件市场（按 config_schema 自动渲染设置表单）+ 原生 MCP + 设备会话与作用域令牌
  * ========================================================================= */
 export const PluginsAndMcpPanel: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: pluginsRes, refetch: refetchPlugins, isError: pluginError } = useQuery({ queryKey: ['v1-plugins'], queryFn: fetchPlugins });
-  const [params, setParams] = useSearchParams();
   const { scope } = useMemoryAccess();
+  const { data: pluginsRes, refetch: refetchPlugins, isError: pluginError } = useQuery({ queryKey: ['v1-plugins', scope], queryFn: fetchPlugins });
+  const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'mcp' ? 'mcp' : (params.get('group') || params.get('site')) ? 'sites' : params.get('sub');
   const access = tab === 'mcp' || tab === 'userscript';
   const download = tab === 'downloads';
@@ -93,7 +116,39 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const [runningActionKey, setRunningActionKey] = useState('');
   const [actionResults, setActionResults] = useState<Record<string, { label: string; data: Record<string, unknown> }>>({});
   const [pickedNums, setPickedNums] = useState<Record<string, string[]>>({});
-  const plugins = useMemo(() => {
+  const [filters, setFilters] = useState<PluginFilterState>({
+    query: '',
+    purpose: '',
+    status: 'all',
+    source: 'all',
+  });
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [editingPurposeId, setEditingPurposeId] = useState('');
+  const [purposeDraft, setPurposeDraft] = useState<string[]>([]);
+  const [savingPurposeId, setSavingPurposeId] = useState('');
+  const [purposeError, setPurposeError] = useState('');
+  const scopeRef = useRef(scope);
+  const purposeReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    scopeRef.current = scope;
+    purposeReqSeqRef.current += 1;
+    setDrafts({});
+    setFilters({ query: '', purpose: '', status: 'all', source: 'all' });
+    setExpandedPluginId('');
+    setPickedNums({});
+    setEditingPurposeId('');
+    setPurposeDraft([]);
+    setSavingPurposeId('');
+    setPurposeError('');
+  }, [scope]);
+
+  const backendPurposeOptions = useMemo(
+    () => normalizePurposeOptions(pluginsRes?.purpose_options),
+    [pluginsRes],
+  );
+
+  const plugins = useMemo<PluginViewItem[]>(() => {
     const raw = Array.isArray(pluginsRes?.items) ? pluginsRes.items : [];
     return raw.map((item) => {
       const m = (item.manifest || {}) as Record<string, unknown>;
@@ -119,6 +174,137 @@ export const PluginsAndMcpPanel: React.FC = () => {
       };
     });
   }, [pluginsRes]);
+
+  useEffect(() => {
+    if (editingPurposeId && !savingPurposeId && !plugins.some((p) => p.id === editingPurposeId)) {
+      setEditingPurposeId('');
+      setPurposeDraft([]);
+      setPurposeError('');
+    }
+  }, [editingPurposeId, savingPurposeId, plugins]);
+
+  const downloadBridgePlugin = useMemo(
+    () => plugins.find((p) => p.id === 'download_bridge'),
+    [plugins],
+  );
+  const extensionPlugins = useMemo(
+    () => plugins.filter((p) => p.id !== 'download_bridge'),
+    [plugins],
+  );
+  const canEditPurposes = backendPurposeOptions.length > 0;
+  const allowLegacySlotFallback = !canEditPurposes;
+  const facets = useMemo(
+    () => computePluginFacets(extensionPlugins, backendPurposeOptions, filters.purpose),
+    [extensionPlugins, backendPurposeOptions, filters.purpose],
+  );
+  const hasActiveFilter = Boolean(
+    filters.query.trim() || filters.purpose || filters.status !== 'all' || filters.source !== 'all',
+  );
+  const isSmallCollection = extensionPlugins.length <= SMALL_PLUGIN_THRESHOLD;
+  const filtersVisible = !download && extensionPlugins.length > 0 && (!isSmallCollection || searchOpen || hasActiveFilter);
+  const filteredExtensionPlugins = useMemo(
+    () => filterPlugins(extensionPlugins, filters, facets.purposeLabelMap, allowLegacySlotFallback),
+    [extensionPlugins, filters, facets.purposeLabelMap, allowLegacySlotFallback],
+  );
+  const visiblePlugins = useMemo(() => {
+    if (download) return downloadBridgePlugin ? [downloadBridgePlugin] : [];
+    return filteredExtensionPlugins;
+  }, [download, downloadBridgePlugin, filteredExtensionPlugins]);
+  const showDownloadHint = useMemo(
+    () =>
+      !download &&
+      shouldShowDownloadHint(
+        filters.query,
+        filters.purpose,
+        facets.purposeLabelMap,
+        allowLegacySlotFallback,
+        downloadBridgePlugin,
+      ),
+    [download, filters.query, filters.purpose, facets.purposeLabelMap, allowLegacySlotFallback, downloadBridgePlugin],
+  );
+
+  const updateFilters = (patch: Partial<PluginFilterState>) => {
+    setFilters((prev) => ({ ...prev, ...patch }));
+  };
+
+  const clearFilters = () => {
+    setFilters({ query: '', purpose: '', status: 'all', source: 'all' });
+  };
+
+  const openDownloadsTab = () => {
+    setConfigError('');
+    setParams({ tab: 'plugins', sub: 'downloads' });
+  };
+
+  const togglePurposeEditor = (p: PluginViewItem) => {
+    if (savingPurposeId) return;
+    if (editingPurposeId === p.id) {
+      setEditingPurposeId('');
+      setPurposeDraft([]);
+      setPurposeError('');
+      return;
+    }
+    const validIds = new Set(backendPurposeOptions.map((opt) => opt.id));
+    const initial = getOrderedPurposes(p, backendPurposeOptions).filter((id) => validIds.has(id));
+    setEditingPurposeId(p.id);
+    setPurposeDraft(initial);
+    setPurposeError('');
+  };
+
+  const togglePurposeDraftOption = (purposeId: string) => {
+    setPurposeError('');
+    setPurposeDraft((prev) =>
+      prev.includes(purposeId) ? prev.filter((id) => id !== purposeId) : [...prev, purposeId],
+    );
+  };
+
+  const submitPluginPurposes = async (p: PluginViewItem, nextRaw: string[], resetToAuto = false) => {
+    if (savingPurposeId) return;
+    const validIds = new Set(backendPurposeOptions.map((opt) => opt.id));
+    const selectedSet = new Set(nextRaw.filter((id) => validIds.has(id)));
+    const orderedNext = resetToAuto
+      ? []
+      : backendPurposeOptions.map((opt) => opt.id).filter((id) => selectedSet.has(id));
+
+    if (!resetToAuto && orderedNext.length === 0) {
+      setPurposeError('请至少勾选 1 项有效用途，或点击「恢复自动」。');
+      return;
+    }
+
+    const reqSeq = ++purposeReqSeqRef.current;
+    const reqScope = scopeRef.current;
+    setSavingPurposeId(p.id);
+    setPurposeError('');
+    try {
+      const res = await updatePluginPurposes(p.id, orderedNext);
+      if (reqSeq !== purposeReqSeqRef.current || reqScope !== scopeRef.current) return;
+      if (!res || res.ok === false) {
+        throw new Error('未能保存用途分类，请确认管理员权限后重试。');
+      }
+      const refreshed = await refetchPlugins();
+      if (reqSeq !== purposeReqSeqRef.current || reqScope !== scopeRef.current) return;
+      const saved = refreshed.data?.items.find(item => (item.plugin_id || item.id) === p.id)?.purpose_override;
+      if (refreshed.isError || !saved || saved.length !== orderedNext.length || orderedNext.some(id => !saved.includes(id))) {
+        const text = '用途已提交，暂时无法核实结果。请刷新列表。';
+        setPurposeError(text);
+        pushToast(text, 'danger');
+        return;
+      }
+      setEditingPurposeId('');
+      setPurposeDraft([]);
+      setPurposeError('');
+      pushToast(orderedNext.length === 0 ? '已恢复自动用途分类' : '用途分类已保存', 'accent');
+    } catch (error) {
+      if (reqSeq !== purposeReqSeqRef.current || reqScope !== scopeRef.current) return;
+      const text = formatPurposeSaveError(error);
+      setPurposeError(text);
+      pushToast(text, 'danger');
+    } finally {
+      if (reqSeq === purposeReqSeqRef.current && reqScope === scopeRef.current) {
+        setSavingPurposeId('');
+      }
+    }
+  };
 
   const getDraft = (p: PluginDescriptor) => drafts[p.id] ?? p.config ?? {};
   const patchDraft = (pid: string, key: string, val: unknown, base: Record<string, unknown>) => {
@@ -175,23 +361,59 @@ export const PluginsAndMcpPanel: React.FC = () => {
         : <div className="glass-card p-4 sm:p-6 space-y-4">
         <SectionHeader
           title={download ? '下载工具' : '插件与扩展'}
-          badge={download ? undefined : `${plugins.filter(p => p.id !== 'download_bridge').length} 款`}
+          badge={
+            download
+              ? undefined
+              : hasActiveFilter
+                ? `${filteredExtensionPlugins.length} / ${extensionPlugins.length} 款`
+                : `${extensionPlugins.length} 款`
+          }
           subtitle={download ? '手动复制链接无需设置。' : '管理已安装的功能与内容来源。'}
           action={
-            <GlassCapsule
-              size="sm"
-              onClick={async () => {
-                await reloadPlugins();
-                pushToast('已刷新全部插件', 'accent');
-                await refetchPlugins();
-              }}
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> 刷新插件
-            </GlassCapsule>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!download && extensionPlugins.length > 0 && isSmallCollection ? (
+                <GlassCapsule
+                  size="sm"
+                  active={filtersVisible}
+                  aria-expanded={filtersVisible}
+                  onClick={() => {
+                    if (filtersVisible && hasActiveFilter) {
+                      clearFilters();
+                      setSearchOpen(false);
+                    } else {
+                      setSearchOpen((prev) => !prev);
+                    }
+                  }}
+                >
+                  <Search className="w-3.5 h-3.5" /> {filtersVisible ? '收起筛选' : '查找'}
+                </GlassCapsule>
+              ) : null}
+              <GlassCapsule
+                size="sm"
+                onClick={async () => {
+                  await reloadPlugins();
+                  pushToast('已刷新全部插件', 'accent');
+                  await refetchPlugins();
+                }}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新插件
+              </GlassCapsule>
+            </div>
           }
         />
 
-        {pluginError && <button className="text-sm text-[var(--ink)]" onClick={() => void refetchPlugins()}>暂时读不到插件列表，点此重试</button>}
+        {pluginError && <button type="button" className="text-sm text-[var(--ink)]" onClick={() => void refetchPlugins()}>暂时读不到插件列表，点此重试</button>}
+        {filtersVisible ? (
+          <PluginFilterBar
+            filters={filters}
+            facets={facets}
+            filteredCount={filteredExtensionPlugins.length}
+            hasActiveFilter={hasActiveFilter}
+            onChange={updateFilters}
+            onClear={clearFilters}
+          />
+        ) : null}
+        {showDownloadHint ? <DownloadToolsHint onOpenDownloads={openDownloadsTab} /> : null}
         {download && <div className="text-sm leading-relaxed space-y-3 max-w-3xl">
           <p>请填入你自己的接收脚本地址，由运行 AVera 的设备访问。脚本负责登录网盘、离线下载或转存。这里只接收地址，不填网盘官网、账号或 Cookie。</p>
           <details className="text-[var(--text-dim)] text-xs rounded-xl bg-[var(--soft)] p-3">
@@ -201,10 +423,13 @@ export const PluginsAndMcpPanel: React.FC = () => {
             <p>target 可为 115、pikpak 或 other。已接收请返回 HTTP 200 与 <code>{'{"accepted":true}'}</code>，明确拒绝请返回 <code>{'{"accepted":false}'}</code>。结果不明时请先到工具核对，系统不会自动重发。</p>
           </details>
           {configError && <p role="alert" className="text-[var(--danger)]">{configError}</p>}
-          {pluginsRes && !plugins.some(p => p.id === 'download_bridge') && <p>没有找到接收插件，仍可到订阅池复制链接。</p>}
+          {pluginsRes && !downloadBridgePlugin && <p>没有找到接收插件，仍可到订阅池复制链接。</p>}
         </div>}
+        {!download && extensionPlugins.length > 0 && visiblePlugins.length === 0 ? (
+          <PluginEmptyState onClear={clearFilters} />
+        ) : (
         <div className={download ? 'max-w-3xl' : 'grid grid-cols-1 lg:grid-cols-2 gap-4'}>
-          {plugins.filter(p => (p.id === 'download_bridge') === download).map((p) => {
+          {visiblePlugins.map((p) => {
             const props = p.config_schema?.properties ?? {};
             const cfg = getDraft(p);
             const actRes = actionResults[p.id];
@@ -218,31 +443,69 @@ export const PluginsAndMcpPanel: React.FC = () => {
             const selectableList = [...upgradeList, ...brandNewList].filter((x) => typeof x?.number === 'string' && x.number);
             const hasPickAction = Boolean(p.actions?.some((a) => a.id === 'pick_numbers'));
             const curPicked = pickedNums[p.id] ?? [];
+            const cardHasError = isPluginError(p);
+            const orderedPurposes = getOrderedPurposes(p, backendPurposeOptions);
+            const author = getPluginAuthor(p);
+            const localSource = isLocalPlugin(p);
+            const isEditingPurpose = !download && editingPurposeId === p.id;
+            const hasPurposeOverride = hasManualPurposeOverride(p);
             return (
-              <div key={p.id} className="min-w-0 p-3 sm:p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+              <div
+                key={p.id}
+                className={`min-w-0 p-3 sm:p-4 rounded-2xl bg-white/[0.03] border space-y-3 ${
+                  cardHasError ? 'border-[var(--danger)]' : 'border-[var(--stroke)]'
+                }`}
+              >
                 <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 basis-48">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                       <Puzzle className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                      <span className="text-sm font-bold text-white">{p.name}</span>
-                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)]">
-                        {({ sources: '来源', scrapers: '刮削', enrichers: '补全', actions: '操作', automations: '自动任务', themes_widgets: '外观' } as Record<string, string>)[p.slot] || p.slot}
-                      </span>
-                      {p.source_type === 'local' ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80">
-                          私有
+                      <span className="text-sm font-bold text-white break-words">{p.name}</span>
+                      <PluginPurposeBadges
+                        purposes={orderedPurposes}
+                        activePurpose={download ? '' : filters.purpose}
+                        purposeLabelMap={facets.purposeLabelMap}
+                        allowLegacySlotFallback={allowLegacySlotFallback}
+                      />
+                      {localSource ? (
+                        <span
+                          title="本地自装插件"
+                          className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80"
+                        >
+                          自装
                         </span>
                       ) : null}
                       <span className="text-[10px] text-[var(--text-faint)]">v{p.version}</span>
+                      {!download && author ? (
+                        <span className="text-[10px] text-[var(--text-faint)] break-all">· {author}</span>
+                      ) : null}
+                      {!download && canEditPurposes ? (
+                        <button
+                          type="button"
+                          aria-expanded={isEditingPurpose}
+                          aria-label={`调整 ${p.name} 的用途分类`}
+                          disabled={Boolean(savingPurposeId)}
+                          onClick={() => togglePurposeEditor(p)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-[var(--text-faint)] hover:text-[var(--ink)] hover:bg-[var(--hover)] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Tag className="w-3 h-3 shrink-0" />
+                          <span>{isEditingPurpose ? '收起用途' : hasPurposeOverride ? '已调用途' : '调整用途'}</span>
+                        </button>
+                      ) : null}
                     </div>
-                    {!download && p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
-                    {p.error ? <p className="text-xs text-[var(--danger)] mt-1">加载异常：{p.error}</p> : null}
+                    {!download && p.description ? <p className="text-xs text-[var(--text-dim)] mt-1 break-words">{p.description}</p> : null}
+                    {cardHasError ? (
+                      <p role="alert" className="text-xs text-[var(--danger)] mt-1 break-words">
+                        加载异常：{p.error || p.status || '插件未正常加载'}
+                      </p>
+                    ) : null}
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     {!download && Object.keys(props).length > 0 ? (
                       <GlassCapsule
                         size="sm"
                         active={expandedPluginId === p.id}
+                        aria-expanded={expandedPluginId === p.id}
                         onClick={() => setExpandedPluginId((cur) => (cur === p.id ? '' : p.id))}
                       >
                         {expandedPluginId === p.id ? '收起配置' : '配置'}
@@ -258,6 +521,26 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     </GlassCapsule>}
                   </div>
                 </div>
+
+                {isEditingPurpose ? (
+                  <PluginPurposeEditor
+                    plugin={p}
+                    options={backendPurposeOptions}
+                    selected={purposeDraft}
+                    purposeLabelMap={facets.purposeLabelMap}
+                    saving={savingPurposeId === p.id}
+                    error={purposeError}
+                    onToggleOption={togglePurposeDraftOption}
+                    onSave={() => void submitPluginPurposes(p, purposeDraft, false)}
+                    onResetAuto={() => void submitPluginPurposes(p, [], true)}
+                    onCancel={() => {
+                      if (savingPurposeId) return;
+                      setEditingPurposeId('');
+                      setPurposeDraft([]);
+                      setPurposeError('');
+                    }}
+                  />
+                ) : null}
 
                 {/* Schema 自动渲染表单（渐进披露：点「配置」才展开，平时零表单噪音） */}
                 {Object.keys(props).length > 0 && (download || expandedPluginId === p.id) ? (
@@ -445,6 +728,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
             );
           })}
         </div>
+        )}
         {download && <Link to="/radar?mode=pool" className="text-sm inline-flex text-[var(--ink)]">前往订阅池选择链接 ›</Link>}
       </div>}
     </div>

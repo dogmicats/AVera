@@ -1,6 +1,8 @@
 """Evidence for long fiction. The plot outline is an index, never the sole source."""
 from __future__ import annotations
 
+import re
+
 # Characters after adding line numbers. This comfortably fits a normal chapter.
 # Very talkative sources retain turns across the full interval in a bounded window.
 CAPTION_LIMIT = 3400
@@ -74,3 +76,104 @@ def transcript(cues: list, quote_ms: int = 0, *, budget: int = CAPTION_LIMIT) ->
         if room < 16 or radius > size // sections + 1:
             break
     return render(sorted(chosen))
+
+
+# The original self writer used at most ten short lines. The full cue list
+# remains the source of truth for timing, analysis and dialogue attribution.
+_WRITE_LIMIT = 10
+_BOUNDARY = re.compile(r"^(?:不|别|停|不要|住手|不行|等等|不可以|我不愿意|放开|算了|やめて|いや|だめ|no|stop)$", re.I)
+
+
+def writing_evidence(cues: list, quote_ms: int = 0, *, condensed: bool = False) -> str:
+    """Small adjacent excerpts, separated at gaps. Preserve pivotal short replies.
+
+    Never hand prose generation a caption stream to imitate. Keep the original
+    line numbers available for optional illustration hints. On revision let
+    the writer see the underlying event and only the most relevant exchange.
+    """
+    if not cues:
+        return ""
+    limit = 4 if condensed else _WRITE_LIMIT
+    texts = [re.sub(r"[\W_]+", "", str(c.text)).casefold() for c in cues]
+    chosen: set[int] = set()
+
+    def add(i: int) -> None:
+        if 0 <= i < len(cues) and len(chosen) < limit and texts[i]:
+            chosen.add(i)
+
+    def beside(i: int) -> None:
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(cues) and abs(cues[j].start_ms - cues[i].start_ms) <= 12000:
+                add(j)
+
+    if len(cues) <= limit:
+        chosen.update(range(len(cues)))
+    else:
+        pivot = min(range(len(cues)), key=lambda i: abs(cues[i].start_ms - quote_ms)) if quote_ms else None
+        if pivot is not None:
+            add(pivot)
+        boundary = next((i for i, s in enumerate(texts) if _BOUNDARY.fullmatch(s)), None)
+        if boundary is not None:
+            add(boundary)
+            beside(boundary)
+        if pivot is not None:
+            beside(pivot)
+
+        # Sample across the entire scene like the original writer, but do
+        # not let frequent filler crowd out distinct statements or the end.
+        unique = {}
+        for i, s in enumerate(texts):
+            if len(s) >= 3:
+                unique.setdefault(s, i)
+        if not unique:
+            for i, s in enumerate(texts):
+                if s:
+                    unique.setdefault(s, i)
+        covered = {texts[i] for i in chosen}
+        pool = [i for s, i in unique.items() if s not in covered]
+        room = limit - len(chosen)
+        if len(pool) > room > 0:
+            # Keep some space to give at least one exchange its context.
+            count = max(1, room - (min(3, room // 2) if not chosen else 0))
+            stride = max(1, len(pool) // count)
+            picks = pool[::stride][:count]
+            picks[-1] = pool[-1]
+        else:
+            picks = pool[:room]
+        for i in picks:
+            add(i)
+        for i in picks:
+            beside(i)
+            if len(chosen) >= limit:
+                break
+
+    excerpts: list[str] = []
+    previous = None
+    for i in sorted(chosen):
+        text = " ".join(str(cues[i].text).split())
+        if len(text) > 60:
+            text = text[:36] + "…" + text[-20:]
+        if previous is not None:
+            excerpts.append(" | " if i == previous + 1 and cues[i].start_ms - cues[previous].end_ms <= 12000 else " … ")
+        excerpts.append(f"#{int(cues[i].line_no)} {text}")
+        previous = i
+    return "".join(excerpts)
+
+
+def illustration_times(cues: list, start: int, end: int, anchor: int = 0) -> list[int]:
+    """Use actual local timestamps. Never ask the writer to reconstruct a video."""
+    times = sorted({int(c.start_ms) for c in cues if start <= c.start_ms < end})
+    span = end - start
+    gap = max(3500, span // 5)
+    if len(times) < 3 or times[-1] - times[0] < 2 * gap:
+        return []
+    # The middle frame is also used for an offline edition. Prefer a verified
+    # cue close to the centre, leaving room on both sides of the same scene.
+    centre = anchor if start + span // 3 <= anchor <= end - span // 3 else start + span // 2
+    middle = [ms for ms in times if times[0] + gap <= ms <= times[-1] - gap]
+    if not middle:
+        return []
+    mid = min(middle, key=lambda ms: abs(ms - centre))
+    first = min((ms for ms in times if ms <= mid - gap), key=lambda ms: abs(ms - (start + span // 6)))
+    last = min((ms for ms in times if ms >= mid + gap), key=lambda ms: abs(ms - (start + span * 5 // 6)))
+    return [first, mid, last]

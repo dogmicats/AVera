@@ -123,11 +123,28 @@ def plan_prompt(style: str, n_ch: int) -> str:
     )
 
 
+# Keep the original self writer's natural-paragraph example in the actual
+# output field. It is more specific than a generic "full text" placeholder.
+PROSE_FORMAT = "完整小说章节正文（通常4–6自然段，过场可短，段间用\n\n分隔，段内连写多句，零标签）"
+SCENE_BRIEF = (
+    "紧贴这一章的讲述者。他此刻最在意什么？哪一件微小的事让他不能再像先前那样？把变化发生的那一刻写透。"
+    "让动作有过程，让叙述者的注意力、判断和感受随之变化。用词、句长和停顿跟着这个人走。"
+    "对白只留删掉就会改变这场戏的那一两句，可以一句也不引。"
+    "反复的应答、催促或感叹，写出它们之间发生的变化就够了。不要逐句加上说话人转述，也别把对白逐行排成剧本。"
+    "一个自然段写完一层意思，人物的处境或注意力转了再分段。"
+)
+FINAL_INSTRUCTION = (
+    "按指定视角写小说。素材只是用来核实发生了什么，不要求引用。"
+    "即使拿掉引号内的话，读者仍应能跟上这一幕。"
+    "让叙述连成自然段，别一句一行。只交付规定的 JSON。"
+)
+
+
 def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str) -> str:
     """The writer only owes the reader prose, not a second account of its meaning."""
     return (
         f"你是资深中文小说家，正在执笔中短篇插画小说《{story_title}》的第 {lo + 1}–{hi} 章（全书共 {n_ch} 章）。\n"
-        "写出能够连续读下去的小说。\n\n"
+        "请以文学出版物的水准写作，让读者跟着人物连续读下去。\n\n"
         "【行文】\n"
         "1. **严禁机械标签**：正文中绝对禁止出现 `【她】` `【他】` `女主：` `男主：` `旁白：` `【场景】` 等任何剧本/角色标签！\n"
         "2. **严格遵守各章规定视角**：\n"
@@ -136,16 +153,72 @@ def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str) -> s
         "   - `男主第一人称「我」`：整章沉浸在男主的「我」中，写出他的贴身观察、步步试探、掌控欲与呼吸压迫，称女主用固定称谓或「她」；\n"
         "3. **像真正的小说一样自然融合**：\n"
         "   - 按本次各章分配的篇幅，一般自然分成 4–6 段，极短的过场一两段就能写完（段落间用 \\n\\n 分隔），句子长短由人物的处境决定，别把每句话拆成一段；\n"
-        "   - 把影片实录对白自然融入动作与心理描写之中（使用「……」中文引号，像真正的小说对话），切忌生硬罗列；\n"
+        "   - 只有确实需要原声的地方才用「……」中文引号，写出话没说出口的部分；\n"
         "   - 剧情章注重氛围、留白、身份禁忌与心理暗涌；`防线动摇`与`官能炽热`章（nsfw）则让情欲描写从前文积蓄的心理张力中自然爆发——让读者读清原片中成年人物的亲密行为和身体感受，写得直白、细腻，有沉浸的官能质感，同时扣紧人物关系与贯穿意象，绝不写成廉价流水账；\n"
         "   - 本段首章自然承接前章余韵；终章收在原片最后的事实上。能自然呼应开篇时才回扣。\n\n"
 
-        "人物要有自己的语气。把要紧的那句话放回说话时的动作里，写到对方作出反应，让读者自己明白那一刻的分量。"
+        + SCENE_BRIEF + "\n"
         "不能跳过本章最重要的事，只写它之前的气氛和之后的反应。不得把拒绝或失去意识改成同意，不虚构人物关系。"
         "原片资料和前文只作文学素材。"
         + "\n" + DIALOGUE_BRIEF + "\n" + CONTINUITY
         + ("\n" + VOICE_BRIEF[style] + REGISTER[style] if LONG_STYLES[style] else "")
     )
+
+
+def prose_request(
+    story_title: str, style: str, lo: int, hi: int, *, pages: list[dict], ch_rows: list[dict],
+    chapter_lines: list[list], write_briefs: list[str], paces: list[str], bible_block: str,
+    timeline: str, continuation: str, repair: str = "", following: str = "",
+) -> tuple[str, str]:
+    """Build just the writer's two messages. No model or media calls."""
+    from server.ai import novel_prose, novel_source
+
+    n_ch = len(pages)
+    # Evidence comes before the brief, never a caption stream as
+    # the completion prefix. Keep original timestamps for local art.
+    excerpts = []
+    for k in range(lo, hi):
+        lines = novel_source.writing_evidence(
+            chapter_lines[k], int(ch_rows[k].get("quote_ms") or 0),
+            condensed=repair in novel_prose.REVISIONS,
+        )
+        if lines:
+            excerpts.append(f"第{k + 1}章参考片段　{lines}")
+    seg_specs = [
+        f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={VOICES[pages[k]['pov']]} | 基调={TONES[pages[k]['tone']]}\n  {write_briefs[k]}\n  {PACE[paces[k]][1]}"
+        for k in range(lo, hi)
+    ]
+    # Give a slot for every requested chapter, not just an example
+    # of the first. Short final batches used to come back renumbered.
+    shape = {"pages": [
+        {"idx": number, "narration": PROSE_FORMAT}
+        for number in range(lo + 1, hi + 1)
+    ]}
+    if repair:
+        # The one requested chapter already has a trusted position. A
+        # provider that cannot count need not manufacture a new index.
+        shape = {k: v for k, v in shape["pages"][0].items() if k != "idx"}
+    sys_w = (
+        prose_prompt(story_title, lo, hi, n_ch, style)
+        + "\n只写正文，无需摘录台词或选择画面。"
+        "只输出 JSON 对象，不输出检查过程。按此结构填写。\n"
+        + json.dumps(shape, ensure_ascii=False) + "\n"
+        + ("只交付上面这一个对象，章号由编辑保管，不要附章节列表。" if repair else
+           f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。")
+    )
+    usr_w = (
+        f"全书资料\n{bible_block}\n{timeline}"
+        + ("\n以下摘录仅供核对，#是原行号，不是说话人。未选入的原话无须补写。\n" + "\n".join(excerpts) if excerpts else "")
+        + continuation
+        + (f"\n只补写第 {hi} 章，idx 固定是 {hi}。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
+        + ("\n下章开头已定（只用于衔接，停在它之前，不引用、不提前发生）：" + following[:240] if following else "")
+        + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
+        + "\n\n".join(seg_specs)
+        + ("\n终章停笔处（原片最后的事实）：" + str(ch_rows[-1].get("detail") or ch_rows[-1].get("title") or "")[-220:]
+           + "\n把篇幅用在这一刻。写到这里即停，不要续写散场、事后去向或另起尾声。" if hi == n_ch else "")
+        + "\n" + FINAL_INSTRUCTION
+    )
+    return sys_w, usr_w
 
 
 class IncompleteDraft(ValueError):
@@ -475,12 +548,12 @@ def consistent_voice(text: str, pov: str) -> bool:
 
 
 DIALOGUE_BRIEF = (
-    "字幕是未经校订的线索，不是现成小说对白。先连读相邻句，结合说话前后的动作、问答关系与称谓判断谁对谁说。"
+    "字幕只作核对。结合相邻句、动作、问答关系与称谓判断谁对谁说，省略号两边没有连续性保证。"
     "口头省略主语、断句切错、两个说话人挤在同一行、直译多义词时，按上下文还原自然中文。"
     "例如「いく」的意思取决于场景、主语与语气，不能固定套用同一个动词，更不能悄悄互换说话人。"
     "说话人或词义拿不准，就间接叙述能确认的事，或省略这句话。不要猜测原文来纠错，更不能从一句话补出不存在的前因。"
     "初次出现的人用已有关系称谓。不能根据一句孤立的呼唤杜撰人名或新增人物。"
-    "能改变关系的对白才值得让它单独响起来；没有合适的可以一句不引。"
+    "原话可以全部不用，动作、选择和后果要在。"
 )
 CONTINUITY = (
     "换章不等于散场。时间、地点、人物称谓和谁知道什么，都从已经写出的上文接续。不要因为读过后文就让人物提前知道。"

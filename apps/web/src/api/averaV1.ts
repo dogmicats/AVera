@@ -1622,6 +1622,9 @@ export async function sniffLinksForItem(canonicalKey: string, active = false, so
 // --- 9. Plugins Marketplace (Schema-driven Form Rendering) & Native MCP & Sessions ---
 export interface PluginDescriptor {
   id: string;
+  purposes?: string[];
+  auto_purposes?: string[];
+  purpose_override?: string[];
   plugin_id?: string;
   name: string;
   version: string;
@@ -1655,8 +1658,15 @@ export interface PluginDescriptor {
 
 export type PluginAction = { plugin_id: string; id: string; label: string; delivery?: boolean; requires_admin?: boolean; placement?: string; mount?: string };
 
-export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; summary?: Record<string, unknown> & { actions?: PluginAction[] } }> {
+export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; purpose_options?: Array<{ id: string; label: string }>; summary?: Record<string, unknown> & { actions?: PluginAction[] } }> {
   return transport.request('/api/v1/plugins');
+}
+
+export async function updatePluginPurposes(pluginId: string, purposes: string[]): Promise<{ ok: boolean }> {
+  return transport.request(`/api/v1/plugins/${encodeURIComponent(pluginId)}/purposes`, {
+    method: 'PUT',
+    body: JSON.stringify({ purposes }),
+  });
 }
 
 export async function updatePluginConfig(

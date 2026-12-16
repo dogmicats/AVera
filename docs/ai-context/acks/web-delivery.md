@@ -909,3 +909,17 @@ P 服务端登记　插件用途分类 server/plugins/{manager,purposes}.py、se
 Windows 桌面、Android 和鸿蒙独立客户端包及离线验收材料留存。安卓、桌面核实样片播放，鸿蒙模拟器核到定位与换号，ARM 真机播放待验。最近任务实验出现瞬时露帧，未启用。
 
 高额度 Neon 负责两端个人评分与鸿蒙换号页面候选，主线复核接口条件、星级、旧账号栈、缓存及读请求，再在独立样库复验。保留旧端既有评分用语，未擅改首页、任务预览或播放行为。
+
+P 导出端登记　网页 api/client.ts 仅增加图文要求，保留已有其他会话本地差异。鸿蒙 common/ChaptersApi.ets、pages/StoryModePage.ets。Flutter lib/pages/detail_page.dart lib/core/api_client.dart lib/core/story_export.dart android/app/src/main/kotlin/io/github/dogmicats/avera/MainActivity.kt ios/Runner/AppDelegate.swift test/story_export_test.dart。系统保存使用独立通道，只允许用户明确点击后选择位置，播放通道、权限与内核保持原样。Neon 高额度单端顺次提出候选，主线复核整合。
+
+P 衣橱补充　server/media/wardrobe_portrait.py 收口单人头像参照、同一张图逐脸核对、保守取景。复用本地已有模型，参照特征仅作限量短时内存缓存，禁止额外下载、上传或持久化向量。画像路由校验所属作品、人物和可见库。本批不改其他人像、衣着打分或视觉检索。
+
+Q 网页第一步登记　apps/web/src/components/media/{PosterCard,CreatorWallView,LibraryCoverHint}.tsx，types/amane.ts 小字段增量。高额度 Neon 在独立副本处理无图状态，保留有图和本地新装首屏。后台由主线另作事实核实，同步移动端。
+
+P 合用 server/media/scene_art.py 已有单片本地取景函数。仅公开内部名称供导出调用，保留其多片源拒绝猜测、云盘与 STRM 拦截、临时文件和容量上限。
+
+### 05R4-P · 2026-12-16 10:59:32 · 把章节写回故事、离线图文、人物取景与插件用途
+
+8780 已更新。两稿图文导出、写作输入和结尾核对、衣橱目标取景、插件自动分类已留存。真实试写限两章，授权已用尽。国产片与网盘展示另批独立推进。
+
+前端、复核、续接分别处理。两端可在本机运行 `python -B .avera-local/partners/work.py status` 查询主题。实作按产品主题续接，由同一条会话接收变动片段和经核实的结论，指明接受或退回的差异。敏感材料、历史稿件和密钥不送审。评审独立只读。续接失败先核实身份/额度，必要时只带最小交接开新话题。插件主题同一会话第二次只交付三行差异。已验证续接，未将账单变化当作结论。

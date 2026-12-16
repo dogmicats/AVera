@@ -211,7 +211,7 @@ def scene_options(db, item_ids: Iterable[int]) -> dict[int, bool]:
     return possible
 
 
-def _snap(ctx, iid: int, at_ms: int) -> Path | None:
+def snap_local_frame(ctx, iid: int, at_ms: int) -> Path | None:
     if at_ms <= 0:
         return None
     with ctx.db.catalog_db() as conn:
@@ -254,7 +254,7 @@ def _snap(ctx, iid: int, at_ms: int) -> Path | None:
 
 
 def scene_image(ctx, iid: int, idx: int, at_ms: int) -> tuple[Path, str] | None:
-    snap = _snap(ctx, iid, at_ms)
+    snap = snap_local_frame(ctx, iid, at_ms)
     if snap:
         return snap, "image/jpeg"
     with ctx.db.catalog_db() as conn:

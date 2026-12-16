@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.plugins import purposes
 from server.media.classifier import (
     clear_all_custom_content_types,
     register_custom_content_type,
@@ -67,7 +68,8 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
         "author": str(data.get("author") or ""),
         "entry": entry,
         "config_schema": data.get("config_schema") if isinstance(data.get("config_schema"), dict) else {},
-        "actions": data.get("actions") if isinstance(data.get("actions"), list) else [],
+        "actions": [a for a in data["actions"] if isinstance(a, dict)] if isinstance(data.get("actions"), list) else [],
+        "purposes": purposes.normalized(data.get("purposes")),
         "hooks": data.get("hooks") if isinstance(data.get("hooks"), list) else [],
         "default_enabled": bool(data.get("default_enabled", True)),
     }
@@ -126,7 +128,10 @@ class PluginManager:
         return httpx.Client(**kw)
 
     def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "",
-                  declarations: list[dict] | None = None) -> SimpleNamespace:
+                  declarations: list[dict] | None = None,
+                  registrations: set[str] | None = None) -> SimpleNamespace:
+        labels = registrations if registrations is not None else set()
+
         def ingest_creator_trends(items: list[dict], *, source_name: str = "",
                                   distill_with_llm: bool = False) -> dict:
             if self.creator_trends_ingestor is None:
@@ -150,10 +155,12 @@ class PluginManager:
             if not lib or not callable(open_export) or not provider.valid():
                 raise ValueError("本地保存需要指定媒体库、授权范围和完整媒体读取方法。")
             self._media_exports.setdefault(plugin_id, {})[lib] = provider
+            labels.add("transfer")
 
         def register_creator_trend_provider(fn: Any) -> None:
             if not callable(fn):
                 raise ValueError("热榜插件需要提供可调用的获取方法")
+            labels.update(("discover", "media"))
             self._creator_trend_providers[plugin_id] = {
                 "fn": fn, "ingest": ingest_creator_trends, "name": plugin_name or plugin_id,
                 "source_name": config.get("source_name") or plugin_name or plugin_id,
@@ -175,6 +182,7 @@ class PluginManager:
 
         def on_event(event_name: str, fn: Any) -> None:
             self._event_hooks.setdefault(event_name, []).append((plugin_id, fn))
+            labels.add("automation")
 
         def ingest_pool(
             items: list[dict[str, Any]],
@@ -243,6 +251,7 @@ class PluginManager:
                     schedule_mode=mode,
                     fix_hint=entry["fix_hint"],
                 )
+            labels.add("automation")
             return {"ok": True, "job_id": jid, "schedule_mode": mode, "sla_minutes": sla}
 
         def get_http_client(
@@ -261,12 +270,15 @@ class PluginManager:
 
         def register_content_type(spec: dict[str, Any]) -> dict[str, Any]:
             """Register a custom content_type category (dynamically visible in Classifier, Onboarding Picker & Filters)."""
-            return register_custom_content_type(spec, plugin_id=plugin_id)
+            registered = register_custom_content_type(spec, plugin_id=plugin_id)
+            labels.add("organize")
+            return registered
 
         def register_wash_filter(fn: Any) -> None:
             """Register a wash-engine filter callback `(groups) -> set[str] | dict[str, str]` to protect/exclude groups."""
             if callable(fn):
                 self._wash_filters.append((plugin_id, fn))
+                labels.add("organize")
 
         def get_config(key: str | None = None, default: Any = None) -> Any:
             """Read the latest persisted plugin config_json from user.db without requiring reload."""
@@ -461,7 +473,7 @@ class PluginManager:
         with self.db.user_db() as uconn:
             existing_rows = {
                 r["plugin_id"]: dict(r)
-                for r in uconn.execute("SELECT plugin_id, enabled, config_json FROM plugin_registry").fetchall()
+                for r in uconn.execute("SELECT plugin_id, enabled, config_json, manifest_json, source_type FROM plugin_registry").fetchall()
             }
 
         # IMPORTANT: Do NOT hold an outer user.db write transaction while running plugin setup_fn(),
@@ -503,8 +515,12 @@ class PluginManager:
                     sys.modules[mod_name] = mod
                     spec.loader.exec_module(mod)
                     setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
+                    labels: set[str] = set()
                     if callable(setup_fn):
-                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], declarations=manifest["actions"]))
+                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"],
+                                                declarations=manifest["actions"], registrations=labels))
+                    if labels:
+                        manifest["_registered_purposes"] = sorted(labels)
                     self._loaded_modules[pid] = mod
                     status = "loaded"
                     loaded_n += 1
@@ -516,6 +532,8 @@ class PluginManager:
                     last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
 
+            if status != "loaded" and ex and ex["source_type"] == src_type:
+                purposes.remember_registration(manifest, json.loads(ex["manifest_json"] or "{}"))
             pending_registry_writes.append(
                 (
                     pid,
@@ -783,7 +801,9 @@ class PluginManager:
     def list_plugins(self) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT * FROM plugin_registry ORDER BY slot ASC, plugin_id ASC"
+                "SELECT r.*, s.value_json AS override_json FROM plugin_registry r "
+                "LEFT JOIN app_settings s ON s.key = ? || r.plugin_id ORDER BY r.slot, r.plugin_id",
+                (purposes.SETTING,),
             ).fetchall()
         sched_by_pid: dict[str, list[dict[str, Any]]] = {}
         for sc in self.list_schedules():
@@ -811,10 +831,32 @@ class PluginManager:
             d["hooks"] = list(manifest.get("hooks") or [])
             d["config_schema"] = norm_schema
             d["schedules"] = sched_by_pid.get(pid, [])
+            d["auto_purposes"] = purposes.infer(manifest, d["source_type"])
+            d["purpose_override"] = purposes.override(d.pop("override_json"))
+            d["purposes"] = d["purpose_override"] or d["auto_purposes"]
             d["manifest"] = manifest
             d["config"] = safe_cfg
             out.append(d)
         return out
+
+    def set_purposes(self, plugin_id: str, values: list[str]) -> dict[str, Any]:
+        """Classifying is independent of configuration and never reloads plugin code."""
+        if any(v not in purposes.OPTIONS for v in values):
+            raise PluginManifestError("分类选项有变化，请刷新后重新选择。")
+        selected = purposes.normalized(values)
+        key = purposes.SETTING + plugin_id
+        with self.db.user_db() as conn:
+            if not conn.execute("SELECT 1 FROM plugin_registry WHERE plugin_id=?", (plugin_id,)).fetchone():
+                raise FileNotFoundError("插件已不在列表中，请刷新后再试。")
+            if selected:
+                conn.execute(
+                    "INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,0,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    (key, json.dumps(selected), utc_now_iso()),
+                )
+            else:
+                conn.execute("DELETE FROM app_settings WHERE key=?", (key,))
+        return {"ok": True, "purpose_override": selected}
 
     def update_plugin(
         self,
@@ -940,12 +982,15 @@ class PluginManager:
                 kept.append(g)
         return kept, protected
 
-    def capabilities_summary(self) -> dict[str, Any]:
-        plugins = self.list_plugins()
+    def capabilities_summary(self, plugins: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        if plugins is None:
+            plugins = self.list_plugins()
         loaded = [p for p in plugins if p["status"] == "loaded"]
         actions = []
         for p in loaded:
             for a in (p["manifest"].get("actions") or []):
+                if not isinstance(a, dict):
+                    continue
                 handler = self._action_handlers.get(f"{p['plugin_id']}:{a.get('id')}")
                 if p["plugin_id"] == "download_bridge" and not handler:
                     continue

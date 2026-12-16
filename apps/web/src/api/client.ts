@@ -755,7 +755,7 @@ export async function exportStoryText(
 ): Promise<string> {
   if (demo()) return '';
   const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}&voice_revision=${encodeURIComponent(voiceRevision)}`;
-  const res = await transport.request<string>(`/api/user/story/${id}/export${qs}`, { timeoutMs: 30000 });
+  const res = await transport.request<string>(`/api/user/story/${id}/export${qs}${format === 'html' ? '&illustrated=1' : ''}`, { timeoutMs: 30000 });
   return typeof res === 'string' ? res : '';
 }
 

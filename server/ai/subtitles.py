@@ -32,7 +32,7 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
-from server.ai import chapter_voice, novel, novel_source, story_shelf
+from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.ai.subtitle_providers import (
@@ -1911,6 +1911,7 @@ class SubtitlePlotService:
         quotes_by_id: dict[int, list[tuple[str, int]]] = {}
         plan_briefs: list[str] = []
         write_briefs: list[str] = []
+        chapter_lines: list[list[SubtitleCue]] = []
 
         for gi, c0 in enumerate(ch_rows):
             idx = int(c0.get("idx") or (gi + 1))
@@ -1958,12 +1959,11 @@ class SubtitlePlotService:
                 f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
                 f"节点={fallback_title} | 概要={fallback_nar[:140]}{p_dial}"
             )
-            lines = novel_source.transcript(in_ch, int(c0.get("quote_ms") or 0))
+            chapter_lines.append(in_ch)
             write_briefs.append(
                 f"本章原节点《{fallback_title}》· {kind_lbl}（{_fmt_ms_clock(s_ms)}–{_fmt_ms_clock(e_ms)}）\n"
+                + (f"可核对的原话（说话人待辨）={fallback_qt}\n" if fallback_qt and not in_ch else "")
                 + f"原事件（按发生顺序，保留因果）={fallback_nar[:600]}"
-                + (f"\n定位引语（说话人待辨）={fallback_qt}" if fallback_qt else "")
-                + ("\n本章实录（#行号，不是说话人编号。相邻两句可能换人，机翻不可靠处依上下文转述）：\n" + lines if lines else "")
             )
 
         head_parts = []
@@ -2069,35 +2069,10 @@ class SubtitlePlotService:
         accepted: list[dict] = []
 
         def request_block(lo: int, hi: int, *, repair: str = "", following: str = "") -> dict[int, dict]:
-            seg_specs = [
-                f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={novel.VOICES[pages[k]['pov']]} | 基调={novel.TONES[pages[k]['tone']]}\n  {novel.PACE[paces[k]][1]}\n  {write_briefs[k]}"
-                for k in range(lo, hi)
-            ]
-            # Give a slot for every requested chapter, not just an example
-            # of the first. Short final batches used to come back renumbered.
-            shape = {"pages": [
-                {"idx": number, "narration": "完整小说正文，按自然段分段", "quote": "原片台词", "frame_lines": []}
-                for number in range(lo + 1, hi + 1)
-            ]}
-            if repair:
-                # The one requested chapter already has a trusted position. A
-                # provider that cannot count need not manufacture a new index.
-                shape = {k: v for k, v in shape["pages"][0].items() if k != "idx"}
-            sys_w = (
-                novel.prose_prompt(story_title, lo, hi, n_ch, style)
-                + "\nquote 只选本章原片一句点睛台词。按时间选择三个错开的实录行号填入 frame_lines，无则空数组。"
-                "只输出 JSON 对象，不输出检查过程。按此结构填写。\n"
-                + json.dumps(shape, ensure_ascii=False) + "\n"
-                + ("只交付上面这一个对象，章号由编辑保管，不要附章节列表。" if repair else
-                   f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。")
-            )
-            usr_w = (
-                f"全书资料\n{bible_block}\n{timeline}" + novel.handoff(written)
-                + ("\n覆盖终章，请停在最后一幕。不要预告下一章，也不能改动原事件的结局。" if hi == n_ch else "")
-                + (f"\n只补写第 {hi} 章，idx 固定是 {hi}。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
-                + ("\n下章开头已定（只用于衔接，停在它之前，不引用、不提前发生）：" + following[:240] if following else "")
-                + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
-                + "\n\n".join(seg_specs)
+            sys_w, usr_w = novel.prose_request(
+                story_title, style, lo, hi, pages=pages, ch_rows=ch_rows, chapter_lines=chapter_lines,
+                write_briefs=write_briefs, paces=paces, bible_block=bible_block, timeline=timeline,
+                continuation=novel.handoff(written), repair=repair, following=following,
             )
             res = self._call_story_llm_json(
                 sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id
@@ -2119,15 +2094,21 @@ class SubtitlePlotService:
             if not item:
                 return "", "上一批没有返回可唯一对应的正文。"
             raw = item.get("narration")
-            nar = _clean_novel_prose(raw if isinstance(raw, str) else "")
+            nar = novel_prose.paragraphs(raw if isinstance(raw, str) else "")
             if not nar or len(nar) > 1800 or (n_ch > 1 and len(nar) < 100):
                 return "", "请按要求写完本章，保留完整的现场和选择。"
             if novel.stuck_in_loop(nar) or any(nar == pg["narration"] for pg in written):
                 return "", "不要复述其他章节的段落。"
             if displaced(nar, num):
                 return "", "上一版的日期有出入。严格按原事件时序，拿不准的天数不要写。"
+            if issue := novel_prose.problem(nar, (cue.text for cue in chapter_lines[num - 1]), raw=raw):
+                return "", issue
             if not novel.consistent_voice(nar, pages[num - 1]["pov"]):
                 return "", "上次偏离了指定的叙述者，必须全章沿用指定人称。"
+            if num == n_ch and novel_prose.extra_ending(
+                nar, write_briefs[-1] + "\n" + "\n".join(cue.text for cue in chapter_lines[-1])
+            ):
+                return "", novel_prose.CODA
             return nar, ""
 
         # Repair only unsound chapters. Valid prose stays in place. Only
@@ -2159,7 +2140,7 @@ class SubtitlePlotService:
                     logging.getLogger(__name__).warning("story stopped position=%d rule=%s", num, problem)
                     raise novel.IncompleteDraft(f"第 {num} 章补写后仍不完整，已停止本次写作。")
                 page = pages[num - 1]
-                accepted.append(item)
+                accepted.append(dict(item, narration=nar))
                 written.append({"pov": page["pov"], "narration": nar})
                 if progress:
                     progress(len(written), n_ch)
@@ -2171,7 +2152,7 @@ class SubtitlePlotService:
         if pages and len(by_position) == n_ch:
             for pidx, p in enumerate(pages, 1):
                 hit = by_position[pidx]
-                nar = _clean_novel_prose(str(hit["narration"]))
+                nar = hit["narration"]
                 p["narration"] = nar
                 p["inline_dialogue"] = True
                 choice = novel.anchor_quote(_clean_story_quote(str(hit.get("quote") or "")), nar, quotes_by_id[pidx])
@@ -2184,7 +2165,11 @@ class SubtitlePlotService:
                 s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
                 span_ch = max(3000, e_ms - s_ms)
                 min_gap = max(3500, span_ch // 5)
-                if isinstance(flines, list) and len(flines) >= 3 and cue_by_i:
+                if not flines:
+                    times = novel_source.illustration_times(chapter_lines[pidx - 1], s_ms, e_ms, int(p["quote_ms"]))
+                    if times:
+                        p["frame_times"] = times
+                elif isinstance(flines, list) and len(flines) >= 3 and cue_by_i:
                     pts: list[int] = []
                     for fl in flines[:3]:
                         try:
@@ -2221,6 +2206,8 @@ class SubtitlePlotService:
         previous: bool = False,
         revision: str = "",
         voice_revision: str = "",
+        artwork: Callable[[list[dict]], Any] | None = None,
+        illustrated: bool = False,
     ) -> tuple[str, str, str]:
         """Export exactly what the reader selected. An export must never pay for a rewrite."""
         res = self.read_story(canonical_key, style=style, previous=previous)
@@ -2234,7 +2221,8 @@ class SubtitlePlotService:
         num = str(meta.get("number") or canonical_key)
         title = str(res.get("story_title") or meta.get("title") or num)
         epigraph = str(res.get("epigraph") or "")
-        pages = list(res.get("pages") or [])
+        pages = [dict(p, idx=p.get("idx") or p.get("page") or position)
+                 for position, p in enumerate(res.get("pages") or [], 1)]
         if plot_only:
             filtered = [p for p in pages if str(p.get("kind") or "plot") == "plot"]
             if filtered:
@@ -2270,26 +2258,10 @@ class SubtitlePlotService:
                     lines.append(str(p.get("narration")))
                 lines.append("")
             return "\n".join(lines), "text/plain; charset=utf-8", f"{safe_fn}.txt"
-        # Default: standalone safe escaped HTML
-        blocks = []
-        for i, p in enumerate(pages, 1):
-            ch_t = html.escape(str(p.get("title") or f"第 {i} 幕"))
-            voice = novel.voice_label(p)
-            v_html = f'<small>{voice}</small>' if voice else ""
-            qt = "" if p.get("inline_dialogue") else html.escape(str(p.get("quote") or p.get("quote_text") or ""))
-            narr = html.escape(str(p.get("narration") or "")).replace("\n", "<br/>")
-            q_html = f'<blockquote style="border-left:3px solid #D95382;padding-left:12px;color:#F3C677;margin:10px 0;">「{qt}」</blockquote>' if qt else ""
-            blocks.append(f'<section style="margin:28px 0;padding:20px;border-radius:14px;background:#171522;border:1px solid #2A2638;"><h2 style="margin:0 0 10px;color:#fff;font-size:18px;">第 {i} 章 · {ch_t}</h2>{v_html}{q_html}<p style="line-height:1.95;color:#E6E1EC;font-size:15px;">{narr}</p></section>')
-        ep_html = f'<p style="color:#B9AEC7;font-style:italic;margin-bottom:24px;">{html.escape(epigraph)}</p>' if epigraph else ""
-        doc = (
-            f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>'
-            '<meta name="viewport" content="width=device-width, initial-scale=1"/>'
-            f'<title>{html.escape(title)}</title></head>'
-            f'<body style="background:#0B0A10;color:#F2EFF6;font-family:system-ui,-apple-system,sans-serif;max-width:780px;margin:0 auto;padding:36px 20px;">'
-            f'<div style="font-size:12px;color:#D95382;letter-spacing:1px;">{html.escape(num)}</div>'
-            f'<h1 style="margin:6px 0 12px;font-size:28px;">{html.escape(title)}</h1>{ep_html}'
-            f'{"".join(blocks)}</body></html>'
-        )
+        from server.media import story_art
+        images = artwork(pages) if artwork else story_art.Illustrations()
+        doc = story_art.render(num, title, epigraph, pages, [novel.voice_label(p) or "" for p in pages],
+                               images, required=illustrated)
         return doc, "text/html; charset=utf-8", f"{safe_fn}.html"
 
     def get_or_generate_story(

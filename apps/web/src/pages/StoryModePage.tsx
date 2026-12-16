@@ -77,13 +77,9 @@ function parseFrameMs(url: string, fallbackMs: number): number {
   return fallbackMs;
 }
 
-function escapeHtmlText(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function hasEmbeddedStoryImage(html: string): boolean {
+  return html.slice(0, 250).includes('<meta name="avera-images" content="embedded">')
+    && html.includes('src="data:image/jpeg;base64,/9j/');
 }
 
 function chapterWeight(pg: StoryPage): number {
@@ -134,6 +130,7 @@ export const StoryModePage: React.FC = () => {
   const [curIdx, setCurIdx] = useState(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
 
@@ -150,6 +147,9 @@ export const StoryModePage: React.FC = () => {
     return () => observer.disconnect();
   }, []);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportingRef = useRef(false);
+  const exportSeqRef = useRef(0);
+  const exportScopeRef = useRef('');
   const regenTimerRef = useRef<number | null>(null);
 
   const { data: expCap, hasLoaded: capReady } = useExperienceCapabilities(metaId);
@@ -448,9 +448,50 @@ export const StoryModePage: React.FC = () => {
     }
   };
 
-  const handleExport = async (fmt: 'html' | 'md' | 'txt') => {
-    if (!story) return;
+  const exportRevision = previous ? story?.previous_revision : story?.active_revision;
+  const exportScopeKey = story
+    ? `${account}|${metaId}|${effectiveStyle}|${story.style}|${previous ? 'prev' : 'curr'}|${plotOnly ? 'plot' : 'all'}|${exportRevision ?? ''}|${story.voice_revision ?? ''}`
+    : '';
+  const exportStoryRef = useRef<typeof story | undefined>(story);
+  exportScopeRef.current = exportScopeKey;
+  exportStoryRef.current = story;
+
+  useEffect(() => {
+    exportScopeRef.current = exportScopeKey;
+    exportStoryRef.current = story;
+    exportSeqRef.current += 1;
+    exportingRef.current = false;
+    setIsExporting(false);
     setExportMenuOpen(false);
+    return () => {
+      exportSeqRef.current += 1;
+      exportingRef.current = false;
+      exportScopeRef.current = '';
+      exportStoryRef.current = undefined;
+    };
+  }, [exportScopeKey, story]);
+
+  const handleExport = async (fmt: 'html' | 'md' | 'txt') => {
+    if (!story || pages.length === 0 || !exportScopeKey || exportingRef.current || switching > 0) return;
+    const startedScope = exportScopeKey;
+    const reqId = ++exportSeqRef.current;
+    const targetMetaId = metaId;
+    const targetStory = story;
+    const targetPlotOnly = plotOnly;
+    const targetPrevious = previous;
+    const targetRevision = exportRevision;
+    const targetPages = pages;
+    const targetTitle = displayTitle;
+    const targetNumber = detail?.number;
+    const isStale = () =>
+      exportSeqRef.current !== reqId ||
+      exportScopeRef.current !== startedScope ||
+      exportStoryRef.current !== targetStory;
+
+    exportingRef.current = true;
+    setIsExporting(true);
+    setExportMenuOpen(false);
+
     const ext = fmt;
     const mime =
       fmt === 'md'
@@ -460,42 +501,75 @@ export const StoryModePage: React.FC = () => {
           : 'text/html;charset=utf-8';
     let content = '';
     try {
-      content = await exportStoryText(metaId, story.style, fmt, plotOnly, previous,
-        previous ? story.previous_revision : story.active_revision, story.voice_revision);
-    } catch (error) {
-      if (error instanceof TransportError && [401, 403, 404, 409].includes(error.status)) {
-        pushToast('稿件或权限已经变化，请重新打开后再导出。', 'danger');
-        return;
+      try {
+        const raw = await exportStoryText(
+          targetMetaId,
+          targetStory.style,
+          fmt,
+          targetPlotOnly,
+          targetPrevious,
+          targetRevision,
+          targetStory.voice_revision,
+        );
+        if (isStale()) return;
+        content = typeof raw === 'string' ? raw : '';
+      } catch (error) {
+        if (isStale()) return;
+        if (error instanceof TransportError && [401, 403, 404, 409].includes(error.status)) {
+          pushToast('稿件或权限已经变化，请重新打开后再导出。', 'danger');
+          return;
+        }
+        if (fmt === 'html') {
+          if (error instanceof TransportError && error.status === 422) {
+            pushToast('还没有可用插图。等阅读页显示图片后再导出，或选择纯文本。', 'danger');
+            return;
+          }
+          const isTimeout =
+            (error instanceof TransportError && (error.status === 408 || error.status === 504)) ||
+            (error instanceof Error &&
+              (error.name === 'AbortError' || error.name === 'TimeoutError' || /timeout|timed out/i.test(error.message)));
+          pushToast(isTimeout ? '导出图文网页超时，请稍后重试。' : '导出图文网页失败，请稍后重试。', 'danger');
+          return;
+        }
+        // Markdown / 纯文本保留本地离线兜底
       }
-      // Escaped local fallback
-    }
-    if (!content) {
-      const heading = (p: StoryPage) => p.title + (povBadge(p.pov) ? ` · ${povBadge(p.pov)?.text}` : '');
-      if (fmt === 'md') {
-        content = `# ${displayTitle}\n\n${story.epigraph ? `> ${story.epigraph}\n\n` : ''}${pages
-          .map((p, i) => `## 第 ${fmtSceneNum(i + 1)} 章 · ${heading(p)}\n\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n\n> 「${cleanQuote(p.quote)}」` : ''}`)
-          .join('\n\n')}`;
-      } else if (fmt === 'txt') {
-        content = `${displayTitle}\n\n${story.epigraph ? `题记：${story.epigraph}\n\n` : ''}${pages
-          .map((p, i) => `【第 ${fmtSceneNum(i + 1)} 章】${heading(p)}\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n「${cleanQuote(p.quote)}」` : ''}`)
-          .join('\n\n')}`;
-      } else {
-        content = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtmlText(displayTitle)}</title><style>body{background:#0B0B0F;color:#ECE7DF;font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 24px;line-height:1.95}h1{color:#FAF6EE}h2{color:#FF9EBF;margin-top:36px}blockquote{border-left:3px solid #D95382;padding-left:14px;color:#F5EFE6;font-style:italic;margin:16px 0}</style></head><body><h1>${escapeHtmlText(displayTitle)}</h1>${story.epigraph ? `<p><em>${escapeHtmlText(story.epigraph)}</em></p>` : ''}${pages
-          .map(
-            (p, i) =>
-              `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${escapeHtmlText(heading(p))}</h2>${narrationLines(p.narration).map((l) => `<p>${escapeHtmlText(l)}</p>`).join('')}${!p.inline_dialogue && cleanQuote(p.quote) ? `<blockquote>「${escapeHtmlText(cleanQuote(p.quote))}」</blockquote>` : ''}</section>`,
-          )
-          .join('')}</body></html>`;
+
+      if (isStale()) return;
+
+      if (fmt === 'html') {
+        if (!hasEmbeddedStoryImage(content)) {
+          pushToast('导出文件里没有插图，已取消下载。请检查服务端版本，或选择纯文本。', 'danger');
+          return;
+        }
+      } else if (!content.trim()) {
+        const heading = (p: StoryPage) => p.title + (povBadge(p.pov) ? ` · ${povBadge(p.pov)?.text}` : '');
+        if (fmt === 'md') {
+          content = `# ${targetTitle}\n\n${targetStory.epigraph ? `> ${targetStory.epigraph}\n\n` : ''}${targetPages
+            .map((p, i) => `## 第 ${fmtSceneNum(i + 1)} 章 · ${heading(p)}\n\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n\n> 「${cleanQuote(p.quote)}」` : ''}`)
+            .join('\n\n')}`;
+        } else {
+          content = `${targetTitle}\n\n${targetStory.epigraph ? `题记：${targetStory.epigraph}\n\n` : ''}${targetPages
+            .map((p, i) => `【第 ${fmtSceneNum(i + 1)} 章】${heading(p)}\n${p.narration || ''}${!p.inline_dialogue && cleanQuote(p.quote) ? `\n「${cleanQuote(p.quote)}」` : ''}`)
+            .join('\n\n')}`;
+        }
+      }
+
+      if (isStale()) return;
+
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${targetNumber || targetMetaId}-${targetStory.style}${targetPrevious ? '-上一稿' : ''}.${ext}`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      pushToast(fmt === 'html' ? '已导出图文离线网页' : `已导出 ${fmt.toUpperCase()} 文件`, 'accent');
+    } finally {
+      if (exportSeqRef.current === reqId) {
+        exportingRef.current = false;
+        setIsExporting(false);
       }
     }
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${detail?.number || metaId}-${story.style}${previous ? '-上一稿' : ''}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast(`已导出 ${fmt.toUpperCase()} 文件`, 'accent');
   };
 
   const activeStyleMeta =
@@ -638,21 +712,37 @@ export const StoryModePage: React.FC = () => {
 
             {pages.length > 0 ? (
               <div ref={exportMenuRef} className="relative">
-                <GlassCapsule size="sm" active={exportMenuOpen} disabled={switching > 0} onClick={() => setExportMenuOpen((v) => !v)}>
-                  <Download className="w-3.5 h-3.5" /> 导出
+                <GlassCapsule
+                  size="sm"
+                  active={exportMenuOpen}
+                  disabled={switching > 0 || isExporting}
+                  onClick={() => {
+                    if (!isExporting) setExportMenuOpen((v) => !v);
+                  }}
+                >
+                  {isExporting ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" /> 导出中…
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3.5 h-3.5 shrink-0" /> 导出
+                    </>
+                  )}
                 </GlassCapsule>
-                {exportMenuOpen ? (
-                  <div className="absolute right-0 mt-2 w-44 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
+                {exportMenuOpen && !isExporting ? (
+                  <div className="fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 ml-auto sm:ml-0 max-w-xs sm:max-w-none mt-2 sm:w-52 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
                     {([
-                      { fmt: 'html', label: 'HTML 精排网页' },
+                      { fmt: 'html', label: '图文离线网页 (.html)' },
                       { fmt: 'md', label: 'Markdown (.md)' },
                       { fmt: 'txt', label: '纯文本 (.txt)' },
                     ] as const).map((o) => (
                       <button
                         key={o.fmt}
                         type="button"
+                        disabled={isExporting}
                         onClick={() => void handleExport(o.fmt)}
-                        className="w-full px-3 py-2 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer"
+                        className="w-full px-3 py-2.5 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {o.label}
                       </button>

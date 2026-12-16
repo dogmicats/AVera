@@ -23,6 +23,7 @@ from server.domains.creators import (
 )
 from server.auth import AuthPrincipal
 from server.context import AppContext
+from server.plugins import purposes
 from server.plugins.manager import PluginManifestError
 from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
@@ -212,6 +213,10 @@ class SniffIngestPayload(BaseModel):
 class PluginUpdatePayload(BaseModel):
     enabled: bool | None = None
     config: dict[str, Any] | None = None
+
+
+class PluginPurposePayload(BaseModel):
+    purposes: list[str] = Field(max_length=len(purposes.OPTIONS))
 
 
 class PluginActionPayload(BaseModel):
@@ -1650,7 +1655,22 @@ def build_m3_router() -> APIRouter:
             for item in items:
                 if item["plugin_id"] == "download_bridge":
                     item["config"] = {}
-        return {"ok": True, "items": items, "summary": ctx.plugins.capabilities_summary()}
+        return {"ok": True, "items": items, "summary": ctx.plugins.capabilities_summary(items),
+                "purpose_options": [{"id": key, "label": label} for key, label in purposes.OPTIONS.items()]}
+
+    @router.put("/plugins/{plugin_id}/purposes")
+    def plugins_classify(
+        plugin_id: str,
+        payload: PluginPurposePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.plugins.set_purposes(plugin_id, payload.purposes)
+        except PluginManifestError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
 
     @router.post("/plugins/reload")
     def plugins_reload(

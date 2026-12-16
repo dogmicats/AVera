@@ -24,6 +24,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from PIL import Image, ImageOps
 from server.cache import TTLCache
+from server.media import wardrobe_portrait
 from server.ai import siglip_engine as siglip, still_index
 from server.ai.siglip_models import ModelStore
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
@@ -681,6 +682,8 @@ class VisionIntelligenceService:
         self._wardrobe_lock = threading.Lock()
         self._wardrobe_inflight = set()
         self._wardrobe_cache = TTLCache(180, 128)
+        self._wardrobe_refs = TTLCache(600, 64)
+        self._wardrobe_matches = TTLCache(1200, 512)
         self.still_vectors = TTLCache(120, 1)
         self.still_looks = TTLCache(120, 1)
         self._coverage = TTLCache(30, 8)
@@ -1443,6 +1446,13 @@ class VisionIntelligenceService:
             query["box"] = box
         return self._pub_url("/api/user/vision/portrait?" + urllib.parse.urlencode(query))
 
+    def _wardrobe_url(self, src: str, item_id: int, ref: wardrobe_portrait.Reference, others=(), *, original=False) -> str:
+        keys = ".".join(wardrobe_portrait.source_id(raw) for raw in [src, *others])
+        query = {"src": keys, "actor_id": ref.actor_id, "item_id": item_id,
+                 "mode": "wardrobe-full" if original else "wardrobe",
+                 "v": f"{wardrobe_portrait.VERSION}-{ref.version}"}
+        return self._pub_url("/api/user/vision/portrait?" + urllib.parse.urlencode(query))
+
     def portrait_cache_path(self, src, box="", mode="raw"):
         key = hashlib.md5(f"{_PORTRAIT_VERSION}|{mode}|{src}|{box}".encode()).hexdigest()
         return self.assets_dir / "portrait_cache" / f"{key}.jpg"
@@ -1487,20 +1497,30 @@ class VisionIntelligenceService:
             img.verify()
         return data
 
-    def render_portrait(self, src, box_q="", mode="crop"):
-        if mode not in ("crop", "raw") or not src:
+    def render_portrait(self, src, box_q="", mode="crop", *, actor_id: int = 0, item_id: int = 0):
+        ref = None
+        if mode == "wardrobe" and actor_id > 0 and item_id > 0:
+            src, ref = self.wardrobe_image(src, actor_id, item_id)
+            box_q = f"{wardrobe_portrait.VERSION}|{item_id}|{ref.version}"
+        elif mode not in ("crop", "raw") or not src:
             raise ValueError("请指定图片和有效的裁切方式")
-        cpath = self.portrait_cache_path(src, box_q, mode)
         if not src.lower().startswith(("https://", "http://")):
-            self.local_image_path(src)
+            path = self.local_image_path(src)
+            if ref:
+                box_q += f"|{path.stat().st_mtime_ns}"
+        cpath = self.portrait_cache_path(src, box_q, mode)
         with self._portrait_lock:
             if cpath.is_file():
                 os.utime(cpath, None)
                 return cpath.read_bytes()
         raw_bytes = self.image_bytes(src)
-        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            im = (ImageOps.exif_transpose(img) if ref else img).convert("RGB")
         W, H = im.size
-        if mode == "raw":
+        if ref:
+            features = self._wardrobe_features(ref)
+            cropped = wardrobe_portrait.frame(im, features, self.assets_dir)
+        elif mode == "raw":
             im.thumbnail((720, 1080), Image.Resampling.LANCZOS)
             cropped = im
         else:
@@ -1631,30 +1651,87 @@ class VisionIntelligenceService:
 
         threading.Thread(target=warm, daemon=True, name=f"wd-{aid}").start()
 
+    def _wardrobe_features(self, ref):
+        return self._wardrobe_refs.get_or_create(
+            (ref.actor_id,), lambda: wardrobe_portrait.read_features(ref, self.assets_dir), version=ref.version
+        )
+
+    def _prefer_wardrobe_stills(self, outfits, candidates, ref):
+        """Pass at most two already-imported alternatives. Never examine pixels in a page request."""
+        if not ref.path:
+            return
+        for outfit in outfits:
+            for entry in outfit["stills"]:
+                mid = entry["metadata_id"]
+                options = candidates.get((outfit["name"], mid), [])
+                if len(options) < 2 or entry["is_poster"]:
+                    continue
+                options = sorted(options, key=lambda pair: -pair[0])
+                raw = options[0][1]
+                if not wardrobe_portrait.managed(raw, self.assets_dir):
+                    continue
+                others = [u for _, u in options[1:] if wardrobe_portrait.managed(u, self.assets_dir)][:2]
+                if others:
+                    entry["portrait_url"] = self._wardrobe_url(raw, mid, ref, others)
+                    entry["url"] = self._wardrobe_url(raw, mid, ref, others, original=True)
+            outfit["cover"] = outfit["stills"][0]["portrait_url"]
+
+    def wardrobe_image(self, keys, actor_id, item_id):
+        """The thumbnail and lightbox must agree, including when the original top choice is ambiguous."""
+        items, ref = wardrobe_portrait.resolve_source(self.db, self.assets_dir, actor_id, item_id, keys)
+        if len(items) > 1 and ref.path:
+            refs = self._wardrobe_features(ref)
+            if refs:
+                for src in items:
+                    path = Path(src)
+                    try:
+                        st = path.stat()
+                        if st.st_size > 12 << 20:
+                            continue
+                        matched = self._wardrobe_matches.get_or_create(
+                            (ref.version, src),
+                            lambda: wardrobe_portrait.matches_file(path, refs, self.assets_dir),
+                            version=(st.st_mtime_ns, st.st_size),
+                        )
+                        if matched:
+                            return src, ref
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+        return items[0], ref
+
     def invalidate_wardrobe_cache(self, actor_id: int | None = None) -> None:
         self._wardrobe_cache.clear(None if actor_id is None else lambda key: key[0] == actor_id)
 
-    def build_actor_wardrobe(self, actor_id: int, *, user_id: int = 1):
+    def build_actor_wardrobe(self, actor_id: int, *, user_id: int = 1, allowed_library_keys=None):
+        scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         return self._wardrobe_cache.get_or_create(
-            (actor_id, user_id), lambda: self._build_wardrobe(actor_id, user_id=user_id),
+            (actor_id, user_id, scope), lambda: self._build_wardrobe(actor_id, user_id=user_id, scope=scope),
             version=self.db.version("actors", "catalog_items", "item_actors", "actor_gallery", "actor_photos"),
         )
 
-    def _build_wardrobe(self, actor_id: int, *, user_id: int):
+    def _build_wardrobe(self, actor_id: int, *, user_id: int, scope=None):
         with self.db.catalog_db() as conn:
-            ar = conn.execute("SELECT canonical_name,gender FROM actors WHERE id=?", (actor_id,)).fetchone()
+            ar = conn.execute("SELECT canonical_name,gender,avatar_path,updated_at FROM actors WHERE id=?",
+                              (actor_id,)).fetchone()
             name = ar[0] if ar else ""
             if ar and str(ar[1] or "").strip().lower() in ("male", "m", "男"):
                 return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": []}
+            restrict = "" if scope is None else (
+                "AND EXISTS(SELECT 1 FROM catalog_sources s WHERE s.item_id=i.id "
+                "AND s.library_key IN (SELECT value FROM json_each(?))) "
+            )
+            params = (actor_id, name, name) + (() if scope is None else (json.dumps(scope),))
             films = [dict(row) for row in conn.execute(
                 "SELECT i.id,i.canonical_key,i.number,i.title,i.original_title,i.series,i.plot,i.tags_json,"
                 "i.poster_path,i.fanart_path,i.extrafanart_json, "
                 "(SELECT count(*) FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
                 " WHERE ia.item_id=i.id AND lower(COALESCE(a.gender,'female'))!='male') AS female_cast_count "
-                "FROM catalog_items i WHERE i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?) "
+                "FROM catalog_items i WHERE (i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?) "
                 "OR ((instr(i.actors_json, json_quote(?))>0 OR instr(i.actors_json,char(92))>0) AND EXISTS("
-                "SELECT 1 FROM json_each(i.actors_json) WHERE value=?)) ORDER BY i.release_date DESC, i.id DESC LIMIT 360",
-                (actor_id, name, name))] if name else []
+                "SELECT 1 FROM json_each(i.actors_json) WHERE value=?))) "
+                + restrict + "ORDER BY i.release_date DESC, i.id DESC LIMIT 360", params)] if name else []
+        ref = wardrobe_portrait.reference(self.assets_dir, actor_id, str(ar[2] or "") if ar else "",
+                                          str(ar[3] or "") if ar else "")
         eligible = []
         _, cloud_roots = get_cloud_mount_scope(self.db)
         for f in films:
@@ -1691,6 +1768,7 @@ class VisionIntelligenceService:
             self._kick_actor_wardrobe_bg(actor_id, eligible)
         # Keep ONLY the single best matching STILL per (outfit, film) so film_count === len(stills) ALWAYS!
         best_per_outfit_film: dict[str, dict[int, dict[str, Any]]] = {}
+        alternatives: dict[tuple[str, int], list[tuple[float, str]]] = {}
         for f in eligible:
             mid, cues = int(f["id"]), f["cues"]
             sorted_cues = sorted(cues.items(), key=lambda kv: -kv[1])
@@ -1730,7 +1808,6 @@ class VisionIntelligenceService:
                         # Clean clothed early still (0..2) from a strongly tagged film qualifies for its primary outfit
                         if idx_cand <= 2 and cues.get(primary_outfit, 0.0) >= 2.5:
                             outfits_hit = [primary_outfit]
-                    box_s = str(att.get("crop_box") or "")
                     pscore = float(att.get("person_score") or 0.65)
                     clean = float(att.get("clean_score") or 0.75)
                     mood = float(att.get("mood_score") or 0.55)
@@ -1744,7 +1821,6 @@ class VisionIntelligenceService:
                     if cues.get(primary_outfit, 0.0) < 2.5:
                         continue
                     outfits_hit = [primary_outfit]
-                    box_s = ""
                     pscore = 0.58
                     clean = 0.70
                     mood = 0.50
@@ -1752,7 +1828,7 @@ class VisionIntelligenceService:
                     verified = False
                 if not outfits_hit:
                     continue
-                p_url = self.portrait_url(raw_u, box_s)
+                p_url = self._wardrobe_url(raw_u, mid, ref)
                 for pname in outfits_hit:
                     exclusivity = 0.55 if pname == primary_outfit else 0.0
                     cue_bonus = min(0.50, cues.get(pname, 0.0) * 0.10)
@@ -1773,6 +1849,8 @@ class VisionIntelligenceService:
                         "score": score,
                         "is_poster": is_cov,
                     }
+                    if not is_cov:
+                        alternatives.setdefault((pname, mid), []).append((score, raw_u))
                     by_film = best_per_outfit_film.setdefault(pname, {})
                     prev_ent = by_film.get(mid)
                     if prev_ent is None or score > prev_ent["score"]:
@@ -1784,14 +1862,13 @@ class VisionIntelligenceService:
                 fb_u, fb_is_cov, fb_att = fallback_still
                 fb_skin = float((fb_att or {}).get("skin_ratio") or 0.28)
                 pub = self._pub_url(fb_u)
-                box_s = str((fb_att or {}).get("crop_box") or "")
                 by_film = best_per_outfit_film.setdefault(primary_outfit, {})
                 if mid not in by_film:
                     skin_pen = 0.0 if fb_skin <= (0.58 if primary_outfit in _RELAXED_SKIN_OUTFITS else 0.42) else -0.45
                     by_film[mid] = {
                         "url": pub,
                         "id": mid,
-                        "portrait_url": self.portrait_url(fb_u, box_s),
+                        "portrait_url": self._wardrobe_url(fb_u, mid, ref),
                         "metadata_id": mid,
                         "number": str(f.get("number") or ""),
                         "title": str(f.get("title") or ""),
@@ -1812,6 +1889,7 @@ class VisionIntelligenceService:
                 "stills": per_film_best,
             })
         outfits.sort(key=lambda x: (-x["film_count"], -x["count"]))
+        self._prefer_wardrobe_stills(outfits[:24], alternatives, ref)
         shelves = []
         photos = self.actor_photos(actor_id, name, user_id) if name and self.actor_photos else []
         # Only include dedicated local /photos/<actor>/sns folders; do NOT duplicate actor_gallery (already shown in 「写真」 above!).
