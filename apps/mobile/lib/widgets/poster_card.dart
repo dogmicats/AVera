@@ -7,6 +7,7 @@ import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import 'glass_kit.dart';
 import 'mark_badges.dart';
+import 'tonight.dart';
 
 /// Unified media poster card (1:1 from amane-hap PosterCard.ets + DESIGN_UI_RULES.md §2).
 ///
@@ -25,6 +26,8 @@ class PosterCard extends StatefulWidget {
     this.fixedWidth,
     this.showDate = false,
     this.showMyStars = false,
+    this.allowTonight = true,
+    this.showAvailability = true,
     this.onTap,
   });
 
@@ -32,6 +35,9 @@ class PosterCard extends StatefulWidget {
   final double? fixedWidth;
   final bool showDate;
   final bool showMyStars;
+  final bool allowTonight;
+  // In the comparison sheet the full source state is already shown next to the cover.
+  final bool showAvailability;
   final VoidCallback? onTap;
 
   @override
@@ -128,7 +134,7 @@ class _PosterCardState extends State<PosterCard> {
               compact ? 7 : 10,
               tiny ? 6 : 24,
               compact ? 7 : 10,
-              compact ? 10 : 14,
+              widget.showAvailability && !widget.item.isOnline && !tiny ? 29 : (compact ? 10 : 14),
             ),
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -267,8 +273,7 @@ class _PosterCardState extends State<PosterCard> {
                     ),
           ),
 
-          // Offline cold-drive indicator (top-left)
-          if (!item.isOnline)
+          if (widget.showAvailability && !item.isOnline)
             Positioned(
               bottom: ratio > 0 ? 8 : 6,
               left: 6,
@@ -279,9 +284,9 @@ class _PosterCardState extends State<PosterCard> {
                   borderRadius: BorderRadius.circular(5),
                   border: Border.all(color: AveraTokens.strokeHi, width: 0.5),
                 ),
-                child: const Text(
-                  '离线',
-                  style: TextStyle(
+                child: Text(
+                  item.sourceCount == 0 ? '只有资料' : '离线',
+                  style: const TextStyle(
                     fontSize: 8.5,
                     fontWeight: FontWeight.w600,
                     color: AveraTokens.textDim,
@@ -346,6 +351,23 @@ class _PosterCardState extends State<PosterCard> {
                     _buildMyRatingBadge(item.myRating),
                   ],
                 ],
+              ),
+            ),
+
+          if (widget.allowTonight && widget.onTap != null && app.isLoggedIn && item.id > 0)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ListenableBuilder(
+                  listenable: app.tonight,
+                  builder: (_, __) => app.tonight.contains(item.id)
+                      ? DecoratedBox(
+                          decoration: BoxDecoration(
+                            border: Border.all(color: pal.accent, width: 2),
+                            borderRadius: BorderRadius.circular(AveraTokens.rImg),
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
               ),
             ),
 
@@ -488,6 +510,9 @@ class _PosterCardState extends State<PosterCard> {
       onTapUp: (_) => setState(() => _pressed = false),
       onTapCancel: () => setState(() => _pressed = false),
       onTap: widget.onTap,
+      onLongPress: widget.allowTonight && widget.onTap != null && app.isLoggedIn && item.id > 0
+          ? () => toggleTonight(context, item.id)
+          : null,
       behavior: HitTestBehavior.opaque,
       child: content,
     );

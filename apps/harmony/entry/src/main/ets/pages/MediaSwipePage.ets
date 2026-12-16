@@ -2,7 +2,9 @@ import { curves, router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { cachedBody, httpGet } from '../common/Http';
 import { cachePut } from '../common/PageCache';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
+import { Tonight } from '../common/Tonight';
+import { TonightLauncher } from '../view/Tonight';
 import { Theme } from '../common/Theme';
 import { TimerBag } from '../common/TimerBag';
 import { BrowseResult, DetailParams, ItemDetail, MediaItem } from '../common/Types';
@@ -22,13 +24,14 @@ interface MediaUndoEntry {
   item: MediaItem;
   action: string; // 'left' | 'right'
   atIndex: number;
+  tonightStamp?: number;
 }
 
 /**
  * 影片快选卡片页（覆盖场景 #1 稍后再看清扫 / 全库选片 与 #5 每日推荐沉浸卡片）。
  *
  * 手势方向与 PendingPickPage 保持完全一致：
- *   · 左滑 = 正向动作（watch_later_clean: 保留；pick_to_watch/daily_rec: 加入稍后再看）
+ *   · 左滑 = 正向动作（watch_later_clean: 保留；pick_to_watch/daily_rec: 加入今晚候选）
  *   · 右滑 = 负向动作（watch_later_clean: 移出稍后再看；pick_to_watch/daily_rec: 跳过/不感兴趣）
  *   · 上滑 = 下一部（暂不处理）
  *   · 下滑 = 上一部
@@ -414,10 +417,7 @@ struct MediaSwipePage {
     if (this.mode === 'watch_later_clean') {
       return '保留';
     }
-    if (this.mode === 'daily_rec') {
-      return '想看';
-    }
-    return '稍后看';
+    return '加入今晚';
   }
 
   private rightLabel(): string {
@@ -441,6 +441,13 @@ struct MediaSwipePage {
     if (cur === undefined) {
       return;
     }
+    const session: AccountSession = Store.I.captureSession();
+    const choosing: boolean = side === 'left' && (this.mode === 'pick_to_watch' || this.mode === 'daily_rec');
+    if (choosing && !Tonight.contains(cur.id) && Tonight.isFull()) {
+      this.springBack();
+      this.showToast('今晚已有 24 部，请先移出一部', 1800);
+      return;
+    }
     this.animating = true;
     if (side === 'left') {
       Haptics.tap();
@@ -456,6 +463,23 @@ struct MediaSwipePage {
 
     const removeIdx: number = this.curIndex;
     this.timers.after(() => {
+      let stamp: number = 0;
+      if (choosing) {
+        if (!Store.I.isSessionCurrent(session) || Store.I.token.length === 0) {
+          this.animating = false;
+          this.springBack();
+          return;
+        }
+        if (!Tonight.contains(cur.id)) {
+          if (!Tonight.add(cur.id)) {
+            this.animating = false;
+            this.springBack();
+            this.showToast('无法加入，请先检查今晚候选', 1600);
+            return;
+          }
+          stamp = Tonight.revision();
+        }
+      }
       const nextList: MediaItem[] = [];
       for (let i = 0; i < this.items.length; i++) {
         if (i !== removeIdx) {
@@ -474,7 +498,7 @@ struct MediaSwipePage {
       } else {
         this.rightCount += 1;
       }
-      this.undoStack.push({ item: cur, action: side, atIndex: removeIdx });
+      this.undoStack.push({ item: cur, action: side, atIndex: removeIdx, tonightStamp: stamp });
       this.undoCount = this.undoStack.length;
       this.syncSlots();
 
@@ -525,15 +549,8 @@ struct MediaSwipePage {
       }
       return;
     }
-    // pick_to_watch / daily_rec：左滑加入稍后再看，右滑跳过
-    if (side === 'right') {
-      return;
-    }
-    try {
-      await addWatchLater(item.id);
-      this.showToast(`已加入稍后再看 · ${label}`, 1100);
-    } catch (_err) {
-      this.rollbackItem(item, side, origIdx, `加入失败，已放回 · ${label}`);
+    if (side === 'left' && (this.mode === 'pick_to_watch' || this.mode === 'daily_rec')) {
+      this.showToast(`已在今晚候选（${Tonight.count()}）· ${label}`, 1100);
     }
   }
 
@@ -567,8 +584,8 @@ struct MediaSwipePage {
         await IngestTriageApi.triage(last.item.id, 'reset');
       } else if (this.mode === 'watch_later_clean' && last.action === 'right') {
         await addWatchLater(last.item.id);
-      } else if (this.mode !== 'watch_later_clean' && last.action === 'left') {
-        await removeWatchLater(last.item.id);
+      } else if (last.action === 'left' && (this.mode === 'pick_to_watch' || this.mode === 'daily_rec')) {
+        Tonight.undoAdd(last.item.id, last.tonightStamp ?? 0);
       }
     } catch (_e) {
       // 网络失败仍允许放回列表供用户重选
@@ -927,18 +944,7 @@ struct MediaSwipePage {
                 router.pushUrl({ url: 'pages/IngestManagerPage' });
               })
           } else if (this.mode !== 'watch_later_clean') {
-            Text('稍后再看')
-              .fontSize(11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Theme.TEXT)
-              .padding({ left: 11, right: 11, top: 6, bottom: 6 })
-              .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-              .backgroundColor('#24FFFFFF')
-              .border({ width: 0.5, color: '#33FFFFFF' })
-              .borderRadius(Theme.R_PILL)
-              .onClick(() => {
-                router.pushUrl({ url: 'pages/WatchLaterPage' });
-              })
+            TonightLauncher()
           }
         }
         .width('100%')
@@ -1279,16 +1285,7 @@ struct MediaSwipePage {
                     router.pushUrl({ url: 'pages/IngestManagerPage' });
                   })
               } else if (this.mode !== 'watch_later_clean') {
-                Text('去稍后再看')
-                  .fontSize(13)
-                  .fontColor(Theme.ACCENT_INK)
-                  .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-                  .backgroundColor(Theme.accentAlpha(0.20))
-                  .border({ width: 0.75, color: Theme.inkAlpha(0.50) })
-                  .borderRadius(20)
-                  .onClick(() => {
-                    router.pushUrl({ url: 'pages/WatchLaterPage' });
-                  })
+                TonightLauncher()
               }
               Text('返回')
                 .fontSize(13)

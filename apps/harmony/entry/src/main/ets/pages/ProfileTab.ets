@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { httpGet } from '../common/Http';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { TonightLauncher } from '../view/Tonight';
 import { StatsInfo } from '../common/Types';
 import { AppConfig } from '../common/AppConfig';
 import { UpdateWatch } from '../common/UpdateWatch';
@@ -347,6 +348,7 @@ export struct ProfileTab {
         PageTitle({ text: '我的' })
       }
       Blank()
+      TonightLauncher()
       if (this.dotClient || this.dotServer) {
         this.UpdateEntry()
       }

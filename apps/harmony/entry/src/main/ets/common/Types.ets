@@ -49,6 +49,9 @@ export interface MediaItem {
   reason_text?: string;
   /** 该片在库里有多少个文件（= 几个版本）。2.5.7.7 起服务端随列表一起给。 */
   versions?: number;
+  /** 只在上游提供库存资料时使用。旧列表没有返回文件数不等于零部。 */
+  source_count?: number;
+  is_online?: boolean;
 }
 
 export interface SourceLabel {
@@ -145,6 +148,9 @@ export interface MediaPalette {
 }
 
 export interface ItemDetail {
+  /** Set separately from canonical_key, which safeDetail consumes to normalize seconds. */
+  lookup_code?: string;
+  source_count?: number;
   parts_resolved?: boolean;
   id: number;
   number: string;

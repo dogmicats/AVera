@@ -12,6 +12,7 @@ import { SecureVault } from './SecureVault';
 import { safeStreams } from './Safe';
 import { DiscoveredServer, healLanUrlByServerId } from './LanDiscovery';
 import { ExperienceFocus, FocusSessionInfo } from './ExperienceFocus';
+import { Tonight } from './Tonight';
 
 export interface StoreUserMe {
   user_id: number;
@@ -389,6 +390,7 @@ export class Store {
       this.signedPlayUrls.clear();
       this.rotatePageSession();
       this.favIds.clear();
+      Tonight.reset();
       ExperienceFocus.resetSession();
     }
     const isAdm: boolean = this.isAdmin();
@@ -423,6 +425,7 @@ export class Store {
     this.favIds.clear();
     this.detailCache.clear();
     this.signedPlayUrls.clear();
+    Tonight.reset();
     ExperienceFocus.resetSession();
     this.applyMe(undefined);
   }

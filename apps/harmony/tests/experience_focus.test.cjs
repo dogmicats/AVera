@@ -66,23 +66,39 @@ test('visible items are coalesced and a mounted player resumes its priority afte
   assert.deepEqual(before.body.visible_ids, []);
   service.onBackground();
   assert.equal(timers.size, 0);
+  assert.equal(posts.length, 3);
+  const clear = posts[2];
+  assert.deepEqual(clear.body, {
+    view_id: before.body.view_id, sequence: before.body.sequence + 1,
+    visible_ids: [], nearby_ids: [], playing: false,
+  });
+  service.onBackground();
   tick(18000);
-  assert.equal(posts.length, 2);
+  assert.equal(posts.length, 3);
   service.onForeground();
   tick(120);
-  assert.deepEqual(posts[2].body, before.body);
+  assert.equal(posts.length, 4);
+  assert.deepEqual(posts[3].body, {...before.body, sequence: clear.body.sequence + 1});
   // The response from the previous foreground must not unlock another pending request.
   before.ok('{}');
   await flush();
   service.leavePlayer('play');
   tick(120);
   tick(450);
-  assert.equal(posts.length, 3);
-  posts[2].ok('{}');
+  assert.equal(posts.length, 4);
+  clear.ok('{}');
+  await flush();
+  tick(450);
+  assert.equal(posts.length, 4);
+  posts[3].ok('{}');
   await flush();
   tick(120);
   tick(450);
-  assert.deepEqual(posts[3].body.visible_ids, [5, 8]);
+  assert.equal(posts.length, 5);
+  assert.deepEqual(posts[4].body, {
+    view_id: before.body.view_id, sequence: posts[3].body.sequence + 1,
+    visible_ids: [5, 8], nearby_ids: [], playing: false,
+  });
 });
 
 test('switch before the first debounce drops the old screen and in-flight capabilities', async () => {

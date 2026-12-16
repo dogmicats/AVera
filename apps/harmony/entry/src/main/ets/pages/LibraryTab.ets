@@ -3,6 +3,7 @@ import { AppConfig } from '../common/AppConfig';
 import { ImmersiveGlass } from '../common/ImmersiveGlass';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { TonightLauncher } from '../view/Tonight';
 import { LibraryInfo } from '../common/Types';
 import { BrowseGrid, TAB_SAFE } from '../view/BrowseGrid';
 import { GlassIcon, GlassSearchBar } from '../view/GlassKit';
@@ -965,6 +966,7 @@ export struct LibraryTab {
                 this.multiSignal += 1;
               })
             }
+            TonightLauncher()
             this.SwipeOrb()
           }
           .width('100%')

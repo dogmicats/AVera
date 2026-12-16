@@ -173,6 +173,20 @@ export function safeItem(raw: MediaItem): MediaItem {
   item.score = num(raw.score);
   item.poster = str(raw.poster);
   item.cover_hint = safeCoverHint(raw.cover_hint);
+  if (typeof raw.source_count === 'number' && Number.isInteger(raw.source_count) && raw.source_count >= 0) {
+    item.source_count = raw.source_count;
+    if (raw.source_count === 0) {
+      item.is_online = false;
+    } else if (typeof raw.is_online === 'boolean') {
+      item.is_online = raw.is_online;
+    }
+    // The generic image placeholder is a play icon. A known unavailable title is a
+    // reference card. Keep any existing artwork, including the secondary image.
+    if (item.is_online === false && !item.cover_hint) {
+      item.cover_hint = { creator: '', title: item.title || item.number, group: '', detail: '',
+        variant: item.id % 6, cloud: false };
+    }
+  }
   item.fanart = str(raw.fanart);
   const rawLiveWide: string | undefined = raw.live_cover_wide;
   item.live_cover_wide = rawLiveWide !== undefined && rawLiveWide !== null &&
@@ -354,6 +368,12 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
     legacyPartLabels(files, files.map((f: MediaFile): string => f.path));
   }
   d.files = files;
+  d.lookup_code = str(raw.lookup_code ?? '') || str(raw.canonical_key ?? '') || d.number;
+  if (raw.source_count !== undefined && raw.source_count !== null && Number.isInteger(raw.source_count)) {
+    d.source_count = raw.source_count;
+  } else if (str(raw.canonical_key ?? '').length > 0 && files.length === 0) {
+    d.source_count = -1;
+  }
   d.marks = Array.isArray(raw.marks) ? raw.marks : [];
 
   const comments: CommentItem[] = [];

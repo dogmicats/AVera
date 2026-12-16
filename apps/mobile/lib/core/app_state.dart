@@ -9,6 +9,7 @@ import 'lan_discovery.dart';
 import 'models.dart';
 import 'playback_bridge.dart';
 import 'storage.dart';
+import 'tonight.dart';
 
 /// Central reactive application state shared across all pages.
 class AveraAppState extends ChangeNotifier {
@@ -17,6 +18,21 @@ class AveraAppState extends ChangeNotifier {
     required this.api,
     required this.theme,
   });
+
+  // Only the current account's in-memory shortlist survives navigation.
+  final TonightQueue tonight = TonightQueue();
+
+  @override
+  void notifyListeners() {
+    tonight.sync(isLoggedIn ? api.sessionKey : '');
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    tonight.dispose();
+    super.dispose();
+  }
 
   final AveraStorage storage;
   final AveraApiClient api;

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../widgets/tonight.dart';
+import '../widgets/daily_quick_pick.dart';
 import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
@@ -56,6 +58,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _loading = true;
   String _error = '';
   int _heroIdx = 0;
+  bool _quickPickOpen = false;
   int _dailySeg = 0; // 0 = 影片, 1 = 桥段
   double _lastOffset = 0;
   int _loadSeq = 0;
@@ -328,7 +331,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _continueItems = cont;
         _dailyFilms = nextDaily;
         _dailyScenes = dailyScenes;
-        if (_dailyScenes.isEmpty) _dailySeg = 0;
+        if (_dailyScenes.isEmpty) {
+          _dailySeg = 0;
+        } else if (!_dailyFilms.any((item) => item.id > 0)) {
+          _dailySeg = 1;
+        }
         if (batchChanged && !reducedMotion) {
           _heroAlpha = 0.25;
         } else {
@@ -838,7 +845,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
-                const Spacer(),
+                const Expanded(
+                  child: Align(alignment: Alignment.center, child: TonightLauncher()),
+                ),
                 // Unified 42x42 radius 21 search sphere (1:1 HomeTab.ets:1059)
                 GlassIconButton(
                   icon: Icons.search_rounded,
@@ -1408,6 +1417,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             onTap: () => _openDetail(item),
           ),
         ),
+        TonightButton(itemId: item.id, compact: true),
       ],
     );
   }
@@ -2015,8 +2025,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _pickFromDaily() async {
+    if (_quickPickOpen || !mounted || _dailySeg != 0) return;
+    final app = AveraAppScope.of(context);
+    final scope = _scopeKey(app);
+    if (!app.isLoggedIn || scope != _loadedScopeKey) return;
+    _quickPickOpen = true;
+    try {
+      await showDailyQuickPick(context, _dailyFilms, (item) {
+        if (mounted && _scopeKey(AveraAppScope.of(context)) == scope) {
+          _openDetail(item);
+        }
+      });
+    } finally {
+      _quickPickOpen = false;
+    }
+  }
+
   /// 1:1 from amane-hap BannerRow.ets: 168vp landscape banner cards + 「每天固定」 + 「快选」 + 「影片 | 桥段」.
   Widget _buildDailyBannerRow(BuildContext context, AveraAppState app, AveraPalette pal) {
+    final hasFilms = _dailyFilms.any((item) => item.id > 0);
     final theme = AveraThemeScope.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 18),
@@ -2031,7 +2059,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
+                      Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 6,
                         children: [
                           const Text(
                             '每日推荐',
@@ -2041,7 +2071,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               color: AveraTokens.textPrimary,
                             ),
                           ),
-                          const SizedBox(width: 6),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                             decoration: BoxDecoration(
@@ -2065,7 +2094,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
                 // Dual-segment switch `影片 | 桥段` when scenes exist
-                if (_dailyScenes.isNotEmpty) ...[
+                if (hasFilms && _dailyScenes.isNotEmpty) ...[
                   Container(
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
@@ -2083,33 +2112,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                   const SizedBox(width: 6),
                 ],
-                // Gradient 「快选」 chip (1:1 BannerRow.ets:101-121)
-                GestureDetector(
-                  onTap: () => widget.onOpenLibrary(''),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-                    decoration: BoxDecoration(
-                      gradient: theme.ctaGradient(),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0x38FFFFFF), width: 0.5),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.style_rounded, size: 11, color: pal.onAccent),
-                        const SizedBox(width: 3),
-                        Text(
-                          '快选',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w500,
-                            color: pal.onAccent,
-                          ),
+                if (_dailySeg == 0 && hasFilms && app.isLoggedIn)
+                  Semantics(
+                    button: true,
+                    label: '从今日影片快选',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _pickFromDaily,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+                        decoration: BoxDecoration(
+                          gradient: theme.ctaGradient(),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AveraTokens.strokeHi, width: 0.5),
                         ),
-                      ],
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.style_rounded, size: 11, color: pal.onAccent),
+                            const SizedBox(width: 3),
+                            Text(
+                              '快选',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                                color: pal.onAccent,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
-                ),
               ],
             ),
           ),

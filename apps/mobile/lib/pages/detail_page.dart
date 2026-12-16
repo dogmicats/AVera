@@ -4,6 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../widgets/tonight.dart';
+import '../widgets/source_finder.dart';
+import 'site_rules.dart';
 import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
@@ -229,6 +232,63 @@ class _DetailPageState extends State<DetailPage> {
     playable: (source) => _isSourcePlayable(app, d, source),
   );
 
+  bool _finderOpen = false;
+
+  bool _hasSniffCode(MediaDetail d) {
+    final code = d.item.canonicalKey.trim();
+    return !const {'cn_selfie', 'clip', 'comic_3d'}.contains(d.contentType) &&
+        code.isNotEmpty && !code.toUpperCase().startsWith('NONSTD-') &&
+        RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.-]{1,95}$').hasMatch(code);
+  }
+
+  Future<void> _findSource(MediaDetail d) async {
+    final app = AveraAppScope.of(context);
+    if (_finderOpen || d.item.id <= 0 || !app.isLoggedIn || _loadedScopeKey != _scopeKey(app)) return;
+    final bound = _scopeKey(app);
+    final canSearch = _hasSniffCode(d);
+    _finderOpen = true;
+    var changed = false;
+    var repair = false;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: AveraTokens.bgRoot,
+        isScrollControlled: true,
+        useSafeArea: true,
+        enableDrag: false,
+        builder: (sheet) => SourceFinderSheet(
+          itemId: d.item.id,
+          code: canSearch ? d.item.canonicalKey.trim() : d.item.number.trim(),
+          title: d.item.title,
+          canSniff: canSearch && !d.sources.any((s) => s.isOnline),
+          onChanged: () => changed = true,
+          onRepair: () {
+            if (_scopeKey(app) != bound || ModalRoute.of(sheet)?.isCurrent != true) return;
+            repair = true;
+            Navigator.of(sheet).pop();
+          },
+        ),
+      );
+    } finally {
+      _finderOpen = false;
+    }
+    if (!mounted || !app.isLoggedIn || bound != _scopeKey(app) || _detail?.item.id != d.item.id) return;
+    if (changed) {
+      _autoPlayConsumed = true;
+      // After an explicit reassignment a stale playable response is unsafe to reuse.
+      _detail = null;
+      _defaultFileKey = '';
+      _userPickedVersion = false;
+      await _load();
+    }
+    if (!mounted || !app.isLoggedIn || bound != _scopeKey(app) || _detail?.item.id != d.item.id) return;
+    if (repair && app.isAdmin) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const SiteRulesPage(group: '资源嗅探')),
+      );
+    }
+  }
+
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKey(app);
@@ -308,6 +368,7 @@ class _DetailPageState extends State<DetailPage> {
         );
       } else if (widget.autoPlayOnEnter && !_autoPlayConsumed && _routeCurrent) {
         _autoPlayConsumed = true;
+        if (d.sources.isEmpty) return;
         if (widget.initialFileKey.isNotEmpty) {
           _playExplicitTarget(
             sec: _startAt >= 0 ? _startAt : null,
@@ -1318,7 +1379,29 @@ class _DetailPageState extends State<DetailPage> {
     final sec = parseHexColor(d?.palette.secondary);
     final top = MediaQuery.paddingOf(context).top;
     final playPlan = d != null ? _resolvePrimaryPlayPlan(app, d) : null;
-    final showResume = playPlan?.showResumeCta == true;
+    final metadataOnly = d != null && d.sourcesReported && d.sources.isEmpty;
+    final offlineOnly = d != null && d.sources.isNotEmpty &&
+        !d.sources.any((s) => _isSourcePlayable(app, d, s));
+    final unknownFiles = d == null || (!d.sourcesReported && d.sources.isEmpty);
+    final hasNoPlayback = unknownFiles || metadataOnly || offlineOnly;
+    final showResume = !hasNoPlayback && playPlan?.showResumeCta == true;
+    final sourceLabel = unknownFiles
+        ? (_loading ? '正在核对片源' : '暂时无法确认片源')
+        : metadataOnly ? '只有资料' : '文件暂时离线';
+    final primaryLabel = unknownFiles
+        ? (_loading ? '正在核对片源' : '重新核对片源')
+        : metadataOnly ? '找片源' : '查看离线文件';
+    void primaryAction() {
+      if (unknownFiles) {
+        if (!_loading) unawaited(_load());
+      } else if (metadataOnly) {
+        _findSource(d);
+      } else if (offlineOnly) {
+        _showVersionSheet(notice: '文件暂时离线，观看进度仍会保留。');
+      } else {
+        _triggerPlay(fromStart: false);
+      }
+    }
     final resumeSec = playPlan?.resumeSec ?? 0.0;
     final directSourceTitle = playPlan?.directSource?.displaySourceTitle ?? '';
     final sourceSummary = d != null ? _sourceMetadataSummary(d) : '';
@@ -1355,7 +1438,7 @@ class _DetailPageState extends State<DetailPage> {
                         children: [
                           // 16:9 Top Cinema PosterPlay Hero (1:1 DetailPage.ets:3076-3150)
                           GestureDetector(
-                            onTap: () => _triggerPlay(fromStart: false),
+                            onTap: primaryAction,
                             child: AspectRatio(
                               aspectRatio: 16 / 9,
                               child: Stack(
@@ -1429,8 +1512,8 @@ class _DetailPageState extends State<DetailPage> {
                                                     ),
                                                   ],
                                                 ),
-                                                child: const Icon(
-                                                  Icons.play_arrow_rounded,
+                                                child: Icon(
+                                                  hasNoPlayback ? Icons.search_rounded : Icons.play_arrow_rounded,
                                                   size: 28,
                                                   color: Colors.white,
                                                 ),
@@ -1440,7 +1523,7 @@ class _DetailPageState extends State<DetailPage> {
                                         ),
                                         const SizedBox(height: 7),
                                         Text(
-                                          showResume
+                                          hasNoPlayback ? sourceLabel : showResume
                                               ? (directSourceTitle.isNotEmpty
                                                   ? '继续播放 $directSourceTitle · ${clock(resumeSec)}'
                                                   : '继续播放 ${clock(resumeSec)}')
@@ -1613,19 +1696,19 @@ class _DetailPageState extends State<DetailPage> {
                                   children: [
                                     Expanded(
                                       child: GlassPrimaryButton(
-                                        label: showResume ? '继续播放' : '立即播放',
-                                        subLabel: showResume
+                                        label: hasNoPlayback ? primaryLabel : showResume ? '继续播放' : '立即播放',
+                                        subLabel: hasNoPlayback ? null : showResume
                                             ? (directSourceTitle.isNotEmpty
                                                 ? '$directSourceTitle · ${clock(resumeSec)} 起'
                                                 : '${clock(resumeSec)} 起')
                                             : (directSourceTitle.isNotEmpty
                                                 ? directSourceTitle
                                                 : null),
-                                        icon: Icons.play_arrow_rounded,
+                                        icon: hasNoPlayback ? Icons.search_rounded : Icons.play_arrow_rounded,
                                         height: 46,
                                         startColor: dom,
                                         endColor: sec,
-                                        onTap: () => _triggerPlay(fromStart: false),
+                                        onTap: primaryAction,
                                       ),
                                     ),
                                     if (showResume) ...[
@@ -1638,7 +1721,7 @@ class _DetailPageState extends State<DetailPage> {
                                         onTap: () => _triggerPlay(fromStart: true),
                                       ),
                                     ],
-                                    if ((d?.sources.length ?? 0) > 1) ...[
+                                    if (!hasNoPlayback && d.sources.length > 1) ...[
                                       const SizedBox(width: 8),
                                       GlassIconButton(
                                         icon: Icons.layers_outlined,
@@ -1665,7 +1748,7 @@ class _DetailPageState extends State<DetailPage> {
                                         onTap: _toggleFav,
                                       ),
                                     ),
-                                    if (app.canDownload) ...[
+                                    if (app.canDownload && d != null && !hasNoPlayback) ...[
                                       const SizedBox(width: 8),
                                       Expanded(
                                         child: GlassCapsule(
@@ -1675,7 +1758,7 @@ class _DetailPageState extends State<DetailPage> {
                                           icon: Icons.download_rounded,
                                           active: app.findOfflineTask(widget.canonicalKey)?.status == 'done',
                                           onTap: () {
-                                            if (d == null || d.sources.isEmpty) return;
+                                            if (d.sources.isEmpty) return;
                                             if (d.sources.length > 1) {
                                               _showVersionSheet();
                                             } else {
@@ -1702,17 +1785,16 @@ class _DetailPageState extends State<DetailPage> {
                                     ],
                                     const SizedBox(width: 8),
                                     Expanded(
-                                      child: GlassCapsule(
-                                        label: d?.watchLater == true ? '已记稍后' : '稍后再看',
-                                        icon: Icons.watch_later_outlined,
-                                        active: d?.watchLater == true,
-                                        onTap: _toggleWatchLater,
+                                      child: TonightButton(
+                                        itemId: item?.id ?? 0,
+                                        saved: d?.watchLater == true,
+                                        onSaveLater: d == null ? null : _toggleWatchLater,
                                       ),
                                     ),
                                   ],
                                 ),
 
-                                if (showStoryEntry || showTrailers || showLocalCopyEntry) ...[
+                                if (showStoryEntry || showTrailers || showLocalCopyEntry || offlineOnly) ...[
                                   const SizedBox(height: 10),
                                   Wrap(
                                     spacing: 8,
@@ -1741,6 +1823,13 @@ class _DetailPageState extends State<DetailPage> {
                                               ),
                                             ),
                                           ),
+                                        ),
+                                      if (showLocalCopyEntry || offlineOnly)
+                                        GlassCapsule(
+                                          label: offlineOnly ? '找其他片源' : '核对文件归属',
+                                          icon: Icons.manage_search_outlined,
+                                          fontSize: 11.5,
+                                          onTap: () => _findSource(d),
                                         ),
                                       if (showLocalCopyEntry)
                                         GlassCapsule(

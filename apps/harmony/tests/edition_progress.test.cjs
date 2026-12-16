@@ -12,8 +12,8 @@ function adapter(name) {
   vm.runInNewContext(ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 }
   }).outputText, { exports, require(path) {
-    assert.equal(path, './Types');
-    return adapter('Types');
+    assert.ok(path === './Types' || path === './Parts');
+    return adapter(path.slice(2));
   } });
   return exports;
 }

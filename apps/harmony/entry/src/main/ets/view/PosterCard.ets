@@ -1,3 +1,4 @@
+import { Tonight } from '../common/Tonight';
 import { MediaItem } from '../common/Types';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
@@ -32,6 +33,16 @@ export struct PosterCard {
     release: '', runtime: 0, content_type: '', score: 0, poster: '', fanart: '',
     updated_at: '', position: 0, duration: 0
   };
+  @StorageProp('averaTonightEpoch') tonightEpoch: number = 0;
+  allowTonight: boolean = true;
+  showAvailability: boolean = true;
+  onHold?: () => void;
+  private held: boolean = false;
+
+  private selectedTonight(): boolean {
+    return this.allowTonight && this.tonightEpoch >= 0 && Tonight.contains(this.item.id);
+  }
+
   cardWidth: number = Theme.POSTER_W;
   showNumber: boolean = true;
   /** 自适应宽度（网格里用）：宽 100%，海报按 0.704 竖版比例撑高。 */
@@ -263,7 +274,7 @@ export struct PosterCard {
         .width(this.fluid ? '100%' : this.cardWidth)
         .borderRadius(Theme.R_IMG)
         // 1px 描边：深色底上海报边缘会和背景糊在一起，加一道极淡的白边才有"卡片感"
-        .border({ width: 1, color: Theme.STROKE })
+        .border({ width: this.selectedTonight() ? 2 : 1, color: this.selectedTonight() ? Theme.ACCENT : Theme.STROKE })
         .clip(true)
         .onAreaChange((_old: Area, cur: Area) => {
           this.rectX = Number(cur.globalPosition.x) || 0;
@@ -323,14 +334,21 @@ export struct PosterCard {
       .width(this.fluid ? '100%' : this.cardWidth)
       .borderRadius(Theme.RADIUS)
 
-      Text(this.primaryCaption())
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Theme.TEXT)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(this.fluid ? '100%' : this.cardWidth)
-        .margin({ top: 6 })
+      Row({ space: 4 }) {
+        if (this.showAvailability && this.item.is_online === false) {
+          Text(this.item.source_count === 0 ? '只有资料' : '离线')
+            .fontSize(10).fontWeight(FontWeight.Medium).fontColor(Theme.GOLD).maxLines(1)
+        }
+        Text(this.primaryCaption())
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width(this.fluid ? '100%' : this.cardWidth)
+      .margin({ top: 6 })
 
       if (this.showTitle) {
         Text(this.secondaryCaption())
@@ -361,12 +379,23 @@ export struct PosterCard {
     .animation({ curve: Motion.springTap() })
     .onTouch((e: TouchEvent) => {
       if (e.type === TouchType.Down) {
+        this.held = false;
         this.press = true;
       } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
         this.press = false;
       }
     })
+    .gesture(LongPressGesture({ repeat: false, duration: 380 }).onAction(() => {
+      if (this.onHold) {
+        this.held = true;
+        this.onHold();
+      } else if (this.allowTonight && Store.I.token.length > 0 && this.item.id > 0) {
+        this.held = true;
+        Tonight.toggleWithFeedback(this.item.id, this.getUIContext());
+      }
+    }))
     .onClick(() => {
+      if (this.held) { this.held = false; return; }
       Motion.markCover(this.item.id, this.item.poster, this.rectX, this.rectY,
         this.rectW, this.rectH, Theme.R_IMG);
       this.onTap();

@@ -11,6 +11,7 @@ import { Store } from '../common/Store';
 import { PoolParams } from '../common/PoolParams';
 import { NavBarWatch } from '../common/NavBarWatch';
 import { Theme } from '../common/Theme';
+import { TonightLauncher } from '../view/Tonight';
 import { Personalize } from '../common/Personalize';
 import { markScroll } from '../view/Fx';
 import { HomeData, HomeRow, LibraryInfo, MediaItem, BrowseParams, DetailParams, PlayerParams } from '../common/Types';
@@ -1413,6 +1414,7 @@ export struct HomeTab {
           }
         }
         // 搜索键（五十六改）：**与收藏/演员/标签完全同一颗** —— 42 见方、圆角 21、图标 18。
+        TonightLauncher()
         GlassIcon({
           icon: $r('app.media.ic_search'),
           iconSize: 18,

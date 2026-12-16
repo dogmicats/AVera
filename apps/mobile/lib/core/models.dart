@@ -539,6 +539,8 @@ class PlaybackPlan {
 class MediaDetail {
   const MediaDetail({
     required this.item,
+    this.contentType = '',
+    this.sourcesReported = false,
     this.publisher = '',
     this.stills = const [],
     this.stillRatios = const [],
@@ -555,6 +557,8 @@ class MediaDetail {
   final String publisher;
   final List<String> stills;
   final List<double> stillRatios;
+  final String contentType;
+  final bool sourcesReported;
   final List<String> trailers;
   final List<MediaSource> sources;
   final List<MediaComment> comments;
@@ -686,6 +690,8 @@ class MediaDetail {
         .toList();
     return MediaDetail(
       item: item,
+      contentType: json['content_type'] is String ? (json['content_type'] as String).trim() : '',
+      sourcesReported: json['sources'] is List && rawSources.length == rawSources.whereType<Map<String, dynamic>>().length,
       publisher: '${json['publisher'] ?? ''}',
       stills: stills,
       stillRatios: ratios,

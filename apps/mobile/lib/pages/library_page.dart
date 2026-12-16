@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../widgets/tonight.dart';
 import '../core/browse_options.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -870,6 +871,13 @@ class _LibraryPageState extends State<LibraryPage> {
                     ],
                   ),
           ),
+
+          if (!_searchOpen)
+            const Positioned(
+              right: 72,
+              bottom: AveraTokens.bottomSafe + 12,
+              child: TonightLauncher(),
+            ),
 
           // 4. Bottom-right floating 46x46 glass SwipeOrb (1:1 LibraryTab.ets:415-435 & 944-977)
           if (!_isUserTagMode && !_gachaMode && !_searchOpen)

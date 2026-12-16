@@ -1,3 +1,5 @@
+import { SourceFinderSheet } from '../view/SourceFinder';
+import { Tonight } from '../common/Tonight';
 import { router, promptAction } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { GlassBack } from '../view/GlassKit';
@@ -10,6 +12,7 @@ import { cachedBody, dropPageCache, httpDelete, httpGet, httpPost, httpPut, http
 import { cachePut } from '../common/PageCache';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { TonightButton } from '../view/Tonight';
 import {
   CommentItem, DetailParams, ItemDetail, LibraryInfo, MediaFile, MediaItem, MediaPalette, PlayerParams, StreamItem,
   StreamList
@@ -134,6 +137,13 @@ export struct DetailPage {
   @State subChosenId: string = '';
   @State streams: StreamItem[] = [];
   @State showVersions: boolean = false;
+  @State finderOpen: boolean = false;
+  @State awaitingSourceCheck: boolean = false;
+  private detailReadId: number = 0;
+  private finderSession: AccountSession = Store.I.captureSession();
+  private finderMid: number = 0;
+  private finderRepair: boolean = false;
+  private finderChanged: boolean = false;
   @State versionHint: string = '';
   /**
    * 上次选的可播版本（服务端记的 file_key，2.6.1.14）。
@@ -451,6 +461,9 @@ export struct DetailPage {
 
   private syncLocalCopyIdentity(): void {
     const admin: boolean = Store.I.me !== undefined && Store.I.isAdmin();
+    if (this.finderOpen && !Store.I.isSessionCurrent(this.finderSession)) {
+      this.finderOpen = false;
+    }
     if (!Store.I.isSessionCurrent(this.localCopySession) || !admin) {
       this.localCopySession = Store.I.captureSession();
       this.showLocalCopySheet = false;
@@ -1670,7 +1683,8 @@ export struct DetailPage {
     }
   }
 
-  private async load(skipCache: boolean = false): Promise<void> {    // 今日推荐理由：按 id 从当天快照里取，所以从收藏 / 搜索 / 演员页进来也能看到。
+  private async load(skipCache: boolean = false): Promise<void> {
+    const thisRead: number = ++this.detailReadId;    // 今日推荐理由：按 id 从当天快照里取，所以从收藏 / 搜索 / 演员页进来也能看到。
     // 跨天、开关关掉、没上推荐位都会得到 undefined，整张卡不渲染。
     this.todayReason = Reason.forId(this.metaId);
     this.loadExperienceCapabilities(skipCache);
@@ -1682,7 +1696,7 @@ export struct DetailPage {
       });
     const url: string = `${Store.I.user}/api/user/item/${this.metaId}`;
     // ① 从剧照盲盒进来时已预取，先渲染出来，避免闪一次加载圈
-    const cached: ItemDetail | undefined = Store.I.takeDetail(this.metaId);
+    const cached: ItemDetail | undefined = skipCache ? undefined : Store.I.takeDetail(this.metaId);
     if (cached !== undefined) {
       this.applyDetail(cached);
       this.loading = false;
@@ -1708,7 +1722,11 @@ export struct DetailPage {
       if (this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
         return;
       }
-      this.applyDetail(safeDetail(JSON.parse(text) as ItemDetail));
+      if (thisRead !== this.detailReadId) { return; }
+      const received: ItemDetail = safeDetail(JSON.parse(text) as ItemDetail);
+      if (received.id !== reqMid) { throw new Error('Unexpected detail response'); }
+      this.applyDetail(received);
+      this.awaitingSourceCheck = false;
       cachePut(url, text, 1800000);
       if (this.pendingAuto && this.pKey.length === 0) {
         await this.loadStreamChoice();
@@ -1717,12 +1735,13 @@ export struct DetailPage {
       }
     } catch (err) {
       const e = err as BusinessError;
+      if (thisRead !== this.detailReadId || !Store.I.isSessionCurrent(reqSess)) { return; }
       console.error(`[amane] detail: ${e.code}`);
       if (this.detail.id <= 0) {
         this.toast = '加载失败';
       }
     }
-    if (this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
+    if (thisRead !== this.detailReadId || this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
       return;
     }
     this.loading = false;
@@ -1732,7 +1751,7 @@ export struct DetailPage {
     this.loadTint();
     if (this.pendingAuto && this.detail.id > 0) {
       this.pendingAuto = false;
-      this.runAutoplay();
+      if (!this.needsSourceCheck() && !this.hasOnlyMetadata()) { this.runAutoplay(); }
     } else if (this.arrivalPending > 0 && this.detail.id === reqMid) {
       const key: string = fileKeyOfId(this.arrivalPending);
       this.arrivalPending = 0;
@@ -2442,7 +2461,91 @@ export struct DetailPage {
     return ch === undefined ? '' : ch.title;
   }
 
+  private needsSourceCheck(): boolean {
+    // A legacy server may omit a file list. Keep its existing stream selector.
+    return this.awaitingSourceCheck || this.detail.id <= 0 || this.detail.id !== this.metaId ||
+      (this.detail.files.length === 0 && this.detail.source_count !== 0 &&
+        this.detail.source_count !== undefined);
+  }
+
+  private hasOnlyMetadata(): boolean {
+    return this.detail.id > 0 && this.detail.source_count === 0 && this.detail.files.length === 0;
+  }
+
+  private offlineOnly(): boolean {
+    if (this.detail.files.length === 0) { return false; }
+    for (let i: number = 0; i < this.detail.files.length; i++) {
+      const f: MediaFile = this.detail.files[i];
+      if (isFileOnline(f) || this.hasOfflineFor(fileKeyOfId(f.id))) { return false; }
+    }
+    return true;
+  }
+
+  private lookupAllowed(): boolean {
+    const key: string = (this.detail.lookup_code ?? '').trim();
+    const kind: string = this.detail.content_type;
+    return kind !== 'cn_selfie' && kind !== 'clip' && kind !== 'comic_3d' &&
+      !key.toUpperCase().startsWith('NONSTD-') && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/.test(key);
+  }
+
+  private openSourceFinder(): void {
+    if (this.finderOpen || !this.detailActive || this.detail.id !== this.metaId || this.metaId <= 0 ||
+      Store.I.token.length === 0) { return; }
+    this.finderSession = Store.I.captureSession();
+    this.finderMid = this.metaId;
+    this.finderRepair = false;
+    this.finderChanged = false;
+    this.finderOpen = true;
+  }
+
+  private afterSourceFinder(): void {
+    this.finderOpen = false;
+    if (this.finderMid !== this.metaId || !Store.I.isSessionCurrent(this.finderSession)) { return; }
+    this.finderMid = 0;
+    if (this.finderChanged) {
+      this.finderChanged = false;
+      this.awaitingSourceCheck = true;
+      this.pendingAuto = false;
+      this.streams = [];
+      this.streamsLoadFailed = false;
+      this.defaultKey = '';
+      this.pickedHere = false;
+      this.load(true);
+    }
+    if (this.finderRepair && Store.I.isAdmin()) {
+      this.finderRepair = false;
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/SiteRules', params: { group: '资源嗅探', focus: '' } });
+    }
+  }
+
+  @Builder
+  finderBody() {
+    SourceFinderSheet({
+      itemId: this.metaId,
+      code: this.lookupAllowed() ? this.detail.lookup_code ?? '' : this.detail.number,
+      canSniff: this.lookupAllowed() && (this.hasOnlyMetadata() || this.offlineOnly()),
+      title: this.detail.title,
+      onClose: () => { this.finderOpen = false; },
+      onChanged: () => {
+        if (Store.I.isSessionCurrent(this.finderSession) && this.finderMid === this.metaId) {
+          this.finderChanged = true;
+          Tonight.detailChanged(this.metaId);
+        }
+      },
+      onRepair: () => {
+        this.finderRepair = true;
+        this.finderOpen = false;
+      }
+    })
+  }
+
   private play(fromStart: boolean): void {
+    if (this.needsSourceCheck()) {
+      if (!this.loading) { this.load(true); }
+      return;
+    }
+    if (this.hasOnlyMetadata()) { this.openSourceFinder(); return; }
+    if (this.offlineOnly()) { this.openVersions('文件暂时离线，观看进度仍会保留。'); return; }
     this.jumpRequest++;
     this.startAt = fromStart ? 0 : -1;
     const plan: DetailPlayPlan = this.primaryPlayPlan();
@@ -2812,6 +2915,8 @@ export struct DetailPage {
     if (!AppConfig.ENABLE_WATCHLATER || this.metaId <= 0) {
       return;
     }
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
     const want: boolean = !this.watchLater;
     this.watchLater = want;
     try {
@@ -2820,10 +2925,13 @@ export struct DetailPage {
       } else {
         await removeWatchLater(this.metaId);
       }
+      if (!Store.I.isSessionCurrent(session) || this.metaId !== mid) { return; }
+      Tonight.detailChanged(mid);
       this.toast = want ? '已加入稍后再看' : '已移出稍后再看';
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] watch later: ${e.code} ${e.message}`);
+      if (!Store.I.isSessionCurrent(session) || this.metaId !== mid) { return; }
+      console.error(`[amane] watch later: ${e.code}`);
       this.watchLater = !want;
       this.toast = e.code === 404 ? '服务端还没有这个功能（需 1.3.38+）' : '保存失败，请检查连接';
     }
@@ -3885,10 +3993,11 @@ export struct DetailPage {
                 Row({ space: 10 }) {
                   Button() {
                     Row({ space: 6 }) {
-                      SymbolGlyph($r('sys.symbol.play_fill'))
+                      SymbolGlyph(this.needsSourceCheck() || this.hasOnlyMetadata() || this.offlineOnly() ? $r('sys.symbol.magnifyingglass') : $r('sys.symbol.play_fill'))
                         .fontSize(14)
                         .fontColor([this.palOnDomColor()])
-                      Text(this.resumable() ? this.primaryResumeLabel() : this.playLabel())
+                      Text(this.needsSourceCheck() ? '重新核对片源' : this.hasOnlyMetadata() ? '找片源' : (this.offlineOnly() ? '查看离线文件' :
+                        (this.resumable() ? this.primaryResumeLabel() : this.playLabel())))
                         .fontSize(14)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(this.palOnDomColor())
@@ -3913,7 +4022,7 @@ export struct DetailPage {
                   })
 
                   // 有进度时补一个「从头」：想重看不用先进播放页再拖进度条
-                  if (this.resumable()) {
+                  if (!this.needsSourceCheck() && !this.hasOnlyMetadata() && !this.offlineOnly() && this.resumable()) {
                     Button() {
                       Row({ space: 5 }) {
                         SymbolGlyph($r('sys.symbol.backward_end_fill'))
@@ -3996,7 +4105,8 @@ export struct DetailPage {
                   })
 
                   // 下载（离线缓存，2.5.6）：单文件时唯一的下载入口，常驻
-                  Row({ space: 6 }) {
+                  if (!this.needsSourceCheck() && !this.hasOnlyMetadata() && !this.offlineOnly()) {
+                    Row({ space: 6 }) {
                     SymbolGlyph(this.downloadDone() ? $r('sys.symbol.checkmark') : $r('sys.symbol.download'))
                       .fontSize(14)
                       .fontColor([this.downloadDone() ? Theme.GOLD : Theme.TEXT_DIM])
@@ -4016,31 +4126,21 @@ export struct DetailPage {
                   .borderRadius(19)
                   .onClick(() => {
                     this.downloadAny();
-                  })
-
-                  // 公开扩展 watch_later：稍后再看
-                  if (AppConfig.ENABLE_WATCHLATER) {
-                    Row({ space: 6 }) {
-                      SymbolGlyph(this.watchLater ? $r('sys.symbol.clock_fill') : $r('sys.symbol.clock'))
-                        .fontSize(14)
-                        .fontColor([this.watchLater ? Theme.ACCENT_INK : Theme.TEXT_DIM])
-                      Text(this.watchLater ? '已记录' : '稍后再看')
-                        .fontSize(12)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.watchLater ? Theme.TEXT : Theme.TEXT_DIM)
-                        .maxLines(1)
-                    }
-                    .layoutWeight(1)
-                    .height(38)
-                    .justifyContent(FlexAlign.Center)
-                    .alignItems(VerticalAlign.Center)
-                    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-                    .backgroundColor(this.watchLater ? Theme.accentAlpha(0.16) : '#1AFFFFFF')
-                    .border({ width: 0.75, color: this.watchLater ? Theme.inkAlpha(0.44) : '#26FFFFFF' })
-                    .borderRadius(19)
-                    .onClick(() => {
-                      this.toggleWatchLater();
                     })
+                  } else if (this.offlineOnly()) {
+                    Text('找其他片源')
+                      .fontColor(Theme.TEXT_DIM).fontSize(12).maxLines(1).textAlign(TextAlign.Center)
+                      .height(38).layoutWeight(1).backgroundColor(Theme.CARD_HI).borderRadius(Theme.R_PILL)
+                      .onClick(() => { this.openSourceFinder(); })
+                  }
+
+                  // A tap is local to this visit. Keep the explicit, reversible watch-later action on hold.
+                  if (AppConfig.ENABLE_WATCHLATER) {
+                    TonightButton({
+                      itemId: this.metaId,
+                      saved: this.watchLater,
+                      saveLater: () => { this.toggleWatchLater(); }
+                    }).layoutWeight(1)
                   }
                 }
                 .width('100%')
@@ -4770,6 +4870,10 @@ export struct DetailPage {
                       SectionHead({ title: this.filesTitle() })
                       Blank()
                       if (this.localCopyAdminNow) {
+                        Text('文件归属')
+                          .fontSize(11).fontColor(Theme.ACCENT_INK).padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                          .backgroundColor(Theme.ACCENT_SOFT).borderRadius(Theme.R_PILL)
+                          .onClick(() => { this.openSourceFinder(); })
                         Text('本地保存')
                           .fontSize(10.5)
                           .fontColor(Theme.ACCENT_INK)
@@ -4918,14 +5022,14 @@ export struct DetailPage {
             .shadow(this.fx >= 1
               ? { radius: this.fx >= 2 ? 30 : 20, color: Theme.alphaOf(this.tintColor(), this.fx >= 2 ? 0.90 : 0.55) }
               : { radius: 0, color: '#00000000' })
-          Image($r('app.media.ic_play'))
+          Image(this.needsSourceCheck() || this.offlineOnly() ? $r('app.media.ic_search') : $r('app.media.ic_play'))
             .width(22)
             .height(22)
         }
         .width(54)
         .height(54)
 
-        Text(this.posterPlayLabel())
+        Text(this.needsSourceCheck() ? '暂时无法确认片源' : (this.offlineOnly() ? '文件暂时离线' : this.posterPlayLabel()))
           .fontSize(11)
           .fontColor('#F2FFFFFF')
       }
@@ -4973,7 +5077,7 @@ export struct DetailPage {
         })
         .hitTestBehavior(HitTestMode.None)
 
-      Text('还没有本地 / 网盘资源')
+      Text(this.needsSourceCheck() ? '暂时无法确认片源' : '还没有本地 / 网盘资源')
         .fontSize(11)
         .fontColor('#B3FFFFFF')
         .padding({ left: 11, right: 11, top: 5, bottom: 5 })
@@ -5356,6 +5460,10 @@ export struct DetailPage {
     .height('100%')
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .backgroundColor(Theme.BG)
+    .bindSheet($$this.finderOpen, this.finderBody(), {
+      height: SheetSize.LARGE, dragBar: true, showClose: false, backgroundColor: Theme.BG_RAISED,
+      onDisappear: () => { this.afterSourceFinder(); }
+    })
   }
 
   /**

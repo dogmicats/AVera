@@ -4,6 +4,7 @@ import { MediaItem } from '../common/Types';
 import { Store, AccountSession } from '../common/Store';
 import { httpPost } from '../common/Http';
 import { Theme } from '../common/Theme';
+import { TonightButton } from './Tonight';
 import { runtimeText } from '../common/Util';
 import { MarkBadges } from './MarkBadges';
 import { GlowOrb, ParticleField } from './Fx';
@@ -670,6 +671,7 @@ export struct HeroBanner {
         .onClick(() => {
           this.onDetail(item);
         })
+      TonightButton({ itemId: item.id, compact: true })
     }
     .alignItems(VerticalAlign.Center)
   }

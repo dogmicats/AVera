@@ -1,6 +1,7 @@
 import 'site_rules.dart';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../widgets/tonight.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
@@ -487,7 +488,13 @@ class _ProfilePageState extends State<ProfilePage> {
             ],
           ),
         ),
-        // Floating `我的` GlassBox header (1:1 ProfileTab.ets:295-308)
+        Positioned(
+          top: top + 4,
+          right: AveraTokens.pagePad,
+          height: 46,
+          child: const Center(child: TonightLauncher()),
+        ),
+        // Floating `我的` GlassBox header
         Positioned(
           top: top + 4,
           left: AveraTokens.pagePad,

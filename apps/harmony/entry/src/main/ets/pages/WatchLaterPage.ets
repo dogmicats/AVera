@@ -313,7 +313,7 @@ struct WatchLaterPage {
                   .fontColor(Theme.TEXT_DIM)
                 Text(this.keyword.length > 0
                   ? '换个关键词，或清空搜索看全部'
-                  : '在影片详情页点「稍后再看」，想看的片会排在这里')
+                  : '在今晚候选点「留到以后」，或长按详情页的今晚按钮')
                   .fontSize(11)
                   .fontColor(Theme.TEXT_FAINT)
                   .textAlign(TextAlign.Center)
@@ -353,7 +353,7 @@ struct WatchLaterPage {
                     }
                     .width('100%')
                   }
-                }, (item: MediaItem) => `wl-${item.id}`)
+                }, (item: MediaItem) => `wl-${item.id}-${item.source_count}-${item.is_online}-${item.updated_at}`)
               }
               .columnsTemplate(Personalize.colsTemplate(this.posterCols))
               .gesture(PinchGesture({ fingers: 2 }).onActionEnd((event: GestureEvent) => {

@@ -11,6 +11,7 @@ import { safeItems } from '../common/Safe';
 import { AppConfig } from '../common/AppConfig';
 import { SwipeSession } from '../common/SwipeSession';
 import { BrowseBatchBar, INGEST_STATE_OPTIONS, IngestTriageApi } from '../ext/ingest/IngestTriage';
+import { Tonight } from '../common/Tonight';
 import { PosterCard } from './PosterCard';
 import { KeywordBox } from './KeywordBox';
 import { BottomSheet, ChipGroup, ListToolbar, SortSheet } from './ListSheets';
@@ -813,6 +814,14 @@ export struct BrowseGrid {
         item: item,
         fluid: true,
         showDate: true,
+        allowTonight: !this.isTriageScope(),
+        onHold: () => {
+          if (this.isTriageScope()) {
+            this.enterMultiWith(item.id);
+          } else if (Store.I.token.length > 0) {
+            Tonight.toggleWithFeedback(item.id, this.getUIContext());
+          }
+        },
         onTap: () => {
           if (this.multiSelect && this.isTriageScope()) {
             this.toggleSelected(item.id);
@@ -840,12 +849,6 @@ export struct BrowseGrid {
       }
     }
     .width('100%')
-    .gesture(
-      LongPressGesture({ repeat: false, duration: 380 })
-        .onAction(() => {
-          this.enterMultiWith(item.id);
-        })
-    )
   }
 
   /** 排序项按当前性别换标签（出演年龄 → 女优年龄 / 男优年龄），抽屉与工具条同一口径。 */
