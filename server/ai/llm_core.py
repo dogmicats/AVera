@@ -867,6 +867,9 @@ class LLMCore:
             cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id, profile=profile)
             return {
                 "text": clean_text,
+                **({"truncated": finish in {"length", "max_tokens", "max_output_tokens"},
+                    "normal_stop": finish in {"stop", "end_turn"}}
+                   if task_type == "story_novel" else {}),
                 "tok_in": tok_in,
                 "tok_out": tok_out,
                 "cost_usd": cost,

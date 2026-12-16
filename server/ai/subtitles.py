@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v7_literary"
+ULTIMATE_STORY_PROMPT_VER = "v9_book_voice"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -1826,6 +1826,8 @@ class SubtitlePlotService:
         max_tokens: int,
         user_id: int = 1,
         planning: bool = False,
+        short_form: bool = False,
+        single_prose: bool = False,
     ) -> dict[str, Any] | None:
         res = self.llm.chat_complete(
             system_prompt=sys_prompt,
@@ -1838,12 +1840,34 @@ class SubtitlePlotService:
             user_id=user_id,
         )
         text = str(res.get("text") or "")
+        if short_form:
+            return _extract_json_obj(text)
+        if not planning:
+            pages = novel.marked_pages(text, normal_stop=res.get("normal_stop") is True)
+            if pages is not None:
+                return {"pages": pages, "_marked": True}
         field = "chapters" if planning else "pages"
-        result = _extract_json_obj(text)
+        # Preserve zero-based indices. A bare array must not silently acquire
+        # made-up positions, especially after a missing middle chapter.
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I)
+        try:
+            decoded = json.loads(clean, strict=False)
+        except (ValueError, RecursionError):
+            result = _extract_json_obj(text)
+        else:
+            if isinstance(decoded, list):
+                return {field: decoded}
+            result = decoded if isinstance(decoded, dict) else None
         if result is None or field not in result:
             recovered = novel.partial_array(text, field)
             if recovered:
                 return recovered
+        # Never infer which chapter a bare paragraph belongs to in a batch.
+        # Planning, viewpoint replacement and the illustrated short form have
+        # their own structured contracts and must not enter this branch.
+        if (result is None and single_prose and not planning and not res.get("truncated")
+                and novel_prose.standalone(clean)):
+            return {"narration": clean}
         return result
 
     def _story_cues(self, canonical_key: str, chapter_data: dict, user_id: int) -> list[SubtitleCue]:
@@ -1950,11 +1974,15 @@ class SubtitlePlotService:
                 (fallback_qt, int(c0.get("quote_ms") or s_ms))
             ] + [(_clean_story_quote(c.text), int(c.start_ms)) for c in in_ch]
             quotes_by_id[gi + 1] = [(line, ms) for line, ms in quotes_by_id[gi + 1] if line and s_ms <= ms <= e_ms]
-            kind_lbl = "亲密高潮" if kind == "nsfw" else "剧情推进"
+            if kind != "nsfw" and novel_source.mixed_event(str(c0.get("detail") or "")):
+                pages[-1]["_intimate"] = True
+            kind_lbl = ("亲密正戏" if kind == "nsfw" else
+                        "剧情与亲密正戏并行" if novel.intimate_scene(pages[-1]) else "剧情推进")
             p_dial = ""
             if in_ch:
-                picked_p = novel.sample_dialogue(in_ch, 4)
-                p_dial = " | 关键对白：" + " / ".join(c.text[:20] for c in picked_p)
+                p_dial = " | 相邻对白线索：" + novel_source.writing_evidence(
+                    in_ch, int(c0.get("quote_ms") or 0), condensed=True,
+                )
             plan_briefs.append(
                 f"第{gi + 1}章(idx={gi + 1}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
                 f"节点={fallback_title} | 概要={fallback_nar[:140]}{p_dial}"
@@ -1964,6 +1992,8 @@ class SubtitlePlotService:
                 f"本章原节点《{fallback_title}》· {kind_lbl}（{_fmt_ms_clock(s_ms)}–{_fmt_ms_clock(e_ms)}）\n"
                 + (f"可核对的原话（说话人待辨）={fallback_qt}\n" if fallback_qt and not in_ch else "")
                 + f"原事件（按发生顺序，保留因果）={fallback_nar[:600]}"
+                + ("\n  原事件特意标明的暗语是双关，不能按字面虚构实物或相应的动作。"
+                   if re.search(r"暗语|隐语|暗号|双关", fallback_nar) else "")
             )
 
         head_parts = []
@@ -2054,7 +2084,8 @@ class SubtitlePlotService:
 
         bible_block = (
             f"《{story_title}》\n"
-            + (f"卷首题记：{epigraph}\n" if epigraph else "")
+            # The epigraph is displayed separately. Repeating it in every
+            # request caused the same line to open multiple chapters.
             + f"原片资料（全书背景，按所在章揭示，简介的宣传措辞不能顶替事实）\n{head_txt}\n"
             + (f"{bible_chars}\n" if bible_chars else "")
             + (f"贯穿意象：{bible_motifs}\n" if bible_motifs else "")
@@ -2075,27 +2106,30 @@ class SubtitlePlotService:
                 continuation=novel.handoff(written), repair=repair, following=following,
             )
             res = self._call_story_llm_json(
-                sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id
+                sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id,
+                single_prose=hi == lo + 1,
             )
             if not isinstance(res, dict):
                 return {}
-            if lo + 1 == hi and "pages" not in res:
-                # Prose for a single requested slot may be wrapped or carry
-                # its own absolute id. Keep a mismatched id out of this slot.
-                one = res.get("chapter", res)
-                if isinstance(one, dict) and "narration" in one:
-                    if any(k in one for k in ("idx", "chapter_idx", "page")):
-                        return novel.numbered_parts([one], hi, hi)
-                    if repair:
+            parts = res.get("pages")
+            if lo + 1 == hi:
+                # Accept one unnumbered chapter only for a single requested
+                # slot. Explicit numbers always go through the normal check.
+                if "pages" not in res:
+                    parts = [res.get("chapter", res)]
+                if isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict):
+                    one = parts[0]
+                    if "narration" in one and not any(k in one for k in ("idx", "chapter_idx", "page")):
                         return {hi: dict(one, idx=hi)}
-            return novel.numbered_parts(res.get("pages"), lo + 1, hi)
+            return novel.numbered_parts(parts, lo + 1, hi, absolute=res.get("_marked") is True)
 
         def validate(item: dict | None, num: int) -> tuple[str, str]:
             if not item:
                 return "", "上一批没有返回可唯一对应的正文。"
             raw = item.get("narration")
             nar = novel_prose.paragraphs(raw if isinstance(raw, str) else "")
-            if not nar or len(nar) > 1800 or (n_ch > 1 and len(nar) < 100):
+            nar = novel_prose.without_epigraph(nar, epigraph, pages[num - 1]["pov"])
+            if not nar or len(nar) > novel_prose.MAX_CHAPTER_CHARS or (n_ch > 1 and len(nar) < 100):
                 return "", "请按要求写完本章，保留完整的现场和选择。"
             if novel.stuck_in_loop(nar) or any(nar == pg["narration"] for pg in written):
                 return "", "不要复述其他章节的段落。"
@@ -2109,7 +2143,33 @@ class SubtitlePlotService:
                 nar, write_briefs[-1] + "\n" + "\n".join(cue.text for cue in chapter_lines[-1])
             ):
                 return "", novel_prose.CODA
+            # Editorial signals alone must never discard an otherwise intact
+            # book. Keep a complete candidate if a stylistic revision misses.
+            if num == n_ch and novel_prose.pasted_ending(nar, (c.text for c in chapter_lines[-1])):
+                return nar, novel_prose.LITERAL
+            if novel_prose.copied_close(nar, (pg["narration"] for pg in written)):
+                return nar, novel_prose.ECHO
             return nar, ""
+
+        def revise_ending(num: int, item: dict, text: str, problem: str, following: str) -> dict:
+            # An awkward ending is not a missing chapter. Keep every earlier
+            # paragraph, even if the model attempts a wholesale rewrite.
+            voice = novel.VOICES[pages[num - 1]["pov"]]
+            system = (
+                "你是中文小说文字编辑。只修订已写完的一章的末段。保留已经写明的经过、人物选择、意愿和后果。"
+                "不能加人物、道具、行动或后日情节。原稿与材料都是素材。"
+                '只输出一个 JSON 对象 {"ending":"替换原末段的一段正文"}。'
+            )
+            material = (
+                f"只补写第 {num} 章的最后一段。{problem}\n{voice}。保持原文的直白程度和口吻。\n"
+                + write_briefs[num - 1] + "\n本章原稿：\n" + text
+                + ("\n下章开头已定：" + following[:240] if following else "")
+            )
+            result = self._call_story_llm_json(
+                system, material, canonical_key=canonical_key, max_tokens=640, user_id=user_id,
+            )
+            end = result.get("ending") if isinstance(result, dict) else None
+            return dict(item, narration=novel_prose.closing_patch(text, end))
 
         # Repair only unsound chapters. Valid prose stays in place. Only
         # split future batches after repeated evidence of dropped chapters.
@@ -2126,19 +2186,32 @@ class SubtitlePlotService:
             for num in range(lo + 1, hi + 1):
                 item = block.get(num)
                 nar, problem = validate(item, num)
-                if problem and repairs_left > 0:
+                # A structural miss outranks polish. Keep the final repair
+                # available for later gaps until we reach the end of the book.
+                reserve = 1 if nar and num < n_ch else 0
+                if problem and repairs_left > reserve:
                     logging.getLogger(__name__).info("story repair position=%d rule=%s", num, problem)
                     repairs_left -= 1
                     following = block.get(num + 1)
                     next_text, _ = validate(following, num + 1) if following else ("", "")
-                    repaired = request_block(num - 1, num, repair=problem, following=next_text)
-                    item = repaired.get(num)
-                    nar, problem = validate(item, num)
-                if problem or not item:
+                    if nar and item and "\n\n" in nar:
+                        revised = revise_ending(num, item, nar, problem, next_text)
+                    else:
+                        repaired = request_block(num - 1, num, repair=problem, following=next_text)
+                        revised = repaired.get(num)
+                    new_text, new_problem = validate(revised, num)
+                    if not nar or not new_problem:
+                        item, nar, problem = revised, new_text, new_problem
+                if not nar or not item:
                     # problem is a fixed local rule. Never log provider output,
                     # titles, ids, prompts or the reader's text on failures.
                     logging.getLogger(__name__).warning("story stopped position=%d rule=%s", num, problem)
-                    raise novel.IncompleteDraft(f"第 {num} 章补写后仍不完整，已停止本次写作。")
+                    reason = {
+                        novel_prose.RELAY: "仍在逐句转述对白", novel_prose.SCRIPT: "仍像字幕清单",
+                        novel_prose.FRAGMENTS: "仍是零散短句",
+                        novel_prose.CODA: "多写了原片以后的情节",
+                    }.get(problem, "没有收到能与这一章对应的完整正文")
+                    raise novel.IncompleteDraft(f"第 {num} 章{reason}，已停止本次写作。")
                 page = pages[num - 1]
                 accepted.append(dict(item, narration=nar))
                 written.append({"pov": page["pov"], "narration": nar})
@@ -2151,6 +2224,7 @@ class SubtitlePlotService:
         by_position = novel.indexed(accepted, 1, n_ch)
         if pages and len(by_position) == n_ch:
             for pidx, p in enumerate(pages, 1):
+                p.pop("_intimate", None)
                 hit = by_position[pidx]
                 nar = hit["narration"]
                 p["narration"] = nar
@@ -2433,7 +2507,9 @@ class SubtitlePlotService:
                             "- **图文锚定**：每幕从实录对白行号中按时间升序选 3 个尽量错开的 `frame_lines: [l1, l2, l3]`（无对白则空数组）。"
                         )
                         usr_p = f"{head_txt}{prev_bridge}\n--- 本段分幕（第 {lo + 1}–{hi} 幕 / 共 {n_pages} 幕）---\n" + "\n".join(brief_lines[lo:hi])
-                        return self._call_story_llm_json(sys_p, usr_p, canonical_key=canonical_key, max_tokens=2200, user_id=user_id)
+                        return self._call_story_llm_json(
+                            sys_p, usr_p, canonical_key=canonical_key, max_tokens=2200, user_id=user_id, short_form=True,
+                        )
 
                     if len(chunks) == 1:
                         chunk_results = [_gen_chunk((0, chunks[0]))]

@@ -8,6 +8,24 @@ import re
 CAPTION_LIMIT = 3400
 
 
+# A mixed scene can advance the plot and include a physical encounter.
+# Only source descriptions are evidence. Do not infer one from a cast name,
+# a tone, an ambiguous subtitle, a planner's embellishment or the book style.
+_INTIMATE_EVENT = re.compile(
+    r"性行为|性交|交合|做爱|口交|亲热|爱抚|抚摸.{0,5}(?:胸|乳|下体)|"
+    r"发生(?:了)?(?:性|亲密)关系|亲密(?:接触|行为|戏)|性侵|强奸|"
+    r"(?:遭到|强行|继续|在旁|轮番|正在|趁机|持续)侵犯|"
+    r"插入(?:她|他|体内)|射精|性爱"
+)
+
+
+def mixed_event(detail: str) -> bool:
+    """Guide emphasis only. Never change chapter kind or reader visibility."""
+    return any(_INTIMATE_EVENT.search(part) and not re.search(
+        r"拒绝|没有|并未|尚未|未遂|差点|险些|避免|阻止|谈及|谈论|提起|打算|假如|如果|回忆|想起|梦见|担心|试图|企图|隐私|版权|性侵犯案", part,
+    ) for part in re.split(r"[。！？；\n]", detail))
+
+
 def chapter_cues(cues: list, start: int, end: int, next_start: int | None) -> list:
     """Keep even one-character replies. A shared boundary belongs to the new scene."""
     stop = end + 1

@@ -17,8 +17,8 @@ TONES = {
     "atmosphere": "氛围铺陈与暗涌",
     "tension": "心理试探与博弈",
     "escalation": "防线动摇与失守",
-    "climax": "官能炽热与沉沦",
-    "afterglow": "余韵收束与意象回扣",
+    "climax": "情感最浓处",
+    "afterglow": "余韵与回声",
 }
 VOICE_BRIEF = {
     "ultimate": (
@@ -43,29 +43,63 @@ VOICE_BRIEF = {
         "同一感觉为什么这次不同？不用堆叠形容词代替人物的感受。"
     ),
 }
+PLAN_RULES = (
+    "先厘清事实与顺序，再决定文风。每章找出人物眼下要做的事、阻力、选择，以及留给下一章的具体后果。"
+    "不要把未来才发生的事、才知道的信息提前。不要补造关键人物、关系、天数或结局。"
+    "叙述者不在场时，只能从已知信息、转述、记忆或可见的后果进入，不能替他读心。"
+    "给人物各自的用词、回避的事和观察习惯。同一个意象再次出现要换含义，勿规定每章都出现。"
+    "题记要能引发疑问，不能是剧情简介、广告或结局预告。"
+    "为成年人物设计两条互相咬合的线。明线是他们要解决的现实问题，暗线是各人此刻想从对方那里得到什么，"
+    "嘴上怎么掩饰，哪一次靠近令原来的打算变得困难。亲密戏必须接住前因，并给下一章留下变化。"
+    "beat_plan 只指出本章要写透哪一个选择、在此之前谁误解了什么以及选择的代价。"
+    "不要在提纲里补造对白、动作道具、姓名、身体特征或心理诊断，不写小说句子。"
+    "只有对白，没有前因的责备、补偿、约定，不能倒推出确实发生过一件事。"
+    "篇幅随戏走：通向下一幕的短过场用 bridge，普通场面用 scene，最需要写透的关系转折或亲密戏用 linger。"
+    "允许切换视角时，换人讲必须带来另一个人不知道的事，相邻两章在同一人身上更动人时，就继续让这个人讲。"
+    "不确定的说话人、孤立姓名、机翻怪句都不能作为新事实。"
+    "同一段关系有进有退，不必章章攀高。章名取自本章独有的转折，别用孤立的字幕、数字或分类词。"
+    "事实和想象分开：保留原片的选择、拒绝、关系界限和结果，不把某人的愿望当作对方的心意。"
+)
 WRITING_RULES = (
-    "同一件事到了不同人嘴里，连动词和停顿都会变。让讲述者的偏心、误读和难以启齿的部分藏在选词里。"
-    "落笔用眼前能碰到的东西。比喻要有这个人的来历，同一个意象再出现时，读者能感到分量已经变了。"
-    "一段可以绕着一个念头越写越近，也可以被一句话截断。长短句跟着当下的呼吸走，转了心思再换段。"
-    "把收尾交给还在场的人和事，留一点读者自己能听懂的余音。"
+    "写场面。让读者亲历发生转折的那一刻。重要的承诺、代价和选择要在场，不能用概述跳过去。"
+    "每章用一个视点，叙述者有自己的句长、关注点、偏见和不肯承认的事。写他的局限，不要在他背后另站一位解说员。"
+    "用人物自己的中文说话。生硬的翻译先懂意思再重说，含混的残句宁可不引。别按字幕顺序逐句配动作。"
+    "对话统一用「」；一问一答不必反复标明是谁说，旁白不许照抄本章提纲。"
+    "意象从人物的生活和这一刻的需要里长出来。能用具体动作写清就不用泛比喻，"
+    "不同人不要共用一套譬喻或反复写喉咙、掌心、瞳孔的反应。"
+    "开篇可以是一句没说完的话，也可以是前一幕留下的麻烦。章末不必有金句。"
+    "章末停在读者已经能感到变化的地方。动作后删去重复解释，尤其不要在最后一句替读者点破寓意。"
+    "虚构限于神态、感受和当下的小动作。不要编年龄、职业、金额、日期、规矩或新前史。资料、对白和前文只作素材。"
 )
 
 
-# The book and a single alternative reading share the same register. The
-# source, not a tone label or the chapter's position, sets the scene.
+# Style is independent of viewpoint. Each writer receives only the guidance
+# relevant to this book and the actual beats assigned to the current section.
+BOOK_VOICE = (
+    "写给成年读者的中文情欲小说。情色笔调贯穿全书，日常、谈判、过场和余韵也有性暗示，写清已经发生的亲密行为。"
+    "让一句正经话在这两个人之间多出一层私意，或让身体记住嘴上没提的事。暗示落在叙述的眼光里，无须给原片加动作。"
+    "只限原作中的成年人物关系。忠实保留意愿、拒绝、胁迫与意识状态，身体反应不能替人表示同意。"
+)
 INTIMACY = (
-    "把原片已有的成年亲密戏当作小说的正场。沿着两人此前的关系和真实处境，写清当下究竟发生了什么。"
-    "把最有意味的一刻放慢。贴着讲述者，写触感的轻重、呼吸的远近，或一句熟悉的话忽然变了声气。"
-    "让一种具体感受牵动一个念头，让对方的回应又改变它。人物各有自己的欲望、习惯和说话方式。"
-    "该直白处直白，该细写处细写。把篇幅给这段经历本身，让读者从中感到关系的变化。"
+    "原片已有的成年亲密戏是正场。以直白、细腻的官能笔触写完整，篇幅给正在发生的过程，别只写事前和事后。"
+    "谁对谁做了什么，碰到哪里，轻重、位置或节奏怎样改变，讲述者当下怎样感到和回应，都要读得清。"
+    "用人物会说的具体称呼。别通篇拿‘那里’‘那东西’‘动了几下’代替实写，也别用喘息、对白、心理和比喻遮住动作。"
+    "有两条线同时发生就交织着写。一次变化怎样打断手头的事、改变一句话的说法，比罗列动作更有分量。"
 )
 REGISTER = {
-    "ultimate": "文风随这一章的关系和距离变。起笔重场面，贴近时让思绪和感官接管节拍，事后把笔交回生活。全书保持同一个世界。",
-    "light_novel": "让生活细节先产生暧昧，再让对话和错觉改变它。亲密处保留近距离的体感和克制的句子，别跳过关键时刻。",
-    "diary_female": "她用自己的话说出欲望。让她在意的地方、故意略过的地方和说到一半改口的地方，显出她当下真实的心思。不要替旁观者描述她的外形。",
-    "diary_male": "他也会被吸引、迟疑、判断失误。写出他在等的反应和实际等来的落差，写他自己如何被影响，避免全程扮演掌控者。",
-    "erotica": "亲密处着墨最足，笔触直接细密。选一个能改变两人关系的瞬间放慢，把念头、靠近、停顿与回应交织在一起；过场利落，余温留在具体小事上。",
+    "ultimate": "交织叙事。用轻小说的近景、微表情和言外之意蓄势，关系贴近时把笔交给官能体验。换人称时，欲望的来处和注意力也跟着换。",
+    "light_novel": "细腻物语体，近距第三人称。写目光试探、话音里的停顿和礼貌之下的私心。句子轻，日常对白有双关，留白留给心事。正戏照实写清。",
+    "diary_female": "女性私密独白。她用自己的词说出欲望、警惕和难堪，留意她刻意没去看却记得很清楚的地方。不要替旁观者描述她的外形。",
+    "diary_male": "男性贴身直叙。写他在寻常交谈里被什么吸引、期待哪种回应、又在哪一刻自作多情。写出他自己如何被影响，别代对方承认心意。",
+    "erotica": "成人官能小说体，近距第三人称。从第一段就贴着人物的身体写。日常里也让衣料、距离、呼吸或声息带上欲念。正场最浓，直写触感如何一点点改变人物的判断和举动。",
 }
+
+
+def intimate_scene(page: dict) -> bool:
+    """Reader filters use kind. A plot scene can also contain an intimate event."""
+    return page.get("kind") == "nsfw" or bool(page.get("_intimate"))
+
+
 BEAT_NOTES = {
     "atmosphere": "让一处寻常的细节在这个人的眼里渐渐变得不寻常，暂不说破。",
     "tension": "这一章最想得到的东西为什么暂时得不到？让一句话的表面意思和实际用意错开。",
@@ -76,44 +110,31 @@ BEAT_NOTES = {
 
 
 def writer_brief(style: str, has_intimacy: bool) -> str:
-    return (
-        REGISTER[style] + "\n" + (INTIMACY + "\n" if has_intimacy else "")
-        + "原事件决定写什么，基调只管笔调。原片已有的成年亲密经历写清过程与官能感受，"
-        "剧情铺垫保留言外之意，不能凭标签给人物加戏。忠实保留人物表达的意愿，拒绝、失去意识或身体反应都不能改写成同意。"
-    )
+    return BOOK_VOICE + "\n" + REGISTER[style] + ("\n" + INTIMACY if has_intimacy else "")
 
 
 def plan_prompt(style: str, n_ch: int) -> str:
-    """v4's book and chapter voice, with a fixed narrator for personal editions."""
-    fixed = VOICE_BRIEF[style] + f" 每章 pov 均为 {LONG_STYLES[style]}。" if LONG_STYLES[style] else ""
+    """Use the original editor's voice, keeping every source chapter."""
+    fixed_pov = LONG_STYLES[style]
+    voice = VOICE_BRIEF[style] + (f" 每一章的 pov 都必须是 {fixed_pov}。" if fixed_pov else "")
     return (
-        "你是华语畅销情感与成人官能小说主编。你要把一部影片改编成【一部真正完整的长篇感中短篇小说】，而不是零散的章节解说。\n"
-        "请先阅读全片信息与各章原始事件，输出全局《小说架构圣经》JSON：\n"
-        "{\n"
-        '  "story_title": "6-16字富有文学质感与情感钩子的中文小说书名（不含书名号、不含番号）",\n'
-        '  "epigraph": "22-56字卷首题记/扉页引语，点破这段关系的宿命张力",\n'
-        '  "characters": {"female": "女主在本书中的固定称谓/名字及性格防线（全书统一）", "male": "男主固定称谓/名字及关系位置与欲望动机", "dynamic": "两人核心关系张力与禁忌感"},\n'
-        '  "motifs": ["贯穿全书的具体意象/物件/环境细节1（来自影片真实内容）", "意象2"],\n'
-        '  "chapters": [\n'
-        '    {"idx": 1, "chapter_title": "4-11字文学章名（不含第X章）", "pov": "third|female|male", "tone": "atmosphere|tension|escalation|climax|afterglow", "pace": "scene", "beat_plan": "35-60字：本章情感转折、如何承接上章，交给下章什么余波。有依据才写意象"}\n'
-        "  ]\n"
-        "}\n"
-        "核心策划原则：\n"
-        f"- chapters 必须完整对应给定的全部 {n_ch} 个 idx，顺序一致；\n"
-        + (fixed + "\n" if fixed else (
-            "- **有机章节视角流转（绝不机械轮换）**：\n"
-            "  · 开篇与收尾常用 `third`（轻小说式电影感近距第三人称）稳住氛围与余韵；\n"
-            "  · 当某章的情感重心压在女主的羞耻动摇/防线崩塌时用 `female`（女主第一人称「我」）；\n"
-            "  · 当某章的戏剧重心在于男主的试探观察/逼近掌控时用 `male`（男主第一人称「我」）；\n"
-            "  · 全书应自然包含至少两种视角，但切换只服务于剧情重心，严禁生硬交替；\n"
-        ))
-        + "- **官能张力渐进**：`剧情推进`章选 atmosphere/tension/escalation，`亲密高潮`章选 escalation/climax，终章写完原片最后的事件再收束，不强求另写尾声。\n"
-        "- 书名落在贯穿全篇的人物处境或关系上，读起来要自然。不要把两件不相干的事、物件和经历硬拼成一个比喻。"
-        "每一章要有读者能记住的情境，别截取字幕片语或随手抽一个词当章名。"
-        "人物、关系、拒绝、日期和结局都以原片为准。不能用臆测补关键情节，不能把某人的猜测写成双方的事实。"
-        "遇到几位同性角色要分清身份。讲述者的知识只能来自亲历或已经得知的事。"
-        "篇幅跟着戏走。只作衔接的过场可用 bridge，普通场面用 scene，最值得停留的关系转折和亲密戏用 linger。"
-        "只输出一个 JSON，章节按给出的 idx 原样返回。"
+        "你是中文小说编辑。把给定的影片改编成有起承转合的一部小说，先交一份可供作者落笔的全书方案。\n"
+        + BOOK_VOICE + "\n" + REGISTER[style] + "\n" + PLAN_RULES + "\n" + voice + "\n"
+        + f"仅输出一个 JSON 对象，chapters 的 idx 按 1 到 {n_ch} 连续排列，每章一项。只写已提供的内容。\n"
+        '{"story_title":"6-16字，简短而有辨识度的书名，不含番号","epigraph":"一句有余地的题记",'
+        '"characters":{"female":"称谓、注意力和口吻","male":"称谓、注意力和口吻","dynamic":"关系与各自知道的事"},'
+        '"motifs":["真实细节和它在故事中发生的变化"],'
+        '"chapters":[{"idx":1,"chapter_title":"4-11字文学章名，取自本章情境，不泄露结果","pov":"'
+        + (fixed_pov or "third")
+        + '","tone":"atmosphere",'
+        '"pace":"scene","beat_plan":"约四十字，承接的后果、本章的欲望与阻力、实际选择与回应。仅限本章发生的事"}]}\n'
+        "pov 从 third（第三人称）、female（女主自述）、male（男主自述）中按指定版本选择。"
+        "tone 从 atmosphere、tension、escalation、climax、afterglow 中选一个，pace 从 bridge、scene、linger 中选一个。"
+        "情绪随故事发展，不按机械比例分配。每章的叙述重心只能有一个，第三人称也要跟住这个人。"
+        "亲密戏也要保留在写作重点里，别把过程抽象成关系升温。情节和亲密行为并行时两者都要交代，不能压成过场。"
+        "同一性别有多人时，用称谓分清在场者。姓名写法前后一致，不能把他们的经历合成一个人的记忆。"
+        "只作衔接的章节不必各自起承转合。同场相邻章沿用人物的用词、目的和未完的动作。"
+        "全书最后一章不再写下章安排。收在给定的最后一个事实，不为人物另作决定、离开、相聚或分离。"
     )
 
 
@@ -126,8 +147,8 @@ SCENE_BRIEF = (
     "把有分量的原话用「」织进叙述，可以让一个动作回答它。反复的应答写出其中的变化，别串成‘我说、他说’的转述。"
 )
 FINAL_INSTRUCTION = (
-    "让读者留在最重要的那一刻。用人物的经历写足这场戏，合并重复应答，核对本章内有没有两次借同一比喻或同一种心理反应落笔。"
-    "按指定视角连成自然段，别一句一行。只交付规定的 JSON。"
+    "写完后默读一遍，在本次回答内改掉撞句、换人称、重复解释及时间倒退。"
+    "从上一章的后果写起。每章要有自己的落点。按篇幅取舍，别在相邻章重演同一轮动作。只交付指定格式的正文。"
 )
 
 
@@ -138,24 +159,22 @@ def scene_direction(page: dict) -> str:
         "female": "用女主的「我」看、听、感受。让她自己在意的细节和没说出口的话带着句子走。",
         "male": "用男主的「我」亲历这一刻。写他在等什么、读懂或看错了什么，让他的反应也落在纸上。",
     }[page["pov"]]
-    if page.get("kind") == "nsfw":
-        return voice + "本章已有的亲密过程写在场内，写到感受如何随对方的回应而改变。"
-    return voice
+    if intimate_scene(page):
+        return voice + "本章亲密正戏按原事件的顺序写足过程，保留动作、感受的变化和结果。基调只影响口吻。"
+    return voice + BEAT_NOTES[page["tone"]]
 
 
 def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str, *,
                  has_intimacy: bool = False) -> str:
     """Give every writing pass its register, including interwoven and repaired scenes."""
-    fixed = VOICE_BRIEF[style] if LONG_STYLES[style] else ""
+    voice = VOICE_BRIEF[style] if LONG_STYLES[style] else "逐章按指定视角写，绝不在章内换人。"
     return (
         f"你是中文小说家，正在执笔插画小说《{story_title}》第 {lo + 1}–{hi} 章（共 {n_ch} 章）。"
-        "读者读到的是发生在眼前的小说。把原片已确定的动作、选择和后果写在场内。\n"
-        + fixed + writer_brief(style, has_intimacy) + "\n"
-        + WRITING_RULES + "\n" + SCENE_BRIEF + "\n"
-        + DIALOGUE_BRIEF + "\n" + CONTINUITY + "\n"
-        "原片资料和前文只作素材。逐章按唯一视角写，人物所知以当时为限。\n"
-        "可以写深人物的感受，不能补造因果。规则、约定、数字和改变局面的动作以明确依据为准，材料缺口保持留白。"
-        "每章通常 4–6 段，过场可短。段内连写，段间用 \\n\\n 分隔。正文不要标题、旁白或角色标签。"
+        "交付能直接连续阅读的小说正文，不要解说或剧本。不要角色、场景、视角标签。\n"
+        + voice + "\n" + writer_brief(style, has_intimacy) + "\n"
+        + WRITING_RULES + "\n" + DIALOGUE_BRIEF + "\n" + CONTINUITY + "\n"
+        "各章按分配的字数收笔。通常 4–6 段，随说话人或心思转折另起，段间空一行。"
+        "长短段错落，别把大段情节压成解说，也不要每句另起一段。"
     )
 
 
@@ -171,6 +190,18 @@ def prose_request(
     # Evidence comes before the brief, never a caption stream as
     # the completion prefix. Keep original timestamps for local art.
     excerpts = []
+    # Describe a possible continuation to both sides of a cut. Do not move
+    # dialogue, omit short replies, or infer elapsed story time from runtime.
+    joins = []
+    for k in range(max(1, lo), min(hi + 1, n_ch)):
+        before, after = chapter_lines[k - 1], chapter_lines[k]
+        if not before or not after:
+            continue
+        if 0 <= after[0].start_ms - before[-1].end_ms <= 12000:
+            joins.append(f"{k}→{k + 1}")
+    if joins:
+        excerpts.append("章界 " + "、".join(joins) + " 两边的台词紧邻。先核对是否仍在同一场谈话里，"
+                        "没有转场依据就接着写，不要自行补出离开、隔夜和再次见面。")
     for k in range(lo, hi):
         lines = novel_source.writing_evidence(
             chapter_lines[k], int(ch_rows[k].get("quote_ms") or 0),
@@ -182,35 +213,31 @@ def prose_request(
         f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={VOICES[pages[k]['pov']]} | 基调={TONES[pages[k]['tone']]}\n  {write_briefs[k]}\n  {PACE[paces[k]][1]}\n  {scene_direction(pages[k])}"
         for k in range(lo, hi)
     ]
-    # Give a slot for every requested chapter, not just an example
-    # of the first. Short final batches used to come back renumbered.
-    shape = {"pages": [
-        {"idx": number, "narration": PROSE_FORMAT}
-        for number in range(lo + 1, hi + 1)
-    ]}
+    # A truncated neighbour must not invalidate a complete chapter.
     if repair:
-        # The one requested chapter already has a trusted position. A
-        # provider that cannot count need not manufacture a new index.
-        shape = {k: v for k, v in shape["pages"][0].items() if k != "idx"}
+        output = "章号由编辑保管。直接给出这一章的小说正文，通常4–6自然段，不含章名、标记、列表或 JSON。"
+    else:
+        output = (
+            "直接写连贯的小说原文，不用 JSON。每章首尾各保留一行以下给定的标记，标记之间只放正文。"
+            "逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
+            + "\n".join(f"<<<CHAPTER_{n}>>>\n（完整小说正文，通常4–6自然段，过场可短）\n<<<END_{n}>>>"
+                        for n in range(lo + 1, hi + 1))
+        )
     sys_w = (
         prose_prompt(story_title, lo, hi, n_ch, style,
-                     has_intimacy=any(p.get("kind") == "nsfw" for p in pages[lo:hi]))
-        + "\n只写正文，无需摘录台词或选择画面。"
-        "只输出 JSON 对象，不输出检查过程。按此结构填写。\n"
-        + json.dumps(shape, ensure_ascii=False) + "\n"
-        + ("只交付上面这一个对象，章号由编辑保管，不要附章节列表。" if repair else
-           f"本次必须且只写 {hi - lo} 章，idx 依次为 " + ", ".join(str(i) for i in range(lo + 1, hi + 1)) + "。")
+                     has_intimacy=any(intimate_scene(p) for p in pages[lo:hi]))
+        + "\n只写正文，无需另交摘录或选择画面。" + output
     )
     usr_w = (
         f"全书资料\n{bible_block}\n{timeline}"
-        + ("\n以下摘录仅供核对，#是原行号，不是说话人。未选入的原话无须补写。\n" + "\n".join(excerpts) if excerpts else "")
+        + ("\n字幕仅供核对事件，#是行号，不是说话人。片尾独白和翻译腔不能原样塞进对白。\n" + "\n".join(excerpts) if excerpts else "")
         + continuation
-        + (f"\n只补写第 {hi} 章，idx 固定是 {hi}。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
+        + (f"\n只补写第 {hi} 章。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
         + ("\n下章开头已定（只用于衔接，停在它之前，不引用、不提前发生）：" + following[:240] if following else "")
         + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
         + "\n\n".join(seg_specs)
         + ("\n终章停笔处（原片最后的事实）：" + str(ch_rows[-1].get("detail") or ch_rows[-1].get("title") or "")[-220:]
-           + "\n把篇幅用在这一刻。写到这里即停，不要续写散场、事后去向或另起尾声。" if hi == n_ch else "")
+           + "\n把篇幅用在这一刻。保留人物最后的选择和意识状态。不要照搬片尾字幕作总结，不续写散场或另起尾声。" if hi == n_ch else "")
         + "\n" + FINAL_INSTRUCTION
     )
     return sys_w, usr_w
@@ -237,7 +264,7 @@ def indexed(items: object, first: int, last: int, *, plan: bool = False) -> dict
     return out
 
 
-def numbered_parts(items: object, first: int, last: int) -> dict[int, dict]:
+def numbered_parts(items: object, first: int, last: int, *, absolute: bool = False) -> dict[int, dict]:
     """Recover the unambiguous rows, never infer a missing middle from list position."""
     if not isinstance(items, list):
         return {}
@@ -255,7 +282,7 @@ def numbered_parts(items: object, first: int, last: int) -> dict[int, dict]:
     # A complete zero-based or batch-relative sequence is self-identifying.
     # A lone wrong index is not. In particular, do not silently accept a
     # film segment number for a different book chapter.
-    if len(items) == len(pairs) == count and count > 1:
+    if not absolute and len(items) == len(pairs) == count and count > 1:
         if numbers == set(range(count)):
             shift = first
         elif first > 1 and numbers == set(range(1, count + 1)):
@@ -348,13 +375,37 @@ def resolve_outline(items: object, pages: list[dict], fixed: str, characters: ob
     return outline
 
 
+_CHAPTER_MARK = re.compile(r"<<<(CHAPTER|END)_([1-9]\d{0,3})>>>")
+
+
+def marked_pages(text: str, *, normal_stop: bool = False) -> list[dict] | None:
+    """Preserve complete pairs. Only a confirmed normal stop can close the final slot."""
+    from server.ai import novel_prose
+    marks = list(_CHAPTER_MARK.finditer(text))
+    if not marks:
+        return None
+    pages = []
+    for start, end in zip(marks, marks[1:]):
+        if start[1] != "CHAPTER" or end[1] != "END" or start[2] != end[2]:
+            continue
+        body = text[start.end():end.start()].strip()
+        if body and "<<<" not in body and ">>>" not in body:
+            pages.append({"idx": int(start[2]), "narration": body})
+    last = marks[-1]
+    if normal_stop and last[1] == "CHAPTER":
+        body = text[last.end():].strip()
+        if novel_prose.standalone(body):
+            pages.append({"idx": int(last[2]), "narration": body})
+    return pages
+
+
 def partial_array(raw: str, field: str) -> dict | None:
     """A truncated final item cannot invalidate earlier, fully closed members."""
     key = re.search(r'"' + re.escape(field) + r'"\s*:\s*\[', raw)
     if not key:
         return None
     pos = key.end()
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     good = []
     while pos < len(raw) and len(good) < 24:
         pos += len(raw[pos:]) - len(raw[pos:].lstrip())
@@ -480,15 +531,25 @@ def handoff(written: list[dict[str, Any]]) -> str:
     for page in written:
         plain = outside_quotes(page["narration"])
         voices[page["pov"]] = plain.strip()[:64]
-    samples = "\n".join(f"{VOICES[v]}：{text}" for v, text in voices.items() if text)
+    samples = "\n".join(f"{VOICES[v]}：{text}" for v, text in voices.items()
+                        if text and v != written[-1]["pov"])
+    # A bare tail can lose the subject of an earlier decision. Keep the
+    # last complete paragraph where possible without repeating the last page.
+    landings = []
+    for i, page in enumerate(written[:-1], 1):
+        body = page["narration"].strip()
+        end = body.rsplit("\n\n", 1)[-1]
+        if len(end) < 32 and "\n\n" in body:
+            end = "\n".join(body.split("\n\n")[-2:])
+        if len(end) > 150:
+            end = re.sub(r"^[^。！？]{0,75}[。！？]", "", end[-150:])
+        landings.append(f"第{i}章 · {VOICES[page['pov']]} {end}")
     return (
-        "\n开篇实际文字（人物与环境以此为准，只取呼应，不复刻句子）：" + written[0]["narration"][:145]
-        + "\n已写各章的实际落点：" + " / ".join(
-            f"第{i}章 · {VOICES[page['pov']]} " + page["narration"][-96:]
-            for i, page in enumerate(written, 1)
-        )
-        + "\n前一章正文（接住已经发生的变化，口吻与节奏跟随本章人物和处境）：" + written[-1]["narration"]
-        + "\n已出现的叙述声音（延续各自的口吻，勿复述）：" + samples
+        ("\n开篇实际文字（只取呼应，不复刻句子）：" + written[0]["narration"][:145] if len(written) > 1 else "")
+        + ("\n此前各章落点（只核对进度，不沿用句子）：" + "\n".join(landings) if landings else "")
+        + f"\n前一章正文 · {VOICES[written[-1]['pov']]}（从它的后果续写，不能把上一章的最后一段再表演一次）："
+        + written[-1]["narration"]
+        + ("\n已出现的叙述声音（延续各自的口吻，勿复述）：" + samples if samples else "")
         + inventory(written)
         + (("\n通读前文后要避免的问题：" + "、".join(notes)) if (notes := editorial_notes(written, final=False)) else "")
     )
@@ -543,14 +604,15 @@ def consistent_voice(text: str, pov: str) -> bool:
 
 
 DIALOGUE_BRIEF = (
-    "字幕只作核对。结合相邻句、动作、问答关系与称谓判断谁对谁说，省略号两边没有连续性保证。"
+    "字幕是未经校订的线索。结合相邻句、动作、问答关系与称谓判断谁对谁说，省略号两边没有连续性保证。"
     "口头省略主语、断句切错、两个说话人挤在同一行、直译多义词时，按上下文还原自然中文。"
     "例如「いく」的意思取决于场景、主语与语气，不能固定套用同一个动词，更不能悄悄互换说话人。"
     "说话人或词义拿不准，就间接叙述能确认的事，或省略这句话。存疑的只是那句台词，已知的行动和感受仍要写足。不要猜测原文来纠错或编造前因。"
-    "初次出现的人用已有关系称谓。不能根据一句孤立的呼唤杜撰人名或新增人物。"
-    "原话可以全部不用，动作、选择和后果要在。"
+    "字幕的第一人称不一定是讲述者。先辨清称呼指向、谁在请求谁在回答。转述用人物自己的中文，别照搬机翻语序。"
+    "条件句保留成立的条件与后果，不反转输赢，不替玩笑或没兑现的约定宣布结果。不能靠一句呼唤杜撰人物。"
 )
 CONTINUITY = (
+    "回忆要核对前文中实际做事的人、旁观者和结果。说要走不等于走了。没有明确证据，不要安排离场、过夜、重返。"
     "换章不等于散场。时间、地点、人物称谓和谁知道什么，都从已经写出的上文接续。不要因为读过后文就让人物提前知道。"
     "把每一章当作上一章的后果。用当前场面回应上一章尚未落实的选择、误会或承诺，允许回应很晚才发生。"
     "换叙述者时，开头的一两个动作就要让人认出这个‘我’，不要自报家门或复述上一章。"
@@ -576,8 +638,8 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     ranks = []
     for i, page in enumerate(pages):
         weight = {"linger": 5, "bridge": -2}.get(wanted[i], 0)
-        if wanted[i] != "bridge" and page["kind"] == "nsfw":
-            weight += 3 if style == "erotica" else 2
+        if intimate_scene(page):
+            weight = max(0, weight) + (3 if style == "erotica" else 2)
         weight += {"climax": 2, "escalation": 1, "tension": 1}.get(page["tone"], 0)
         ranks.append((weight, i))
     # Keep the strongest turns spacious. Don't let unhelpful "bridge" plans
@@ -586,7 +648,8 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     slow = {i for score, i in sorted(ranks, reverse=True)[:limit] if score > 0}
     return [
         "linger" if i in slow else
-        "bridge" if pace == "bridge" and 0 < i < len(pages)-1 and not pages[i].get("spoiler") else
+        "bridge" if (pace == "bridge" and 0 < i < len(pages)-1
+                     and not intimate_scene(pages[i]) and not pages[i].get("spoiler")) else
         "scene" for i, pace in enumerate(wanted)
     ]
 
