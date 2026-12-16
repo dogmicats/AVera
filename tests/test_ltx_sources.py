@@ -157,3 +157,29 @@ def test_ltx_online_and_location_are_checked_on_the_edition(api):
     for extra, total in (({"online_only": True}, 1), ({"folder_scopes": ["ltxTest:standard"]}, 0)):
         res = client.post("/api/v1/groups/preview", json={"filter": {"marks": ["LTX"], **extra}})
         assert res.json()["total"] == total
+
+
+@pytest.mark.parametrize("name, extra", [
+    ("ARC-170-LTX-4K60fps.mp4", "4K"),
+    ("ARC-170_4K60插帧_LTX(1).mp4", "4K"),
+    ("ARC-170-LTX-C(1).mkv", "中字"),
+    ("ARC-170.HD_restored-C（2）.mkv", "中字"),
+    ("ARC-170_LTX4K.mp4", "4K"),
+])
+def test_edition_keeps_same_file_rate_and_numbered_copy_tags(name, extra):
+    result = parse_media_identity(name)
+    assert result.canonical_key == "ARC-170"
+    assert set(result.version_tags) >= {"LTX", extra}
+
+
+def test_existing_ltx_with_missing_rate_is_repaired_only_once(tmp_path):
+    db = DatabaseManager(tmp_path / "db", tmp_path / "backup")
+    db.init_and_migrate()
+    with db.catalog_db() as c:
+        iid = upsert_catalog_item(c, canonical_key="ARC-170")
+        upsert_catalog_source(c, item_id=iid, provider="local", library_key="test",
+                              file_path="/test/ARC-170_4K60插帧_LTX.mp4", version_tags=["当前"])
+        c.execute("UPDATE catalog_sources SET version_tags_json=?", ('["当前","LTX"]',))
+        assert repair_ltx_tags(c) == 1
+        assert repair_ltx_tags(c) == 0
+        assert json.loads(c.execute("SELECT version_tags_json FROM catalog_sources").fetchone()[0]) == ["当前", "LTX", "4K"]

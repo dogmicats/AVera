@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from server.db.connection import utc_now_iso
-from server.db.ltx import has_ltx_filename
+from server.db.ltx import ltx_filename_tags
 
 # Authoritative display order for unified server-side marks (DESIGN_UI_RULES.md §2.2 & DESIGN_DATA_SCRAPER.md §8)
 MARK_ORDER: tuple[str, ...] = ("无码", "流出", "LTX", "破解", "中字", "4K")
@@ -389,8 +389,8 @@ def upsert_catalog_source(
 ) -> int:
     now = utc_now_iso()
     tags = set(version_tags or [])
-    if provider in {"local", "legacy_amane", "strm"} and has_ltx_filename(file_path):
-        tags.add("LTX")
+    if provider in {"local", "legacy_amane", "strm"}:
+        tags.update(ltx_filename_tags(file_path))
     vtags_json = json.dumps(sorted(tags), ensure_ascii=False)
     minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
     row = conn.execute(

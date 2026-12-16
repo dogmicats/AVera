@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from server.db.ltx import has_ltx_filename
+from server.db.ltx import ltx_filename_tags
 from server.media.metadata_common import without_numbered_hosts
 
 AD_PREFIXES = (
@@ -174,7 +174,7 @@ def normalize_number(raw: str) -> str:
 
 
 def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]:
-    tags = ["LTX"] if has_ltx_filename(filename if filename is not None else text) else []
+    tags = list(ltx_filename_tags(filename if filename is not None else text))
     for label, pat in _VERSION_RULES:
         if pat.search(text):
             tags.append(label)
