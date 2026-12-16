@@ -953,3 +953,30 @@ Neon 提交网页卡片、任务入口和模板候选，Codex 修正会话异常
 桌面、安卓与鸿蒙接上未命中续找和无图卡片。Windows 实机与两端模拟器已走通独立服务。整包与离线验收页同步。手机真机和 iOS 未验，三位真人仅核对抽样，未替换头像。
 
 Neon 高额度本机 CLI 分别为无图卡与肖像提交四份隔离候选，独立复核提出同名错回执、队满、连点及切号风险。Codex 整合补上字段保留、窄卡放大、回执编号、异常与复测。一份格式异常的候选未采用。移动本轮未做跨账号真机切换，账号权限边界沿用服务端和网页隔离实测。
+
+### 05R5 · 在同一台新装服务看见、播放、收藏并从原处继续 · 2026-12-16 13:52:08
+
+1. 开发整合 Codex，从 d59756b 接续。已保留的五份成品及 05R4 不构成全部验收。按 P01/P05/P10 和四条连续路径逐一复查，保留未证实项，完成一批留可恢复副本并继续。
+2. 第一组先走当前成品。只读实际本地目录、独立空卷、隔绝外网，以同一次浏览器操作测首卡与真实解码、收藏、直接关闭、重新登录与原文件进度。分开标明操作系统缓存条件。再对照两账号可见提示、离开及旧请求晚到、无模型。保护当前设置、个人数据和播放内核。跳过用户豁免的弹幕。
+3. 初始记录限 `docs/ai-context/acks/web-delivery.md`、`docs/ai-context/CURRENT_STATE.md` 与私有 `.avera-local/drama06/web15/` 内脱敏验收证据；本轮后台核对 `server/ingest/pipeline.py`、`server/api/v1/router.py`、`server/ai/vision.py`、`tests/test_first_run_local.py`，前端核对 `apps/web/src/api/firstRun.ts`。变更前按复现增补范围。
+4. 主线持有验收锁，集成构建另按需获取。前端与独立复核仅沿当前用户已绑定的高额度 Neon CLI，按最新安排不用其他号。旧双端独立巡检不唤醒。UID、账号、真实内容、路径与原始记录留在本地。
+5. 未提交的网页五文件、规划、展示和旧本机草稿与本批分开，保护 8780 原服务和双媒体根当前读写。无额外模型试写、不启用新默认、不公开发布。
+
+05R5 · 2026-12-16 14:03:26　P01/P05 快速离页与双账号。独立体验巡检 fived-first-ux 提出互清和详情被挤压。已核原来按用户与窗口分离，清空不会清掉对方，但原实现确实允许同一页晚到覆盖当前播放，两个 48 张首屏的轮次按旧入库排序，一方需等对方。单列实测登录手填时切换头像导致输入丢失。前端受托 Neon 当前账号，分开候选 `apps/web/src/api/firstRun.ts`、`apps/web/src/components/overlays/GlobalOverlays.tsx`、`apps/mobile/lib/core/experience_focus.dart`、`apps/harmony/entry/src/main/ets/common/ExperienceFocus.ets`。后端增加可选顺序值和同步测试，公共 API 旧调用按原请求兼容。核对 `packages/api-schema/openapi-v1.json` 对应小节，禁止无关更新。
+
+05R5 · 2026-12-16 14:09:09　新增后台封面取帧 `server/media/fingerprint.py`、`tests/test_first_run_local.py`。同机测试图原峰值 21 线程，新配置 5 线程，输出文件字节相同。仅限制本地封面与预览共用的取帧缩放和编码，保留解码、构图、画质、播放器内核、云挂载与所有原来源判断。独立新装已取证 542 GB，498 视频、489 作品，后续用最终成品复查。
+
+05R5 · 2026-12-16 14:14:41　A02 同组补充 `tests/test_siglip_engine.py`，对应已登记 `server/ai/vision.py`。核实剧照分析批次选定后再进入另一部本地影片是否还会优先。只在已有分析计划的额度内调序，保留范围、手动控制、无模型、后台公平进度和停用。本机候选验证加 `apps/mobile/test/experience_focus_test.dart` 和 `tests/test_first_run_local.py`；集成主线统筹更新日志、版本检查及恢复说明。
+
+05R5 · 2026-12-16 14:32:11　09.01/09.02，国产解析补漏。实测同一份本地样本在「管理片源」指定分类和「搬家向导」自动分类均有 498 份文件，489 与 481 部。相同版本两次独立扫描证明唯一差异组为 5 目录的 9 个不同文件共用一个推广域名，网址中的字母数字被解析成同一厂牌号码。8780 旧数据只读查该号无记录，未重扫或重写。登记 `server/media/metadata_common.py`、`server/media/cn_parser.py`、`server/media/classifier.py`、`server/db/canonical.py`、`tests/test_domestic_credits.py`，核对 `server/providers/local_dir.py`、`server/domains/creator_enrichment.py` 文件名入口；只修自动取号，不动旁挂、用户编辑、真实版本和已有资料，不接外部来源。保留原来支持的紧贴站点的真番号。
+
+05R5 · 2026-12-16 14:44:01 登记 D02 / S03、T05，冷启动实测浏览器音轨推进 29.6 秒仍无视频宽度。读专项全文和旧 self 246cb61 PlayerView 首帧门槛。仅排除未显示视频的错误续播和误记看完，补用户主动恢复，保留原内核、播放默认值、网络边界和其他作者既有改动。Neon 按本机同主题最小片段提交 `apps/web/src/pages/PlayerPage.tsx` 候选，Codex 复核并做有无画面和有效续播实机对照。
+
+05R5 续 · 2026-12-16 15:08:11 · 用户要求同步多端，02.01 / C02。安卓实测详情快捷加入仍直接写稍后，鸿蒙详情及每日划卡也有同路。先保留现有 Web 悉数选片、详情、喜欢、清单和历史稍后，只对齐本次临时选择和明确留到以后。实作先在本地隔离副本关联同主题，05R5 更新后再单独合入，不能混进 NAS 镜像。Neon 主责候选，Codex 复核权限及账号切换、手动转存、设备验收。双方同意只保存本次设备内的选择和明确转存；不做震动、额外标签、更改播放，也不把锁屏当退出，受已有隐私遮罩和身份变更保护。
+- 限定 Flutter `apps/mobile/lib/core/{app_state,tonight}.dart`、`widgets/{tonight,poster_card}.dart`、`pages/{home_page,library_page,detail_page,profile_page,discover_page}.dart`，`apps/mobile/test/tonight_test.dart`。鸿蒙 `apps/harmony/entry/src/main/ets/common/{Tonight,Store}.ets`、`view/{Tonight,PosterCard}.ets`、`pages/{HomeTab,LibraryTab,LibraryPage,MediaSwipePage,DetailPage,ProfileTab,WatchLaterPage}.ets`。同一既有按账号筛选接口，缺资料或无文件继续可见。
+
+### 05R5 · 2026-12-16 15:51:03 · 先看见，再选片，画面出来才记为看过
+
+新装本地大目录、账号输入、首屏优先、浏览器无画面与恢复在独立数据实测。个人实例完成备份与更新，保留现场数据和旧版恢复路径。移动端今晚候选另批核实。
+
+Neon 的只读复核建议补验旧数据、断点、慢首帧、拥堵和账号切换，未建议无条件全量发布。已对在用库只读排查假编号、演练旧版、复验页退与主动回看、慢加载、合批及两账号隔离。限此个人实例，未批改其他安装的历史编号，强杀进程与多设备同时离线写回不作无损承诺。没有为验证补配真实模型或改变解码参数。

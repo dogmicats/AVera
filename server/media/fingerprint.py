@@ -237,7 +237,10 @@ def _capture_local_frame(
         result = run_ffmpeg_guarded(
             [
                 exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(at), "-i", str(src),
-                "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2", "-c:v", "libwebp",
+                # The shared guard caps the decoder. Scaling and the WebP encoder
+                # have separate pools and would otherwise see every host CPU.
+                "-frames:v", "1", "-filter_threads", "1", "-threads:v", "1",
+                "-vf", f"scale='min({width},iw)':-2", "-c:v", "libwebp",
                 "-quality", str(quality), "-y", str(output),
             ],
             mode="snap", movable_input=str(src), timeout=timeout, wait_timeout=3.0, check=False,

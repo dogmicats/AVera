@@ -7,7 +7,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from server.media.metadata_common import AD_DOMAIN, ascii_tag_matches, extract_date, is_address_token, path_context, without_domains
+from server.media.metadata_common import (
+    AD_DOMAIN, ascii_tag_matches, extract_date, is_address_token, path_context,
+    without_domains, without_numbered_hosts,
+)
 
 
 _AD_SERIAL = re.compile(rf"{AD_DOMAIN}[\s_-]*(?:[(（]\s*(\d+)\s*[)）]|(\d+))", re.I)
@@ -96,7 +99,7 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
     prefixes = studio_prefixes()
     code_re = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True)) + r")[ _.-]?(\d{2,5})(?!\d)", re.I)
     # A domain can consume the whole hyphenated/dotted label, including a studio code.
-    cm = code_re.search(" / ".join([stem, *parents]))
+    cm = code_re.search(without_numbered_hosts(" / ".join([stem, *parents])))
     serial = _AD_SERIAL.fullmatch(stem.strip())
     stem = strip_ad_domains(stem)
     parents = [strip_ad_domains(parent) for parent in parents]

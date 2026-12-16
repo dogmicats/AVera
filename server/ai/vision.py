@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 import math
 import re
 import struct
@@ -2385,6 +2386,60 @@ class VisionIntelligenceService:
                 return {"ok": True, "scheduled": 0, "paused": True}
             return self._start_vision_batch(limit, automatic=automatic)
 
+    def _indexed_stills(self, preferred: str, keys: list[str] | None = None) -> set[tuple[str, str]]:
+        """A partial result or an index from the previous engine still needs work."""
+        done: set[tuple[str, str]] = set()
+        if keys == []:
+            return done
+        match = " AND a.canonical_key IN (" + ",".join("?" for _ in keys) + ")" if keys else ""
+        with self.db.user_db() as uconn:
+            for ck, ref, complete, model in uconn.execute(
+                "SELECT a.canonical_key,a.still_ref, CASE WHEN json_valid(a.attrs_json) THEN "
+                "CASE WHEN json_extract(a.attrs_json, '$.clean_score')<=0.1 OR "
+                "length(json_extract(a.attrs_json, '$.dup_of'))>0 THEN 2 "
+                "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 THEN 1 ELSE 0 END ELSE 0 END, "
+                "e.model FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
+                "WHERE a.canonical_key!='_dims'" + match, keys or (),
+            ):
+                if complete == 2 or (complete and (not preferred or still_index.family(model) == preferred)):
+                    done.add((ck, ref))
+        return done
+
+    def _vision_candidates(
+        self, preferred: str, limit: int, subset: dict[str, int] | None = None,
+    ) -> tuple[dict[str, tuple[str, list[str]]], dict[str, int], int]:
+        """Keep an ordinary queue and only IDs for the rest of the original batch scope."""
+        from server.media.scene_art import still_refs
+
+        _, cloud_roots = get_cloud_mount_scope(self.db)
+        selected: dict[str, tuple[str, list[str]]] = {}
+        reserve: dict[str, int] = {}
+        if subset == {}:
+            return selected, reserve, 0
+        done = self._indexed_stills(preferred, list(subset) if subset else None)
+        skipped_cloud = 0
+        by_id = " AND id IN (" + ",".join("?" for _ in subset) + ")" if subset else ""
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, extrafanart_json FROM catalog_items "
+                "WHERE extrafanart_json != '[]' AND extrafanart_json != ''" + by_id + " ORDER BY id DESC",
+                tuple(subset.values()) if subset else (),
+            )
+            for row in rows:
+                ck = str(row["canonical_key"])
+                if subset is not None and subset.get(ck) != row["id"]:
+                    continue
+                if len(selected) >= limit:
+                    reserve[ck] = row["id"]
+                    continue
+                refs = still_refs(row["extrafanart_json"])
+                stills = _usable_stills(refs, cloud_roots)[:20]
+                if refs and not stills:
+                    skipped_cloud += 1
+                if stills and not all((ck, ref) in done for ref in stills):
+                    selected[ck] = (str(row["number"] or ck), stills[:6])
+        return selected, reserve, skipped_cloud
+
     def _start_vision_batch(self, limit: int, *, automatic: bool = False) -> dict[str, Any]:
 
         self._vision_bf_stop = threading.Event()
@@ -2393,51 +2448,11 @@ class VisionIntelligenceService:
         }
         lim = max(1, min(500, int(limit or 50)))
 
-        from server.media.scene_art import still_refs
-        _, cloud_roots = get_cloud_mount_scope(self.db)
         cfg = self.get_ml_config()
         preferred = still_index.external_name(cfg["model"]) if cfg["enabled"] else ""
         if not preferred and self.local_encoder.status(self.get_vision_engine_settings()["enabled"])["ready"]:
             preferred = siglip.MODEL
-        # A single analyzed picture used to disqualify the entire movie, even
-        # after an upgrade, a partial run or a change of its stills.
-        done = set()
-        with self.db.user_db() as uconn:
-            for ck, ref, complete, model in uconn.execute(
-                "SELECT a.canonical_key,a.still_ref, CASE WHEN json_valid(a.attrs_json) THEN "
-                "CASE WHEN json_extract(a.attrs_json, '$.clean_score')<=0.1 OR "
-                "length(json_extract(a.attrs_json, '$.dup_of'))>0 THEN 2 "
-                "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 THEN 1 ELSE 0 END ELSE 0 END, "
-                "e.model FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
-                "WHERE a.canonical_key!='_dims'"
-            ):
-                if complete == 2 or (complete and (not preferred or still_index.family(model) == preferred)):
-                    done.add((ck, ref))
-        with self.db.catalog_db() as cconn:
-            rows = cconn.execute(
-                "SELECT id, canonical_key, number, extrafanart_json FROM catalog_items "
-                "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY id DESC"
-            ).fetchall()
-
-        active, visible = self.browse_priority()
-        if active or visible:
-            ranks = {ck: rank for rank, ck in enumerate(dict.fromkeys(active + visible))}
-            rows.sort(key=lambda row: ranks.get(row["canonical_key"], len(ranks)))
-        targets: list[tuple[str, str, list[str]]] = []
-        skipped_cloud = 0
-        for r in rows:
-            ck = str(r["canonical_key"])
-            refs = still_refs(r["extrafanart_json"])
-            stills = _usable_stills(refs, cloud_roots)[:20]
-            if stills and all((ck, ref) in done for ref in stills):
-                continue
-            if refs and not stills:
-                skipped_cloud += 1
-                continue
-            if stills:
-                targets.append((ck, str(r["number"] or ck), stills[:6]))
-            if len(targets) >= lim:
-                break
+        targets, reserve, skipped_cloud = self._vision_candidates(preferred, lim)
         batch["total"] = len(targets)
         batch["automatic"] = automatic
         batch["skipped_cloud"] = skipped_cloud
@@ -2450,14 +2465,36 @@ class VisionIntelligenceService:
         self._vision_bf_running = True
         def _worker() -> None:
             try:
-                remaining = {item[0]: item for item in targets}
-                while remaining:
+                remaining = targets.copy()
+                promoted: dict[str, tuple[str, list[str]]] = {}
+                while remaining and batch["done"] < batch["total"]:
                     self.yield_to_playback()
+                    if self._vision_bf_stop.is_set():
+                        break
                     ck = next(iter(remaining))
                     if batch["done"] % 5 != 4:
                         active, visible = self.browse_priority()
-                        ck = next((key for key in active + visible if key in remaining), ck)
-                    _, num, stills = remaining.pop(ck)
+                        ordered = list(dict.fromkeys(active + visible))
+                        # A page can change after the worker starts. Recheck just the
+                        # newly visible records, never extending the batch's budget.
+                        for offset in range(0, len(ordered), 48):
+                            window = ordered[offset:offset + 48]
+                            extra = {k: reserve[k] for k in window if k in reserve}
+                            if extra:
+                                try:
+                                    possible, _, ignored = self._vision_candidates(preferred, len(extra), extra)
+                                except sqlite3.Error:
+                                    # The normal work must remain possible when a read is busy.
+                                    break
+                                batch["skipped_cloud"] += ignored
+                                promoted.update(possible)
+                                for key in extra:
+                                    del reserve[key]
+                            choice = next((k for k in window if k in remaining or k in promoted), None)
+                            if choice:
+                                ck = choice
+                                break
+                    num, stills = promoted.pop(ck) if ck in promoted else remaining.pop(ck)
                     if self._vision_bf_stop.is_set():
                         break
                     self._vision_bf_state["current_number"] = num

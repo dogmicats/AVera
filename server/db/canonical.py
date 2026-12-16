@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from server.media.metadata_common import without_numbered_hosts
+
 AD_PREFIXES = (
     "hhd800.com@", "bbs2048.org@", "2048论坛@fun2048.com", "fun2048.com@", "icao.me@", "22-sht.me",
     "4k2.com@", "kcf9.com@", "zzpp01.com@", "freedl.org@", "www.98T.la@", "www.98T.la", "rh2048.com@",
@@ -219,7 +221,7 @@ def parse_media_identity(
 
     # Try filename stem first, then parent folder name
     for candidate in (stem, parent_name):
-        cleaned = _clean_candidate(candidate)
+        cleaned = without_numbered_hosts(_clean_candidate(candidate))
         for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
             if pat.search(cleaned):
                 ck = normalize_number(cleaned)

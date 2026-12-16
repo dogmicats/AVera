@@ -30,6 +30,7 @@ export interface ExperienceCapabilities {
 
 interface ExperienceFocusBodyBase {
   view_id: string;
+  sequence: number;
   visible_ids: number[];
   nearby_ids: number[];
   playing: boolean;
@@ -37,6 +38,7 @@ interface ExperienceFocusBodyBase {
 
 interface ExperienceFocusBodyActive {
   view_id: string;
+  sequence: number;
   visible_ids: number[];
   nearby_ids: number[];
   active_id: number;
@@ -120,11 +122,13 @@ export function canShowStoryEntry(cap: ExperienceCapabilities): boolean {
 class ExperienceFocusService {
   private sessionProvider: (() => FocusSessionInfo) | undefined = undefined;
   private boundAccountKey: string = '';
+  private boundBaseUrl: string = '';
   private viewId: string = '';
   private inBackground: boolean = false;
 
   private cardSeq: number = 0;
   private scopeSeq: number = 0;
+  private focusSeq: number = 0;
   private heroVisible: Map<string, number> = new Map<string, number>();
   private cardVisible: Map<string, number> = new Map<string, number>();
   private cardOrder: Map<string, number> = new Map<string, number>();
@@ -180,14 +184,30 @@ class ExperienceFocusService {
     return `${prefix}-${this.scopeSeq}`;
   }
 
+  private nextFocusSeq(): number {
+    this.focusSeq += 1;
+    return this.focusSeq;
+  }
+
+  private isSessionSwitched(info: FocusSessionInfo): boolean {
+    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== info.accountKey) {
+      return true;
+    }
+    if (this.boundBaseUrl.length > 0 && this.boundBaseUrl !== info.baseUrl) {
+      return true;
+    }
+    return false;
+  }
+
   private ensureCurrentAccount(): void {
     const info: FocusSessionInfo = this.getSessionInfo();
-    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== info.accountKey) {
+    if (this.isSessionSwitched(info)) {
       this.resetSession();
     }
     // Bind before debounce; a session may change before the first request starts.
     if (info.loggedIn) {
       this.boundAccountKey = info.accountKey;
+      this.boundBaseUrl = info.baseUrl;
     }
   }
 
@@ -342,8 +362,36 @@ class ExperienceFocusService {
   }
 
   onBackground(): void {
+    const wasInBackground: boolean = this.inBackground;
+    const shouldClearRemote: boolean = !wasInBackground && (this.hasActiveRemoteFocus || this.inFlight);
+    const targetViewId: string = this.viewId;
+    const targetAccountKey: string = this.boundAccountKey;
+    const targetBaseUrl: string = this.boundBaseUrl;
+
     this.inBackground = true;
+
+    const info: FocusSessionInfo = this.getSessionInfo();
+    if (this.isSessionSwitched(info)) {
+      this.resetSession();
+      return;
+    }
+
+    this.hasActiveRemoteFocus = false;
     this.clearFocusAndTimers(false);
+
+    if (!shouldClearRemote || targetViewId.length === 0) {
+      return;
+    }
+    if (!info.loggedIn || !isHttpUrl(info.baseUrl)) {
+      return;
+    }
+    if (this.unsupportedBaseUrl === info.baseUrl) {
+      return;
+    }
+    if (targetAccountKey !== info.accountKey || targetBaseUrl !== info.baseUrl) {
+      return;
+    }
+    this.postBackgroundClear(info, targetViewId);
   }
 
   onForeground(): void {
@@ -354,6 +402,7 @@ class ExperienceFocusService {
   /** 切账号/清登录时彻底清空旧焦点、定时器和能力缓存。 */
   resetSession(): void {
     this.boundAccountKey = '';
+    this.boundBaseUrl = '';
     this.unsupportedBaseUrl = '';
     this.capCache.clear();
     this.capInFlight.clear();
@@ -364,13 +413,13 @@ class ExperienceFocusService {
   syncSession(): void {
     const info: FocusSessionInfo = this.getSessionInfo();
     if (!info.loggedIn) {
-      if (this.boundAccountKey.length > 0 || this.viewId.length > 0 || this.hasActiveRemoteFocus
-        || this.debounceTimer >= 0 || this.renewTimer >= 0) {
+      if (this.boundAccountKey.length > 0 || this.boundBaseUrl.length > 0 || this.viewId.length > 0
+        || this.hasActiveRemoteFocus || this.debounceTimer >= 0 || this.renewTimer >= 0) {
         this.resetSession();
       }
       return;
     }
-    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== info.accountKey) {
+    if (this.isSessionSwitched(info)) {
       this.resetSession();
       return;
     }
@@ -430,17 +479,39 @@ class ExperienceFocusService {
     }
   }
 
-  private ensureViewId(accountKey: string): string {
-    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== accountKey) {
+  private ensureViewId(accountKey: string, baseUrl: string): string {
+    if ((this.boundAccountKey.length > 0 && this.boundAccountKey !== accountKey) ||
+      (this.boundBaseUrl.length > 0 && this.boundBaseUrl !== baseUrl)) {
       this.viewId = '';
       this.lastSentSignature = '';
       this.hasActiveRemoteFocus = false;
     }
     this.boundAccountKey = accountKey;
+    this.boundBaseUrl = baseUrl;
     if (this.viewId.length === 0) {
       this.viewId = generateViewId();
     }
     return this.viewId;
+  }
+
+  private postBackgroundClear(info: FocusSessionInfo, viewId: string): void {
+    const reqBaseUrl: string = info.baseUrl;
+    const payload: ExperienceFocusBodyBase = {
+      view_id: viewId,
+      sequence: this.nextFocusSeq(),
+      visible_ids: [],
+      nearby_ids: [],
+      playing: false
+    };
+    // An old background clear must never disable the next foreground session.
+    try {
+      httpPost(`${reqBaseUrl}/api/v1/experience/focus`, info.token, JSON.stringify(payload), FOCUS_TIMEOUT_MS)
+        .catch((_err: Object) => {
+          // The server will also expire this lease on its own.
+        });
+    } catch (_e) {
+      // A failed background hint cannot interfere with leaving the app.
+    }
   }
 
   private buildSnapshot(): FocusSnapshot {
@@ -524,7 +595,7 @@ class ExperienceFocusService {
     if (!info.loggedIn || !isHttpUrl(info.baseUrl)) {
       return;
     }
-    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== info.accountKey) {
+    if (this.isSessionSwitched(info)) {
       this.resetSession();
       return;
     }
@@ -596,7 +667,7 @@ class ExperienceFocusService {
       this.clearRenewTimer();
       return;
     }
-    if (this.boundAccountKey.length > 0 && this.boundAccountKey !== info.accountKey) {
+    if (this.isSessionSwitched(info)) {
       this.resetSession();
       return;
     }
@@ -615,12 +686,14 @@ class ExperienceFocusService {
       return;
     }
 
-    const vid: string = this.ensureViewId(info.accountKey);
+    const vid: string = this.ensureViewId(info.accountKey, info.baseUrl);
+    const seq: number = this.nextFocusSeq();
     const nearby: number[] = [];
     let bodyStr: string = '';
     if (snap.activeId > 0) {
       const payload: ExperienceFocusBodyActive = {
         view_id: vid,
+        sequence: seq,
         visible_ids: snap.visibleIds,
         nearby_ids: nearby,
         active_id: snap.activeId,
@@ -630,6 +703,7 @@ class ExperienceFocusService {
     } else {
       const payload: ExperienceFocusBodyBase = {
         view_id: vid,
+        sequence: seq,
         visible_ids: snap.visibleIds,
         nearby_ids: nearby,
         playing: snap.playing

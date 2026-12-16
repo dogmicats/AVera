@@ -17,6 +17,7 @@ import os
 import stat
 import threading
 import time
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -74,6 +75,13 @@ class _BrowseLease(NamedTuple):
     playing: bool
 
 
+def _interleave_views(groups: list[list[str]]) -> list[str]:
+    """Give every screen its first card before one screen gets its whole list."""
+    if len(groups) == 1:
+        return list(dict.fromkeys(groups[0]))
+    return list(dict.fromkeys(key for batch in zip_longest(*groups) for key in batch if key))
+
+
 class AutoIngestPipeline:
     """Persistent, idempotent 4-stage Auto-Ingest Flywheel with single-flight worker."""
 
@@ -116,6 +124,9 @@ class AutoIngestPipeline:
         self._active_local_scans: set[str] = set()
         self._initial_scan_slot = threading.Lock()
         self._focus: dict[tuple[int, str], _BrowseLease] = {}
+        # Clearing a lease must still reject its older requests in flight.
+        # Only retain counters and expiration times, never the cleared item IDs.
+        self._focus_order: dict[tuple[int, str], tuple[int, float]] = {}
         self._priority_turns = 0
         self._last_cloud_watch_ts: dict[str, float] = {}
         self._cloud_watch_lock = threading.Lock()
@@ -584,10 +595,25 @@ class AutoIngestPipeline:
         return "defer"
 
     def update_focus(self, user_id: int, view_id: str, active: str, visible: list[str],
-                     nearby: list[str] | None = None, playing: bool = False) -> None:
+                     nearby: list[str] | None = None, playing: bool = False,
+                     sequence: int | None = None) -> None:
         """Transient scheduling hints only. No analytics or browsing history."""
         with self._lock:
             view = (user_id, view_id)
+            now = time.monotonic()
+            self._prune_browse_views(now)
+            # A legacy window has its own random view ID. A late, unnumbered
+            # request cannot supersede an ordered request from the same window.
+            previous = self._focus_order.get(view)
+            if previous and (sequence is None or sequence <= previous[0]):
+                return
+            if sequence is not None:
+                self._focus_order.pop(view, None)
+                if len(self._focus_order) >= 128:
+                    # Expire unattached entries first, keeping every active window protected.
+                    expired = next(k for k in self._focus_order if k not in self._focus)
+                    del self._focus_order[expired]
+                self._focus_order[view] = (sequence, now + 60)
             self._focus.pop(view, None)
             if active or visible:
                 own = [v for v in self._focus if v[0] == user_id]
@@ -596,20 +622,38 @@ class AutoIngestPipeline:
                 if len(self._focus) >= 16:
                     self._focus.pop(next(iter(self._focus)))
                 self._focus[view] = _BrowseLease(
-                    time.monotonic() + 30, active, tuple(visible[:48]),
+                    now + 30, active, tuple(visible[:48]),
                     tuple((nearby or [])[:24]) if visible else (), bool(active and playing),
                 )
 
+    def _prune_browse_views(self, now: float) -> None:
+        # Caller holds _lock. Both maps are small, ephemeral and in memory only.
+        for view, lease in list(self._focus.items()):
+            if lease.expires <= now:
+                del self._focus[view]
+        for view, (_, expiry) in list(self._focus_order.items()):
+            if expiry <= now:
+                del self._focus_order[view]
+
     def _browse_groups(self) -> tuple[list[str], list[str], list[str]]:
         with self._lock:
-            now = time.monotonic()
-            for view, lease in list(self._focus.items()):
-                if lease.expires <= now:
-                    del self._focus[view]
-            leases = list(reversed(self._focus.values()))
-        return ([v.active for v in leases if v.active],
-                [key for v in leases for key in v.visible],
-                [key for v in leases for key in v.nearby])
+            self._prune_browse_views(time.monotonic())
+            windows = list(reversed(self._focus.items()))
+        if not windows:
+            return [], [], []
+        by_user: dict[int, list[_BrowseLease]] = {}
+        for (user, _), lease in windows:
+            by_user.setdefault(user, []).append(lease)
+
+        def combine(field: str) -> list[str]:
+            # Several tabs belonging to one account count as one user's turn.
+            return _interleave_views([
+                _interleave_views([list(getattr(view, field)) for view in views])
+                for views in by_user.values()
+            ])
+
+        return (list(dict.fromkeys(view.active for _, view in windows if view.active)),
+                combine("visible"), combine("nearby"))
 
     def browse_priority(self) -> tuple[list[str], list[str]]:
         active, visible, nearby = self._browse_groups()
@@ -640,11 +684,13 @@ class AutoIngestPipeline:
                     if not keys:
                         continue
                     ph = ",".join("?" for _ in keys)
-                    row = uconn.execute(
-                        f"SELECT canonical_key FROM ingest_pipeline_jobs WHERE {eligible} "
-                        f"AND canonical_key IN ({ph}) ORDER BY stage, created_at, rowid LIMIT 1", keys,
-                    ).fetchone()
-                    if row:
+                    candidates = uconn.execute(
+                        f"SELECT canonical_key, stage FROM ingest_pipeline_jobs WHERE {eligible} "
+                        f"AND canonical_key IN ({ph})", keys,
+                    ).fetchall()
+                    if candidates:
+                        ranks = {key: rank for rank, key in enumerate(keys)}
+                        row = min(candidates, key=lambda r: (r["stage"], ranks[r["canonical_key"]]))
                         self._priority_turns += 1
                         break
             if not row:

@@ -449,3 +449,39 @@ def test_pinned_sibling_and_legacy_index_keep_their_labels_and_float16(api):
         assert len(still_index.similar(ctx.db, refs, model, vec)) == 3
         assert len(still_index.scores(ctx.db, refs, model, [vec], text=True)) == 3
     assert still_index.external_name(se.MODEL_256) != se.MODEL_256
+
+
+def test_vision_backfill_responds_to_a_new_screen_without_extra_work(api, monkeypatch):
+    _, ctx = api
+    svc = ctx.vision
+    for i in range(10):
+        film(ctx, f"VIEW-{i}", ["灯"], 2018, "蓝")
+    pause, proceed, finished = threading.Event(), threading.Event(), threading.Event()
+    order = []
+
+    def process(key, **_kwargs):
+        order.append(key)
+        if len(order) == 1:
+            pause.set()
+            assert proceed.wait(timeout=5)
+        if len(order) == 5:
+            finished.set()
+        return {"ok": True, "indexed": 1}
+
+    monkeypatch.setattr(svc, "probe_image_dims", lambda *args, **kwargs: (180, 300))
+    monkeypatch.setattr(svc, "index_item_stills", process)
+    started = svc.start_vision_backfill(limit=5)
+    try:
+        assert pause.wait(timeout=5)
+        assert started["backfill"]["total"] == 5
+        ctx.ingest_pipeline.update_focus(7, "library", "VIEW-0", ["VIEW-2", "VIEW-1", "VIEW-3", "VIEW-4"])
+    finally:
+        proceed.set()
+    assert finished.wait(timeout=5)
+    for _ in range(100):
+        if not svc.vision_status()["backfilling"]:
+            break
+        time.sleep(.01)
+    assert not svc.vision_status()["backfilling"]
+    assert order == ["VIEW-9", "VIEW-0", "VIEW-2", "VIEW-1", "VIEW-8"]
+    assert svc.vision_status()["backfill"]["done"] == 5

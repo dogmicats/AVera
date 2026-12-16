@@ -277,6 +277,7 @@ class PathMappingPayload(BaseModel):
 
 class BrowseFocusPayload(BaseModel):
     view_id: str = Field(min_length=1, max_length=80)
+    sequence: int | None = Field(default=None, strict=True, ge=1, le=2**53 - 1)
     visible_ids: list[int] = Field(default_factory=list, max_length=48)
     nearby_ids: list[int] = Field(default_factory=list, max_length=24)
     playing: bool = False
@@ -956,6 +957,7 @@ def build_v1_router() -> APIRouter:
             principal.user_id, payload.view_id, keys.get(payload.active_id, ""),
             [keys[i] for i in payload.visible_ids if i in keys],
             nearby=[keys[i] for i in payload.nearby_ids if i in keys], playing=payload.playing,
+            sequence=payload.sequence,
         )
         return {"ok": True}
 

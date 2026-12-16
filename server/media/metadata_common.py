@@ -20,6 +20,22 @@ _ADDRESS = re.compile(rf"[\[【(（]\s*{AD_DOMAIN}\s*[\]】)）]|(?:https?://)?{
 _DOTS = str.maketrans("．。｡", "...")
 
 
+# A promotional host may itself look like a catalog code. Match the
+# numbered label adjacent to the suffix, not the entire dotted filename.
+# A full address match can consume the real code in MD-0234.Example.net.
+_NUMBERED_HOST = re.compile(
+    rf"(?<![a-z0-9])[a-z0-9]{{0,20}}[a-z][.-]?\d{{2,12}}[a-z0-9]{{0,12}}\.(?:{_SUFFIX})(?![a-z0-9])",
+    re.I,
+)
+
+
+def without_numbered_hosts(value: str) -> str:
+    """Mask address labels for code detection. Never change the display name."""
+    if not any(mark in value for mark in ".．。｡"):
+        return value
+    return _NUMBERED_HOST.sub(" ", value.translate(_DOTS))
+
+
 def without_domains(value: str) -> str:
     """Mask addresses, preserving punctuation in the rest of the title."""
     if not any(mark in value for mark in ".．。｡"):

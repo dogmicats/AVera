@@ -31,6 +31,7 @@ class ExperienceFocusCoordinator with WidgetsBindingObserver {
   String _viewId = _generateViewId();
   int _generation = 0;
   int _entrySeq = 0;
+  int _requestSequence = 0;
 
   bool _hasActiveLease = false;
   String _lastSentSignature = '';
@@ -549,11 +550,13 @@ class ExperienceFocusCoordinator with WidgetsBindingObserver {
     if (!api.isConfigured || !api.hasAuth || api.sessionKey != sessionKey) {
       return;
     }
+    final sequence = ++_requestSequence;
     try {
       await api.postJson(
         '/api/v1/experience/focus',
         body: {
           'view_id': viewId,
+          'sequence': sequence,
           'visible_ids': snapshot.visibleIds,
           'active_id': snapshot.activeId,
           'nearby_ids': const <int>[],

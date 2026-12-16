@@ -189,6 +189,10 @@ export const PlayerPage: React.FC = () => {
   const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
   const [usedSmb, setUsedSmb] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640,
+  );
+  const [drawerManualInRecovery, setDrawerManualInRecovery] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hudText, setHudText] = useState('');
   const [buffering, setBuffering] = useState(true);
@@ -578,6 +582,27 @@ export const PlayerPage: React.FC = () => {
   const hasOtherVersionOptions = hasSameCutResume || alternativeVersions.length > 0;
   const activeRequestedTarget =
     !useNativeMpv && requestedTarget?.token === activeSourceToken ? requestedTarget : null;
+  const hasRecoveryOverlay = Boolean(playError || (buffering && bufferingUnstable));
+  // The small-screen drawer overlays the video. Yield to recovery actions,
+  // but keep the user's choice for normal playback and allow manual reopening.
+  const drawerYielded = drawerOpen && hasRecoveryOverlay && isNarrowViewport && !drawerManualInRecovery;
+  const effectiveDrawerOpen = drawerOpen && !drawerYielded;
+  useEffect(() => {
+    const mq = window.matchMedia?.('(min-width: 640px)');
+    const sync = () => setIsNarrowViewport(mq ? !mq.matches : window.innerWidth < 640);
+    sync();
+    if (mq?.addEventListener) {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!hasRecoveryOverlay || !isNarrowViewport) setDrawerManualInRecovery(false);
+  }, [hasRecoveryOverlay, isNarrowViewport]);
+
   const pendingSeekSec = activeRequestedTarget?.time ??
     (!useNativeMpv && effectiveStartSec > 0 && !initialSeekConsumedRef.current && !hasFirstFrame
       ? effectiveStartSec : null);
@@ -586,6 +611,39 @@ export const PlayerPage: React.FC = () => {
       ? `${playError ? '重试位置' : '正在跳到'} ${formatTime(pendingSeekSec)}` : '',
     validResumeSec > 0 ? `已播到 ${formatTime(validResumeSec)}` : '',
   ].filter(Boolean).join(' · ');
+
+  // The audio clock can advance with HAVE_ENOUGH_DATA even when the browser
+  // dropped the video track. A seek or a buffering pause is not playback time.
+  const noVideoTrackRef = useRef<{ token: string; time: number; at: number } | null>(null);
+  const hasVideoDimensions = (v: HTMLVideoElement): boolean => v.videoWidth > 0 && v.videoHeight > 0;
+  const resetNoVideoTrackState = () => { noVideoTrackRef.current = null; };
+  const failNoVideoTrackPlayback = (v: HTMLVideoElement) => {
+    resetNoVideoTrackState();
+    if (!v.paused) v.pause();
+    clearUnstableBuffer();
+    setBuffering(false);
+    setPlaying(false);
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    setChromeVisible(true);
+    setPlayError('浏览器未能显示视频画面，已暂停。可以重试或用外部播放器打开。');
+  };
+  const trackNoVideoPlayback = (v: HTMLVideoElement) => {
+    const time = v.currentTime;
+    if (v.paused || v.ended || v.seeking || v.error || v.readyState < 2 || !Number.isFinite(time)) {
+      resetNoVideoTrackState();
+      return;
+    }
+    const at = performance.now();
+    const start = noVideoTrackRef.current;
+    if (!start || start.token !== activeSourceToken || time < start.time) {
+      noVideoTrackRef.current = { token: activeSourceToken, time, at };
+    } else if (time - start.time >= 2 && at - start.at >= 2000) {
+      failNoVideoTrackPlayback(v);
+    }
+  };
 
   const isCurrentVideoEvent = (v: HTMLVideoElement): boolean =>
     Boolean(
@@ -660,7 +718,7 @@ export const PlayerPage: React.FC = () => {
         // During a seek currentTime is the requested time even when that frame
         // never arrives. Persist the last rendered position until data is ready.
         !v.seeking &&
-        v.readyState >= 2 &&
+        v.readyState >= 2 && hasVideoDimensions(v) &&
         Number.isFinite(v.currentTime)
       ) {
         pos = v.currentTime;
@@ -941,7 +999,8 @@ export const PlayerPage: React.FC = () => {
     }
     if (!useNativeMpv) {
       const v = videoRef.current;
-      if (!v || !streamUrlAtClick || v.getAttribute('src') !== streamUrlAtClick || v.seeking || v.readyState < 2) {
+      if (!v || !streamUrlAtClick || v.getAttribute('src') !== streamUrlAtClick ||
+          v.seeking || v.readyState < 2 || !hasVideoDimensions(v)) {
         return waitForVersion();
       }
     }
@@ -1319,8 +1378,12 @@ export const PlayerPage: React.FC = () => {
           return pushToast('正在准备画面，请稍后再截取', 'info');
         }
         at = actual.position;
-      } else if (videoRef.current && videoRef.current.readyState >= 2 && !videoRef.current.seeking) {
-        at = videoRef.current.currentTime;
+      } else {
+        const v = videoRef.current;
+        if (!v || !isCurrentVideoEvent(v) || v.seeking || v.readyState < 2 || !hasVideoDimensions(v)) {
+          return pushToast('请等画面出现后再截取', 'info');
+        }
+        at = v.currentTime;
       }
       await snapHighlightFrame(metaId, at * 1000, primarySourceId);
       void qc.invalidateQueries({ queryKey: ['highlights', metaId] });
@@ -1594,9 +1657,14 @@ export const PlayerPage: React.FC = () => {
             </GlassCapsule>
             <GlassIconButton
               round
-              active={drawerOpen}
-              title="切换章节与字幕侧栏"
-              onClick={() => setDrawerOpen((v) => !v)}
+              active={effectiveDrawerOpen}
+              aria-expanded={effectiveDrawerOpen}
+              title={drawerYielded ? '展开章节与字幕侧栏' : '切换章节与字幕侧栏'}
+              onClick={() => {
+                const next = !effectiveDrawerOpen;
+                setDrawerOpen(next);
+                setDrawerManualInRecovery(next && hasRecoveryOverlay && isNarrowViewport);
+              }}
             >
               <ListVideo className="w-4 h-4" />
             </GlassIconButton>
@@ -1652,6 +1720,7 @@ export const PlayerPage: React.FC = () => {
                 onLoadStart={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  resetNoVideoTrackState();
                   clearUnstableBuffer();
                   setBuffering(true);
                   setPlayError('');
@@ -1680,6 +1749,7 @@ export const PlayerPage: React.FC = () => {
                 onWaiting={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  resetNoVideoTrackState();
                   setBuffering(true);
                   armUnstableBufferTimer(v);
                 }}
@@ -1691,12 +1761,14 @@ export const PlayerPage: React.FC = () => {
                 onSeeking={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  resetNoVideoTrackState();
                   armUnstableBufferTimer(v);
                 }}
                 onCanPlay={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
-                  if (v.seeking || v.readyState < 2) return;
+                  if (v.seeking || v.readyState < 2 || !hasVideoDimensions(v)) return;
+                  resetNoVideoTrackState();
                   markFirstFrameArrived(activeSourceToken);
                   if (playbackSessionRef.current.sourceToken === activeSourceToken && playbackSessionRef.current.hasPlayed) {
                     clearRequestedTarget();
@@ -1710,6 +1782,11 @@ export const PlayerPage: React.FC = () => {
                   if (!isCurrentVideoEvent(v)) return;
                   userPausedRef.current = false;
                   setPlaying(true);
+                  if (!hasVideoDimensions(v)) {
+                    trackNoVideoPlayback(v);
+                    return;
+                  }
+                  resetNoVideoTrackState();
                   if (!v.seeking && v.readyState >= 2) {
                     markFirstFrameArrived(activeSourceToken);
                     if (playbackSessionRef.current.sourceToken === activeSourceToken && playbackSessionRef.current.hasPlayed) {
@@ -1731,6 +1808,7 @@ export const PlayerPage: React.FC = () => {
                 onError={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  resetNoVideoTrackState();
                   clearUnstableBuffer();
                   if (
                     pendingHandoffSeekRef.current &&
@@ -1761,6 +1839,7 @@ export const PlayerPage: React.FC = () => {
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  resetNoVideoTrackState();
                   setDuration(Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
                   v.volume = volume;
                   v.playbackRate = rate;
@@ -1811,7 +1890,8 @@ export const PlayerPage: React.FC = () => {
                   if (!isCurrentVideoEvent(v)) return;
                   const session = playbackSessionRef.current;
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
-                  if (v.seeking || v.readyState < 2 || !Number.isFinite(v.currentTime)) return;
+                  resetNoVideoTrackState();
+                  if (v.seeking || v.readyState < 2 || !hasVideoDimensions(v) || !Number.isFinite(v.currentTime)) return;
                   markFirstFrameArrived(activeSourceToken);
                   if (v.paused || v.readyState >= 3) {
                     clearUnstableBuffer();
@@ -1830,6 +1910,11 @@ export const PlayerPage: React.FC = () => {
                 onTimeUpdate={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  if (!hasVideoDimensions(v)) {
+                    trackNoVideoPlayback(v);
+                    return;
+                  }
+                  resetNoVideoTrackState();
                   const session = playbackSessionRef.current;
                   const pendingReq = requestedTargetRef.current;
                   const holdingPendingTarget =
@@ -1896,12 +1981,13 @@ export const PlayerPage: React.FC = () => {
                   if (!v.error) {
                     userPausedRef.current = true;
                   }
+                  resetNoVideoTrackState();
                   clearUnstableBuffer();
                   setPlaying(false);
                   const session = playbackSessionRef.current;
                   if (session.sourceToken === activeSourceToken && session.metadataReady) {
                     session.paused = true;
-                    if (session.hasPlayed && !v.error && !v.seeking && v.readyState >= 2 && Number.isFinite(v.currentTime)) {
+                    if (session.hasPlayed && !v.error && !v.seeking && v.readyState >= 2 && hasVideoDimensions(v) && Number.isFinite(v.currentTime)) {
                       session.position = v.currentTime;
                       session.ended = v.ended;
                       if (!v.ended && v.currentTime >= 1) recordConfirmedPosition(activeSourceToken, v.currentTime);
@@ -1914,6 +2000,11 @@ export const PlayerPage: React.FC = () => {
                   userPausedRef.current = false;
                   clearUnstableBuffer();
                   clearRequestedTarget();
+                  if (!hasVideoDimensions(v)) {
+                    if (!v.error) failNoVideoTrackPlayback(v);
+                    return;
+                  }
+                  resetNoVideoTrackState();
                   clearConfirmedPosition();
                   setPlaying(false);
                   const session = playbackSessionRef.current;
@@ -1942,11 +2033,11 @@ export const PlayerPage: React.FC = () => {
               ) : null}
               </video>
               {buffering && !playError ? (
-                <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 px-4">
+                <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 px-4 py-3">
                   <div
                     className={[
-                      'max-w-full px-4 py-2.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs text-white/90 inline-flex items-center gap-2.5 shadow-xl',
-                      bufferingUnstable ? 'pointer-events-auto' : '',
+                      'max-w-full px-4 py-2.5 bg-black/70 backdrop-blur-md border border-white/15 text-xs text-white/90 inline-flex items-center gap-2.5 shadow-xl',
+                      bufferingUnstable ? 'pointer-events-auto flex-wrap justify-center rounded-2xl max-h-full overflow-y-auto overscroll-contain' : 'rounded-full',
                     ].join(' ')}
                     onClick={bufferingUnstable ? (e) => e.stopPropagation() : undefined}
                   >
@@ -2005,10 +2096,10 @@ export const PlayerPage: React.FC = () => {
               ) : null}
               {playError ? (
                 <div
-                  className="absolute inset-0 z-20 flex items-center justify-center p-6 bg-black/60 backdrop-blur-sm"
+                  className="absolute inset-0 z-20 flex justify-center overflow-y-auto overscroll-contain p-3 sm:p-6 bg-black/60 backdrop-blur-sm"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <div className="glass-bar edge-light rounded-3xl p-5 max-w-md text-center space-y-3">
+                  <div className="my-auto w-full glass-bar edge-light rounded-3xl p-4 sm:p-5 max-w-md text-center space-y-3">
                     <div className="text-sm font-semibold text-white">{playError}</div>
                     {progressDetailText ? (
                       <div className="text-xs text-[var(--text-dim)] tabular-nums">{progressDetailText}</div>
@@ -2255,7 +2346,7 @@ export const PlayerPage: React.FC = () => {
       </div>
 
       {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记 */}
-      {drawerOpen ? (
+      {effectiveDrawerOpen ? (
         <aside className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto">
           <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
             <div className="flex items-center justify-between gap-2 min-w-0">
@@ -2587,7 +2678,7 @@ export const PlayerPage: React.FC = () => {
             className={[
               'pointer-events-auto w-full max-w-[22rem] max-h-[calc(100dvh-2.5rem)] flex flex-col rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] shadow-2xl text-xs overflow-hidden',
               'md:fixed md:bottom-20 md:w-80 md:max-w-none md:max-h-[calc(100vh-6.5rem)]',
-              drawerOpen ? 'md:right-[21.25rem]' : 'md:right-5',
+              effectiveDrawerOpen ? 'md:right-[21.25rem]' : 'md:right-5',
             ].join(' ')}
           >
             <div className="shrink-0 px-3.5 py-2.5 md:px-4 md:py-3 border-b border-[var(--stroke)] flex items-center justify-between gap-2">

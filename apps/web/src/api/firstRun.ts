@@ -211,6 +211,7 @@ export function useExperienceCapabilities(
 
 export interface ExperienceFocusPayload {
   view_id: string;
+  sequence?: number;
   visible_ids: number[];
   nearby_ids?: number[];
   playing?: boolean;
@@ -243,7 +244,9 @@ let nearbyObserver: IntersectionObserver | null = null;
 let sharedObserver: IntersectionObserver | null = null;
 let lifecycleBound = false;
 let debounceTimer: number | null = null;
+let debounceUrgent = false;
 let leaseTimer: number | null = null;
+let focusSequence = 0;
 let lastSentSig = '';
 let lastSentAt = 0;
 let lastSentNonEmpty = false;
@@ -285,15 +288,20 @@ function clearDebounceTimer(): void {
     window.clearTimeout(debounceTimer);
   }
   debounceTimer = null;
+  debounceUrgent = false;
 }
 
 async function postFocusPayload(payload: ExperienceFocusPayload, keepalive = false): Promise<void> {
   if (transport.isDemoMode()) return;
   if (Date.now() < backoffUntil) return;
+  const bodyPayload: ExperienceFocusPayload = {
+    ...payload,
+    sequence: ++focusSequence,
+  };
   try {
     await transport.request(FOCUS_ENDPOINT, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
       timeoutMs: 5000,
       ...(keepalive ? { keepalive: true } : {}),
     });
@@ -381,9 +389,15 @@ function scheduleFocusSync(delayMs: number): void {
     sendClearFocus(false);
     return;
   }
+  const urgent = delayMs <= ACTIVE_DEBOUNCE_MS;
+  if (debounceTimer !== null && debounceUrgent && !urgent) {
+    return;
+  }
   clearDebounceTimer();
+  debounceUrgent = urgent;
   debounceTimer = window.setTimeout(() => {
     debounceTimer = null;
+    debounceUrgent = false;
     flushFocus(false);
   }, delayMs);
 }

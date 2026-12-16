@@ -1474,35 +1474,65 @@ const ConnectServerModal: React.FC = () => {
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [manualUserInput, setManualUserInput] = useState(false);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
-
+  const usernameInputRef = useRef<HTMLInputElement | null>(null);
+  const publicUsersReqIdRef = useRef(0);
+  const loginInputDirtyRef = useRef(false);
+  const markManualInput = (forceManual: boolean) => {
+    loginInputDirtyRef.current = true;
+    if (forceManual) setManualUserInput(true);
+  };
+  const resetLoginSession = useCallback((switchingServer = false) => {
+    publicUsersReqIdRef.current += 1;
+    loginInputDirtyRef.current = false;
+    setPublicUsers((prev) => (prev.length ? [] : prev));
+    setPublicUsersHiddenReason('');
+    setLoadingUsers(false);
+    setManualUserInput(false);
+    if (switchingServer) setUsername('admin');
+    setPassword('');
+  }, []);
   const [qrCode, setQrCode] = useState('');
   const [qrStatus, setQrStatus] = useState<'idle' | 'pending' | 'approved' | 'expired' | 'error'>('idle');
   const [qrMsg, setQrMsg] = useState('');
 
   const loadPublicUsers = useCallback(async () => {
+    const reqId = ++publicUsersReqIdRef.current;
     if (setupRequired || transport.isDemoMode()) {
       setPublicUsers([]);
       setPublicUsersHiddenReason('');
+      setLoadingUsers(false);
       return;
     }
     setLoadingUsers(true);
     try {
       const res = await fetchPublicUsers();
+      if (reqId !== publicUsersReqIdRef.current) return;
+      // Password managers can populate the native fields without firing input.
+      // Reconcile only the current form, before React replaces it with member cards.
+      const account = usernameInputRef.current;
+      const pass = passwordInputRef.current;
+      if (account && (account.value !== account.defaultValue || pass?.value)) {
+        loginInputDirtyRef.current = true;
+        setUsername(account.value);
+        if (pass) setPassword(pass.value);
+        setManualUserInput(true);
+      }
       setPublicUsers(res.items);
       setPublicUsersHiddenReason(res.hidden_reason);
-      if (res.items.length > 0) {
+      if (res.items.length === 0) {
+        setManualUserInput(true);
+      } else if (!loginInputDirtyRef.current) {
         setManualUserInput(false);
         setUsername((prev) =>
           res.items.some((u) => u.username === prev) ? prev : res.items[0].username,
         );
-      } else {
-        setManualUserInput(true);
       }
     } catch {
+      if (reqId !== publicUsersReqIdRef.current) return;
       setPublicUsers([]);
       setPublicUsersHiddenReason('');
     } finally {
-      setLoadingUsers(false);
+      if (reqId === publicUsersReqIdRef.current) setLoadingUsers(false);
     }
   }, [setupRequired]);
 
@@ -1541,8 +1571,8 @@ const ConnectServerModal: React.FC = () => {
   }, [transportCfg]);
 
   useEffect(() => {
+    resetLoginSession();
     if (!connectModalOpen) return;
-    setPassword('');
     if (isDesktop) {
       void runLanScan(false);
       // 桌面端连不上服务器时自动进入「选择服务器」步骤，否则直达「登录账号」
@@ -1557,7 +1587,8 @@ const ConnectServerModal: React.FC = () => {
     if (!setupRequired) {
       void loadPublicUsers();
     }
-  }, [connectModalOpen, isDesktop, setupRequired]);
+    return () => { publicUsersReqIdRef.current += 1; };
+  }, [connectModalOpen, isDesktop, setupRequired, loadPublicUsers, resetLoginSession]);
 
   const selectDiscoveredServer = async (srv: DiscoveredServer) => {
     if (pickingServerId) return;
@@ -1575,15 +1606,17 @@ const ConnectServerModal: React.FC = () => {
         wanBase: nextWan,
         serverId: srv.server_id,
       });
+      resetLoginSession(true);
+      const pending = publicUsersReqIdRef.current;
       const ok = await connectServer({
         mode: 'direct',
         serverBase: srv.url,
         wanBase: nextWan,
         serverId: srv.server_id,
       });
-      if (!ok) {
-        await loadPublicUsers();
+      if (!ok && pending === publicUsersReqIdRef.current) {
         setStep('login');
+        void loadPublicUsers();
       }
     } finally {
       setPickingServerId('');
@@ -1601,15 +1634,17 @@ const ConnectServerModal: React.FC = () => {
       wanBase: nextWan,
       serverId: '',
     });
+    resetLoginSession(true);
+    const pending = publicUsersReqIdRef.current;
     const ok = await connectServer({
       mode: 'direct',
       serverBase: cleaned,
       wanBase: nextWan,
       serverId: '',
     });
-    if (!ok) {
-      await loadPublicUsers();
+    if (!ok && pending === publicUsersReqIdRef.current) {
       setStep('login');
+      void loadPublicUsers();
     }
   };
 
@@ -1991,6 +2026,7 @@ const ConnectServerModal: React.FC = () => {
                         type="button"
                         data-testid={`login-user-card-${u.username}`}
                         onClick={() => {
+                          markManualInput(false);
                           setUsername(u.username);
                           window.setTimeout(() => passwordInputRef.current?.focus(), 20);
                         }}
@@ -2028,7 +2064,7 @@ const ConnectServerModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      setManualUserInput(true);
+                      markManualInput(true);
                       setUsername('');
                     }}
                     className="text-[11px] text-[var(--text-dim)] hover:text-[var(--ink)] cursor-pointer"
@@ -2045,6 +2081,7 @@ const ConnectServerModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
+                        loginInputDirtyRef.current = false;
                         setManualUserInput(false);
                         setUsername(publicUsers[0].username);
                       }}
@@ -2066,9 +2103,11 @@ const ConnectServerModal: React.FC = () => {
                   <div className="text-[11px] text-[var(--text-faint)]">正在加载成员…</div>
                 ) : null}
                 <input
+                  ref={usernameInputRef}
                   autoFocus
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onPointerDown={() => { if (!setupRequired) markManualInput(true); }}
+                  onChange={(e) => { markManualInput(true); setUsername(e.target.value); }}
                   placeholder="admin"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
                 />
@@ -2085,8 +2124,9 @@ const ConnectServerModal: React.FC = () => {
               <input
                 ref={passwordInputRef}
                 type="password"
+                onFocus={() => { if (!showAvatarPicker && !setupRequired) markManualInput(true); }}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => { markManualInput(!showAvatarPicker); setPassword(e.target.value); }}
                 placeholder="请输入密码"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
               />

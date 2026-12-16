@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from server.media.cn_parser import parse_cn_metadata, studio_prefixes
+from server.media.metadata_common import without_numbered_hosts
 
 CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
     "jav": {
@@ -826,7 +827,7 @@ def classify_media_item(
     if _FC2_RE.search(number or "") or _FC2_RE.search(fname) or re.search(r"/fc2(?:/|$)", parent_str, re.I):
         return _with_ep("fc2", "high", "fc2_code", scrape_jav=(not is_non_standard), triage=False, meta_exp=True)
 
-    m_cn = _CN_CODE_RE.search(fname) or _CN_CODE_RE.search(number or "")
+    m_cn = extract_cn_code(fname) or extract_cn_code(number)
     if m_cn or _CN_KW_RE.search(combined):
         return _with_ep("cn", "high", "cn_studio_pattern", scrape_jav=False, triage=False, meta_exp=True)
 
@@ -894,7 +895,7 @@ def classify_media_item(
 
 def extract_cn_code(filename: str) -> str:
     """Return normalized Chinese studio code (e.g. 'MD-0234', '91CM-120') if matched, else ''."""
-    m = _CN_CODE_RE.search(filename or "")
+    m = _CN_CODE_RE.search(without_numbered_hosts(filename or ""))
     if not m:
         return ""
     return f"{m.group(1).upper()}-{m.group(2)}"

@@ -103,3 +103,51 @@ def test_historical_fix_scoped_atomic_and_conservative(api):
         assert c.execute("SELECT COUNT(*) FROM item_actors").fetchone()[0] == len(ids) * 2 - 1
         c.rollback()
         assert address_credits(c, "sample") == plan
+
+
+@pytest.mark.parametrize("prefix", [
+    "guochan2048.com", "MD-203.CC", "www.MD-203．com", "91cm135。vip", "【XK-123.top】",
+])
+def test_numbered_host_cannot_supply_a_studio_identity(prefix):
+    from server.db.canonical import parse_media_identity
+    from server.media.classifier import extract_cn_code
+
+    assert not extract_cn_code(f"{prefix}-旅行记录")
+    assert not parse_cn_metadata(f"片库/{prefix}/小路.mp4", "片库")["cn_code"]
+    assert parse_media_identity(f"海边 {prefix} 旅行记录.mp4").is_non_standard
+    assert extract_cn_code(f"{prefix}-MD-0234 旅行") == "MD-0234"
+    assert parse_cn_metadata(f"{prefix}-MD-0234 旅行.mp4")["cn_code"] == "MD-0234"
+    assert parse_media_identity(f"{prefix}-旅行.mp4", "ABP-105").canonical_key == "ABP-105"
+
+
+def test_studio_number_next_to_promotional_address_is_not_lost():
+    from server.media.classifier import extract_cn_code
+
+    for stem in ("MD-0234.Example.net", "MD-0234-Example.net", "Example.net@MD-0234", "MD-0234.1080p"):
+        assert parse_cn_metadata(stem + ".mp4")["cn_code"] == "MD-0234"
+        assert extract_cn_code(stem) == "MD-0234"
+    assert extract_cn_code("GUOCHAN-2048_旅行") == "GUOCHAN-2048"
+
+
+@pytest.mark.parametrize("category", ["", "cn", "cn_selfie"])
+def test_scan_does_not_fold_unrelated_files_under_the_ad_site(engine, tmp_path, category):
+    db, provider, _ = engine
+    root = tmp_path / "collection"
+    _library(db, root, category)
+    for i in range(9):
+        path = root / f"folder-{i % 5}" / f"guochan2048.com-风景记录第{i}段.mp4"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"sample" + bytes([i]) * (i + 1))
+    for suffix in ("a", "b"):
+        (root / f"guochan2048.com-MD-0234_{suffix}.mp4").write_bytes(suffix.encode())
+    for _ in range(2):
+        assert provider.scan_library("library", root)["ok"]
+        with db.catalog_db() as c:
+            groups = dict(c.execute(
+                "SELECT i.canonical_key,COUNT(*) FROM catalog_items i "
+                "JOIN catalog_sources s ON s.item_id=i.id GROUP BY i.id"
+            ))
+        assert len(groups) == 10
+        assert groups["MD-0234"] == 2
+        assert sum(groups.values()) == 11
+        assert "GUOCHAN-2048" not in groups
