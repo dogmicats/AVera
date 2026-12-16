@@ -384,16 +384,18 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _detailError = '',
       _playingKey = '',
       _playNotice = '';
-  int _offset = 0, _total = 0, _expandedItemId = 0;
+  int _offset = 0, _total = 0, _expandedItemId = 0, _playNoticeItemId = 0;
   int? _nextOffset;
   List<int> _offsetHistory = const <int>[];
   List<_WorkMem> _items = const <_WorkMem>[];
   _WorkMem? _expandedItem;
+  _MemMoment? _playNoticeMoment;
   final Set<int> _failedPosters = <int>{};
   bool _loaded = false,
       _loading = false,
       _detailLoading = false,
-      _inForeground = true;
+      _inForeground = true,
+      _playNoticeFromCompact = false;
   int _epoch = 0, _listSeq = 0, _detailSeq = 0, _playSeq = 0;
 
   String _scopeKey(AveraAppState app) =>
@@ -507,9 +509,18 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     _detailLoading = false;
     _detailError = '';
     _playingKey = '';
-    _playNotice = '';
+    _resetPlayNotice();
     _failedPosters.clear();
   }
+
+  void _resetPlayNotice() {
+    _playNotice = '';
+    _playNoticeItemId = 0;
+    _playNoticeMoment = null;
+    _playNoticeFromCompact = false;
+  }
+
+  void _clearPlayNotice() => setState(_resetPlayNotice);
 
   void _clearExpand() {
     _detailSeq++;
@@ -520,7 +531,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _detailLoading = false;
       _detailError = '';
       _playingKey = '';
-      _playNotice = '';
+      _resetPlayNotice();
     });
   }
 
@@ -541,7 +552,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _detailLoading = false;
       _detailError = '';
       _playingKey = '';
-      _playNotice = '';
+      _resetPlayNotice();
     });
     _scrollTop();
     _loadList(q, 0);
@@ -563,7 +574,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
         _detailLoading = false;
         _detailError = '';
         _playingKey = '';
-        _playNotice = '';
+        _resetPlayNotice();
       });
       _scrollTop();
       _loadList('', 0);
@@ -592,7 +603,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _detailLoading = false;
       _detailError = '';
       _playingKey = '';
-      _playNotice = '';
+      _resetPlayNotice();
     });
     _scrollTop();
     _loadList(_activeQuery, prev);
@@ -611,7 +622,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _detailLoading = false;
       _detailError = '';
       _playingKey = '';
-      _playNotice = '';
+      _resetPlayNotice();
     });
     _scrollTop();
     _loadList(_activeQuery, next);
@@ -621,6 +632,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
     final e = _epoch, scope = _scopeKey(app), seq = ++_listSeq;
+    _playSeq++;
     final safeOff = targetOffset > 0 ? targetOffset : 0;
     setState(() {
       _loading = true;
@@ -628,6 +640,8 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _items = const [];
       _loaded = false;
       _nextOffset = null;
+      _playingKey = '';
+      _resetPlayNotice();
     });
     try {
       final res =
@@ -688,7 +702,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
       _expandedItem = null;
       _detailError = '';
       _playingKey = '';
-      _playNotice = '';
+      _resetPlayNotice();
     });
     _loadItemDetail(itemId);
   }
@@ -728,37 +742,125 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     }
   }
 
-  Future<void> _playMoment(_WorkMem work, _MemMoment m) async {
+  _WorkMem? _findWorkById(int itemId) {
+    for (final w in _items) {
+      if (w.itemId == itemId) return w;
+    }
+    return null;
+  }
+
+  bool _isValidMomentForPlay(_MemMoment m) {
+    if (m.status != 'matched' || m.sourceId <= 0 || m.id < 0 || m.ms < 0) {
+      return false;
+    }
+    if (m.kind == 'pick') return m.id == 0;
+    return (m.kind == 'annotation' ||
+            m.kind == 'chapter' ||
+            m.kind == 'segment') &&
+        m.id > 0;
+  }
+
+  bool _isExplicitCompactHitMoment(_WorkMem work, _MemMoment m) {
+    if (_activeQuery.isEmpty) return false;
+    if (_isCompactMomentHit(m)) return true;
+    return _isMomentMatchKind(work.matchKind) &&
+        work.matchId > 0 &&
+        m.kind == work.matchKind &&
+        m.id == work.matchId;
+  }
+
+  bool _canCompactDirectPlay(_WorkMem work, _MemMoment m) =>
+      work.itemId > 0 &&
+      work.canonicalKey.isNotEmpty &&
+      _isExplicitCompactHitMoment(work, m) &&
+      _isValidMomentForPlay(m);
+
+  Future<void> _playMoment(
+    _WorkMem work,
+    _MemMoment m, {
+    bool fromCompact = false,
+  }) async {
     _inputFocus.unfocus();
     final app = AveraAppScope.of(context);
-    if (!app.isLoggedIn || _playingKey.isNotEmpty || m.status != 'matched') {
+    if (!app.isLoggedIn || _playingKey.isNotEmpty) {
       return;
     }
-    if (work.itemId <= 0 || m.sourceId <= 0 || m.id < 0 || m.ms < 0) return;
-    if (m.kind != 'pick' &&
-        m.kind != 'annotation' &&
-        m.kind != 'chapter' &&
-        m.kind != 'segment') {
-      return;
+    if (fromCompact) {
+      if (_expandedItemId == work.itemId || !_canCompactDirectPlay(work, m)) {
+        return;
+      }
+    } else {
+      if (_expandedItemId != work.itemId ||
+          work.itemId <= 0 ||
+          !_isValidMomentForPlay(m)) {
+        return;
+      }
     }
-    if (m.kind == 'pick' && m.id != 0) return;
-    if (m.kind != 'pick' && m.id <= 0) return;
-    final e = _epoch, scope = _scopeKey(app), seq = ++_playSeq;
+    if (_findWorkById(work.itemId) == null) return;
+    final e = _epoch,
+        scope = _scopeKey(app),
+        listSeq = _listSeq,
+        detailSeq = _detailSeq,
+        query = _activeQuery,
+        offset = _offset,
+        seq = ++_playSeq;
     final key = '${work.itemId}:${_momentKey(m)}';
+
+    bool stillCurrent() {
+      if (!_reqAlive(e, scope)) return false;
+      if (seq != _playSeq ||
+          listSeq != _listSeq ||
+          _activeQuery != query ||
+          _offset != offset ||
+          _playingKey != key) {
+        return false;
+      }
+      final liveWork = _findWorkById(work.itemId);
+      if (liveWork == null) return false;
+      if (fromCompact) {
+        if (_expandedItemId == work.itemId) return false;
+        if (liveWork.canonicalKey != work.canonicalKey ||
+            liveWork.canonicalKey.isEmpty ||
+            liveWork.matchKind != work.matchKind ||
+            liveWork.matchId != work.matchId) {
+          return false;
+        }
+        return liveWork.moments.any(
+          (cur) =>
+              _sameMomentIdentity(cur, m) &&
+              cur.sourceId == m.sourceId &&
+              cur.ms == m.ms &&
+              cur.endMs == m.endMs &&
+              cur.status == 'matched' &&
+              cur.matchedText == m.matchedText &&
+              _canCompactDirectPlay(liveWork, cur),
+        );
+      }
+      if (detailSeq != _detailSeq || _expandedItemId != work.itemId) {
+        return false;
+      }
+      final detail = _expandedItem;
+      if (detail == null || detail.itemId != work.itemId) return false;
+      return detail.moments.any(
+        (cur) =>
+            _sameMomentIdentity(cur, m) &&
+            cur.sourceId == m.sourceId &&
+            cur.ms == m.ms &&
+            cur.endMs == m.endMs &&
+            cur.status == 'matched',
+      );
+    }
+
     setState(() {
       _playingKey = key;
-      _playNotice = '';
+      _resetPlayNotice();
     });
     try {
       final res = await app.api.postJson(
         '/api/v1/memories/${work.itemId}/play',
         body: {'kind': m.kind, 'id': m.id, 'source_id': m.sourceId, 'ms': m.ms},
       );
-      if (!_reqAlive(e, scope) ||
-          seq != _playSeq ||
-          _expandedItemId != work.itemId) {
-        return;
-      }
+      if (!stillCurrent()) return;
       final sid = res['source_id'], rms = res['ms'];
       final ok =
           res['ok'] == true &&
@@ -771,12 +873,18 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
           rms.toInt() == rms &&
           rms.toInt() == m.ms;
       final ck =
-          (_expandedItem?.canonicalKey.isNotEmpty ?? false)
+          (!fromCompact &&
+                  _expandedItem != null &&
+                  _expandedItem!.itemId == work.itemId &&
+                  _expandedItem!.canonicalKey.isNotEmpty)
               ? _expandedItem!.canonicalKey
               : work.canonicalKey;
       if (mounted && ok && ck.isNotEmpty) {
         _playSeq++;
-        setState(() => _playingKey = '');
+        setState(() {
+          _playingKey = '';
+          _resetPlayNotice();
+        });
         Navigator.of(context).push(
           MaterialPageRoute(
             builder:
@@ -792,23 +900,45 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
         setState(() {
           _playingKey = '';
           _playNotice = _playReason(_asStr(res['reason']));
+          _playNoticeItemId = work.itemId;
+          _playNoticeMoment = m;
+          _playNoticeFromCompact = fromCompact;
         });
       }
     } catch (err) {
-      if (!_reqAlive(e, scope) ||
-          seq != _playSeq ||
-          _expandedItemId != work.itemId) {
-        return;
+      if (!stillCurrent()) return;
+      String msg;
+      if (err is ApiException) {
+        final c = err.statusCode;
+        if (c == 401) {
+          msg = '登录状态已失效，请重新登录后再试。';
+        } else if (c == 403) {
+          msg = '当前账号无权打开该片段。';
+        } else if (c == 409) {
+          msg = '片源版本已变动，请刷新并核对后再试。';
+        } else if (c == 408 || c == 504) {
+          msg = '请求超时，请检查网络后重试。';
+        } else if (c == 429) {
+          msg = '操作过于频繁，请稍后再试。';
+        } else if (c >= 500) {
+          msg = '服务端暂时繁忙，请稍后重试。';
+        } else {
+          msg = _playReason('');
+        }
+      } else {
+        msg = _playReason('');
       }
-      final msg =
-          err is ApiException &&
-                  (err.statusCode == 401 || err.statusCode == 403)
-              ? (err.statusCode == 401 ? '登录状态已失效，请重新登录后再试。' : '当前账号无权打开该片段。')
-              : _playReason('');
       setState(() {
         _playingKey = '';
         _playNotice = msg;
+        _playNoticeItemId = work.itemId;
+        _playNoticeMoment = m;
+        _playNoticeFromCompact = fromCompact;
       });
+    } finally {
+      if (mounted && seq == _playSeq && _playingKey == key) {
+        setState(() => _playingKey = '');
+      }
     }
   }
 
@@ -929,12 +1059,91 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     );
   }
 
-  Widget _compactMomentRow(
-    _MemMoment m,
+  Widget _playNoticeBanner(
+    _WorkMem work,
     AveraPalette pal, {
+    bool allowRetry = false,
+  }) {
+    final retryMoment =
+        allowRetry &&
+                _playNoticeFromCompact &&
+                _playNoticeMoment != null &&
+                _canCompactDirectPlay(work, _playNoticeMoment!)
+            ? _playNoticeMoment
+            : null;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: pal.cardHi,
+        borderRadius: BorderRadius.circular(AveraTokens.rImg),
+        border: Border.all(color: AveraTokens.stroke, width: 0.5),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              _playNotice,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AveraTokens.textDim,
+              ),
+            ),
+          ),
+          if (retryMoment != null) ...[
+            const SizedBox(width: 8),
+            Opacity(
+              opacity: _playingKey.isNotEmpty ? 0.55 : 1.0,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  if (_playingKey.isEmpty) {
+                    _playMoment(work, retryMoment, fromCompact: true);
+                  }
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
+                  child: Text(
+                    '重试',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: pal.ink,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(width: 8),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _clearPlayNotice,
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+              child: Text(
+                '✕',
+                style: TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _compactMomentRow(
+    _WorkMem work,
+    _MemMoment m,
+    AveraPalette pal,
+    LinearGradient ctaGrad, {
     required bool isHit,
+    required bool canDirectPlay,
     String suppressText = '',
   }) {
+    final pending = _playingKey == '${work.itemId}:${_momentKey(m)}';
     final rawText = m.matchedText.isNotEmpty ? m.matchedText : m.body;
     final showText =
         rawText.isNotEmpty &&
@@ -975,7 +1184,39 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               if (m.playlistCount > 1)
                 _chip(_playlistCountText(m.playlistCount), pal),
               if (m.quickSave) _chip('速存', pal),
-              if (m.status != 'matched') _statusPill(m.status, pal),
+              if (canDirectPlay)
+                Opacity(
+                  opacity: _playingKey.isNotEmpty ? 0.55 : 1.0,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      if (_playingKey.isEmpty) {
+                        _playMoment(work, m, fromCompact: true);
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        gradient: ctaGrad,
+                        borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                      ),
+                      child: Text(
+                        pending ? '定位中…' : '回到这一幕',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: pal.onAccent,
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else if (m.status != 'matched')
+                _statusPill(m.status, pal),
             ],
           ),
           if (m.label.isNotEmpty) ...[
@@ -1183,7 +1424,10 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                 Opacity(
                   opacity: _playingKey.isNotEmpty ? 0.55 : 1.0,
                   child: GestureDetector(
-                    onTap: () => _playMoment(work, m),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      if (_playingKey.isEmpty) _playMoment(work, m);
+                    },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
@@ -1446,40 +1690,9 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               style: TextStyle(fontSize: 12, color: AveraTokens.textFaint),
             ),
         ],
-        if (_playNotice.isNotEmpty) ...[
+        if (_playNotice.isNotEmpty && _playNoticeItemId == w.itemId) ...[
           const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            decoration: BoxDecoration(
-              color: pal.cardHi,
-              borderRadius: BorderRadius.circular(AveraTokens.rImg),
-              border: Border.all(color: AveraTokens.stroke, width: 0.5),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _playNotice,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      color: AveraTokens.textDim,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () => setState(() => _playNotice = ''),
-                  child: const Text(
-                    '✕',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: AveraTokens.textFaint,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+          _playNoticeBanner(w, pal),
         ],
         const SizedBox(height: 8),
         Row(
@@ -1529,7 +1742,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
     final meta = _summaryMeta(header);
     final compactMoments = _dedupeMoments(w.moments).take(2).toList();
     final hasAnyCompactMomentHit = compactMoments.any(
-      (m) => _isCompactMomentHit(m),
+      (m) => _isExplicitCompactHitMoment(w, m),
     );
     final showTopMatch =
         w.match.isNotEmpty &&
@@ -1687,13 +1900,22 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
             SizedBox(height: showRecentMomentsLabel ? 4 : 6),
             for (var i = 0; i < compactMoments.length; i++) ...[
               _compactMomentRow(
+                w,
                 compactMoments[i],
                 pal,
-                isHit: _isCompactMomentHit(compactMoments[i]),
+                ctaGrad,
+                isHit: _isExplicitCompactHitMoment(w, compactMoments[i]),
+                canDirectPlay: _canCompactDirectPlay(w, compactMoments[i]),
                 suppressText: suppressMomentText,
               ),
               if (i < compactMoments.length - 1) const SizedBox(height: 5),
             ],
+          ],
+          if (!expanded &&
+              _playNotice.isNotEmpty &&
+              _playNoticeItemId == w.itemId) ...[
+            const SizedBox(height: 6),
+            _playNoticeBanner(w, pal, allowRetry: true),
           ],
           const SizedBox(height: 8),
           if (meta.isNotEmpty)
@@ -1805,7 +2027,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
         children: [
           NavHeader(
             title: '我的观影记录',
-            subtitle: _loaded ? '共 $_total 部 · 搜清单、评价或批注' : '搜清单、评价或批注',
+            subtitle: _loaded ? '共 $_total 部 · 搜清单、笔记、片段或台词' : '搜清单、笔记、片段或台词',
           ),
           if (app.isLoggedIn)
             Padding(
@@ -1856,7 +2078,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
                               decoration: const InputDecoration(
                                 isDense: true,
                                 border: InputBorder.none,
-                                hintText: '片名 / 编号 / 清单 / 当年写的一句话',
+                                hintText: '片名 / 清单 / 存过的片段或台词',
                                 hintStyle: TextStyle(
                                   fontSize: 12,
                                   color: AveraTokens.textFaint,

@@ -20,6 +20,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
  * 只缓存「读接口」的响应体字符串，写操作一律不缓存。
  */
 interface CacheMeta {
+  session: string;
   at: number;
   ttl: number;
   body: string;
@@ -28,6 +29,21 @@ interface CacheMeta {
 const mem: Map<string, CacheMeta> = new Map();
 const CAP: number = 80;
 let baseDir: string = '';
+let session: string = '';
+
+/** Never put a URL, account name or bearer in a disk key. */
+export function pageSession(): string {
+  return session;
+}
+
+export function bindPageSession(next: string, discardPrevious: boolean = false): void {
+  if (discardPrevious) {
+    cacheClear();
+  } else if (next !== session) {
+    mem.clear();
+  }
+  session = next;
+}
 
 /** 在 EntryAbility.onCreate 里调一次，之后读写才可用。 */
 export function cacheInit(ctx: common.Context): void {
@@ -74,10 +90,11 @@ function loadMeta(key: string): CacheMeta | undefined {
     }
     const text: string = fs.readTextSync(p);
     const obj = JSON.parse(text) as CacheMeta;
-    if (obj === null || obj === undefined || obj.body === undefined || obj.body === null) {
+    if (obj === null || obj === undefined || obj.session !== session || obj.body === undefined || obj.body === null) {
       return undefined;
     }
     const meta: CacheMeta = {
+      session: session,
       at: Number(obj.at) || 0,
       ttl: Number(obj.ttl) || 0,
       body: String(obj.body)
@@ -114,7 +131,7 @@ export function cachePut(key: string, body: string, ttlMs: number = 600000): voi
   if (baseDir.length === 0 || body.length === 0) {
     return;
   }
-  const meta: CacheMeta = { at: Date.now(), ttl: ttlMs, body: body };
+  const meta: CacheMeta = { session: session, at: Date.now(), ttl: ttlMs, body: body };
   mem.set(key, meta);
   if (mem.size > CAP) {
     const keys: string[] = Array.from(mem.keys());
@@ -126,6 +143,9 @@ export function cachePut(key: string, body: string, ttlMs: number = 600000): voi
   const text: string = JSON.stringify(meta);
   // 落盘放到下一轮事件循环：不占当前这一帧，写失败只是没有跨进程缓存
   setTimeout(() => {
+    if (session !== meta.session || mem.get(key) !== meta) {
+      return;
+    }
     try {
       const f = fs.openSync(p, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {

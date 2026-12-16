@@ -1076,15 +1076,15 @@ struct MyMemoriesPage {
           .backgroundColor(Theme.CARD).border({ width: 0.75, color: Theme.STROKE }).onClick(() => { router.back(); })
         Column({ space: 2 }) {
           Text('我的观影记录').fontSize(Theme.T_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT)
-          Text(this.loaded ? `共 ${this.total} 部 · 搜清单、评价或批注` : '搜清单、评价或批注')
-            .fontSize(Theme.T_META).fontColor(Theme.TEXT_FAINT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.loaded ? `共 ${this.total} 部 · 可搜保存的片段、台词、清单或笔记` : '可搜保存的片段、台词、清单或笔记')
+            .fontSize(Theme.T_META).fontColor(Theme.TEXT_FAINT).maxLines(2).lineHeight(16).textOverflow({ overflow: TextOverflow.Ellipsis })
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 8, bottom: 8 })
 
       if (!this.loggedOut) {
         Row({ space: 8 }) {
           Row({ space: 4 }) {
-            TextInput({ placeholder: '片名 / 编号 / 清单 / 当年写的一句话', text: this.inputText })
+            TextInput({ placeholder: '搜保存的片段、台词、笔记或片名', text: this.inputText })
               .layoutWeight(1).height(38).fontSize(12.5).fontColor(Theme.TEXT).placeholderColor(Theme.TEXT_FAINT)
               .caretColor(Theme.ACCENT).backgroundColor(Theme.CARD).padding({ left: 10, right: 6 })
               .maxLength(140).enterKeyType(EnterKeyType.Search)
@@ -1111,11 +1111,11 @@ struct MyMemoriesPage {
       } else if (this.items.length === 0) {
         Column() {
           if (this.activeQuery.length > 0) {
-            this.StateBox(`未找到与「${this.activeQuery}」相关的记录`, '试试换一个词，或清空搜索查看全部。', false, '查看全部记录', () => { this.clearSearch(); })
+            this.StateBox(`未找到与「${this.activeQuery}」相关的记录`, '可搜保存的片段、台词、笔记、清单或片名，或清空查看全部。', false, '查看全部记录', () => { this.clearSearch(); })
           } else if (this.pageOffset > 0) {
             this.StateBox('当前页已无更多记录', '记录可能已更新，可回到第一页查看。', false, '回到第一页', () => { this.clearSearch(); })
           } else {
-            this.StateBox('还没有观影记录', '收藏、评分、加入清单、写下评价或标记片段后，都能在这里找回原片。', false, '', () => {})
+            this.StateBox('还没有观影记录', '收藏、评分、加入清单、写下评价或保存片段与台词后，都能在这里找回原片。', false, '', () => {})
           }
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       } else {

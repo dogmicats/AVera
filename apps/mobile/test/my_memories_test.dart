@@ -282,6 +282,7 @@ void main() {
         };
         var change = false;
         var calls = 0;
+        final slowPlay = Completer<void>();
         final client = MockClient((req) async {
           expect(req.url.query, isNot(contains('雪停')));
           const base = '/api/v1/memories';
@@ -347,7 +348,14 @@ void main() {
               'source_id': 52,
               'ms': 31000,
             });
-            content = {'ok': false};
+            if (calls == 1) {
+              await slowPlay.future;
+              content = {'ok': true, 'source_id': 52, 'ms': 31000};
+            } else if (calls == 2) {
+              return http.Response('{}', 502);
+            } else {
+              content = {'ok': false};
+            }
           } else {
             fail('Unexpected request');
           }
@@ -414,6 +422,31 @@ void main() {
         expect(find.text('已入 3 个片单'), findsOneWidget);
         expect(find.text('版本 1'), findsNothing);
         expect(calls, 0);
+        // Only an explicit match gets a direct action. Do not open the parent card.
+        expect(find.text('回到这一幕'), findsOneWidget);
+        await tester.ensureVisible(find.text('回到这一幕'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('回到这一幕'));
+        await tester.pump();
+        expect(calls, 1);
+        expect(find.text('定位中…'), findsOneWidget);
+        expect(find.text('完整记录'), findsOneWidget);
+        await tester.tap(find.text('定位中…'));
+        await tester.pump();
+        expect(calls, 1);
+        await tester.tap(find.text('完整记录'));
+        await tester.pump();
+        slowPlay.complete();
+        await tester.pumpAndSettle();
+        expect(find.byType(DetailPage), findsNothing);
+        expect(find.text('本次命中（1）'), findsOneWidget);
+        await press(find.text('收起记录'));
+        await press(find.text('回到这一幕'));
+        expect(calls, 2);
+        expect(find.text('重试'), findsOneWidget);
+        await press(find.text('重试'));
+        expect(calls, 3);
+        expect(find.byType(DetailPage), findsNothing);
         await press(find.text('完整记录'));
         expect(find.text('本次命中（1）'), findsOneWidget);
         expect(find.text('已入 3 个片单'), findsOneWidget);
@@ -423,7 +456,7 @@ void main() {
           lessThan(tester.getTopLeft(find.text('00:12 - 00:27')).dy),
         );
         await press(find.text('回到这一幕'));
-        expect(calls, 1);
+        expect(calls, 4);
         expect(find.byType(DetailPage), findsNothing);
         await press(find.text('收起记录'));
         change = true;
@@ -436,7 +469,7 @@ void main() {
         expect(find.text('4 处片段'), findsNothing);
         expect(find.text('已收藏'), findsNothing);
         expect(find.text('改后的清单'), findsOneWidget);
-        expect(calls, 1);
+        expect(calls, 4);
         await tester.pumpWidget(const SizedBox.shrink());
         ExperienceFocusCoordinator.instance.syncSession(
           api: api,

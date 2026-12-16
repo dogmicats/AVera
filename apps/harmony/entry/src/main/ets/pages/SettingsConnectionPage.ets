@@ -9,6 +9,7 @@ import {
   DiscoveredServer, discoverLanServers, probeHttpDiscover
 } from '../common/LanDiscovery';
 import { Haptics } from '../common/Haptics';
+import { NavBarWatch } from '../common/NavBarWatch';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import {
   Store, normalizeBase, MODE_AUTO, MODE_LAN, MODE_WAN
@@ -65,6 +66,9 @@ struct SettingsConnectionPage {
   @State qrCode: string = '';
   @State qrStatus: string = '';
   private qrPollTimer: number = -1;
+  private enteringHome: boolean = false;
+  private disposed: boolean = false;
+  private resetting: boolean = false;
 
   // Step 3：已登录的网络设置
   @State draftMode: string = Store.I.mode;
@@ -90,6 +94,7 @@ struct SettingsConnectionPage {
   private navStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.refreshCrash();
     const params = router.getParams() as ConnectionPageParams | undefined;
     const reqStep: string = params?.step ?? '';
@@ -120,6 +125,7 @@ struct SettingsConnectionPage {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     this.stopQrPoll();
   }
 
@@ -311,32 +317,55 @@ struct SettingsConnectionPage {
     return this.pickedUser;
   }
 
+  private clearStackAndResetNavBar(): void {
+    router.clear();
+    NavBarWatch.reset();
+  }
+
+  private async enterHomeFresh(): Promise<void> {
+    this.stopQrPoll();
+    this.clearStackAndResetNavBar();
+    await router.replaceUrl({ url: 'pages/Index' });
+  }
+
   private async persistAndEnterHome(token: string): Promise<void> {
-    const isHttpsPublic: boolean = this.activeUrl.startsWith('https://')
-      && this.activeUrl.indexOf('127.0.0.1') < 0
-      && this.activeUrl.indexOf('192.168.') < 0
-      && this.activeUrl.indexOf('10.') < 0;
-    if (isHttpsPublic) {
-      Store.I.wanAmane = this.activeUrl;
-      Store.I.wanUser = '';
-      if (Store.I.lanAmane.length === 0) {
-        Store.I.mode = MODE_WAN;
+    if (this.enteringHome || this.disposed || this.resetting) {
+      return;
+    }
+    this.enteringHome = true;
+    let entered: boolean = false;
+    try {
+      const isHttpsPublic: boolean = this.activeUrl.startsWith('https://')
+        && this.activeUrl.indexOf('127.0.0.1') < 0
+        && this.activeUrl.indexOf('192.168.') < 0
+        && this.activeUrl.indexOf('10.') < 0;
+      if (isHttpsPublic) {
+        Store.I.wanAmane = this.activeUrl;
+        Store.I.wanUser = '';
+        if (Store.I.lanAmane.length === 0) {
+          Store.I.mode = MODE_WAN;
+        }
+      } else {
+        Store.I.lanAmane = this.activeUrl;
+        Store.I.lanUser = this.activeUrl;
+        // 绝不覆盖用户已配置的外网地址；若外网为空且服务端共享了公网地址才不强制写入，保持纯净
       }
-    } else {
-      Store.I.lanAmane = this.activeUrl;
-      Store.I.lanUser = this.activeUrl;
-      // 绝不覆盖用户已配置的外网地址；若外网为空且服务端共享了公网地址才不强制写入，保持纯净
+      if (this.activeServerId.length > 0) {
+        Store.I.serverId = this.activeServerId;
+      }
+      Store.I.replaceAccountSession(token.trim());
+      await Store.I.saveAsync();
+      await this.enterHomeFresh();
+      entered = true;
+    } finally {
+      if (!entered) {
+        this.enteringHome = false;
+      }
     }
-    if (this.activeServerId.length > 0) {
-      Store.I.serverId = this.activeServerId;
-    }
-    Store.I.token = token.trim();
-    await Store.I.saveAsync();
-    router.replaceUrl({ url: 'pages/Index' });
   }
 
   private async submitLogin(): Promise<void> {
-    if (this.loginBusy) {
+    if (this.loginBusy || this.enteringHome) {
       return;
     }
     const uname: string = this.manualLogin ? this.loginUser.trim() : this.pickedUser.trim();
@@ -353,6 +382,7 @@ struct SettingsConnectionPage {
     try {
       const res: LoginResult = await ApiClient.login(this.activeUrl, uname, this.loginPass, 'AVera HarmonyOS');
       if (res.ok && res.bearer_token.length > 0) {
+        this.stopQrPoll();
         Haptics.tap();
         if (res.session_notice !== undefined && res.session_notice.length > 0) {
           this.toast(res.session_notice);
@@ -378,7 +408,7 @@ struct SettingsConnectionPage {
   }
 
   private async submitSetupAdmin(): Promise<void> {
-    if (this.loginBusy) {
+    if (this.loginBusy || this.enteringHome) {
       return;
     }
     const uname: string = this.loginUser.trim() || 'admin';
@@ -396,6 +426,7 @@ struct SettingsConnectionPage {
       await ApiClient.setupAdmin(this.activeUrl, uname, this.loginPass);
       const res: LoginResult = await ApiClient.login(this.activeUrl, uname, this.loginPass, 'AVera HarmonyOS');
       if (res.ok && res.bearer_token.length > 0) {
+        this.stopQrPoll();
         Haptics.tap();
         this.toast('管理员创建成功，欢迎使用 AVera');
         this.loginPass = '';
@@ -445,6 +476,9 @@ struct SettingsConnectionPage {
   private async pollQrOnce(code: string): Promise<void> {
     try {
       const res: QrPollResult = await ApiClient.pollQrSession(this.activeUrl, code);
+      if (this.qrPollTimer < 0 || this.qrCode !== code || this.resetting || this.enteringHome) {
+        return;
+      }
       if (res.state === 'approved' && res.bearer_token !== undefined && res.bearer_token.length > 0) {
         this.stopQrPoll();
         Haptics.tap();
@@ -480,6 +514,9 @@ struct SettingsConnectionPage {
   }
 
   private async saveNetworkSettings(): Promise<void> {
+    if (this.enteringHome) {
+      return;
+    }
     const lan: string = normalizeBase(this.draftLan, 'http');
     const wan: string = normalizeBase(this.draftWan, 'https');
     const legUser: string = normalizeBase(this.draftLegacyUser, 'http');
@@ -488,18 +525,33 @@ struct SettingsConnectionPage {
       this.netTipOk = false;
       return;
     }
-    Store.I.lanAmane = lan;
-    Store.I.lanUser = legUser.length > 0 ? legUser : lan;
-    Store.I.wanAmane = wan;
-    Store.I.wanUser = '';
-    Store.I.mode = this.draftMode;
-    if (this.draftToken.trim().length > 0) {
-      Store.I.token = this.draftToken.trim();
+    this.enteringHome = true;
+    let entered: boolean = false;
+    try {
+      const nextToken = this.draftToken.trim() || Store.I.token;
+      const endpointChanged = Store.I.lanAmane !== lan || Store.I.wanAmane !== wan
+        || Store.I.lanUser !== (legUser.length > 0 ? legUser : lan);
+      Store.I.lanAmane = lan;
+      Store.I.lanUser = legUser.length > 0 ? legUser : lan;
+      Store.I.wanAmane = wan;
+      Store.I.wanUser = '';
+      Store.I.mode = this.draftMode;
+      if (nextToken !== Store.I.token || endpointChanged) {
+        Store.I.replaceAccountSession(nextToken);
+      }
+      await Store.I.saveAsync();
+      Haptics.tap();
+      this.toast('网络设置已保存，正在重连');
+      await this.enterHomeFresh();
+      entered = true;
+    } catch (_err) {
+      this.netTip = '保存网络设置失败，请重试';
+      this.netTipOk = false;
+    } finally {
+      if (!entered) {
+        this.enteringHome = false;
+      }
     }
-    await Store.I.saveAsync();
-    Haptics.tap();
-    this.toast('网络设置已保存，正在重连');
-    router.replaceUrl({ url: 'pages/Index' });
   }
 
   private async doApprovePeerQr(): Promise<void> {
@@ -541,18 +593,42 @@ struct SettingsConnectionPage {
   }
 
   private async resetAllConnection(): Promise<void> {
-    await ApiClient.logout();
-    Store.I.lanAmane = '';
-    Store.I.lanUser = '';
-    Store.I.wanAmane = '';
-    Store.I.wanUser = '';
-    Store.I.serverId = '';
-    await Store.I.clearAuthForSwitch();
-    this.draftLan = '';
-    this.draftWan = '';
-    this.draftToken = '';
-    this.manualAddr = '';
-    this.enterPickServer();
+    if (this.resetting || this.enteringHome || this.loginBusy) {
+      return;
+    }
+    this.resetting = true;
+    this.stopQrPoll();
+    try {
+      try {
+        await ApiClient.logout();
+      } catch (_ignored) {
+        // 远端注销失败不阻断本机连接重置
+      }
+      Store.I.lanAmane = '';
+      Store.I.lanUser = '';
+      Store.I.wanAmane = '';
+      Store.I.wanUser = '';
+      Store.I.serverId = '';
+      await Store.I.clearAuthForSwitch();
+      this.clearStackAndResetNavBar();
+      this.draftLan = '';
+      this.draftWan = '';
+      this.draftLegacyUser = '';
+      this.draftToken = '';
+      this.manualAddr = '';
+      this.activeUrl = '';
+      this.activeServerId = '';
+      this.activeWanHint = '';
+      this.publicUsers = [];
+      this.pickedUser = '';
+      this.loginUser = '';
+      this.loginPass = '';
+      this.enterPickServer();
+    } catch (_err) {
+      this.toast('重置连接失败，请重试');
+    } finally {
+      this.resetting = false;
+    }
   }
 
   private barH(): number {

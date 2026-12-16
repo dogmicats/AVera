@@ -1,4 +1,6 @@
 import { preferences } from '@kit.ArkData';
+import { util } from '@kit.ArkTS';
+import { bindPageSession } from './PageCache';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { httpDelete, httpGet, httpPut, probe } from './Http';
@@ -27,6 +29,7 @@ export interface StoreUserMe {
 }
 
 const KEY_SERVER_ID: string = 'avera_server_id';
+const KEY_PAGE_SESSION: string = 'avera_page_session';
 
 const PREF_NAME: string = 'amane_pref';
 const KEY_LAN_AMANE: string = 'amane_base';
@@ -173,6 +176,7 @@ export class Store {
     this.cacheDir = context.cacheDir;
     try {
       this.store = preferences.getPreferencesSync(context, { name: PREF_NAME });
+      bindPageSession(this.prefString(KEY_PAGE_SESSION, ''));
       const legacy: string = this.store.getSync(KEY_LEGACY, DEFAULT_AMANE) as string;
       this.lanAmane = trimBase(this.store.getSync(KEY_LAN_AMANE, legacy) as string);
       this.lanUser = trimBase(this.store.getSync(KEY_LAN_USER, DEFAULT_USER) as string);
@@ -383,6 +387,8 @@ export class Store {
       this.sessionEpoch++;
       this.detailCache.clear();
       this.signedPlayUrls.clear();
+      this.rotatePageSession();
+      this.favIds.clear();
       ExperienceFocus.resetSession();
     }
     const isAdm: boolean = this.isAdmin();
@@ -397,10 +403,20 @@ export class Store {
     AppStorage.setOrCreate('averaCanEditMeta', this.canEditMeta());
   }
 
-  async clearAuthForSwitch(): Promise<void> {
+  private rotatePageSession(): void {
+    const scope: string = util.generateRandomUUID();
+    bindPageSession(scope, true);
+    this.prefSetString(KEY_PAGE_SESSION, scope);
+    AppStorage.setOrCreate<string>('amaneSearchRecJson', '');
+  }
+
+  /** 登录成功、明确退出或更换服务时丢弃上一个账号的页面快照。 */
+  replaceAccountSession(nextToken: string): void {
+    this.rotatePageSession();
     this.accountEpoch++;
     this.sessionEpoch++;
-    this.token = '';
+    this.token = nextToken;
+    this.imageToken = '';
     this.ready = false;
     this.me = undefined;
     this.libraries = [];
@@ -409,6 +425,10 @@ export class Store {
     this.signedPlayUrls.clear();
     ExperienceFocus.resetSession();
     this.applyMe(undefined);
+  }
+
+  async clearAuthForSwitch(): Promise<void> {
+    this.replaceAccountSession('');
     await this.saveAsync();
   }
 

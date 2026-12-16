@@ -13,6 +13,7 @@ import 'collections_tier_stats_pages.dart';
 import 'connection_page.dart';
 import 'detail_page.dart';
 import 'my_memories_page.dart';
+import 'my_ratings_page.dart';
 import 'tools_settings_pages.dart';
 
 /// Top-Level Tab #6: Profile, Assets & Autonomous Caretaker Digest (1:1 from amane-hap ProfileTab.ets).
@@ -370,8 +371,18 @@ class _ProfilePageState extends State<ProfilePage> {
                 _row(
                   Icons.bookmark_border_rounded,
                   '我的观影记录',
-                  '搜清单、评价或批注',
+                  '搜个人片段、台词、评价或批注',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MyMemoriesPage())),
+                ),
+                _row(
+                  Icons.star_outline_rounded,
+                  '我的评分',
+                  '查看全部已评分影片与星级',
+                  () => Navigator.of(context)
+                      .push(MaterialPageRoute(builder: (_) => const MyRatingsPage()))
+                      .then((_) {
+                    if (mounted) _load();
+                  }),
                 ),
                 _row(
                   Icons.auto_awesome_mosaic_outlined,

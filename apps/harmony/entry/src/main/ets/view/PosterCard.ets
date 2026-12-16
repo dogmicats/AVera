@@ -39,6 +39,8 @@ export struct PosterCard {
   showTitle: boolean = true;
   /** 第三行显示发行日期（媒体库网格用，信息密度和原来一致）。 */
   showDate: boolean = false;
+  /** 仅「我的评分」页开启：本人评分徽标补充个人星级（如「4星 常看」）。 */
+  showMyStars: boolean = false;
   onTap: () => void = () => {};
   /** 入场动画是否已经播过（见文件头的「首屏错落入场」）。 */
   @State private shown: boolean = false;
@@ -196,7 +198,9 @@ export struct PosterCard {
             }
             // 我的评价：刮削评分下面那一行，字用星级配色，一眼能分出「谁给的」
             if (this.myRating() > 0) {
-              Text(rateLabel(this.myRating()))
+              Text(this.showMyStars ? `${this.myRating()}星 ${rateLabel(this.myRating())}` : rateLabel(this.myRating()))
+                .maxLines(this.showMyStars ? 1 : undefined)
+                .textOverflow(this.showMyStars ? { overflow: TextOverflow.Ellipsis } : undefined)
                 .fontSize(9)
                 .fontColor(rateColor(this.myRating()))
                 .fontWeight(FontWeight.Medium)

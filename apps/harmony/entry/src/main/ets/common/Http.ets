@@ -1,6 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { cacheClear, cachePut, cacheRead, cacheReadStale } from './PageCache';
+import { cacheClear, cachePut, cacheRead, cacheReadStale, pageSession } from './PageCache';
 
 /** 一次 HTTP 调用的结果。服务端约定是 JSON，失败时抛 HttpError。 */
 export class HttpError extends Error {
@@ -55,7 +55,20 @@ async function call(url: string, method: http.RequestMethod, token: string, body
 }
 
 export async function httpGet(url: string, token: string, timeoutMs: number = 25000): Promise<string> {
-  return call(url, http.RequestMethod.GET, token, '', timeoutMs);
+  const started: string = pageSession();
+  let value: string;
+  try {
+    value = await call(url, http.RequestMethod.GET, token, '', timeoutMs);
+  } catch (e) {
+    if (started === pageSession() && e instanceof HttpError) {
+      throw e;
+    }
+    throw new HttpError(-2, '账号已切换，请重新打开查看');
+  }
+  if (started !== pageSession()) {
+    throw new HttpError(-2, '账号已切换，请重新打开查看');
+  }
+  return value;
 }
 
 /**

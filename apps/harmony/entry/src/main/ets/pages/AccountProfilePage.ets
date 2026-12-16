@@ -1,6 +1,7 @@
 import { promptAction, router } from '@kit.ArkUI';
 import { ApiClient, SessionItem, UserMeInfo } from '../common/ApiClient';
 import { Haptics } from '../common/Haptics';
+import { NavBarWatch } from '../common/NavBarWatch';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
@@ -150,10 +151,25 @@ struct AccountProfilePage {
     }
     this.switching = true;
     Haptics.tap();
-    await ApiClient.logout();
-    await Store.I.clearAuthForSwitch();
-    this.switching = false;
-    router.replaceUrl({ url: 'pages/SettingsConnectionPage' });
+    let switched: boolean = false;
+    try {
+      try {
+        await ApiClient.logout();
+      } catch (_ignored) {
+        // 远端注销失败不阻断本机退出切换
+      }
+      await Store.I.clearAuthForSwitch();
+      router.clear();
+      NavBarWatch.reset();
+      await router.replaceUrl({ url: 'pages/SettingsConnectionPage' });
+      switched = true;
+    } catch (_err) {
+      this.toast('退出登录失败，请重试');
+    } finally {
+      if (!switched) {
+        this.switching = false;
+      }
+    }
   }
 
   private initialChar(): string {

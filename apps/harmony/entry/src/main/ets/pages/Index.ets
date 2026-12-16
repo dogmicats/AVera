@@ -302,6 +302,8 @@ struct Index {
       // 会话被管理员踢下线或凭据失效（401）：清理失效 Token 并直接进入选人重登，绝不卡死在报错页
       if (Number(err.code) === 401 || (`${err.message}`).indexOf('401') >= 0) {
         await Store.I.clearAuthForSwitch();
+        NavBarWatch.reset();
+        router.clear();
         router.replaceUrl({ url: 'pages/SettingsConnectionPage' });
         return;
       }

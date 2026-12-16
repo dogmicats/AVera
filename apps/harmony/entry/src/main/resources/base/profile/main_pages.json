@@ -11,6 +11,7 @@
     "pages/ReasonsPage",
     "pages/MyContentPage",
     "pages/MyMemoriesPage",
+    "pages/UserRatingsPage",
     "pages/MyLikedShortsPage",
     "pages/YearReportPage",
     "pages/TierPage",

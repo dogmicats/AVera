@@ -889,3 +889,23 @@ Neon 本机单账号独立意见 shelf-ux01、shelf-entry，实作 shelf-web、s
 使用已登录高额度 Neon 一个账号，额外付费关闭。revisit-web、revisit-flutter、revisit-harmony 负责界面，recall-lan-ux 反馈两个反例，revisit-harmony-stale 和 revisit-flutter-stale 分别回交修订。主线保留证据直达和原排序，去掉误挡局域网的浏览器判断及同时间猜测。部分删除、全删、跨端改分改归属均复核。部署后纯净及本机版本前端产物分开比对，最终源码补充限手机端与测试。E01–E03 仅共享浏览器退出与切号有直接实测，设备锁屏、系统任务预览、耳机事件未验。
 
 后续同步　`apps/desktop` 当前 Tauri 外壳、已校验网页快照及上版经核对的本机播放库，打包完成后在隔离的本机服务验证。只使用独立样例和本机临时副本，不改播放器参数、不切换 NAS、不部署到个人真机。
+
+### 05R4-K 客户端补齐 · 2026-12-16 08:13 登记
+
+开发整合，单一高额度 Neon 负责移动端页面，Codex 复验与接入。「我的」从评分直达记录，保留现有筛选、浏览和个人数据。负责 `apps/mobile/lib/pages/{profile_page,library_page,my_memories_page,my_ratings_page}.dart`、`apps/mobile/test/{profile_ratings,my_memories}_test.dart`、`apps/harmony/entry/src/main/ets/pages/{MyContentPage,MyMemoriesPage,UserRatingsPage}.ets` 和对应的 `main_pages.json` 页面注册。仅隔离自建样例与临时模拟器，Android 实测视频画面报错先排查，不改冻结播放参数。已在开发交接持有整合、8780 及模拟器资源。
+
+客户端补齐 · 追加注册　对照网页「我的评分」实测后，手机海报角标仅有“常看”等描述，评分页看不见具体星数。仅本批新增页面开启个人星级，调整 `apps/mobile/lib/widgets/poster_card.dart` 与 `apps/harmony/entry/src/main/ets/view/PosterCard.ets` 的可选显示，默认行为保持不变。
+
+05R4-P 接单登记　2026-12-16 08:53。新增四项。K-客户端仍按前序独立收口。下一批优先处理昨晚国产片的域名误认、资料空白和网盘无图，核对纯文字小说导出与人设衣橱取错人的原因，插件按用途管理并兼顾自定义扩展。主线先只读核对 NAS 数据与旧 self 源码。整合沿用当前验收与构建资源，前端由当前高额度 Neon 在脱敏隔离副本顺次处理，Codex 负责服务端、联调、保留用户数据和回退。初登 server/media/cn_parser.py、server/domains/creator*.py、server/providers/local_dir.py、server/ai/{subtitles,vision}.py、server/plugins/manager.py、相关测试、网页创作者、插件和故事组件。具体路径按实查补充。保持已有影片、历史定位、手选资料与演员图库、用户授权及安装映射。
+
+K 客户端 · E01 追加　鸿蒙隔离机从设置切号成功后，系统返回能退到旧账号的会话列表与前一页的观看计数，底栏继承了旧滚动状态。登记 SettingsConnectionPage.ets、AccountProfilePage.ets、Index.ets 以及必要的 Store.ets、PageCache.ets、ApiClient.ets 旧响应阻断。高额度 Neon 负责页面导航回收，主线负责接入、缓存和隔离复验。仅修正换号或会话确已失效时的残留，正常查看和返回不改变。
+
+E01 补充范围为 common/Http.ets 的换号后迟到读请求、common/PageCache.ets 的延迟写、common/Store.ets 的账号边界。保留个人离线文件、收藏及其他系统设置，不碰播放器。
+
+P 服务端登记　插件用途分类 server/plugins/{manager,purposes}.py、server/api/v1/m3_router.py、tests/test_plugin_purposes.py，网页 api/averaV1.ts 和 components/admin/{PluginsMcpBackupPanels,PluginFilters}.tsx。小说导出 server/compat/m35_compat.py、server/media/story_art.py、server/ai/subtitles.py、tests/test_illustrated_export.py 和网页 pages/StoryModePage.tsx 及客户端服务薄适配。衣橱分类保持原有交互，server/ai/vision.py、tests/test_wardrobe_target.py。先隔离开发，K 客户端收口后合入。国产片与网盘保护单独登记 Q。
+
+### 05R4-K-客户端 · 2026-12-16 09:22:02 · 从评分找回一幕，换号后隔离旧记录
+
+Windows 桌面、Android 和鸿蒙独立客户端包及离线验收材料留存。安卓、桌面核实样片播放，鸿蒙模拟器核到定位与换号，ARM 真机播放待验。最近任务实验出现瞬时露帧，未启用。
+
+高额度 Neon 负责两端个人评分与鸿蒙换号页面候选，主线复核接口条件、星级、旧账号栈、缓存及读请求，再在独立样库复验。保留旧端既有评分用语，未擅改首页、任务预览或播放行为。

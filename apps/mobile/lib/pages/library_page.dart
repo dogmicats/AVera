@@ -276,7 +276,7 @@ class _LibraryPageState extends State<LibraryPage> {
         if (_fSub.isNotEmpty) 'sub': _fSub,
         if (_fMosaic.isNotEmpty) 'mosaic': _fMosaic,
         if (_fMulti.isNotEmpty) 'multi': _fMulti,
-        if (_fMyRating.isNotEmpty) 'my_rating': _fMyRating,
+        if (_fMyRating.isNotEmpty) 'myrating': _fMyRating,
         if (_fScore.isNotEmpty) 'score': _fScore,
         if (_fYear.isNotEmpty) 'year': _fYear,
         if (_fMood.isNotEmpty) 'mood': _fMood,

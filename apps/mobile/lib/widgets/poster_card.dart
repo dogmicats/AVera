@@ -24,12 +24,14 @@ class PosterCard extends StatefulWidget {
     required this.item,
     this.fixedWidth,
     this.showDate = false,
+    this.showMyStars = false,
     this.onTap,
   });
 
   final MediaItem item;
   final double? fixedWidth;
   final bool showDate;
+  final bool showMyStars;
   final VoidCallback? onTap;
 
   @override
@@ -38,6 +40,62 @@ class PosterCard extends StatefulWidget {
 
 class _PosterCardState extends State<PosterCard> {
   bool _pressed = false;
+
+  Widget _maybeScaleDown({required bool enabled, required Widget child}) {
+    if (!enabled) return child;
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerRight,
+      child: child,
+    );
+  }
+
+  Widget _buildMyRatingBadge(int rating) {
+    final label = rateLabel(rating);
+    final style = TextStyle(
+      fontSize: 8.5,
+      fontWeight: FontWeight.w600,
+      color: rateColor(rating),
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: const Color(0xBF0B0B0F),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0x26FFFFFF), width: 0.5),
+      ),
+      child: !widget.showMyStars
+          ? Text(label, style: style)
+          : LayoutBuilder(
+              builder: (context, bounds) {
+                final stars = '$rating星';
+                final full = '$stars $label'.trim();
+                final fit = TextPainter(
+                  text: TextSpan(
+                    text: full,
+                    style: DefaultTextStyle.of(context).style.merge(style),
+                  ),
+                  textDirection: Directionality.of(context),
+                  textScaler: MediaQuery.textScalerOf(context),
+                  maxLines: 1,
+                )..layout(maxWidth: bounds.maxWidth);
+                final compact = fit.didExceedMaxLines;
+                fit.dispose();
+                return FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    compact ? stars : full,
+                    semanticsLabel: full,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: style,
+                  ),
+                );
+              },
+            ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -94,67 +152,56 @@ class _PosterCardState extends State<PosterCard> {
           if (sc.isNotEmpty || item.marks.isNotEmpty || item.myRating > 0)
             Positioned(
               top: 6,
+              left: widget.showMyStars ? 6.0 : null,
               right: 6,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (item.marks.isNotEmpty)
-                        MarkBadges(
-                          marks: item.marks,
-                          max: 2,
-                          badgeSize: 8,
-                          onDark: true,
-                        ),
-                      if (sc.isNotEmpty) ...[
-                        if (item.marks.isNotEmpty) const SizedBox(width: 3),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xBF0B0B0F),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: const Color(0x26FFFFFF), width: 0.5),
+                  _maybeScaleDown(
+                    enabled: widget.showMyStars,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (item.marks.isNotEmpty)
+                          MarkBadges(
+                            marks: item.marks,
+                            max: 2,
+                            badgeSize: 8,
+                            onDark: true,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.star_rounded, size: 10, color: AveraTokens.gold),
-                              const SizedBox(width: 2),
-                              Text(
-                                sc,
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w500,
-                                  color: AveraTokens.gold,
-                                  fontFeatures: [FontFeature.tabularFigures()],
+                        if (sc.isNotEmpty) ...[
+                          if (item.marks.isNotEmpty) const SizedBox(width: 3),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: const Color(0xBF0B0B0F),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: const Color(0x26FFFFFF), width: 0.5),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.star_rounded, size: 10, color: AveraTokens.gold),
+                                const SizedBox(width: 2),
+                                Text(
+                                  sc,
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w500,
+                                    color: AveraTokens.gold,
+                                    fontFeatures: [FontFeature.tabularFigures()],
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                   if (item.myRating > 0) ...[
                     const SizedBox(height: 3),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: const Color(0xBF0B0B0F),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: const Color(0x26FFFFFF), width: 0.5),
-                      ),
-                      child: Text(
-                        rateLabel(item.myRating),
-                        style: TextStyle(
-                          fontSize: 8.5,
-                          fontWeight: FontWeight.w600,
-                          color: rateColor(item.myRating),
-                        ),
-                      ),
-                    ),
+                    _buildMyRatingBadge(item.myRating),
                   ],
                 ],
               ),

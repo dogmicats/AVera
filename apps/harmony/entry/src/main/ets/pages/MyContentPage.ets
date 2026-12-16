@@ -248,8 +248,12 @@ struct MyContentPage {
                   router.pushUrl({ url: 'pages/MyLikedShortsPage' });
                 })
                 SettingsRowDivider()
-                this.MenuRow($r('sys.symbol.bookmark'), '我的观影记录', '搜清单、评价或批注', '', () => {
+                this.MenuRow($r('sys.symbol.bookmark'), '我的观影记录', '搜个人保存的片段、台词与清单', '', () => {
                   router.pushUrl({ url: 'pages/MyMemoriesPage' });
+                })
+                SettingsRowDivider()
+                this.MenuRow($r('sys.symbol.star_fill'), '我的评分', '已打分影片，按最近或高分排序', '', () => {
+                  router.pushUrl({ url: 'pages/UserRatingsPage' });
                 })
               }
               .width('100%')
