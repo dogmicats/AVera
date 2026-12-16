@@ -957,7 +957,19 @@ struct SubscriptionPoolPage {
         })
         PageTitle({ text: this.showDownloads ? '下载中心' : '分来源订阅池', fs: 18 })
         Blank()
-        if (!this.showDownloads) {
+        if (this.showDownloads && Store.I.isAdmin()) {
+          GlassCapsule({
+            label: '本地保存',
+            mat: true,
+            onTap: () => {
+              if (Store.I.isAdmin()) {
+                router.pushUrl({ url: 'pages/LocalCopiesPage' }).catch(() => {
+                  this.toast('无法打开本地保存，请稍后从「我的」重试');
+                });
+              }
+            }
+          })
+        } else if (!this.showDownloads) {
           GlassCapsule({
           label: this.viewMode === 'swipe' ? '卡片墙' : '极速滑卡',
           active: this.viewMode === 'swipe',

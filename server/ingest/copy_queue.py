@@ -37,7 +37,7 @@ def _rows(service, *, q="", actor_id=0, requested=None):
     return by_item
 
 
-def _proposed(service, rows, libraries, targets, target_key):
+def _proposed(service, rows, libraries, targets, target_key, owner):
     preferred = targets.get(target_key) if target_key else None
     if target_key and not preferred:
         raise CopyIssue("target")
@@ -47,7 +47,7 @@ def _proposed(service, rows, libraries, targets, target_key):
         entries = []
         has_local = False
         for src in sources:
-            entry = service._entry(src, libraries, targets, True)[0]
+            entry = service._entry(src, libraries, targets, True, owner)[0]
             if entry["kind"] == "local" and entry["available"]:
                 has_local = True
             allowed = [k for k in entry["target_keys"] if (not target_key or target_key == k)
@@ -85,7 +85,7 @@ def preview(service, owner, *, q="", actor_id=0, target_key="", offset=0):
     targets = service._targets(libraries)
     dests = [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()]
     rows = _rows(service, actor_id=actor_id, q=q) if targets and (actor or q) else {}
-    works = list(_proposed(service, rows, libraries, targets, target_key))
+    works = list(_proposed(service, rows, libraries, targets, target_key, owner))
     selected = works[offset:offset+MAX_PLANNED]
     return {"can_manage": True, "actor": dict(actor) if actor else None, "actors": actors, "targets": dests, "items": selected,
             "total": len(works), "matched": len(rows), "has_more": offset+len(selected) < len(works),
@@ -109,13 +109,14 @@ def submit_batch(service, owner, selections):
         raise CopyIssue("target")
     rows = _rows(service, requested={s.item_id for s in selections})
     sources = {s["id"]: s for items in rows.values() for s in items}
-    choices = {s["source_id"]: s for item in _proposed(service, rows, libraries, targets, key)
+    choices = {s["source_id"]: s for item in _proposed(service, rows, libraries, targets, key, owner)
                for s in item["sources"]}
     size = 0
     skipped, invalid, jobs = 0, [], []
     dest = service._root(target)
     with service.db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        held = service._held_sources(conn, (s.source_id for s in selections))
         for item in selections:
             entry = choices.get(item.source_id)
             src = sources.get(item.source_id)
@@ -125,7 +126,7 @@ def submit_batch(service, owner, selections):
             identity = files.stamp(item.item_id, item.source_id, _target_stamp(target))
             job = dict(job_id=uuid.uuid4().hex, user_id=owner, item_id=item.item_id,
                        source_id=item.source_id, target_key=key, choice=item.choice)
-            result = service._enqueue(conn, job, src, target, identity, batch=True)
+            result = service._enqueue(conn, job, src, target, identity, batch=True, held=held)
             if result["job_id"] != job["job_id"]:
                 skipped += 1
                 continue

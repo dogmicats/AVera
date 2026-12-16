@@ -9,11 +9,14 @@ import { GlassCapsule } from '@/components/ui/GlassKit';
 import { HostedPage } from './HostedPage';
 
 type Body = Record<string, unknown>;
-type Mode = 'shadow' | 'live';
+type Mode = 'shadow' | 'live' | 'selection';
 export type ReviewRegistration = {
   pluginId: string;
   version: string;
   label: string;
+  /** A closed list of personal decisions, isolated from delivery and subscription actions. */
+  selectionOnly?: true;
+  expectedSize?: number;
   page: React.ComponentType<{
     run: (action: string, payload: Body) => Promise<Body>;
     onClose: () => void;
@@ -30,8 +33,12 @@ const operations = ['overview', 'browse', 'check', 'decide', 'manage'];
 const writable = new Set(['decide', 'manage']);
 
 function matches(result: Body, item: ReviewRegistration, userId: number): result is Body & { mode: Mode } {
-  return result.ready === true && result.owner === userId && result.version === item.version &&
-    (result.mode === 'shadow' || result.mode === 'live');
+  if (result.ready !== true || result.owner !== userId || result.version !== item.version) return false;
+  if (item.selectionOnly) {
+    return result.mode === 'selection' && result.dispatch === false &&
+      (item.expectedSize === undefined || item.expectedSize === result.total);
+  }
+  return result.mode === 'shadow' || result.mode === 'live';
 }
 
 function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
@@ -92,12 +99,15 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
 
   const run = useCallback(async (action: string, payload: Body) => {
     if (writable.has(action)) {
-      if (mode !== 'live') throw new Error('当前只能查看，原任务仍负责处理');
-      dirty.current = true;
+      if (item.selectionOnly ? mode !== 'selection' : mode !== 'live') {
+        throw new Error('当前只能查看，原任务仍负责处理');
+      }
+      dirty.current = !item.selectionOnly;
     }
     try {
       const result = await request(action, payload);
-      if (action === 'browse' && (!matches(result, item, uid) || result.mode !== mode)) {
+      if ((action === 'browse' || action === 'overview') &&
+          (!matches(result, item, uid) || result.mode !== mode)) {
         close();
         setMode(null);
         pushToast('队列状态有变化，请重新进入订阅池', 'info');
@@ -115,7 +125,7 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
       <Layers className="size-3.5" /> {item.label}{mode === 'shadow' ? ' · 只读' : ''}
     </GlassCapsule>
     {open && <HostedPage label={item.label} onClose={close}>
-      <Page run={run} onClose={close} onOpenDownloads={() => {
+      <Page run={run} onClose={close} onOpenDownloads={item.selectionOnly ? undefined : () => {
         if (active.current && session()) { close(); navigate('/downloads'); }
       }} />
     </HostedPage>}

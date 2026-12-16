@@ -125,8 +125,19 @@ void main() {
       isNull,
     );
   });
-  for (final mode in ['viewer', 'continue', 'discard', 'switched', 'batch']) {
+  test('navigation only uses a real catalog key and ignores unusable snapshots', () {
+    expect(LocalCopyJob.fromJson(task).detailKey, isEmpty);
+    expect(LocalCopyJob.fromJson({...task, 'canonical_key': 'SAIL-830'}).detailKey, 'SAIL-830');
+    expect(LocalCopyQueueSnapshot.fromJson({'current':task})?.current,isNull);
+    expect(LocalCopyQueueSnapshot.fromJson(null),isNull);
+  });
+  for (final mode in ['viewer', 'continue', 'discard', 'switched', 'batch', 'dashboard']) {
     testWidgets('local copy · $mode', (tester) async {
+      final active = {
+        ...task, 'state':'copying', 'can_pause':true, 'can_retry':false,
+        'can_discard':false, 'resume_bytes':0, 'message':'', 'bytes_done':999,
+        'canonical_key':'SAIL-830', 'rate_bps':2048, 'eta_seconds':65,
+      };
       final paths = <String>[];
       final writes = <String>[];
       final c = MockClient((req) async {
@@ -139,7 +150,12 @@ void main() {
                 ? {'ok': true}
                 : {
                   'can_manage': true,
-                  'jobs': [task],
+                  'jobs': [mode=='dashboard'?active:task],
+                  if (mode=='dashboard') 'queue': {
+                    'current':active,'waiting':4,
+                    'next_titles':['冬日长堤','远山','海风'],
+                    'paused':2,'failed':1,
+                  },
                   'targets': [
                     {'library_key': 'home', 'name': '家里的电影'},
                   ],
@@ -215,7 +231,18 @@ void main() {
         expect(find.text('需管理员登录'), findsOneWidget);
       } else {
         expect(paths.first, '/api/v1/local-copies');
-        if (mode == 'batch') {
+        if (mode=='dashboard') {
+          expect(find.textContaining('渡船'),findsOneWidget);
+          expect(find.textContaining('99%'),findsOneWidget);
+          expect(find.textContaining('100%'),findsNothing);
+          expect(find.textContaining('2 KB/s'),findsOneWidget);
+          expect(find.textContaining('冬日长堤'),findsOneWidget);
+          await tap(find.text('暂停'));
+          expect(writes, ['/api/v1/local-copies/7b900/pause']);
+          app.role='viewer'; app.notifyListeners();
+          await tester.pumpAndSettle();
+          expect(find.textContaining('冬日长堤'),findsNothing);
+        } else if (mode == 'batch') {
           await tap(find.text('批量保存'));
           expect(find.byType(TextField), findsWidgets);
         } else if (mode == 'switched') {

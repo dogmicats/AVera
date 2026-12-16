@@ -36,6 +36,7 @@
     "pages/IngestManagerPage",
     "pages/BackupPage",
     "pages/OkManagerPage",
+    "pages/LocalCopiesPage",
     "pages/MyCommentsPage",
     "pages/MyAnnotationsPage",
     "pages/FramePicksPage",

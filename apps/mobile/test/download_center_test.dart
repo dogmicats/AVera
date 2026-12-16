@@ -131,6 +131,7 @@ void main() {
       }
 
       await open();
+      expect(find.text('本地保存'), findsOneWidget);
       expect(reads, ['active']);
       if (mode == 'empty' ||
           mode == 'blocked' ||

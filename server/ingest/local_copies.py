@@ -10,10 +10,11 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 
 from server.db.connection import utc_now_iso
-from server.ingest import copy_files as files
+from server.ingest import copy_files as files, mounted_exports as mounted
 from server.ingest.copy_files import CopyIssue, stamp
 from server.media.cloud_guard import configured_cloud_mount, is_path_on_cloud_mount
 from server.media.fingerprint import compute_oshash
@@ -30,6 +31,9 @@ LABELS = {
     "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停",
 }
 ISSUES = {
+    "export_review": "取回结果待核对。请检查原任务，确认前不要重复提交。",
+    "export_unavailable": "已配对的取回服务不可用。请本人检查授权和插件后重试，未改用网盘直读。",
+    "export_wait": "取回服务还未就绪。请检查原任务，准备好后继续。",
     "source": "来源暂时不可用。请检查挂载或授权后重试，原作品仍保留。",
     "permission": "当前账号不能保存到这个媒体库。请让管理员检查目录权限。",
     "target": "目标库未允许接收副本，或磁盘不可写。请在管理片源中确认。",
@@ -113,6 +117,9 @@ class LocalCopyService:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._pausing: set[str] = set()
+        self._sample_lock = threading.Lock()
+        self._sample_key: tuple[str, int, int] | None = None
+        self._samples: deque[tuple[float, int]] = deque(maxlen=18)
         self._thread: threading.Thread | None = None
 
     def start(self):
@@ -158,7 +165,7 @@ class LocalCopyService:
             )
             return [dict(r) for r in rows if allowed is None or r["library_key"] in allowed]
 
-    def _entry(self, src: dict, libraries: dict, targets: dict, admin: bool):
+    def _entry(self, src: dict, libraries: dict, targets: dict, admin: bool, owner=None):
         lib = libraries.get(src["library_key"])
         kind = ("provider" if src["provider"] not in ("local", "strm") else
                 "link" if src["is_strm"] else "mounted" if lib and lib["cloud"] else "local")
@@ -173,10 +180,21 @@ class LocalCopyService:
         choices: list[str] = []
         provider = None
         if admin and kind in ("link", "mounted"):
-            if kind == "link":
+            paired = lib and mounted.CONFIG_KEY in lib["config"]
+            if paired:
+                if kind == "mounted":
+                    provider = mounted.resolve(self.ctx.plugins, lib, owner)
+                    if provider is not None:
+                        try:
+                            mounted.request_fields(src, lib)
+                        except CopyIssue:
+                            provider = None
+            elif kind == "link":
                 provider = self.ctx.plugins.media_export_provider(src["library_key"], src["stream_ref"])
             if not online or not lib or not src["file_path"] or not lib["root_path"]:
                 reason = "source"
+            elif paired and not provider:
+                reason = "export_unavailable"
             elif kind == "link" and not provider:
                 reason = "provider"
             elif kind == "mounted" and Path(src["file_path"]).suffix.lower() not in files.FORMATS:
@@ -197,13 +215,77 @@ class LocalCopyService:
                       reason=ISSUES.get(reason, ""),
                       choice=stamp(_choice(src, lib, provider), sorted(_target_stamp(targets[k]) for k in choices))
                       if choices else "", target_keys=choices, same_cut_ids=[])
+        if choices and isinstance(provider, mounted.MountedExport):
+            result["choice"] = mounted.CHOICE_PREFIX + result["choice"]
+            result["status_text"] = "由已配对服务取回 · 只保存当前文件"
         return result, provider
+
+    def _sample_copy(self, job, done: int, total: int) -> None:
+        """Measure only newly transferred bytes of the current worker attempt."""
+        now = time.monotonic()
+        key = (job["job_id"], job["generation"], total)
+        with self._sample_lock:
+            samples = self._samples
+            if (self._sample_key != key or
+                    (samples and (done < samples[-1][1] or now - samples[-1][0] > 6))):
+                self._sample_key = key
+                samples.clear()
+            while samples and now - samples[0][0] > 10:
+                samples.popleft()
+            samples.append((now, done))
+
+    def _copy_pace(self, job) -> tuple[int | None, int | None]:
+        done, total = job["bytes_done"], job["bytes_total"]
+        if job["state"] != "copying" or not done or (total and done >= total):
+            return None, None
+        key = (job["job_id"], job["generation"], total)
+        with self._sample_lock:
+            if self._sample_key != key or len(self._samples) < 2:
+                return None, None
+            start, previous = self._samples[0]
+            end, recent = self._samples[-1]
+        if time.monotonic() - end > 4 or end - start < 1.2 or recent != done or done <= previous:
+            return None, None
+        rate = int((done - previous) / (end - start))
+        if not rate:
+            return None, None
+        return rate, ((total - done + rate - 1) // rate if total > done else None)
+
+    def _snapshot_job(self, row, targets, entries=None) -> dict:
+        job = dict(row)
+        if job.get("observed") == "missing":
+            job.update(state="paused", failure="missing")
+        info = self._public(job, targets, entries)
+        if job["job_id"] in self._pausing and job["state"] == "copying":
+            info.update(pausing=True, can_pause=False, message="正在等当前一小段写完。")
+        elif job["state"] == "copying":
+            info["rate_bps"], info["eta_seconds"] = self._copy_pace(job)
+        return info
+
+    def _queue_snapshot(self, conn, visible, params, targets, totals) -> dict:
+        # The current job stays visible even when the user searches history.
+        # Work only on this account's rows, never inspect the source mount.
+        current = conn.execute(
+            visible + "SELECT * FROM visible WHERE observed IN ('copying','checking','indexing') "
+            "ORDER BY seq LIMIT 1", params,
+        ).fetchone()
+        titles = conn.execute(
+            visible + "SELECT title, item_id FROM visible WHERE observed IN ('queued','planned') "
+            "ORDER BY seq LIMIT 3", params,
+        )
+        return {
+            "current": self._snapshot_job(current, targets) if current else None,
+            "waiting": totals.get("queued", 0) + totals.get("planned", 0),
+            "paused": totals.get("paused", 0),
+            "failed": totals.get("failed", 0) + totals.get("missing", 0),
+            "next_titles": [row[0] or f"作品 #{row[1]}" for row in titles],
+        }
 
     def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None, bucket="recent", offset=0, q="") -> dict:
         libs = self._libraries()
         targets = self._targets(libs) if admin else {}
         sources = self._sources(item_id, allowed) if item_id else []
-        entries = {s["id"]: self._entry(s, libs, targets, admin)[0] for s in sources}
+        entries = {s["id"]: self._entry(s, libs, targets, admin, user_id)[0] for s in sources}
         if admin:
             parts = part_fields(sources)
             for src in sources:
@@ -227,6 +309,7 @@ class LocalCopyService:
                     origin["reason"] = ("本地库已有从此来源保存的副本。" if available else ISSUES["missing"])
 
         jobs = []
+        queue = None
         counts = {"all": 0, "active": 0, "attention": 0, "ready": 0}
         more = False
         if admin:
@@ -263,13 +346,20 @@ class LocalCopyService:
                     "THEN 'missing' ELSE state END AS observed FROM local_copy_jobs WHERE " + scope
                 )
                 args = [json.dumps(present), *scope_args]
+                if not item_id:
+                    visible = sql + ") "
+                    totals = dict(conn.execute(visible + "SELECT observed,count(*) FROM visible GROUP BY observed", args))
+                    queue = self._queue_snapshot(conn, visible, args, targets, totals)
                 if needle:
                     sql += (" AND (instr(lower(title),?) OR instr(lower(label),?) OR instr(lower(target_name),?)"
                             " OR item_id IN (SELECT value FROM json_each(?)))")
                     args.extend([needle] * 3 + [json.dumps(hits)])
                 sql += ") "
                 if not item_id:
-                    for state, n in conn.execute(sql + "SELECT observed,count(*) FROM visible GROUP BY observed", args):
+                    filtered = conn.execute(
+                        sql + "SELECT observed,count(*) FROM visible GROUP BY observed", args
+                    ) if needle else totals.items()
+                    for state, n in filtered:
                         counts["all"] += n
                         counts["active" if state in ACTIVE else "ready" if state == "ready" else "attention"] += n
                 sql += "SELECT * FROM visible"
@@ -280,7 +370,8 @@ class LocalCopyService:
                         "ready": " WHERE observed='ready'",
                     }.get(bucket, "")
                 sql += " ORDER BY observed IN ('copying','checking','indexing') DESC,observed IN ('queued','planned') DESC,"
-                sql += "updated_at DESC,seq DESC"
+                # Match the worker's first-in order. Finished rows stay newest first.
+                sql += "CASE WHEN observed IN ('queued','planned') THEN seq END ASC,updated_at DESC,seq DESC"
                 if not item_id:
                     sql += " LIMIT 101 OFFSET ?"
                     args.append(offset)
@@ -288,18 +379,28 @@ class LocalCopyService:
                 if not item_id and len(rows) > 100:
                     more = True
                     rows.pop()
-            for r in rows:
-                if r["observed"] == "missing":
-                    r.update(state="paused", failure="missing")
-                public = self._public(r, targets, entries if item_id else None)
-                if r["job_id"] in self._pausing and r["state"] == "copying":
-                    public.update(pausing=True, can_pause=False, message="正在等当前一小段写完。")
-                jobs.append(public)
+            jobs = [self._snapshot_job(r, targets, entries if item_id else None) for r in rows]
+            if not item_id and queue is not None:
+                # Flutter navigates by canonical key. IDs may be
+                # reassigned after removal, so require a matching source as well.
+                shown = jobs + ([queue["current"]] if queue["current"] else [])
+                if shown:
+                    ids = {src for j in shown for src in (j["source_id"], j["local_source_id"]) if src}
+                    with self.db.catalog_db() as cat:
+                        keys = {(r[0], r[1]): r[2] for r in cat.execute(
+                            "SELECT s.item_id,s.id,i.canonical_key FROM catalog_sources s "
+                            "JOIN catalog_items i ON i.id=s.item_id "
+                            "WHERE s.id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(ids)),)
+                        )}
+                    for j in shown:
+                        j["canonical_key"] = (keys.get((j["item_id"], j["source_id"])) or
+                                              keys.get((j["item_id"], j["local_source_id"])) or "")
         return {"item_id": item_id, "sources": list(entries.values()), "can_manage": admin,
+                **({"queue": queue} if queue is not None else {}),
                 "counts": counts, "has_more": more,
                 "targets": [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()], "jobs": jobs}
 
-    def candidates(self, query: str) -> list[dict]:
+    def candidates(self, query: str, *, owner=None) -> list[dict]:
         """Only selectable versions. No per-title queries, filesystem checks or export calls."""
         libs = self._libraries()
         targets = self._targets(libs)
@@ -325,6 +426,9 @@ class LocalCopyService:
             for r in rows:
                 key, iid = r["library_key"], r["item_id"]
                 if iid in result or not (allowed.get(key, set()) - set(json.loads(r["occupied"]))):
+                    continue
+                if mounted.CONFIG_KEY in libs[key]["config"] and (r["is_strm"] or not mounted.resolve(
+                        self.ctx.plugins, libs[key], owner)):
                     continue
                 if r["is_strm"]:
                     if not self.ctx.plugins.media_export_provider(key, r["stream_ref"]):
@@ -357,21 +461,28 @@ class LocalCopyService:
                 retry = False
         manifest = _json(job["manifest_json"])
         verified = bool(manifest.get("verified"))
+        linked = bool(manifest.get("mounted_request"))
         prefix = manifest.get("prefix") or {}
         offset = int(prefix.get("bytes", 0)) if state in ("paused", "failed") else 0
         issue = ISSUES.get(job["failure"], "")
+        if linked and state == "copying":
+            issue = "配对服务正在取回。暂停只停止本次接收，外部任务可能继续。"
+        if linked and job["failure"] in ISSUES:
+            out["failure"] = job["failure"]
         if state in ("paused", "failed") and verified and job["failure"] not in ("missing", "index"):
             issue += " 继续只核对已经保存的文件。"
         if state in ("paused", "failed") and not verified:
             out["bytes_done"] = offset
-            if offset:
+            if linked:
+                issue += " 暂停只停止本次接收，外部任务可能仍在进行。继续时沿用原任务号。"
+            elif offset:
                 issue += " 继续前会核对来源和断点。超过 24 小时或暂存已满时可能需从头复制。"
             elif state == "paused" and job["failure"] == "interrupted":
                 issue += " 没有可用断点，本次需从头复制。"
         return {**out, "status_text": LABELS[state], "message": issue, "updated_at": job["updated_at"],
                 "can_pause": state in ("copying", "queued", "planned"), "resume_bytes": offset,
-                "verify_only": verified and state in ("paused", "failed"),
-                "can_discard": bool(valid_target and state in ("paused", "failed") and not verified and not job["local_source_id"]
+                "verify_only": (verified or linked) and state in ("paused", "failed"),
+                "can_discard": bool(valid_target and not linked and state in ("paused", "failed") and not verified and not job["local_source_id"]
                                     and job["identity"] != job["job_id"]),
                 "can_retry": retry, "local_source_id": job["local_source_id"] if state == "ready" else None}
 
@@ -394,8 +505,10 @@ class LocalCopyService:
         identity = stamp(job["item_id"], job["source_id"], _target_stamp(target))
         if job.get("identity", identity) != identity:
             raise CopyIssue("changed")
-        entry, provider = self._entry(src, libs, targets, True)
+        entry, provider = self._entry(src, libs, targets, True, job["user_id"])
         if not local_only:
+            if job["choice"].startswith(mounted.CHOICE_PREFIX) and not isinstance(provider, mounted.MountedExport):
+                raise CopyIssue("export_unavailable")
             if not entry["can_save"] or job["target_key"] not in entry["target_keys"]:
                 raise CopyIssue("provider" if src["is_strm"] else "source")
             if job["choice"] != entry["choice"]:
@@ -412,9 +525,28 @@ class LocalCopyService:
         self._wake()
         return result
 
-    def _enqueue(self, conn, job, src, target, identity, *, batch=False):
+    @staticmethod
+    def _held_sources(conn, source_ids):
+        """One snapshot inside the caller's write transaction, including batch selections."""
+        held = {}
+        for sid, identity, choice in conn.execute(
+            "SELECT source_id,identity,choice FROM local_copy_jobs WHERE state!='ready' "
+            "AND source_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(source_ids)),),
+        ):
+            held.setdefault(sid, []).append((identity, choice.startswith(mounted.CHOICE_PREFIX)))
+        return held
+
+    def _enqueue(self, conn, job, src, target, identity, *, batch=False, held=None):
         now = utc_now_iso()
         owner, item_id, choice = job["user_id"], job["item_id"], job["choice"]
+        # A pending handoff owns its request ID across retries, target changes
+        # and restarts. Never replace it with a fresh remote submission.
+        if held is None:
+            held = self._held_sources(conn, (job["source_id"],))
+        if any(other != identity and (paired or choice.startswith(mounted.CHOICE_PREFIX))
+               for other, paired in held.get(job["source_id"], ())):
+            raise CopyIssue("busy")
         row = conn.execute("SELECT * FROM local_copy_jobs WHERE identity=?", (identity,)).fetchone()
         if row:
             if row["user_id"] != owner:
@@ -431,6 +563,8 @@ class LocalCopyService:
                     raise CopyIssue("missing")
             if row["state"] not in ("paused", "failed") or row["choice"] == choice:
                 return self._public(dict(row))
+            if _json(row["manifest_json"]).get("mounted_request"):
+                raise CopyIssue("export_review")
             if _json(row["manifest_json"]).get("verified"):
                 raise CopyIssue("index")
             # A changed origin needs fresh consent and a fresh job, not a replay.
@@ -488,6 +622,8 @@ class LocalCopyService:
             if not row:
                 raise CopyIssue("permission")
             job = dict(row)
+            if _json(job["manifest_json"]).get("mounted_request"):
+                raise CopyIssue("export_review")
             if (job["state"] not in ("paused", "failed") or job["local_source_id"]
                     or _json(job["manifest_json"]).get("verified")):
                 raise CopyIssue("busy")
@@ -587,6 +723,9 @@ class LocalCopyService:
             finally:
                 with self._lock:
                     self._pausing.discard(job["job_id"])
+                with self._sample_lock:
+                    self._samples.clear()
+                    self._sample_key = None
 
     def _update(self, job: dict, **changes):
         changes["updated_at"] = utc_now_iso()
@@ -638,6 +777,7 @@ class LocalCopyService:
             nonlocal last_update
             if done == 0 or time.monotonic() - last_update >= .6:
                 self._update(job, bytes_done=done, bytes_total=total)
+                self._sample_copy(job, done, total)
                 last_update = time.monotonic()
 
         check(True)
@@ -655,12 +795,21 @@ class LocalCopyService:
         else:
             if final.exists():
                 raise CopyIssue("conflict")
-            base = self.ctx.resolve_local_media_path(lib["root_path"])
-            source = files.confined(base, self.ctx.resolve_local_media_path(src["file_path"]))
-            origin_root = base.resolve(strict=True)
+            paired = isinstance(provider, mounted.MountedExport)
+            if paired:
+                # The pair describes a remote object. Resolving the mount, even
+                # just for a sidecar or a resume checkpoint, can transfer it.
+                source, origin_root = Path(src["file_path"]), Path(lib["root_path"])
+                if src["file_size"] > MAX_TRANSFER_BYTES:
+                    raise CopyIssue("capacity")
+                files.verify_space(root, src["file_size"])
+            else:
+                base = self.ctx.resolve_local_media_path(lib["root_path"])
+                source = files.confined(base, self.ctx.resolve_local_media_path(src["file_path"]))
+                origin_root = base.resolve(strict=True)
             if root.is_relative_to(origin_root) or origin_root.is_relative_to(root):
                 raise CopyIssue("target")
-            resume = record.get("prefix") if not src["is_strm"] else None
+            resume = record.get("prefix") if not paired and not src["is_strm"] else None
             if resume:
                 if not stage.exists():
                     # A scratch file can have expired or been removed independently.
@@ -680,7 +829,10 @@ class LocalCopyService:
                     self._update(job, manifest_json=json.dumps({"prefix": prefix}),
                                  bytes_done=prefix["bytes"], bytes_total=prefix["size"])
 
-                if src["is_strm"]:
+                if paired:
+                    self._update(job, manifest_json=json.dumps({"mounted_request": True}))
+                    stream = mounted.open_stream(provider, src, lib, job, check, progress)
+                elif src["is_strm"]:
                     if (not provider or source.suffix.lower() != ".strm"
                             or read_reference(source) != src["stream_ref"]):
                         raise CopyIssue("changed")
@@ -689,7 +841,9 @@ class LocalCopyService:
                 else:
                     stream = files.mounted_file(source)
                 with stream as export:
-                    if not src["is_strm"]:
+                    if paired:
+                        self._update(job, state="checking", bytes_done=src["file_size"], bytes_total=src["file_size"])
+                    elif not src["is_strm"]:
                         previous = _json(src["media_info_json"]).get("mount_stamp_ns")
                         if ((src["file_size"] and export["size_bytes"] != src["file_size"])
                                 or previous and str(previous) != export["revision"]):
@@ -700,12 +854,13 @@ class LocalCopyService:
                             export["same_cut"] = False
                     clip = source.stem if "://" not in source.stem else src["canonical_key"]
                     record = files.receive(
-                        stage, clip, export, check, progress, MAX_TRANSFER_BYTES,
-                        source=source if not src["is_strm"] else None,
-                        resume=resume, checkpoint=checkpoint if not src["is_strm"] else None,
+                        stage, clip, export, check, (lambda *_: check()) if paired else progress, MAX_TRANSFER_BYTES,
+                        source=source if not paired and not src["is_strm"] else None,
+                        resume=resume, checkpoint=checkpoint if not paired and not src["is_strm"] else None,
                     )
                 check(True)
-                files.copy_companions(source, stage, record, check)
+                if not paired:
+                    files.copy_companions(source, stage, record, check)
                 self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"])
                 movie = files.verify_folder(stage, record, check)
                 files.verify_video(movie)
@@ -714,6 +869,8 @@ class LocalCopyService:
                     raise CopyIssue("changed")
                 if final.exists():
                     raise CopyIssue("conflict")
+                if paired:
+                    record["mounted_request"] = True
                 record.update(origin_revision=_revision(src), verified=True)
                 self._update(job, state="indexing", manifest_json=json.dumps(record))
                 stage.rename(final)
@@ -728,7 +885,8 @@ class LocalCopyService:
             finally:
                 if not preserve and stage.exists() and not _json(job["manifest_json"]).get("verified"):
                     self._clear_partial(stage, job)
-                    self._update(job, manifest_json="{}", bytes_done=0)
+                    marker = '{"mounted_request": true}' if paired else "{}"
+                    self._update(job, manifest_json=marker, bytes_done=0)
 
         check(True)
         sid = self._index(src, target, final, record, job)
@@ -887,9 +1045,11 @@ class LocalCopyService:
                         self._clear_partial(stage, job)
                         removed += 1
                     if verified or _json(job["manifest_json"]).get("prefix"):
-                        conn.execute("UPDATE local_copy_jobs SET manifest_json='{}',failure='expired',"
-                                     "bytes_done=0 WHERE job_id=?", (job["job_id"],))
-                    if n >= MAX_FAILED and job["expired"] and job["state"] == "failed" and not verified:
+                        marker = '{"mounted_request": true}' if manifest.get("mounted_request") else "{}"
+                        conn.execute("UPDATE local_copy_jobs SET manifest_json=?,failure='expired',"
+                                     "bytes_done=0 WHERE job_id=?", (marker, job["job_id"]))
+                    if (n >= MAX_FAILED and job["expired"] and job["state"] == "failed" and not verified
+                            and not manifest.get("mounted_request")):
                         conn.execute("DELETE FROM local_copy_jobs WHERE job_id=?", (job["job_id"],))
             except (OSError, ValueError, CopyIssue):
                 continue

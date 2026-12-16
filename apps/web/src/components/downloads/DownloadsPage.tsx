@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Clock,
   Download,
+  HardDrive,
   Info,
   Loader2,
   Lock,
@@ -570,7 +571,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
       <div className="mx-auto w-full max-w-5xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
         {/* Top bar */}
         <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={onBack}
@@ -581,18 +582,40 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
             </button>
 
             <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
+            <span className="inline-flex items-center rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-dim)]">
+              云端接收
+            </span>
           </div>
 
-          {canDownload && (
-            <button
-              type="button"
-              disabled={loading || busyAction !== null}
-              onClick={handleManualRefresh}
-              className="inline-flex min-h-[38px] w-full shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-              <span>{loading ? '刷新中' : '刷新'}</span>
-            </button>
+          {(isAdmin || canDownload) && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isAdmin && (
+                <Link
+                  to="/admin?tab=copies"
+                  title="管理从网盘存到服务器本地盘的任务（与云端接收分开）"
+                  className="inline-flex min-h-[38px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] sm:flex-initial sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                  }}
+                >
+                  <HardDrive className="h-4 w-4 shrink-0" />
+                  <span>网盘存到本地</span>
+                </Link>
+              )}
+
+              {canDownload && (
+                <button
+                  type="button"
+                  disabled={loading || busyAction !== null}
+                  onClick={handleManualRefresh}
+                  className="inline-flex min-h-[38px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                >
+                  <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+                  <span>{loading ? '刷新中' : '刷新'}</span>
+                </button>
+              )}
+            </div>
           )}
         </header>
 

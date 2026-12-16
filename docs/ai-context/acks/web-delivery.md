@@ -1128,3 +1128,41 @@ Neon 独立建议补标签、相似片、组合筛选、改动记录、撤销与
 
 ### 05R7-M · 2026-12-16 22:33:05 · 手机从首页进入详情
 - 隔离模拟器相似推荐出现内部编号，详情另有空番号标签。扩展 `server/api/v1/m35_router.py`、`server/compat/m35_compat.py`，并在已登记的 `server/domains/discovery.py`、`server/mcp/views.py`、`tests/test_library_art.py` 统一相似及同系列的当前账号展示，保留排序。高额度 Neon 延用原上下文，仅处理 `apps/mobile/lib/pages/detail_page.dart` 局部。无图横幅、竖图和标题区分别说明创作者、片源和片名。复查 MCP 审查表，把手动生成和删除演员动图归回界面，图片读取仍不提供。
+
+### 05R8-A · 2026-12-16 23:14:04 · 网盘保存到 NAS 的管理页
+- 旧 self 246cb61 的 IngestManagerPage、IngestCard、IngestSummary 及服务端处理函数对照本地保存专项。现有管理卡藏在 AI 设置里，详情入口只能查当前作品，列表疑似与实际队列方向相反。用户要求按旧鸿蒙版管理进度和启停，须分清本机离线、接收服务和网盘到 NAS。补齐专页、总览和按项操作，从我的和详情都能直达，不替用户自动搬运。
+- 主线负责 `server/ingest/local_copies.py`、`server/api/v1/local_copies.py`、`tests/test_local_copies.py` 等受影响位置，登记 `apps/harmony/entry/src/main/ets/pages/{LocalCopies,LocalCopiesPage,ProfileTab,DetailPage}.ets`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`、`apps/mobile/lib/{widgets/local_copies,pages/mine_page,pages/detail_page}.dart`、`apps/web/src/components/{admin/LocalCopyManager,LocalCopies}.tsx`、网页个人页、设置及任务入口、三端对应测试。高额度 Neon 隔离实作，主线复核。保留原管理入口、版本选择、主动授权、回退和媒体写入边界。
+- 对方会话负责私有磁力补选与飞牛挂载。主线负责仅两个只读目录隔离核查、原有挂载保留及本地样片对账，候选未交接前不安装。
+
+### 05R8-B · 2026-12-16 23:19:16 · 独立选择插件和启动准备
+- 现有 `apps/web/src/components/plugins/SubscriptionReviewEntries.tsx` 的模式只接受只读或完整工作流。增加静态登记、只允许独立选择的受控入口，由已签名启用且版本和本人都相符的插件返回禁发状态，影子队列继续只读。个人名单、地址和组件不入仓；独立库演练身份、重复执行和恢复，另一个会话维护外部适配。
+- 新增服务器验证范围 `tests/test_copy_queue.py`、`tests/test_copy_dashboard.py`，补实际运行顺序、速度样本、搜索、分批状态和账号隔离。
+
+### 05R8-C · 2026-12-16 23:23:08 · 现有跨端入口核对
+- 采用现有入口原件继续开发。Flutter 我的实际为 `apps/mobile/lib/pages/profile_page.dart`，原有管理页在 `apps/mobile/lib/widgets/local_copies.dart`。网页沿用管理中的「本地保存」，补登记 `apps/web/src/api/localCopies.ts` 和 `apps/web/src/components/downloads/DownloadsPage.tsx` 的直达入口，无需改动其他会话已改过的我的和详情页。保留旧版已确认控制和现有轮询约束。
+
+### 05R8-D · 2026-12-16 23:34:53 · 任务与影片返回路径
+- 主线合并高额度 Neon 的两端候选。联查 `server/api/v1/router.py` 的详情按影片键查找，Flutter 试用数字 ID 会误开或失效。当前页和进行中按已有来源配对查询，再将对应的键给客户端。补登记 `apps/mobile/test/local_copies_test.dart` 验证窄屏暂停、跨账号和缺少键时保护。保留旧服务端无队列时的列表，不允许没有证据的百分百或恢复承诺。
+
+### 05R8-E · 2026-12-16 23:44:03 · 全端同一批任务
+- 用户强调多端都要有。除「我的」直接进入外，补齐 `apps/harmony/entry/src/main/ets/pages/SubscriptionPoolPage.ets`、`apps/mobile/lib/widgets/download_center.dart` 的下载中心互通，新增 `apps/mobile/test/download_center_test.dart` 检查。先前已登记的本地保存管理页只在本人可见时更新，跨端开始或继续由空闲前台跟进。模拟器上已证实旧版筛选计数不刷新、整张卡高于屏幕时停轮询。修正可见生命周期和直接读取当前状态后，进入 38% 任务续到 41%、49%，点暂停变成 52%，后端实存 3,768,320 字节。
+- 并行私人插件团队反馈独立取回方案，仅约定传输契约。另开隔离候选，当前挂载与 8780 交付保持禁发，未授权不将新传输投入使用。
+
+### 05R8-F · 2026-12-16 23:55:44 · 视觉小说上游 400
+- 真实使用报告追加排障。查到相同影片三次均为规划阶段 HTTP 400，未进入正文。`server/ai/llm_core.py` 丢弃上游原因，且任意 400 只要携带关闭思考选项都会重发，不能区分参数与内容、余额或服务限制。在不改既有写作流程、提示词、模型配置和原稿的前提下，用 `server/ai/llm_core.py`、`server/ai/subtitles.py` 和 `tests/test_llm_response_diagnostics.py` 收口安全分类和旧报错。仅本次获准单次大纲核验，不能延伸为再次试写。
+
+### 05R8-G · 2026-12-17 00:04:10 · 可选单库传输候选及复核
+- 本机隔离候选以本次冻结源码为底，另行验证 `server/plugins/manager.py`、`server/ingest/{local_copies,copy_queue,copy_files,mounted_exports}.py`、`server/api/v1/{local_copies,router}.py`、`tests/test_mounted_exports.py`。只有本人管理员为指定只读网盘来源显式配对才有效。必须保持原任务号，不静默读取慢挂载，不开放脚本命令或链接给助手。个人适配、运行环境与授权均在仓外，本次 8780 不启用新传输。
+- Neon 独立回执提示并发与断点、前后台、重试与双版本来源风险。部分字节暂停、覆盖安装、两次续传、网页续传、查看核对状态、回到文件页及原片和副本摘要已分别取证。安卓实机规格的隔离虚拟机发现状态回执遮了真实状态和 0 字节空位，按现有列表真实状态显示，旧录屏不作为改后证明。大纲请求实测一回 HTTP 200，章节齐全，稿件记录和时间未变，之前拒绝原因不推定。
+
+### 05R8-H · 2026-12-17 00:23:43 · 来源取回与旧稿保护
+- 用户新增明确授权在 8780 部署挂载来源取回能力，限一个不足 1 GB 的公开样本，从保存到本地库走到媒体登记，旧执行端与队列保持。开发接单延展到 server/plugins/manager.py、server/api/v1/{router,local_copies}.py、server/ingest/{copy_queue,local_copies,mounted_exports}.py 与对应测试。已先在独立候选按服务缺失、本人权限、确认后暂停、回执未知、核对失败及不回落网盘验证。只注册通用能力，不入仓私有实现。
+- 已发现并行鸿蒙改动，冻结此前已测试的本地保存客户端树，两处重叠只取先前确认的本批差异，不覆盖后来的工作区。Neon 三端实作经整合复核，与独立复核意见一致，重点复核旧会话回包、停止刷新、空库与主任务切换。
+- 小说大纲实际一次获准的同模型复现完整，普通路径之后仍有 400；原始拒绝原因未保存，继续仅用脱敏报错和合成检验，不重试、不替换稿件。
+
+### 05R8-I · 2026-12-17 00:30:21 · 片库入口
+网页主线整合登记 apps/web/src/pages/LibraryPage.tsx。用户复报「有文件/仅资料」消失，a5c06c4 默认收起整个筛选区，原常用片源切换不可见。高额 Neon eight-stock-back 已在隔离副本提交单文件候选。保留其它条件默认收起和人物墙行为，常显原切换。回归目录互斥、旧链接、分组和窄屏。
+
+### 05R8-J · 2026-12-17 00:34:41 · 合并前复核
+- eight-errors-review 高额 Neon 提醒丢回执卡住、错误缓存和折叠条件冲突。按风险采纳显式提示、原请求号重核、保存设置与恢复时清除开关记忆、目录与仅资料互斥及旧链接校验。未采纳未确认取回状态就清理或重提，保留核对入口。web 原切换在桌面到 320 宽、目录冲突链接与三个人物/厂牌墙实测。
+- 客户端与云端来源复核使用隔离用户和无声样本。鸿蒙模拟器和网页跨端同任务停续后双来源对账，真实手机覆盖安装保留原安装时点；安卓实机模拟器查看、停续、详情与后台停刷。iOS 尚无设备证据。此处不代表生产已换版，NAS 仍需回退与独立验收。

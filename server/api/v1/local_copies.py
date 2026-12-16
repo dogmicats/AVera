@@ -89,7 +89,7 @@ def build_local_copies_router():
     @router.get("/candidates")
     def candidates(q: str = Query("", max_length=160), user: AuthPrincipal = Depends(require_admin),
                    ctx: AppContext = Depends(get_ctx)):
-        return {"items": ctx.local_copies.candidates(q)}
+        return {"items": ctx.local_copies.candidates(q, owner=user.user_id)}
 
     @router.post("")
     def save(payload: SaveChoice, user: AuthPrincipal = Depends(require_admin),

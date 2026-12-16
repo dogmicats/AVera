@@ -34,11 +34,15 @@ import {
   type LocalCopyJob,
 } from '@/api/localCopies';
 import {
+  computeCopyPercent,
   COPY_SOURCE_KIND_LABEL,
+  formatCopyEta,
+  formatCopyRate,
   formatLocalCopyError,
   formatSafeFileName,
   getLocalCopiesUserScope,
   isActiveLocalCopyState,
+  LOCAL_COPY_STATE_LABEL,
   LocalCopyJobCard,
   sanitizeCopyMessage,
   usePageVisible,
@@ -176,21 +180,31 @@ function selectionKey(itemId: number, sourceId: number): string {
 }
 
 export const LocalCopyManager: React.FC<{ onGoSources: () => void }> = ({ onGoSources }) => {
-  const { authUser, capabilities } = useApp();
-  const scope = getLocalCopiesUserScope(authUser, capabilities);
+  const qc = useQueryClient();
+  const { authUser, capabilities, transportCfg } = useApp();
+  const scope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
+  const prevScopeRef = useRef(scope);
+
+  useEffect(() => {
+    if (prevScopeRef.current !== scope) {
+      prevScopeRef.current = scope;
+      qc.removeQueries({ queryKey: ['local-copies'] });
+    }
+  }, [scope, qc]);
+
   return <AccountCopyQueue key={scope} onGoSources={onGoSources} />;
 };
 
 const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, authUser, capabilities } = useApp();
+  const { pushToast, authUser, capabilities, transportCfg, captureSession } = useApp();
   const pageVisible = usePageVisible();
 
   const isAdmin =
-    (!authUser || authUser.role === 'admin') &&
+    authUser?.role === 'admin' &&
     (!capabilities || capabilities.role === 'admin');
-  const userScope = getLocalCopiesUserScope(authUser, capabilities);
+  const userScope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
 
   // Task list query controls
   const [bucket, setBucket] = useState<LocalCopyBucket>('recent');
@@ -264,15 +278,20 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     // Filtering the queue should not clear the independent, unsubmitted choices.
     placeholderData: (previous) => previous ? { ...previous, jobs: [], has_more: false } : undefined,
     retry: false,
+    refetchIntervalInBackground: false,
     refetchInterval: (q) => {
       if (!pageVisible) return false;
       const data = q.state.data;
       if (!data?.can_manage) return false;
+      const activeByQueue = Boolean(data.queue?.current || (data.queue?.waiting ?? 0) > 0);
       const activeByCount = (data.counts?.active ?? 0) > 0;
       const activeByJobs = Boolean(
         data.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)),
       );
-      return activeByCount || activeByJobs ? 4000 : false;
+      if (data.queue?.current?.pausing) return 900;
+      if (activeByQueue || activeByCount || activeByJobs) return 2500;
+      // A different client can resume this account's jobs while this tab stays open.
+      return data.queue ? 12_000 : false;
     },
   });
 
@@ -284,6 +303,8 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   }, [listData?.targets]);
   const jobs = useMemo(() => (Array.isArray(listData?.jobs) ? listData.jobs : []), [listData?.jobs]);
   const counts = listData?.counts;
+  const queue = listData?.queue;
+  const currentJob = queue?.current && ['copying', 'checking', 'indexing'].includes(queue.current.state) ? queue.current : null;
   const hasMoreList = Boolean(listData?.has_more);
 
   // Auto-select target ONLY when there is exactly one configured target; invalidate if current target disappears
@@ -346,6 +367,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
 
   // Invalidate film queries once when an active copy job finishes
   useEffect(() => {
+    if (currentJob && isActiveLocalCopyState(currentJob.state)) {
+      hadActiveRef.current = true;
+    }
     const newlyReadyItemIds = new Set<number>();
     for (const job of jobs) {
       if (isActiveLocalCopyState(job.state)) {
@@ -365,7 +389,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       }
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
     }
-  }, [jobs, qc]);
+  }, [jobs, currentJob, qc]);
 
   const pausableOnPage = useMemo(
     () => jobs.filter((j) => Boolean(j.can_pause && !j.pausing)),
@@ -410,6 +434,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     }
 
     abortBatchRequest();
+    const isSameSession = captureSession();
     const seq = batchReqSeqRef.current;
     const ctrl = new AbortController();
     batchAbortRef.current = ctrl;
@@ -435,7 +460,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         },
         ctrl.signal,
       );
-      if (seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
+      if (!isSameSession() || seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
       const nextItems = Array.isArray(res?.items) ? res.items : [];
       setBatchPreview(res);
       if (append) {
@@ -457,7 +482,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         setSelectedActor({ id: res.actor.id, name: res.actor.name });
       }
     } catch (e) {
-      if (seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
+      if (!isSameSession() || seq !== batchReqSeqRef.current || ctrl.signal.aborted) return;
       setBatchError(formatLocalCopyError(e, '加载批量保存候选失败，请稍后重试'));
       if (!append) {
         setBatchPreview(null);
@@ -702,6 +727,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       labelBySourceId.set(entry.source_id, display);
     }
 
+    const isSameSession = captureSession();
     batchSubmitLockRef.current = true;
     setBatchSubmitting(true);
     setBatchError('');
@@ -714,6 +740,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           choice: entry.choice,
         })),
       );
+      if (!isSameSession()) return;
       const submitted = typeof res?.submitted === 'number' ? res.submitted : 0;
       const existing = typeof res?.existing === 'number' ? res.existing : 0;
       const rawRejected = Array.isArray(res?.rejected) ? res.rejected : [];
@@ -743,7 +770,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         pushToast('未能开始保存，请看下方原因', 'danger');
       }
 
-      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] });
+      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] });
       if (selectedActor) {
         void runBatchPreview({
           targetKey: selectedTargetKey,
@@ -760,6 +787,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         });
       }
     } catch (e) {
+      if (!isSameSession()) return;
       setBatchError(formatLocalCopyError(e, '批量提交保存失败，请稍后重试'));
     } finally {
       batchSubmitLockRef.current = false;
@@ -770,25 +798,28 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   // Single-job handlers
   const handlePauseJob = async (job: LocalCopyJob) => {
     if (!canManage || !job.can_pause || job.pausing || pausingRef.current.has(job.job_id)) return;
+    const isSameSession = captureSession();
     pausingRef.current.add(job.job_id);
     setPausingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
       const updated = await pauseLocalCopy(job.job_id);
+      if (!isSameSession()) return;
       pushToast(
         updated?.pausing
-          ? '已请求暂停，正在保存当前断点'
+          ? '已请求暂停，停止后能否续传取决于片源支持'
           : updated?.state === 'paused'
-            ? '任务已暂停'
+            ? '任务已暂停（能否续传取决于片源支持）'
             : '已更新任务状态',
         'accent',
       );
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
         job.item_id > 0
           ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
           : Promise.resolve(),
       ]);
     } catch (e) {
+      if (!isSameSession()) return;
       pushToast(formatLocalCopyError(e, '暂停任务失败，请稍后重试'), 'danger');
     } finally {
       pausingRef.current.delete(job.job_id);
@@ -802,19 +833,22 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
 
   const handleRetryJob = async (job: LocalCopyJob) => {
     if (!canManage || !job.can_retry || retryingRef.current.has(job.job_id)) return;
+    const isSameSession = captureSession();
     retryingRef.current.add(job.job_id);
     setRetryingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
       await retryLocalCopy(job.job_id);
+      if (!isSameSession()) return;
       const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
       pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
         job.item_id > 0
           ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
           : Promise.resolve(),
       ]);
     } catch (e) {
+      if (!isSameSession()) return;
       pushToast(formatLocalCopyError(e, '继续复制失败，请稍后重试'), 'danger');
     } finally {
       retryingRef.current.delete(job.job_id);
@@ -830,10 +864,12 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     if (!canManage || !job.can_discard || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
       return false;
     }
+    const isSameSession = captureSession();
     discardingRef.current.add(job.job_id);
     setDiscardingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
       await discardLocalCopy(job.job_id);
+      if (!isSameSession()) return false;
       setSelectedJobIds((prev) => {
         if (!prev.has(job.job_id)) return prev;
         const next = new Set(prev);
@@ -842,13 +878,14 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       });
       pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
         job.item_id > 0
           ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
           : Promise.resolve(),
       ]);
       return true;
     } catch (e) {
+      if (!isSameSession()) return false;
       pushToast(formatLocalCopyError(e, '清理暂存失败，请稍后重试'), 'danger');
       return false;
     } finally {
@@ -874,11 +911,13 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       jobTitleById.set(j.job_id, label ? `${title} · ${label}` : title);
     }
 
+    const isSameSession = captureSession();
     batchControlLockRef.current = true;
     setBatchControlling(action);
     setControlReceipt(null);
     try {
       const res = await controlLocalCopies(action, targetIds);
+      if (!isSameSession()) return;
       const accepted = Array.isArray(res?.accepted) ? res.accepted : [];
       const rawRejected = Array.isArray(res?.rejected) ? res.rejected : [];
       const acceptedSet = new Set(accepted);
@@ -896,8 +935,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           message: sanitizeCopyMessage(r.message, '当前状态不可执行该操作'),
         })),
       });
-      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] });
+      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] });
     } catch (e) {
+      if (!isSameSession()) return;
       pushToast(
         formatLocalCopyError(e, action === 'pause' ? '批量暂停失败，请稍后重试' : '批量继续失败，请稍后重试'),
         'danger',
@@ -942,22 +982,52 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const currentPageNum = Math.floor(listOffset / LIST_PAGE_SIZE) + 1;
   const controllableOnPageCount = jobs.filter((j) => Boolean((j.can_pause && !j.pausing) || j.can_retry)).length;
 
+  const currentJobPct = currentJob ? computeCopyPercent(currentJob.bytes_done, currentJob.bytes_total) : null;
+  const currentJobRate = currentJob?.state === 'copying' && !currentJob.pausing ? formatCopyRate(currentJob.rate_bps) : '';
+  const currentJobEta = currentJob?.state === 'copying' && !currentJob.pausing ? formatCopyEta(currentJob.eta_seconds) : '';
+  const currentJobStateLabel = currentJob
+    ? currentJob.pausing
+      ? '正在暂停'
+      : (LOCAL_COPY_STATE_LABEL[currentJob.state] ?? '处理中')
+    : '';
+  const currentJobTitle = currentJob
+    ? sanitizeCopyMessage(currentJob.title, currentJob.item_id > 0 ? `影片 #${currentJob.item_id}` : '本地保存任务')
+    : '';
+  const currentJobLabel = currentJob ? sanitizeCopyMessage(currentJob.label, '') : '';
+  const currentJobTarget = currentJob ? sanitizeCopyMessage(currentJob.target_name, '') : '';
+  const currentCanPause = Boolean(canManage && currentJob && currentJob.can_pause && !currentJob.pausing);
+  const currentBusy = Boolean(
+    currentJob && (pausingMap[currentJob.job_id] || retryingMap[currentJob.job_id] || discardingMap[currentJob.job_id]),
+  );
+  const queueNextTitles = Array.isArray(queue?.next_titles)
+    ? queue.next_titles
+        .slice(0, 3)
+        .map((t) => sanitizeCopyMessage(t, ''))
+        .filter(Boolean)
+    : [];
+  const queueWaiting = typeof queue?.waiting === 'number' && Number.isFinite(queue.waiting) ? Math.max(0, queue.waiting) : 0;
+  const queuePaused = typeof queue?.paused === 'number' && Number.isFinite(queue.paused) ? Math.max(0, queue.paused) : 0;
+  const queueFailed = typeof queue?.failed === 'number' && Number.isFinite(queue.failed) ? Math.max(0, queue.failed) : 0;
+
+  const jumpToAttention = () => {
+    if (bucket === 'attention' && !appliedListQuery && listOffset === 0) return;
+    setBucket('attention');
+    setListSearchInput('');
+    setAppliedListQuery('');
+    setListOffset(0);
+    setSelectedJobIds(new Set());
+    setControlReceipt(null);
+  };
+
   return (
-    <div className="space-y-5 text-xs">
-      {/* 顶部概览与「批量保存」入口 */}
+    <div className="space-y-4 text-xs">
+      {/* 顶部紧凑队列总览与「批量保存」入口 */}
       <section className="glass-card p-4 sm:p-5 space-y-3 border-[var(--stroke-hi)]">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-bold text-white">本地保存</h2>
-              {counts ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--text-dim)] tabular-nums">
-                  共 {counts.all} 项 · 进行中 {counts.active} · 待处理 {counts.attention}
-                </span>
-              ) : null}
-            </div>
-            <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-              保存到运行 AVera 的电脑或 NAS。原件和收藏保持不变。
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <h2 className="text-base font-bold text-white">本地保存</h2>
+            <p className="text-[11px] text-[var(--text-dim)]">
+              网盘存到运行 AVera 的电脑或 NAS，保留网盘原件。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -979,6 +1049,160 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
             </GlassCapsule>
           </div>
         </div>
+
+        {/* 紧凑队列总览：整队快照，不随筛选/搜索改变 */}
+        {canManage && queue ? (
+          <div className="rounded-2xl bg-black/30 border border-[var(--stroke)] p-3 space-y-2.5">
+            {currentJob ? (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span
+                        className={[
+                          'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0',
+                          currentJob.pausing
+                            ? 'bg-white/[0.08] text-[var(--gold)]'
+                            : 'bg-[var(--soft)] text-[var(--ink)]',
+                        ].join(' ')}
+                      >
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        {currentJobStateLabel}
+                      </span>
+                      {currentJob.item_id > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/item/${currentJob.item_id}?tab=files`)}
+                          className="text-xs font-semibold text-white hover:text-[var(--ink)] break-words text-left cursor-pointer"
+                        >
+                          {currentJobTitle}
+                        </button>
+                      ) : (
+                        <span className="text-xs font-semibold text-white break-words">{currentJobTitle}</span>
+                      )}
+                      {currentJobLabel ? (
+                        <span className="text-[11px] text-[var(--text-dim)] break-words">· {currentJobLabel}</span>
+                      ) : null}
+                      {currentJobTarget ? (
+                        <span className="text-[11px] text-[var(--text-dim)]">· 目标：{currentJobTarget}</span>
+                      ) : null}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] tabular-nums">
+                      {currentJob.bytes_total > 0 ? (
+                        <span className="text-[var(--ink)] font-medium">
+                          {formatBytes(currentJob.bytes_done) || '0 B'} / {formatBytes(currentJob.bytes_total)}
+                          {currentJobPct !== null ? ` (${currentJobPct}%)` : ''}
+                          {currentJobPct === 100 && currentJob.state === 'copying'
+                            ? ' · 待校验入库'
+                            : currentJob.state === 'checking'
+                              ? ' · 校验后入库'
+                              : ''}
+                        </span>
+                      ) : currentJob.bytes_done > 0 ? (
+                        <span className="text-[var(--ink)] font-medium">
+                          已存 {formatBytes(currentJob.bytes_done)}（大小未知）
+                        </span>
+                      ) : currentJob.state === 'copying' ? (
+                        <span className="text-[var(--text-dim)]">大小未知</span>
+                      ) : null}
+                      {currentJobRate ? (
+                        <span className="text-white/90">{currentJobRate}</span>
+                      ) : null}
+                      {currentJobEta ? (
+                        <span className="text-[var(--text-dim)]">{currentJobEta}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {currentCanPause ? (
+                      <GlassCapsule
+                        size="sm"
+                        disabled={currentBusy}
+                        onClick={() => void handlePauseJob(currentJob)}
+                      >
+                        {pausingMap[currentJob.job_id] ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <PauseCircle className="w-3 h-3" />
+                        )}
+                        {pausingMap[currentJob.job_id] ? '暂停中…' : '暂停'}
+                      </GlassCapsule>
+                    ) : null}
+                    {currentJob.item_id > 0 ? (
+                      <GlassCapsule
+                        size="sm"
+                        onClick={() => navigate(`/item/${currentJob.item_id}?tab=files`)}
+                      >
+                        查看文件
+                      </GlassCapsule>
+                    ) : null}
+                  </div>
+                </div>
+
+                {currentJobPct !== null ? (
+                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                      style={{ width: `${currentJobPct}%` }}
+                    />
+                  </div>
+                ) : null}
+
+              </div>
+            ) : null}
+
+            <div
+              className={[
+                'flex flex-wrap items-center justify-between gap-2 text-[11px]',
+                currentJob ? 'pt-2 border-t border-white/[0.06]' : '',
+              ].join(' ')}
+            >
+              <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                {!currentJob ? (
+                  <span className="text-[var(--text-dim)]">暂无任务正在保存</span>
+                ) : null}
+                <span className="text-white/90 tabular-nums">
+                  排队 {queueWaiting} 项
+                  {queueNextTitles.length > 0 ? (
+                    <span className="text-[var(--text-dim)] font-normal">
+                      ：{queueNextTitles.join('、')}
+                    </span>
+                  ) : null}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0 tabular-nums">
+                <button
+                  type="button"
+                  disabled={queuePaused === 0}
+                  onClick={jumpToAttention}
+                  className={[
+                    'px-2 py-0.5 rounded-full border border-[var(--stroke)] text-[11px]',
+                    queuePaused > 0
+                      ? 'bg-white/[0.08] text-[var(--gold)] cursor-pointer hover:border-[var(--stroke-hi)]'
+                      : 'bg-white/[0.04] text-[var(--text-faint)] cursor-default',
+                  ].join(' ')}
+                >
+                  暂停 {queuePaused}
+                </button>
+                <button
+                  type="button"
+                  disabled={queueFailed === 0}
+                  onClick={jumpToAttention}
+                  className={[
+                    'px-2 py-0.5 rounded-full border border-[var(--stroke)] text-[11px]',
+                    queueFailed > 0
+                      ? 'bg-white/[0.08] text-[var(--danger)] font-semibold cursor-pointer hover:border-[var(--danger)]'
+                      : 'bg-white/[0.04] text-[var(--text-faint)] cursor-default',
+                  ].join(' ')}
+                >
+                  需核对 {queueFailed}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {/* 未配置接收目录时明确引导，绝不自动授权，下方任务列表仍可查看 */}
         {canManage && !listQuery.isLoading && targets.length === 0 ? (
@@ -1497,7 +1721,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 ? `${counts[BUCKET_TABS.find((t) => t.key === bucket)?.countKey ?? 'all']} 项`
                 : `${jobs.length} 项`
           }
-          subtitle="中断后可用的断点最多保留 24 小时"
+          subtitle="暂存最多保留 24 小时，能否续传取决于片源支持"
         />
 
         {/* 状态筛选与关键词搜索 */}
@@ -1728,6 +1952,34 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           <div className="space-y-2.5">
             {jobs.map((job) => {
               const controllable = Boolean((job.can_pause && !job.pausing) || job.can_retry);
+              if (currentJob && job.job_id === currentJob.job_id) {
+                return (
+                  <div
+                    key={job.job_id}
+                    className={[
+                      'px-3.5 py-2.5 rounded-xl border text-[11px] flex flex-wrap items-center justify-between gap-2',
+                      selectedJobIds.has(job.job_id)
+                        ? 'border-[var(--accent)] bg-[var(--soft)]'
+                        : 'border-[var(--stroke)] bg-white/[0.03]',
+                    ].join(' ')}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {controllable ? (
+                        <input
+                          type="checkbox"
+                          aria-label={`选择当前任务 ${currentJobTitle}`}
+                          checked={selectedJobIds.has(job.job_id)}
+                          disabled={currentBusy}
+                          onChange={() => toggleJobSelected(job)}
+                          className="w-3.5 h-3.5 accent-[var(--accent)] cursor-pointer shrink-0"
+                        />
+                      ) : null}
+                      <span className="text-[var(--ink)] font-medium">当前处理中</span>
+                      <span className="text-[var(--text-dim)]">进度与快捷操作见上方队列总览</span>
+                    </div>
+                  </div>
+                );
+              }
               return (
                 <LocalCopyJobCard
                   key={job.job_id}

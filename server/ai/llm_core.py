@@ -31,6 +31,106 @@ class LLMFuseTrippedError(RuntimeError):
     """Raised when one of the 7 hard LLM safety fuses blocks execution."""
 
 
+# Response text can contain a copy of the input or even a credential. Only
+# return allowlisted categories and actions to readers and the usage ledger.
+_REJECTION_HINTS = {
+    "context": "输入或预留的输出超出模型长度限制。请检查模型的上下文上限。",
+    "model": "当前模型不可用。请在 AI 模型设置里刷新列表，核对所选模型和访问权限。",
+    "quota": "服务商提示额度不足。请先核对该模型的可用额度。",
+    "policy": "服务商的内容策略拒绝了这次请求。可以继续查看原有资料。",
+    "account": "服务商拒绝了当前账号的访问。请在 AI 模型设置里检查连接和权限。",
+    "tokens": "服务商不接受这次输出长度参数。请核对所选模型的输出限制。",
+    "temperature": "服务商不接受当前温度设置。请在 AI 模型设置里核对该模型的温度。",
+    "messages": "服务商不接受这次消息的角色或格式。请检查模型是否支持带系统消息的对话。",
+    "format": "服务商未能解析这次请求。请核对接口是否兼容对话模型。",
+    "empty": "服务商没有返回可用内容。请检查该模型的服务状态。",
+    "parameter": "服务商不接受这次请求中的参数。请在 AI 模型设置里测试当前配置。",
+    "upstream": "服务商暂时没有可用的模型线路。请稍后再试。",
+    "unknown": "服务商拒绝了这次请求，具体原因未能确认。请稍后再试或检查模型连接。",
+}
+
+
+def _rejection(resp: httpx.Response) -> tuple[str, str]:
+    """Classify locally, returning (safe category, explicitly unsupported switch)."""
+    if len(resp.content) > 64 * 1024:
+        return "unknown", ""
+    try:
+        obj = resp.json()
+    except (ValueError, RecursionError):
+        obj = resp.text[:512]
+    if isinstance(obj, list):
+        obj = obj[0] if obj else {}
+    if isinstance(obj, dict):
+        obj = obj.get("error") or obj.get("detail") or obj
+    if isinstance(obj, list):
+        obj = obj[0] if obj else {}
+    fields = obj if isinstance(obj, dict) else {"message": obj}
+    # Prefer a service's structured reason over prose. Its message can
+    # quote a different field, a user excerpt, or a suggested workaround.
+    code = fields.get("code") or fields.get("type")
+    if isinstance(code, str):
+        kind = {
+            "content_policy_violation": "policy", "content_filter": "policy",
+            "context_length_exceeded": "context", "empty_response": "empty",
+            "insufficient_quota": "quota", "insufficient_balance": "quota",
+            "model_not_found": "model", "model_not_available": "model",
+            "model_not_allowed": "account", "invalid_api_key": "account",
+            "all_fallbacks_failed": "upstream", "no_fallback_available": "upstream",
+            "invalid_json": "format", "invalid_json_schema": "format",
+            "unsupported_input_modality": "messages",
+        }.get(code.lower())
+        if kind:
+            return kind, ""
+    param = fields.get("param")
+    param = param.lower().strip() if isinstance(param, str) else ""
+    if not param and isinstance(fields.get("loc"), list):
+        parts = [v for v in fields["loc"] if isinstance(v, str) and v != "body"]
+        param = parts[0].lower() if parts else ""
+    parts = [str(fields[k])[:512] for k in ("code", "type", "status", "param", "message", "msg")
+             if isinstance(fields.get(k), str)]
+    msg = " ".join(parts).lower()
+    # Treat a policy or billing refusal as final even if the message also
+    # mentions a thinking model. Retrying that request cannot fix it.
+    for kind, pattern in (
+        ("policy", r"content[_ ](?:policy|filter)|safety[_ ](?:filter|policy)|moderation[_ ](?:blocked|error)|内容审核|敏感内容"),
+        ("quota", r"insufficient[_ ](?:quota|balance|credit)|quota[_ ]exceeded|out of credits|余额不足|额度不足"),
+        ("account", r"invalid[_ ]api[_ ]key|permission[_ ]denied|unauthori[sz]ed|access[_ ]denied|无权访问"),
+        ("context", r"context[_ ]length|context window|prompt too long|too many input tokens|maximum context|上下文.{0,10}(超|长)"),
+        ("upstream", r"no (?:available |eligible |healthy )?(?:providers?|endpoints?)|upstream[_ ]unavailable|无可用渠道"),
+        ("model", r"model[_ ]not[_ ]found|(?:invalid|unknown|unsupported)[_ ]model|model.{0,90}(?:does not exist|not found|not available)|模型不存在"),
+    ):
+        if re.search(pattern, msg):
+            return kind, ""
+    unsupported = re.search(
+        r"unknown[_ ](?:field|argument|parameter)|unrecognized|extra[_ ](?:inputs|fields|forbidden)|"
+        r"not (?:supported|allowed|permitted|recognized)|does not support|unsupported|unexpected (?:keyword|field)|不支持|未知字段",
+        msg,
+    )
+    if param:
+        if param.startswith(("messages.", "messages[")) or param in ("role", "messages"):
+            return "messages", ""
+        if param in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+            return "tokens", ""
+        if param == "temperature":
+            return "temperature", ""
+        if param == "model":
+            return "model", ""
+        if unsupported and param in ("thinking", "reasoning_effort"):
+            return "parameter", param
+        return "parameter", ""
+    if unsupported:
+        for key in ("thinking", "reasoning_effort"):
+            if re.search(r"\b" + key + r"\b", msg):
+                return "parameter", key
+    if "temperature" in msg:
+        return "temperature", ""
+    if re.search(r"\bmax_(?:completion_|output_)?tokens\b", msg):
+        return "tokens", ""
+    if unsupported or re.search(r"invalid[_ ](?:parameter|argument)|参数错误", msg):
+        return "parameter", ""
+    return "unknown", ""
+
+
 LLM_TASK_SLOTS = {
     "search": "语义搜片与意图理解",
     "translate": "标题简介补译与字幕精译",
@@ -276,6 +376,9 @@ class LLMCore:
                 (json.dumps(payload, ensure_ascii=False), utc_now_iso()),
             )
         self.cfg = cfg
+        # A saved profile can switch a proxy or service account even when
+        # the visible endpoint and model are unchanged.
+        self._no_thinking_endpoints.clear()
         return cfg
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -362,6 +465,7 @@ class LLMCore:
         return {"ok": True, "deleted": existed, "items": self.list_profiles()}
 
     def reset_breaker(self) -> None:
+        self._no_thinking_endpoints.clear()
         self._consecutive_errors = 0
         self._circuit_tripped = False
         self._trip_reason = ""
@@ -480,13 +584,15 @@ class LLMCore:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:
             resp = client.post(url, headers=headers, json=body)
-            if resp.status_code == 400 and (
-                "thinking" in body or ("reasoning_effort" in body and "reasoning" in resp.text.lower())
-            ):
-                self._no_thinking_endpoints.add(signature)
-                body.pop("thinking", None)
-                body.pop("reasoning_effort", None)
-                resp = client.post(url, headers=headers, json=body)
+            if resp.status_code == 400 and ("thinking" in body or "reasoning_effort" in body):
+                _, switch = _rejection(resp)
+                if switch and switch in body:
+                    # Keep the compatibility retry only for a rejected optional
+                    # field. Don't resend unrelated requests or cache a guess.
+                    fallback = {k: v for k, v in body.items() if k != switch}
+                    resp = client.post(url, headers=headers, json=fallback)
+                    if resp.is_success:
+                        self._no_thinking_endpoints.add(signature)
             return resp
 
     @staticmethod
@@ -684,7 +790,8 @@ class LLMCore:
                     f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
                 )
 
-        # Fuse #2: cap max_tokens <= 4096 & disable reasoning thinking (with P1-3 auto-strip fallback on HTTP 400)
+        # Limit the output and request reasoning-off when supported. A generic
+        # 400 is never sufficient evidence to change that setting or retry.
         capped_max = min(max(64, int(max_tokens)), MAX_OUTPUT_TOKENS_HARD)
         body: dict[str, Any] = {
             "model": profile["model"],
@@ -701,8 +808,8 @@ class LLMCore:
             try:
                 resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
             except httpx.HTTPError as exc:
-                self._handle_transient_error(task_type, est_in, f"Network error: {exc}", user_id=user_id, profile=profile)
-                raise LLMFuseTrippedError(f"LLM 请求网络异常：{exc}") from exc
+                self._handle_transient_error(task_type, est_in, "network error", user_id=user_id, profile=profile)
+                raise LLMFuseTrippedError("模型请求未能完成，请检查服务连接或代理后重试。") from exc
 
             # Fuse #3: 401/402/403 -> immediate global trip on strike 1 (0 retries!)
             if resp.status_code in (401, 402, 403):
@@ -711,6 +818,15 @@ class LLMCore:
                 self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(self._trip_reason)
 
+            if resp.status_code in (400, 422):
+                category, _ = _rejection(resp)
+                code = f"HTTP {resp.status_code}"
+                phase = {"story_plan": "小说大纲", "story": "小说正文"}.get(normalize_task_slot(task_type), "模型请求")
+                self._handle_transient_error(task_type, est_in, f"{code} {category}", user_id=user_id, profile=profile)
+                hint = _REJECTION_HINTS[category]
+                if self._circuit_tripped:
+                    hint += " 连续异常后已暂停，请在 AI 模型设置里检查后恢复。"
+                raise LLMFuseTrippedError(f"{phase}未完成（{code}）。{hint}")
             if resp.status_code >= 400:
                 self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 返回错误 HTTP {resp.status_code}")
@@ -722,8 +838,8 @@ class LLMCore:
                 blocked = finish in {"content_filter", "safety", "prohibited_content", "recitation", "blocklist"}
                 raw_text = "" if blocked else str(choice["message"]["content"] or "")
             except Exception as exc:
-                self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}", user_id=user_id, profile=profile)
-                raise LLMFuseTrippedError(f"LLM 响应格式异常：{exc}") from exc
+                self._handle_transient_error(task_type, est_in, "malformed response", user_id=user_id, profile=profile)
+                raise LLMFuseTrippedError("模型返回格式异常，请在 AI 模型设置里核对接口兼容性。") from exc
 
             if blocked:
                 self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile)

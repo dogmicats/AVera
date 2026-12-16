@@ -4,6 +4,7 @@ import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
+import '../pages/detail_page.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import 'ambient_backdrop.dart';
@@ -20,6 +21,14 @@ String _scopeKeyFor(AveraAppState app) =>
 
 String _str(dynamic raw) => raw is String ? raw.trim() : '';
 
+String _firstStr(List<dynamic> values) {
+  for (final v in values) {
+    final s = _str(v);
+    if (s.isNotEmpty) return s;
+  }
+  return '';
+}
+
 int? _intOf(dynamic raw) {
   if (raw is int) return raw;
   if (raw is num && raw.isFinite && raw.toInt() == raw) return raw.toInt();
@@ -35,6 +44,52 @@ int? _posInt(dynamic raw) {
 int? _nonNegInt(dynamic raw) {
   final v = _intOf(raw);
   return (v != null && v >= 0) ? v : null;
+}
+
+double? _posDouble(dynamic raw) {
+  if (raw is num && raw.isFinite && raw > 0) return raw.toDouble();
+  if (raw is String) {
+    final v = double.tryParse(raw.trim());
+    if (v != null && v.isFinite && v > 0) return v;
+  }
+  return null;
+}
+
+int? _nonNegRoundedInt(dynamic raw) {
+  if (raw is int) return raw >= 0 ? raw : null;
+  if (raw is num && raw.isFinite && raw >= 0) return raw.round();
+  if (raw is String) {
+    final v = double.tryParse(raw.trim());
+    if (v != null && v.isFinite && v >= 0) return v.round();
+  }
+  return null;
+}
+
+String _formatRateBps(double bps) {
+  if (!bps.isFinite || bps <= 0) return '';
+  if (bps >= 1024 * 1024 * 1024) {
+    return '${(bps / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB/s';
+  }
+  if (bps >= 1024 * 1024) {
+    return '${(bps / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+  if (bps >= 1024) {
+    return '${(bps / 1024).toStringAsFixed(0)} KB/s';
+  }
+  return '${bps.round()} B/s';
+}
+
+String _formatEtaSeconds(int seconds) {
+  if (seconds < 0) return '';
+  if (seconds < 60) return '约 ${seconds < 1 ? 1 : seconds} 秒';
+  final mins = seconds ~/ 60;
+  final remSec = seconds % 60;
+  if (mins < 60) {
+    return remSec > 0 ? '约 $mins 分 $remSec 秒' : '约 $mins 分钟';
+  }
+  final hours = mins ~/ 60;
+  final remMin = mins % 60;
+  return remMin > 0 ? '约 $hours 小时 $remMin 分' : '约 $hours 小时';
 }
 
 List<String> _strListOf(dynamic raw) {
@@ -298,6 +353,7 @@ class LocalCopyJob {
   const LocalCopyJob({
     required this.jobId,
     this.itemId = 0,
+    this.canonicalKey = '',
     this.sourceId = 0,
     this.number = '',
     this.title = '',
@@ -310,6 +366,8 @@ class LocalCopyJob {
     this.copiedBytes = 0,
     this.totalBytes = 0,
     this.progressOverride,
+    this.rateBps,
+    this.etaSeconds,
     this.resumeBytes = 0,
     this.canPause = false,
     this.pausing = false,
@@ -325,6 +383,7 @@ class LocalCopyJob {
 
   final String jobId;
   final int itemId;
+  final String canonicalKey;
   final int sourceId;
   final String number;
   final String title;
@@ -337,6 +396,8 @@ class LocalCopyJob {
   final int copiedBytes;
   final int totalBytes;
   final double? progressOverride;
+  final double? rateBps;
+  final int? etaSeconds;
   final int resumeBytes;
   final bool canPause;
   final bool pausing;
@@ -356,13 +417,27 @@ class LocalCopyJob {
       state == 'indexing' ||
       pausing;
 
+  bool get isRunningStage =>
+      state == 'copying' || state == 'checking' || state == 'indexing';
+
   bool get isFinished => state == 'ready';
+
+  bool get hasKnownTotal => totalBytes > 0;
+
+  String get detailKey {
+    final ck = canonicalKey.trim();
+    if (ck.isNotEmpty) return ck;
+    return '';
+  }
 
   double? get progressRatio {
     if (totalBytes > 0) {
       return (copiedBytes / totalBytes).clamp(0.0, 1.0);
     }
-    return progressOverride;
+    if (progressOverride != null && progressOverride! > 0) {
+      return progressOverride;
+    }
+    return null;
   }
 
   String get stateLabel {
@@ -428,27 +503,34 @@ class LocalCopyJob {
       prog = (d > 1.0 ? d / 100.0 : d).clamp(0.0, 1.0);
     }
     return LocalCopyJob(
-      jobId: _str(j['job_id'] ?? j['id']),
+      jobId: _firstStr([j['job_id'], j['id']]),
       itemId: _nonNegInt(j['item_id']) ?? 0,
+      canonicalKey: _str(j['canonical_key']),
       sourceId: _nonNegInt(j['source_id']) ?? 0,
-      number: _str(j['number'] ?? j['item_number']),
-      title: _str(j['title'] ?? j['item_title']),
-      sourceTitle: _str(j['source_title'] ?? j['version_label'] ?? j['label']),
+      number: _firstStr([j['number'], j['item_number']]),
+      title: _firstStr([j['title'], j['item_title']]),
+      sourceTitle: _firstStr([
+        j['source_title'],
+        j['version_label'],
+        j['label'],
+      ]),
       filename: mediaDisplayName(
-        _str(j['filename'] ?? j['source_filename'] ?? j['file_name']),
+        _firstStr([j['filename'], j['source_filename'], j['file_name']]),
       ),
       sourceLibraryName: _sanitizeLabel(
-        _str(j['source_library_name'] ?? j['library_name']),
+        _firstStr([j['source_library_name'], j['library_name']]),
       ),
-      targetLibraryKey: _str(j['target_library_key'] ?? j['target_key']),
+      targetLibraryKey: _firstStr([j['target_library_key'], j['target_key']]),
       targetLibraryName: _sanitizeLabel(
-        _str(j['target_library_name'] ?? j['target_name']),
+        _firstStr([j['target_library_name'], j['target_name']]),
         fallback: '本地片库',
       ),
       state: _str(j['state'] ?? j['status']).toLowerCase(),
       copiedBytes: copied,
       totalBytes: total,
       progressOverride: prog,
+      rateBps: _posDouble(j['rate_bps']),
+      etaSeconds: _nonNegRoundedInt(j['eta_seconds']),
       resumeBytes: _nonNegInt(j['resume_bytes']) ?? 0,
       canPause: j['can_pause'] == true,
       pausing: j['pausing'] == true,
@@ -543,6 +625,55 @@ class LocalCopyItemData {
   }
 }
 
+class LocalCopyQueueSnapshot {
+  const LocalCopyQueueSnapshot({
+    this.current,
+    this.waiting = 0,
+    this.nextTitles = const [],
+    this.paused = 0,
+    this.failed = 0,
+  });
+
+  final LocalCopyJob? current;
+  final int waiting;
+  final List<String> nextTitles;
+  final int paused;
+  final int failed;
+
+  bool get hasRunningOrWaiting => current != null || waiting > 0;
+
+  static LocalCopyQueueSnapshot? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final m = Map<String, dynamic>.from(raw);
+    LocalCopyJob? cur;
+    final rawCur = m['current'];
+    if (rawCur is Map) {
+      final parsed = LocalCopyJob.fromJson(Map<String, dynamic>.from(rawCur));
+      if (parsed.jobId.isNotEmpty && const {'copying', 'checking', 'indexing'}.contains(parsed.state)) {
+        cur = parsed;
+      }
+    }
+    final nextTitles = <String>[];
+    final rawNext = m['next_titles'];
+    if (rawNext is List) {
+      for (final entry in rawNext) {
+        final cleaned = _sanitizeLabel(_str(entry));
+        if (cleaned.isNotEmpty) {
+          nextTitles.add(cleaned);
+          if (nextTitles.length >= 3) break;
+        }
+      }
+    }
+    return LocalCopyQueueSnapshot(
+      current: cur,
+      waiting: _nonNegInt(m['waiting']) ?? 0,
+      nextTitles: List<String>.unmodifiable(nextTitles),
+      paused: _nonNegInt(m['paused']) ?? 0,
+      failed: _nonNegInt(m['failed']) ?? 0,
+    );
+  }
+}
+
 class LocalCopyListData {
   const LocalCopyListData({
     required this.canManage,
@@ -551,6 +682,7 @@ class LocalCopyListData {
     required this.hasMore,
     required this.targets,
     required this.hasTargetsField,
+    this.queue,
   });
 
   final bool canManage;
@@ -559,6 +691,7 @@ class LocalCopyListData {
   final bool hasMore;
   final List<LocalCopyTarget> targets;
   final bool hasTargetsField;
+  final LocalCopyQueueSnapshot? queue;
 
   factory LocalCopyListData.fromJson(Map<String, dynamic> j) {
     final jobs =
@@ -580,6 +713,7 @@ class LocalCopyListData {
                   .toList()
               : const [],
       hasTargetsField: hasTargets,
+      queue: LocalCopyQueueSnapshot.fromJson(j['queue']),
     );
   }
 }
@@ -873,6 +1007,56 @@ Future<bool> _confirmDiscardJob(BuildContext context, LocalCopyJob job) async {
   return ok == true;
 }
 
+String _transferred(int bytes) => bytes > 0 ? sizeText(bytes) : '0 B';
+
+String _jobProgressDetailText(LocalCopyJob job) {
+  final ratio = job.progressRatio;
+  final pct = ratio != null ? '${(ratio * 100).floor()}%' : '';
+  if (job.pausing) {
+    if (job.totalBytes > 0) {
+      return '正在暂停 · $pct · ${_transferred(job.copiedBytes)} / ${sizeText(job.totalBytes)}';
+    }
+    if (job.copiedBytes > 0) {
+      return '正在暂停 · 已复制 ${sizeText(job.copiedBytes)}';
+    }
+    return '正在暂停';
+  }
+  switch (job.state) {
+    case 'checking':
+      return ratio != null && ratio >= 1.0
+          ? '已传 100% · 正在校验，尚未完成'
+          : '正在校验，尚未完成';
+    case 'indexing':
+      return ratio != null && ratio >= 1.0
+          ? '已传 100% · 正在入库，尚未完成'
+          : '正在入库，尚未完成';
+    case 'copying':
+      if (job.totalBytes > 0) {
+        return '$pct · ${_transferred(job.copiedBytes)} / ${sizeText(job.totalBytes)}';
+      }
+      if (job.copiedBytes > 0) {
+        return '已复制 ${sizeText(job.copiedBytes)} · 大小未知';
+      }
+      return '复制中 · 大小未知';
+    case 'queued':
+      return job.totalBytes > 0 ? '排队中 · ${sizeText(job.totalBytes)}' : '排队等候中';
+    default:
+      return '';
+  }
+}
+
+String _jobSpeedEtaText(LocalCopyJob job) {
+  if (job.state != 'copying' || job.pausing) return '';
+  final rate = job.rateBps != null ? _formatRateBps(job.rateBps!) : '';
+  final eta = job.etaSeconds != null ? _formatEtaSeconds(job.etaSeconds!) : '';
+  if (rate.isNotEmpty && eta.isNotEmpty) {
+    return '当前文件 $rate · 剩余 $eta';
+  }
+  if (rate.isNotEmpty) return '当前文件 $rate';
+  if (eta.isNotEmpty) return '当前文件剩余 $eta';
+  return '';
+}
+
 Widget _buildJobCard({
   required LocalCopyJob job,
   required AveraPalette pal,
@@ -882,6 +1066,7 @@ Widget _buildJobCard({
   bool selectable = false,
   bool selected = false,
   ValueChanged<bool>? onToggleSelect,
+  VoidCallback? onOpenDetail,
   VoidCallback? onPause,
   VoidCallback? onRetry,
   VoidCallback? onDiscard,
@@ -894,10 +1079,14 @@ Widget _buildJobCard({
       job.filename.isNotEmpty && job.filename != versionText
           ? job.filename
           : '';
+  final activeProgressText = job.isActive ? _jobProgressDetailText(job) : '';
+  final speedEtaText = job.isActive ? _jobSpeedEtaText(job) : '';
   final bytesText =
-      job.totalBytes > 0
-          ? '${sizeText(job.copiedBytes)} / ${sizeText(job.totalBytes)}'
-          : (job.copiedBytes > 0 ? '已复制 ${sizeText(job.copiedBytes)}' : '');
+      activeProgressText.isNotEmpty
+          ? ''
+          : (job.totalBytes > 0
+              ? '${_transferred(job.copiedBytes)} / ${sizeText(job.totalBytes)}'
+              : (job.copiedBytes > 0 ? '已复制 ${sizeText(job.copiedBytes)}' : ''));
   final metaParts = <String>[
     if (job.sourceLibraryName.isNotEmpty) '来自 ${job.sourceLibraryName}',
     if (job.targetLibraryName.isNotEmpty) '存到 ${job.targetLibraryName}',
@@ -907,6 +1096,20 @@ Widget _buildJobCard({
   final showPause = canManage && job.canPause && !job.pausing;
   final showRetry = canManage && job.canRetry && !job.pausing;
   final showDiscard = canManage && job.canDiscard && !job.pausing;
+  final canOpenWork = showWorkHeading && onOpenDetail != null && job.detailKey.isNotEmpty;
+
+  final headingText = Text(
+    showWorkHeading
+        ? job.workHeading
+        : (versionText.isNotEmpty ? versionText : job.workHeading),
+    maxLines: 2,
+    overflow: TextOverflow.ellipsis,
+    style: const TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: AveraTokens.textPrimary,
+    ),
+  );
 
   return Container(
     width: double.infinity,
@@ -944,20 +1147,25 @@ Widget _buildJobCard({
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    showWorkHeading
-                        ? job.workHeading
-                        : (versionText.isNotEmpty
-                            ? versionText
-                            : job.workHeading),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: AveraTokens.textPrimary,
-                    ),
-                  ),
+                  if (canOpenWork)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onOpenDetail,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Flexible(child: headingText),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: pal.ink,
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    headingText,
                   if (showWorkHeading && versionText.isNotEmpty) ...[
                     const SizedBox(height: 2),
                     Text(
@@ -1029,6 +1237,36 @@ Widget _buildJobCard({
               backgroundColor: pal.cardHi,
             ),
           ),
+          if (activeProgressText.isNotEmpty || speedEtaText.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              children: [
+                if (activeProgressText.isNotEmpty)
+                  Text(
+                    activeProgressText,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color:
+                          job.state == 'checking' || job.state == 'indexing'
+                              ? pal.ink
+                              : AveraTokens.textDim,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                if (speedEtaText.isNotEmpty)
+                  Text(
+                    speedEtaText,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: pal.ink,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+              ],
+            ),
+          ],
         ],
         if (!job.isFinished && job.resumeBytes > 0) ...[
           const SizedBox(height: 5),
@@ -1041,7 +1279,7 @@ Widget _buildJobCard({
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
-        ] else if ((job.state == 'paused' || job.state == 'failed') &&
+        ] else if (job.state == 'failed' &&
             !job.verifyOnly &&
             job.resumeBytes == 0 &&
             job.canRetry) ...[
@@ -1095,7 +1333,7 @@ Widget _buildJobCard({
                               ? '重新核对'
                               : job.resumeBytes > 0
                               ? '继续复制'
-                              : '重新复制'),
+                              : job.state == 'paused' ? '开始复制' : '重新复制'),
                   active: true,
                   fontSize: 11,
                   padH: 10,
@@ -1115,7 +1353,10 @@ Widget _buildJobCard({
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: busy ? null : onDiscard,
-                  child: const Text('丢弃暂存', style: TextStyle(fontSize: 11.5)),
+                  child: Text(
+                    job.resumeBytes > 0 ? '丢弃暂存' : '移除任务',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
                 ),
             ],
           ),
@@ -2172,7 +2413,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   String _tasksNotice = '';
   bool _tasksNoticeIsError = false;
   LocalCopyCounts _counts = const LocalCopyCounts();
+  LocalCopyQueueSnapshot? _queue;
   List<LocalCopyJob> _jobs = const [];
+  Set<String> _firstPageJobIds = <String>{};
+  bool _hasExtraPages = false;
   bool _tasksHasMore = false;
   List<LocalCopyTarget> _targets = const [];
   bool _targetsKnown = false;
@@ -2183,6 +2427,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   int _tasksSeq = 0;
   int _sessionGen = 0;
   Timer? _pollTimer;
+  Duration? _pollCadence;
   bool _pollInFlight = false;
 
   // --- Batch tab state ---
@@ -2241,7 +2486,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     if (_appResumed == resumed) return;
     _appResumed = resumed;
     _syncPollTimer();
-    if (resumed && _tab == 0 && _hasActiveTasks && !_pollInFlight) {
+    if (resumed && _routeCurrent && _tab == 0 && !_pollInFlight && !_tasksLoading && !_tasksLoadingMore) {
       unawaited(_loadTasks(reset: true, silent: true));
     }
   }
@@ -2268,7 +2513,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     _pollTimer?.cancel();
     _pollTimer = null;
     _jobs = const [];
+    _firstPageJobIds = <String>{};
+    _hasExtraPages = false;
     _counts = const LocalCopyCounts();
+    _queue = null;
     _targets = const [];
     _targetsKnown = false;
     _selectedJobIds.clear();
@@ -2312,7 +2560,9 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   }
 
   bool get _hasActiveTasks =>
-      _counts.active > 0 || _jobs.any((j) => j.isActive);
+      _counts.active > 0 ||
+      (_queue?.hasRunningOrWaiting ?? false) ||
+      _jobs.any((j) => j.isActive);
 
   void _syncPollTimer() {
     final shouldPoll =
@@ -2324,25 +2574,36 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         !_selectMode &&
         !_batchControlling &&
         _busyJobIds.isEmpty &&
-        _hasActiveTasks;
+        _canManage &&
+        (_hasActiveTasks || _queue != null);
     if (!shouldPoll) {
       _pollTimer?.cancel();
       _pollTimer = null;
       return;
     }
-    _pollTimer ??= Timer.periodic(_kPollInterval, (_) {
+    final cadence = _queue?.current?.pausing == true
+        ? const Duration(milliseconds: 900)
+        : _hasActiveTasks ? const Duration(milliseconds: 2500)
+        : const Duration(seconds: 12);
+    if (_pollCadence != cadence) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _pollCadence = cadence;
+    }
+    _pollTimer ??= Timer.periodic(cadence, (_) {
       if (!mounted ||
           _tab != 0 ||
           !_routeCurrent ||
           !_appResumed ||
           _pollInFlight ||
+          _tasksLoading ||
           _tasksLoadingMore ||
           _selectMode ||
           _batchControlling ||
           _busyJobIds.isNotEmpty) {
         return;
       }
-      if (!_hasActiveTasks) {
+      if (!_hasActiveTasks && _queue == null) {
         _syncPollTimer();
         return;
       }
@@ -2380,9 +2641,8 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
 
     final offset = reset ? 0 : _jobs.length;
     final seq = ++_tasksSeq;
-    if (silent) {
-      _pollInFlight = true;
-    } else {
+    _pollInFlight = silent;
+    if (!silent) {
       setState(() {
         if (reset) {
           _tasksLoading = _jobs.isEmpty;
@@ -2408,17 +2668,60 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       );
       if (!_isAlive(reqScope) || seq != _tasksSeq) return;
       final parsed = LocalCopyListData.fromJson(res);
+      // Only progress changed? Preserve previously loaded history. When a
+      // transition shifts the boundary, rebuild it from the server instead.
+      final keepHistory = reset && silent && _hasExtraPages && parsed.hasMore &&
+          parsed.counts.all == _counts.all && parsed.counts.active == _counts.active &&
+          parsed.counts.attention == _counts.attention && parsed.counts.ready == _counts.ready &&
+          parsed.jobs.length == _firstPageJobIds.length &&
+          parsed.jobs.every((job) => _firstPageJobIds.contains(job.jobId));
       setState(() {
         _manageUnsupported = false;
         _canManage = parsed.canManage;
         _counts = parsed.counts;
-        _tasksHasMore = parsed.hasMore;
+        _queue = parsed.queue;
         _mergeTargets(parsed.targets, known: parsed.hasTargetsField);
         if (reset) {
-          _jobs = parsed.jobs;
+          final freshIds = <String>{};
+          final freshJobs = <LocalCopyJob>[];
+          for (final job in parsed.jobs) {
+            if (freshIds.add(job.jobId)) freshJobs.add(job);
+          }
+          if (keepHistory) {
+            final preservedTail = _jobs
+                .where(
+                  (j) =>
+                      !_firstPageJobIds.contains(j.jobId) &&
+                      !freshIds.contains(j.jobId),
+                )
+                .toList();
+            final cur = parsed.queue?.current;
+            final updatedTail =
+                cur == null
+                    ? preservedTail
+                    : preservedTail
+                        .map((j) => j.jobId == cur.jobId ? cur : j)
+                        .toList();
+            _jobs = [...freshJobs, ...updatedTail];
+            if (updatedTail.isEmpty) {
+              _hasExtraPages = false;
+              _tasksHasMore = parsed.hasMore;
+            }
+          } else {
+            _jobs = freshJobs;
+            _hasExtraPages = false;
+            _tasksHasMore = parsed.hasMore;
+          }
+          _firstPageJobIds = freshIds;
         } else {
           final seen = _jobs.map((e) => e.jobId).toSet();
-          _jobs = [..._jobs, ...parsed.jobs.where((e) => seen.add(e.jobId))];
+          final appended =
+              parsed.jobs.where((e) => seen.add(e.jobId)).toList();
+          if (appended.isNotEmpty) {
+            _hasExtraPages = true;
+          }
+          _jobs = [..._jobs, ...appended];
+          _tasksHasMore = parsed.hasMore;
         }
         final validIds = _jobs.map((e) => e.jobId).toSet();
         _selectedJobIds.removeWhere((id) => !validIds.contains(id));
@@ -2447,7 +2750,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       }
       _syncPollTimer();
     } finally {
-      if (silent) _pollInFlight = false;
+      if (silent && seq == _tasksSeq) _pollInFlight = false;
     }
   }
 
@@ -2469,7 +2772,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     }
 
     final gen = _sessionGen;
+    _tasksSeq++;
+    _pollInFlight = false;
     setState(() {
+      _tasksLoadingMore = false;
       _busyJobIds.add(job.jobId);
       _tasksNotice = '';
       _tasksNoticeIsError = false;
@@ -2495,24 +2801,31 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       }
       final updated = action == 'discard' ? null : _extractJobFromResponse(res);
       setState(() {
-        if (updated != null) {
+        if (action == 'discard') {
+          _jobs = _jobs.where((j) => j.jobId != job.jobId).toList();
+          _firstPageJobIds.remove(job.jobId);
+        } else if (updated != null) {
           _jobs =
               _jobs.map((j) => j.jobId == updated.jobId ? updated : j).toList();
+          final q = _queue;
+          if (q != null && q.current?.jobId == updated.jobId) {
+            _queue = LocalCopyQueueSnapshot(
+              current: updated.isRunningStage ? updated : null,
+              waiting: q.waiting,
+              nextTitles: q.nextTitles,
+              paused: q.paused,
+              failed: q.failed,
+            );
+          }
         }
         _selectedJobIds.remove(job.jobId);
         _tasksNoticeIsError = false;
         if (action == 'discard') {
           _tasksNotice = '已永久清除「${job.workHeading}」的未完成任务与暂存文件（原片已保留）。';
-        } else if (updated != null) {
-          _tasksNotice =
-              updated.pausing
-                  ? '「${job.workHeading}」正在暂停。'
-                  : '「${job.workHeading}」状态已更新：${updated.stateLabel}。';
         } else {
-          _tasksNotice =
-              action == 'retry'
-                  ? '已提交核对并继续「${job.workHeading}」。'
-                  : '已更新「${job.workHeading}」状态。';
+          // A pending acknowledgement soon becomes stale. Render the latest
+          // job itself instead of pinning a conflicting status above it.
+          _tasksNotice = updated == null ? '已提交操作，请以任务列表为准。' : '';
         }
       });
       await _loadTasks(reset: true, silent: true);
@@ -2956,6 +3269,339 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     }
   }
 
+  Future<void> _openDetailForJob(LocalCopyJob job) async {
+    final key = job.detailKey;
+    if (key.isEmpty) return;
+    final app = AveraAppScope.of(context);
+    final reqScope = _scopeKeyFor(app);
+    if (!_isAlive(reqScope)) return;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: key)),
+    );
+    if (!_isAlive(reqScope)) return;
+    _syncPollTimer();
+    unawaited(_loadTasks(reset: true, silent: true));
+  }
+
+  void _jumpToBucket(String nextBucket) {
+    if (_bucket == nextBucket) return;
+    setState(() {
+      _bucket = nextBucket;
+      _selectedJobIds.clear();
+      _selectMode = false;
+    });
+    _loadTasks(reset: true);
+  }
+
+  Widget _buildQueueOverviewCard(AveraPalette pal) {
+    final q = _queue;
+    final isFiltered = _bucket != 'recent' || _taskQuery.isNotEmpty;
+    if (q == null) {
+      if (_tasksLoading && _jobs.isEmpty) return const SizedBox.shrink();
+      if (_tasksError.isNotEmpty && _jobs.isEmpty) return const SizedBox.shrink();
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: pal.card,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AveraTokens.stroke),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.storage_rounded, size: 16, color: pal.ink),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'NAS / 电脑保存队列 · 进行中 ${_counts.active} · 待处理 ${_counts.attention} · 已完成 ${_counts.ready}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AveraTokens.textDim,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final cur = q.current;
+    final curBusy =
+        cur != null && (_busyJobIds.contains(cur.jobId) || _batchControlling);
+    final curShowPause =
+        cur != null && _canManage && cur.canPause && !cur.pausing;
+    final curCanOpen = cur != null && cur.detailKey.isNotEmpty;
+    final curVersion = cur?.versionDisplay ?? '';
+    final curTarget = cur?.targetLibraryName ?? '';
+    final curSub = [
+      if (curVersion.isNotEmpty) curVersion,
+      if (curTarget.isNotEmpty) '存到 $curTarget',
+    ].join(' · ');
+    final curProgressText = cur != null ? _jobProgressDetailText(cur) : '';
+    final curSpeedEta = cur != null ? _jobSpeedEtaText(cur) : '';
+    final curStateColor = cur != null ? _jobStateColor(cur, pal) : pal.ink;
+
+    final attentionParts = <String>[
+      if (q.paused > 0) '暂停 ${q.paused}',
+      if (q.failed > 0) '需核对 ${q.failed}',
+    ];
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: pal.card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color:
+              cur != null
+                  ? pal.ink.withValues(alpha: 0.35)
+                  : AveraTokens.stroke,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.storage_rounded, size: 15, color: pal.ink),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  cur != null
+                      ? '正在保存到 NAS / 电脑'
+                      : (q.waiting > 0
+                          ? 'NAS / 电脑队列等候中'
+                          : 'NAS / 电脑保存队列'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+              ),
+              if (cur != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: curStateColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: curStateColor.withValues(alpha: 0.45),
+                      width: 0.6,
+                    ),
+                  ),
+                  child: Text(
+                    cur.stateLabel,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: curStateColor,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (cur != null) ...[
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (curCanOpen)
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _openDetailForJob(cur),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  cur.workHeading,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: AveraTokens.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 16,
+                                color: pal.ink,
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        Text(
+                          cur.workHeading,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: AveraTokens.textPrimary,
+                          ),
+                        ),
+                      if (curSub.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          curSub,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AveraTokens.textDim,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (curShowPause) ...[
+                  const SizedBox(width: 8),
+                  GlassCapsule(
+                    label: curBusy ? '处理中…' : '暂停',
+                    fontSize: 11,
+                    padH: 9,
+                    padV: 4,
+                    dim: curBusy,
+                    onTap: curBusy ? null : () => _controlSingleJob(cur, 'pause'),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 7),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: cur.progressRatio,
+                minHeight: 5,
+                color: pal.accent,
+                backgroundColor: pal.cardHi,
+              ),
+            ),
+            if (curProgressText.isNotEmpty || curSpeedEta.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              Wrap(
+                spacing: 8,
+                runSpacing: 2,
+                children: [
+                  if (curProgressText.isNotEmpty)
+                    Text(
+                      curProgressText,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color:
+                            cur.state == 'checking' || cur.state == 'indexing'
+                                ? pal.ink
+                                : AveraTokens.textDim,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  if (curSpeedEta.isNotEmpty)
+                    Text(
+                      curSpeedEta,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: pal.ink,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ] else if (q.waiting == 0 && q.paused == 0 && q.failed == 0) ...[
+            const SizedBox(height: 4),
+            Text(
+              '暂无任务正在保存',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AveraTokens.textDim,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          if (q.waiting > 0 || q.nextTitles.isNotEmpty) ...[
+            const SizedBox(height: 7),
+            Text(
+              q.nextTitles.isNotEmpty
+                  ? '下一批等候（${q.waiting > 0 ? q.waiting : q.nextTitles.length}）：${q.nextTitles.join(' · ')}${q.waiting > q.nextTitles.length ? ' 等' : ''}'
+                  : '下一批等候：${q.waiting} 项按序保存到 NAS / 电脑',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                height: 1.35,
+                color: AveraTokens.textDim,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          if (attentionParts.isNotEmpty) ...[
+            const SizedBox(height: 7),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '待处理：${attentionParts.join(' · ')}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: q.failed > 0 ? AveraTokens.danger : AveraTokens.gold,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (_bucket != 'attention')
+                  GestureDetector(
+                    onTap: () => _jumpToBucket('attention'),
+                    child: Text(
+                      '查看待处理 ›',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: pal.ink,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+          if (isFiltered) ...[
+            const SizedBox(height: 5),
+            const Text(
+              '这里显示全部任务的进度',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10.5, color: AveraTokens.textFaint),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildTasksTab(AveraPalette pal) {
     final controllable =
         _jobs.where((j) => (j.canPause || j.canRetry) && !j.pausing).toList();
@@ -2977,14 +3623,11 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
       children: [
-        _noticeBox(
-          '将影片保存到 AVera 所在电脑或 NAS 的片库（与手机「下载到此设备（离线）」独立）。仅对未完成任务提供单项二次确认丢弃暂存，原片始终保留。',
-          pal: pal,
-        ),
-        const SizedBox(height: 10),
         if (_manageUnsupported) ...[
           _noticeBox(_tasksError, pal: pal, highlight: true),
         ] else ...[
+          _buildQueueOverviewCard(pal),
+          const SizedBox(height: 10),
           if (_tasksNotice.isNotEmpty) ...[
             _noticeBox(
               _tasksNotice,
@@ -3272,7 +3915,8 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
             )
           else ...[
             for (final job in _jobs)
-              _buildJobCard(
+              if (_selectMode || job.jobId != _queue?.current?.jobId)
+                _buildJobCard(
                 job: job,
                 pal: pal,
                 canManage: _canManage,
@@ -3291,6 +3935,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                     }
                   });
                 },
+                onOpenDetail:
+                    job.detailKey.isNotEmpty
+                        ? () => _openDetailForJob(job)
+                        : null,
                 onPause: () => _controlSingleJob(job, 'pause'),
                 onRetry: () => _controlSingleJob(job, 'retry'),
                 onDiscard: () => _controlSingleJob(job, 'discard'),
@@ -4004,7 +4652,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
           children: [
             const NavHeader(
               title: '本地保存管理',
-              subtitle: '存到 AVera 所在电脑或 NAS 的片库',
+              subtitle: '网盘存到 NAS / 电脑 · 与手机离线和外部接收独立',
             ),
             if (!allowed)
               const Expanded(

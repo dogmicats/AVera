@@ -2497,7 +2497,7 @@ class SubtitlePlotService:
                     "canonical_key": canonical_key,
                     "style": store_style,
                     "fuse_tripped": True,
-                    "detail": str(exc),
+                    "detail": str(exc) + (" 已保留原稿。" if old.get("novelized") else ""),
                 }
             except Exception as exc:
                 if isinstance(exc, novel.IncompleteDraft):

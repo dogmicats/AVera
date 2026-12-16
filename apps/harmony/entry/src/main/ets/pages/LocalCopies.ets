@@ -1,6 +1,8 @@
+import { router } from '@kit.ArkUI';
 import { httpGet, httpPost } from '../common/Http';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { DetailParams } from '../common/Types';
 import { sizeText } from '../common/Util';
 
 interface LocalCopyTarget {
@@ -71,6 +73,7 @@ interface LocalCopyJob {
   part_count?: number;
   version_label?: string;
   source_label?: string;
+  label?: string;
   target_library_key?: string;
   target_library_name?: string;
   target_name?: string;
@@ -90,12 +93,22 @@ interface LocalCopyJob {
   resume_bytes?: number;
   progress?: number;
   percent?: number;
+  rate_bps?: number | null;
+  eta_seconds?: number | null;
   message?: string;
   error?: string;
   status_message?: string;
   reason?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+interface LocalCopyQueueSnapshot {
+  current?: LocalCopyJob | null;
+  waiting?: number;
+  next_titles?: string[];
+  paused?: number;
+  failed?: number;
 }
 
 interface LocalCopyCounts {
@@ -114,6 +127,7 @@ interface LocalCopyListResp {
   jobs?: LocalCopyJob[];
   items?: LocalCopyJob[];
   counts?: LocalCopyCounts;
+  queue?: LocalCopyQueueSnapshot | null;
   has_more?: boolean;
   max_choices?: number;
   message?: string;
@@ -156,6 +170,7 @@ interface LocalCopyJobActionResp {
   part_group?: number;
   part_number?: number;
   part_count?: number;
+  label?: string;
   target_library_key?: string;
   target_library_name?: string;
   target_name?: string;
@@ -175,6 +190,8 @@ interface LocalCopyJobActionResp {
   resume_bytes?: number;
   progress?: number;
   percent?: number;
+  rate_bps?: number | null;
+  eta_seconds?: number | null;
   updated_at?: string;
   message?: string;
   error?: string;
@@ -712,6 +729,9 @@ function lcJobTitle(j: LocalCopyJob): string {
 }
 
 function lcJobSourceLabel(j: LocalCopyJob): string {
+  if (j.label !== undefined && j.label.trim().length > 0) {
+    return lcSanitizeText(j.label, '视频版本');
+  }
   if (j.source_title !== undefined && j.source_title.trim().length > 0) {
     return lcSanitizeText(j.source_title, '视频版本');
   }
@@ -804,6 +824,82 @@ function lcJobIsActive(j: LocalCopyJob): boolean {
   return st === 'queued' || st === 'copying' || st === 'checking' || st === 'indexing';
 }
 
+function lcIsQueueCurrentState(j: LocalCopyJob | null | undefined): boolean {
+  if (j === undefined || j === null) {
+    return false;
+  }
+  const st: string = lcJobState(j);
+  return st === 'copying' || st === 'checking' || st === 'indexing';
+}
+
+function lcFormatRate(bps: number | null | undefined): string {
+  if (bps === undefined || bps === null || !Number.isFinite(bps) || bps <= 0) {
+    return '';
+  }
+  return `${sizeText(bps)}/s`;
+}
+
+function lcFormatEta(sec: number | null | undefined): string {
+  if (sec === undefined || sec === null || !Number.isFinite(sec) || sec <= 0) {
+    return '';
+  }
+  const totalSec: number = Math.ceil(sec);
+  if (totalSec < 60) {
+    return `约 ${totalSec} 秒`;
+  }
+  const mins: number = Math.floor(totalSec / 60);
+  const remSec: number = totalSec % 60;
+  if (mins < 60) {
+    return remSec > 0 ? `约 ${mins} 分 ${remSec} 秒` : `约 ${mins} 分钟`;
+  }
+  const hours: number = Math.floor(mins / 60);
+  const remMin: number = mins % 60;
+  return remMin > 0 ? `约 ${hours} 小时 ${remMin} 分` : `约 ${hours} 小时`;
+}
+
+function lcJobPercent(j: LocalCopyJob): number {
+  const total: number = lcJobTotalBytes(j);
+  if (total > 0 && lcJobCopiedBytes(j) >= total) {
+    return 100;
+  }
+  return Math.min(99, Math.floor(lcJobProgressRatio(j) * 100));
+}
+
+function lcContinueLabel(j: LocalCopyJob): string {
+  if (j.verify_only === true) {
+    return '重新核对';
+  }
+  if (lcJobResumeBytes(j) > 0) {
+    return '继续复制';
+  }
+  return lcJobState(j) === 'paused' ? '开始复制' : '重新复制';
+}
+
+function lcJobStageHint(j: LocalCopyJob): string {
+  if (j.pausing === true) {
+    return '正在等当前一小段写完';
+  }
+  const st: string = lcJobState(j);
+  if (st === 'checking') {
+    return '正在校验文件，校验通过后入库';
+  }
+  if (st === 'indexing') {
+    return '正在写入本地片库';
+  }
+  if (st === 'copying' && lcJobPercent(j) === 100) {
+    return '复制完成，还需校验和入库';
+  }
+  return '';
+}
+
+function lcJobUnknownSizeText(j: LocalCopyJob): string {
+  const copied: number = lcJobCopiedBytes(j);
+  if (copied > 0) {
+    return `已传输 ${sizeText(copied)} · 总大小未知`;
+  }
+  return '文件大小未知，等待服务端回报进度';
+}
+
 function lcJobStateBadge(j: LocalCopyJob): LocalCopyBadge {
   if (j.pausing === true) {
     return { text: '正在暂停', color: Theme.GOLD, bg: Theme.alphaOf(Theme.GOLD, 0.16) };
@@ -868,6 +964,7 @@ function lcExtractJob(parsed: LocalCopyJobActionResp | null): LocalCopyJob | nul
     part_group: parsed.part_group,
     part_number: parsed.part_number,
     part_count: parsed.part_count,
+    label: parsed.label,
     target_library_key: parsed.target_library_key,
     target_library_name: parsed.target_library_name,
     target_name: parsed.target_name,
@@ -887,6 +984,8 @@ function lcExtractJob(parsed: LocalCopyJobActionResp | null): LocalCopyJob | nul
     resume_bytes: parsed.resume_bytes,
     progress: parsed.progress,
     percent: parsed.percent,
+    rate_bps: parsed.rate_bps,
+    eta_seconds: parsed.eta_seconds,
     updated_at: parsed.updated_at,
     message: parsed.message
   };
@@ -907,6 +1006,7 @@ function lcMergeJob(prev: LocalCopyJob, next: LocalCopyJob): LocalCopyJob {
     part_count: next.part_count !== undefined ? next.part_count : prev.part_count,
     version_label: next.version_label !== undefined ? next.version_label : prev.version_label,
     source_label: next.source_label !== undefined ? next.source_label : prev.source_label,
+    label: next.label !== undefined ? next.label : prev.label,
     target_library_key: next.target_library_key !== undefined ? next.target_library_key : prev.target_library_key,
     target_library_name: next.target_library_name !== undefined ? next.target_library_name : prev.target_library_name,
     target_name: next.target_name !== undefined ? next.target_name : prev.target_name,
@@ -926,6 +1026,8 @@ function lcMergeJob(prev: LocalCopyJob, next: LocalCopyJob): LocalCopyJob {
     resume_bytes: next.resume_bytes !== undefined ? next.resume_bytes : prev.resume_bytes,
     progress: next.progress !== undefined ? next.progress : prev.progress,
     percent: next.percent !== undefined ? next.percent : prev.percent,
+    rate_bps: next.rate_bps !== undefined ? next.rate_bps : prev.rate_bps,
+    eta_seconds: next.eta_seconds !== undefined ? next.eta_seconds : prev.eta_seconds,
     message: next.message !== undefined ? next.message : prev.message,
     error: next.error !== undefined ? next.error : prev.error,
     status_message: next.status_message !== undefined ? next.status_message : prev.status_message,
@@ -1028,6 +1130,7 @@ export struct LocalCopyItemSheet {
   @Prop initialSourceId: number = 0;
   @Prop @Watch('onPageVisibleChange') pageVisible: boolean = true;
   onClose: () => void = () => {};
+  onOpenAll: (() => void) | undefined = undefined;
 
   @StorageProp('amaneThemeEpoch') themeEpoch: number = 0;
   @StorageProp('averaUserName') @Watch('syncIdentity') accountName: string = '';
@@ -1044,6 +1147,7 @@ export struct LocalCopyItemSheet {
   @State selectedTargetKey: string = '';
   @State selectedSourceId: number = 0;
   @State confirmSubmitOpen: boolean = false;
+  @State expandedDangerJobId: string = '';
   @State pendingDiscardJob: LocalCopyJob | null = null;
   @State errorText: string = '';
   @State noticeText: string = '';
@@ -1120,6 +1224,7 @@ export struct LocalCopyItemSheet {
     this.selectedTargetKey = '';
     this.selectedSourceId = 0;
     this.confirmSubmitOpen = false;
+    this.expandedDangerJobId = '';
     this.pendingDiscardJob = null;
     this.errorText = '';
     this.noticeText = '';
@@ -1473,9 +1578,9 @@ export struct LocalCopyItemSheet {
       if (updated !== null) {
         this.patchJob(updated);
         if (action === 'pause') {
-          this.noticeText = updated.pausing === true ? '已请求暂停，正在暂停中' : '任务已暂停';
+          this.noticeText = updated.pausing === true ? '正在等待当前一小段写完' : '任务已暂停';
         } else {
-          this.noticeText = '已提交继续，服务端将先核对来源和断点';
+          this.noticeText = lcJobResumeBytes(job) > 0 ? '已提交，将先核对断点' : '任务已加入队列';
         }
       } else {
         this.noticeText = action === 'pause' ? '已提交暂停请求' : '已提交核对与继续请求';
@@ -1533,6 +1638,7 @@ export struct LocalCopyItemSheet {
         return;
       }
       this.pendingDiscardJob = null;
+      this.expandedDangerJobId = '';
       this.removeJobById(jid);
       this.noticeText = '已永久清除该未完成任务及暂存文件，原片已保留';
       this.actingKey = '';
@@ -1544,6 +1650,20 @@ export struct LocalCopyItemSheet {
       const errMsg: string = e instanceof Error ? e.message : String(e);
       this.errorText = lcFriendlyError(errMsg, '丢弃暂存失败，请稍后重试');
       this.actingKey = '';
+    }
+  }
+
+  private openAllTasks(): void {
+    this.stopPoll();
+    this.onClose();
+    if (this.onOpenAll !== undefined) {
+      this.onOpenAll();
+      return;
+    }
+    try {
+      router.pushUrl({ url: 'pages/LocalCopiesPage' });
+    } catch (_e) {
+      // ignore
     }
   }
 
@@ -1594,14 +1714,23 @@ export struct LocalCopyItemSheet {
           .width('100%')
       }
 
+      if (lcJobStageHint(job).length > 0) {
+        Text(lcJobStageHint(job))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_DIM)
+          .width('100%')
+      }
+
       if (lcJobTotalBytes(job) > 0 && (lcJobIsActive(job) || lcJobState(job) === 'paused')) {
         Column({ space: 4 }) {
-          Row() {
-            Text(`${sizeText(lcJobCopiedBytes(job))} / ${sizeText(lcJobTotalBytes(job))}`)
+          Row({ space: Theme.G_XS }) {
+            Text(`${sizeText(lcJobCopiedBytes(job)) || '0 B'} / ${sizeText(lcJobTotalBytes(job))}`)
               .fontSize(Theme.T_META)
               .fontColor(Theme.TEXT_FAINT)
-            Blank()
-            Text(`${Math.round(lcJobProgressRatio(job) * 100)}%`)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(`${lcJobPercent(job)}%`)
               .fontSize(Theme.T_META)
               .fontColor(Theme.ACCENT_INK)
           }
@@ -1614,7 +1743,7 @@ export struct LocalCopyItemSheet {
               .borderRadius(2)
               .backgroundColor(Theme.CARD_HI)
             Column()
-              .width(`${Math.round(lcJobProgressRatio(job) * 100)}%`)
+              .width(`${lcJobPercent(job)}%`)
               .height(4)
               .borderRadius(2)
               .backgroundColor(Theme.ACCENT)
@@ -1622,15 +1751,37 @@ export struct LocalCopyItemSheet {
           .width('100%')
         }
         .width('100%')
+      } else if (lcJobTotalBytes(job) <= 0 && (lcJobIsActive(job) || lcJobState(job) === 'paused')) {
+        Text(lcJobUnknownSizeText(job))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_FAINT)
+          .width('100%')
+      }
+
+      if (lcFormatRate(job.rate_bps).length > 0 || lcFormatEta(job.eta_seconds).length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          if (lcFormatRate(job.rate_bps).length > 0) {
+            Text(`速度 ${lcFormatRate(job.rate_bps)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+              .margin({ right: Theme.G_S })
+          }
+          if (lcFormatEta(job.eta_seconds).length > 0) {
+            Text(`预计剩余 ${lcFormatEta(job.eta_seconds)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+          }
+        }
+        .width('100%')
       }
 
       if (lcJobResumeBytes(job) > 0) {
-        Text(`已保留暂存 ${sizeText(lcJobResumeBytes(job))} · 继续前自动核对来源与断点（最多保留 24 小时）`)
+        Text(`已保留 ${sizeText(lcJobResumeBytes(job))}，可以接着复制`)
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_DIM)
           .width('100%')
-      } else if (job.can_retry === true && job.verify_only !== true) {
-        Text('没有可用断点，需要从头复制')
+      } else if (job.can_retry === true && lcJobState(job) === 'failed' && job.verify_only !== true) {
+        Text('重试时将从头复制')
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_FAINT)
           .width('100%')
@@ -1668,7 +1819,7 @@ export struct LocalCopyItemSheet {
           }
 
           if (job.can_retry === true) {
-            Text(this.actingKey === `retry:${lcJobId(job)}` ? '提交中…' : (job.verify_only === true ? '重新核对' : (lcJobResumeBytes(job) > 0 ? '继续复制' : '重新复制')))
+            Text(this.actingKey === `retry:${lcJobId(job)}` ? '提交中…' : lcContinueLabel(job))
               .fontSize(Theme.T_META)
               .fontColor(Theme.ACCENT_INK)
               .backgroundColor(Theme.ACCENT_SOFT)
@@ -1683,20 +1834,42 @@ export struct LocalCopyItemSheet {
           }
 
           if (job.can_discard === true) {
-            Text('丢弃暂存')
-              .fontSize(Theme.T_META)
-              .fontColor(Theme.DANGER)
-              .backgroundColor(Theme.alphaOf(Theme.DANGER, 0.14))
-              .border({ width: 1, color: Theme.alphaOf(Theme.DANGER, 0.35) })
-              .borderRadius(Theme.R_PILL)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .margin({ top: 2 })
-              .opacity(this.isBusy() ? 0.5 : 1)
-              .onClick(() => {
-                if (!this.isBusy()) {
-                  this.pendingDiscardJob = job;
-                }
-              })
+            if (this.expandedDangerJobId === lcJobId(job)) {
+              Text('丢弃暂存')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.DANGER)
+                .backgroundColor(Theme.alphaOf(Theme.DANGER, 0.14))
+                .border({ width: 1, color: Theme.alphaOf(Theme.DANGER, 0.35) })
+                .borderRadius(Theme.R_PILL)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ right: Theme.G_XS, top: 2 })
+                .opacity(this.isBusy() ? 0.5 : 1)
+                .onClick(() => {
+                  if (!this.isBusy()) {
+                    this.pendingDiscardJob = job;
+                  }
+                })
+              Text('收起')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT_FAINT)
+                .padding({ left: 6, right: 6, top: 5, bottom: 5 })
+                .margin({ top: 2 })
+                .onClick(() => {
+                  this.expandedDangerJobId = '';
+                })
+            } else {
+              Text('更多')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT_DIM)
+                .backgroundColor(Theme.CARD_HI)
+                .border({ width: 1, color: Theme.STROKE })
+                .borderRadius(Theme.R_PILL)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ top: 2 })
+                .onClick(() => {
+                  this.expandedDangerJobId = lcJobId(job);
+                })
+            }
           }
         }
         .width('100%')
@@ -1769,6 +1942,28 @@ export struct LocalCopyItemSheet {
             .fontSize(Theme.T_META)
             .fontColor(Theme.TEXT_FAINT)
             .width('100%')
+
+          Row({ space: Theme.G_XS }) {
+            Text('统一查看全部进度、暂停与历史记录')
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text('全部保存任务 ›')
+              .fontSize(Theme.T_META)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .backgroundColor(Theme.ACCENT_SOFT)
+              .border({ width: 1, color: Theme.accentAlpha(0.35) })
+              .borderRadius(Theme.R_PILL)
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .onClick(() => {
+                this.openAllTasks();
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           if (this.errorText.length > 0) {
             Text(this.errorText)
@@ -2174,7 +2369,7 @@ export struct LocalCopyItemSheet {
                       (job: LocalCopyJob) => {
                         this.renderItemJobRow(job, lcJobStateBadge(job))
                       },
-                      (job: LocalCopyJob, idx: number) => `ijob-${idx}-${lcJobId(job)}-${lcJobState(job)}-${job.pausing === true ? 1 : 0}-${lcJobCopiedBytes(job)}-${this.actingKey}-${this.themeEpoch}`
+                      (job: LocalCopyJob, idx: number) => `ijob-${idx}-${lcJobId(job)}-${lcJobState(job)}-${job.pausing === true ? 1 : 0}-${lcJobCopiedBytes(job)}-${job.rate_bps ?? ''}-${job.eta_seconds ?? ''}-${this.expandedDangerJobId === lcJobId(job) ? 1 : 0}-${this.actingKey}-${this.themeEpoch}`
                     )
                   }
                   .width('100%')
@@ -2241,6 +2436,8 @@ export struct LocalCopyItemSheet {
 export struct LocalCopiesManageCard {
   @Prop @Watch('onHostVisibleChange') hostVisible: boolean = true;
   @Prop @Watch('onHostRefreshChange') refreshTick: number = 0;
+  @Prop standalone: boolean = false;
+  onOpenDetail: ((itemId: number) => void) | undefined = undefined;
 
   @StorageProp('amaneThemeEpoch') themeEpoch: number = 0;
   @StorageProp('averaUserName') @Watch('syncIdentity') accountName: string = '';
@@ -2262,6 +2459,12 @@ export struct LocalCopiesManageCard {
 
   @State targets: LocalCopyTarget[] = [];
   @State jobs: LocalCopyJob[] = [];
+  @State hasQueueSnapshot: boolean = false;
+  @State queueCurrent: LocalCopyJob | null = null;
+  @State queueWaiting: number = 0;
+  @State queueNextTitles: string[] = [];
+  @State queuePaused: number = 0;
+  @State queueFailed: number = 0;
   @State bucket: string = 'recent';
   @State searchInput: string = '';
   @State appliedQuery: string = '';
@@ -2271,9 +2474,11 @@ export struct LocalCopiesManageCard {
   @State countReady: number = 0;
   @State hasMoreJobs: boolean = false;
   @State maxChoices: number = DEFAULT_MAX_CHOICES;
+  @State batchSelectOpen: boolean = false;
   @State selectedJobIds: string[] = [];
   @State pendingControlAction: string = '';
   @State controlReceipt: ControlReceiptView | null = null;
+  @State expandedDangerJobId: string = '';
   @State pendingDiscardJob: LocalCopyJob | null = null;
 
   @State batchTargetKey: string = '';
@@ -2303,7 +2508,11 @@ export struct LocalCopiesManageCard {
 
   aboutToAppear(): void {
     this.alive = true;
+    this.expanded = this.standalone;
     this.syncIdentity();
+    if (this.standalone && this.isAdminNow && !this.loadedOnce && !this.isBusy()) {
+      this.loadJobs(0, false, false, false);
+    }
   }
 
   aboutToDisappear(): void {
@@ -2314,7 +2523,8 @@ export struct LocalCopiesManageCard {
   }
 
   private isVisibleNow(): boolean {
-    return this.alive && this.hostVisible && this.areaVisible && this.expanded;
+    // A tall standalone page may never meet the embedded card's visibility threshold.
+    return this.alive && this.hostVisible && (this.standalone || (this.areaVisible && this.expanded));
   }
 
   private stopPoll(): void {
@@ -2350,11 +2560,11 @@ export struct LocalCopiesManageCard {
 
   private refreshCurrentWorkflow(): void {
     if (this.activeMode === 'jobs') {
-      this.loadJobs(0, false, true);
+      this.loadJobs(0, false, true, true);
     } else if (!this.targetsLoaded || this.targets.length === 0) {
       this.loadBatchTargets();
     } else if (this.batchQueriedOnce) {
-      this.queryBatch(0, false);
+      this.queryBatch(0, false, true);
     }
   }
 
@@ -2362,7 +2572,7 @@ export struct LocalCopiesManageCard {
     this.stopPoll();
     this.reqSeq += 1;
     this.batchSeq += 1;
-    this.expanded = false;
+    this.expanded = this.standalone;
     this.activeMode = 'jobs';
     this.canManage = false;
     this.legacyUnsupported = false;
@@ -2376,6 +2586,12 @@ export struct LocalCopiesManageCard {
     this.lastLoadedAt = 0;
     this.targets = [];
     this.jobs = [];
+    this.hasQueueSnapshot = false;
+    this.queueCurrent = null;
+    this.queueWaiting = 0;
+    this.queueNextTitles = [];
+    this.queuePaused = 0;
+    this.queueFailed = 0;
     this.bucket = 'recent';
     this.searchInput = '';
     this.appliedQuery = '';
@@ -2385,9 +2601,11 @@ export struct LocalCopiesManageCard {
     this.countReady = 0;
     this.hasMoreJobs = false;
     this.maxChoices = DEFAULT_MAX_CHOICES;
+    this.batchSelectOpen = false;
     this.selectedJobIds = [];
     this.pendingControlAction = '';
     this.controlReceipt = null;
+    this.expandedDangerJobId = '';
     this.pendingDiscardJob = null;
     this.resetBatchState(true);
   }
@@ -2420,11 +2638,15 @@ export struct LocalCopiesManageCard {
       return;
     }
     const admin: boolean = Store.I.me !== undefined && Store.I.isAdmin();
-    if (!Store.I.isSessionCurrent(this.boundSession) || !admin) {
+    const sessionChanged: boolean = !Store.I.isSessionCurrent(this.boundSession);
+    if (sessionChanged || !admin) {
       this.boundSession = Store.I.captureSession();
       this.clearUserData();
     }
     this.isAdminNow = admin;
+    if (sessionChanged && admin && this.standalone && this.isVisibleNow() && !this.isBusy()) {
+      this.loadJobs(0, false, false, false);
+    }
   }
 
   private isBusy(): boolean {
@@ -2454,6 +2676,9 @@ export struct LocalCopiesManageCard {
   }
 
   private hasActiveJobs(): boolean {
+    if (this.queueCurrent !== null || this.queueWaiting > 0) {
+      return true;
+    }
     if (this.countActive > 0) {
       return true;
     }
@@ -2467,7 +2692,8 @@ export struct LocalCopiesManageCard {
 
   private schedulePoll(): void {
     this.stopPoll();
-    if (!this.isVisibleNow() || this.activeMode !== 'jobs' || !this.isAdminNow || !this.canManage || !this.hasActiveJobs()) {
+    if (!this.isVisibleNow() || this.activeMode !== 'jobs' || !this.isAdminNow || !this.canManage ||
+      (!this.hasActiveJobs() && !(this.standalone && this.hasQueueSnapshot))) {
       return;
     }
     const reqSess: AccountSession = this.boundSession;
@@ -2477,11 +2703,65 @@ export struct LocalCopiesManageCard {
         return;
       }
       if (!this.isBusy()) {
-        this.loadJobs(0, false, true);
+        this.loadJobs(0, false, true, true, true);
       } else {
         this.schedulePoll();
       }
-    }, POLL_INTERVAL_MS);
+    }, this.queueCurrent !== null && this.queueCurrent.pausing === true ? 900 : this.queueCurrent !== null ? 2500 : this.hasActiveJobs() ? POLL_INTERVAL_MS : 12000);
+  }
+
+  private openItemDetail(itemId: number | undefined): void {
+    if (itemId === undefined || itemId <= 0) {
+      return;
+    }
+    if (this.onOpenDetail !== undefined) {
+      this.onOpenDetail(itemId);
+      return;
+    }
+    try {
+      const params: DetailParams = { id: itemId };
+      router.pushUrl({ url: 'pages/DetailPage', params: params });
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  private applyQueueSnapshot(queue: LocalCopyQueueSnapshot | null | undefined): void {
+    if (queue === undefined || queue === null) {
+      this.hasQueueSnapshot = false;
+      this.queueCurrent = null;
+      this.queueWaiting = 0;
+      this.queueNextTitles = [];
+      this.queuePaused = 0;
+      this.queueFailed = 0;
+      return;
+    }
+    this.hasQueueSnapshot = true;
+    const cur: LocalCopyJob | null = (queue.current !== undefined && queue.current !== null && lcIsQueueCurrentState(queue.current))
+      ? queue.current : null;
+    this.queueCurrent = cur;
+    this.queueWaiting = queue.waiting !== undefined && queue.waiting > 0 ? queue.waiting : 0;
+    this.queuePaused = queue.paused !== undefined && queue.paused > 0 ? queue.paused : 0;
+    this.queueFailed = queue.failed !== undefined && queue.failed > 0 ? queue.failed : 0;
+    const titles: string[] = [];
+    if (queue.next_titles !== undefined && Array.isArray(queue.next_titles)) {
+      for (let i: number = 0; i < queue.next_titles.length && titles.length < 3; i++) {
+        const clean: string = lcSanitizeText(queue.next_titles[i], '');
+        if (clean.length > 0) {
+          titles.push(clean);
+        }
+      }
+    }
+    this.queueNextTitles = titles;
+  }
+
+  private isCurrentHeroJob(job: LocalCopyJob): boolean {
+    if (!this.hasQueueSnapshot || this.queueCurrent === null) {
+      return false;
+    }
+    const curId: string = lcJobId(this.queueCurrent);
+    const jid: string = lcJobId(job);
+    return curId.length > 0 && jid === curId;
   }
 
   private ensureDefaultBatchTarget(): void {
@@ -2525,6 +2805,18 @@ export struct LocalCopiesManageCard {
   }
 
   private pruneSelectedJobIds(): void {
+    if (this.expandedDangerJobId.length > 0) {
+      let keepDanger: boolean = false;
+      for (let i: number = 0; i < this.jobs.length; i++) {
+        if (lcJobId(this.jobs[i]) === this.expandedDangerJobId && this.jobs[i].can_discard === true) {
+          keepDanger = true;
+          break;
+        }
+      }
+      if (!keepDanger) {
+        this.expandedDangerJobId = '';
+      }
+    }
     if (this.selectedJobIds.length === 0) {
       return;
     }
@@ -2545,6 +2837,9 @@ export struct LocalCopiesManageCard {
   }
 
   private onToggleExpand(): void {
+    if (this.standalone) {
+      return;
+    }
     this.syncIdentity();
     if (!this.isAdminNow) {
       return;
@@ -2553,18 +2848,37 @@ export struct LocalCopiesManageCard {
     if (!this.expanded) {
       this.stopPoll();
       this.pendingDiscardJob = null;
+      this.expandedDangerJobId = '';
       this.pendingControlAction = '';
       this.batchConfirmOpen = false;
       return;
     }
     if (!this.loadedOnce && !this.isBusy()) {
-      this.loadJobs(0, false, false);
+      this.loadJobs(0, false, false, false);
     } else {
       this.schedulePoll();
     }
   }
 
-  private async loadJobs(offset: number, append: boolean, silent: boolean): Promise<void> {
+  private buildJobsUrl(base: string, offset: number): string {
+    let url: string = `${base}/api/v1/local-copies?bucket=${encodeURIComponent(this.bucket)}&offset=${offset}`;
+    if (this.appliedQuery.length > 0) {
+      url = `${url}&q=${encodeURIComponent(this.appliedQuery)}`;
+    }
+    return url;
+  }
+
+  private appendUniqueJobs(target: LocalCopyJob[], existingIds: string[], incoming: LocalCopyJob[]): void {
+    for (let i: number = 0; i < incoming.length; i++) {
+      const id: string = lcJobId(incoming[i]);
+      if (id.length === 0 || existingIds.indexOf(id) < 0) {
+        target.push(incoming[i]);
+        existingIds.push(id);
+      }
+    }
+  }
+
+  private async loadJobs(offset: number, append: boolean, silent: boolean, preservePages: boolean = false, poll: boolean = false): Promise<void> {
     this.syncIdentity();
     if (!this.alive || !this.isAdminNow) {
       return;
@@ -2577,6 +2891,8 @@ export struct LocalCopiesManageCard {
     const seq: number = ++this.reqSeq;
     const reqSess: AccountSession = this.boundSession;
     const safeOffset: number = offset > 0 ? offset : 0;
+    const prevJobsSnapshot: LocalCopyJob[] = (!append && preservePages) ? this.jobs.slice() : [];
+    const prevCount: number = prevJobsSnapshot.length;
     if (append) {
       this.loadingMore = true;
     } else if (!silent) {
@@ -2585,13 +2901,8 @@ export struct LocalCopiesManageCard {
     }
     this.stopPoll();
 
-    let url: string = `${base}/api/v1/local-copies?bucket=${encodeURIComponent(this.bucket)}&offset=${safeOffset}`;
-    if (this.appliedQuery.length > 0) {
-      url = `${url}&q=${encodeURIComponent(this.appliedQuery)}`;
-    }
-
     try {
-      const raw: string = await httpGet(url, Store.I.token, REQ_TIMEOUT_MS);
+      const raw: string = await httpGet(this.buildJobsUrl(base, safeOffset), Store.I.token, REQ_TIMEOUT_MS);
       if (!this.canKeepListResp(seq, reqSess)) {
         return;
       }
@@ -2615,28 +2926,78 @@ export struct LocalCopiesManageCard {
       if (parsed.max_choices !== undefined && parsed.max_choices > 0) {
         this.maxChoices = parsed.max_choices;
       }
+      if (safeOffset === 0) {
+        this.applyQueueSnapshot(parsed.queue);
+      }
       const incoming: LocalCopyJob[] = parsed.jobs !== undefined && Array.isArray(parsed.jobs)
         ? parsed.jobs
         : (parsed.items !== undefined && Array.isArray(parsed.items) ? parsed.items : []);
+      let nextHasMore: boolean = parsed.has_more === true;
       if (append) {
         const merged: LocalCopyJob[] = this.jobs.slice();
         const existingIds: string[] = [];
         for (let i: number = 0; i < merged.length; i++) {
           existingIds.push(lcJobId(merged[i]));
         }
-        for (let i: number = 0; i < incoming.length; i++) {
-          const id: string = lcJobId(incoming[i]);
-          if (id.length === 0 || existingIds.indexOf(id) < 0) {
-            merged.push(incoming[i]);
-            existingIds.push(id);
+        this.appendUniqueJobs(merged, existingIds, incoming);
+        this.jobs = merged;
+      } else if (poll && nextHasMore && prevCount > incoming.length && parsed.counts !== undefined &&
+        parsed.counts.all === this.countAll && parsed.counts.active === this.countActive &&
+        parsed.counts.attention === this.countAttention && parsed.counts.ready === this.countReady &&
+        incoming.every((job: LocalCopyJob, index: number) => lcJobId(job) === lcJobId(prevJobsSnapshot[index]) &&
+          lcJobState(job) === lcJobState(prevJobsSnapshot[index]))) {
+        // The worker only advances the first job. While just the byte count changes,
+        // keep already loaded pages and selections without re-fetching the entire history.
+        this.jobs = incoming.concat(prevJobsSnapshot.slice(incoming.length));
+        nextHasMore = this.hasMoreJobs;
+      } else if (preservePages && prevCount > incoming.length && nextHasMore) {
+        const accumulated: LocalCopyJob[] = [];
+        const seenIds: string[] = [];
+        this.appendUniqueJobs(accumulated, seenIds, incoming);
+        let extraPages: number = 0;
+        let tailFailed: boolean = false;
+        while (nextHasMore && accumulated.length < prevCount && extraPages < 20) {
+          extraPages += 1;
+          try {
+            const extraRaw: string = await httpGet(this.buildJobsUrl(base, accumulated.length), Store.I.token, REQ_TIMEOUT_MS);
+            if (!this.canKeepListResp(seq, reqSess)) {
+              return;
+            }
+            const extraParsed: LocalCopyListResp | null = extraRaw && extraRaw.trim().length > 0
+              ? JSON.parse(extraRaw) as LocalCopyListResp : null;
+            if (extraParsed === null || extraParsed.ok === false) {
+              tailFailed = true;
+              break;
+            }
+            const moreItems: LocalCopyJob[] = extraParsed.jobs !== undefined && Array.isArray(extraParsed.jobs)
+              ? extraParsed.jobs
+              : (extraParsed.items !== undefined && Array.isArray(extraParsed.items) ? extraParsed.items : []);
+            const beforeLen: number = accumulated.length;
+            this.appendUniqueJobs(accumulated, seenIds, moreItems);
+            nextHasMore = extraParsed.has_more === true;
+            if (moreItems.length === 0 || accumulated.length === beforeLen) {
+              break;
+            }
+          } catch (_tailErr) {
+            if (!this.canKeepListResp(seq, reqSess)) {
+              return;
+            }
+            tailFailed = true;
+            break;
           }
         }
-        this.jobs = merged;
+        if ((tailFailed || nextHasMore) && prevJobsSnapshot.length > accumulated.length) {
+          this.appendUniqueJobs(accumulated, seenIds, prevJobsSnapshot);
+        }
+        this.jobs = accumulated;
       } else {
         this.jobs = incoming;
       }
+      if (this.noticeText === '正在等待当前一小段写完' && (this.queueCurrent === null || !this.queueCurrent.pausing)) {
+        this.noticeText = '';
+      }
       this.applyCounts(parsed.counts, this.jobs);
-      this.hasMoreJobs = parsed.has_more === true;
+      this.hasMoreJobs = nextHasMore;
       this.pruneSelectedJobIds();
       this.loadedOnce = true;
       this.lastLoadedAt = Math.floor(Date.now() / 1000);
@@ -2655,6 +3016,10 @@ export struct LocalCopiesManageCard {
       }
       this.loading = false;
       this.loadingMore = false;
+      if (silent && this.loadedOnce && !this.legacyUnsupported) {
+        this.errorText = '进度暂未刷新，连接恢复后会自动更新';
+        this.schedulePoll();
+      }
     }
   }
 
@@ -2663,11 +3028,13 @@ export struct LocalCopiesManageCard {
       return;
     }
     this.bucket = nextBucket;
+    this.batchSelectOpen = false;
     this.selectedJobIds = [];
     this.pendingControlAction = '';
     this.controlReceipt = null;
+    this.expandedDangerJobId = '';
     this.pendingDiscardJob = null;
-    this.loadJobs(0, false, false);
+    this.loadJobs(0, false, false, false);
   }
 
   private applyJobSearch(): void {
@@ -2675,11 +3042,13 @@ export struct LocalCopiesManageCard {
       return;
     }
     this.appliedQuery = this.searchInput.trim();
+    this.batchSelectOpen = false;
     this.selectedJobIds = [];
     this.pendingControlAction = '';
     this.controlReceipt = null;
+    this.expandedDangerJobId = '';
     this.pendingDiscardJob = null;
-    this.loadJobs(0, false, false);
+    this.loadJobs(0, false, false, false);
   }
 
   private clearJobSearch(): void {
@@ -2689,9 +3058,11 @@ export struct LocalCopiesManageCard {
     this.searchInput = '';
     if (this.appliedQuery.length > 0) {
       this.appliedQuery = '';
+      this.batchSelectOpen = false;
       this.selectedJobIds = [];
       this.pendingControlAction = '';
-      this.loadJobs(0, false, false);
+      this.expandedDangerJobId = '';
+      this.loadJobs(0, false, false, false);
     }
   }
 
@@ -2860,8 +3231,9 @@ export struct LocalCopiesManageCard {
       this.controlReceipt = rec;
       this.pendingControlAction = '';
       this.selectedJobIds = [];
+      this.batchSelectOpen = false;
       this.actingKey = '';
-      await this.loadJobs(0, false, true);
+      await this.loadJobs(0, false, true, true);
     } catch (e) {
       if (!this.canKeepListResp(seq, reqSess)) {
         return;
@@ -2877,6 +3249,10 @@ export struct LocalCopiesManageCard {
     const uid: string = lcJobId(updated);
     if (uid.length === 0) {
       return;
+    }
+    if (this.queueCurrent !== null && lcJobId(this.queueCurrent) === uid) {
+      const mergedCur: LocalCopyJob = lcMergeJob(this.queueCurrent, updated);
+      this.queueCurrent = lcIsQueueCurrentState(mergedCur) ? mergedCur : null;
     }
     const next: LocalCopyJob[] = [];
     for (let i: number = 0; i < this.jobs.length; i++) {
@@ -2939,13 +3315,13 @@ export struct LocalCopiesManageCard {
       if (updated !== null) {
         this.patchJob(updated);
         if (action === 'pause') {
-          this.noticeText = updated.pausing === true ? '已请求暂停，正在暂停中' : '任务已暂停';
+          this.noticeText = updated.pausing === true ? '正在等待当前一小段写完' : '任务已暂停';
         } else {
-          this.noticeText = '已提交继续，服务端将先核对来源与断点';
+          this.noticeText = lcJobResumeBytes(job) > 0 ? '已提交，将先核对断点' : '任务已加入队列';
         }
       }
       this.actingKey = '';
-      await this.loadJobs(0, false, true);
+      await this.loadJobs(0, false, true, true);
     } catch (e) {
       if (!this.canKeepListResp(seq, reqSess)) {
         return;
@@ -2998,9 +3374,10 @@ export struct LocalCopiesManageCard {
         return;
       }
       this.pendingDiscardJob = null;
+      this.expandedDangerJobId = '';
       this.actingKey = '';
       this.noticeText = '已永久清除此未完成任务及暂存文件，原片完整保留';
-      await this.loadJobs(0, false, true);
+      await this.loadJobs(0, false, true, true);
     } catch (e) {
       if (!this.canKeepListResp(seq, reqSess)) {
         return;
@@ -3023,7 +3400,7 @@ export struct LocalCopiesManageCard {
     this.pendingControlAction = '';
     this.batchConfirmOpen = false;
     if (mode === 'jobs') {
-      this.loadJobs(0, false, true);
+      this.loadJobs(0, false, true, true);
     } else {
       this.stopPoll();
       this.ensureDefaultBatchTarget();
@@ -3097,7 +3474,67 @@ export struct LocalCopiesManageCard {
     }
   }
 
-  private async queryBatch(offset: number, append: boolean): Promise<void> {
+  private buildBatchUrl(base: string, actorId: number, q: string, offset: number): string {
+    let url: string = `${base}/api/v1/local-copies/batch?target_library_key=${encodeURIComponent(this.batchTargetKey)}&offset=${offset}`;
+    if (actorId > 0) {
+      url = `${url}&actor_id=${actorId}`;
+    } else {
+      url = `${url}&q=${encodeURIComponent(q)}`;
+    }
+    return url;
+  }
+
+  private appendUniqueBatchItems(target: LocalCopyBatchItem[], existingIds: number[], incoming: LocalCopyBatchItem[]): void {
+    for (let i: number = 0; i < incoming.length; i++) {
+      const mid: number = lcBatchItemId(incoming[i]);
+      if (mid <= 0 || existingIds.indexOf(mid) < 0) {
+        target.push(incoming[i]);
+        existingIds.push(mid);
+      }
+    }
+  }
+
+  private reconcileBatchSelections(prevSelections: BatchSelectionEntry[]): void {
+    if (prevSelections.length === 0) {
+      return;
+    }
+    const kept: BatchSelectionEntry[] = [];
+    for (let i: number = 0; i < prevSelections.length; i++) {
+      const prev: BatchSelectionEntry = prevSelections[i];
+      if (prev.targetKey !== this.batchTargetKey) {
+        continue;
+      }
+      let matched: BatchSelectionEntry | null = null;
+      for (let j: number = 0; j < this.batchItems.length; j++) {
+        const item: LocalCopyBatchItem = this.batchItems[j];
+        const srcs: LocalCopySource[] = lcBatchItemSources(item);
+        for (let k: number = 0; k < srcs.length; k++) {
+          const s: LocalCopySource = srcs[k];
+          if (lcSourceId(s) === prev.sourceId && lcBatchSourceCanSave(s, this.batchTargetKey, this.targets.length > 0)) {
+            matched = {
+              itemId: lcBatchItemId(item),
+              itemLabel: lcBatchItemLabel(item),
+              sourceId: prev.sourceId,
+              sourceLabel: lcSourceDisplayTitle(s),
+              targetKey: this.batchTargetKey,
+              choice: lcSourceChoice(s),
+              sizeBytes: lcSourceSize(s)
+            };
+            break;
+          }
+        }
+        if (matched !== null) {
+          break;
+        }
+      }
+      if (matched !== null) {
+        kept.push(matched);
+      }
+    }
+    this.batchSelections = kept;
+  }
+
+  private async queryBatch(offset: number, append: boolean, preserveState: boolean = false): Promise<void> {
     this.syncIdentity();
     if (!this.alive || !this.isAdminNow || !this.canManage) {
       return;
@@ -3120,26 +3557,24 @@ export struct LocalCopiesManageCard {
     const seq: number = ++this.batchSeq;
     const reqSess: AccountSession = this.boundSession;
     const safeOffset: number = offset > 0 ? offset : 0;
+    const prevItemsSnap: LocalCopyBatchItem[] = (!append && preserveState) ? this.batchItems.slice() : [];
+    const prevCount: number = prevItemsSnap.length;
+    const prevSelectionsSnap: BatchSelectionEntry[] = (!append && preserveState) ? this.batchSelections.slice() : [];
     if (append) {
       this.batchLoadingMore = true;
     } else {
       this.batchLoading = true;
       this.batchErrorText = '';
-      this.batchSelections = [];
-      this.batchSkipStats = lcEmptySkipStats();
-      this.batchConfirmOpen = false;
-      this.batchReceipt = null;
-    }
-
-    let url: string = `${base}/api/v1/local-copies/batch?target_library_key=${encodeURIComponent(this.batchTargetKey)}&offset=${safeOffset}`;
-    if (actorId > 0) {
-      url = `${url}&actor_id=${actorId}`;
-    } else {
-      url = `${url}&q=${encodeURIComponent(q)}`;
+      if (!preserveState) {
+        this.batchSelections = [];
+        this.batchSkipStats = lcEmptySkipStats();
+        this.batchConfirmOpen = false;
+        this.batchReceipt = null;
+      }
     }
 
     try {
-      const raw: string = await httpGet(url, Store.I.token, REQ_TIMEOUT_MS);
+      const raw: string = await httpGet(this.buildBatchUrl(base, actorId, q, safeOffset), Store.I.token, REQ_TIMEOUT_MS);
       if (!this.canKeepBatchResp(seq, reqSess)) {
         return;
       }
@@ -3176,26 +3611,67 @@ export struct LocalCopiesManageCard {
       }
       const incoming: LocalCopyBatchItem[] = parsed.items !== undefined && Array.isArray(parsed.items)
         ? parsed.items : [];
+      let nextHasMore: boolean = parsed.has_more === true;
       if (append) {
         const merged: LocalCopyBatchItem[] = this.batchItems.slice();
         const existingItemIds: number[] = [];
         for (let i: number = 0; i < merged.length; i++) {
           existingItemIds.push(lcBatchItemId(merged[i]));
         }
-        for (let i: number = 0; i < incoming.length; i++) {
-          const mid: number = lcBatchItemId(incoming[i]);
-          if (mid <= 0 || existingItemIds.indexOf(mid) < 0) {
-            merged.push(incoming[i]);
-            existingItemIds.push(mid);
+        this.appendUniqueBatchItems(merged, existingItemIds, incoming);
+        this.batchItems = merged;
+      } else if (preserveState && prevCount > incoming.length && nextHasMore) {
+        const accumulated: LocalCopyBatchItem[] = [];
+        const seenIds: number[] = [];
+        this.appendUniqueBatchItems(accumulated, seenIds, incoming);
+        let extraPages: number = 0;
+        let tailFailed: boolean = false;
+        while (nextHasMore && accumulated.length < prevCount && extraPages < 20) {
+          extraPages += 1;
+          try {
+            const extraRaw: string = await httpGet(
+              this.buildBatchUrl(base, actorId, q, accumulated.length),
+              Store.I.token,
+              REQ_TIMEOUT_MS
+            );
+            if (!this.canKeepBatchResp(seq, reqSess)) {
+              return;
+            }
+            const extraParsed: LocalCopyBatchQueryResp | null = extraRaw && extraRaw.trim().length > 0
+              ? JSON.parse(extraRaw) as LocalCopyBatchQueryResp : null;
+            if (extraParsed === null || extraParsed.ok === false) {
+              tailFailed = true;
+              break;
+            }
+            const moreItems: LocalCopyBatchItem[] = extraParsed.items !== undefined && Array.isArray(extraParsed.items)
+              ? extraParsed.items : [];
+            const beforeLen: number = accumulated.length;
+            this.appendUniqueBatchItems(accumulated, seenIds, moreItems);
+            nextHasMore = extraParsed.has_more === true;
+            if (moreItems.length === 0 || accumulated.length === beforeLen) {
+              break;
+            }
+          } catch (_tailErr) {
+            if (!this.canKeepBatchResp(seq, reqSess)) {
+              return;
+            }
+            tailFailed = true;
+            break;
           }
         }
-        this.batchItems = merged;
+        if (tailFailed && prevItemsSnap.length > accumulated.length) {
+          this.appendUniqueBatchItems(accumulated, seenIds, prevItemsSnap);
+        }
+        this.batchItems = accumulated;
       } else {
         this.batchItems = incoming;
       }
+      if (!append && preserveState) {
+        this.reconcileBatchSelections(prevSelectionsSnap);
+      }
       this.batchMatched = parsed.matched !== undefined && parsed.matched >= 0 ? parsed.matched : this.batchItems.length;
       this.batchTotal = parsed.total !== undefined && parsed.total >= 0 ? parsed.total : this.batchItems.length;
-      this.batchHasMore = parsed.has_more === true;
+      this.batchHasMore = nextHasMore;
       this.batchQueriedOnce = true;
       this.batchErrorText = '';
       this.batchLoading = false;
@@ -3534,8 +4010,9 @@ export struct LocalCopiesManageCard {
   }
 
   @Builder
-  renderBucketChip(key: string, label: string, count: number) {
-    Text(`${label} ${count}`)
+  renderBucketChip(key: string, label: string) {
+    Text(`${label} ${key === 'active' ? this.countActive : key === 'attention' ? this.countAttention :
+      key === 'ready' ? this.countReady : this.countAll}`)
       .fontSize(Theme.T_META)
       .fontWeight(this.bucket === key ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.bucket === key ? Theme.ACCENT_INK : Theme.TEXT_DIM)
@@ -3549,11 +4026,360 @@ export struct LocalCopiesManageCard {
       })
   }
 
+  private queueSummaryLine(): string {
+    const parts: string[] = [];
+    if (this.queueWaiting > 0) {
+      parts.push(`排队 ${this.queueWaiting}`);
+    }
+    if (this.queuePaused > 0) {
+      parts.push(`已暂停 ${this.queuePaused}`);
+    }
+    if (this.queueFailed > 0) {
+      parts.push(`需核对 ${this.queueFailed}`);
+    }
+    return parts.join(' · ');
+  }
+
+  private toggleBatchSelect(): void {
+    if (this.isBusy()) {
+      return;
+    }
+    this.batchSelectOpen = !this.batchSelectOpen;
+    if (!this.batchSelectOpen) {
+      this.selectedJobIds = [];
+      this.pendingControlAction = '';
+    }
+  }
+
+  // Read the observed job at render and tap time. Builder arguments passed by
+  // value keep the byte count and actions from the first render.
+  private displayedCopy(): LocalCopyJob {
+    return this.queueCurrent ?? {};
+  }
+
+  @Builder
+  renderQueueCurrentHero() {
+    Column({ space: Theme.G_XS }) {
+      Row({ space: Theme.G_XS }) {
+        Text('正在处理')
+          .fontSize(Theme.T_META)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.ON_ACCENT)
+          .backgroundColor(Theme.ACCENT)
+          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .borderRadius(Theme.R_PILL)
+
+        Text(lcJobStateBadge(this.displayedCopy()).text)
+          .fontSize(Theme.T_META)
+          .fontColor(lcJobStateBadge(this.displayedCopy()).color)
+          .backgroundColor(lcJobStateBadge(this.displayedCopy()).bg)
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .borderRadius(Theme.R_PILL)
+
+        Blank()
+
+        if (this.canManage && this.displayedCopy().can_pause === true && this.displayedCopy().pausing !== true) {
+          Text(this.actingKey === `job:pause:${lcJobId(this.displayedCopy())}` ? '暂停中…' : '暂停')
+            .fontSize(Theme.T_META)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .backgroundColor(Theme.CARD)
+            .border({ width: 1, color: Theme.STROKE_HI })
+            .borderRadius(Theme.R_PILL)
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .opacity(this.isBusy() ? 0.5 : 1)
+            .onClick(() => {
+              this.runSingleJobAction(this.displayedCopy(), 'pause');
+            })
+        } else if (this.displayedCopy().pausing === true) {
+          Text('正在暂停…')
+            .fontSize(Theme.T_META)
+            .fontColor(Theme.GOLD)
+        } else if (this.canManage && this.displayedCopy().can_retry === true) {
+          Text(this.actingKey === `job:retry:${lcJobId(this.displayedCopy())}` ? '提交中…' : lcContinueLabel(this.displayedCopy()))
+            .fontSize(Theme.T_META)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ACCENT_INK)
+            .backgroundColor(Theme.ACCENT_SOFT)
+            .border({ width: 1, color: Theme.accentAlpha(0.35) })
+            .borderRadius(Theme.R_PILL)
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .opacity(this.isBusy() ? 0.5 : 1)
+            .onClick(() => {
+              this.runSingleJobAction(this.displayedCopy(), 'retry');
+            })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row({ space: 4 }) {
+        Text(lcJobTitle(this.displayedCopy()))
+          .fontSize(Theme.T_BODY)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Theme.TEXT)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        if ((this.displayedCopy().item_id ?? 0) > 0) {
+          Text('›')
+            .fontSize(Theme.T_BODY)
+            .fontColor(Theme.TEXT_FAINT)
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.openItemDetail(this.displayedCopy().item_id);
+      })
+
+      if (lcJobSourceLabel(this.displayedCopy()).length > 0 || lcJobTargetName(this.displayedCopy(), this.targets).length > 0) {
+        Text(lcJobTargetName(this.displayedCopy(), this.targets).length > 0
+          ? (lcJobSourceLabel(this.displayedCopy()).length > 0 ? `${lcJobSourceLabel(this.displayedCopy())} → ${lcJobTargetName(this.displayedCopy(), this.targets)}` : `目标：${lcJobTargetName(this.displayedCopy(), this.targets)}`)
+          : lcJobSourceLabel(this.displayedCopy()))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_DIM)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      if (lcJobStageHint(this.displayedCopy()).length > 0) {
+        Text(lcJobStageHint(this.displayedCopy()))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_DIM)
+          .width('100%')
+      }
+
+      if (lcJobTotalBytes(this.displayedCopy()) > 0) {
+        Column({ space: 4 }) {
+          Row({ space: Theme.G_XS }) {
+            Text(`${sizeText(lcJobCopiedBytes(this.displayedCopy())) || '0 B'} / ${sizeText(lcJobTotalBytes(this.displayedCopy()))}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(`${lcJobPercent(this.displayedCopy())}%`)
+              .fontSize(Theme.T_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Stack({ alignContent: Alignment.Start }) {
+            Column()
+              .width('100%')
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(Theme.CARD_HI)
+            Column()
+              .width(`${lcJobPercent(this.displayedCopy())}%`)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(Theme.ACCENT)
+          }
+          .width('100%')
+        }
+        .width('100%')
+      } else {
+        Text(lcJobUnknownSizeText(this.displayedCopy()))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_FAINT)
+          .width('100%')
+      }
+
+      if (lcFormatRate(this.displayedCopy().rate_bps).length > 0 || lcFormatEta(this.displayedCopy().eta_seconds).length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          if (lcFormatRate(this.displayedCopy().rate_bps).length > 0) {
+            Text(`速度 ${lcFormatRate(this.displayedCopy().rate_bps)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.ACCENT_INK)
+              .margin({ right: Theme.G_S })
+          }
+          if (lcFormatEta(this.displayedCopy().eta_seconds).length > 0) {
+            Text(`还需${lcFormatEta(this.displayedCopy().eta_seconds)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+          }
+        }
+        .width('100%')
+      }
+
+      if (this.queueWaiting > 0 || this.queueNextTitles.length > 0) {
+        Divider().color(Theme.STROKE).strokeWidth(1).margin({ top: 2 })
+        Column({ space: 3 }) {
+          Text(this.queueWaiting > 0 ? `接下来（共 ${this.queueWaiting} 项排队）` : '接下来')
+            .fontSize(Theme.T_META)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT_DIM)
+            .width('100%')
+          ForEach(
+            this.queueNextTitles,
+            (title: string, idx: number) => {
+              Text(`${idx + 1}. ${title}`)
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            },
+            (title: string, idx: number) => `qnext-${idx}-${title}-${this.themeEpoch}`
+          )
+          if (this.queueWaiting > this.queueNextTitles.length && this.queueNextTitles.length > 0) {
+            Text(`另有 ${this.queueWaiting - this.queueNextTitles.length} 项排队等待`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_FAINT)
+              .width('100%')
+          }
+        }
+        .width('100%')
+      }
+
+      if (this.queuePaused > 0 || this.queueFailed > 0) {
+        Row({ space: Theme.G_XS }) {
+          Text(this.queueSummaryLine())
+            .fontSize(Theme.T_META)
+            .fontColor(Theme.TEXT_FAINT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (this.bucket !== 'attention') {
+            Text('查看待处理 ›')
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.GOLD)
+              .onClick(() => {
+                this.switchBucket('attention');
+              })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .width('100%')
+    .padding(Theme.G_S)
+    .backgroundColor(Theme.BG_RAISED)
+    .borderRadius(Theme.RADIUS)
+    .border({ width: 1, color: Theme.accentAlpha(0.45) })
+  }
+
+  @Builder
+  renderQueueIdleSummary() {
+    Column({ space: Theme.G_XS }) {
+      Row({ space: Theme.G_XS }) {
+        Text(this.queueWaiting > 0 ? '等待开始' : '暂无任务正在保存')
+          .fontSize(Theme.T_META)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+          .layoutWeight(1)
+        if ((this.queuePaused > 0 || this.queueFailed > 0) && this.bucket !== 'attention') {
+          Text('查看待处理 ›')
+            .fontSize(Theme.T_META)
+            .fontColor(Theme.GOLD)
+            .onClick(() => {
+              this.switchBucket('attention');
+            })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.queueSummaryLine().length > 0) {
+        Text(this.queueSummaryLine())
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_DIM)
+          .width('100%')
+      }
+
+      if (this.queueNextTitles.length > 0) {
+        Column({ space: 3 }) {
+          Text('下一项清单')
+            .fontSize(Theme.T_META)
+            .fontColor(Theme.TEXT_FAINT)
+            .width('100%')
+          ForEach(
+            this.queueNextTitles,
+            (title: string, idx: number) => {
+              Text(`${idx + 1}. ${title}`)
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            },
+            (title: string, idx: number) => `inext-${idx}-${title}-${this.themeEpoch}`
+          )
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(Theme.G_S)
+    .backgroundColor(Theme.BG_RAISED)
+    .borderRadius(Theme.RADIUS)
+    .border({ width: 1, color: Theme.STROKE })
+  }
+
+  @Builder
+  renderCompactCurrentPointer(job: LocalCopyJob, badge: LocalCopyBadge) {
+    Row({ space: Theme.G_XS }) {
+      if (this.canManage && (this.batchSelectOpen || this.selectedJobIds.length > 0) &&
+        (job.can_pause === true || job.can_retry === true)) {
+        Text(this.isJobSelected(lcJobId(job)) ? '✓' : '○')
+          .fontSize(Theme.T_META)
+          .fontColor(this.isJobSelected(lcJobId(job)) ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+          .width(20)
+          .height(20)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.isJobSelected(lcJobId(job)) ? Theme.ACCENT : Theme.CARD_HI)
+          .border({ width: 1, color: this.isJobSelected(lcJobId(job)) ? Theme.ACCENT : Theme.STROKE_HI })
+          .onClick(() => {
+            this.toggleSelectJob(job);
+          })
+      }
+
+      Text(badge.text)
+        .fontSize(Theme.T_META)
+        .fontColor(badge.color)
+        .backgroundColor(badge.bg)
+        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        .borderRadius(Theme.R_PILL)
+
+      Text(lcJobTitle(job))
+        .fontSize(Theme.T_META)
+        .fontColor(Theme.TEXT)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .onClick(() => {
+          this.openItemDetail(job.item_id);
+        })
+
+      Text('进度见上方')
+        .fontSize(Theme.T_META)
+        .fontColor(Theme.TEXT_FAINT)
+    }
+    .width('100%')
+    .padding({ left: Theme.G_S, right: Theme.G_S, top: 8, bottom: 8 })
+    .backgroundColor(Theme.BG_RAISED)
+    .borderRadius(Theme.RADIUS)
+    .border({
+      width: 1,
+      color: this.isJobSelected(lcJobId(job)) ? Theme.accentAlpha(0.48) : Theme.STROKE
+    })
+    .alignItems(VerticalAlign.Center)
+  }
+
   @Builder
   renderManageJobCard(job: LocalCopyJob, badge: LocalCopyBadge) {
     Column({ space: Theme.G_XS }) {
       Row({ space: Theme.G_XS }) {
-        if (this.canManage && (job.can_pause === true || job.can_retry === true)) {
+        if (this.canManage && (this.batchSelectOpen || this.selectedJobIds.length > 0) &&
+          (job.can_pause === true || job.can_retry === true)) {
           Text(this.isJobSelected(lcJobId(job)) ? '✓' : '○')
             .fontSize(Theme.T_META)
             .fontColor(this.isJobSelected(lcJobId(job)) ? Theme.ON_ACCENT : Theme.TEXT_DIM)
@@ -3568,13 +4394,26 @@ export struct LocalCopiesManageCard {
             })
         }
 
-        Text(lcJobTitle(job))
-          .fontSize(Theme.T_BODY)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Theme.TEXT)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
+        Row({ space: 3 }) {
+          Text(lcJobTitle(job))
+            .fontSize(Theme.T_BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          if (job.item_id !== undefined && job.item_id > 0) {
+            Text('›')
+              .fontSize(Theme.T_BODY)
+              .fontColor(Theme.TEXT_FAINT)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.openItemDetail(job.item_id);
+        })
 
         Text(badge.text)
           .fontSize(Theme.T_META)
@@ -3588,7 +4427,7 @@ export struct LocalCopiesManageCard {
 
       if (lcJobSourceLabel(job).length > 0 || lcJobTargetName(job, this.targets).length > 0) {
         Text(lcJobTargetName(job, this.targets).length > 0
-          ? `${lcJobSourceLabel(job)} → ${lcJobTargetName(job, this.targets)}`
+          ? (lcJobSourceLabel(job).length > 0 ? `${lcJobSourceLabel(job)} → ${lcJobTargetName(job, this.targets)}` : `目标：${lcJobTargetName(job, this.targets)}`)
           : lcJobSourceLabel(job))
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_DIM)
@@ -3597,14 +4436,23 @@ export struct LocalCopiesManageCard {
           .width('100%')
       }
 
+      if (lcJobStageHint(job).length > 0) {
+        Text(lcJobStageHint(job))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_DIM)
+          .width('100%')
+      }
+
       if (lcJobTotalBytes(job) > 0 && (lcJobIsActive(job) || lcJobState(job) === 'paused')) {
         Column({ space: 4 }) {
-          Row() {
-            Text(`${sizeText(lcJobCopiedBytes(job))} / ${sizeText(lcJobTotalBytes(job))}`)
+          Row({ space: Theme.G_XS }) {
+            Text(`${sizeText(lcJobCopiedBytes(job)) || '0 B'} / ${sizeText(lcJobTotalBytes(job))}`)
               .fontSize(Theme.T_META)
               .fontColor(Theme.TEXT_FAINT)
-            Blank()
-            Text(`${Math.round(lcJobProgressRatio(job) * 100)}%`)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(`${lcJobPercent(job)}%`)
               .fontSize(Theme.T_META)
               .fontColor(Theme.ACCENT_INK)
           }
@@ -3617,7 +4465,7 @@ export struct LocalCopiesManageCard {
               .borderRadius(2)
               .backgroundColor(Theme.CARD_HI)
             Column()
-              .width(`${Math.round(lcJobProgressRatio(job) * 100)}%`)
+              .width(`${lcJobPercent(job)}%`)
               .height(4)
               .borderRadius(2)
               .backgroundColor(Theme.ACCENT)
@@ -3625,15 +4473,37 @@ export struct LocalCopiesManageCard {
           .width('100%')
         }
         .width('100%')
+      } else if (lcJobTotalBytes(job) <= 0 && (lcJobIsActive(job) || lcJobState(job) === 'paused')) {
+        Text(lcJobUnknownSizeText(job))
+          .fontSize(Theme.T_META)
+          .fontColor(Theme.TEXT_FAINT)
+          .width('100%')
+      }
+
+      if (lcFormatRate(job.rate_bps).length > 0 || lcFormatEta(job.eta_seconds).length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          if (lcFormatRate(job.rate_bps).length > 0) {
+            Text(`速度 ${lcFormatRate(job.rate_bps)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+              .margin({ right: Theme.G_S })
+          }
+          if (lcFormatEta(job.eta_seconds).length > 0) {
+            Text(`预计剩余 ${lcFormatEta(job.eta_seconds)}`)
+              .fontSize(Theme.T_META)
+              .fontColor(Theme.TEXT_DIM)
+          }
+        }
+        .width('100%')
       }
 
       if (lcJobResumeBytes(job) > 0) {
-        Text(`已保留暂存 ${sizeText(lcJobResumeBytes(job))} · 继续前自动核对来源与断点（最多保留 24 小时）`)
+        Text(`已保留 ${sizeText(lcJobResumeBytes(job))}，可以接着复制`)
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_DIM)
           .width('100%')
-      } else if (job.can_retry === true && job.verify_only !== true) {
-        Text('没有可用断点，需要从头复制')
+      } else if (job.can_retry === true && lcJobState(job) === 'failed' && job.verify_only !== true) {
+        Text('重试时将从头复制')
           .fontSize(Theme.T_META)
           .fontColor(Theme.TEXT_FAINT)
           .width('100%')
@@ -3671,7 +4541,7 @@ export struct LocalCopiesManageCard {
           }
 
           if (job.can_retry === true) {
-            Text(this.actingKey === `job:retry:${lcJobId(job)}` ? '提交中…' : (job.verify_only === true ? '重新核对' : (lcJobResumeBytes(job) > 0 ? '继续复制' : '重新复制')))
+            Text(this.actingKey === `job:retry:${lcJobId(job)}` ? '提交中…' : lcContinueLabel(job))
               .fontSize(Theme.T_META)
               .fontColor(Theme.ACCENT_INK)
               .backgroundColor(Theme.ACCENT_SOFT)
@@ -3686,20 +4556,42 @@ export struct LocalCopiesManageCard {
           }
 
           if (job.can_discard === true) {
-            Text('丢弃暂存')
-              .fontSize(Theme.T_META)
-              .fontColor(Theme.DANGER)
-              .backgroundColor(Theme.alphaOf(Theme.DANGER, 0.14))
-              .border({ width: 1, color: Theme.alphaOf(Theme.DANGER, 0.35) })
-              .borderRadius(Theme.R_PILL)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .margin({ top: 2 })
-              .opacity(this.isBusy() ? 0.5 : 1)
-              .onClick(() => {
-                if (!this.isBusy()) {
-                  this.pendingDiscardJob = job;
-                }
-              })
+            if (this.expandedDangerJobId === lcJobId(job)) {
+              Text('丢弃暂存')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.DANGER)
+                .backgroundColor(Theme.alphaOf(Theme.DANGER, 0.14))
+                .border({ width: 1, color: Theme.alphaOf(Theme.DANGER, 0.35) })
+                .borderRadius(Theme.R_PILL)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ right: Theme.G_XS, top: 2 })
+                .opacity(this.isBusy() ? 0.5 : 1)
+                .onClick(() => {
+                  if (!this.isBusy()) {
+                    this.pendingDiscardJob = job;
+                  }
+                })
+              Text('收起')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT_FAINT)
+                .padding({ left: 6, right: 6, top: 5, bottom: 5 })
+                .margin({ top: 2 })
+                .onClick(() => {
+                  this.expandedDangerJobId = '';
+                })
+            } else {
+              Text('更多')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.TEXT_DIM)
+                .backgroundColor(Theme.CARD_HI)
+                .border({ width: 1, color: Theme.STROKE })
+                .borderRadius(Theme.R_PILL)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ top: 2 })
+                .onClick(() => {
+                  this.expandedDangerJobId = lcJobId(job);
+                })
+            }
           }
         }
         .width('100%')
@@ -3718,11 +4610,35 @@ export struct LocalCopiesManageCard {
   @Builder
   renderJobsPanel() {
     Column({ space: Theme.G_S }) {
+      if (this.hasQueueSnapshot) {
+        if (this.queueCurrent !== null) {
+          this.renderQueueCurrentHero()
+        } else if (this.queueWaiting > 0 || this.queuePaused > 0 || this.queueFailed > 0 || this.queueNextTitles.length > 0) {
+          this.renderQueueIdleSummary()
+        }
+      }
+
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-        this.renderBucketChip('recent', '全部', this.countAll)
-        this.renderBucketChip('active', '进行中', this.countActive)
-        this.renderBucketChip('attention', '待处理', this.countAttention)
-        this.renderBucketChip('ready', '已完成', this.countReady)
+        this.renderBucketChip('recent', '全部')
+        this.renderBucketChip('active', '进行中')
+        this.renderBucketChip('attention', '待处理')
+        this.renderBucketChip('ready', '已完成')
+        if (this.canManage && (this.loadedActionableCount('pause') > 0 || this.loadedActionableCount('retry') > 0 || this.selectedJobIds.length > 0)) {
+          Text(this.batchSelectOpen || this.selectedJobIds.length > 0
+            ? (this.selectedJobIds.length > 0 ? `完成选择 (${this.selectedJobIds.length})` : '完成选择')
+            : '批量选择')
+            .fontSize(Theme.T_META)
+            .fontWeight(this.batchSelectOpen || this.selectedJobIds.length > 0 ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.batchSelectOpen || this.selectedJobIds.length > 0 ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+            .backgroundColor(this.batchSelectOpen || this.selectedJobIds.length > 0 ? Theme.ACCENT_SOFT : Theme.CARD_HI)
+            .border({ width: 1, color: this.batchSelectOpen || this.selectedJobIds.length > 0 ? Theme.accentAlpha(0.42) : Theme.STROKE })
+            .borderRadius(Theme.R_PILL)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .margin({ bottom: Theme.G_XS })
+            .onClick(() => {
+              this.toggleBatchSelect();
+            })
+        }
       }
       .width('100%')
 
@@ -3769,7 +4685,8 @@ export struct LocalCopiesManageCard {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      if (this.canManage && (this.loadedActionableCount('pause') > 0 || this.loadedActionableCount('retry') > 0)) {
+      if (this.canManage && (this.batchSelectOpen || this.selectedJobIds.length > 0) &&
+        (this.loadedActionableCount('pause') > 0 || this.loadedActionableCount('retry') > 0 || this.selectedJobIds.length > 0)) {
         Column({ space: Theme.G_XS }) {
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
             if (this.loadedActionableCount('pause') > 0) {
@@ -3991,9 +4908,13 @@ export struct LocalCopiesManageCard {
           ForEach(
             this.jobs,
             (job: LocalCopyJob) => {
-              this.renderManageJobCard(job, lcJobStateBadge(job))
+              if (this.isCurrentHeroJob(job)) {
+                this.renderCompactCurrentPointer(job, lcJobStateBadge(job))
+              } else {
+                this.renderManageJobCard(job, lcJobStateBadge(job))
+              }
             },
-            (job: LocalCopyJob, idx: number) => `mjob-${idx}-${lcJobId(job)}-${lcJobState(job)}-${job.pausing === true ? 1 : 0}-${lcJobCopiedBytes(job)}-${this.isJobSelected(lcJobId(job)) ? 1 : 0}-${this.actingKey}-${this.themeEpoch}`
+            (job: LocalCopyJob, idx: number) => `mjob-${idx}-${lcJobId(job)}-${lcJobState(job)}-${job.pausing === true ? 1 : 0}-${lcJobCopiedBytes(job)}-${job.rate_bps ?? ''}-${job.eta_seconds ?? ''}-${this.isCurrentHeroJob(job) ? 1 : 0}-${this.batchSelectOpen ? 1 : 0}-${this.isJobSelected(lcJobId(job)) ? 1 : 0}-${this.expandedDangerJobId === lcJobId(job) ? 1 : 0}-${this.actingKey}-${this.themeEpoch}`
           )
         }
         .width('100%')
@@ -4306,6 +5227,9 @@ export struct LocalCopiesManageCard {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .layoutWeight(1)
+                        .onClick(() => {
+                          this.openItemDetail(lcBatchItemId(item));
+                        })
 
                       if (item.has_local === true) {
                         Text('已有本地版')
@@ -4507,46 +5431,55 @@ export struct LocalCopiesManageCard {
     Column() {
       if (this.isAdminNow) {
         Column({ space: Theme.G_S }) {
-          Row({ space: Theme.G_S }) {
-            Column({ space: 2 }) {
-              Row({ space: Theme.G_XS }) {
-                Text('本地保存')
-                  .fontSize(Theme.T_BODY)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Theme.TEXT)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.standalone) {
+            Row({ space: Theme.G_S }) {
+              Column({ space: 2 }) {
+                Row({ space: Theme.G_XS }) {
+                  Text('本地保存')
+                    .fontSize(Theme.T_BODY)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.TEXT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                Text('管理员')
+                  Text('管理员')
+                    .fontSize(Theme.T_META)
+                    .fontColor(Theme.ACCENT_INK)
+                    .backgroundColor(Theme.ACCENT_SOFT)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(Theme.R_PILL)
+                }
+                .alignItems(VerticalAlign.Center)
+
+                Text('存到 AVera 所在电脑或 NAS 的片库（与下载到此设备离线区分）')
                   .fontSize(Theme.T_META)
-                  .fontColor(Theme.ACCENT_INK)
-                  .backgroundColor(Theme.ACCENT_SOFT)
-                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .borderRadius(Theme.R_PILL)
+                  .fontColor(Theme.TEXT_DIM)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              .alignItems(VerticalAlign.Center)
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
 
-              Text('存到 AVera 所在电脑或 NAS 的片库（与下载到此设备离线区分）')
+              Text(this.expanded ? '收起 ▲' : '展开 ▼')
+                .fontSize(Theme.T_META)
+                .fontColor(Theme.ACCENT_INK)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.onToggleExpand();
+            })
+          }
+
+          if (this.standalone || this.expanded) {
+            if (!this.standalone) {
+              Divider().color(Theme.STROKE).strokeWidth(1)
+            } else {
+              Text('网盘 → NAS 或电脑片库 · 保留网盘原件')
                 .fontSize(Theme.T_META)
                 .fontColor(Theme.TEXT_DIM)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-
-            Text(this.expanded ? '收起 ▲' : '展开 ▼')
-              .fontSize(Theme.T_META)
-              .fontColor(Theme.ACCENT_INK)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-          .onClick(() => {
-            this.onToggleExpand();
-          })
-
-          if (this.expanded) {
-            Divider().color(Theme.STROKE).strokeWidth(1)
 
             Row({ space: Theme.G_S }) {
               Column({ space: 2 }) {
@@ -4588,11 +5521,11 @@ export struct LocalCopiesManageCard {
                 .onClick(() => {
                   if (!this.isBusy()) {
                     if (this.activeMode === 'jobs') {
-                      this.loadJobs(0, false, false);
+                      this.loadJobs(0, false, false, true);
                     } else if (!this.targetsLoaded || this.targets.length === 0) {
                       this.loadBatchTargets();
                     } else if (this.batchQueriedOnce) {
-                      this.queryBatch(0, false);
+                      this.queryBatch(0, false, true);
                     } else {
                       this.loadBatchTargets();
                     }
@@ -4626,7 +5559,7 @@ export struct LocalCopiesManageCard {
 
             if (!this.legacyUnsupported) {
               if (this.targetsLoaded && this.targets.length === 0) {
-                Text('未发现启用接收副本的本地片库，请前往「片源设置」开启接收副本，本页不会擅自更改目录。')
+                Text('当前未启用接收副本的本地片库，暂不可新建保存；已有任务与历史记录仍可正常查看和管理。请前往「片源设置」开启接收副本。')
                   .fontSize(Theme.T_META)
                   .fontColor(Theme.GOLD)
                   .width('100%')
@@ -4687,6 +5620,9 @@ export struct LocalCopiesManageCard {
       const nextVis: boolean = isVisible && ratio > 0;
       const becameVisible: boolean = nextVis && !this.areaVisible;
       this.areaVisible = nextVis;
+      if (this.standalone) {
+        return;
+      }
       if (!this.areaVisible) {
         this.stopPoll();
       } else {

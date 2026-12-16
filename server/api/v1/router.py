@@ -1234,8 +1234,12 @@ def build_v1_router() -> APIRouter:
                 cfg_data["is_cloud_mount"] = True
         cfg_data["is_cloud_mount"] = configured_cloud_mount(payload.provider, payload.name, root_path_val, cfg_data)
         with ctx.db.catalog_db() as conn:
-            existing = conn.execute("SELECT root_path, provider FROM libraries WHERE library_key=?",
+            existing = conn.execute("SELECT root_path, provider, config_json FROM libraries WHERE library_key=?",
                                     (payload.library_key,)).fetchone()
+            from server.ingest.mounted_exports import configure_request
+            configure_request(ctx, cfg_data, json.loads(existing["config_json"] or "{}") if existing else {},
+                              payload.config, library_key=payload.library_key, owner=_admin.user_id,
+                              provider=payload.provider, root=root_path_val, readonly=payload.read_only)
             if (payload.provider != "local" or cfg_data["is_cloud_mount"] or payload.read_only
                     or existing and (existing["root_path"] != root_path_val or existing["provider"] != "local")):
                 cfg_data.pop("accept_local_copies", None)
@@ -1340,6 +1344,10 @@ def build_v1_router() -> APIRouter:
                 new_root = local_path(rp, ctx, row["root_path"]) if provider in ("local", "strm") else rp
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
+            from server.ingest.mounted_exports import configure_request
+            configure_request(ctx, cfg, json.loads(row["config_json"] or "{}"), payload.config,
+                              library_key=library_key, owner=_admin.user_id, provider=provider,
+                              root=new_root, readonly=bool(new_ro))
             if new_root != row["root_path"] or new_ro or cfg.get("is_cloud_mount") or provider != "local":
                 cfg.pop("accept_local_copies", None)
             if provider == "strm":

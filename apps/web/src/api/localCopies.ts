@@ -34,6 +34,8 @@ export interface LocalCopyJob {
   message: string;
   bytes_done: number;
   bytes_total: number;
+  rate_bps?: number | null;
+  eta_seconds?: number | null;
   can_retry: boolean;
   can_pause?: boolean;
   pausing?: boolean;
@@ -57,6 +59,14 @@ export interface LocalCopyTarget {
   name: string;
 }
 
+export interface LocalCopyQueue {
+  current: LocalCopyJob | null;
+  waiting: number;
+  next_titles: string[];
+  paused: number;
+  failed: number;
+}
+
 export interface Copies {
   item_id: number;
   sources: CopySource[];
@@ -64,6 +74,7 @@ export interface Copies {
   jobs: LocalCopyJob[];
   can_manage: boolean;
   counts?: LocalCopyCounts;
+  queue?: LocalCopyQueue;
   has_more?: boolean;
 }
 

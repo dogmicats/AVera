@@ -122,6 +122,7 @@ class PluginManager:
         self._download_providers: dict[str, dict[str, Any]] = {}
         self._creator_trend_providers: dict[str, Any] = {}
         self._media_exports: dict[str, dict[str, Any]] = {}
+        self._mounted_exports: dict[str, dict[tuple[str, int], Any]] = {}
         self.creator_trends_ingestor: Any = None
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
@@ -175,6 +176,19 @@ class PluginManager:
             if not lib or not callable(open_export) or not provider.valid():
                 raise ValueError("本地保存需要指定媒体库、授权范围和完整媒体读取方法。")
             self._media_exports.setdefault(plugin_id, {})[lib] = provider
+            labels.add("transfer")
+
+        def register_mounted_export(library_key: str, open_export: Any, *, owner: int) -> None:
+            from server.ingest.copy_files import stamp
+            from server.ingest.mounted_exports import MountedExport
+            if (type(owner) is not int or owner < 1 or not isinstance(library_key, str)
+                    or not library_key.strip() or not callable(open_export) or not version):
+                raise ValueError("网盘取回需要指定本人、媒体库和已发布版本的取回方法。")
+            key = (library_key, owner)
+            routes = self._mounted_exports.setdefault(plugin_id, {})
+            if key in routes:
+                raise ValueError("同一账号的同一来源不可重复注册。")
+            routes[key] = MountedExport(plugin_id, stamp(plugin_id, version, config, key), owner, open_export)
             labels.add("transfer")
 
         def register_creator_trend_provider(fn: Any) -> None:
@@ -464,6 +478,7 @@ class PluginManager:
             **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {}).get("plugin_id", "")),
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
+            register_mounted_export=register_mounted_export,
             ingest_creator_trends=ingest_creator_trends,
             http_client=get_http_client,
             on_event=on_event,
@@ -498,6 +513,7 @@ class PluginManager:
         self._download_providers.clear()
         self._creator_trend_providers.clear()
         self._media_exports.clear()
+        self._mounted_exports.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
@@ -617,6 +633,11 @@ class PluginManager:
             "registered_actions": sorted(self._action_handlers.keys()),
             "registered_schedules": sorted(self._schedule_handlers.keys()),
         }
+
+    def mounted_export_provider(self, library_key: str, plugin_id: str, owner: int):
+        if plugin_id not in self._loaded_modules or type(owner) is not int:
+            return None
+        return self._mounted_exports.get(plugin_id, {}).get((library_key, owner))
 
     def media_export_provider(self, library_key: str, link: str):
         """Resolve only one enabled declaration. Browsing never runs a plugin or probes media."""
@@ -772,6 +793,7 @@ class PluginManager:
             **plugin_methods(pid),
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
+            register_mounted_export=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
             http_client=host_proto.http_client,
             on_event=_sb_on_event,
@@ -855,6 +877,7 @@ class PluginManager:
         self._creator_trend_providers.pop(pid, None)
         self._download_providers = {k: v for k, v in self._download_providers.items() if v["plugin_id"] != pid}
         self._media_exports.pop(pid, None)
+        self._mounted_exports.pop(pid, None)
         self._action_handlers = {k: v for k, v in self._action_handlers.items() if not k.startswith(pid + ":")}
         self._schedule_handlers = {k: v for k, v in self._schedule_handlers.items() if v["plugin_id"] != pid}
         self._wash_filters = [p for p in self._wash_filters if p[0] != pid]

@@ -8,6 +8,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/local_copies.dart';
 import '../widgets/poster_card.dart';
 import 'account_workbench_page.dart';
 import 'collections_tier_stats_pages.dart';
@@ -446,6 +447,13 @@ class _ProfilePageState extends State<ProfilePage> {
                     '离线下载与缓存配额',
                     '仅 Wi-Fi 开关 · ${app.offlineTasks.length} 个任务',
                     () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflinePage())),
+                  ),
+                if (app.isLoggedIn && app.isAdmin)
+                  _row(
+                    Icons.storage_rounded,
+                    '本地保存',
+                    '网盘存到 NAS · 进度与暂停',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const LocalCopiesPage())),
                   ),
                 if (app.canCast)
                   _row(

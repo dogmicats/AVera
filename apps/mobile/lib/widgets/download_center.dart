@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/app_state.dart';
 import '../theme/avera_tokens.dart';
+import 'local_copies.dart';
 
 const _pageSize = 24;
 const _tabs = {'active': '进行中', 'review': '待核实', 'completed': '已入库', 'all': '全部'};
@@ -155,13 +156,21 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
 
   @override
   Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
     final cs = Theme.of(context).colorScheme;
     final hideTabs = _err == _Err.unauth || _err == _Err.forbidden || _err == _Err.unsupported;
     final showBanner = _err == null && ((!_dispatchEnabled && _canDownload) || (!_canDownload && _items.isNotEmpty));
     return Scaffold(
       appBar: AppBar(
         title: const Text('服务器下载', maxLines: 1, overflow: TextOverflow.ellipsis),
-        actions: [IconButton(tooltip: '刷新', onPressed: _loading ? null : () => _load(), icon: const Icon(Icons.refresh))],
+        actions: [
+          if (app.isLoggedIn && app.isAdmin)
+            TextButton(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const LocalCopiesPage())),
+              child: const Text('本地保存'),
+            ),
+          IconButton(tooltip: '刷新', onPressed: _loading ? null : () => _load(), icon: const Icon(Icons.refresh)),
+        ],
       ),
       body: Column(children: [
         if (!hideTabs) SizedBox(

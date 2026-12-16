@@ -420,6 +420,12 @@ export struct ProfileTab {
                   router.pushUrl({ url: 'pages/SubscriptionPoolPage' });
                 })
               }
+              if (this.isAdmin) {
+                SettingsRowDivider()
+                this.GroupRow($r('sys.symbol.folder'), '本地保存', '网盘存到 NAS · 进度与暂停', '', () => {
+                  router.pushUrl({ url: 'pages/LocalCopiesPage' });
+                })
+              }
               SettingsRowDivider()
               this.GroupRow($r('sys.symbol.person'), '账号与在线设备', '个人资料、修改密码、在线设备管理与切换账号', '', () => {
                 router.pushUrl({ url: 'pages/AccountProfilePage' });

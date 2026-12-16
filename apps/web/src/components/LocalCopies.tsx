@@ -118,13 +118,41 @@ export function formatLocalCopyError(err: unknown, fallback = '操作未能完�
   return fallback;
 }
 
+export function computeCopyPercent(bytesDone: number, bytesTotal: number): number | null {
+  if (!Number.isFinite(bytesTotal) || bytesTotal <= 0) return null;
+  const done = Number.isFinite(bytesDone) && bytesDone > 0 ? bytesDone : 0;
+  if (done >= bytesTotal) return 100;
+  return Math.max(0, Math.min(99, Math.floor((done / bytesTotal) * 100)));
+}
+
+export function formatCopyRate(rateBps?: number | null): string {
+  if (typeof rateBps !== 'number' || !Number.isFinite(rateBps) || rateBps <= 0) return '';
+  return `${formatBytes(rateBps)}/s`;
+}
+
+export function formatCopyEta(etaSeconds?: number | null): string {
+  if (typeof etaSeconds !== 'number' || !Number.isFinite(etaSeconds) || etaSeconds <= 0) return '';
+  const sec = Math.ceil(etaSeconds);
+  if (sec < 60) return `约剩 ${sec} 秒`;
+  const totalMin = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (totalMin < 60) {
+    return remSec > 0 && totalMin < 10 ? `约剩 ${totalMin} 分 ${remSec} 秒` : `约剩 ${totalMin} 分`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return remMin > 0 ? `约剩 ${hours} 小时 ${remMin} 分` : `约剩 ${hours} 小时`;
+}
+
 export function getLocalCopiesUserScope(
   authUser: AuthUser | null | undefined,
   capabilities: ServerCapabilities | null | undefined,
+  serverBase = transport.getConfig().serverBase,
 ): string {
   const uid = authUser?.local_scope ?? authUser?.id ?? authUser?.user_id ?? authUser?.username ?? 'guest';
   const role = authUser?.role ?? capabilities?.role ?? 'unknown';
-  return `${String(uid)}:${String(role)}`;
+  const srv = serverBase.trim();
+  return srv ? `${String(uid)}:${String(role)}@${srv}` : `${String(uid)}:${String(role)}`;
 }
 
 export function getAllowedCopyTargets(
@@ -365,12 +393,14 @@ export const LocalCopyJobCard: React.FC<{
       ? sanitizeCopyMessage(job.message, '保存未完成，请检查源片连接和目标目录空间后重试')
       : sanitizeCopyMessage(job.message, '');
   const hasProgress = job.bytes_total > 0;
-  const pct = hasProgress ? Math.max(0, Math.min(100, Math.round((job.bytes_done / job.bytes_total) * 100))) : null;
+  const pct = computeCopyPercent(job.bytes_done, job.bytes_total);
+  const rateText = job.state === 'copying' ? formatCopyRate(job.rate_bps) : '';
+  const etaText = job.state === 'copying' ? formatCopyEta(job.eta_seconds) : '';
   const canPauseNow = canManage && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
   const canRetryNow = canManage && Boolean(job.can_retry) && Boolean(onRetry);
   const canDiscardNow = canManage && Boolean(job.can_discard) && job.state !== 'ready' && Boolean(onDiscard);
   const anyBusy = pausingAction || retrying || discarding;
-  const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : '重新复制';
+  const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
 
   return (
     <div
@@ -436,10 +466,17 @@ export const LocalCopyJobCard: React.FC<{
               {statusText && statusText !== stateLabel ? <span className="break-words">· {statusText}</span> : null}
               {hasProgress && (active || job.state === 'paused') ? (
                 <span className="tabular-nums text-[var(--ink)]">
-                  · {formatBytes(job.bytes_done)} / {formatBytes(job.bytes_total)}
+                  · {formatBytes(job.bytes_done) || '0 B'} / {formatBytes(job.bytes_total)}
                   {pct !== null ? ` (${pct}%)` : ''}
+                  {pct === 100 && job.state === 'copying' ? ' · 待校验入库' : ''}
+                </span>
+              ) : !hasProgress && job.bytes_done > 0 && (active || job.state === 'paused') ? (
+                <span className="tabular-nums text-[var(--ink)]">
+                  · 已存 {formatBytes(job.bytes_done)}（大小未知）
                 </span>
               ) : null}
+              {rateText ? <span className="tabular-nums text-[var(--ink)]">· {rateText}</span> : null}
+              {etaText ? <span className="tabular-nums text-[var(--text-dim)]">· {etaText}</span> : null}
               {updatedAtText ? (
                 <span className="text-[10px] text-[var(--text-faint)] tabular-nums">· {updatedAtText}</span>
               ) : null}
@@ -500,7 +537,9 @@ export const LocalCopyJobCard: React.FC<{
       ) : null}
 
       {resumeBytes > 0 && (
-        <div className="text-xs text-[var(--ink)]">可接着复制 · 已保留 {formatBytes(resumeBytes)}</div>
+        <div className="text-xs text-[var(--ink)]">
+          已保留暂存 {formatBytes(resumeBytes)}（能否续传取决于片源支持）
+        </div>
       )}
 
       {job.state === 'failed' && failureNote ? (
@@ -556,10 +595,7 @@ export const LocalCopyTabStrip: React.FC<{
   if (!primary) return null;
 
   const active = isActiveLocalCopyState(primary.state);
-  const pct =
-    primary.bytes_total > 0
-      ? Math.max(0, Math.min(100, Math.round((primary.bytes_done / primary.bytes_total) * 100)))
-      : null;
+  const pct = computeCopyPercent(primary.bytes_done, primary.bytes_total);
   const label = sanitizeCopyMessage(primary.status_text, LOCAL_COPY_STATE_LABEL[primary.state] ?? '处理中');
 
   return (
@@ -582,9 +618,9 @@ export const LocalCopyTabStrip: React.FC<{
 export const OrganizerLocalCopiesPanel: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, authUser, capabilities } = useApp();
+  const { pushToast, authUser, capabilities, transportCfg } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
-  const userScope = getLocalCopiesUserScope(authUser, capabilities);
+  const userScope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
   const pageVisible = usePageVisible();
 
   const [open, setOpen] = useState(false);
@@ -635,6 +671,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     queryFn: () => fetchLocalCopies(),
     enabled: isAdmin && !transport.isDemoMode(),
     retry: false,
+    refetchIntervalInBackground: false,
     refetchInterval: (q) =>
       open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
         ? 3500
@@ -662,6 +699,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     queryFn: () => fetchLocalCopies(selectedCandidate!.item_id),
     enabled: open && canManage && Boolean(selectedCandidate && selectedCandidate.item_id > 0),
     retry: false,
+    refetchIntervalInBackground: false,
     refetchInterval: (q) =>
       open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
         ? 3500
@@ -788,9 +826,9 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
       const updated = await pauseLocalCopy(job.job_id);
       pushToast(
         updated?.pausing
-          ? '已请求暂停，正在保存当前断点'
+          ? '已请求暂停，停止后能否续传取决于片源支持'
           : updated?.state === 'paused'
-            ? '任务已暂停'
+            ? '任务已暂停（能否续传取决于片源支持）'
             : '已更新任务状态',
         'accent',
       );

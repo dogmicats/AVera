@@ -229,6 +229,7 @@ export const LibraryPage: React.FC = () => {
   };
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [libraryIds, setLibraryIds] = useState<number[]>(() => {
+    if (searchParams.get('stock') === 'missing') return [];
     const lib = searchParams.get('lib');
     return lib ? [Number(lib)].filter(Boolean) : [];
   });
@@ -420,7 +421,7 @@ export const LibraryPage: React.FC = () => {
     const requested = params.get('stock') || '';
     if (describeCriterion('stock', requested)) setCriteria({ stock: requested });
     const lib = params.get('lib');
-    setLibraryIds(lib ? [Number(lib)].filter(Boolean) : []);
+    setLibraryIds(requested === 'missing' || !lib ? [] : [Number(lib)].filter(Boolean));
     const qs = params.get('q');
     setQ(qs || '');
     const col = params.get('collection');
@@ -1552,12 +1553,17 @@ export const LibraryPage: React.FC = () => {
           ) : null}
         </div>
 
-        {!customWallActive && showFilters && (
-          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
-            <div className="flex items-start gap-2">
-              <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">片源</span>
+        {!customWallActive && (
+          <div className="flex items-start gap-2">
+            <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">片源</span>
+            <div className="min-w-0 flex-1">
               <StockFilter values={selectedCriteria} change={setCriterion} />
             </div>
+          </div>
+        )}
+
+        {!customWallActive && showFilters && (
+          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
             {libraries.length > 0 && stock !== 'missing' && (
               <div className="flex items-start gap-2">
                 <span className="w-10 pt-1.5 shrink-0 text-xs text-[var(--text-dim)]">目录</span>
