@@ -8,6 +8,7 @@ import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../core/playback_progress.dart';
+import '../core/story_export.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
@@ -2344,8 +2345,17 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   String _name(String key) => _styleLabels[key] ?? '已存版本';
 
   String _voiceRevision = '';
+  String _explicitRevision = '';
   int? _changingChapter;
+  bool _exporting = false;
+  int _exportSeq = 0;
+  static const _exportSaver = StoryExportSaver();
   static const _voices = {'female': '女主视角', 'male': '男主视角', 'third': '第三人称'};
+
+  String get _activeReadingRevision {
+    final primary = _previous ? _priorId : _currentId;
+    return primary.isNotEmpty ? primary : _explicitRevision;
+  }
 
   bool _hasVoice(_StoryPageItem page) => !_previous && _voiceRevision.isNotEmpty &&
       page.voice['position'] is int && (_canWrite || page.saved.isNotEmpty);
@@ -2393,7 +2403,11 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       },
     );
     if (!reading() || pick == null || pick == selected) return;
-    setState(() => _changingChapter = position);
+    setState(() {
+      _changingChapter = position;
+      _exportSeq++;
+      _exporting = false;
+    });
     void explain(String message) {
       if (mounted && reading()) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -2421,6 +2435,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       setState(() {
         _doc = document;
         _voiceRevision = _cleanText(res['voice_revision']);
+        _explicitRevision = _cleanText(res['revision']);
       });
     } on ApiException catch (e) {
       explain(e.statusCode == 409 ? '这一稿已变化，请重新打开阅读。'
@@ -2471,6 +2486,108 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     if (mounted) await _load(style: style, rewrite: rewrite);
   }
 
+  Future<void> _exportStoryHtml() async {
+    if (_exporting || _loading || _changingChapter != null || _doc == null) {
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先登录后再导出图文网页。')),
+      );
+      return;
+    }
+
+    final scope = _loadedScopeKey;
+    final loadSeq = _loadSeq;
+    final exportSeq = ++_exportSeq;
+    final style = _style.trim();
+    final previous = _previous;
+    final revision = _activeReadingRevision.trim();
+    final voiceRevision = previous ? '' : _voiceRevision.trim();
+    final docTitle = _doc!.title;
+
+    bool isStillCurrent() =>
+        mounted &&
+        exportSeq == _exportSeq &&
+        loadSeq == _loadSeq &&
+        scope == _loadedScopeKey &&
+        scope == _scopeKey(app) &&
+        app.isLoggedIn &&
+        _style.trim() == style &&
+        _previous == previous &&
+        _activeReadingRevision.trim() == revision &&
+        (previous || _voiceRevision.trim() == voiceRevision) &&
+        _changingChapter == null;
+
+    if (widget.itemId <= 0 || style.isEmpty || revision.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('当前稿件版本信息不完整，可能是服务端版本较旧，请升级服务端或重新打开阅读页后再试。'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _exporting = true);
+    try {
+      final request = StoryExportRequest(
+        itemId: widget.itemId,
+        style: style,
+        plotOnly: false,
+        previous: previous,
+        revision: revision,
+        voiceRevision: voiceRevision,
+      );
+      final fileName = buildSafeStoryExportFileName(
+        title: docTitle.isNotEmpty ? docTitle : widget.fallbackTitle,
+        itemId: widget.itemId,
+        styleLabel: _name(style),
+        previous: previous,
+      );
+      final outcome = await exportIllustratedStoryHtml(
+        request: request,
+        fileName: fileName,
+        fetchHtml: app.api.exportUserStoryHtml,
+        isStillCurrent: isStillCurrent,
+        saver: _exportSaver,
+      );
+      if (!mounted || scope != _loadedScopeKey) return;
+      if (outcome == StoryExportOutcome.saved) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('图文网页已保存到所选位置')),
+        );
+      } else if (outcome == StoryExportOutcome.cancelled &&
+          exportSeq == _exportSeq) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已取消保存')),
+        );
+      }
+    } on StoryExportException catch (e) {
+      if (mounted &&
+          scope == _loadedScopeKey &&
+          loadSeq == _loadSeq &&
+          exportSeq == _exportSeq) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.userMessage)),
+        );
+      }
+    } catch (_) {
+      if (mounted &&
+          scope == _loadedScopeKey &&
+          loadSeq == _loadSeq &&
+          exportSeq == _exportSeq) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('导出图文网页失败，请稍后重试。')),
+        );
+      }
+    } finally {
+      if (mounted && exportSeq == _exportSeq) {
+        setState(() => _exporting = false);
+      }
+    }
+  }
+
   Widget _storyTools() => Wrap(spacing: 8, runSpacing: 6, children: [
     PopupMenuButton<String>(
       onSelected: (value) => _write(value),
@@ -2488,6 +2605,10 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       ActionChip(label: const Text('换回这一稿'), onPressed: _replace),
     if (_canWrite && !_previous)
       ActionChip(label: const Text('重写'), onPressed: () => _write(_style, rewrite: true)),
+    ActionChip(
+      label: Text(_exporting ? '正在导出…' : '导出图文网页'),
+      onPressed: _exporting || _changingChapter != null ? null : _exportStoryHtml,
+    ),
   ]);
   int _loadSeq = 0;
   String _loadedScopeKey = '';
@@ -2513,6 +2634,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
+      _exportSeq++;
       _canWrite = false;
       _available = const [];
       _previous = false;
@@ -2520,7 +2642,9 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       _currentId = '';
       _priorId = '';
       _voiceRevision = '';
+      _explicitRevision = '';
       _changingChapter = null;
+      _exporting = false;
       _doc = null;
       _errorTitle = '';
       _errorSubtitle = '';
@@ -2531,6 +2655,13 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         });
       }
     }
+  }
+
+  @override
+  void dispose() {
+    _loadSeq++;
+    _exportSeq++;
+    super.dispose();
   }
 
   static String _cleanText(dynamic raw) {
@@ -2619,8 +2750,10 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     }
 
     final seq = ++_loadSeq;
+    _exportSeq++;
     setState(() {
       _changingChapter = null;
+      _exporting = false;
       _loading = true;
       _progress = '';
       _errorTitle = '';
@@ -2679,6 +2812,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         _currentId = _cleanText(res['active_revision']);
         _voiceRevision = _cleanText(res['voice_revision']);
         _priorId = _cleanText(res['previous_revision']);
+        _explicitRevision = _cleanText(res['revision']);
         _canSwap = res['can_swap'] == true;
         final ids = res['available_styles'];
         _available = ids is List ? ids.whereType<String>().toList() : [_style];

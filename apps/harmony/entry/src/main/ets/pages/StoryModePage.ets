@@ -1,18 +1,20 @@
 import { curves, promptAction, router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { Theme } from '../common/Theme';
 import { AccountSession, Store } from '../common/Store';
+import { pageSession } from '../common/PageCache';
 import { ArtColor } from '../common/ArtColor';
 import { DetailParams, MediaPalette } from '../common/Types';
 import { GlassBack } from '../view/GlassKit';
 import { GlowOrb } from '../view/Fx';
 import {
   StoryModeParams, StoryPage, ChapterVoice, switchChapterVoice, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs,
-  swapStoryDrafts
+  swapStoryDrafts, StoryExportError
 } from '../common/ChaptersApi';
 import {
   ExperienceCapabilities, canShowStoryEntry, emptyExperienceCapabilities,
@@ -25,7 +27,16 @@ interface StoryStyleOption {
   desc: string;
 }
 
+interface ShareSlotEntry {
+  name: string;
+  path: string;
+  mtime: number;
+}
+
 const PREF_STORY_STYLE: string = 'story_preferred_style';
+const SHARE_TEMP_SUBDIR: string = 'story-share-export';
+const SHARE_SLOT_PREFIX: string = 'avera-story-share-';
+const SHARE_TEMP_MAX_FILES: number = 4;
 
 const STORY_STYLE_OPTIONS: StoryStyleOption[] = [
   { id: 'ultimate', label: '交织叙事', desc: '多视角，每章一人讲，文风随情绪变化' },
@@ -106,8 +117,12 @@ struct StoryModePage {
   private regenTimer: number = -1;
   private jumpTimer: number = -1;
   private loadSeq: number = 0;
+  private exportSeq: number = 0;
+  private disposed: boolean = false;
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.invalidateExport();
     if (this.regenTimer >= 0) {
       clearTimeout(this.regenTimer);
       this.regenTimer = -1;
@@ -182,6 +197,7 @@ struct StoryModePage {
   }
 
   aboutToAppear(): void {
+    this.disposed = false;
     setPageFullScreen(getContext(this), true);
     const p = router.getParams() as StoryModeParams;
     if (p !== undefined && p !== null) {
@@ -267,6 +283,7 @@ struct StoryModePage {
     }
     const reqSess: AccountSession = Store.I.captureSession();
     const reqSeq: number = ++this.loadSeq;
+    this.invalidateExport();
     this.loading = true;
     this.blockedHint = '';
     const cap: ExperienceCapabilities = await fetchExperienceCapabilities(reqMid, false);
@@ -440,34 +457,228 @@ struct StoryModePage {
     const raw: string = this.number.length > 0
       ? `${this.number}_${this.displayStoryTitle()}_${this.styleLabelOf(this.style)}`
       : `${this.displayStoryTitle()}_${this.styleLabelOf(this.style)}`;
-    const safe: string = raw.replace(/[\\/:*?"<>|\r\n\s]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 48);
+    const safe: string = raw.replace(/[\\/:*?"<>|\r\n\s]+/g, '_').replace(/^[_.]+|[_.]+$/g, '').substring(0, 48);
     const base: string = safe.length > 0 ? safe : `amane_story_${this.metaId}`;
-    return `${base}.${fmt}`;
+    // 同名两稿也能并存。标识放在截短标题之后，长片名不会把它挤掉。
+    const draft: string = this.previous ? '_上一稿' : '';
+    return `${base}${draft}.${fmt}`;
+  }
+
+  private invalidateExport(): void {
+    this.exportSeq += 1;
+    this.exporting = false;
+  }
+
+  private cancelExport(): void {
+    if (!this.exporting) {
+      return;
+    }
+    this.invalidateExport();
+    promptAction.showToast({ message: '已取消导出', duration: 2000 });
+  }
+
+  private isExportActive(
+    reqMid: number,
+    reqSess: AccountSession,
+    reqPageSess: string,
+    reqExportSeq: number,
+    reqLoadSeq: number
+  ): boolean {
+    return !this.disposed
+      && this.metaId === reqMid
+      && this.exportSeq === reqExportSeq
+      && this.loadSeq === reqLoadSeq
+      && Store.I.isSessionCurrent(reqSess)
+      && pageSession() === reqPageSess;
+  }
+
+  private padDigits(n: number, width: number): string {
+    let s: string = `${Math.max(0, Math.floor(n))}`;
+    while (s.length < width) {
+      s = `0${s}`;
+    }
+    return s;
+  }
+
+  private isUserCancelError(err: Object): boolean {
+    if (err === undefined || err === null) {
+      return false;
+    }
+    const be = err as BusinessError;
+    if (be.code === 13900042) {
+      return true;
+    }
+    const msg: string = typeof be.message === 'string' ? be.message.toLowerCase() : '';
+    return msg.indexOf('cancel') >= 0;
+  }
+
+  private writeBufferFully(fd: number, buf: ArrayBuffer): void {
+    const total: number = buf.byteLength;
+    if (total <= 0) {
+      throw new StoryExportError('incomplete', '导出内容不完整，请稍后重试');
+    }
+    let written: number = 0;
+    while (written < total) {
+      const chunk: ArrayBuffer = written === 0 ? buf : buf.slice(written);
+      const n: number = fs.writeSync(fd, chunk);
+      if (n <= 0) {
+        throw new StoryExportError('io', '写入文件未完成，请稍后重试');
+      }
+      written += n;
+    }
+    if (written !== total) {
+      throw new StoryExportError('io', '写入文件未完成，请稍后重试');
+    }
+  }
+
+  private removeShareSlot(slotDir: string): void {
+    if (slotDir.length === 0) {
+      return;
+    }
+    try {
+      if (!fs.accessSync(slotDir)) {
+        return;
+      }
+      try {
+        const files: string[] = fs.listFileSync(slotDir);
+        for (let i = 0; i < files.length; i++) {
+          const child: string = `${slotDir}/${files[i]}`;
+          try {
+            if (fs.statSync(child).isFile()) {
+              fs.unlinkSync(child);
+            }
+          } catch (_ue) {
+          }
+        }
+      } catch (_le) {
+      }
+      fs.rmdirSync(slotDir);
+    } catch (_re) {
+    }
+  }
+
+  private pruneShareTempDir(rootDir: string, keepSlotName: string): void {
+    try {
+      if (!fs.accessSync(rootDir)) {
+        return;
+      }
+      const names: string[] = fs.listFileSync(rootDir);
+      const managed: ShareSlotEntry[] = [];
+      for (let i = 0; i < names.length; i++) {
+        const name: string = names[i];
+        if (!name.startsWith(SHARE_SLOT_PREFIX) || name === keepSlotName) {
+          continue;
+        }
+        const full: string = `${rootDir}/${name}`;
+        try {
+          const st = fs.statSync(full);
+          if (st.isDirectory()) {
+            const entry: ShareSlotEntry = { name: name, path: full, mtime: st.mtime > 0 ? st.mtime : 0 };
+            managed.push(entry);
+          }
+        } catch (_se) {
+        }
+      }
+      managed.sort((a: ShareSlotEntry, b: ShareSlotEntry) => {
+        if (b.mtime !== a.mtime) {
+          return b.mtime - a.mtime;
+        }
+        return b.name > a.name ? 1 : (b.name < a.name ? -1 : 0);
+      });
+      const keepOthers: number = Math.max(0, SHARE_TEMP_MAX_FILES - (keepSlotName.length > 0 ? 1 : 0));
+      for (let i = keepOthers; i < managed.length; i++) {
+        this.removeShareSlot(managed[i].path);
+      }
+    } catch (_pe) {
+    }
+  }
+
+  private prepareShareTempFile(ctx: common.UIAbilityContext, fileName: string, buf: ArrayBuffer, seq: number): string {
+    if (!ctx || !ctx.filesDir || ctx.filesDir.length === 0) {
+      throw new StoryExportError('io', '本地暂存目录不可用，请稍后重试');
+    }
+    const rootDir: string = `${ctx.filesDir}/${SHARE_TEMP_SUBDIR}`;
+    if (!fs.accessSync(rootDir)) {
+      fs.mkdirSync(rootDir, true);
+    }
+    const slotName: string = `${SHARE_SLOT_PREFIX}${this.padDigits(Date.now(), 13)}_${this.padDigits(seq, 6)}`;
+    const slotDir: string = `${rootDir}/${slotName}`;
+    fs.mkdirSync(slotDir, true);
+    const tmpPath: string = `${slotDir}/${fileName}.avera.tmp`;
+    const finalPath: string = `${slotDir}/${fileName}`;
+    try {
+      const f = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        this.writeBufferFully(f.fd, buf);
+      } finally {
+        try {
+          fs.closeSync(f);
+        } catch (_ce) {
+        }
+      }
+      const st = fs.statSync(tmpPath);
+      if (st.size !== buf.byteLength) {
+        throw new StoryExportError('io', '写入文件不完整，请稍后重试');
+      }
+      fs.renameSync(tmpPath, finalPath);
+    } catch (err) {
+      this.removeShareSlot(slotDir);
+      if (err instanceof StoryExportError) {
+        throw err;
+      }
+      throw new StoryExportError('io', '准备分享文件失败，请稍后重试');
+    }
+    this.pruneShareTempDir(rootDir, slotName);
+    return slotDir;
   }
 
   private async runExport(fmt: string, mode: string): Promise<void> {
     if (this.exporting || this.switching > 0 || this.metaId <= 0 || this.allPages.length === 0) {
       return;
     }
+    const reqMid: number = this.metaId;
+    const reqStyle: string = this.style;
+    const reqPlotOnly: boolean = this.plotOnly;
+    const reqPrevious: boolean = this.previous;
+    const reqRevision: string = reqPrevious ? this.priorRevision : this.activeRevision;
+    const reqVoiceRevision: string = reqPrevious ? '' : this.voiceRevision;
+    const reqIllustrated: boolean = fmt === 'html';
+    const reqTitle: string = this.displayStoryTitle();
+    const reqNumber: string = this.number;
+    const reqStyleLabel: string = this.styleLabelOf(reqStyle);
+    const reqFileName: string = this.buildExportFileName(fmt);
+    const reqSess: AccountSession = Store.I.captureSession();
+    const reqPageSess: string = pageSession();
+    const reqLoadSeq: number = this.loadSeq;
+    const reqExportSeq: number = ++this.exportSeq;
+
     this.exporting = true;
     this.showExportMenu = false;
     try {
-      const buf: ArrayBuffer = await exportStoryFile(this.metaId, this.style, fmt, this.plotOnly,
-        this.previous, this.previous ? this.priorRevision : this.activeRevision, this.voiceRevision);
-      const fileName: string = this.buildExportFileName(fmt);
+      const buf: ArrayBuffer = await exportStoryFile(
+        reqMid,
+        reqStyle,
+        fmt,
+        reqPlotOnly,
+        reqPrevious,
+        reqRevision,
+        reqVoiceRevision,
+        reqIllustrated
+      );
+      if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+        return;
+      }
       const ctx = getContext(this) as common.UIAbilityContext;
       if (mode === 'share') {
+        let slotDir: string = '';
+        let shareHandled: boolean = false;
         try {
-          const dir: string = `${ctx.filesDir}/export`;
-          try {
-            if (!fs.accessSync(dir)) {
-              fs.mkdirSync(dir);
-            }
-          } catch (_mk) {}
-          const fullPath: string = `${dir}/${fileName}`;
-          const f = fs.openSync(fullPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-          fs.writeSync(f.fd, buf);
-          fs.closeSync(f);
+          slotDir = this.prepareShareTempFile(ctx, reqFileName, buf, reqExportSeq);
+          if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+            this.removeShareSlot(slotDir);
+            return;
+          }
+          const fullPath: string = `${slotDir}/${reqFileName}`;
           const uri: string = fileUri.getUriFromPath(fullPath);
           const utdType: string = fmt === 'html'
             ? utd.UniformDataType.HTML
@@ -475,35 +686,93 @@ struct StoryModePage {
           const shareData = new systemShare.SharedData({
             utd: utdType,
             uri: uri,
-            title: this.displayStoryTitle(),
-            description: `${this.number.length > 0 ? this.number + ' · ' : ''}${this.styleLabelOf(this.style)} · 视觉小说`,
+            title: reqTitle,
+            description: `${reqNumber.length > 0 ? reqNumber + ' · ' : ''}${reqStyleLabel} · 视觉小说`,
           });
           const controller = new systemShare.ShareController(shareData);
           await controller.show(ctx, {
             selectionMode: systemShare.SelectionMode.SINGLE,
             previewMode: systemShare.SharePreviewMode.DEFAULT,
           });
-          this.exporting = false;
-          return;
-        } catch (_shareErr) {
+          shareHandled = true;
+        } catch (shareErr) {
+          this.removeShareSlot(slotDir);
+          if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+            return;
+          }
+          if (this.isUserCancelError(shareErr)) {
+            return;
+          }
           // 系统分享不可用时自动降级到文件管理器保存
         }
+        if (shareHandled) {
+          return;
+        }
+      }
+      if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+        return;
       }
       const docPicker = new picker.DocumentViewPicker(ctx);
       const opts = new picker.DocumentSaveOptions();
-      opts.newFileNames = [fileName];
+      opts.newFileNames = [reqFileName];
       opts.fileSuffixChoices = [`.${fmt}`];
-      const uris: string[] = await docPicker.save(opts);
-      if (uris && uris.length > 0) {
-        const f = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-        fs.writeSync(f.fd, buf);
-        fs.closeSync(f);
-        promptAction.showToast({ message: `已导出 ${fileName}`, duration: 2400 });
+      let uris: string[] = [];
+      try {
+        uris = await docPicker.save(opts);
+      } catch (pickErr) {
+        if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+          return;
+        }
+        if (this.isUserCancelError(pickErr)) {
+          return;
+        }
+        throw new StoryExportError('io', '无法打开文件保存器，请稍后重试');
+      }
+      if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+        return;
+      }
+      if (uris && uris.length > 0 && uris[0].length > 0) {
+        try {
+          const f = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            this.writeBufferFully(f.fd, buf);
+          } finally {
+            try {
+              fs.closeSync(f);
+            } catch (_closeErr) {
+            }
+          }
+        } catch (writeErr) {
+          if (writeErr instanceof StoryExportError) {
+            throw writeErr;
+          }
+          throw new StoryExportError('io', '写入文件失败，请检查存储空间后重试');
+        }
+        if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+          return;
+        }
+        promptAction.showToast({ message: `已导出 ${reqFileName}`, duration: 2400 });
       }
     } catch (e) {
-      promptAction.showToast({ message: `导出失败：${String(e)}`, duration: 2600 });
+      if (!this.isExportActive(reqMid, reqSess, reqPageSess, reqExportSeq, reqLoadSeq)) {
+        return;
+      }
+      if (e instanceof StoryExportError) {
+        if (e.kind === 'session_changed') {
+          return;
+        }
+        promptAction.showToast({
+          message: e.message,
+          duration: e.kind === 'no_images' ? 3600 : 2600
+        });
+      } else {
+        promptAction.showToast({ message: '导出失败，请稍后重试', duration: 2600 });
+      }
+    } finally {
+      if (reqExportSeq === this.exportSeq) {
+        this.exporting = false;
+      }
     }
-    this.exporting = false;
   }
 
   /** 顶部进度分段按该章真实片长占比切分（避免机械平均分），同时设最小保底权重确保短章可见可点。 */
@@ -567,6 +836,7 @@ struct StoryModePage {
     }
     const reqSess: AccountSession = Store.I.captureSession();
     const reqSeq: number = ++this.loadSeq;
+    this.invalidateExport();
     this.loading = true;
     this.writingProgress = '';
     try {
@@ -745,6 +1015,7 @@ struct StoryModePage {
     }
     const session: AccountSession = Store.I.captureSession();
     const seq: number = ++this.loadSeq;
+    this.invalidateExport();
     this.confirmSwap = false;
     this.showMoreMenu = false;
     this.loading = true;
@@ -777,6 +1048,7 @@ struct StoryModePage {
     if (write && !this.canGenerateStory()) return;
     const sess: AccountSession = Store.I.captureSession();
     const seq: number = ++this.loadSeq;
+    this.invalidateExport();
     this.switching = choice.position;
     this.confirmRegen = false;
     try {
@@ -1757,11 +2029,11 @@ struct StoryModePage {
               .fontSize(14)
               .fontColor(['#D9FFFFFF'])
             Column({ space: 2 }) {
-              Text('导出可分享文件')
+              Text(this.exporting ? '取消当前导出' : '导出可分享文件')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#F5FFFFFF')
-              Text('离线图文 HTML / Markdown / TXT')
+              Text(this.exporting ? '正在准备导出文件，点此取消' : '离线图文 HTML / Markdown / TXT')
                 .fontSize(10.5)
                 .fontColor('#99FFFFFF')
             }
@@ -1777,7 +2049,9 @@ struct StoryModePage {
           .borderRadius(12)
           .onClick(() => {
             this.showMoreMenu = false;
-            if (!this.exporting) {
+            if (this.exporting) {
+              this.cancelExport();
+            } else {
               animateTo({ curve: curves.springMotion(0.32, 0.86) }, () => {
                 this.showExportMenu = true;
               });
@@ -1947,7 +2221,7 @@ struct StoryModePage {
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#F5FFFFFF')
-              Text('离线单文件内嵌配图与日夜排版，浏览器/微信直接打开')
+              Text('离线单文件内嵌配图，支持系统日夜样式，浏览器直接打开')
                 .fontSize(10.5)
                 .fontColor('#99FFFFFF')
             }

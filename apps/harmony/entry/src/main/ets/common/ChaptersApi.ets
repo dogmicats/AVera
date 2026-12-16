@@ -1,4 +1,5 @@
-import { httpDelete, httpGet, httpGetBytes, httpPost, httpPut } from './Http';
+import { HttpError, httpDelete, httpGet, httpGetBytes, httpPost, httpPut } from './Http';
+import { pageSession } from './PageCache';
 import { AccountSession, Store } from './Store';
 import { MediaItem, MediaPalette } from './Types';
 import { safeItems } from './Safe';
@@ -426,6 +427,41 @@ export async function swapStoryDrafts(mid: number, style: string, current: strin
   }));
 }
 
+export const STORY_EXPORT_IMAGES_MARKER: string = '<meta name="avera-images" content="embedded">';
+export const STORY_EXPORT_NO_IMAGES_MSG: string = '暂时没有可用插图。可在阅读页等插图显示后重试，或选纯文字。';
+
+export class StoryExportError extends Error {
+  kind: string;       // 'session_changed' | 'no_images' | 'auth' | 'not_found' | 'server' | 'network' | 'incomplete' | 'io' | 'unknown'
+
+  constructor(kind: string, message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+export function hasEmbeddedImagesMarker(buf: ArrayBuffer): boolean {
+  const markerLen: number = STORY_EXPORT_IMAGES_MARKER.length;
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < markerLen) {
+    return false;
+  }
+  const limit: number = Math.min(buf.byteLength, 250);
+  const view: Uint8Array = new Uint8Array(buf, 0, limit);
+  const maxStart: number = limit - markerLen;
+  for (let i = 0; i <= maxStart; i++) {
+    let matched: boolean = true;
+    for (let j = 0; j < markerLen; j++) {
+      if (view[i + j] !== STORY_EXPORT_IMAGES_MARKER.charCodeAt(j)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function exportStoryFile(
   mid: number,
   style: string = 'light_novel',
@@ -433,10 +469,61 @@ export async function exportStoryFile(
   plotOnly: boolean = false,
   previous: boolean = false,
   revision: string = '',
-  voiceRevision: string = ''
+  voiceRevision: string = '',
+  illustrated: boolean = false
 ): Promise<ArrayBuffer> {
-  const qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}&voice_revision=${encodeURIComponent(voiceRevision)}`;
-  return await httpGetBytes(`${Store.I.user}/api/user/story/${mid}/export${qs}`, Store.I.token);
+  if (mid <= 0) {
+    throw new StoryExportError('not_found', '当前故事信息无效，请返回重试');
+  }
+  if (!Store.I.ready || Store.I.user.length === 0) {
+    throw new StoryExportError('auth', '当前未连接服务器，请重新登录后重试');
+  }
+  const session: AccountSession = Store.I.captureSession();
+  const startedPageSession: string = pageSession();
+  const wantIllustrated: boolean = format === 'html' && illustrated;
+  let qs: string = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}&previous=${previous ? 1 : 0}&revision=${encodeURIComponent(revision)}&voice_revision=${encodeURIComponent(voiceRevision)}`;
+  if (wantIllustrated) {
+    qs += '&illustrated=1';
+  }
+  let buf: ArrayBuffer;
+  try {
+    buf = await httpGetBytes(`${Store.I.user}/api/user/story/${mid}/export${qs}`, Store.I.token);
+  } catch (error) {
+    if (!Store.I.isSessionCurrent(session) || startedPageSession !== pageSession()) {
+      throw new StoryExportError('session_changed', '账号已切换，请重新打开查看');
+    }
+    if (error instanceof HttpError) {
+      if (error.code === -2) {
+        throw new StoryExportError('session_changed', '账号已切换，请重新打开查看');
+      }
+      if (wantIllustrated && error.code === 422) {
+        throw new StoryExportError('no_images', STORY_EXPORT_NO_IMAGES_MSG);
+      }
+      if (error.code === 401 || error.code === 403) {
+        throw new StoryExportError('auth', '当前账号暂无导出权限，请重新登录后重试');
+      }
+      if (error.code === 404) {
+        throw new StoryExportError('not_found', '当前故事暂不可导出，请刷新后重试');
+      }
+      if (error.code >= 500) {
+        throw new StoryExportError('server', '服务端暂时无法完成导出，请稍后重试');
+      }
+      if (error.code < 0) {
+        throw new StoryExportError('network', '网络连接异常，导出未完成，请稍后重试');
+      }
+    }
+    throw new StoryExportError('unknown', '导出失败，请稍后重试');
+  }
+  if (!Store.I.isSessionCurrent(session) || startedPageSession !== pageSession()) {
+    throw new StoryExportError('session_changed', '账号已切换，请重新打开查看');
+  }
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength <= 0) {
+    throw new StoryExportError('incomplete', '导出内容不完整，请稍后重试');
+  }
+  if (wantIllustrated && !hasEmbeddedImagesMarker(buf)) {
+    throw new StoryExportError('no_images', STORY_EXPORT_NO_IMAGES_MSG);
+  }
+  return buf;
 }
 
 export function formatMs(ms: number): string {

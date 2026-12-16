@@ -923,3 +923,9 @@ P 合用 server/media/scene_art.py 已有单片本地取景函数。仅公开内
 8780 已更新。两稿图文导出、写作输入和结尾核对、衣橱目标取景、插件自动分类已留存。真实试写限两章，授权已用尽。国产片与网盘展示另批独立推进。
 
 前端、复核、续接分别处理。两端可在本机运行 `python -B .avera-local/partners/work.py status` 查询主题。实作按产品主题续接，由同一条会话接收变动片段和经核实的结论，指明接受或退回的差异。敏感材料、历史稿件和密钥不送审。评审独立只读。续接失败先核实身份/额度，必要时只带最小交接开新话题。插件主题同一会话第二次只交付三行差异。已验证续接，未将账单变化当作结论。
+
+### 05R4-P-客户端 · 2026-12-16 11:31:01 · 按稿件保存离线图文
+
+桌面、安卓和鸿蒙包与两稿导出独立证据已留存。安卓与鸿蒙实测为模拟器，iOS 仅源码。
+
+国产片后续开发登记 `server/domains/{creators,creator_profiles,creator_enrichment,credit_repair,library_art,local_metadata,query_builder}.py`、`server/media/{cn_parser,western_parser,metadata_common}.py`、`server/providers/local_dir.py`、`server/compat/router.py` 和对应测试。域名旧关联先预览，再在副本核对回退，不自动打开云视频或写回媒体。

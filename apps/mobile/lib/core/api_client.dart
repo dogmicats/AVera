@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'models.dart';
+import 'story_export.dart';
 
 class ApiException implements Exception {
   ApiException(this.statusCode, this.message);
@@ -543,6 +545,154 @@ class AveraApiClient {
         'active_revision': current,
         'previous_revision': previous,
       });
+
+  Future<Uint8List> exportUserStoryHtml(
+    StoryExportRequest request, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    if (!hasAuth) {
+      throw const StoryExportException(
+        StoryExportErrorKind.authDenied,
+        '请先登录后再导出图文网页。',
+      );
+    }
+    final uri = _uri(request.path, request.toQueryParameters());
+    if (uri.scheme != 'http' && uri.scheme != 'https') {
+      throw const StoryExportException(
+        StoryExportErrorKind.networkFailed,
+        '尚未连接服务端，请检查连接后重试。',
+      );
+    }
+    final req = http.Request('GET', uri)..followRedirects = false;
+    req.headers['Accept'] = 'text/html, application/json;q=0.9';
+    req.headers['Authorization'] = 'Bearer $token';
+
+    try {
+      final streamed = await _client.send(req).timeout(timeout);
+      if (streamed.statusCode != 200) {
+        unawaited(streamed.stream.listen((_) {}).cancel());
+        switch (streamed.statusCode) {
+          case 401:
+          case 403:
+            throw const StoryExportException(
+              StoryExportErrorKind.authDenied,
+              '当前登录状态已失效或无权限导出，请重新登录后重试。',
+            );
+          case 404:
+          case 405:
+          case 501:
+            throw const StoryExportException(
+              StoryExportErrorKind.unsupportedServer,
+              '当前服务端暂不支持导出图文网页，请升级服务端后重试；若已升级请重新打开阅读页。',
+            );
+          case 409:
+            throw const StoryExportException(
+              StoryExportErrorKind.draftChanged,
+              '当前正在阅读的稿件或单章视角已变动，请刷新或重新打开阅读页后再导出。',
+            );
+          case 422:
+            throw const StoryExportException(
+              StoryExportErrorKind.noEmbeddedImages,
+              '当前故事缺少可内嵌配图或暂不满足图文导出条件，未生成无图文件。',
+            );
+          default:
+            throw const StoryExportException(
+              StoryExportErrorKind.networkFailed,
+              '导出图文网页失败，请稍后重试。',
+            );
+        }
+      }
+
+      if (streamed.contentLength != null &&
+          streamed.contentLength! > kStoryExportMaxBytes) {
+        unawaited(streamed.stream.listen((_) {}).cancel());
+        throw const StoryExportException(
+          StoryExportErrorKind.tooLarge,
+          '导出的图文网页超过 12 MiB 上限，无法保存。',
+        );
+      }
+
+      String? contentType;
+      for (final entry in streamed.headers.entries) {
+        if (entry.key.toLowerCase() == 'content-type') {
+          contentType = entry.value;
+          break;
+        }
+      }
+      final ctLower = (contentType ?? '').trim().toLowerCase();
+      if (ctLower.isNotEmpty && !ctLower.contains('text/html')) {
+        unawaited(streamed.stream.listen((_) {}).cancel());
+        throw const StoryExportException(
+          StoryExportErrorKind.unsupportedServer,
+          '当前服务端暂不支持导出内嵌图文网页，请升级服务端后再试。',
+        );
+      }
+
+      final bytes = await _readBoundedBytes(
+        streamed.stream,
+        maxBytes: kStoryExportMaxBytes,
+        timeout: timeout,
+      );
+      return validateIllustratedStoryHtml(bytes, contentType: contentType);
+    } on StoryExportException {
+      rethrow;
+    } on TimeoutException {
+      throw const StoryExportException(
+        StoryExportErrorKind.networkFailed,
+        '导出超时，请检查网络连接后重试。',
+      );
+    } catch (_) {
+      throw const StoryExportException(
+        StoryExportErrorKind.networkFailed,
+        '导出图文网页失败，请检查网络连接后重试。',
+      );
+    }
+  }
+
+  Future<Uint8List> _readBoundedBytes(
+    http.ByteStream stream, {
+    required int maxBytes,
+    required Duration timeout,
+  }) {
+    final builder = BytesBuilder(copy: false);
+    final completer = Completer<Uint8List>();
+    late final StreamSubscription<List<int>> sub;
+    Timer? timer;
+
+    void fail(Object error) {
+      if (completer.isCompleted) return;
+      timer?.cancel();
+      unawaited(sub.cancel());
+      completer.completeError(error);
+    }
+
+    timer = Timer(timeout, () {
+      fail(TimeoutException('story export timed out', timeout));
+    });
+
+    sub = stream.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        if (builder.length + chunk.length > maxBytes) {
+          fail(const StoryExportException(
+            StoryExportErrorKind.tooLarge,
+            '导出的图文网页超过 12 MiB 上限，无法保存。',
+          ));
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error, StackTrace _) => fail(error),
+      onDone: () {
+        if (completer.isCompleted) return;
+        timer?.cancel();
+        completer.complete(builder.takeBytes());
+      },
+      cancelOnError: true,
+    );
+
+    return completer.future;
+  }
 
   Future<List<ShortClip>> getShortsFeed({
     int limit = 12,
