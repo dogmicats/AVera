@@ -1,4 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { FrameAsCover } from '@/components/media/FrameAsCover';
+import { uploadCustomCover } from '@/api/averaV1';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -164,7 +166,7 @@ export const PlayerPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser } = useApp();
+  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser, captureSession } = useApp();
   const copyScope = [authUser?.local_scope ?? authUser?.id, authUser?.role];
   const { data: expCap } = useExperienceCapabilities(metaId);
 
@@ -188,7 +190,8 @@ export const PlayerPage: React.FC = () => {
   const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
   const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
   const [usedSmb, setUsedSmb] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  // 默认收起右侧抽屉，首帧 100% 聚焦沉浸观影（需要字幕/章节/笔记时一键展开）
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' && window.innerWidth < 640,
   );
@@ -1609,18 +1612,18 @@ export const PlayerPage: React.FC = () => {
                     {primarySourceTopLabel}
                   </span>
                 ) : null}
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80 truncate max-w-full">
-                  {useNativeMpv
-                    ? `libmpv 硬解${nativeState?.hwdec_current ? ` · ${nativeState.hwdec_current}` : ''}${usedSmb ? ' · SMB 直通' : ''}`
-                    : effectiveRemux
-                      ? 'Web Remux (零重编码)'
-                      : 'Web Direct Play'}
-                </span>
                 {activeChapter ? (
                   <span className="text-xs text-[var(--gold)] truncate">· {activeChapter.title}</span>
                 ) : null}
               </div>
-              <div className="text-sm font-semibold truncate">{detail?.title}</div>
+              <button
+                type="button"
+                onClick={() => metaId > 0 && navigate(`/item/${metaId}`)}
+                title="查看影片详情"
+                className="text-sm font-semibold truncate text-left hover:text-[var(--ink)] transition-colors cursor-pointer block max-w-full"
+              >
+                {detail?.title}
+              </button>
             </div>
           </div>
 
@@ -1638,22 +1641,22 @@ export const PlayerPage: React.FC = () => {
             <GlassCapsule size="sm" onClick={handleMinimizeToFloat} title="缩小为应用内悬浮小窗继续逛片库">
               <Minimize2 className="w-3.5 h-3.5" /> 迷你小窗
             </GlassCapsule>
-            {!useNativeMpv ? (
+            {!useNativeMpv && effectiveRemux ? (
               <GlassCapsule
                 size="sm"
-                active={effectiveRemux}
-                onClick={() => setRemuxMode((m) => (m === 'remux' ? 'direct' : 'remux'))}
-                title="在浏览器直播与服务端零重编码 Remux 间切换"
+                active
+                onClick={() => setRemuxMode('direct')}
+                title="当前为兼容转封装模式，点击切回直通播放"
               >
-                {effectiveRemux ? 'Remux' : 'Direct'}
+                兼容模式
               </GlassCapsule>
             ) : null}
             <GlassCapsule
               size="sm"
               onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
-              title="唤起本机外部播放器逃生舱"
+              title={`用本机 ${prefs.defaultExternalPlayer} 播放器打开`}
             >
-              {prefs.defaultExternalPlayer} 直播 <ExternalLink className="w-3 h-3" />
+              外部播放 <ExternalLink className="w-3 h-3" />
             </GlassCapsule>
             <GlassIconButton
               round
@@ -2154,7 +2157,7 @@ export const PlayerPage: React.FC = () => {
               <div className="relative z-10 glass-bar edge-light rounded-3xl p-6 max-w-md space-y-2">
                 <div className="text-base font-bold text-white">离线预览播控画布</div>
                 <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-                  当前处于离线 UI 预览模式。连接实机服务端（:8771 / :8770）后将自动拉流直通播放，并支持雪碧图悬停预览、字幕时间微调与一键唤起本机 mpv / PotPlayer / IINA。
+                  当前处于离线演示模式。连接 AVera 服务后将自动直通播放，并支持雪碧图悬停预览、字幕时间微调与外部播放器打开。
                 </p>
               </div>
             </div>
@@ -2175,24 +2178,28 @@ export const PlayerPage: React.FC = () => {
             chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
-          {/* 章节分色进度条 + 雪碧图悬停气泡 */}
+          {/* 章节分色进度条 + 雪碧图悬停气泡（支持点击与按下拖拽/触屏滑动） */}
           <div
-            className="relative h-5 flex items-center cursor-pointer group"
-            onMouseMove={(e) => {
+            className="relative h-6 flex items-center cursor-pointer group touch-none"
+            onPointerDown={(e) => {
+              if (!totalSec) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              seekTo(pct * totalSec);
+            }}
+            onPointerMove={(e) => {
               if (!totalSec) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
               const sec = pct * totalSec;
               const ch = chapters.find((c) => sec * 1000 >= c.start_ms && sec * 1000 <= c.end_ms);
               setHoverBar({ pct, sec, chapter: ch });
+              if (e.buttons === 1 || e.pointerType === 'touch') {
+                seekTo(sec);
+              }
             }}
-            onMouseLeave={() => setHoverBar(null)}
-            onClick={(e) => {
-              if (!totalSec) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-              seekTo(pct * totalSec);
-            }}
+            onPointerLeave={() => setHoverBar(null)}
           >
             {totalSec > 0 && hoverBar ? (
               <div
@@ -2345,9 +2352,12 @@ export const PlayerPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记 */}
+      {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记（阻止滚轮冒泡以免误调音量） */}
       {effectiveDrawerOpen ? (
-        <aside className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto">
+        <aside
+          onWheel={(e) => e.stopPropagation()}
+          className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto"
+        >
           <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
             <div className="flex items-center justify-between gap-2 min-w-0">
               <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">章节与字幕</span>
@@ -2854,6 +2864,28 @@ export const PlayerPage: React.FC = () => {
                   {bookmarkBusyKey === 'segment' ? '保存中…' : '收藏片段'}
                 </button>
               </div>
+
+              {!useNativeMpv && primarySourceId > 0 && detail?.id === metaId &&
+                canonicalKey && !detail.poster_is_custom && (detail.content_type === 'cn_selfie' || isCloudSource) &&
+                (authUser?.role === 'admin' || authUser?.can_edit_meta) && !transport.isDemoMode() && (
+                <FrameAsCover
+                  key={JSON.stringify([copyScope, activeSourceToken])}
+                  readFrame={() => {
+                    const video = videoRef.current;
+                    return video && isCurrentVideoEvent(video) && hasVideoDimensions(video) ? video : null;
+                  }}
+                  save={async (dataUrl) => {
+                    const current = captureSession();
+                    if (!current() || activeSourceTokenRef.current !== activeSourceToken) return;
+                    await uploadCustomCover(canonicalKey, dataUrl, true);
+                    if (!current()) return;
+                    for (const key of ['item', 'item-v1', 'browse', 'v1-creator-detail', 'v1-creators-wall', 'home']) {
+                      void qc.invalidateQueries({ queryKey: [key] });
+                    }
+                    pushToast('已用这一帧作封面，可在影片详情清除。', 'accent');
+                  }}
+                />
+              )}
 
               {/* 次操作区：原有动图 / 动态封面 / 肖像 / 高光墙 */}
               <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">

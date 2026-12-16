@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 import httpx
 
 from server.plugins.site_adapters import sites
+from server.scraper.r18_offline import OfflineR18
 
 from server.config import ProxyRouter
 from server.db.canonical import normalize_number
@@ -22,6 +23,7 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.providers.base import upsert_catalog_item
 from server.scraper.adapters import (
     BROWSER_UA,
+    R18DevAdapter,
     BaseScraperAdapter,
     ScrapedRawRecord,
     SourceBlockedError,
@@ -72,6 +74,7 @@ class ScraperEngine:
         self.assets_dir = Path(assets_dir) if assets_dir else None
         self._transport = transport
         self.translator = translator
+        self.r18 = OfflineR18(db, proxy_router)
         self.registry = FieldRegistry()
         self.breaker = SourceCircuitBreaker(db)
         self.affix = AffixLearner(db)
@@ -151,10 +154,25 @@ class ScraperEngine:
                 continue
             if adapter.tier not in tiers:
                 continue
-            if not adapter.is_enabled():
+            # Installing the optional index explicitly enables offline lookup,
+            # independently of the network adapter and its circuit breaker.
+            local = src_id == "r18dev" and self.r18.ready
+            if (not local and not adapter.is_enabled()) or not adapter.applies_to(canonical_key):
                 continue
-            if not adapter.applies_to(canonical_key):
-                continue
+            if local:
+                started = time.perf_counter()
+                hit = self.r18.lookup(canonical_key)
+                if hit and (record := R18DevAdapter.from_detail(canonical_key, hit)):
+                    records[src_id] = record
+                    telemetry.append({
+                        "source_id": src_id, "tier": adapter.tier, "channel": "local_direct",
+                        "status": "offline_hit", "from_cache": True,
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                    })
+                    continue
+                if not adapter.is_enabled():
+                    errors[src_id] = "未命中该番号"
+                    continue
 
             if use_cache:
                 cached = self._get_cached_raw(src_id, canonical_key)

@@ -17,6 +17,9 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.domains import playback_history
+from server.domains.catalog_origin import attach_origins
+from server.domains.library_art import apply_detail_art
+from server.domains.catalog_removal import MetadataRemoval, removal_revision
 from server.domains.source_parts import order_parts, part_fields
 from server.auth import AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
@@ -320,6 +323,15 @@ class InspectSubfoldersPayload(BaseModel):
 class LibraryNotifyPayload(BaseModel):
     subpath: str = ""
     sync: bool = False
+
+
+class MetadataRemovalPayload(BaseModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirm: bool = Field(strict=True)
+
+
+class UndoMetadataRemovalPayload(BaseModel):
+    undo_key: str = Field(min_length=16, max_length=64)
 
 
 class CatalogBatchPayload(BaseModel):
@@ -1686,6 +1698,38 @@ def build_v1_router() -> APIRouter:
             ctx.query_builder.invalidate_catalog()
         return {"ok": True, "action": action, "affected": affected}
 
+    removal = MetadataRemoval()
+
+    def _check_metadata_admin(principal: AuthPrincipal):
+        if not principal.is_admin or principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请用管理员账号登录后管理片库资料。")
+
+    def _refresh_catalog(ctx: AppContext):
+        ctx.query_builder.invalidate_catalog()
+        ctx._home_snapshot_cache.clear()
+
+    @router.post("/catalog/{item_id:int}/remove-metadata")
+    def remove_catalog_metadata(
+        item_id: int, payload: MetadataRemovalPayload,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        _check_metadata_admin(principal)
+        if not payload.confirm:
+            raise HTTPException(400, "请在影片详情中确认要删除的资料。")
+        result = removal.remove(ctx.db, principal.user_id, item_id, payload.revision)
+        _refresh_catalog(ctx)
+        return result
+
+    @router.post("/catalog/{item_id:int}/remove-metadata/undo")
+    def undo_catalog_metadata_removal(
+        item_id: int, payload: UndoMetadataRemovalPayload,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        _check_metadata_admin(principal)
+        result = removal.restore(ctx.db, principal.user_id, item_id, payload.undo_key)
+        _refresh_catalog(ctx)
+        return result
+
     @router.get("/catalog/items/{canonical_key}")
     def get_catalog_item(
         canonical_key: str,
@@ -1710,6 +1754,10 @@ def build_v1_router() -> APIRouter:
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
+            availability = {"id": int(r["id"]), "source_count": len(srcs)}
+            attach_origins(cconn, [availability])
+            if not srcs and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
+                availability["removal_revision"] = removal_revision(r)
             ext_comments = ctx.media_exp.list_catalog_comments(canonical_key, user_id=principal.user_id)
             comp_row = cconn.execute(
                 "SELECT tier0_status, tier1_json, tier2_json, next_retry_at, updated_at FROM item_completeness WHERE item_id = ?",
@@ -1774,8 +1822,8 @@ def build_v1_router() -> APIRouter:
         signed_fanart = ctx.public_image_url(r["fanart_path"] or "")
         raw_trailers = [str(u) for u in json.loads(r["trailer_urls_json"] or "[]") if u]
         signed_trailers = ctx.sign_trailer_urls(canonical_key, raw_trailers)
-        return {
-            "id": int(r["id"]),
+        detail = {
+            **availability,
             "canonical_key": canonical_key,
             "number": r["number"],
             "title": r["title"],
@@ -1832,6 +1880,13 @@ def build_v1_router() -> APIRouter:
             "palette": dict(palette) if palette else None,
             "urls": ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None),
         }
+
+        if detail["content_type"] in ("cn", "cn_studio", "cn_selfie"):
+            ov = ctx.query_builder.load_overrides_map([canonical_key], user_id=principal.user_id).get(canonical_key)
+            ctx.query_builder.apply_overrides_to_card(detail, ov)
+            apply_detail_art(ctx, detail, r, srcs, principal.user_id, ov, bool(raw_stills))
+            detail["poster_path"], detail["fanart_path"] = detail["poster"], detail["fanart"]
+        return detail
 
     @router.post("/catalog/check-batch")
     def catalog_check_batch(

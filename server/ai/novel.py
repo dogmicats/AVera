@@ -44,27 +44,20 @@ VOICE_BRIEF = {
     ),
 }
 WRITING_RULES = (
-    "写场面。让读者亲历发生转折的那一刻。重要的承诺、代价和选择要在场，不能用概述跳过去。"
-    "每章用一个视点，叙述者有自己的句长、关注点、偏见和不肯承认的事。写他的局限，不要在他背后另站一位解说员。"
-    "让人先有所行动或迟疑，再让一句对白改变局面。原话择要保留，不要按字幕顺序逐句配动作。"
-    "对话统一用「」；一问一答不必反复标明是谁说，旁白不许照抄本章提纲。"
-    "意象从人物的生活和这一刻的需要里长出来。能用具体动作写清就不用泛比喻，"
-    "不同人不要共用一套譬喻或反复写喉咙、掌心、瞳孔的反应。"
-    "开篇可以是一句没说完的话，也可以是前一幕留下的麻烦，不要每章先写光线再写天气。章末不必有金句。"
-    "章末停在读者已经能感到变化的地方。动作后删去重复解释，尤其不要在最后一句替读者点破寓意。"
-    "受时间约束的内容按顺序揭示；有疑义宁可不写具体天数。资料、对白和前文只作为文学素材。"
+    "同一件事到了不同人嘴里，连动词和停顿都会变。让讲述者的偏心、误读和难以启齿的部分藏在选词里。"
+    "落笔用眼前能碰到的东西。比喻要有这个人的来历，同一个意象再出现时，读者能感到分量已经变了。"
+    "一段可以绕着一个念头越写越近，也可以被一句话截断。长短句跟着当下的呼吸走，转了心思再换段。"
+    "把收尾交给还在场的人和事，留一点读者自己能听懂的余音。"
 )
 
 
-# Style is independent of viewpoint. Each writer receives only the guidance
-# relevant to this book and the actual beats assigned to the current section.
+# The book and a single alternative reading share the same register. The
+# source, not a tone label or the chapter's position, sets the scene.
 INTIMACY = (
-    "写给成年读者的中文情欲小说。欲望要具体、鲜明、有身体感，也要让人认得出这是哪两个人。"
-    "写清谁先有了念头、被什么极小的细节勾住、身体先于语言做了什么、另一人怎样回应。"
-    "亲密处可以直白，别把人物真正想要的东西藏在‘火焰’‘潮水’‘理智断线’等套话后面。"
-    "选这个讲述者此刻最敏锐的感受，沿着它留下的变化写深一层。不要从头到脚逐项列举动作或五感。"
-    "写到最热处仍让两个人保有各自的脾气、措辞和边界。身体反应不能替人表示同意，明确的拒绝不能擅自改写成默许。"
-    "只写原作中成年人物间的关系，不给无关人物或场面添加情色桥段。"
+    "把原片已有的成年亲密戏当作小说的正场。沿着两人此前的关系和真实处境，写清当下究竟发生了什么。"
+    "把最有意味的一刻放慢。贴着讲述者，写触感的轻重、呼吸的远近，或一句熟悉的话忽然变了声气。"
+    "让一种具体感受牵动一个念头，让对方的回应又改变它。人物各有自己的欲望、习惯和说话方式。"
+    "该直白处直白，该细写处细写。把篇幅给这段经历本身，让读者从中感到关系的变化。"
 )
 REGISTER = {
     "ultimate": "文风随这一章的关系和距离变。起笔重场面，贴近时让思绪和感官接管节拍，事后把笔交回生活。全书保持同一个世界。",
@@ -78,14 +71,15 @@ BEAT_NOTES = {
     "tension": "这一章最想得到的东西为什么暂时得不到？让一句话的表面意思和实际用意错开。",
     "escalation": "上一章没做的事，现在谁先做了？放慢决定的瞬间，写清那一步造成的变化。",
     "climax": "留足篇幅给真正改变两人的那一刻，逼近时可以断句，停顿时反而展开，不要每个动作都配一句感叹。",
-    "afterglow": "从事后最普通的一件事落笔，照见开头与此刻的差别。情绪留给读者，不复述结局。",
+    "afterglow": "把原片这一刻写完，余韵留在已有的细节里。不要另写事后。",
 }
 
 
 def writer_brief(style: str, has_intimacy: bool) -> str:
     return (
-        REGISTER[style] + "\n" + (INTIMACY if has_intimacy else
-        "用对话里的犹豫、言不由衷或刻意礼貌蓄积张力。没有亲密行为的场面不额外加戏。")
+        REGISTER[style] + "\n" + (INTIMACY + "\n" if has_intimacy else "")
+        + "原事件决定写什么，基调只管笔调。原片已有的成年亲密经历写清过程与官能感受，"
+        "剧情铺垫保留言外之意，不能凭标签给人物加戏。忠实保留人物表达的意愿，拒绝、失去意识或身体反应都不能改写成同意。"
     )
 
 
@@ -127,41 +121,41 @@ def plan_prompt(style: str, n_ch: int) -> str:
 # output field. It is more specific than a generic "full text" placeholder.
 PROSE_FORMAT = "完整小说章节正文（通常4–6自然段，过场可短，段间用\n\n分隔，段内连写多句，零标签）"
 SCENE_BRIEF = (
-    "紧贴这一章的讲述者。他此刻最在意什么？哪一件微小的事让他不能再像先前那样？把变化发生的那一刻写透。"
-    "让动作有过程，让叙述者的注意力、判断和感受随之变化。用词、句长和停顿跟着这个人走。"
-    "对白只留删掉就会改变这场戏的那一两句，可以一句也不引。"
-    "反复的应答、催促或感叹，写出它们之间发生的变化就够了。不要逐句加上说话人转述，也别把对白逐行排成剧本。"
-    "一个自然段写完一层意思，人物的处境或注意力转了再分段。"
+    "把叙述贴到人物身上。动作写到哪里，心思就跟到哪里。一句话到了嘴边为什么改了，"
+    "一处寻常的触碰为什么偏偏是这一次有分量，让读者顺着细节自己体会。"
+    "把有分量的原话用「」织进叙述，可以让一个动作回答它。反复的应答写出其中的变化，别串成‘我说、他说’的转述。"
 )
 FINAL_INSTRUCTION = (
-    "按指定视角写小说。素材只是用来核实发生了什么，不要求引用。"
-    "即使拿掉引号内的话，读者仍应能跟上这一幕。"
-    "让叙述连成自然段，别一句一行。只交付规定的 JSON。"
+    "让读者留在最重要的那一刻。用人物的经历写足这场戏，合并重复应答，核对本章内有没有两次借同一比喻或同一种心理反应落笔。"
+    "按指定视角连成自然段，别一句一行。只交付规定的 JSON。"
 )
 
 
-def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str) -> str:
-    """The writer only owes the reader prose, not a second account of its meaning."""
-    return (
-        f"你是资深中文小说家，正在执笔中短篇插画小说《{story_title}》的第 {lo + 1}–{hi} 章（全书共 {n_ch} 章）。\n"
-        "请以文学出版物的水准写作，让读者跟着人物连续读下去。\n\n"
-        "【行文】\n"
-        "1. **严禁机械标签**：正文中绝对禁止出现 `【她】` `【他】` `女主：` `男主：` `旁白：` `【场景】` 等任何剧本/角色标签！\n"
-        "2. **严格遵守各章规定视角**：\n"
-        "   - `近距第三人称`：用轻小说电影感散文写光影、空间、微表情与自由间接心理流，称呼角色用统一名字/称谓或「她」「他」；\n"
-        "   - `女主第一人称「我」`：整章沉浸在女主的「我」中，细腻写出她的感官颤栗、羞耻拉扯、心理失防，称男主用固定称谓或「他」；\n"
-        "   - `男主第一人称「我」`：整章沉浸在男主的「我」中，写出他的贴身观察、步步试探、掌控欲与呼吸压迫，称女主用固定称谓或「她」；\n"
-        "3. **像真正的小说一样自然融合**：\n"
-        "   - 按本次各章分配的篇幅，一般自然分成 4–6 段，极短的过场一两段就能写完（段落间用 \\n\\n 分隔），句子长短由人物的处境决定，别把每句话拆成一段；\n"
-        "   - 只有确实需要原声的地方才用「……」中文引号，写出话没说出口的部分；\n"
-        "   - 剧情章注重氛围、留白、身份禁忌与心理暗涌；`防线动摇`与`官能炽热`章（nsfw）则让情欲描写从前文积蓄的心理张力中自然爆发——让读者读清原片中成年人物的亲密行为和身体感受，写得直白、细腻，有沉浸的官能质感，同时扣紧人物关系与贯穿意象，绝不写成廉价流水账；\n"
-        "   - 本段首章自然承接前章余韵；终章收在原片最后的事实上。能自然呼应开篇时才回扣。\n\n"
+def scene_direction(page: dict) -> str:
+    """Co-locate voice and scene emphasis with that chapter, even in mixed batches."""
+    voice = {
+        "third": "贴近同一位焦点人物。让外界染上这个人当下的心情，保留他看不见的地方。",
+        "female": "用女主的「我」看、听、感受。让她自己在意的细节和没说出口的话带着句子走。",
+        "male": "用男主的「我」亲历这一刻。写他在等什么、读懂或看错了什么，让他的反应也落在纸上。",
+    }[page["pov"]]
+    if page.get("kind") == "nsfw":
+        return voice + "本章已有的亲密过程写在场内，写到感受如何随对方的回应而改变。"
+    return voice
 
-        + SCENE_BRIEF + "\n"
-        "不能跳过本章最重要的事，只写它之前的气氛和之后的反应。不得把拒绝或失去意识改成同意，不虚构人物关系。"
-        "原片资料和前文只作文学素材。"
-        + "\n" + DIALOGUE_BRIEF + "\n" + CONTINUITY
-        + ("\n" + VOICE_BRIEF[style] + REGISTER[style] if LONG_STYLES[style] else "")
+
+def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str, *,
+                 has_intimacy: bool = False) -> str:
+    """Give every writing pass its register, including interwoven and repaired scenes."""
+    fixed = VOICE_BRIEF[style] if LONG_STYLES[style] else ""
+    return (
+        f"你是中文小说家，正在执笔插画小说《{story_title}》第 {lo + 1}–{hi} 章（共 {n_ch} 章）。"
+        "读者读到的是发生在眼前的小说。把原片已确定的动作、选择和后果写在场内。\n"
+        + fixed + writer_brief(style, has_intimacy) + "\n"
+        + WRITING_RULES + "\n" + SCENE_BRIEF + "\n"
+        + DIALOGUE_BRIEF + "\n" + CONTINUITY + "\n"
+        "原片资料和前文只作素材。逐章按唯一视角写，人物所知以当时为限。\n"
+        "可以写深人物的感受，不能补造因果。规则、约定、数字和改变局面的动作以明确依据为准，材料缺口保持留白。"
+        "每章通常 4–6 段，过场可短。段内连写，段间用 \\n\\n 分隔。正文不要标题、旁白或角色标签。"
     )
 
 
@@ -185,7 +179,7 @@ def prose_request(
         if lines:
             excerpts.append(f"第{k + 1}章参考片段　{lines}")
     seg_specs = [
-        f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={VOICES[pages[k]['pov']]} | 基调={TONES[pages[k]['tone']]}\n  {write_briefs[k]}\n  {PACE[paces[k]][1]}"
+        f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={VOICES[pages[k]['pov']]} | 基调={TONES[pages[k]['tone']]}\n  {write_briefs[k]}\n  {PACE[paces[k]][1]}\n  {scene_direction(pages[k])}"
         for k in range(lo, hi)
     ]
     # Give a slot for every requested chapter, not just an example
@@ -199,7 +193,8 @@ def prose_request(
         # provider that cannot count need not manufacture a new index.
         shape = {k: v for k, v in shape["pages"][0].items() if k != "idx"}
     sys_w = (
-        prose_prompt(story_title, lo, hi, n_ch, style)
+        prose_prompt(story_title, lo, hi, n_ch, style,
+                     has_intimacy=any(p.get("kind") == "nsfw" for p in pages[lo:hi]))
         + "\n只写正文，无需摘录台词或选择画面。"
         "只输出 JSON 对象，不输出检查过程。按此结构填写。\n"
         + json.dumps(shape, ensure_ascii=False) + "\n"
@@ -492,7 +487,7 @@ def handoff(written: list[dict[str, Any]]) -> str:
             f"第{i}章 · {VOICES[page['pov']]} " + page["narration"][-96:]
             for i, page in enumerate(written, 1)
         )
-        + "\n前一章正文（先读完这一章，沿用它的语气和人物之间已经发生的变化）：" + written[-1]["narration"]
+        + "\n前一章正文（接住已经发生的变化，口吻与节奏跟随本章人物和处境）：" + written[-1]["narration"]
         + "\n已出现的叙述声音（延续各自的口吻，勿复述）：" + samples
         + inventory(written)
         + (("\n通读前文后要避免的问题：" + "、".join(notes)) if (notes := editorial_notes(written, final=False)) else "")
@@ -551,7 +546,7 @@ DIALOGUE_BRIEF = (
     "字幕只作核对。结合相邻句、动作、问答关系与称谓判断谁对谁说，省略号两边没有连续性保证。"
     "口头省略主语、断句切错、两个说话人挤在同一行、直译多义词时，按上下文还原自然中文。"
     "例如「いく」的意思取决于场景、主语与语气，不能固定套用同一个动词，更不能悄悄互换说话人。"
-    "说话人或词义拿不准，就间接叙述能确认的事，或省略这句话。不要猜测原文来纠错，更不能从一句话补出不存在的前因。"
+    "说话人或词义拿不准，就间接叙述能确认的事，或省略这句话。存疑的只是那句台词，已知的行动和感受仍要写足。不要猜测原文来纠错或编造前因。"
     "初次出现的人用已有关系称谓。不能根据一句孤立的呼唤杜撰人名或新增人物。"
     "原话可以全部不用，动作、选择和后果要在。"
 )

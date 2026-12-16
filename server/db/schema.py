@@ -1270,6 +1270,13 @@ CREATE TABLE IF NOT EXISTS local_copy_proofs (
 CREATE INDEX IF NOT EXISTS idx_copy_origin ON local_copy_proofs(origin_source_id);
 """
 
+CATALOG_SCHEMA_V8 = """
+-- Keep a removed current ID from resolving to somebody else's legacy metadata ID.
+-- Deliberately contains no title, URL, account information or copy of the record.
+CREATE TABLE IF NOT EXISTS retired_catalog_ids (id INTEGER PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS idx_scrape_raw_cache_key ON scrape_raw_cache(canonical_key);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1279,6 +1286,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (6, "Verified independent copies and edition evidence", CATALOG_SCHEMA_V6),
     # Data-only migration. Run the same Python predicate used by interactive filtering.
     (7, "Apply saved release years to existing rule-based group members", ""),
+    (8, "Retired catalog IDs and indexed metadata provenance", CATALOG_SCHEMA_V8),
 ]
 
 USER_SCHEMA_V7 = """

@@ -24,6 +24,8 @@ from server.domains import keyword
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.fingerprint import compute_rel_path
 from server.media.cloud_guard import get_cloud_mount_scope
+from server.domains.catalog_origin import attach_origins
+from server.media.creator_titles import locked_title, presentation_title
 from server.ingest.inventory import source_condition
 from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
 from server.domains.library_art import cached_stills, cover_hint
@@ -247,7 +249,7 @@ class UnifiedQueryBuilder:
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin", "name_variant", "personal_tags",
+            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache",
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
@@ -361,7 +363,7 @@ class UnifiedQueryBuilder:
                 "SELECT id,canonical_key,number,title,original_title,plot,actors_json,tags_json,studio,series,"
                 "publisher,director,release_date,runtime_sec,content_type,poster_path,fanart_path,scores_json,"
                 "is_non_standard,created_at,updated_at,media_orientation,episode_group_key,episode_no,"
-                "episode_sort_num,series_title,has_metadata,"
+                "episode_sort_num,series_title,has_metadata,locked_fields_json,"
                 "extrafanart_json NOT IN ('','[]','null','{}') AS has_stills,"
                 "trailer_urls_json NOT IN ('','[]','null','{}') AS has_trailer "
                 "FROM catalog_items" + (" WHERE id=?" if arg else ""), arg,
@@ -1536,6 +1538,9 @@ class UnifiedQueryBuilder:
             size = sinfo.get("mounted_bytes", 0) if sinfo["count"] == 1 else 0
             if not (card.get("poster") or card.get("fanart")) and iid in stills:
                 card["poster"] = card["fanart"] = self._pub_url(stills[iid])
+            if (card["content_type"] == "cn_selfie" and not locked_title(r["locked_fields_json"])
+                    and not (overrides.get(ck, {}).get("fields") or {}).get("title")):
+                card["title"] = presentation_title(card["title"], card["actors"]) or card["title"]
             if hint := cover_hint(card, cloud=mounted_only, size=size):
                 card["cover_hint"] = hint
             from server.media.live_portrait import get_live_cover_path
@@ -1556,6 +1561,10 @@ class UnifiedQueryBuilder:
             if e.get("match_reasons"):
                 card["match_reasons"] = list(e["match_reasons"])
             items_out.append(card)
+
+        if any(c['source_count'] == 0 for c in items_out):
+            with self.db.catalog_db() as conn:
+                attach_origins(conn, items_out)
 
         return {
             "items": items_out,

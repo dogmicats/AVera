@@ -1,6 +1,9 @@
 import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
 import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
+import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
+import { MetadataRemoval } from '@/components/media/MetadataRemoval';
+import { describeOrigin, removeCatalogMetadata, restoreCatalogMetadata } from '@/api/catalogMetadata';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useEffect, useRef, useState } from 'react';
 import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
@@ -351,7 +354,7 @@ export const DetailPage: React.FC = () => {
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser } = useApp();
+  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser, bossMode, captureSession } = useApp();
   const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
   const canCast = isAdmin || authUser?.can_cast !== false;
@@ -465,6 +468,18 @@ export const DetailPage: React.FC = () => {
   const [castLoading, setCastLoading] = useState(false);
   const [resumePickerOpen, setResumePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [removal, setRemoval] = useState<{
+    id: number; title: string; number: string; origin: string; revision: string;
+    busy: boolean; error: string; current: () => boolean;
+  } | null>(null);
+  const removing = useRef(false);
+  const openedItem = useRef(metaId);
+  useEffect(() => {
+    openedItem.current = metaId;
+    setRemoval(null);
+    return () => { openedItem.current = 0; };
+  }, [metaId, authUser]);
+  useEffect(() => { if (bossMode) setRemoval(null); }, [bossMode]);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const morePanelRef = useRef<HTMLDivElement | null>(null);
   const localCopiesUserScope = getLocalCopiesUserScope(authUser, capabilities);
@@ -644,6 +659,12 @@ export const DetailPage: React.FC = () => {
   const canonicalKey = detail?.canonical_key || detail?.number || '';
   const fanartUrl = transport.resolveMediaUrl(detail?.fanart || detail?.poster);
   const posterUrl = transport.resolveMediaUrl(detail?.poster || detail?.fanart);
+  const coverHint = normalizeCoverHint(detail?.cover_hint);
+  const refreshCover = () => {
+    for (const key of ['item', 'item-v1', 'browse', 'v1-creators-wall', 'v1-creator-detail', 'home']) {
+      void qc.invalidateQueries({ queryKey: [key] });
+    }
+  };
   useEffect(() => setPosterBroken(false), [detail?.id, posterUrl]);
   useEffect(() => setFanartBroken(false), [detail?.id, fanartUrl]);
   useEffect(() => {
@@ -712,7 +733,13 @@ export const DetailPage: React.FC = () => {
 
   const inTonight = tonight.has(detail.id);
 
-  const needsScrape = Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
+  // A creator upload with an internal file ID has no catalogue number to correct.
+  const unnumberedWork = detail.content_type === 'cn_selfie' &&
+    /^(?:nonstd|file|local|path|sha\d*)[:_-]/i.test(detail.number || canonicalKey);
+  const heroLabel = unnumberedWork
+    ? (coverHint?.group || (coverHint?.cloud ? '网盘作品' : '创作者作品'))
+    : detail.number;
+  const needsScrape = !unnumberedWork && Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
     (!posterUrl && !detail.plot && !detail.actors?.length));
   const canRescrape = canEditMeta && !transport.isDemoMode();
   const hasForeignText = /[\u3041-\u3096\u30a1-\u30fa]/.test((detail.title || '') + (detail.plot || ''));
@@ -1495,6 +1522,57 @@ export const DetailPage: React.FC = () => {
     }
   };
 
+  const canRemove = detail.source_count === 0 && !detail.files?.length && !!detail.removal_revision
+    && authUser?.role === 'admin' && !transport.isDemoMode();
+
+  async function confirmMetadataRemoval() {
+    if (!removal || !removal.current() || removing.current || bossMode) return;
+    const { id, revision, current } = removal;
+    const resetLists = () => {
+      for (const key of ['browse', 'home', 'smart-groups', 'v1-creator-detail', 'v1-creators-wall',
+        'v1-unassigned-items', 'library-counts', 'discovery', 'search', 'favorites', 'v1-libraries-discovery']) {
+        void qc.invalidateQueries({ queryKey: [key] });
+      }
+      void qc.invalidateQueries({ queryKey: ['item', metaId], refetchType: 'none' });
+    };
+    removing.current = true;
+    setRemoval({ ...removal, busy: true, error: '' });
+    try {
+      const { undo_key: undoKey } = await removeCatalogMetadata(id, revision);
+      if (!current()) return;
+      resetLists();
+      setRemoval(null);
+      pushToast('已从片库删除这条资料', 'info', !undoKey ? undefined : {
+        label: '撤销删除',
+        run: async () => {
+          if (!current()) return;
+          try {
+            await restoreCatalogMetadata(id, undoKey);
+            if (!current()) return;
+            resetLists();
+            pushToast('已恢复原资料', 'accent');
+          } catch (err) {
+            if (current()) pushToast(err instanceof TransportError && [404, 409].includes(err.status)
+              ? err.message : '恢复未确认，请刷新片库核对。', 'danger');
+          }
+        },
+      });
+      if (openedItem.current === metaId) {
+        if (window.history.state?.idx > 0) navigate(-1);
+        else navigate('/library?stock=missing', { replace: true });
+      }
+    } catch (err) {
+      if (current() && openedItem.current === metaId) {
+        const message = err instanceof TransportError && [400, 403, 404, 409].includes(err.status)
+          ? err.message : '删除未确认，请返回片库核对后再试。';
+        setRemoval(prev => prev ? { ...prev, busy: false, error: message } : null);
+        void qc.invalidateQueries({ queryKey: ['item', metaId] });
+      }
+    } finally {
+      removing.current = false;
+    }
+  }
+
   const copyTargets = localCopies?.targets ?? [];
   const itemCopyJobs = localCopies?.jobs ?? [];
   const playableFileIds = new Set(playableStreams.map((st) => st.file_id));
@@ -1511,6 +1589,10 @@ export const DetailPage: React.FC = () => {
 
   return (
     <div className="relative space-y-8 pb-10">
+      {removal && removal.current() && !bossMode && (
+        <MetadataRemoval {...removal} onConfirm={() => void confirmMetadataRemoval()}
+          onCancel={() => { setRemoval(null); moreMenuRef.current?.querySelector('button')?.focus(); }} />
+      )}
       <AmbientBackdrop
         dominant={detail.palette?.dominant}
         secondary={detail.palette?.secondary}
@@ -1534,8 +1616,9 @@ export const DetailPage: React.FC = () => {
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
         </div>
 
+        {/* 头图右上角保持极简：仅留高频字幕或待补资料引导，低频管理项统一收进「更多 ⋯」 */}
         <div className="relative z-20 flex flex-wrap justify-end items-center gap-2 px-4 pt-4">
-          {canRescrape ? (
+          {canRescrape && needsScrape ? (
             <GlassCapsule
               size="sm"
               edgeLight
@@ -1545,60 +1628,20 @@ export const DetailPage: React.FC = () => {
               aria-controls="item-rescrape"
               onClick={() => setRescrapeOpen(!showRescrape)}
             >
-              <Sparkles className="w-3.5 h-3.5" /> 重新刮削
-            </GlassCapsule>
-          ) : null}
-          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium glass-capsule edge-light cursor-pointer">
-              <Upload className="w-3.5 h-3.5" /> 换封面
-              <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  const reader = new FileReader();
-                  reader.onload = async () => {
-                    try {
-                      await uploadCustomCover(canonicalKey, String(reader.result || ''));
-                      pushToast('自定义封面已生效并写入锁定字段', 'accent');
-                      void qc.invalidateQueries({ queryKey: ['item', metaId] });
-                    } catch (err) {
-                      pushToast(err instanceof Error ? err.message : '封面上传失败', 'danger');
-                    }
-                  };
-                  reader.readAsDataURL(file);
-                }}
-              />
-            </label>
-          ) : null}
-          {canEditMeta && detail.poster_is_custom && canonicalKey ? (
-            <GlassCapsule
-              size="sm"
-              onClick={async () => {
-                await clearCustomCover(canonicalKey);
-                pushToast('已清除自定义封面，恢复原始海报', 'info');
-                void qc.invalidateQueries({ queryKey: ['item', metaId] });
-              }}
-            >
-              清空封面
+              <Sparkles className="w-3.5 h-3.5" /> 补全资料
             </GlassCapsule>
           ) : null}
           {detail.source_count !== 0 && <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
             <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕管理
           </GlassCapsule>}
-          {canEditMeta ? (
-            <GlassCapsule size="sm" edgeLight onClick={() => setEditModalOpen(true)}>
-              <Edit3 className="w-3.5 h-3.5" /> 编辑元数据
-            </GlassCapsule>
-          ) : null}
         </div>
 
         <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
           <div className="hidden md:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
             {posterUrl && !posterBroken ? (
               <img src={posterUrl} alt={detail.number} onError={() => setPosterBroken(true)} className="w-full h-full object-cover" />
+            ) : coverHint ? (
+              <div className="relative w-full h-full"><LibraryCoverHint hint={coverHint} safeOverlay={false} /></div>
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-white/10 to-transparent backdrop-blur-xl text-[var(--text-dim)]">
                 <Film className="w-9 h-9 opacity-70" strokeWidth={1.3} />
@@ -1610,7 +1653,7 @@ export const DetailPage: React.FC = () => {
           <div className="w-full flex-1 min-w-0 space-y-3.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="max-w-full break-all px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
-                {detail.number}
+                {heroLabel}
               </span>
               <MarkBadges
                 marks={detail.marks}
@@ -1618,7 +1661,11 @@ export const DetailPage: React.FC = () => {
                 isOffline={detail.source_count !== 0 && detail.is_online === false}
                 size="sm"
               />
-              {detail.source_count === 0 && <span className="text-xs text-[var(--gold)]">仅有资料</span>}
+              {detail.source_count === 0 && (
+                <span className="text-xs leading-relaxed break-words text-[var(--gold)]">
+                  仅有资料 · {describeOrigin(detail)}
+                </span>
+              )}
               {heroSegmentBadge ? (
                 <button
                   type="button"
@@ -1632,7 +1679,7 @@ export const DetailPage: React.FC = () => {
                 </button>
               ) : null}
               {detail.overridden ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已本地覆写</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已手动编辑</span>
               ) : null}
               {detail.release ? <span className="text-xs text-[var(--text-dim)] tabular-nums">{detail.release}</span> : null}
               {detail.runtime ? (
@@ -1649,7 +1696,7 @@ export const DetailPage: React.FC = () => {
             </div>
 
             <h1 className="break-words text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
-              {detail.title}
+              {detail.display_title || detail.title}
             </h1>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -1718,23 +1765,121 @@ export const DetailPage: React.FC = () => {
               )}
 
               <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
-                <FolderPlus className="w-4 h-4" /> 清单
+                <FolderPlus className="w-4 h-4" /> 收藏夹
               </GlassCapsule>
 
-              {canCast && !findSource && !transport.isDemoMode() ? (
-                <GlassCapsule size="md" disabled={castLoading} onClick={() => void handleCreateCastLink()}>
-                  <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
-                </GlassCapsule>
-              ) : null}
-
-              {/* 外部播放器与扩展插件收纳进「更多 ⋯」，保持头图清爽沉浸 */}
-              {(!findSource || capabilities?.plugins?.actions?.some(a => a.placement === 'detail'
+              {/* 资料管理、投屏、外部播放器与扩展插件统一收纳进「更多 ⋯」，保持头图清爽沉浸 */}
+              {(canEditMeta || canRescrape || canCast || canRemove || !findSource || capabilities?.plugins?.actions?.some(a => a.placement === 'detail'
                 && (!a.requires_admin || capabilities.role === 'admin'))) && <div ref={moreMenuRef} className="relative">
                 <GlassCapsule size="md" active={moreMenuOpen} onClick={() => setMoreMenuOpen((v) => !v)}>
                   <MoreHorizontal className="w-4 h-4" /> 更多
                 </GlassCapsule>
                 {moreMenuOpen ? (
-                  <div ref={morePanelRef} className="absolute w-56 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                  <div ref={morePanelRef} className="absolute w-56 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                    {(canEditMeta || canRescrape || (canCast && !findSource && !transport.isDemoMode())) ? (
+                      <>
+                        <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">资料与投屏</div>
+                        {canEditMeta ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setEditModalOpen(true);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-[var(--ink)]" /> 编辑影片资料
+                          </button>
+                        ) : null}
+                        {canRescrape ? (
+                          <button
+                            type="button"
+                            disabled={rescrapeBusy}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setRescrapeOpen(!showRescrape);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 重新刮削资料
+                          </button>
+                        ) : null}
+                        {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
+                          <label className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer">
+                            <Upload className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 更换自选封面
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (!file) return;
+                                setMoreMenuOpen(false);
+                                const current = captureSession();
+                                const reader = new FileReader();
+                                reader.onload = async () => {
+                                  if (!current() || openedItem.current !== metaId) return;
+                                  try {
+                                    await uploadCustomCover(canonicalKey, String(reader.result || ''));
+                                    if (!current()) return;
+                                    pushToast('已更换封面，重新刮削时会保留。', 'accent');
+                                    refreshCover();
+                                  } catch {
+                                    if (current()) pushToast('封面上传失败，请检查图片和连接。', 'danger');
+                                  }
+                                };
+                                reader.readAsDataURL(file);
+                              }}
+                            />
+                          </label>
+                        ) : null}
+                        {canEditMeta && detail.poster_is_custom && canonicalKey ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setMoreMenuOpen(false);
+                              const current = captureSession();
+                              try {
+                                await clearCustomCover(canonicalKey);
+                                if (!current()) return;
+                                pushToast('已清除自选封面', 'info');
+                                refreshCover();
+                              } catch {
+                                if (current()) pushToast('没有清除封面，请检查连接后重试。', 'danger');
+                              }
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/80 flex items-center gap-2 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> 清除自选封面
+                          </button>
+                        ) : null}
+                        {canCast && !findSource && !transport.isDemoMode() ? (
+                          <button
+                            type="button"
+                            disabled={castLoading}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              void handleCreateCastLink();
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          >
+                            <Cast className="w-3.5 h-3.5 text-[var(--ink)]" /> {castLoading ? '生成投屏直链中…' : '生成投屏直链'}
+                          </button>
+                        ) : null}
+                        <div className="my-1 border-t border-[var(--stroke)]" />
+                      </>
+                    ) : null}
+                    {canRemove && (
+                      <button type="button"
+                        className="flex w-full items-center gap-2 px-2.5 py-2.5 rounded-xl text-[var(--danger)] hover:bg-[var(--soft)] cursor-pointer"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setRemoval({ id: detail.id, revision: detail.removal_revision!, title: detail.display_title || detail.title,
+                            number: detail.number, origin: describeOrigin(detail), busy: false, error: '', current: captureSession() });
+                        }}>
+                        <Trash2 className="w-4 h-4"/> 删除元数据
+                      </button>
+                    )}
                     {!findSource && <>
                     <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)] truncate">
                       外部播放器{hasSegmentedParts && preferredSourceMeta ? ` · ${preferredSourceMeta.compactLabel}` : ''}
@@ -1872,7 +2017,7 @@ export const DetailPage: React.FC = () => {
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
+        <div className="flex items-center gap-1 p-1 rounded-2xl glass-bar edge-light-subtle edge-light max-w-full overflow-x-auto no-scrollbar [&>button]:shrink-0">
           <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
             概览
           </GlassCapsule>

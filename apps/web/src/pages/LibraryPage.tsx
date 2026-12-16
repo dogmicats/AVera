@@ -157,7 +157,6 @@ export const LibraryPage: React.FC = () => {
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
   const contentType = searchParams.get('ct') ?? savedView?.contentType ?? '';
   const activeGroupKey = searchParams.get('group')?.trim() ?? savedView?.groupKey ?? '';
-  const activePreset = searchParams.get('preset')?.trim() || '';
   const groups = useQuery({
     queryKey: ['smart-groups'],
     queryFn: fetchSmartGroupsV1,
@@ -212,7 +211,7 @@ export const LibraryPage: React.FC = () => {
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
-  const [showFilters, setShowFilters] = useState(true);
+  const [showFilters, setShowFilters] = useState(false);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
   const selectChannel = (key: string) => {
     const next = new URLSearchParams(searchParams);
@@ -228,36 +227,6 @@ export const LibraryPage: React.FC = () => {
     setSearchParams(next, { state: location.state });
     setExpandedLibraries(false);
   };
-  const applyQuickPreset = (presetKey: 'unwatched_4k' | 'recent') => {
-    const next = new URLSearchParams(searchParams);
-    next.delete('group');
-    if (savedView?.groupKey) next.delete('sv');
-    next.delete('ct');
-    next.delete('view');
-    next.delete('creator');
-    next.delete('unassigned');
-    next.delete('dedup');
-    if (activePreset === presetKey) {
-      next.delete('preset');
-      setMarks([]);
-      setWatchState('');
-    } else {
-      next.set('preset', presetKey);
-      if (presetKey === 'unwatched_4k') {
-        setMarks(['4K']);
-        setWatchState('unwatched');
-        setSort('recent');
-        setOrder('desc');
-      } else {
-        setMarks([]);
-        setWatchState('');
-        setSort('recent');
-        setOrder('desc');
-      }
-    }
-    setSearchParams(next, { state: location.state });
-  };
-
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [libraryIds, setLibraryIds] = useState<number[]>(() => {
     const lib = searchParams.get('lib');
@@ -660,7 +629,6 @@ export const LibraryPage: React.FC = () => {
   const hasActiveFilter = Boolean(
     contentType ||
     activeGroupKey ||
-    activePreset ||
     savedView ||
     effectiveQuery ||
     searchParams.toString() ||
@@ -960,8 +928,8 @@ export const LibraryPage: React.FC = () => {
     }
   };
 
-  // TanStack Virtual 万级列表窗口行虚拟化（联动云端 grid_columns 列数偏好）
-  const cols = useGridCols(layout, Number(cloudPrefs.grid_columns || 4));
+  // TanStack Virtual 万级列表窗口行虚拟化（与顶栏 grid_columns 默认 3 列保持一致）
+  const cols = useGridCols(layout, Number(cloudPrefs.grid_columns || 3));
   const rowCount = creatorKind || layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -1297,8 +1265,8 @@ export const LibraryPage: React.FC = () => {
 
         {!customWallActive ? (
         <div className="flex flex-wrap items-center gap-2">
-          {/* 内联列数密度缩放（宽大 / 标准 / 紧凑） */}
-          <div className="flex items-center gap-0.5 p-1 rounded-2xl glass-bar edge-light-subtle text-[11px]">
+          {/* 内联列数密度缩放（宽大 / 标准 / 紧凑，窄屏隐藏以免占位） */}
+          <div className="hidden sm:flex items-center gap-0.5 p-1 rounded-2xl glass-bar edge-light-subtle text-[11px]">
             {([
               { cols: 2, label: '宽大' },
               { cols: 3, label: '标准' },
@@ -1367,21 +1335,7 @@ export const LibraryPage: React.FC = () => {
         <div className="space-y-2">
           <div className="space-y-2 min-w-0">
             <ContentChannels channels={channels ?? []}
-              value={activeGroupKey || activePreset ? '__none__' : contentType} onChange={selectChannel}>
-              <GlassCapsule
-                size="sm"
-                active={activePreset === 'unwatched_4k'}
-                onClick={() => applyQuickPreset('unwatched_4k')}
-              >
-                未看 4K
-              </GlassCapsule>
-              <GlassCapsule
-                size="sm"
-                active={activePreset === 'recent'}
-                onClick={() => applyQuickPreset('recent')}
-              >
-                最近入库
-              </GlassCapsule>
+              value={activeGroupKey ? '__none__' : contentType} onChange={selectChannel}>
               {smartGroups.map((g) => (
                 <GlassCapsule
                   key={g.group_key}
@@ -1642,7 +1596,6 @@ export const LibraryPage: React.FC = () => {
         {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
         {!customWallActive && showAdvanced ? (
           <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
-            <MaterialFilters values={selectedCriteria} change={setCriterion} />
             {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1669,9 +1622,6 @@ export const LibraryPage: React.FC = () => {
                 <GlassCapsule size="sm" disabled={stock === 'missing'} active={multiOnly} onClick={() => setMultiOnly((v) => !v)}>
                   仅多版本
                 </GlassCapsule>
-                <GlassCapsule size="sm" disabled={stock === 'missing' || stock === 'offline'} active={onlineOnly} onClick={() => setOnlineOnly((v) => !v)}>
-                  仅在线片源
-                </GlassCapsule>
                 <GlassCapsule
                   size="sm"
                   active={qmode === 'or'}
@@ -1682,6 +1632,15 @@ export const LibraryPage: React.FC = () => {
                 </GlassCapsule>
               </div>
             </div>
+            {/* 资料与文件维护条件默认折叠，避免把运维术语铺在日常找片顶部 */}
+            <details className="rounded-xl border border-[var(--stroke)]/80 bg-white/[0.02] px-3 py-2">
+              <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-dim)] hover:text-white select-none">
+                资料与文件维护筛选（按需展开：补资料 / 缺封面 / 网盘文件等）
+              </summary>
+              <div className="pt-2.5">
+                <MaterialFilters values={selectedCriteria} change={setCriterion} />
+              </div>
+            </details>
 
             {/* 第 2 行：发行年份 + 番号前缀 + 作品评分 */}
             <div className="flex flex-wrap items-center gap-2.5">

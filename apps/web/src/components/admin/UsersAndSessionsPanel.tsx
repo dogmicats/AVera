@@ -665,17 +665,15 @@ export const UsersAndSessionsPanel: React.FC = () => {
                         {s.ip} · 最近活跃 {String(s.last_seen_at || s.created_at || '').slice(0, 16).replace('T', ' ')}
                       </div>
                     </div>
-                    <GlassCapsule
-                      size="sm"
-                      onClick={async () => {
+                    <KickSessionButton
+                      label={`${s.display_name || s.username} (${s.device_name})`}
+                      onConfirm={async () => {
                         if (!refKey) return;
                         await revokeAuthSession(refKey);
                         pushToast(`已踢下线：${s.display_name || s.username} (${s.device_name})`, 'accent');
                         await Promise.all([refetchSessions(), refetchUsers()]);
                       }}
-                    >
-                      <Trash2 className="w-3 h-3" /> 踢下线
-                    </GlassCapsule>
+                    />
                   </div>
                 );
               })}
@@ -738,13 +736,42 @@ export const UsersAndSessionsPanel: React.FC = () => {
                 }}
                 className="px-2.5 py-1.5 rounded-xl bg-white/[0.08] border border-[var(--stroke)] text-white text-xs"
               >
-                <option value="evict_oldest" className="bg-[#161215]">自动挤掉最早设备</option>
-                <option value="reject" className="bg-[#161215]">拒绝新设备登录</option>
+                <option value="evict_oldest" className="bg-[var(--bg-raised)]">自动挤掉最早设备</option>
+                <option value="reject" className="bg-[var(--bg-raised)]">拒绝新设备登录</option>
               </select>
             </div>
           </div>
         </div>
       </div>
     </div>
+  );
+};
+
+const KickSessionButton: React.FC<{ label: string; onConfirm: () => Promise<void> }> = ({ label, onConfirm }) => {
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return (
+    <GlassCapsule
+      size="sm"
+      active={armed}
+      disabled={busy}
+      title={armed ? `再次点击确认将 ${label} 踢下线` : `将 ${label} 踢下线`}
+      onClick={async () => {
+        if (!armed) {
+          setArmed(true);
+          window.setTimeout(() => setArmed(false), 3500);
+          return;
+        }
+        setBusy(true);
+        try {
+          await onConfirm();
+        } finally {
+          setBusy(false);
+          setArmed(false);
+        }
+      }}
+    >
+      <Trash2 className="w-3 h-3" /> {busy ? '处理中…' : armed ? '再点确认' : '踢下线'}
+    </GlassCapsule>
   );
 };

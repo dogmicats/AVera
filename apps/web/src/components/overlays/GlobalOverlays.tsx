@@ -26,6 +26,7 @@ import {
   Star,
   Trash2,
   Users,
+  WandSparkles,
   Wifi,
   X,
 } from 'lucide-react';
@@ -83,12 +84,12 @@ export const GlobalOverlays: React.FC = () => {
   if (bossMode) {
     return (
       <div
-        onClick={toggleBossMode}
-        className="fixed inset-0 z-[100] bg-[#0B0B0F] flex items-center justify-center cursor-pointer select-none"
+        onDoubleClick={toggleBossMode}
+        className="fixed inset-0 z-[100] bg-[#0B0B0F] flex items-center justify-center select-none"
       >
-        <div className="text-center space-y-2 opacity-20 hover:opacity-60 transition-opacity">
+        <div className="text-center space-y-2 opacity-0 hover:opacity-50 transition-opacity p-8">
           <div className="text-xs text-[var(--text-faint)]">媒体已静音暂停</div>
-          <div className="text-[11px] text-[var(--text-faint)]">按 F9 / Esc 或点击任意处恢复</div>
+          <div className="text-[11px] text-[var(--text-faint)]">按 F9 / Esc 或双击任意处恢复</div>
         </div>
       </div>
     );
@@ -104,13 +105,13 @@ export const GlobalOverlays: React.FC = () => {
       <ConnectServerModal />
       <ShortcutsModal />
 
-      {/* Toast 提示栈 */}
-      <div className="fixed bottom-20 md:bottom-6 right-3 md:right-6 max-w-[calc(100vw-1.5rem)] z-[90] flex flex-col gap-2 pointer-events-none">
-        {toasts.map((t) => (
+      {/* Toast 提示栈（限制最多 3 条，圆角矩形防移动端长文案变形） */}
+      <div className="fixed bottom-20 md:bottom-6 right-3 md:right-6 max-w-[min(24rem,calc(100vw-1.5rem))] z-[90] flex flex-col gap-2 pointer-events-none">
+        {toasts.slice(-3).map((t) => (
           <div
             key={t.id}
             className={[
-              'px-4 py-2.5 rounded-full glass-bar edge-light text-[13px] font-medium shadow-2xl',
+              'px-4 py-2.5 rounded-2xl glass-bar edge-light text-[13px] font-medium shadow-2xl flex items-center justify-between gap-2',
               t.tone === 'danger'
                 ? 'text-[var(--danger)]'
                 : t.tone === 'accent'
@@ -118,7 +119,11 @@ export const GlobalOverlays: React.FC = () => {
                   : 'text-white',
             ].join(' ')}
           >
-            {t.text}
+            <span className="leading-snug">{t.text}</span>
+            {t.action && (
+              <button type="button" className="pointer-events-auto shrink-0 ml-2 cursor-pointer text-[var(--ink)] font-semibold underline underline-offset-4"
+                onClick={t.action.run}>{t.action.label}</button>
+            )}
           </div>
         ))}
       </div>
@@ -146,11 +151,32 @@ function searchKindLabel(kind: string): string {
 type SearchMode = 'words' | 'any' | 'spoken' | 'ai';
 const searchPage = 36;
 
+type KeywordSnapshot = {
+  query: string;
+  scopeKey: string;
+  scopeHasFilm: boolean;
+  mode: 'words' | 'any';
+  offset: number;
+  result: SmartSearchResponse;
+  entityHits: SearchSuggestItem[];
+  nearRows: SearchExpandNearRow[];
+};
+
+type InFlightSearch = {
+  seq: number;
+  mode: SearchMode;
+  query: string;
+  start: number;
+  dropsKey: string;
+  scopeKey: string;
+};
+
 const SmartSearchModal: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { searchOpen, setSearchOpen, pushToast } = useApp();
   const { data: expCap } = useExperienceCapabilities(undefined, { enabled: searchOpen });
+  const canAiSearch = Boolean(expCap?.search);
   const [query, setQuery] = useState('');
   const jumpChapter = useChapterJump(`${searchOpen}-${query}`);
   const [scope, setScope] = useState<Array<SearchSuggestItem['kind']>>(() => {
@@ -165,17 +191,26 @@ const SmartSearchModal: React.FC = () => {
     }
     return SEARCH_KINDS.map((k) => k.key);
   });
+  const scopeKey = [...scope].sort().join(',');
   const [dropChips, setDropChips] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<'movies' | 'stills' | 'scenes'>('movies');
   const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
   const [harnessMenuOpen, setHarnessMenuOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [pendingMode, setPendingMode] = useState<SearchMode | null>(null);
   const [result, setResult] = useState<SmartSearchResponse | null>(null);
+  const [resultScopeHasFilm, setResultScopeHasFilm] = useState(true);
+  const [wand, setWand] = useState<'ai' | 'local' | null>(null);
+  // A local toggle must stay local if the server's capabilities arrive late.
+  const wandOn = wand !== null;
+  const aiOn = wand === 'ai' && canAiSearch;
+  const setWandOn = (on: boolean) => setWand(on ? (canAiSearch ? 'ai' : 'local') : null);
   const [mode, setMode] = useState<SearchMode>('words');
   const [offset, setOffset] = useState(0);
   const [failure, setFailure] = useState('');
-  const spoken = mode === 'spoken' || mode === 'ai';
-  const inputMode = spoken ? 'spoken' : 'words';
+  const resultIsSpoken = mode === 'spoken' || mode === 'ai';
+  const resultIsAi = mode === 'ai';
+  const inputRef = useRef<HTMLInputElement>(null);
   const resultsPane = useRef<HTMLDivElement>(null);
   const [entityHits, setEntityHits] = useState<SearchSuggestItem[]>([]);
   const [nearRows, setNearRows] = useState<SearchExpandNearRow[]>([]);
@@ -188,6 +223,8 @@ const SmartSearchModal: React.FC = () => {
   const [confirmClearHist, setConfirmClearHist] = useState(false);
   const sugSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
+  const inFlightRef = useRef<InFlightSearch | null>(null);
+  const keywordSnapshotRef = useRef<KeywordSnapshot | null>(null);
 
   const { data: recs = [] } = useQuery({
     queryKey: ['search-recs'],
@@ -222,7 +259,7 @@ const SmartSearchModal: React.FC = () => {
   useEffect(() => {
     if (!searchOpen) return;
     const trimmed = query.trim();
-    if (!trimmed || result || spoken || loading) {
+    if (!trimmed || result || wandOn || resultIsSpoken || loading) {
       setSugs([]);
       setSugTotals({});
       setSugLoading(false);
@@ -248,16 +285,20 @@ const SmartSearchModal: React.FC = () => {
       }
     }, 220);
     return () => { window.clearTimeout(timer); ++sugSeqRef.current; };
-  }, [query, scope, searchOpen, result, spoken, loading]);
+  }, [query, scope, searchOpen, result, wandOn, resultIsSpoken, loading]);
 
-  const reset = (value: string, next: SearchMode) => {
+  const reset = (value: string) => {
     ++searchSeqRef.current;
     ++sugSeqRef.current;
+    inFlightRef.current = null;
+    keywordSnapshotRef.current = null;
     setQuery(value);
-    setMode(next);
+    setMode('words');
     setLoading(false);
+    setPendingMode(null);
     setFailure('');
     setResult(null);
+    setResultScopeHasFilm(scope.includes('film'));
     setSugs([]);
     setNearRows([]);
     setEntityHits([]);
@@ -269,70 +310,190 @@ const SmartSearchModal: React.FC = () => {
   useEffect(() => {
     if (!searchOpen) {
       ++searchSeqRef.current;
+      ++sugSeqRef.current;
+      inFlightRef.current = null;
+      keywordSnapshotRef.current = null;
       setLoading(false);
+      setPendingMode(null);
+      setWandOn(false);
       setMode('words');
       setResult(null);
+      setResultScopeHasFilm(true);
       setFailure('');
       setDropChips([]);
+      setOffset(0);
+      setEntityHits([]);
+      setNearRows([]);
+      setActiveTab('movies');
     }
   }, [searchOpen]);
 
-  const executeSearch = async (q: string, next: SearchMode = inputMode, drops: string[] = [], start = 0) => {
+  const executeSearch = async (q: string, next: SearchMode, drops: string[] = [], start = 0) => {
     const trimmed = q.trim();
-    if (!trimmed) { reset('', next); return; }
-    const useDescription = next === 'spoken' || next === 'ai';
+    if (!trimmed) { reset(''); return; }
+    const effectiveNext: SearchMode = next === 'ai' && !canAiSearch ? 'spoken' : next;
+    const reqScope = [...scope];
+    const reqScopeKey = [...reqScope].sort().join(',');
+    const reqScopeHasFilm = reqScope.includes('film');
+    const dropsKey = drops.join(',');
+    const inFlight = inFlightRef.current;
+    if (
+      inFlight &&
+      inFlight.mode === effectiveNext &&
+      inFlight.query === trimmed &&
+      inFlight.start === start &&
+      inFlight.dropsKey === dropsKey &&
+      inFlight.scopeKey === reqScopeKey
+    ) {
+      return;
+    }
+    const useDescription = effectiveNext === 'spoken' || effectiveNext === 'ai';
+    const hadPrevResult = Boolean(result);
+    const prevMode = mode;
     const seq = ++searchSeqRef.current;
     ++sugSeqRef.current;
-    setMode(next);
+    inFlightRef.current = { seq, mode: effectiveNext, query: trimmed, start, dropsKey, scopeKey: reqScopeKey };
     setLoading(true);
+    setPendingMode(effectiveNext);
     setFailure('');
-    setNearRows([]);
     setSugs([]);
-    if (!start && !drops.length && next !== 'ai' && next !== 'any') {
+    if (!start && !drops.length && effectiveNext !== 'any' && !(effectiveNext === 'ai' && hadPrevResult)) {
       void recordSearchHistory(trimmed).then(() => refetchHistory()).catch(() => {});
     }
     try {
-      const entities = scope.filter((k) => k !== 'film');
+      const entities = reqScope.filter((k) => k !== 'film');
       const hits = !start && !useDescription && entities.length
         ? fetchSearchSuggest(trimmed, entities, 8).then((r) => r.items).catch(() => [])
         : Promise.resolve([]);
       let response: SmartSearchResponse;
       if (useDescription) {
-        response = await runSmartSearch(trimmed, drops, next === 'ai');
+        response = await runSmartSearch(trimmed, drops, effectiveNext === 'ai');
+        if (seq !== searchSeqRef.current) return;
+        if (!response.ok) throw new Error('search unavailable');
+        if (effectiveNext === 'ai' && result && !response.parsed?.llm_decomposed &&
+            response.notice && (response.movies.length === 0 || /未能|未就绪|太长/.test(response.notice))) {
+          setFailure('这次 AI 没有补充匹配，已保留原结果。');
+          return;
+        }
       } else {
-        const page = scope.includes('film')
-          ? await fetchBrowse({ q: trimmed, qmode: next === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
+        const page = reqScopeHasFilm
+          ? await fetchBrowse({ q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
           : { items: [], total: 0 };
         response = { ok: true, q: trimmed, total: page.total, movies: page.items, stills: [] };
       }
       if (seq !== searchSeqRef.current) return;
+      setMode(effectiveNext);
       setOffset(start);
       setDropChips(drops);
+      setResultScopeHasFilm(reqScopeHasFilm);
       setResult(response);
       resultsPane.current?.scrollTo(0, 0);
-      setActiveTab(response.movies.length ? 'movies' : response.stills.length ? 'stills' : response.scenes?.length ? 'scenes' : 'movies');
+      setActiveTab(
+        useDescription
+          ? (response.movies.length ? 'movies' : response.stills.length ? 'stills' : response.scenes?.length ? 'scenes' : 'movies')
+          : 'movies',
+      );
       // Entity suggestions are secondary and must not block an exact film.
       setEntityHits([]);
-      void hits.then((rows) => { if (seq === searchSeqRef.current) setEntityHits(rows); });
-      if (next === 'words' && !start && response.movies.length && !/\s/.test(trimmed) && nearMuted !== trimmed) {
-        void fetchSearchExpand(trimmed).then((rows) => {
-          if (seq === searchSeqRef.current) setNearRows(rows);
-        }).catch(() => {});
+      setNearRows([]);
+      if (!useDescription) {
+        const snap: KeywordSnapshot = {
+          query: trimmed,
+          scopeKey: reqScopeKey,
+          scopeHasFilm: reqScopeHasFilm,
+          mode: effectiveNext === 'any' ? 'any' : 'words',
+          offset: start,
+          result: response,
+          entityHits: [],
+          nearRows: [],
+        };
+        keywordSnapshotRef.current = snap;
+        void hits.then((rows) => {
+          if (seq !== searchSeqRef.current) return;
+          setEntityHits(rows);
+          if (keywordSnapshotRef.current === snap) snap.entityHits = rows;
+        });
+        if (effectiveNext === 'words' && !start && reqScopeHasFilm && response.movies.length && !/\s/.test(trimmed) && nearMuted !== trimmed) {
+          void fetchSearchExpand(trimmed).then((rows) => {
+            if (seq !== searchSeqRef.current) return;
+            setNearRows(rows);
+            if (keywordSnapshotRef.current === snap) snap.nearRows = rows;
+          }).catch(() => {});
+        }
       }
     } catch {
       if (seq === searchSeqRef.current) {
-        setFailure(next === 'ai' ? '这次没能连接 AI，已保留本地结果。' : '暂时没有搜完。检查连接后再试一次。');
-        if (next === 'ai') setMode('spoken');
-        else { setResult(null); setEntityHits([]); }
+        if (effectiveNext === 'ai') {
+          setFailure(
+            hadPrevResult
+              ? (prevMode === 'words' || prevMode === 'any'
+                ? '这次没能连接 AI，已保留原关键词结果。'
+                : '这次没能连接 AI，已保留原有结果。')
+              : '这次没能连接 AI，请检查连接后再试，也可关闭魔法棒改用本地搜索。',
+          );
+        } else {
+          setFailure(
+            hadPrevResult
+              ? '暂时没有搜完，已保留原有结果。检查连接后再试一次。'
+              : '暂时没有搜完。检查连接后再试一次。',
+          );
+        }
       }
     } finally {
-      if (seq === searchSeqRef.current) setLoading(false);
+      if (seq === searchSeqRef.current) {
+        setLoading(false);
+        setPendingMode(null);
+        inFlightRef.current = null;
+      }
     }
   };
 
-  const choose = (target: 'words' | 'spoken') => {
-    reset(query, target);
-    if (query.trim()) void executeSearch(query, target);
+  const restoreKeywordOrClear = () => {
+    ++searchSeqRef.current;
+    inFlightRef.current = null;
+    setLoading(false);
+    setPendingMode(null);
+    setFailure('');
+    const trimmed = query.trim();
+    const snap = keywordSnapshotRef.current;
+    if (snap && snap.query === trimmed && snap.scopeKey === scopeKey) {
+      setMode(snap.mode);
+      setOffset(snap.offset);
+      setDropChips([]);
+      setResultScopeHasFilm(snap.scopeHasFilm);
+      setResult(snap.result);
+      setEntityHits(snap.entityHits);
+      setNearRows(snap.nearRows);
+      setActiveTab('movies');
+      return true;
+    }
+    return false;
+  };
+
+  const toggleWand = () => {
+    const nextOn = !wandOn;
+    setFailure('');
+    if (nextOn) {
+      setWandOn(true);
+      return;
+    }
+    setWandOn(false);
+    if (restoreKeywordOrClear()) return;
+    if (resultIsSpoken) {
+      setMode('words');
+      setOffset(0);
+      setDropChips([]);
+      setResult(null);
+      setEntityHits([]);
+      setNearRows([]);
+      setActiveTab('movies');
+    }
+  };
+
+  const runAiFromHint = () => {
+    if (!canAiSearch || loading) return;
+    setWandOn(true);
+    void executeSearch(query, 'ai', [], 0);
   };
 
   const openSuggestItem = (it: SearchSuggestItem) => {
@@ -359,12 +520,57 @@ const SmartSearchModal: React.FC = () => {
 
   const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
   const scenes = result?.scenes ?? result?.chapters ?? [];
-  const showScenesTab = spoken && Boolean(expCap.plot_split || scenes.length > 0);
+  const resultUsedAi = Boolean(result?.parsed?.llm_decomposed);
+  const showScenesTab = resultIsSpoken && Boolean(expCap?.plot_split || scenes.length > 0);
   const total = result?.total ?? result?.movies.length ?? 0;
-  const multipleWords = query.trim().split(/[\s，,、/]+/).length > 1;
-  const effectiveTab = activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
+  const multipleWords = query.trim().split(/[\s，,、/]+/).filter(Boolean).length > 1;
+  const effectiveTab = !resultIsSpoken ? 'movies' : activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
   const only = result && total === 1 && result.movies.length === 1 ? result.movies[0] : undefined;
   const onlyScene = only && scenes.find((sc) => sc.metadata_id === only.id);
+  const showFewResultsAiHint = Boolean(
+    canAiSearch &&
+    result &&
+    mode === 'words' &&
+    offset === 0 &&
+    dropChips.length === 0 &&
+    resultScopeHasFilm && !loading && !wandOn && !failure &&
+    total >= 0 && total <= 3,
+  );
+  const fewResultsAction = showFewResultsAiHint ? (
+    <div className="p-3 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
+      <span>
+        {total === 0
+          ? '没找到，试试按意思搜？'
+          : `只找到 ${total} 部，想多找几部相近的？`}
+      </span>
+      <div className="flex flex-wrap items-center gap-3 shrink-0">
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void executeSearch(query, 'spoken', [], 0)}
+          className="text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-40"
+        >
+          仅本地按描述找
+        </button>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={runAiFromHint}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] hover:brightness-110 font-medium cursor-pointer disabled:opacity-40"
+        >
+          <WandSparkles className="w-3.5 h-3.5" />
+          {loading && pendingMode === 'ai' ? 'AI 搜索中…' : '用 AI 再搜一次'}
+        </button>
+      </div>
+    </div>
+  ) : null;
+  const offerAI = wandOn ? aiOn : canAiSearch;
+  const wandAriaLabel = offerAI
+    ? (wandOn ? '关闭 AI 搜索，回到关键词搜索' : '开启 AI 搜索')
+    : (wandOn ? '关闭本地按描述找，回到关键词搜索' : '开启本地按描述找');
+  const wandTooltip = offerAI
+    ? (wandOn ? '已开启 AI 搜索（提交搜索时才调用 AI，点击切回关键词）' : '开启 AI 搜索（点亮后需手动提交搜索才会调用 AI）')
+    : (wandOn ? '已开启本地按描述找（仅本地解析，点击切回关键词）' : '开启本地按描述找（仅本地解析，不调用 AI）');
   const groupedSugs = SEARCH_KINDS.map((k) => ({
     ...k,
     items: sugs.filter((s) => s.kind === k.key),
@@ -373,85 +579,90 @@ const SmartSearchModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/74 backdrop-blur-md flex items-start justify-center pt-[6vh] px-4"
+      className="fixed inset-0 z-50 bg-black/74 backdrop-blur-md flex items-start justify-center pt-[6vh] px-3 sm:px-4"
       onClick={() => setSearchOpen(false)}
     >
       <div
         className="w-full max-w-4xl max-h-[84vh] flex flex-col rounded-3xl bg-[#141016]/96 border border-[var(--stroke-hi)] edge-light overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-3 flex items-center justify-between gap-2 text-xs border-b border-[var(--stroke)]">
-          <div role="group" aria-label="查找方式" className="flex items-center gap-1.5">
-            <GlassCapsule active={!spoken} onClick={() => choose('words')}>关键词</GlassCapsule>
-            <GlassCapsule active={spoken} onClick={() => choose('spoken')}>按描述找</GlassCapsule>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSearchOpen(false);
-              navigate('/advanced-filter');
-            }}
-            className="inline-flex items-center gap-1 text-[var(--ink)] hover:underline cursor-pointer shrink-0"
-          >
-            <SlidersHorizontal className="w-3 h-3" /> 高级筛选
-          </button>
-        </div>
-
         {/* 搜索输入栏 */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            setDropChips([]);
-            void executeSearch(query);
+            const submitMode: SearchMode = aiOn ? 'ai' : wandOn ? 'spoken' : 'words';
+            void executeSearch(query, submitMode, [], 0);
           }}
-          className="px-5 py-3.5 border-b border-[var(--stroke)] flex items-center gap-3"
+          className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-[var(--stroke)] flex items-center gap-2 sm:gap-2.5"
         >
-          <Search className="w-5 h-5 text-[var(--ink)] shrink-0" />
+          <Search className="w-4 h-4 sm:w-5 sm:h-5 text-[var(--ink)] shrink-0" />
           <input
+            ref={inputRef}
             autoFocus
             value={query}
             onChange={(e) => {
-              reset(e.target.value, inputMode);
+              reset(e.target.value);
             }}
             aria-label="全库搜索词"
-            placeholder={spoken ? '描述想看的情节或画面…' : '演员、片名、番号、拼音…'}
+            placeholder={
+              wandOn
+                ? (aiOn ? '描述想看的情节或画面，回车用 AI 查找…' : '描述想看的情节或画面（仅本地查找）…')
+                : '演员、片名、番号、拼音…'
+            }
             className="min-w-0 flex-1 bg-transparent text-[15px] text-white placeholder:text-[var(--text-faint)] focus:outline-none"
           />
           {query ? (
             <button
               type="button"
               onClick={() => {
-                reset('', inputMode);
+                reset('');
+                inputRef.current?.focus();
               }}
               aria-label="清空搜索词"
-              className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+              className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
           ) : null}
-          <PrimaryCta size="sm" type="submit">
-            搜索
+          <button
+            type="button"
+            aria-pressed={wandOn}
+            aria-label={wandAriaLabel}
+            title={wandTooltip}
+            onClick={toggleWand}
+            className={[
+              'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-all cursor-pointer shrink-0',
+              wandOn
+                ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.55)] edge-light-accent'
+                : 'bg-white/[0.05] text-[var(--text-dim)] border-[var(--stroke)] hover:text-white hover:bg-white/[0.1]',
+            ].join(' ')}
+          >
+            <WandSparkles className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">{offerAI ? 'AI' : '描述'}</span>
+          </button>
+          <PrimaryCta size="sm" type="submit" disabled={loading}>
+            {loading && pendingMode === 'ai' ? '搜索中…' : '搜索'}
           </PrimaryCta>
         </form>
 
-        {/* 搜索范围芯片（对齐 3.0.1 ALL_KINDS）+ 白盒理解胶囊 / 三维结果 Tab */}
-        <div className="px-5 py-2.5 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 bg-black/25">
+        {/* 搜索范围芯片（对齐 3.0.1 ALL_KINDS）+ 白盒理解胶囊 / 三维结果 Tab + 高级筛选 */}
+        <div className="px-4 sm:px-5 py-2.5 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 bg-black/25">
           {result ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {chips.length > 0 || dropChips.length > 0 ? (
                 <>
-                  <span className="text-[11px] text-[var(--text-faint)]">{result.parsed?.llm_decomposed ? 'AI 细读' : '匹配条件'}</span>
+                  <span className="text-[11px] text-[var(--text-faint)]">{resultUsedAi ? 'AI 细读' : '匹配条件'}</span>
                   {chips.map((c) => (
                     <button
                       key={c.id}
                       type="button"
+                      disabled={loading}
                       title={c.alternatives?.length ? `同时查找 ${c.alternatives.join('、')}，点击移除这个条件` : '点击移除这个条件'}
                       onClick={() => {
                         const nextDrops = [...dropChips, c.id];
-                        setDropChips(nextDrops);
-                        void executeSearch(query, 'spoken', nextDrops);
+                        void executeSearch(query, 'spoken', nextDrops, 0);
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)] hover:brightness-110 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)] hover:brightness-110 cursor-pointer disabled:opacity-40"
                     >
                       <span className="max-w-52 truncate">{c.label}{c.alternatives?.[0] ? ` / ${c.alternatives[0]}` : ''}</span>
                       <X className="w-3 h-3" />
@@ -460,11 +671,11 @@ const SmartSearchModal: React.FC = () => {
                   {dropChips.length > 0 ? (
                     <button
                       type="button"
+                      disabled={loading}
                       onClick={() => {
-                        setDropChips([]);
-                        void executeSearch(query);
+                        void executeSearch(query, 'spoken', [], 0);
                       }}
-                      className="text-[11px] text-[var(--text-dim)] hover:text-white underline ml-1 cursor-pointer"
+                      className="text-[11px] text-[var(--text-dim)] hover:text-white underline ml-1 cursor-pointer disabled:opacity-40"
                     >
                       恢复全部条件
                     </button>
@@ -472,12 +683,39 @@ const SmartSearchModal: React.FC = () => {
                 </>
               ) : (
                 <span className="text-[11px] text-[var(--text-dim)]">
-                  {mode === 'any' ? '任一词符合' : multipleWords && !spoken ? '全部关键词符合' : '本地检索'} · {total} 部
+                  {resultIsSpoken
+                    ? `${resultUsedAi ? 'AI 细读' : '本地按描述找'} · ${total} 部`
+                    : !resultScopeHasFilm
+                      ? `本地检索 · ${entityHits.length} 项实体`
+                      : `${mode === 'any' ? '任一词符合' : multipleWords ? '全部关键词符合' : '本地检索'} · ${total} 部`}
                 </span>
               )}
+              {aiOn && !resultIsAi ? (
+                <span className="text-[11px] text-[var(--ink)]">· 已开启 AI，提交后用 AI 重查</span>
+              ) : wandOn && !aiOn && !resultIsSpoken ? (
+                <span className="text-[11px] text-[var(--ink)]">· 已开启本地按描述找，提交后重查</span>
+              ) : null}
+              {canAiSearch && !wandOn && mode === 'spoken' ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    if (!restoreKeywordOrClear()) {
+                      void executeSearch(query, 'words', [], 0);
+                    }
+                  }}
+                  className="text-[11px] text-[var(--ink)] hover:underline ml-1 cursor-pointer disabled:opacity-40"
+                >
+                  回到关键词
+                </button>
+              ) : null}
             </div>
-          ) : spoken ? (
-            <span className="text-xs text-[var(--text-dim)]">年份、演员、没看过、不要合集，都可以一起说。</span>
+          ) : wandOn ? (
+            <span className="text-xs text-[var(--text-dim)]">
+              {aiOn
+                ? '提交时才使用 AI，只发送搜索词。'
+                : '可一起描述年份、演员、没看过、不要合集等条件。只在本地查找。'}
+            </span>
           ) : (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] text-[var(--text-faint)] mr-0.5">范围：</span>
@@ -492,54 +730,71 @@ const SmartSearchModal: React.FC = () => {
             </div>
           )}
 
-          {result && !spoken && scope.includes('film') && multipleWords && (
-            <button type="button" className="text-xs text-[var(--ink)] cursor-pointer" disabled={loading}
-              onClick={() => void executeSearch(query, mode === 'any' ? 'words' : 'any')}>
-              {mode === 'any' ? '改回全部符合' : '放宽为任一词符合'}
-            </button>
-          )}
-          {result && spoken ? (
-            <div className="flex flex-wrap items-center gap-1">
-              <GlassCapsule size="sm" active={effectiveTab === 'movies'} onClick={() => setActiveTab('movies')}>
-                <Film className="w-3.5 h-3.5" /> 影片 ({result.movies.length})
-              </GlassCapsule>
-              <GlassCapsule size="sm" active={effectiveTab === 'stills'} onClick={() => setActiveTab('stills')}>
-                <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({result.stills.length})
-              </GlassCapsule>
-              {showScenesTab ? (
-                <GlassCapsule size="sm" active={effectiveTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
-                  <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {result && !resultIsSpoken && resultScopeHasFilm && multipleWords ? (
+              <button
+                type="button"
+                className="text-xs text-[var(--ink)] cursor-pointer disabled:opacity-40"
+                disabled={loading}
+                onClick={() => void executeSearch(query, mode === 'any' ? 'words' : 'any', [], 0)}
+              >
+                {mode === 'any' ? '改回全部符合' : '放宽为任一词符合'}
+              </button>
+            ) : null}
+            {result && resultIsSpoken ? (
+              <div className="flex flex-wrap items-center gap-1">
+                <GlassCapsule size="sm" active={effectiveTab === 'movies'} onClick={() => setActiveTab('movies')}>
+                  <Film className="w-3.5 h-3.5" /> 影片 ({result.movies.length})
                 </GlassCapsule>
-              ) : null}
-            </div>
-          ) : null}
+                <GlassCapsule size="sm" active={effectiveTab === 'stills'} onClick={() => setActiveTab('stills')}>
+                  <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({result.stills.length})
+                </GlassCapsule>
+                {showScenesTab ? (
+                  <GlassCapsule size="sm" active={effectiveTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
+                    <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                setSearchOpen(false);
+                navigate('/advanced-filter');
+              }}
+              className="inline-flex items-center gap-1 text-xs text-[var(--ink)] hover:underline cursor-pointer shrink-0"
+            >
+              <SlidersHorizontal className="w-3 h-3" /> 高级筛选
+            </button>
+          </div>
         </div>
 
-        {result && !spoken && total > searchPage && (
-          <div className="px-5 py-2 flex gap-3 text-xs border-b border-[var(--stroke)]">
-              <div className="flex gap-3 items-center ml-auto">
-                <button disabled={!offset || loading} className="text-[var(--ink)] disabled:opacity-40 cursor-pointer"
-                  onClick={() => void executeSearch(query, mode, [], offset - searchPage)}>上一页</button>
-                <span>{offset + 1}–{offset + result.movies.length} / {total}</span>
-                <button disabled={offset + result.movies.length >= total || loading} className="text-[var(--ink)] disabled:opacity-40 cursor-pointer"
-                  onClick={() => void executeSearch(query, mode, [], offset + searchPage)}>下一页</button>
-              </div>
+        {result && !resultIsSpoken && resultScopeHasFilm && total > searchPage && (
+          <div className="px-4 sm:px-5 py-2 flex gap-3 text-xs border-b border-[var(--stroke)]">
+            <div className="flex gap-3 items-center ml-auto">
+              <button type="button" disabled={!offset || loading} className="text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                onClick={() => void executeSearch(query, mode, [], offset - searchPage)}>上一页</button>
+              <span>{offset + 1}–{offset + result.movies.length} / {total}</span>
+              <button type="button" disabled={offset + result.movies.length >= total || loading} className="text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                onClick={() => void executeSearch(query, mode, [], offset + searchPage)}>下一页</button>
+            </div>
           </div>
         )}
-        {result && spoken && expCap.search && !dropChips.length && !result.parsed?.llm_decomposed && (
-          <div className="px-5 py-2 border-b border-[var(--stroke)] text-xs text-[var(--text-dim)] flex items-center gap-3">
-            <button type="button" disabled={loading} onClick={() => void executeSearch(query, 'ai')}
-              className="text-[var(--ink)] hover:underline cursor-pointer shrink-0">
-              {loading && mode === 'ai' ? 'AI 细读中…' : '用 AI 细读'}
-            </button>
-            <span>只将这句描述交给已配置的模型，可能消耗额度。</span>
+        {(failure || result?.notice || (loading && result)) && (
+          <div
+            role="status"
+            className={[
+              'px-4 sm:px-5 pt-2 text-xs',
+              failure ? 'text-[var(--danger)]' : 'text-[var(--text-dim)]',
+            ].join(' ')}
+          >
+            {loading && result
+              ? (pendingMode === 'ai' ? '正在用 AI 查找，原有结果已保留…' : '正在更新结果…')
+              : (failure || result?.notice)}
           </div>
         )}
-        {(failure || result?.notice) && (
-          <div role="status" className="px-5 pt-2 text-xs text-[var(--text-dim)]">{failure || result?.notice}</div>
-        )}
-        {result && nearRows.length > 0 ? (
-          <div className="px-5 py-2 border-b border-[var(--stroke)] space-y-1.5 text-xs">
+        {result && !resultIsSpoken && nearRows.length > 0 ? (
+          <div className="px-4 sm:px-5 py-2 border-b border-[var(--stroke)] space-y-1.5 text-xs">
             {nearRows.map((nr) => (
               <div key={`${nr.kind}-${nr.target}`} className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-dim)]">
                 <span>
@@ -553,7 +808,7 @@ const SmartSearchModal: React.FC = () => {
                       setNearRows([]);
                       pushToast(`已记住：「${query.trim()}」也包含「${nr.target}」`, 'accent');
                       void qc.invalidateQueries({ queryKey: ['search-aliases'] });
-                      void executeSearch(query, 'words');
+                      void executeSearch(query, 'words', [], 0);
                     }}
                     className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] hover:brightness-110 cursor-pointer"
                   >
@@ -576,12 +831,28 @@ const SmartSearchModal: React.FC = () => {
         ) : null}
 
         {/* 搜索主体：1) 输入中实时联想 2) 空态推荐+历史 3) 三维结果 */}
-        <div ref={resultsPane} className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
-          {loading && !(result && mode === 'ai') ? (
-            <div className="py-16 text-center text-sm text-[var(--text-dim)]">正在查找…</div>
-          ) : !result && query.trim() && spoken ? (
-            <div className="py-8 text-center text-sm text-[var(--text-dim)]">
-              按 Enter 在本地查找符合描述的影片、情节和画面。
+        <div ref={resultsPane} className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-5">
+          {loading && !result ? (
+            <div className="py-16 text-center text-sm text-[var(--text-dim)]">
+              {pendingMode === 'ai' ? '正在用 AI 查找…' : '正在查找…'}
+            </div>
+          ) : !result && query.trim() && wandOn ? (
+            <div className="py-8 text-center space-y-3">
+              <div className="text-sm text-[var(--text-dim)]">
+                {canAiSearch
+                  ? '已开启 AI 搜索，按 Enter 或点击「搜索」用 AI 查找符合描述的影片、情节和画面。'
+                  : '按 Enter 或点击「搜索」在本地查找符合描述的影片、情节和画面。'}
+              </div>
+              {canAiSearch ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void executeSearch(query, 'spoken', [], 0)}
+                  className="text-xs text-[var(--ink)] hover:underline cursor-pointer disabled:opacity-40"
+                >
+                  或先仅本地按描述找（不消耗额度）
+                </button>
+              ) : null}
             </div>
           ) : !result && query.trim() ? (
             /* 3.0.1 输入即联想态 */
@@ -618,7 +889,7 @@ const SmartSearchModal: React.FC = () => {
                         {grp.key === 'film' && grp.total > grp.items.length ? (
                           <button
                             type="button"
-                            onClick={() => void executeSearch(query)}
+                            onClick={() => void executeSearch(query, 'words', [], 0)}
                             className="text-[var(--ink)] hover:underline cursor-pointer"
                           >
                             回车查看全部结果 →
@@ -686,7 +957,7 @@ const SmartSearchModal: React.FC = () => {
                     <span>
                       按 Enter 查看全部匹配
                     </span>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
                         onClick={() => {
@@ -697,24 +968,42 @@ const SmartSearchModal: React.FC = () => {
                       >
                         在片库筛选全部 →
                       </button>
-                    <button
-                      type="button"
-                      onClick={() => void executeSearch(query)}
-                      className="text-[var(--ink)] hover:underline cursor-pointer"
-                    >
-                      搜「{query.trim()}」→
-                    </button>
+                      {canAiSearch ? (
+                        <button
+                          type="button"
+                          onClick={() => void executeSearch(query, 'spoken', [], 0)}
+                          className="text-white/80 hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          本地按描述找
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => void executeSearch(query, 'words', [], 0)}
+                        className="text-[var(--ink)] hover:underline cursor-pointer"
+                      >
+                        搜「{query.trim()}」→
+                      </button>
                     </div>
                   </div>
                 </>
               ) : (
-                <div className="py-10 text-center space-y-2">
+                <div className="py-10 text-center space-y-3">
                   <div className="text-xs text-[var(--text-dim)]">
-                    还没有直接匹配。可以回车搜索，或切换到「按描述找」。
+                    还没有直接匹配。可以回车搜索，或试试本地按描述找。
                   </div>
-                  <PrimaryCta size="sm" onClick={() => void executeSearch(query)}>
-                    搜索「{query.trim()}」
-                  </PrimaryCta>
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <PrimaryCta size="sm" onClick={() => void executeSearch(query, 'words', [], 0)}>
+                      搜索「{query.trim()}」
+                    </PrimaryCta>
+                    <button
+                      type="button"
+                      onClick={() => void executeSearch(query, 'spoken', [], 0)}
+                      className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      本地按描述找
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -722,16 +1011,22 @@ const SmartSearchModal: React.FC = () => {
             /* 空态：猜你想搜 + 服务端搜索历史（单删 + 二次确认清空） */
             <div className="py-4 space-y-6">
               <div className="space-y-2.5">
-                <div className="text-xs font-semibold text-[var(--text-dim)]">猜你想搜（点击即搜）</div>
+                <div className="text-xs font-semibold text-[var(--text-dim)]">
+                  {aiOn ? '猜你想搜（点选填入，回车用 AI 搜索）' : '猜你想搜（点击即搜）'}
+                </div>
                 <div className="flex flex-wrap gap-2">
                   {(recs.length > 0 ? recs : ['2024年后 未看过 中字', '4K 破解', '暖光 剧情']).slice(0, 10).map((r) => (
                     <button
                       key={r}
                       type="button"
                       onClick={() => {
+                        if (aiOn) {
+                          reset(r);
+                          inputRef.current?.focus();
+                          return;
+                        }
                         setQuery(r);
-                        setDropChips([]);
-                        void executeSearch(r);
+                        void executeSearch(r, wandOn ? 'spoken' : 'words', [], 0);
                       }}
                       className="px-3 py-1.5 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] border border-[var(--stroke)] text-white/90 transition-colors cursor-pointer"
                     >
@@ -771,9 +1066,13 @@ const SmartSearchModal: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            if (aiOn) {
+                              reset(h);
+                              inputRef.current?.focus();
+                              return;
+                            }
                             setQuery(h);
-                            setDropChips([]);
-                            void executeSearch(h);
+                            void executeSearch(h, wandOn ? 'spoken' : 'words', [], 0);
                           }}
                           className="cursor-pointer"
                         >
@@ -798,21 +1097,13 @@ const SmartSearchModal: React.FC = () => {
 
               <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/[0.06] text-[11px] text-[var(--text-dim)] flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  {spoken ? '先查本地资料。需要时可以让 AI 再读一遍你的描述。' : '用空格分隔多个词，可组合演员、片名、系列和番号。'}
+                  {wandOn
+                    ? (aiOn
+                      ? 'AI 搜索已开启，输入描述后按回车或点击「搜索」才会调用 AI。'
+                      : '按描述在本地查找，年份、演员、没看过、不要合集，都可以一起说（仅本地匹配）。')
+                    : '用空格分隔多个词，可组合演员、片名、系列和番号。'}
                 </span>
                 <div className="flex flex-wrap items-center gap-3">
-                  {!expCap.search && expCap.can_configure ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchOpen(false);
-                        navigate('/admin?tab=ai');
-                      }}
-                      className="text-[var(--text-dim)] hover:text-[var(--ink)] cursor-pointer"
-                    >
-                    配置可选的 AI 细读 →
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     onClick={() => {
@@ -848,90 +1139,133 @@ const SmartSearchModal: React.FC = () => {
               ) : null}
 
               {effectiveTab === 'movies' ? (
-                only ? (
-                  <div className="glass-card flex gap-3 sm:gap-6 items-center p-3 sm:p-4">
-                    <button type="button" aria-label={`查看 ${only.number}${only.title}`}
-                      onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}
-                      className="relative aspect-[116/164] w-[32%] max-w-44 shrink-0 rounded-xl overflow-hidden bg-black/30 cursor-pointer">
-                      <span className="text-xs font-bold text-[var(--text-faint)]">{only.number}</span>
-                      {(only.poster || only.fanart) && (
-                        <img src={transport.resolveMediaUrl(only.poster || only.fanart)} alt=""
-                          className="absolute inset-0 w-full h-full object-cover" onError={(e) => { e.currentTarget.hidden = true; }} />
-                      )}
-                      {Boolean(only.marks?.length) && <span className="absolute top-2 left-2"><MarkBadges marks={only.marks!} /></span>}
-                    </button>
-                    <div className="min-w-0 flex-1 py-1 space-y-2 sm:space-y-3">
-                      <div className="text-xs font-semibold text-[var(--ink)] tabular-nums">{only.number}</div>
-                      <button type="button" className="block cursor-pointer text-left text-sm sm:text-lg text-[var(--text-primary)] font-semibold line-clamp-4 hover:underline"
-                        onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}>
-                        {only.title || only.number}
+                <>
+                  {total >= 2 && fewResultsAction}
+                  {only ? (
+                    <div className="glass-card flex gap-3 sm:gap-6 items-center p-3 sm:p-4">
+                      <button type="button" aria-label={`查看 ${only.number}${only.title}`}
+                        onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}
+                        className="relative aspect-[116/164] w-[32%] max-w-44 shrink-0 rounded-xl overflow-hidden bg-black/30 cursor-pointer">
+                        <span className="text-xs font-bold text-[var(--text-faint)]">{only.number}</span>
+                        {(only.poster || only.fanart) && (
+                          <img src={transport.resolveMediaUrl(only.poster || only.fanart)} alt=""
+                            className="absolute inset-0 w-full h-full object-cover" onError={(e) => { e.currentTarget.hidden = true; }} />
+                        )}
+                        {Boolean(only.marks?.length) && <span className="absolute top-2 left-2"><MarkBadges marks={only.marks!} /></span>}
                       </button>
-                      <div className="text-xs text-[var(--text-dim)] line-clamp-2">
-                        {[(only.release || only.release_date)?.slice(0, 4), only.actors?.join('、'), only.series].filter(Boolean).join(' · ')}
-                      </div>
-                      {!!only.match_reasons?.length && (
-                        <div className="text-[11px] sm:text-xs leading-relaxed text-[var(--ink)] break-words">
-                          {only.match_reasons.join('　')}
-                        </div>
-                      )}
-                      {onlyScene ? (
-                        <button type="button" className="text-xs cursor-pointer text-[var(--text-primary)] hover:underline"
-                          onClick={() => void jumpChapter(only.id, onlyScene.start_ms, () => setSearchOpen(false))}>
-                          从 {formatMs(onlyScene.start_ms)} 看这段
+                      <div className="min-w-0 flex-1 py-1 space-y-2 sm:space-y-3">
+                        <div className="text-xs font-semibold text-[var(--ink)] tabular-nums">{only.number}</div>
+                        <button type="button" className="block cursor-pointer text-left text-sm sm:text-lg text-[var(--text-primary)] font-semibold line-clamp-4 hover:underline"
+                          onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}>
+                          {only.title || only.number}
                         </button>
-                      ) : null}
-                    </div>
-                  </div>
-                ) : result.movies.length > 0 ? (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                    {result.movies.map((m) => (
-                      <div
-                        key={m.id}
-                        onClick={() => {
-                          setSearchOpen(false);
-                          navigate(`/item/${m.id}`);
-                        }}
-                        className="glass-card p-2 cursor-pointer group"
-                      >
-                        <div className="relative aspect-[116/164] rounded-lg overflow-hidden bg-black/40 mb-2 flex items-center justify-center">
-                          <span className="text-xs font-bold text-[var(--text-faint)]">{m.number}</span>
-                          {(m.poster || m.fanart) ? (
-                            <img
-                              src={transport.resolveMediaUrl(m.poster || m.fanart)}
-                              alt=""
-                              loading="lazy"
-                              onError={(e) => {
-                                e.currentTarget.style.display = 'none';
-                              }}
-                              className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                            />
-                          ) : null}
-                          {m.marks && m.marks.length > 0 ? (
-                            <div className="absolute top-1.5 left-1.5 z-10">
-                              <MarkBadges marks={m.marks} />
-                            </div>
-                          ) : null}
+                        <div className="text-xs text-[var(--text-dim)] line-clamp-2">
+                          {[(only.release || only.release_date)?.slice(0, 4), only.actors?.join('、'), only.series].filter(Boolean).join(' · ')}
                         </div>
-                        <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
-                        <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
-                        {!!m.match_reasons?.length && (
-                          <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-dim)] line-clamp-3">
-                            {m.match_reasons.join('　')}
+                        {!!only.match_reasons?.length && (
+                          <div className="text-[11px] sm:text-xs leading-relaxed text-[var(--ink)] break-words">
+                            {only.match_reasons.join('　')}
                           </div>
                         )}
+                        {onlyScene ? (
+                          <button type="button" className="text-xs cursor-pointer text-[var(--text-primary)] hover:underline"
+                            onClick={() => void jumpChapter(only.id, onlyScene.start_ms, () => setSearchOpen(false))}>
+                            从 {formatMs(onlyScene.start_ms)} 看这段
+                          </button>
+                        ) : null}
                       </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="py-12 text-center space-y-2">
-                    <div className="text-sm text-white">没有找到完全匹配的影片</div>
-                    <div className="text-xs text-[var(--text-dim)]">
-                      {chips.length > 0
-                        ? '可以点掉上方的某一个条件再找'
-                        : '可以尝试更换关键词，或改用「高级筛选」精确组合条件'}
                     </div>
-                  </div>
-                )
+                  ) : result.movies.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                      {result.movies.map((m) => (
+                        <div
+                          key={m.id}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            navigate(`/item/${m.id}`);
+                          }}
+                          className="glass-card p-2 cursor-pointer group"
+                        >
+                          <div className="relative aspect-[116/164] rounded-lg overflow-hidden bg-black/40 mb-2 flex items-center justify-center">
+                            <span className="text-xs font-bold text-[var(--text-faint)]">{m.number}</span>
+                            {(m.poster || m.fanart) ? (
+                              <img
+                                src={transport.resolveMediaUrl(m.poster || m.fanart)}
+                                alt=""
+                                loading="lazy"
+                                onError={(e) => {
+                                  e.currentTarget.style.display = 'none';
+                                }}
+                                className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            ) : null}
+                            {m.marks && m.marks.length > 0 ? (
+                              <div className="absolute top-1.5 left-1.5 z-10">
+                                <MarkBadges marks={m.marks} />
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
+                          <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
+                          {!!m.match_reasons?.length && (
+                            <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-dim)] line-clamp-3">
+                              {m.match_reasons.join('　')}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : !resultIsSpoken && !resultScopeHasFilm ? (
+                    <div className="py-10 text-center space-y-2">
+                      <div className="text-sm text-white">
+                        {entityHits.length > 0 ? '当前搜索范围未包含影片' : '当前所选范围内没有找到匹配项'}
+                      </div>
+                      <div className="text-xs text-[var(--text-dim)]">
+                        {entityHits.length > 0
+                          ? '可点击上方直达实体查看，或调整搜索范围包含「影片」'
+                          : '可更换关键词，或调整搜索范围后再试'}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="py-10 text-center space-y-2">
+                      <div className="text-sm text-white">
+                        {resultUsedAi
+                          ? 'AI 也没有找到完全匹配的影片'
+                          : resultIsSpoken
+                            ? '没有找到符合描述的影片'
+                            : '没有找到完全匹配的影片'}
+                      </div>
+                      <div className="text-xs text-[var(--text-dim)]">
+                        {chips.length > 0
+                          ? '可以点掉上方的某一个条件再找'
+                          : resultUsedAi
+                            ? '可以换种更简短的描述，或关闭魔法棒改用关键词 /「高级筛选」'
+                            : resultIsSpoken
+                              ? (canAiSearch
+                                ? '可以换种说法，或点亮魔法棒用 AI 搜索试试'
+                                : '可以换种说法，或改用「高级筛选」精确组合条件')
+                              : '可以尝试更换关键词，或改用「高级筛选」精确组合条件'}
+                      </div>
+                      {!canAiSearch && !resultIsSpoken && resultScopeHasFilm ? (
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => {
+                              setWandOn(true);
+                              void executeSearch(query, 'spoken', [], 0);
+                            }}
+                            className="inline-flex items-center gap-1.5 text-xs text-[var(--ink)] hover:underline cursor-pointer disabled:opacity-40"
+                          >
+                            <WandSparkles className="w-3.5 h-3.5" /> 试试本地按描述找
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {total < 2 && fewResultsAction}
+                </>
               ) : effectiveTab === 'stills' ? (
                 result.stills.length > 0 ? (
                   <div className="columns-2 sm:columns-3 gap-3 space-y-3">
@@ -987,7 +1321,7 @@ const SmartSearchModal: React.FC = () => {
                 </div>
               ) : (
                 <div className="py-12 text-center text-xs text-[var(--text-dim)]">
-                  {expCap.can_configure
+                  {expCap?.can_configure
                     ? '当前查询暂无命中剧情桥段（可在管理工作台配置并开启剧情拆解）'
                     : '当前查询暂无命中剧情桥段'}
                 </div>
@@ -997,9 +1331,13 @@ const SmartSearchModal: React.FC = () => {
         </div>
 
         {/* 角落极克制「交给我的 AI 助手 ↗」外置 Harness 交接栏 */}
-        <div className="px-5 py-2.5 border-t border-[var(--stroke)] bg-black/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="px-4 sm:px-5 py-2.5 border-t border-[var(--stroke)] bg-black/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="text-[var(--text-faint)]">
-            {spoken ? '按描述查找 · 回车先搜本地' : '回车只搜片库 · 不调用 AI'}
+            {wandOn
+              ? (aiOn ? 'AI 搜索已开启 · 提交时才使用 AI' : '按描述在本地查找')
+              : result && mode === 'spoken'
+                ? '当前为本地按描述找结果 · 不调用 AI'
+                : '回车搜索片库'}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             {harnessMenuOpen ? (
@@ -1017,7 +1355,7 @@ const SmartSearchModal: React.FC = () => {
                   className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
                 >
                   {EXTERNAL_HARNESS_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id} className="bg-[#161215]">
+                    <option key={opt.id} value={opt.id} className="bg-[var(--bg-raised)]">
                       {opt.label}
                     </option>
                   ))}
@@ -1034,39 +1372,39 @@ const SmartSearchModal: React.FC = () => {
                     className="w-28 px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
                   />
                 ) : null}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await handoffToExternalHarness(
+                      {
+                        title: query.trim() ? `检索与片库协助：${query.trim()}` : '片库整理与协助',
+                        route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : '',
+                        query: query.trim(),
+                      },
+                      harnessCfg,
+                    );
+                    if (res.launched) {
+                      pushToast(`已复制脱敏上下文并唤起 ${res.label}`, 'accent');
+                    } else if (res.copied) {
+                      pushToast('已复制脱敏上下文提示词，粘贴到你的 AI 助手即可继续', 'accent');
+                    } else {
+                      pushToast('复制失败，请检查浏览器剪贴板权限', 'danger');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-[var(--stroke)] text-[var(--ink)] font-medium transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" /> 复制 / 唤起 ↗
+                </button>
               </>
             ) : (
               <button
                 type="button"
                 onClick={() => setHarnessMenuOpen(true)}
-                className="px-2 py-1 rounded-full text-[var(--text-faint)] hover:text-white transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[var(--text-faint)] hover:text-white transition-colors cursor-pointer"
               >
-                切换助手 ({EXTERNAL_HARNESS_OPTIONS.find((o) => o.id === harnessCfg.preset)?.label || '仅复制'})
+                <Sparkles className="w-3 h-3" /> 交给外部 AI 助手
               </button>
             )}
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await handoffToExternalHarness(
-                  {
-                    title: query.trim() ? `检索与片库协助：${query.trim()}` : '片库整理与协助',
-                    route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : '',
-                    query: query.trim(),
-                  },
-                  harnessCfg,
-                );
-                if (res.launched) {
-                  pushToast(`已复制脱敏上下文并唤起 ${res.label}`, 'accent');
-                } else if (res.copied) {
-                  pushToast('已复制脱敏上下文提示词，粘贴到你的 AI 助手即可继续', 'accent');
-                } else {
-                  pushToast('复制失败，请检查浏览器剪贴板权限', 'danger');
-                }
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-[var(--ink)] font-medium transition-colors cursor-pointer"
-            >
-              <Sparkles className="w-3 h-3" /> 交给我的 AI 助手 ↗
-            </button>
           </div>
         </div>
       </div>
@@ -1124,15 +1462,19 @@ const QuickLookModal: React.FC = () => {
           <>
             <button
               type="button"
+              aria-label="上一部"
+              title="上一部 (←)"
               onClick={() => stepQuickLook(-1)}
-              className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
+              className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
             <button
               type="button"
+              aria-label="下一部"
+              title="下一部 (→)"
               onClick={() => stepQuickLook(1)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
+              className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
             >
               <ChevronRight className="w-5 h-5" />
             </button>
@@ -1145,8 +1487,8 @@ const QuickLookModal: React.FC = () => {
             <img src={imgUrl} alt={merged.title} className="w-full h-full object-cover" />
             <div className="absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-[var(--bg-raised)] via-black/40 to-transparent" />
             <div className="absolute top-3 left-3 flex items-center gap-2">
-              <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-black/65 backdrop-blur-md text-white border border-white/15">
-                QuickLook · {idx >= 0 ? `${idx + 1}/${quickLookList.length}` : '预览'}
+              <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-black/65 backdrop-blur-md text-white border border-white/15">
+                快速预览 · {idx >= 0 ? `${idx + 1}/${quickLookList.length}` : '当前影片'}
               </span>
             </div>
           </div>
@@ -1249,6 +1591,8 @@ const QuickLookModal: React.FC = () => {
               <GlassCapsule
                 size="sm"
                 active={Boolean(merged.favorite)}
+                title={merged.favorite ? '取消收藏' : '加入收藏'}
+                aria-label={merged.favorite ? '取消收藏' : '加入收藏'}
                 onClick={async () => {
                   await toggleFavorite(merged.id, !merged.favorite);
                   pushToast(merged.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
@@ -1334,7 +1678,7 @@ const QuickTagModal: React.FC = () => {
         <div className="flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-[var(--ink)]">{tagModalItem.number}</div>
-            <h3 className="text-base font-bold text-white">快速归类到自创清单</h3>
+            <h3 className="text-base font-bold text-white">归类到收藏夹</h3>
           </div>
           <button type="button" onClick={closeTagModal} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
             <X className="w-4 h-4" />
@@ -1381,10 +1725,15 @@ const QuickTagModal: React.FC = () => {
               if (!newName.trim() || saving) return;
               const generation = session.current;
               try {
-                await createCollection(newName.trim());
+                const trimmed = newName.trim();
+                await createCollection(trimmed);
                 if (generation !== session.current) return;
                 setNewName('');
-                await refetch();
+                const refreshed = await refetch();
+                const createdId = refreshed.data?.find((c) => c.name === trimmed)?.id;
+                if (createdId) {
+                  setSelected((prev) => (prev.includes(createdId) ? prev : [...prev, createdId]));
+                }
               } catch {
                 if (generation === session.current) pushToast('未能新建清单，请检查名称或连接后重试。', 'danger');
               }
@@ -1941,12 +2290,12 @@ const ConnectServerModal: React.FC = () => {
            * ================================================================= */
           <div className="space-y-5 text-center py-1" data-testid="login-step-qr">
             <div className="p-6 rounded-2xl bg-white/[0.04] border border-[var(--stroke-hi)] flex flex-col items-center gap-3">
-              <QrCode className="w-12 h-12 text-[var(--ink)]" />
+              <div className="text-[11px] font-semibold tracking-wider text-[var(--ink)] uppercase">6 位配对短码</div>
               <div className="text-3xl font-bold tracking-[0.3em] text-white font-mono">
                 {qrCode || '------'}
               </div>
               <div className="text-xs text-[var(--text-dim)] leading-relaxed">
-                {qrMsg || '在手机端 AVera 扫码或输入上方 6 位短码确认即可登录'}
+                {qrMsg || '在手机端 AVera 输入上方 6 位短码确认即可登录'}
               </div>
             </div>
 

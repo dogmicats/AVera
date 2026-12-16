@@ -59,12 +59,13 @@ def _web_entry(dist: Path) -> str:
 def create_app(settings: AveraSettings | None = None) -> FastAPI:
     cfg = settings or AveraSettings.from_env()
     ctx = AppContext(cfg)
+    ctx.caretaker.watchdog_interval_sec = max(0.1, float(cfg.watchdog_interval_sec or 60.0))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         stop_evt = asyncio.Event()
         finish_jobs = threading.Event()
-        interval = max(0.1, float(cfg.watchdog_interval_sec or 60.0))
+        interval = ctx.caretaker.watchdog_interval_sec
 
         async def _watchdog_loop() -> None:
             tick = 0
@@ -90,6 +91,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 if interval >= 1.0 and not stop_evt.is_set():
                     try:
                         await asyncio.to_thread(ctx.site_rules.tick)
+                        await asyncio.to_thread(ctx.scraper.r18.tick)
                     except Exception as exc:
                         logging.getLogger("avera.watchdog").warning("Site update check failed (%s)", type(exc).__name__)
                 tick += 1
@@ -116,6 +118,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             finish_jobs.set()
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
             await asyncio.to_thread(ctx.drama_tracker.close)
+            await asyncio.to_thread(ctx.scraper.r18.close)
             await asyncio.to_thread(ctx.local_copies.close)
             ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.discovery.warmup.close)

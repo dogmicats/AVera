@@ -1,11 +1,11 @@
-import React, { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Search, SlidersHorizontal, Star, Users } from 'lucide-react';
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Search, SlidersHorizontal, Star, Users, X } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { defaultActors } from '@/api/warmRoutes';
 import { fetchActors } from '@/api/client';
-import { EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
 
 const ACTOR_CT_TABS: Array<{ key: string; label: string }> = [
   { key: 'jav', label: '日本影片' },
@@ -63,12 +63,17 @@ function ageBandToBirthday(bandKey: string): { birthdayMin?: string; birthdayMax
 
 export const ActorsPage: React.FC = () => {
   const navigate = useNavigate();
-  const [q, setQ] = useState('');
-  const [gender, setGender] = useState<'female' | 'male' | 'all'>(defaultActors.gender);
-  const [contentType, setContentType] = useState<string>(defaultActors.contentType);
-  const [favOnly, setFavOnly] = useState(false);
-  const [sort, setSort] = useState<string>(defaultActors.sort);
-  const [order, setOrder] = useState<'desc' | 'asc'>(defaultActors.order);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [q, setQ] = useState(() => searchParams.get('q') || '');
+  const [debouncedQ, setDebouncedQ] = useState(() => searchParams.get('q') || '');
+  const [gender, setGender] = useState<'female' | 'male' | 'all'>(() => {
+    const g = searchParams.get('gender');
+    return g === 'female' || g === 'male' || g === 'all' ? g : defaultActors.gender;
+  });
+  const [contentType, setContentType] = useState<string>(() => searchParams.get('ct') || defaultActors.contentType);
+  const [favOnly, setFavOnly] = useState(() => searchParams.get('fav') === '1');
+  const [sort, setSort] = useState<string>(() => searchParams.get('sort') || defaultActors.sort);
+  const [order, setOrder] = useState<'desc' | 'asc'>(() => (searchParams.get('order') === 'asc' ? 'asc' : defaultActors.order));
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [rating, setRating] = useState('');
   const [hasImageOnly, setHasImageOnly] = useState(false);
@@ -76,22 +81,47 @@ export const ActorsPage: React.FC = () => {
   const [heightBand, setHeightBand] = useState('');
   const [cupBand, setCupBand] = useState('');
   const [birthplace, setBirthplace] = useState('');
+  const [debouncedBirthplace, setDebouncedBirthplace] = useState('');
   const [hoveredActorId, setHoveredActorId] = useState<number | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQ(q.trim()), 250);
+    return () => window.clearTimeout(t);
+  }, [q]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedBirthplace(birthplace.trim()), 250);
+    return () => window.clearTimeout(t);
+  }, [birthplace]);
+
+  // 同步核心筛选至 URL，确保从演员详情后退无损恢复状态
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (debouncedQ) next.set('q', debouncedQ);
+    if (contentType !== defaultActors.contentType) next.set('ct', contentType);
+    if (gender !== defaultActors.gender) next.set('gender', gender);
+    if (favOnly) next.set('fav', '1');
+    if (sort !== defaultActors.sort) next.set('sort', sort);
+    if (order !== defaultActors.order) next.set('order', order);
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [debouncedQ, contentType, gender, favOnly, sort, order, searchParams, setSearchParams]);
 
   const activeFilterCount =
     (rating ? 1 : 0) +
     (hasImageOnly ? 1 : 0) +
     (ageBand ? 1 : 0) +
     (heightBand ? 1 : 0) +
-    (cupBand ? 1 : 0) +
-    (birthplace.trim() ? 1 : 0);
+    (gender !== 'male' && cupBand ? 1 : 0) +
+    (debouncedBirthplace ? 1 : 0);
 
   const queryParams = useMemo(() => {
     const bd = ageBandToBirthday(ageBand);
     const hb = HEIGHT_BANDS.find((x) => x.key === heightBand);
-    const cb = CUP_BANDS.find((x) => x.key === cupBand);
+    const cb = gender !== 'male' ? CUP_BANDS.find((x) => x.key === cupBand) : undefined;
     return {
-      q,
+      q: debouncedQ,
       gender,
       contentType,
       favorite: favOnly,
@@ -105,12 +135,12 @@ export const ActorsPage: React.FC = () => {
       heightMax: hb?.max,
       cupMin: cb?.min,
       cupMax: cb?.max,
-      birthplace: birthplace.trim() || undefined,
+      birthplace: debouncedBirthplace || undefined,
     };
-  }, [q, gender, contentType, favOnly, sort, order, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace]);
+  }, [debouncedQ, gender, contentType, favOnly, sort, order, rating, hasImageOnly, ageBand, heightBand, cupBand, debouncedBirthplace]);
 
   const PAGE_SIZE = 60;
-  const { data, isLoading, fetchNextPage, hasNextPage, isFetchingNextPage } = useInfiniteQuery({
+  const { data, isLoading, isError, refetch, fetchNextPage, hasNextPage, isFetchingNextPage } = useInfiniteQuery({
     queryKey: ['actors', queryParams],
     initialPageParam: 0,
     queryFn: ({ pageParam }) => fetchActors({ ...queryParams, limit: PAGE_SIZE, offset: pageParam }),
@@ -133,10 +163,12 @@ export const ActorsPage: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-baseline gap-2">
+    <div className="space-y-4">
+      <AmbientBackdrop />
+      {/* 顶部两层清晰布局：第一层标题+大类，第二层搜索与快捷过滤 */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
             <h1 className="text-2xl font-bold text-white tracking-tight">演员</h1>
             <span className="text-xs text-[var(--text-dim)] tabular-nums">{total} 位</span>
           </div>
@@ -155,14 +187,24 @@ export const ActorsPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+          <div className="relative flex-1 min-w-[180px] max-w-xs">
             <Search className="w-4 h-4 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="搜索演员姓名或别名…"
-              className="pl-9 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-48"
+              className="pl-9 pr-8 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-full"
             />
+            {q ? (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setQ('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            ) : null}
           </div>
           {(['female', 'male', 'all'] as const).map((g) => (
             <GlassCapsule key={g} size="sm" active={gender === g} onClick={() => setGender(g)}>
@@ -179,7 +221,7 @@ export const ActorsPage: React.FC = () => {
             className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
           >
             {SORT_OPTIONS.map((o) => (
-              <option key={o.key} value={o.key} className="bg-[#141219] text-white">
+              <option key={o.key} value={o.key} className="bg-[var(--bg-raised)] text-white">
                 按{o.label}
               </option>
             ))}
@@ -235,17 +277,21 @@ export const ActorsPage: React.FC = () => {
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[var(--text-dim)] w-14 shrink-0">罩杯</span>
-              {CUP_BANDS.map((b) => (
-                <GlassCapsule key={b.key || 'all'} size="sm" active={cupBand === b.key} onClick={() => setCupBand(b.key)}>
-                  {b.label}
-                </GlassCapsule>
-              ))}
+              {gender !== 'male' ? (
+                <>
+                  <span className="text-[var(--text-dim)] w-14 shrink-0">罩杯</span>
+                  {CUP_BANDS.map((b) => (
+                    <GlassCapsule key={b.key || 'all'} size="sm" active={cupBand === b.key} onClick={() => setCupBand(b.key)}>
+                      {b.label}
+                    </GlassCapsule>
+                  ))}
+                </>
+              ) : null}
               <input
                 value={birthplace}
                 onChange={(e) => setBirthplace(e.target.value)}
                 placeholder="出生地关键词（如 东京）…"
-                className="ml-2 px-3 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-44"
+                className="px-3 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-44"
               />
             </div>
             {activeFilterCount > 0 ? (
@@ -257,14 +303,43 @@ export const ActorsPage: React.FC = () => {
         </div>
       ) : null}
 
-      {isLoading ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+      {isError ? (
+        <EmptyGlassState
+          icon={<Users className="w-6 h-6" />}
+          title="演员列表加载失败"
+          desc="请检查网络连接或服务端状态后重试。"
+          action={
+            <GlassCapsule size="sm" onClick={() => void refetch()}>
+              重试加载
+            </GlassCapsule>
+          }
+        />
+      ) : isLoading ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {Array.from({ length: 12 }).map((_, i) => (
-            <SkeletonBlock key={i} className="aspect-[3/4]" />
+            <SkeletonBlock key={i} className="aspect-square rounded-2xl" />
           ))}
         </div>
       ) : items.length === 0 ? (
-        <EmptyGlassState icon={<Users className="w-6 h-6" />} title="未找到匹配演员" />
+        <EmptyGlassState
+          icon={<Users className="w-6 h-6" />}
+          title="未找到匹配演员"
+          desc={q || favOnly || activeFilterCount > 0 ? '可以放宽筛选条件或清空搜索词再看。' : undefined}
+          action={
+            q || favOnly || activeFilterCount > 0 ? (
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setQ('');
+                  setFavOnly(false);
+                  resetFilters();
+                }}
+              >
+                重置全部筛选
+              </GlassCapsule>
+            ) : undefined
+          }
+        />
       ) : (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">

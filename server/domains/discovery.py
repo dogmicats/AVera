@@ -3218,11 +3218,32 @@ class DiscoveryDomainService:
         with self.db.catalog_db() as cconn:
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, "
-                "release_date, runtime_sec, content_type, scores_json, poster_path, fanart_path, updated_at "
+                "release_date, runtime_sec, content_type, scores_json, locked_fields_json, poster_path, fanart_path, updated_at "
                 f"FROM catalog_items WHERE id IN ({','.join('?' * len(ids))}){scope}", (*ids, *keys),
             )
             cards = {r["id"]: dict(r) for r in rows}
         items = [self._row_to_simple_card(cards[i], sign_fn=sign_fn) for i in ids if i in cards]
+        # Personal art and edited titles are applied to the selected cards only.
+        domestic = [it for it in items if it["content_type"] == "cn_selfie"]
+        if domestic:
+            from server.domains.library_art import cover_hint, reader_art
+            from server.media.creator_titles import locked_title, presentation_title
+
+            card_keys = [it["canonical_key"] for it in domestic]
+            overrides = self.qb.load_overrides_map(card_keys, user_id=user_id)
+            art = reader_art(self.db, user_id, card_keys)
+            for item in domestic:
+                key = item["canonical_key"]
+                ov = overrides.get(key) or {}
+                self.qb.apply_overrides_to_card(item, ov)
+                if not locked_title(cards[item["id"]]["locked_fields_json"]) and not (ov.get("fields") or {}).get("title"):
+                    item["title"] = presentation_title(item["title"], item["actors"]) or item["title"]
+                if hint := cover_hint(item):
+                    item["cover_hint"] = hint
+                selected = art.get(key)
+                if selected and (selected[2] or not (item["poster"] or item["fanart"])):
+                    item["poster"] = self.qb._pub_url(selected[0])
+                    item["fanart"] = self.qb._pub_url(selected[1])
         return {"items": items}
 
     def get_item_siblings(

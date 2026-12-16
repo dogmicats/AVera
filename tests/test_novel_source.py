@@ -110,3 +110,26 @@ def test_broken_titles_fall_back_without_manufacturing_a_summary():
     assert _literary_title("《十日之约》", "AB-1", book=True) == "十日之约"
     assert _literary_title("第2章：迟到的邮差", "AB-1") == "迟到的邮差"
     assert _fallback_story_title({}, "", [{"title": "没人敲门"}, {"title": "最后的逃走"}]) == "没人敲门"
+
+
+def test_timing_conditions_survive_filler_without_turning_into_a_script():
+    # The event is specified by several adjacent lines, far from the selected
+    # illustration. Sampling every other line changes both its rule and result.
+    fragments = ["喂", "猜到没有", "什么题啊", "一分钟以内", "你先数十下", "他就会回来",
+                 "他要是回来了就是我输", "从头开始"] + list("123456789") + [
+                     "再来十秒", "还有几次", "下次一定"] + list("54321") + [
+                     "快了", "等一下", "不太清楚", "怎么了", "还好吗", "你听见了吗", "是车吗", "快听", "进站了"]
+    cues = [cue(i, s) for i, s in enumerate(fragments, 1)]
+    sample = source.writing_evidence(cues, 30000)
+    assert "#4 一分钟以内 | #5 你先数十下 | #6 他就会回来 | #7 他要是回来了就是我输" in sample
+    assert "#30 " in sample and "#34 进站了" in sample
+    assert sample.count("#") <= 10
+    short = source.writing_evidence(cues, 30000, condensed=True)
+    assert "#5 你先数十下" in short and "#30 " in short and short.count("#") <= 4
+
+
+def test_clue_window_never_presents_separate_turns_as_one_exchange():
+    cues = [cue(i, f"第{i}段开场") for i in range(1, 8)] + [cue(8, "三秒之内"),
+            cue(9, "数到二十"), cue(66, "如果他来了就开门"), cue(67, "我会等他")]
+    sample = source.writing_evidence(cues, 8000)
+    assert "#9 数到二十 | #66" not in sample and "#8 三秒之内" in sample

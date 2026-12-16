@@ -150,6 +150,7 @@ def build_creators_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.creators.list_creators(
+            user_id=principal.user_id,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             creator_kind=creator_kind,
             content_type=content_type,
@@ -302,12 +303,15 @@ def build_creators_router() -> APIRouter:
     def get_creator_detail(
         creator_id: int,
         owned_only: bool = Query(default=False),
+        limit: int = Query(default=120, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
             return ctx.creators.get_creator_detail(
-                creator_id, owned_only=owned_only, show_folder=principal.role == "admin",
+                creator_id, owned_only=owned_only, show_folder=principal.role == "admin", user_id=principal.user_id,
+                limit=limit, offset=offset,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
             )

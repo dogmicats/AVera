@@ -43,7 +43,12 @@ export const StatsAndReportView: React.FC<{
 }> = ({ calendar }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
+  const isAdmin = authUser?.role === 'admin';
+  const visibleReportTabs = useMemo(
+    () => (isAdmin ? REPORT_TABS : REPORT_TABS.filter((r) => r.key !== 'tag-hygiene')),
+    [isAdmin],
+  );
   const currentYear = new Date().getFullYear();
   const [kind, setKind] = useState<StatsKind>('annual');
   const [annualYear, setAnnualYear] = useState(currentYear);
@@ -224,8 +229,8 @@ export const StatsAndReportView: React.FC<{
           }
         />
 
-        <div className="flex flex-wrap gap-1.5">
-          {REPORT_TABS.map((r) => (
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 [&>button]:shrink-0">
+          {visibleReportTabs.map((r) => (
             <GlassCapsule key={r.key} size="sm" active={kind === r.key} onClick={() => setKind(r.key)}>
               {r.label}
             </GlassCapsule>

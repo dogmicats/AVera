@@ -238,3 +238,114 @@ def test_limited_account_sees_only_its_works_even_after_admin_loaded_same_page(a
         if url.startswith("/api/user/"):
             assert "管理专属" in client.get(url).text
     assert not attempts
+
+def test_creator_serials_are_readable_sorted_and_paged_without_rewriting_the_library(api, monkeypatch):
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        old = "最快更新S級網紅資源-V ({})"
+        ids = [_work(c, f"MOON-{i}", title=old.format(i), folder="【example.com】/青瓷系列/V",
+                     year="", size=14680064 + i * 1048576) for i in (1, 11, 2, 12, 9)]
+        aid = _creator(c, ids)
+    attempts = _prevent_remote_reads(monkeypatch)
+    def detail(offset):
+        return client.get(f"/api/v1/creators/{aid}?owned_only=true&limit=3&offset={offset}").json()
+    first, last = detail(0), detail(3)
+    assert first["total"] == 5 and first["has_more"] and not last["has_more"]
+    assert first["creator"]["item_count"] == 5
+    assert "包括" not in first["creator"]["display_bio"]
+    works = [*first["works"], *last["works"]]
+    assert [w["title"] for w in works] == ["作品 01", "作品 02", "作品 09", "作品 11", "作品 12"]
+    assert len({w["id"] for w in works}) == 5
+    for work in works:
+        assert work["cover_hint"]["group"] == "青瓷系列"
+        assert work["cover_hint"]["title"] == work["title"]
+        assert "MB" in work["cover_hint"]["detail"]
+    browse = client.get("/api/user/browse?stock=owned").json()["items"]
+    assert sorted(r["title"] for r in browse) == [w["title"] for w in works]
+    assert all(r["cover_hint"]["group"] == "青瓷系列" for r in browse)
+    record = client.get(f"/api/user/item/{ids[0]}").json()
+    assert record["display_title"] == "作品 01" and record["title"] == old.format(1)
+    assert not attempts
+    with ctx.db.catalog_db() as c:
+        assert {r[0] for r in c.execute("SELECT title FROM catalog_items")} == {old.format(i) for i in (1, 2, 9, 11, 12)}
+
+
+def test_title_cleanup_is_conservative_and_private(api):
+    from server.media.creator_titles import presentation_title as title
+    for v in ("V (9)", "(9)", "（9）", "1 (9)", "作品 09", "【example.com】最快更新S級網紅資源-V (9)",
+              "mp4_(9)", "tg@ad_channel - V（9）", "【example.com】V (9)_(高清)"):
+        assert title(v) == "作品 09"
+    assert title("小岚 #3", ["小岚"]) == "作品 03"
+    assert title("【example.com】海岸线 (5)") == "海岸线 (5)"
+    assert title("雨中 雨中 · 外景") == "雨中 · 外景"
+    for v in ("雨中雨中", "第九封信", "良辰 2025", "风筝 (2)", "V字假面", "20261201", "VLOG 10", "1984"):
+        assert title(v) == v
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        iid = _work(c, "CLOUD-91", title="V (2)")
+        c.execute("UPDATE catalog_items SET locked_fields_json=? WHERE id=?", (json.dumps(["title"]), iid))
+        aid = _creator(c, [iid])
+    assert client.get(f"/api/v1/creators/{aid}").json()["works"][0]["title"] == "V (2)"
+    assert client.get("/api/user/browse").json()["items"][0]["title"] == "V (2)"
+
+
+def test_picked_frame_is_personal_and_visible_across_creator_pages_without_cloud_reads(api, monkeypatch):
+    import base64
+    import secrets
+    from test_subscription_inventory import _login
+
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        ids = [_work(c, f"FIELD-{n:02d}") for n in range(16)]
+        aid = _creator(c, ids)
+        c.execute("UPDATE catalog_items SET title='最快更新S級網紅資源-V (15)' WHERE id=?", (ids[-1],))
+        c.execute("UPDATE catalog_items SET updated_at='1999' WHERE id=?", (ids[-1],))
+        prior = c.execute("SELECT locked_fields_json FROM catalog_items WHERE id=?", (ids[-1],)).fetchone()[0]
+    other = {"username": "second-reader", "password": secrets.token_urlsafe(18)}
+    assert client.post("/api/v1/users", json={**other, "allowed_library_ids": ["cloud"]}).is_success
+    limited = _login(client, other)
+    attempts = _prevent_remote_reads(monkeypatch)
+    board = "/api/v1/creators?creator_kind=cn_selfie&owned_only=true"
+    album = f"/api/v1/creators/{aid}?owned_only=true"
+    url = "/api/v1/cover/FIELD-15"
+    detail = f"/api/user/item/{ids[-1]}"
+    assert not client.get(board).json()["items"][0]["preview_images"]
+    info = client.get(detail).json()
+    assert info["cover_hint"]["cloud"] and not info["poster"]
+    plane = io.BytesIO()
+    Image.new("RGB", (400, 240), "navy").save(plane, format="JPEG")
+    form = dict(selected_frame=True, data="data:image/jpeg;base64," + base64.b64encode(plane.getvalue()).decode())
+    assert client.post(url, json=form, headers=limited).status_code == 403
+    result = client.post(url, json=form)
+    assert result.is_success, result.text[:80]
+    assert client.post(url, json=form).status_code == 409
+    image_url = result.json()["data"]["url"]
+    assert image_url and client.get(image_url).content == plane.getvalue()
+    name = image_url.split("?")[0].split("/")[-1]
+    v1_detail = "/api/v1/catalog/items/FIELD-15"
+    original = client.get(detail).json()
+    integrated = client.get(v1_detail).json()
+    assert integrated["cover_hint"] == original["cover_hint"]
+    assert integrated["poster_path"] == integrated["poster"] and integrated["poster_is_custom"]
+    similar = f"/api/user/item/{ids[0]}/similar?limit=24"
+    picks = client.get(similar).json()["items"]
+    match = next(r for r in picks if r["id"] == ids[-1])
+    assert "最快更新" not in match["title"] and "15" in match["title"] and match["cover_hint"]
+    for route in (board, album, detail, v1_detail, similar, "/api/user/browse?q=FIELD-15"):
+        res = client.get(route)
+        assert res.is_success and name in res.text, route
+        assert name not in client.get(route, headers=limited).text
+    assert name in client.get(album + "&limit=1&offset=0").json()["creator"]["preview_images"][0]
+    with ctx.db.catalog_db() as c:
+        assert c.execute("SELECT locked_fields_json FROM catalog_items WHERE id=?", (ids[-1],)).fetchone()[0] == prior
+        second = c.execute("INSERT INTO actors(canonical_name,creator_kind,profile_source,updated_at) "
+                           "VALUES('晚空','cn_selfie','local_parser','')").lastrowid
+        c.execute("INSERT INTO item_actors(item_id,actor_id) VALUES(?,?)", (ids[-1], second))
+    assert name not in client.get(board).text
+    assert name in client.get(album).text
+    assert client.delete(url).is_success
+    assert name not in client.get(album).text
+    assert not attempts

@@ -23,6 +23,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  changePluginInstallation,
   executeBackupRollback,
   exportV1Backup,
   fetchBackupList,
@@ -78,7 +79,7 @@ import {
  * 插件市场（按 config_schema 自动渲染设置表单）+ 原生 MCP + 设备会话与作用域令牌
  * ========================================================================= */
 export const PluginsAndMcpPanel: React.FC = () => {
-  const { pushToast } = useApp();
+  const { pushToast, refreshPluginActions } = useApp();
   const { scope } = useMemoryAccess();
   const { data: pluginsRes, refetch: refetchPlugins, isError: pluginError } = useQuery({ queryKey: ['v1-plugins', scope], queryFn: fetchPlugins });
   const [params, setParams] = useSearchParams();
@@ -88,8 +89,13 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const current = access ? 'mcp' : download ? 'downloads' : tab === 'sites' ? 'sites' : 'extensions';
   const [changing, setChanging] = useState('');
   const [configError, setConfigError] = useState('');
+  const [confirmUninstallId, setConfirmUninstallId] = useState('');
+  const [installBusyId, setInstallBusyId] = useState('');
+  const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
+  const [removedOpen, setRemovedOpen] = useState(false);
+  const omitKey = <T,>(r: Record<string, T>, k: string) => { if (!(k in r)) return r; const n = { ...r }; delete n[k]; return n; };
   const save = async (p: PluginDescriptor, enable: boolean, config: Record<string, unknown>) => {
-    if (changing) return;
+    if (changing || installBusyId) return;
     if (enable && p.id === 'download_bridge' && !Object.values(config).some(v => typeof v === 'string' && v.trim())) {
       setConfigError('请先填写一个自己的接收脚本地址。只复制链接时不用启用。');
       return;
@@ -97,6 +103,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
     setConfigError(''); setChanging(p.id);
     try {
       await updatePluginConfig(p.id, { enabled: enable, config });
+      void refreshPluginActions();
       const refreshed = await refetchPlugins();
       const updated = refreshed.data?.items?.find(v => (v.plugin_id || v.id) === p.id);
       if (refreshed.isError || !updated || updated.enabled !== enable || (enable && updated.status !== 'loaded')) {
@@ -129,6 +136,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const [purposeError, setPurposeError] = useState('');
   const scopeRef = useRef(scope);
   const purposeReqSeqRef = useRef(0);
+  const installReqSeqRef = useRef(0);
 
   useEffect(() => {
     scopeRef.current = scope;
@@ -142,6 +150,15 @@ export const PluginsAndMcpPanel: React.FC = () => {
     setSavingPurposeId('');
     setPurposeError('');
   }, [scope]);
+
+  useEffect(() => {
+    installReqSeqRef.current += 1;
+    setConfirmUninstallId('');
+    setInstallBusyId('');
+    setInstallErrors({});
+    setRemovedOpen(false);
+    return () => { installReqSeqRef.current += 1; };
+  }, [scope, current]);
 
   const backendPurposeOptions = useMemo(
     () => normalizePurposeOptions(pluginsRes?.purpose_options),
@@ -175,6 +192,11 @@ export const PluginsAndMcpPanel: React.FC = () => {
     });
   }, [pluginsRes]);
 
+  const visibleRemovedPlugins = useMemo(
+    () => (Array.isArray(pluginsRes?.removed) ? pluginsRes.removed : []).filter((item) => (download ? item.id === 'download_bridge' : item.id !== 'download_bridge')),
+    [pluginsRes, download],
+  );
+
   useEffect(() => {
     if (editingPurposeId && !savingPurposeId && !plugins.some((p) => p.id === editingPurposeId)) {
       setEditingPurposeId('');
@@ -182,6 +204,13 @@ export const PluginsAndMcpPanel: React.FC = () => {
       setPurposeError('');
     }
   }, [editingPurposeId, savingPurposeId, plugins]);
+
+  useEffect(() => {
+    if (confirmUninstallId && !installBusyId && !plugins.some((p) => p.id === confirmUninstallId && p.removal_revision)) {
+      setConfirmUninstallId('');
+    }
+    if (visibleRemovedPlugins.length === 0 && removedOpen) setRemovedOpen(false);
+  }, [confirmUninstallId, installBusyId, plugins, visibleRemovedPlugins.length, removedOpen]);
 
   const downloadBridgePlugin = useMemo(
     () => plugins.find((p) => p.id === 'download_bridge'),
@@ -306,6 +335,54 @@ export const PluginsAndMcpPanel: React.FC = () => {
     }
   };
 
+  const submitPluginInstallation = async (id: string, name: string, revision: string, restore: boolean) => {
+    if (installBusyId || changing || !revision) return;
+    const reqSeq = ++installReqSeqRef.current;
+    const reqScope = scopeRef.current;
+    const isStale = () => reqSeq !== installReqSeqRef.current || reqScope !== scopeRef.current;
+    setInstallBusyId(id);
+    setInstallErrors((prev) => omitKey(prev, id));
+    try {
+      const res = await changePluginInstallation(id, revision, restore);
+      if (isStale()) return;
+      if (!res || res.ok === false) {
+        throw new Error(`未能${restore ? '恢复' : '卸载'}「${name}」，请确认权限后重试。`);
+      }
+      void refreshPluginActions();
+      const refreshed = await refetchPlugins();
+      if (isStale()) return;
+      const nextItems = Array.isArray(refreshed.data?.items) ? refreshed.data.items : null;
+      const nextRemoved = Array.isArray(refreshed.data?.removed) ? refreshed.data.removed : [];
+      const installedItem = nextItems?.find((item) => (item.plugin_id || item.id) === id);
+      const inRemoved = nextRemoved.some((item) => item.id === id);
+      if (restore) {
+        if (refreshed.isError || !installedItem || inRemoved) {
+          throw new Error(`已提交恢复「${name}」，但暂时无法核实结果，请刷新列表后重试。`);
+        }
+        pushToast(installedItem.enabled ? `已恢复「${name}」` : `已恢复「${name}」，当前默认停用`, 'accent');
+      } else {
+        if (refreshed.isError || !nextItems || installedItem || !inRemoved) {
+          throw new Error(`已提交卸载「${name}」，但暂时无法核实结果，请刷新列表后重试。`);
+        }
+        setDrafts((prev) => omitKey(prev, id));
+        setActionResults((prev) => omitKey(prev, id));
+        setPickedNums((prev) => omitKey(prev, id));
+        setExpandedPluginId((prev) => (prev === id ? '' : prev));
+        if (editingPurposeId === id) { setEditingPurposeId(''); setPurposeDraft([]); setPurposeError(''); }
+        if (id === 'download_bridge') setConfigError('');
+        setConfirmUninstallId((prev) => (prev === id ? '' : prev));
+        pushToast(`已卸载「${name}」，源文件和配置已保留`, 'accent');
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const text = error instanceof Error && error.message ? error.message : `${restore ? '恢复' : '卸载'}「${name}」失败，请重试。`;
+      setInstallErrors((prev) => ({ ...prev, [id]: text }));
+      pushToast(text, 'danger');
+    } finally {
+      if (!isStale()) setInstallBusyId('');
+    }
+  };
+
   const getDraft = (p: PluginDescriptor) => drafts[p.id] ?? p.config ?? {};
   const patchDraft = (pid: string, key: string, val: unknown, base: Record<string, unknown>) => {
     setDrafts((prev) => ({
@@ -393,7 +470,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                 onClick={async () => {
                   await reloadPlugins();
                   pushToast('已刷新全部插件', 'accent');
-                  await refetchPlugins();
+                  await Promise.all([refetchPlugins(), refreshPluginActions()]);
                 }}
               >
                 <RefreshCw className="w-3.5 h-3.5" /> 刷新插件
@@ -427,7 +504,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
         </div>}
         {!download && extensionPlugins.length > 0 && visiblePlugins.length === 0 ? (
           <PluginEmptyState onClear={clearFilters} />
-        ) : (
+        ) : visiblePlugins.length > 0 ? (
         <div className={download ? 'max-w-3xl' : 'grid grid-cols-1 lg:grid-cols-2 gap-4'}>
           {visiblePlugins.map((p) => {
             const props = p.config_schema?.properties ?? {};
@@ -449,6 +526,10 @@ export const PluginsAndMcpPanel: React.FC = () => {
             const localSource = isLocalPlugin(p);
             const isEditingPurpose = !download && editingPurposeId === p.id;
             const hasPurposeOverride = hasManualPurposeOverride(p);
+            const removalRevision = typeof p.removal_revision === 'string' && p.removal_revision.trim() ? p.removal_revision : '';
+            const isConfirmingUninstall = confirmUninstallId === p.id;
+            const isBusyThis = installBusyId === p.id;
+            const installError = installErrors[p.id];
             return (
               <div
                 key={p.id}
@@ -484,7 +565,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                           type="button"
                           aria-expanded={isEditingPurpose}
                           aria-label={`调整 ${p.name} 的用途分类`}
-                          disabled={Boolean(savingPurposeId)}
+                          disabled={Boolean(savingPurposeId || installBusyId)}
                           onClick={() => togglePurposeEditor(p)}
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-[var(--text-faint)] hover:text-[var(--ink)] hover:bg-[var(--hover)] transition-colors cursor-pointer disabled:opacity-50"
                         >
@@ -514,7 +595,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     {download && !p.enabled ? <span className="text-xs text-[var(--text-dim)]">未启用</span> : <GlassCapsule
                       size="sm"
                       active={p.enabled}
-                      disabled={!!changing}
+                      disabled={Boolean(changing || installBusyId)}
                       onClick={() => void save(p, !p.enabled, download && p.enabled ? p.config ?? {} : cfg)}
                     >
                       {download ? '停用接收' : (p.enabled ? '已启用' : '已禁用')}
@@ -618,7 +699,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     <div className="flex justify-end pt-1">
                       <PrimaryCta
                         size="sm"
-                        disabled={!!changing}
+                        disabled={Boolean(changing || installBusyId)}
                         onClick={() => void save(p, download || p.enabled, cfg)}
                       >
                         {download ? (p.enabled ? '保存接收地址' : '保存并启用接收') : '保存插件配置'}
@@ -724,12 +805,77 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     )}
                   </div>
                 ) : null}
+
+                {removalRevision ? (
+                  <div className="pt-2 border-t border-[var(--stroke)]">
+                    {isConfirmingUninstall ? (
+                      <div className="rounded-xl bg-[var(--soft)] border border-[var(--danger)] p-3 space-y-2 text-xs">
+                        <p className="text-[var(--text-primary)] leading-relaxed break-words">
+                          确认卸载「{p.name}」？卸载后所有账号均无法使用该插件，并停止新的任务；源文件和配置会保留，不涉及已有媒体。
+                        </p>
+                        {installError ? <p role="alert" className="text-[var(--danger)] break-words">{installError}</p> : null}
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <button type="button" autoFocus disabled={isBusyThis}
+                            onClick={() => { setConfirmUninstallId(''); setInstallErrors((prev) => omitKey(prev, p.id)); }}
+                            className="px-2.5 py-1 rounded-lg border border-[var(--stroke)] text-[var(--text-primary)] hover:bg-[var(--hover)] transition-colors cursor-pointer disabled:opacity-50"
+                          >取消</button>
+                          <button type="button" disabled={Boolean(installBusyId || changing)}
+                            onClick={() => void submitPluginInstallation(p.id, p.name, removalRevision, false)}
+                            className="px-2.5 py-1 rounded-lg border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--hover)] transition-colors cursor-pointer disabled:opacity-50"
+                          >{isBusyThis ? '卸载中...' : '确认卸载'}</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex justify-end">
+                        <button type="button" aria-label={`卸载 ${p.name}`} disabled={Boolean(installBusyId || changing)}
+                          onClick={() => { setConfirmUninstallId(p.id); setInstallErrors((prev) => omitKey(prev, p.id)); }}
+                          className="px-1.5 py-0.5 rounded-md text-[11px] text-[var(--text-faint)] hover:text-[var(--danger)] hover:bg-[var(--hover)] transition-colors cursor-pointer disabled:opacity-50"
+                        >卸载</button>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </div>
             );
           })}
         </div>
-        )}
+        ) : null}
         {download && <Link to="/radar?mode=pool" className="text-sm inline-flex text-[var(--ink)]">前往订阅池选择链接 ›</Link>}
+        {visibleRemovedPlugins.length > 0 ? (
+          <div className={`pt-2 border-t border-[var(--stroke)] ${download ? 'max-w-3xl' : ''}`}>
+            <button type="button" aria-expanded={removedOpen} onClick={() => setRemovedOpen((prev) => !prev)}
+              className="w-full flex items-center justify-between gap-2 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+            >
+              <span>已卸载（{visibleRemovedPlugins.length}）</span>
+              <span className="text-[11px] text-[var(--text-faint)]">{removedOpen ? '收起' : '展开'}</span>
+            </button>
+            {removedOpen ? (
+              <div className="mt-2 space-y-2">
+                <p className="text-xs text-[var(--text-faint)]">恢复后默认停用，原配置会保留。</p>
+                {visibleRemovedPlugins.map((item) => {
+                  const err = installErrors[item.id];
+                  return (
+                    <div key={item.id} className="min-w-0 p-3 rounded-xl bg-[var(--soft)] border border-[var(--stroke)] space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1 basis-40 flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-medium text-[var(--text-primary)] break-words">{item.name}</span>
+                          {item.source_type === 'local' ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] border border-[var(--stroke)] text-[var(--text-dim)]">自装</span>
+                          ) : null}
+                          {item.version ? <span className="text-[10px] text-[var(--text-faint)]">v{item.version}</span> : null}
+                        </div>
+                        <GlassCapsule size="sm" disabled={Boolean(installBusyId || changing || !item.revision)}
+                          onClick={() => void submitPluginInstallation(item.id, item.name, item.revision, true)}
+                        >{installBusyId === item.id ? '恢复中...' : '恢复'}</GlassCapsule>
+                      </div>
+                      {err ? <p role="alert" className="text-xs text-[var(--danger)] break-words">{err}</p> : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>}
     </div>
   );

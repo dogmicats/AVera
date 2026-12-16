@@ -1,3 +1,4 @@
+import { R18OfflinePanel } from './R18OfflinePanel';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import React, { useEffect, useState } from 'react';
 import { transport } from '@/adapters/transport';
@@ -212,6 +213,7 @@ function inboxRow(item: TriageInboxItem) {
     : '未识别番号';
   return { item, filename, folder, reason };
 }
+
 
 export const ScraperCenterPanel: React.FC<{
   libs: AveraLibrary[];
@@ -1196,6 +1198,7 @@ export const ScraperCenterPanel: React.FC<{
       {/* ==================== 面板 3A：数据源启停、分级、真实健康状态与一键复位 ==================== */}
       {activeTab === 'sources' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
+              <R18OfflinePanel />
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                 <span>
                   T0 主源默认并发查询，T1 备源与 T2 厂牌专源按番号前缀精准触发；单源被挡会自动冷却跳过，不阻塞其他源。

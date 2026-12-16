@@ -180,3 +180,100 @@ def test_first_visit_fills_gallery_and_pause_keeps_signed_local_poster(api, monk
     response = c.post(base + "/setting", json={"enabled": False}).json()
     assert not response["active"] and response["items"][0]["poster_url"]
     assert c.get(response["items"][0]["poster_url"]).content == c.get(poster).content
+
+
+def test_only_picture_source_and_lazy_image_attributes_in_the_same_card():
+    lead = "<picture><source srcset='/small.jpg 120w, /shelf.jpg 520w'></picture>"
+    assert list(_page("", lead).covers.values()) == [BOARD.origin + "/shelf.jpg"]
+    assert list(_page("", f'<img data-original="{URL}"/>').covers.values()) == [URL]
+    assert not _page("", '<video><source srcset="/movie.jpg 512w"></video>').covers
+    assert not _page("", '<picture><source srcset="https://other.invalid/a.jpg 500w"></picture>').covers
+
+
+def test_cdn_hiccup_retries_once_and_recovers_queued_items(tmp_path, monkeypatch):
+    calls = []
+    def interrupted(router, url, **kw):
+        calls.append(url)
+        if len(calls) == 1:
+            raise ConnectionError("do not log this address")
+        return 200, {}, _image()
+    monkeypatch.setattr(art, "_RETRY_DELAY", .06)
+    monkeypatch.setattr(art, "public_fetch", interrupted)
+    cache = art.DramaArt(tmp_path, None)
+    try:
+        links = {f"{i:024x}": URL + str(i) for i in range(5)}
+        cache.queue("ai", BOARD, links)
+        _wait(cache)
+        assert len(calls) == 6
+        assert all(cache.path(k) for k in links)
+        assert not cache.coverage(links)["cover_missing"]
+        assert not cache._waiting
+    finally:
+        cache.close()
+
+
+def test_permanent_error_bounded_and_revoking_cancels_delayed_reads(tmp_path, monkeypatch):
+    calls = []
+    def interrupted(router, url, **kw):
+        calls.append(url)
+        raise ConnectionError("private string")
+    monkeypatch.setattr(art, "_RETRY_DELAY", .06)
+    monkeypatch.setattr(art, "public_fetch", interrupted)
+    cache = art.DramaArt(tmp_path, None)
+    try:
+        cache.queue("ai", BOARD, {KEY: URL})
+        _wait(cache)
+        info = cache.coverage([KEY])
+        assert len(calls) == 2 and info["cover_missing"] == 1
+        assert "未连通" in info["cover_issue"] and "discard" not in str(info)
+        cache.revoke("ai")
+        monkeypatch.setattr(art, "_RETRY_DELAY", 30)
+        cache.queue("ai", BOARD, {KEY: URL})
+        deadline = time.monotonic() + 2
+        while cache._jobs and time.monotonic() < deadline:
+            time.sleep(.01)
+        old = cache._timer
+        assert old and cache.pending
+        cache.revoke("ai")
+        cache._wake(old)
+        assert not cache.pending and not cache._timer and len(calls) == 3
+    finally:
+        cache.close()
+
+
+def test_repair_directly_from_an_already_healthy_listing_preserves_navigation(api, monkeypatch):
+    c, ctx = api
+    base = "/api/v1/short-dramas/catalog"
+    page = _page(URL)
+    image = b"not an image"
+    def get(router, name):
+        if name == "ai":
+            return page
+        raise catalog.Unavailable("当前来源不可用。")
+    monkeypatch.setattr(catalog, "fetch_board", get)
+    monkeypatch.setattr(art, "public_fetch", lambda *a, **k: (200, {}, image))
+
+    def settled():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = c.get(base).json()
+            if not result["checking"] and not result["covers_pending"]:
+                return result, next(b for b in result["boards"] if b["source"] == "ai")
+            time.sleep(.02)
+        pytest.fail("waiting for board/cover work")
+
+    assert c.post(base + "/visit").is_success
+    _, board = settled()
+    assert board["cover_missing"] == 1 and board["cover_issue"] and not board["warning"]
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE drama_boards SET next_page=5 WHERE source='ai'")
+        before = tuple(conn.execute("SELECT * FROM drama_boards WHERE source='ai'").fetchone())
+    image = _image()
+    assert c.post(base + "/retry", json={"source": "ai", "covers_only": True}).is_success
+    visible, board = settled()
+    assert not board["cover_missing"] and not board["cover_issue"]
+    assert visible["items"][0]["poster_url"] and "discard" not in str(visible)
+    with ctx.db.user_db() as conn:
+        assert tuple(conn.execute("SELECT * FROM drama_boards WHERE source='ai'").fetchone()) == before
+    c.post(base + "/setting", json={"enabled": False})
+    assert c.post(base + "/retry", json={"source": "ai", "covers_only": True}).status_code == 409

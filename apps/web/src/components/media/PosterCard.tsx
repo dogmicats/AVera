@@ -174,16 +174,24 @@ export const PosterCard: React.FC<PosterCardProps> = ({
     variant === 'landscape' ? 'aspect-video' : variant === 'compact' ? 'aspect-[3/4]' : 'aspect-[116/164]';
   // A missing poster already prints its identifying facts. Only suppress exact
   // duplicates in the default template, leaving custom captions and real art alone.
-  const fullTitle = formatDisplayTitle(item, cardTitleFields);
-  const dedupCover = coverHint && !hasStaticArt &&
+  const isDefaultTemplate =
     cardTitleFields.length === DEFAULT_CARD_TITLE_FIELDS.length &&
-    cardTitleFields.every((field, i) => field === DEFAULT_CARD_TITLE_FIELDS[i]) ? coverHint : null;
+    cardTitleFields.every((field, i) => field === DEFAULT_CARD_TITLE_FIELDS[i]);
+  const fullTitle = formatDisplayTitle(item, cardTitleFields);
+  const dedupCover = coverHint && !hasStaticArt && isDefaultTemplate ? coverHint : null;
   const displayed = dedupCover
     ? [dedupCover.title, dedupCover.group, ...(dedupCover.creator || '').split('、')]
     : [];
+  const technicalNumber = item.content_type === 'cn_selfie' &&
+    (item.number === item.canonical_key || /^(?:local|file|nonstd|path|sha\d*)[:_-]/i.test(item.number || ''));
   const inCover = (value?: string) => !!value && displayed.includes(value.trim());
-  const title = (item.title || item.original_title || '').trim();
-  const belowTitle = !dedupCover ? fullTitle : inCover(title) || title === item.number ? '' : title;
+  const cleanTitle = formatDisplayTitle(item, ['title'], true);
+  // 默认模板下番号已在封面左下角、演员已在副标题行，主标题只呈现干净片名避免三重重复；自定义模板保持原样输出
+  const belowTitle = dedupCover
+    ? (inCover(cleanTitle) || cleanTitle === item.number ? '' : cleanTitle)
+    : isDefaultTemplate
+      ? cleanTitle
+      : fullTitle;
   const rawYear = (item.release_date || item.release || '').slice(0, 4);
   const belowYear = dedupCover?.detail?.split(' · ').some(value => value.slice(0, 4) === rawYear) ? '' : rawYear;
   const names = item.actors?.length ? item.actors : item.studio ? [item.studio] : [];
@@ -247,7 +255,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             hasChapters={Boolean(item.has_chapters)}
             isOffline={!onlyInfo && item.is_online === false}
             size="xs"
-            max={4}
+            max={3}
           />
           {liveUrl && !hovered ? (
             <span
@@ -267,14 +275,16 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 
         <QuickActions key={scopeKey} item={item} list={list} hovered={hovered} onQuickFav={onQuickFav} />
 
-        {onlyInfo && (
-          <span className="absolute left-2 bottom-8 px-2 py-1 rounded-full text-[11px] font-semibold bg-[var(--bg-root)]/90 border border-[var(--stroke-hi)] text-[var(--gold)]">仅有资料</span>
+        {onlyInfo && !privacyMasked && (
+          <span title={item.metadata_origin?.label} className="absolute left-2 right-auto max-w-[calc(100%-1rem)] bottom-8 truncate px-2 py-1 rounded-full text-[11px] font-semibold bg-[var(--bg-root)]/90 border border-[var(--stroke-hi)] text-[var(--gold)]">
+            仅资料 · {item.metadata_origin?.label || '来源未记录'}
+          </span>
         )}
 
         {/* 左下角番号 + 右下角评分 */}
         <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2 z-10">
           <span className="text-[11px] font-bold tracking-wide text-white pill-shadow-text truncate tabular-nums">
-            {inCover(item.number) ? '' : item.number}
+            {technicalNumber || inCover(item.number) ? '' : item.number}
           </span>
           {(item.my_rating || 0) > 0 ? (
             <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--gold)] pill-shadow-text tabular-nums">

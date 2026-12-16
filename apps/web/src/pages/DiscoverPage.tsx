@@ -113,7 +113,8 @@ export const DiscoverPage: React.FC = () => {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast, openLightbox, cloudPrefs, authUser } = useApp();
-  const isAdmin = !authUser || authUser.role === 'admin';
+  const isAdmin = authUser?.role === 'admin';
+  const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
   const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
 
@@ -400,14 +401,9 @@ export const DiscoverPage: React.FC = () => {
             <div className="lg:col-span-7 rounded-3xl glass-card edge-light p-4 md:p-5 flex flex-col justify-between gap-4 shadow-[0_24px_60px_rgba(0,0,0,0.48)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
-                      01 · A
-                    </span>
-                    <h2 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <ImageIcon className="w-4 h-4 text-[var(--ink)]" /> 凭第一眼画面挑片
-                    </h2>
-                  </div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 text-[var(--ink)]" /> 凭第一眼画面挑片
+                  </h2>
                   <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
                     隐藏番号与标题，只看剧照氛围——点中心动画面直接进详情
                   </p>
@@ -460,7 +456,7 @@ export const DiscoverPage: React.FC = () => {
                         loading="lazy"
                         className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-500"
                       />
-                      <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div className="absolute top-2 right-2 flex gap-1 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
                         <button
                           type="button"
                           title="找类似画面"
@@ -477,12 +473,20 @@ export const DiscoverPage: React.FC = () => {
                           title="收藏剧照"
                           onClick={async (e) => {
                             e.stopPropagation();
-                            await toggleLikeStill(s.url, s.metadata_id, !s.liked);
-                            pushToast('剧照喜爱状态已更新', 'accent');
+                            const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
+                            const nextLiked = !curLiked;
+                            setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
+                            try {
+                              await toggleLikeStill(s.url, s.metadata_id, nextLiked);
+                              pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
+                            } catch {
+                              setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
+                              pushToast('剧照收藏更新失败', 'danger');
+                            }
                           }}
                           className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
                         >
-                          <Heart className={`w-3.5 h-3.5 ${s.liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                          <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
                         </button>
                       </div>
                     </div>
@@ -500,14 +504,9 @@ export const DiscoverPage: React.FC = () => {
 
               <div className="relative z-10 flex items-center justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
-                      01 · B
-                    </span>
-                    <h2 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Flame className="w-4 h-4 text-[var(--ink)]" /> 划卡盲盒
-                    </h2>
-                  </div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-1.5">
+                    <Flame className="w-4 h-4 text-[var(--ink)]" /> 划卡盲盒
+                  </h2>
                   <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
                     拿不定主意？直接在这里随手翻牌决定
                   </p>
@@ -1509,7 +1508,7 @@ export const DiscoverPage: React.FC = () => {
                       loading="lazy"
                       className="w-full block group-hover:scale-[1.02] group-hover:brightness-105 transition duration-300"
                     />
-                    <div className="absolute top-2 right-2 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <div className="absolute top-2 right-2 flex gap-1.5 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
                       <button
                         type="button"
                         title="找类似画面"
@@ -1526,12 +1525,20 @@ export const DiscoverPage: React.FC = () => {
                         title="收藏剧照"
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await toggleLikeStill(s.url, s.metadata_id, !s.liked);
-                          pushToast('剧照喜爱状态已更新', 'accent');
+                          const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
+                          const nextLiked = !curLiked;
+                          setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
+                          try {
+                            await toggleLikeStill(s.url, s.metadata_id, nextLiked);
+                            pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
+                          } catch {
+                            setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
+                            pushToast('剧照收藏更新失败', 'danger');
+                          }
                         }}
                         className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
                       >
-                        <Heart className={`w-3.5 h-3.5 ${s.liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                        <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
                       </button>
                     </div>
                   </div>

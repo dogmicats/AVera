@@ -66,6 +66,7 @@ import {
   SectionHeader,
 } from '@/components/ui/GlassKit';
 import { ArrivalsEntry } from '@/components/Arrivals';
+import { SubscriptionReviewEntries } from '@/components/plugins/SubscriptionReviewEntries';
 
 type MainMode = 'radar' | 'pool' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
@@ -448,7 +449,143 @@ const RADAR_TABS = [
   { key: 'wanted', label: '想看' },
 ];
 
-function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabel, syncTargetActorId, demoMode, resetKey, onRetry }: {
+type RadarProviderStatus = NonNullable<RadarResponse['providers']>[number] & {
+  provider: string;
+  updated_at?: string | null;
+  cooldown_until?: number | null;
+  offline_ready?: boolean | null;
+};
+
+type ProviderDisplayKind = 'cooling' | 'retryable' | 'ok' | 'untested' | 'legacy_idle';
+
+interface ResolvedProviderStatus {
+  id: string;
+  label: string;
+  kind: ProviderDisplayKind;
+  cooldownText: string;
+  cooldownExpired: boolean;
+  updatedAt: string | null;
+  updatedTimeText: string;
+  lastError: string;
+  offlineReady: boolean;
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  r18dev: 'R18.dev',
+  'r18.dev': 'R18.dev',
+  r18_dev: 'R18.dev',
+  r18: 'R18.dev',
+  javdb: 'JavDB',
+  javbus: 'JavBus',
+  javlibrary: 'JavLibrary',
+  javlib: 'JavLibrary',
+  avbase: 'AVBase',
+  dmm: 'DMM',
+  fanza: 'FANZA',
+  mgstage: 'MGStage',
+  javtrailers: 'JavTrailers',
+  jav321: 'Jav321',
+  javmenu: 'JavMenu',
+  missav: 'MissAV',
+  sukebei: 'Sukebei',
+  tmdb: 'TMDB',
+  bangumi: 'Bangumi',
+  anilist: 'AniList',
+  fc2: 'FC2',
+  fc2ppvdb: 'FC2PPVDB',
+  theporndb: 'ThePornDB',
+  tpdb: 'ThePornDB',
+};
+
+function providerLabel(id?: string | null): string {
+  const raw = String(id || '').trim();
+  if (!raw) return '未知来源';
+  const key = raw.toLowerCase();
+  if (Object.hasOwn(PROVIDER_LABELS, key)) return PROVIDER_LABELS[key];
+  return raw.replace(/[_-]+/g, ' ');
+}
+
+function parseValidIso(iso?: string | null): string | null {
+  if (typeof iso !== 'string') return null;
+  const trimmed = iso.trim();
+  if (!trimmed || Number.isNaN(Date.parse(trimmed))) return null;
+  return trimmed;
+}
+
+function formatCooldownRemaining(remainingSec: number | null, fallbackMins?: number | null): string {
+  if (remainingSec != null && Number.isFinite(remainingSec)) {
+    if (remainingSec < 60) return '不足 1 分钟';
+    const mins = Math.ceil(remainingSec / 60);
+    if (mins < 60) return `${mins} 分钟`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hours} 小时 ${remMins} 分钟` : `${hours} 小时`;
+  }
+  if (typeof fallbackMins === 'number' && Number.isFinite(fallbackMins) && fallbackMins >= 1) {
+    const mins = Math.ceil(fallbackMins);
+    if (mins < 60) return `${mins} 分钟`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hours} 小时 ${remMins} 分钟` : `${hours} 小时`;
+  }
+  return '不足 1 分钟';
+}
+
+const PROVIDER_KIND_ORDER: Record<ProviderDisplayKind, number> = {
+  cooling: 0,
+  retryable: 1,
+  ok: 2,
+  untested: 3,
+  legacy_idle: 4,
+};
+
+function resolveProviderStatuses(
+  providers: RadarProviderStatus[],
+  hasAnyPriorSync: boolean,
+  nowMs: number,
+): ResolvedProviderStatus[] {
+  const nowSec = nowMs / 1000;
+  const hasExtendedSchema = providers.some(
+    p => Object.hasOwn(p, 'updated_at') || Object.hasOwn(p, 'cooldown_until') || Object.hasOwn(p, 'offline_ready'),
+  );
+  return providers.map((p, idx) => {
+    const rawProvider = String(p.provider || '').trim();
+    const id = rawProvider || `provider-${idx}`;
+    const failCount = typeof p.fail_count === 'number' && Number.isFinite(p.fail_count) ? p.fail_count : 0;
+    const lastError = typeof p.last_error === 'string' ? p.last_error.trim() : '';
+    const updatedAt = parseValidIso(p.updated_at);
+    const updatedTimeText = updatedAt ? formatSyncTime(updatedAt) : '';
+    const cooldownUntil = typeof p.cooldown_until === 'number' && Number.isFinite(p.cooldown_until) && p.cooldown_until > 0
+      ? p.cooldown_until
+      : null;
+    const remainingSec = cooldownUntil != null ? cooldownUntil - nowSec : null;
+    const isCooling = remainingSec != null ? remainingSec > 0 : Boolean(p.in_cooldown);
+    const hasFailureRecord = failCount > 0 || Boolean(lastError);
+    const cooldownExpired = !isCooling && cooldownUntil != null && remainingSec != null && remainingSec <= 0 && (hasFailureRecord || Boolean(p.in_cooldown));
+    const offlineReady = p.offline_ready === true;
+
+    let kind: ProviderDisplayKind;
+    if (isCooling) kind = 'cooling';
+    else if (hasFailureRecord || cooldownExpired) kind = 'retryable';
+    else if (updatedAt) kind = 'ok';
+    else if (hasExtendedSchema || !hasAnyPriorSync) kind = 'untested';
+    else kind = 'legacy_idle';
+
+    return {
+      id,
+      label: providerLabel(p.provider),
+      kind,
+      cooldownText: isCooling ? formatCooldownRemaining(remainingSec, p.cooldown_mins) : '',
+      cooldownExpired,
+      updatedAt,
+      updatedTimeText,
+      lastError: (kind === 'cooling' || kind === 'retryable') ? lastError : '',
+      offlineReady,
+    };
+  }).sort((a, b) => PROVIDER_KIND_ORDER[a.kind] - PROVIDER_KIND_ORDER[b.kind]);
+}
+
+function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabel, syncTargetActorId, demoMode, isAdmin = true, resetKey, onRetry }: {
   data?: RadarResponse;
   selected?: RadarFollow;
   selectedMeta?: ResolvedSubStatus;
@@ -457,6 +594,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   syncLabel?: string;
   syncTargetActorId: number | null;
   demoMode: boolean;
+  isAdmin?: boolean;
   resetKey: string;
   onRetry: (targetActorId: number) => void;
 }) {
@@ -516,13 +654,29 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   const actorCount = entries.filter(e => e.kind === 'actor').length;
   const workSubCount = entries.filter(e => e.kind !== 'actor' && e.kind !== 'creator').length;
   const creatorCount = entries.filter(e => e.kind === 'creator').length;
-  const allProviders = data?.providers ?? [];
-  const unhealthyProviders = allProviders.filter(p => p.in_cooldown || p.fail_count > 0);
+  const allProviders: RadarProviderStatus[] = data?.providers ?? [];
+  const hasAnyPriorSync = entries.some(e => e.meta.status !== 'never') || Boolean(state?.last_status || state?.last_error);
+  const resolvedProviders = resolveProviderStatuses(allProviders, hasAnyPriorSync, Date.now());
+  const coolingProviders = resolvedProviders.filter(p => p.kind === 'cooling');
+  const retryableProviders = resolvedProviders.filter(p => p.kind === 'retryable');
+  const okProviders = resolvedProviders.filter(p => p.kind === 'ok');
+  const untestedProviders = resolvedProviders.filter(p => p.kind === 'untested');
+  const legacyIdleProviders = resolvedProviders.filter(p => p.kind === 'legacy_idle');
+  const coolingWithOffline = coolingProviders.filter(p => p.offlineReady).length;
+  const anyCooldownExpired = retryableProviders.some(p => p.cooldownExpired);
+  const providerSummaryParts = [
+    coolingProviders.length ? `${coolingProviders.length} 冷却中` : '',
+    retryableProviders.length ? `${retryableProviders.length} 可重试` : '',
+    okProviders.length ? `${okProviders.length} 上次成功` : '',
+    untestedProviders.length ? `${untestedProviders.length} 尚未检查` : '',
+    legacyIdleProviders.length ? `${legacyIdleProviders.length} 暂无失败记录` : '',
+  ].filter(Boolean);
   const hasPartialResults = partialEntries.length > 0;
   const hasPersonalFailure = failedEntries.length > 0;
   const hasFallbackGlobalError = !hasPersonalFailure && !hasPartialResults && okEntries.length === 0 && Boolean(state?.last_status === 'error' || state?.last_error);
-  const hasIssues = hasPersonalFailure || hasFallbackGlobalError || hasPartialResults || unhealthyProviders.length > 0;
-  const hasDetails = hasIssues || scopedEntries.length > 0 || allProviders.length > 0;
+  const hasIssues = hasPersonalFailure || hasFallbackGlobalError || hasPartialResults || coolingProviders.length > 0;
+  const showRepairLinks = hasIssues || retryableProviders.length > 0;
+  const hasDetails = showRepairLinks || scopedEntries.length > 0 || resolvedProviders.length > 0;
   const hasUnconfiguredCreator = failedEntries.some(e => e.meta.unconfiguredCreator) || partialEntries.some(e => e.meta.unconfiguredCreator);
   const visibleFailed = showAllFailed ? failedEntries : failedEntries.slice(0, 5);
   const visiblePartial = showAllPartial ? partialEntries : partialEntries.slice(0, 5);
@@ -548,7 +702,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
     ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
     : hasPartialResults
       ? 'border-[var(--gold)]/35 bg-[var(--gold)]/10'
-      : unhealthyProviders.length > 0
+      : coolingProviders.length > 0
         ? 'border-[var(--stroke-hi)] bg-[var(--card)]/75'
         : 'border-[var(--stroke)] bg-[var(--card)]/55';
   const toggleTone = hasPersonalFailure || hasFallbackGlobalError
@@ -612,9 +766,21 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
               )}
             </>
           )}
-          {unhealthyProviders.length > 0 && (
-            <span className="text-[var(--gold)]"> · {unhealthyProviders.length} 个来源异常</span>
-          )}
+          {coolingProviders.length > 0 ? (
+            <span className="text-[var(--gold)]">
+              {' · '}
+              {coolingProviders.length} 个来源冷却中
+              {coolingWithOffline === coolingProviders.length
+                ? '（本地索引仍可查）'
+                : retryableProviders.length > 0
+                  ? `，${retryableProviders.length} 个可重试`
+                  : ''}
+            </span>
+          ) : retryableProviders.length > 0 ? (
+            <span className="text-[var(--text-dim)]">
+              {` · ${retryableProviders.length} 个来源上次未完成（可重试）`}
+            </span>
+          ) : null}
         </p>
         {hasDetails && (
           <button
@@ -647,11 +813,11 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                   <RefreshCw className="size-3" /> {selected ? '仅更新此演员' : '增量更新全部'}
                 </GlassCapsule>
               )}
-              {!demoMode && hasIssues && <SiteRepairLink group="追更查缺" />}
+              {!demoMode && showRepairLinks && <SiteRepairLink group="追更查缺" />}
               {hasUnconfiguredCreator && (
                 <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins')}>配置创作者来源 ›</GlassCapsule>
               )}
-              {hasIssues && (
+              {showRepairLinks && isAdmin && (
                 <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=scraper')}>检查连接设置 ›</GlassCapsule>
               )}
             </div>
@@ -810,31 +976,110 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
             </div>
           )}
 
-          {allProviders.length > 0 && (
-            <div className="space-y-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 p-2.5 text-[var(--text-dim)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          {resolvedProviders.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 p-2.5 text-[var(--text-dim)]">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                 <span className="font-medium text-[var(--text-primary)]">
-                  {unhealthyProviders.length > 0
-                    ? `来源现状（${unhealthyProviders.length} 项异常 / 共 ${allProviders.length} 项）`
-                    : `来源现状（${allProviders.length} 个数据源正常）`}
+                  来源现状{providerSummaryParts.length > 0 ? `（${providerSummaryParts.join(' · ')}）` : ''}
                 </span>
-                {unhealthyProviders.length > 0 && allProviders.length > unhealthyProviders.length && (
-                  <span>其余 {allProviders.length - unhealthyProviders.length} 项正常</span>
-                )}
+                <span className="text-[11px] text-[var(--text-dim)]">
+                  仅反映最近一次检查记录，不代表当前实时网络
+                </span>
               </div>
-              {unhealthyProviders.length > 0 && (
-                <ul className="space-y-1">
-                  {unhealthyProviders.map(p => (
-                    <li key={p.provider} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-lg bg-[var(--card)]/65 px-2.5 py-1.5">
-                      <span className={`font-medium ${p.in_cooldown ? 'text-[var(--gold)]' : 'text-[var(--danger)]'}`}>
-                        {p.provider}：{p.in_cooldown ? `${p.cooldown_mins} 分钟后可重试` : '暂不可用'}
-                      </span>
-                      {p.last_error && (
-                        <span className="min-w-0 break-words text-[var(--text-dim)]">{p.last_error}</span>
+              <ul className="space-y-1.5">
+                {resolvedProviders.map(p => {
+                  const statusBadge = p.kind === 'cooling'
+                    ? `冷却中 · ${p.cooldownText}后可重试`
+                    : p.kind === 'retryable'
+                      ? (p.cooldownExpired ? '冷却已过 · 可重试' : '上次检查未完成 · 可重试')
+                      : p.kind === 'ok'
+                        ? '上次成功'
+                        : p.kind === 'untested'
+                          ? '尚未检查'
+                          : '暂无失败记录';
+                  const badgeTone = p.kind === 'cooling'
+                    ? 'bg-[var(--gold)]/15 text-[var(--gold)]'
+                    : p.kind === 'retryable'
+                      ? 'border border-[var(--stroke-hi)] bg-[var(--bg-root)]/55 text-[var(--text-primary)]'
+                      : p.kind === 'ok'
+                        ? 'bg-[var(--soft)] text-[var(--ink)]'
+                        : 'bg-[var(--stroke)] text-[var(--text-dim)]';
+                  const timeLabel = p.updatedTimeText
+                    ? (p.kind === 'cooling' || p.kind === 'retryable'
+                      ? `发生于 ${p.updatedTimeText}`
+                      : `上次 ${p.updatedTimeText}`)
+                    : (p.kind === 'retryable' ? '历史记录（未记时间）' : '');
+                  return (
+                    <li key={p.id} className="space-y-1 rounded-lg bg-[var(--card)]/65 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-medium text-[var(--text-primary)]">{p.label}</span>
+                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${badgeTone}`}>
+                          {statusBadge}
+                        </span>
+                        {p.offlineReady && (
+                          <span className="inline-flex items-center rounded-full bg-[var(--soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)]">
+                            {p.kind === 'cooling' || p.kind === 'retryable' ? '本地索引仍可查' : '本地索引可用'}
+                          </span>
+                        )}
+                        {timeLabel && (
+                          <span className="text-[11px] text-[var(--text-dim)] sm:ml-auto" title={p.updatedAt || undefined}>
+                            {timeLabel}
+                          </span>
+                        )}
+                      </div>
+                      {p.offlineReady && (p.kind === 'cooling' || p.kind === 'retryable') && (
+                        <p className="text-[11px] leading-4 text-[var(--ink)]">
+                          {p.kind === 'cooling'
+                            ? '网络补查暂受冷却限制，但本机索引仍可正常查询。'
+                            : '上次网络补查受阻，但本机索引仍可正常查询。'}
+                        </p>
+                      )}
+                      {p.lastError && (
+                        <p className="min-w-0 break-words text-[11px] leading-4 text-[var(--text-dim)]">
+                          上次记录：{p.lastError}
+                        </p>
                       )}
                     </li>
-                  ))}
-                </ul>
+                  );
+                })}
+              </ul>
+              {(retryableProviders.length > 0 || coolingProviders.length > 0 || (untestedProviders.length === resolvedProviders.length && !demoMode)) && (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--stroke)] pt-2 text-[11px] text-[var(--text-dim)]">
+                  <span className="min-w-0 break-words">
+                    {retryableProviders.length > 0
+                      ? (coolingProviders.length > 0
+                        ? '可重试来源可立即复查，冷却中来源请待倒计时后再试。'
+                        : anyCooldownExpired
+                          ? '历史失败的冷却已过，现在可直接重新检查。'
+                          : '上次未完成的来源当前未在冷却，现在可直接重新检查。')
+                      : coolingProviders.length > 0
+                        ? (coolingWithOffline === coolingProviders.length
+                          ? '当前网络补查处于冷却期，本机索引仍可照常使用。'
+                          : '请待冷却结束后再重新检查。')
+                        : '尚无检查记录，可随时手动触发一次检查。'}
+                  </span>
+                  <span className="flex shrink-0 flex-wrap items-center gap-2.5">
+                    {!demoMode && (retryableProviders.length > 0 || untestedProviders.length === resolvedProviders.length) && (
+                      <button
+                        type="button"
+                        disabled={syncing}
+                        className="min-h-7 cursor-pointer font-medium text-[var(--ink)] hover:underline disabled:opacity-50"
+                        onClick={() => onRetry(selected?.actor_id || 0)}
+                      >
+                        {selected ? '仅更新此演员' : '增量更新全部'}
+                      </button>
+                    )}
+                    {isAdmin && (retryableProviders.length > 0 || coolingProviders.length > 0) && (
+                      <button
+                        type="button"
+                        className="min-h-7 cursor-pointer text-[var(--ink)] hover:underline"
+                        onClick={() => navigate('/admin?tab=scraper')}
+                      >
+                        检查连接设置 ›
+                      </button>
+                    )}
+                  </span>
+                </div>
               )}
             </div>
           )}
@@ -942,7 +1187,8 @@ export const RadarPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { pushToast, authUser, connected, transportCfg, openLightbox } = useApp();
   const canOpenShelf = Boolean(authUser) && !transport.isDemoMode() && connected !== false;
-  const isAdmin = !authUser || authUser.role === 'admin';
+  const isAdmin = authUser?.role === 'admin';
+  const [confirmBatchIgnore, setConfirmBatchIgnore] = useState(false);
   const authKey = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
   const authKeyRef = React.useRef(authKey);
   authKeyRef.current = authKey;
@@ -1239,6 +1485,7 @@ export const RadarPage: React.FC = () => {
     if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || createPoolOpen || policyOpen || targetOpenId !== null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+      if (document.querySelector('dialog[data-review-page][open]')) return;
       if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select, [role="dialog"]'))) return;
       const key = e.key.toLowerCase();
       if (key !== 'y' && key !== 's' && key !== 'n') return;
@@ -1948,6 +2195,7 @@ export const RadarPage: React.FC = () => {
             </GlassCapsule>
           </nav>
           <ArrivalsEntry variant="radar" />
+          {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
           {canOpenShelf && (
             <GlassCapsule size="sm" title="查看追更订阅资料" onClick={() => navigate('/radar/shelf')}>
               <BookOpen className="size-3.5" /> 订阅资料
@@ -2370,8 +2618,21 @@ export const RadarPage: React.FC = () => {
                 <PrimaryCta size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('want')}>
                   批量想看
                 </PrimaryCta>
-                <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('tombstone')}>
-                  批量忽略
+                <GlassCapsule
+                  size="sm"
+                  active={confirmBatchIgnore}
+                  disabled={busy || !selectedOnPage.length}
+                  onClick={() => {
+                    if (!confirmBatchIgnore) {
+                      setConfirmBatchIgnore(true);
+                      window.setTimeout(() => setConfirmBatchIgnore(false), 3500);
+                      return;
+                    }
+                    setConfirmBatchIgnore(false);
+                    void handleBatchDecide('tombstone');
+                  }}
+                >
+                  {confirmBatchIgnore ? `再点确认忽略 (${selectedOnPage.length})` : '批量忽略'}
                 </GlassCapsule>
                 <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('defer')}>
                   批量延后
@@ -2692,8 +2953,8 @@ export const RadarPage: React.FC = () => {
                   创作者关注（<strong className="font-medium text-[var(--text-primary)]">{creatorSubscriptions.length}</strong> 位 · 来自创作者页，此处只读展示）
                 </span>
                 <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline"
-                  onClick={() => navigate('/creators')}>
-                  前往创作者页管理 ›
+                  onClick={() => navigate('/library?ct=cn_selfie&view=creators')}>
+                  前往创作者墙管理 ›
                 </button>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -2719,7 +2980,7 @@ export const RadarPage: React.FC = () => {
                           </span>
                           <strong className="truncate text-[var(--text-primary)]" title={sub.target_value}>{sub.target_value}</strong>
                         </div>
-                        {(meta.status === 'error' || meta.status === 'partial') && meta.unconfiguredCreator && (
+                        {isAdmin && (meta.status === 'error' || meta.status === 'partial') && meta.unconfiguredCreator && (
                           <button type="button" className="shrink-0 cursor-pointer text-[11px] text-[var(--ink)] hover:underline"
                             onClick={() => navigate('/admin?tab=plugins')}>
                             去配置
@@ -2769,6 +3030,7 @@ export const RadarPage: React.FC = () => {
             syncLabel={syncLabel}
             syncTargetActorId={syncTargetActorId}
             demoMode={transport.isDemoMode()}
+            isAdmin={isAdmin}
             resetKey={authKey}
             onRetry={(targetId) => void handleSync('incremental', targetId)}
           />

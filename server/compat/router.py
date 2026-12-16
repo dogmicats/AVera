@@ -16,6 +16,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from server.domains import playback_history
+from server.domains.catalog_origin import attach_origins
+from server.domains.library_art import apply_detail_art
+from server.media.creator_titles import folder_label
+from server.domains.catalog_removal import removal_revision, retired
 from server.domains.source_parts import order_parts, part_fields
 from server.ai.search_and_curate import era_and_prefix, watch_weight
 from server.api.v1.router import get_ctx, require_user
@@ -133,7 +137,7 @@ def _fetch_cards_by_cks(cconn: sqlite3.Connection, cks: list[str], ctx: AppConte
 def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
     """Resolve item by exact catalog_items.id first; fall back to legacy_metadata_id ONLY if absent (fixes dual-ID collision)."""
     row = conn.execute("SELECT * FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
-    if row is None:
+    if row is None and not retired(conn, item_id):
         row = conn.execute(
             "SELECT * FROM catalog_items WHERE legacy_metadata_id = ? ORDER BY id ASC LIMIT 1",
             (item_id,),
@@ -694,9 +698,8 @@ def build_compat_router() -> APIRouter:
                         # Never attach it to the shared card or infer a cast credit from it.
                         if (hint and hint["cloud"] and not hint["group"]
                                 and card.get("source_count") == 1 and len(parts) > 1):
-                            from server.domains.library_art import label
-                            folder = label(parts[-2], 32)
-                            if folder and folder not in {".", "..", hint["title"], hint["creator"]}:
+                            folder = folder_label(parts, {hint["title"], hint["creator"]})
+                            if folder:
                                 card["cover_hint"] = {**hint, "group": folder}
         if folded and res["items"]:
             keys = [card["canonical_key"] for card in res["items"]]
@@ -766,6 +769,11 @@ def build_compat_router() -> APIRouter:
             ):
                 suggested_number = ident.number
         data["source_count"] = sum(bool(s["owned"]) for s in srcs)
+        if not data["source_count"]:
+            with ctx.db.catalog_db() as cconn:
+                attach_origins(cconn, [data])
+            if not srcs and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
+                data["removal_revision"] = removal_revision(row)
         data["is_online"] = any(s["owned"] and s["is_online"] for s in srcs)
         data["needs_scrape"] = needs_scrape
         data["suggested_number"] = suggested_number
@@ -863,6 +871,7 @@ def build_compat_router() -> APIRouter:
             data["has_story"] = ck in novel_styles_by_key(uconn, [ck])
         ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
         ctx.query_builder.apply_overrides_to_card(data, ov)
+        apply_detail_art(ctx, data, row, srcs, principal.user_id, ov, bool(raw_stills))
         return data
 
     @router.get("/favorites")

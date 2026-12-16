@@ -274,6 +274,27 @@ class DramaTracker:
                 return "正在查询其他剧目，请稍后再试。"
         return ""
 
+    def _repair_covers(self, source, state):
+        # A poster retry must not replace a moving first page or reset pagination.
+        keys = {row["key"] for row in json.loads(state["items_json"])}
+        if not self.art or not keys:
+            return False
+        status = self.art.coverage(keys)
+        if not status["cover_missing"] or status["cover_pending"]:
+            return False
+
+        def save(conn, rows, warning, now):
+            if warning or not rows:
+                return "暂时取不到图片地址，原来的目录与封面都保留。"
+            if not hasattr(rows, "covers"):
+                return "来源暂时没有可补的图片。"
+            refs = rows.covers
+            rows.covers = {k: v for k, v in refs.items() if k in keys and not self.art.path(k)}
+            return "已重新读取封面地址。" if rows.covers else "来源暂时没有可补的图片。"
+
+        return self._enqueue(("board", source), lambda: catalog.fetch_board(self.router, source),
+                             save, repair=True)
+
     def _older(self, src, page, *, repair=False):
         def save(db, rows, warning, now):
             state = db.execute("SELECT * FROM drama_boards WHERE source=?", (src,)).fetchone()
@@ -296,8 +317,8 @@ class DramaTracker:
                              repair=repair)
 
     @_consistent
-    def retry(self, user, source):
-        """Retry only the failing page. This route cannot activate a source or pick an address."""
+    def retry(self, user, source, *, covers_only=False):
+        """Retry exactly the requested resource. Never activate a source or select a host."""
         if not user.is_admin:
             raise PermissionError
         with self._lock, self.db.user_db() as conn:
@@ -309,6 +330,10 @@ class DramaTracker:
             state = conn.execute("SELECT * FROM drama_boards WHERE source=?", (source,)).fetchone()
             if message := self._manual_check(("board", source)):
                 return message
+            if covers_only:
+                if state and self._repair_covers(source, state):
+                    return "正在补封面，剧目和追更不变。"
+                return "封面已经齐全或正在补图。"
             kind = _retry_kind(state)
             if kind == "more" and board.next_path:
                 queued = self._older(source, state["next_page"], repair=True)
@@ -376,7 +401,7 @@ class DramaTracker:
             state = rows.get(source)
             # Upgrade cold directories on a deliberate admin visit, never on a GET or server start.
             cold = (self.art and state and not state["warning"] and source not in self._art_checked
-                    and not any(self.art.path(x["key"]) for x in json.loads(state["items_json"])))
+                    and any(not self.art.path(x["key"]) for x in json.loads(state["items_json"])))
             if (_due(state, now=now, interval=BOARD_INTERVAL, force=force or cold)
                     and self._board(source)):
                 self._art_checked.add(source)
@@ -539,10 +564,12 @@ class DramaTracker:
                 summary = f"保留上次 {count} 条" if count else "目录暂不可用"
             elif kind == "more":
                 summary = "较早一页待补"
+            coverage = (self.art.coverage(x["key"] for x in json.loads(state["items_json"]))
+                        if state and self.art else {})
             boards.append(dict(source=src, name=board.name, reference=not board.detail, checking=("board", src) in jobs,
                                checked_at=_stamp(state["checked_at"]) if state else "",
                                warning=(state["warning"] or state["older_warning"]) if state else "",
-                               retry=kind, issue=summary, notice=receipts.get(("board", src), ""), count=count))
+                               retry=kind, issue=summary, notice=receipts.get(("board", src), ""), count=count, **coverage))
         for key, item in items.items():
             state = private.get(key)
             board = catalog.boards().get(item["source"])

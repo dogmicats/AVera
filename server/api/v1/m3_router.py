@@ -210,6 +210,12 @@ class SniffIngestPayload(BaseModel):
     release_date: str = ""
 
 
+class PluginInstallationPayload(BaseModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    restore: bool = Field(strict=True)
+    confirm: bool = Field(strict=True)
+
+
 class PluginUpdatePayload(BaseModel):
     enabled: bool | None = None
     config: dict[str, Any] | None = None
@@ -221,6 +227,8 @@ class PluginPurposePayload(BaseModel):
 
 class PluginActionPayload(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
+    expected_version: str | None = Field(None, max_length=96)
+    expected_user_id: int | None = Field(None, gt=0)
 
 
 class OrganizerPolicyPayload(BaseModel):
@@ -1650,13 +1658,31 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        items = ctx.plugins.list_plugins()
+        manager = _user.is_admin and _user.auth_mode in ("cookie", "bearer")
+        items = ctx.plugins.list_plugins(for_admin=manager)
         if not _user.is_admin:
             for item in items:
                 if item["plugin_id"] == "download_bridge":
                     item["config"] = {}
         return {"ok": True, "items": items, "summary": ctx.plugins.capabilities_summary(items),
+                "removed": ctx.plugins.removed_plugins() if manager else [],
                 "purpose_options": [{"id": key, "label": label} for key, label in purposes.OPTIONS.items()]}
+
+    @router.post("/plugins/{plugin_id}/installation")
+    def change_plugin_installation(
+        plugin_id: str, payload: PluginInstallationPayload,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if not principal.is_admin or principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请用管理员账号登录后管理插件。")
+        if not payload.confirm:
+            raise HTTPException(400, "请先确认要操作的插件。")
+        try:
+            return ctx.plugins.change_installation(plugin_id, payload.revision, restore=payload.restore)
+        except PluginManifestError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
 
     @router.put("/plugins/{plugin_id}/purposes")
     def plugins_classify(
@@ -1750,7 +1776,14 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(status_code=403, detail="该插件动作涉及高危写/删操作，仅管理员可执行。")
         try:
             data = {**body.payload, "user_id": principal.user_id}
-            return ctx.plugins.invoke_action(plugin_id, action_id, data)
+            if body.expected_user_id is not None and body.expected_user_id != principal.user_id:
+                raise HTTPException(409, detail="账号已切换，请重新打开页面。")
+            return ctx.plugins.invoke_action(plugin_id, action_id, data, is_admin=principal.is_admin,
+                                             expected_version=body.expected_version)
+        except PermissionError as exc:
+            raise HTTPException(403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

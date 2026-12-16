@@ -89,6 +89,8 @@ export const FacetsPage: React.FC = () => {
   const {
     data: facetsPages,
     isLoading: loadingFacets,
+    isError: errorFacets,
+    refetch: refetchFacets,
     fetchNextPage: fetchNextFacets,
     hasNextPage: hasMoreFacets,
     isFetchingNextPage: loadingMoreFacets,
@@ -106,6 +108,8 @@ export const FacetsPage: React.FC = () => {
   const {
     data: plotPages,
     isLoading: loadingPlot,
+    isError: errorPlot,
+    refetch: refetchPlot,
     fetchNextPage: fetchNextPlot,
     hasNextPage: hasMorePlot,
     isFetchingNextPage: loadingMorePlot,
@@ -174,6 +178,7 @@ export const FacetsPage: React.FC = () => {
   }, [fetchNextFacets, fetchNextPlot, hasMore, kind, loadingMore]);
 
   const switchKind = (next: FacetKind) => {
+    setQ('');
     setSortBy('count');
     setOrder('desc');
     setSearchParams({ kind: next });
@@ -228,7 +233,7 @@ export const FacetsPage: React.FC = () => {
                   setSortBy(e.target.value);
                   if (opt) setOrder(opt.defOrder);
                 }}
-                className="px-1 sm:px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+                className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
               >
                 {sortOpts.map((o) => (
                   <option key={o.key} value={o.key} className="bg-[var(--bg-raised)]">
@@ -236,6 +241,14 @@ export const FacetsPage: React.FC = () => {
                   </option>
                 ))}
               </select>
+
+              <GlassCapsule
+                size="sm"
+                title={order === 'desc' ? '当前降序，点击切升序' : '当前升序，点击切降序'}
+                onClick={() => setOrder((o) => (o === 'desc' ? 'asc' : 'desc'))}
+              >
+                {order === 'desc' ? '↓ 降序' : '↑ 升序'}
+              </GlassCapsule>
 
               {kind !== 'user_tag' ? (
                 <GlassCapsule size="sm" active={onlyFav} onClick={() => setOnlyFav((v) => !v)}>
@@ -248,23 +261,34 @@ export const FacetsPage: React.FC = () => {
       </div>
 
       <div role="group" aria-label="选择分类"
-        className="grid grid-cols-3 sm:max-md:grid-cols-6 lg:grid-cols-6 gap-1 sm:gap-2 p-1.5 rounded-3xl glass-bar edge-light-subtle">
+        className="grid grid-cols-3 sm:grid-cols-6 gap-1 sm:gap-1.5 p-1.5 rounded-2xl glass-bar edge-light-subtle">
         {KIND_TABS.map(({ key, label, icon: Icon }) => (
           <button key={key} type="button" onClick={() => switchKind(key)} aria-pressed={kind === key}
-            className={`relative flex flex-col min-[410px]:flex-row sm:max-md:flex-col md:max-lg:flex-row items-center justify-center
-              gap-1.5 lg:gap-2.5 min-h-14 lg:min-h-16 rounded-[1.15rem] border transition-colors cursor-pointer
-              text-sm lg:text-base font-semibold focus-visible:outline-2 focus-visible:outline-[var(--ink)]
+            className={`relative flex items-center justify-center
+              gap-1.5 min-h-10 lg:min-h-11 rounded-xl border transition-colors cursor-pointer
+              text-xs sm:text-sm font-semibold focus-visible:outline-2 focus-visible:outline-[var(--ink)]
               ${kind === key
                 ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] edge-light edge-light-accent'
                 : 'border-transparent text-[var(--text-dim)] hover:text-[var(--text-primary)] hover:bg-[var(--card-hi)]'}`}>
-            <Icon aria-hidden className="size-[18px] lg:size-5" />
-            <span className="leading-none">{label}</span>
+            <Icon aria-hidden className="size-4 shrink-0" />
+            <span className="leading-none truncate">{label}</span>
           </button>
         ))}
       </div>
 
       {/* 内容区 */}
-      {isLoading ? (
+      {(kind === 'plot' ? errorPlot : errorFacets) ? (
+        <EmptyGlassState
+          icon={<Tag className="w-6 h-6" />}
+          title="分类列表加载失败"
+          desc="请检查网络连接或服务端状态后重试。"
+          action={
+            <GlassCapsule size="sm" onClick={() => void (kind === 'plot' ? refetchPlot() : refetchFacets())}>
+              重试加载
+            </GlassCapsule>
+          }
+        />
+      ) : isLoading ? (
         <div className={isLane ? 'space-y-3' : 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5'}>
           {Array.from({ length: isLane ? 6 : 15 }).map((_, i) => (
             <SkeletonBlock key={i} className={isLane ? 'h-28 rounded-2xl' : 'h-28 rounded-xl'} />
@@ -375,7 +399,7 @@ export const FacetsPage: React.FC = () => {
                 key={f.id}
                 onClick={() =>
                   navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
-                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                    state: { returnTo: `/facets?kind=${kind}`, returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}` },
                   })
                 }
                 className="group relative h-[112px] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
@@ -401,7 +425,7 @@ export const FacetsPage: React.FC = () => {
                         alt=""
                         loading="lazy"
                         style={{ width: `${100 / Math.min(8, posters.length)}%` }}
-                        className="h-full object-cover shrink-0"
+                        className="h-full object-cover object-[50%_18%] shrink-0"
                       />
                     ))
                   )}
@@ -424,7 +448,7 @@ export const FacetsPage: React.FC = () => {
                           src={transport.resolveMediaUrl(f.logo)}
                           alt={f.name}
                           onError={() => setLogoFailed((prev) => ({ ...prev, [f.id]: true }))}
-                          className="w-full h-full object-contain bg-white p-0.5"
+                          className="w-full h-full object-contain bg-white/90 p-0.5"
                         />
                       ) : (
                         <span className="text-base font-bold text-[var(--accent)]">
@@ -474,7 +498,7 @@ export const FacetsPage: React.FC = () => {
                     return;
                   }
                   navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
-                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                    state: { returnTo: `/facets?kind=${kind}`, returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}` },
                   });
                 }}
                 className="group relative h-[118px] rounded-xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"

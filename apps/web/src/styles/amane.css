@@ -140,6 +140,17 @@ body,
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
 }
 
+/* 移动端底部悬浮导航专用高遮蔽液态玻璃，防止底层文字透字干扰可读性 */
+.glass-nav-mobile {
+  background: color-mix(in srgb, var(--bg-raised) 92%, #050508);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--stroke-hi);
+  box-shadow:
+    0 12px 36px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
 .glass-rail {
   background: color-mix(in srgb, var(--bg-raised) 78%, transparent);
   backdrop-filter: blur(28px) saturate(165%);

@@ -241,7 +241,11 @@ export const HomePage: React.FC = () => {
     setHeroMediaFailed((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   };
 
-  const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
+  const heroRuntimeMin = activeHero?.runtime
+    ? (activeHero.runtime > 600 ? Math.round(activeHero.runtime / 60) : Math.round(activeHero.runtime))
+    : activeHero?.duration
+      ? Math.round(activeHero.duration / 60)
+      : 0;
   const heroYear = (activeHero?.release_date || activeHero?.release)?.slice(0, 4) || '';
   const heroScore = Number(activeHero?.score || 0);
   const heroCastChips = React.useMemo(() => {
@@ -338,7 +342,7 @@ export const HomePage: React.FC = () => {
       : (home?.rows ?? []);
 
   const sections: Record<string, React.ReactNode> = {
-    hero: rawHeroes.length > 0 ? (
+    hero: rawHeroes.length > 0 || heroPoolActive ? (
       <section ref={stage} data-testid="home-stage" className="relative rounded-2xl md:rounded-3xl glass-card edge-light-subtle border border-[var(--stroke)] !overflow-visible">
         {/* 暗夜影院低饱和氛围层（仅作用于舞台底布，绝不覆盖右侧 16:9 清晰画幅） */}
         <div className="pointer-events-none absolute inset-0 rounded-[inherit] overflow-hidden">
@@ -604,7 +608,7 @@ export const HomePage: React.FC = () => {
                     type="button"
                     onClick={() => navigate(`/item/${activeHero.id}`)}
                     aria-label={`打开 ${activeHero.title || activeHero.number || '影片'} 详情`}
-                    className="group/poster relative shrink-0 w-[30%] sm:w-[150px] lg:w-[42%] lg:max-w-[260px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    className="hidden md:block group/poster relative shrink-0 w-[150px] lg:w-[42%] lg:max-w-[260px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   >
                     {heroPosterSrc ? (
                       <img
@@ -636,7 +640,7 @@ export const HomePage: React.FC = () => {
                   </button>
 
                   <div className="min-w-0 flex-1 space-y-2 xl:space-y-3 self-center">
-                    {/* 眉标行：番号 + 服务端标志 + 个性化眼缘 */}
+                    {/* 眉标行：番号 + 服务端标志（保持克制，推荐理由独立放标题下） */}
                     <div className="flex flex-wrap items-center gap-1.5">
                       {activeHero.number ? (
                         <span className="px-2.5 py-0.5 rounded-full text-xs xl:text-sm font-extrabold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums">
@@ -648,57 +652,43 @@ export const HomePage: React.FC = () => {
                         hasChapters={Boolean(activeHero.has_chapters)}
                         isOffline={activeHero.is_online === false}
                         size="sm"
+                        max={3}
                       />
-                      {heroReason ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--gold)] border border-[var(--stroke-hi)] bg-white/[0.06] max-w-full"
-                          style={{
-                            backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
-                            borderColor: 'color-mix(in srgb, var(--gold) 30%, transparent)',
-                          }}
-                        >
-                          <Sparkles className="w-3 h-3 shrink-0" />
-                          <span className="truncate">{heroReason}</span>
-                        </span>
-                      ) : null}
                     </div>
 
                     {/* 电影标题 */}
-                    <h1 className="text-base min-[375px]:text-lg sm:text-2xl lg:text-[21px] xl:text-[26px] 2xl:text-3xl font-extrabold tracking-tight text-[var(--text-primary)] leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words">
+                    <h1
+                      onClick={() => navigate(`/item/${activeHero.id}`)}
+                      className="text-base min-[375px]:text-lg sm:text-2xl lg:text-[21px] xl:text-[26px] 2xl:text-3xl font-extrabold tracking-tight text-[var(--text-primary)] hover:text-[var(--ink)] transition-colors cursor-pointer leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words"
+                    >
                       {formatDisplayTitle(activeHero, ['title'], true)}
                     </h1>
 
-                    {/* 元数据信息带：评分 + 年份 + 片长 + 片商 */}
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] xl:text-sm text-[var(--text-dim)]">
+                    {/* 推荐理由：去胶囊化，改为轻金色引语行 */}
+                    {heroReason ? (
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--gold)]/95 leading-snug">
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span className="line-clamp-1">{heroReason}</span>
+                      </div>
+                    ) : null}
+
+                    {/* 元数据信息带：纯排版轻量呈现，避免多余描边与折行孤立圆点 */}
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] xl:text-sm text-[var(--text-dim)]">
                       {heroScore > 0 ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--gold)] font-bold tabular-nums border border-[var(--stroke-hi)] bg-white/[0.06]"
-                          style={{
-                            backgroundColor: 'color-mix(in srgb, var(--gold) 16%, transparent)',
-                            borderColor: 'color-mix(in srgb, var(--gold) 32%, transparent)',
-                          }}
-                        >
-                          <Star className="w-3 h-3 fill-current" /> {heroScore.toFixed(1)}
+                        <span className="inline-flex items-center gap-1 text-[var(--gold)] font-bold tabular-nums">
+                          <Star className="w-3.5 h-3.5 fill-current" /> {heroScore.toFixed(1)}
                         </span>
                       ) : null}
                       {heroYear ? (
                         <span className="tabular-nums font-medium text-[var(--text-primary)]">{heroYear}</span>
                       ) : null}
                       {heroRuntimeMin > 0 ? (
-                        <>
-                          {heroYear || heroScore > 0 ? <span className="text-[var(--text-faint)]">·</span> : null}
-                          <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
-                        </>
+                        <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
                       ) : null}
                       {activeHero.studio ? (
-                        <>
-                          {heroYear || heroRuntimeMin > 0 || heroScore > 0 ? (
-                            <span className="text-[var(--text-faint)]">·</span>
-                          ) : null}
-                          <span className="px-2 py-0.5 rounded-md bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] max-w-full truncate">
-                            {activeHero.studio}
-                          </span>
-                        </>
+                        <span className="text-[var(--text-primary)]/90 max-w-full truncate">
+                          {activeHero.studio}
+                        </span>
                       ) : null}
                     </div>
                     {/* 演员跟随片名留在资料列，预览区域始终独立。 */}
@@ -817,6 +807,26 @@ export const HomePage: React.FC = () => {
                   </div>
                 ) : null}
               </div>
+            </div>
+          </div>
+        ) : rawHeroes.length === 0 && heroPoolActive ? (
+          <div className="relative z-10 px-4 sm:px-6 lg:px-8 pt-4 pb-8 flex flex-col items-start justify-center gap-3 max-w-xl">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-xs font-semibold">
+              <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围无命中
+            </div>
+            <h2 className="text-lg md:text-2xl font-bold text-[var(--text-primary)]">
+              当前挑片范围下没有找到影片
+            </h2>
+            <p className="text-xs md:text-sm text-[var(--text-dim)] leading-relaxed">
+              可以放宽年份或标签条件，或一键恢复默认挑片范围。
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <PrimaryCta size="sm" onClick={() => setHeroPool({})}>
+                <RotateCcw className="w-3.5 h-3.5" /> 重置挑片范围
+              </PrimaryCta>
+              <GlassCapsule size="sm" onClick={() => setPoolOpen(true)}>
+                调整条件
+              </GlassCapsule>
             </div>
           </div>
         ) : (
@@ -1067,7 +1077,7 @@ export const HomePage: React.FC = () => {
                                 type="button"
                                 title="自定义封面 / 生成动图"
                                 onClick={() => setLibCoverMenuId(menuOpen ? null : lib.id)}
-                                className="p-1.5 rounded-full bg-black/55 hover:bg-black/80 text-white/85 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                                className="p-1.5 rounded-full bg-black/55 hover:bg-black/80 text-white/85 opacity-0 max-md:opacity-100 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                               >
                                 <ImageIcon className="w-3.5 h-3.5" />
                               </button>

@@ -217,3 +217,42 @@ def test_failed_legend_does_not_erase_an_existing_voice_or_leak_model_errors(rea
     assert not result["ok"] and "model-specific" not in str(result)
     assert c.get(read, headers=admin).json()["pages"] == before["pages"]
     assert len(called) == 1
+
+
+# Both tellings preserve the same action, setting and quoted first person.
+# Masking pronouns first used to reject both directions (>88% shared shingles).
+HARBOR = (
+    "我把那只没有写地址的信封按在车窗上，等他过来取。他的手抬到一半，车站的钟响了。"
+    "站台尽头有人在清点还没有卖掉的报纸，一张一张地翻，风把最上面的一张吹到了轨道边。"
+    "「我还能再等一班。」他在玻璃上敲了两下。我点点头，把手收回来，将信封折进车票里。"
+    "门口的人拖着箱子挤了进来，列车员侧过身体给他让路。信封硌着手心，那点痛使我安心。"
+)
+THIRD = HARBOR.replace("我把", "她把").replace("我点点头", "她点点头").replace(
+    "信封硌着手心，那点痛使我安心。", "她松开手，掌心已经印出了信封的棱。"
+)
+
+
+@pytest.mark.parametrize("old,source,target,new", [
+    (HARBOR, "female", "third", THIRD),
+    (THIRD, "third", "female", HARBOR),
+    (THIRD.replace("她", "他"), "third", "male", HARBOR.replace("他", "她")),
+])
+def test_shared_events_and_dialogue_are_not_a_failed_viewpoint(old, source, target, new):
+    pages = [page(5, old, source)]
+    answer = dict(position=1, pov=target, narration=new)
+    assert voice.checked(answer, str.strip, pages, pages, 1, target) == new
+
+
+@pytest.mark.parametrize("same", [
+    HARBOR, HARBOR.replace("。", "！ "), HARBOR.replace("我还能再等一班", "我还等得起"),
+])
+def test_changing_only_the_label_or_quoted_speech_is_not_a_new_narrator(same):
+    pages = [page(5, HARBOR, "female")]
+    with pytest.raises(novel.IncompleteDraft, match="旁白|叙述"):
+        voice.checked(dict(position=1, pov="male", narration=same), str.strip, pages, pages, 1, "male")
+
+
+def test_i_in_dialogue_is_not_a_first_person_narrator():
+    p = [page(5, THIRD, "third")]
+    with pytest.raises(novel.IncompleteDraft, match="人称"):
+        voice.checked(dict(position=1, pov="male", narration=THIRD), str.strip, p, p, 1, "male")

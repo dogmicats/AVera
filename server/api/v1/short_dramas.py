@@ -43,6 +43,7 @@ class InspectInput(CatalogKey):
 
 
 class BoardInput(BaseModel):
+    covers_only: bool = False
     source: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
 
 
@@ -126,7 +127,7 @@ def build_short_drama_router():
 
     @router.post("/catalog/retry")
     def retry(body: BoardInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
-        return public_action(ctx, user, ctx.drama_tracker.retry, source=body.source)
+        return public_action(ctx, user, ctx.drama_tracker.retry, source=body.source, covers_only=body.covers_only)
 
     @router.post("/catalog/repair")
     def repair(body: CatalogKey, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

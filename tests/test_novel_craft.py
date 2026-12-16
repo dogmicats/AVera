@@ -179,3 +179,34 @@ def test_numbered_source_dates_outrank_an_inventive_outline():
     assert novel.clock_marks("第十二天") == [("day", 12)]
     marks, _ = novel.chronology([{"detail":"过去六天，剩下四天"}])
     assert "过去六天" in marks and "剩下四天" in marks
+
+
+@pytest.mark.parametrize("style", list(novel.LONG_STYLES))
+def test_voice_and_register_travel_to_the_writer_and_repairs(style):
+    # A plot beat and an intimate beat in the SAME call. A soft final tone
+    # does not erase what was in the source. A climax label cannot add a scene.
+    fixed = novel.LONG_STYLES[style]
+    pages = [dict(title="相逢", kind="plot", tone="climax", pov=fixed or "male"),
+             dict(title="告别", kind="nsfw", tone="afterglow", pov=fixed or "female")]
+    def request(lo=0, hi=2, repair=""):
+        return novel.prose_request(
+            "来信", style, lo, hi, pages=pages,
+            ch_rows=[{"detail": "站台上见面。"}, {"detail": "列车关上门。"}],
+            chapter_lines=[[], []], write_briefs=["原事件一", "原事件二"],
+            paces=["scene", "linger"], bible_block="两位成年人物", timeline="",
+            continuation="接上手中那封信", repair=repair,
+        )
+
+    for system, user in (request(), request(1, 2, "上一稿对话太杂。")):
+        assert system.count(novel.REGISTER[style]) == 1
+        assert system.count(novel.INTIMACY) == 1
+        assert "只写它之前" not in system and "那一两句" not in system
+        assert "不能" in system and "同意" in system and "原片" in system
+        assert "接上手中那封信" in user and "列车关上门" in user
+        assert "4–6自然段" in system
+        last = user.split("▶ 第2章")[1]
+        assert novel.VOICES[pages[1]["pov"]] in last and "亲密" in last
+        assert "原事件二" in last
+    system, user = request(0, 1)
+    assert novel.INTIMACY not in system
+    assert "原事件二" not in user

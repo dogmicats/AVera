@@ -665,7 +665,13 @@ def build_m35_router() -> APIRouter:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         body = await request.json()
         try:
-            return {"ok": True, "data": ctx.media_exp.upload_item_cover(canonical_key, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=principal.user_id)}
+            picture = ctx.media_exp.upload_item_cover(
+                canonical_key, str(body.get("data") or ""), str(body.get("ext") or ""),
+                user_id=principal.user_id, selected_frame=body.get("selected_frame") is True,
+            )
+            return {"ok": True, "data": picture}
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail="已有自选封面，保留原来的图片。") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1134,10 +1140,11 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/media/tempcover/{canonical_key}.jpg")
     def v1_media_tempcover(canonical_key: str, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         p = ctx.media_exp.get_temp_cover_path(canonical_key, user_id=principal.user_id)
         if not p:
             raise HTTPException(status_code=404, detail="Temp cover not ready")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
     @router.get("/media/studio-logo/{fid}")
     def v1_media_studio_logo(fid: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:

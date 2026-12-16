@@ -150,8 +150,12 @@ export function fetchCreatorsV1(params: {
   return transport.request<Page<CreatorV1>>(`/api/v1/creators?${query}`);
 }
 
-export function fetchCreatorDetailV1(creatorId: number, ownedOnly = false) {
-  return transport.request<{ creator: CreatorV1; works: MediaItem[] }>(`/api/v1/creators/${creatorId}${ownedOnly ? "?owned_only=true" : ""}`);
+export function fetchCreatorDetailV1(creatorId: number, ownedOnly = false, offset = 0) {
+  const params = new URLSearchParams({ offset: String(offset), limit: '120' });
+  if (ownedOnly) params.set('owned_only', 'true');
+  return transport.request<{
+    creator: CreatorV1; works: MediaItem[]; total?: number; has_more?: boolean;
+  }>(`/api/v1/creators/${creatorId}?${params}`);
 }
 
 export function fetchCreatorSuggestionsV1(limit = 16) {
@@ -1621,6 +1625,7 @@ export async function sniffLinksForItem(canonicalKey: string, active = false, so
 
 // --- 9. Plugins Marketplace (Schema-driven Form Rendering) & Native MCP & Sessions ---
 export interface PluginDescriptor {
+  removal_revision?: string;
   id: string;
   purposes?: string[];
   auto_purposes?: string[];
@@ -1658,7 +1663,15 @@ export interface PluginDescriptor {
 
 export type PluginAction = { plugin_id: string; id: string; label: string; delivery?: boolean; requires_admin?: boolean; placement?: string; mount?: string };
 
-export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; purpose_options?: Array<{ id: string; label: string }>; summary?: Record<string, unknown> & { actions?: PluginAction[] } }> {
+export type RemovedPlugin = { id: string; name: string; version: string; source_type: string; revision: string };
+
+export function changePluginInstallation(id: string, revision: string, restore: boolean) {
+  return transport.request<{ ok: boolean }>(`/api/v1/plugins/${encodeURIComponent(id)}/installation`, {
+    method: 'POST', body: JSON.stringify({ revision, restore, confirm: true }),
+  });
+}
+
+export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; removed?: RemovedPlugin[]; purpose_options?: Array<{ id: string; label: string }>; summary?: Record<string, unknown> & { actions?: PluginAction[] } }> {
   return transport.request('/api/v1/plugins');
 }
 
@@ -1687,12 +1700,13 @@ export async function runPluginAction(
   pluginId: string,
   actionId: string,
   payload: Record<string, unknown> = {},
+  expected?: { expected_version: string; expected_user_id: number },
 ): Promise<Record<string, unknown>> {
   return transport.request(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/actions/${encodeURIComponent(actionId)}`,
     {
       method: 'POST',
-      body: JSON.stringify({ payload }),
+      body: JSON.stringify({ payload, ...expected }),
     },
   );
 }
@@ -2363,10 +2377,10 @@ export async function fetchSeriesByTags(tags: string[]): Promise<Array<Record<st
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function uploadCustomCover(canonicalKey: string, dataUrl: string): Promise<Record<string, unknown>> {
+export async function uploadCustomCover(canonicalKey: string, dataUrl: string, selectedFrame = false): Promise<Record<string, unknown>> {
   return transport.request(`/api/v1/cover/${encodeURIComponent(canonicalKey)}`, {
     method: 'POST',
-    body: JSON.stringify({ data: dataUrl }),
+    body: JSON.stringify({ data: dataUrl, ...(selectedFrame ? { selected_frame: true } : {}) }),
   });
 }
 

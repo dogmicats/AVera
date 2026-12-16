@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,7 @@ from server.auth import AuthPrincipal
 from server.context import AppContext
 from server.rbac import assert_can_use_ai, assert_item_allowed
 from server.scraper.cropper import smart_crop_poster
+from server.scraper.r18_offline import Busy as OfflineBusy
 from server.scraper.rule_packs import RulePackValidationError
 
 
@@ -24,6 +25,10 @@ def _refresh_catalog(ctx: AppContext, keys: list[str]) -> None:
         except Exception:
             pass  # Group refresh must not mask a successful scrape.
     ctx._home_snapshot_cache.clear()
+
+
+class OfflineChange(BaseModel):
+    action: Literal["download", "cancel", "auto_on", "auto_off", "remove"]
 
 
 class ScrapeRequest(BaseModel):
@@ -268,6 +273,32 @@ def build_m2_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.scraper.recompute_from_cache(canonical_key, persist=persist)
+
+    def offline_status(ctx, admin, action=None, **options):
+        if admin.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录管理员账号后管理离线资料。")
+        try:
+            local = ctx.scraper.r18
+            state = local.start(action, **options) if action else local.state()
+            return {**state, "enabled": bool(ctx.rule_packs.active.get("sources", {}).get("r18dev", {}).get("enabled"))}
+        except OfflineBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, "资料目录不可写，请检查空间和权限后重试。") from exc
+
+    @router.get("/scraper/r18-offline")
+    def r18_status(admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return offline_status(ctx, admin)
+
+    @router.post("/scraper/r18-offline")
+    def r18_change(payload: OfflineChange, admin: AuthPrincipal = Depends(require_admin),
+                   ctx: AppContext = Depends(get_ctx)):
+        return offline_status(ctx, admin, payload.action)
+
+    @router.post("/scraper/r18-offline/file")
+    def r18_upload(file: UploadFile = File(...), admin: AuthPrincipal = Depends(require_admin),
+                   ctx: AppContext = Depends(get_ctx)):
+        return offline_status(ctx, admin, "download", upload=file.file, filename=file.filename or "")
 
     @router.get("/scraper/sources/health")
     def scraper_sources_health(

@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookmarkPlus, RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
+import { BookmarkPlus, RotateCcw, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
-import { fetchActors, fetchBrowse, fetchClientConfig, type BrowseQueryParams } from '@/api/client';
+import { fetchActorDetail, fetchActors, fetchBrowse, fetchClientConfig, type BrowseQueryParams } from '@/api/client';
 import { createSmartGroupV1, fetchTopFacetSuggestionsPage } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import {
@@ -25,7 +26,7 @@ const SOURCES = { studio: '厂牌', series: '系列', director: '导演', direct
 const INPUT = 'min-w-0 w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-raised)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-dim)] focus:border-[var(--ink)] focus:outline-none';
 const ROW = 'flex flex-wrap items-center gap-1.5';
 const SWITCH = 'relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-[var(--stroke-hi)] transition-colors checked:bg-[var(--ink)] disabled:cursor-default disabled:opacity-50 after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-[var(--text-primary)] after:transition-transform checked:after:translate-x-4 checked:after:bg-[var(--on-accent)]';
-const STRIP = 'no-scrollbar flex items-center gap-2 overflow-x-auto py-1 whitespace-nowrap [&>button]:shrink-0';
+const STRIP = 'flex flex-wrap items-center gap-2 py-1 [&>button]:shrink-0';
 const GRID = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4';
 
 const initialFilters = {
@@ -36,10 +37,11 @@ const initialFilters = {
   studio: '', series: '', director: '', directorExclude: '', libraryIds: [] as number[],
 };
 type Filters = typeof initialFilters;
+const RECENT_TWO_YEARS = String(new Date().getFullYear() - 1);
 const RECIPES: { name: string; filters: Partial<Filters> }[] = [
   { name: '高分未看中字', filters: { state: 'unwatched', marks: ['中字'], minRating: 4 } },
   { name: '单女精品', filters: { femaleN: [1], marks: ['中字'] } },
-  { name: '近两年新作', filters: { yearFrom: '2025', yearTo: '' } },
+  { name: '近两年新作', filters: { yearFrom: RECENT_TWO_YEARS, yearTo: '' } },
   { name: '破解', filters: { marks: ['破解'] } },
   { name: '女演员 2–3 人', filters: { femaleN: [2, 3] } },
 ];
@@ -140,7 +142,9 @@ function Pill({ active, onClick, children }: { active: boolean; onClick: () => v
 }
 
 export const AdvancedFilterPage: React.FC = () => {
-  const { setSearchOpen, pushToast } = useApp();
+  const { authUser, pushToast } = useApp();
+  const isAdmin = authUser?.role === 'admin';
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const [f, setFilters] = useState(initialFilters);
   const [more, setMore] = useState(false);
@@ -154,6 +158,28 @@ export const AdvancedFilterPage: React.FC = () => {
   const [isPrivate, setPrivate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+
+  // 支持从演员详情页跳入 /advanced-filter?actor_id=xxx 自动带入该演员
+  const initActorId = Number(searchParams.get('actor_id') || 0);
+  useEffect(() => {
+    if (!Number.isInteger(initActorId) || initActorId <= 0) return;
+    let alive = true;
+    void fetchActorDetail(initActorId)
+      .then((detail) => {
+        if (!alive || !detail) return;
+        const item: ActorItem = {
+          id: detail.id,
+          name: detail.name,
+          avatar: detail.avatar,
+          count: detail.count,
+        };
+        setFilters((prev) =>
+          prev.actors.some((a) => a.id === item.id) ? prev : { ...prev, actors: [item, ...prev.actors] },
+        );
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [initActorId]);
 
   function update(patch: Partial<Filters>) {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -169,7 +195,11 @@ export const AdvancedFilterPage: React.FC = () => {
   const actorTerm = useDebounced(actorQuery.trim());
   const tagTerm = useDebounced(tagQuery.trim());
   const exclude = f.directorExclude.trim();
-  const excludeTerm = useDebounced(exclude);
+  const debouncedQ = useDebounced(f.q);
+  const debouncedExclude = useDebounced(exclude);
+  const debouncedStudio = useDebounced(f.studio);
+  const debouncedSeries = useDebounced(f.series);
+  const debouncedDirector = useDebounced(f.director);
   const config = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
   const cfg = config.data;
   const tags = useInfiniteQuery({
@@ -192,8 +222,17 @@ export const AdvancedFilterPage: React.FC = () => {
   const suggestions = actors.data?.items.filter((a) => !f.actors.some((picked) => picked.id === a.id)) ?? [];
 
   const params = useMemo(
-    () => ({ ...browseParams(f), ...(exclude ? { excludeDirector: exclude } : {}) }),
-    [f, exclude],
+    () => ({
+      ...browseParams({
+        ...f,
+        q: debouncedQ,
+        studio: debouncedStudio,
+        series: debouncedSeries,
+        director: debouncedDirector,
+      }),
+      ...(debouncedExclude ? { excludeDirector: debouncedExclude } : {}),
+    }),
+    [f, debouncedQ, debouncedStudio, debouncedSeries, debouncedDirector, debouncedExclude],
   );
   const page = history.length + 1;
   const offset = history.at(-1)?.nextOffset ?? 0;
@@ -334,14 +373,11 @@ export const AdvancedFilterPage: React.FC = () => {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold tracking-tight">高级筛选</h1>
         <div className={ROW}>
-          {active && (
+          {active && isAdmin && (
             <PrimaryCta size="sm" onClick={openSave}>
               <BookmarkPlus className="size-3.5" /> 保存为分组
             </PrimaryCta>
           )}
-          <GlassCapsule size="sm" onClick={() => setSearchOpen(true)}>
-            <Search className="size-3.5 text-[var(--ink)]" /> 全库搜索
-          </GlassCapsule>
           {active && (
             <GlassCapsule size="sm" onClick={() => replaceFilters()}>
               <RotateCcw className="size-3.5" /> 清空
@@ -566,7 +602,7 @@ export const AdvancedFilterPage: React.FC = () => {
       </section>
 
       <dialog ref={dialog} aria-labelledby="save-group-title" onCancel={(e) => { if (saving) e.preventDefault(); }}
-        className="glass-card m-auto w-[min(24rem,92vw)] p-5 text-[var(--text-primary)] backdrop:bg-[var(--stroke)] backdrop:backdrop-blur-md">
+        className="glass-card m-auto w-[min(24rem,92vw)] p-5 text-[var(--text-primary)] backdrop:bg-black/75 backdrop:backdrop-blur-md">
         <form className="space-y-4 text-sm" onSubmit={saveGroup}>
           <div className="flex items-center justify-between">
             <h2 id="save-group-title" className="text-lg font-semibold">保存为分组</h2>

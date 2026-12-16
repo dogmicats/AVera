@@ -60,6 +60,7 @@ export interface ToastItem {
   id: number;
   text: string;
   tone?: 'info' | 'accent' | 'danger';
+  action?: { label: string; run: () => void };
 }
 
 interface AppContextValue {
@@ -84,6 +85,7 @@ interface AppContextValue {
   mpvInfo: NativeMpvInfo | null;
   connectServer: (cfg?: Partial<TransportConfig>) => Promise<boolean>;
   refreshAuthMe: () => Promise<AuthUser | null>;
+  refreshPluginActions: () => Promise<void>;
   loginWithPassword: (username: string, password: string) => Promise<boolean>;
   setupInitialAdmin: (username: string, password: string) => Promise<boolean>;
   completeQrLogin: (bearerToken?: string) => Promise<boolean>;
@@ -133,7 +135,8 @@ interface AppContextValue {
   setHoverContext: (item: MediaItem | null, list?: MediaItem[]) => void;
 
   toasts: ToastItem[];
-  pushToast: (text: string, tone?: ToastItem['tone']) => void;
+  pushToast: (text: string, tone?: ToastItem['tone'], action?: ToastItem['action']) => void;
+  captureSession: () => () => boolean;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -304,12 +307,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [hoveredList, setHoveredList] = useState<MediaItem[]>([]);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info') => {
+  const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info', action?: ToastItem['action']) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 2800);
+    const dismiss = () => setToasts((prev) => prev.filter((t) => t.id !== id));
+    let active = true;
+    const once = action && { label: action.label, run: () => {
+      if (!active) return;
+      active = false;
+      dismiss();
+      action.run();
+    } };
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone, action: once }]);
+    window.setTimeout(dismiss, action ? 15000 : 2800);
   }, []);
 
   const sessionSeqRef = useRef(0);
@@ -321,6 +330,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const isCurrentSession = useCallback((seq: number) => sessionSeqRef.current === seq, []);
+  const captureSession = useCallback(() => {
+    const seq = sessionSeqRef.current;
+    return () => isCurrentSession(seq);
+  }, [isCurrentSession]);
 
   const clearTransientOverlays = useCallback(() => {
     setQuickLookItem(null);
@@ -512,6 +525,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     [clearSessionCache, hydrateCloudPrefs, isCurrentSession, nextSessionSeq, qc],
   );
+
+  const pluginRead = useRef(0);
+  const refreshPluginActions = useCallback(async () => {
+    const active = captureSession();
+    const generation = ++pluginRead.current;
+    try {
+      const next = await transport.fetchCapabilities();
+      if (active() && generation === pluginRead.current) {
+        setCapabilities(prev => prev ? { ...prev, plugins: next.plugins } : prev);
+      }
+    } catch {
+      // Do not retain executable actions after a successful removal.
+      if (active() && generation === pluginRead.current) {
+        setCapabilities(prev => prev ? { ...prev, plugins: undefined } : prev);
+      }
+    }
+  }, [captureSession]);
 
   const refreshAuthMe = useCallback(async (): Promise<AuthUser | null> => {
     if (transport.isDemoMode()) return authUser;
@@ -782,6 +812,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mpvInfo,
       connectServer,
       refreshAuthMe,
+      refreshPluginActions,
       loginWithPassword,
       setupInitialAdmin,
       completeQrLogin,
@@ -821,6 +852,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setHoverContext,
       toasts,
       pushToast,
+      captureSession,
     }),
     [
       themeKey,
@@ -841,6 +873,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mpvInfo,
       connectServer,
       refreshAuthMe,
+      refreshPluginActions,
       loginWithPassword,
       setupInitialAdmin,
       completeQrLogin,
@@ -874,6 +907,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setHoverContext,
       toasts,
       pushToast,
+      captureSession,
     ],
   );
 

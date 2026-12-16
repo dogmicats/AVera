@@ -171,8 +171,9 @@ def _fragments(text: str, size: int) -> set[str]:
     return {plain[i:i + size] for i in range(len(plain) - size + 1)}
 
 
-def _voice_copy(text: str) -> str:
-    return re.sub(r"[她他我]", "某", novel.outside_quotes(text))
+def _narration_key(text: str) -> str:
+    """Only a demonstrable non-change is an error. Pronouns carry viewpoint."""
+    return re.sub(r"[\W_]", "", novel.outside_quotes(text))
 
 
 def checked(answer: object, clean: Callable[[str], str], original: list[dict],
@@ -195,10 +196,10 @@ def checked(answer: object, clean: Callable[[str], str], original: list[dict],
     if (not novel.consistent_voice(text, pov) or (pov != "third" and "我" not in plain)
             or (pov == "third" and re.search(r"(?:^|[。！？\n])\s*我(?!们)", plain))):
         raise novel.IncompleteDraft("这次没有稳住所选的人称，已保留原文。")
-    mine = _fragments(_voice_copy(text), 8)
-    old = _fragments(_voice_copy(raw), 8)
-    if text == raw or (mine and len(mine & old) >= len(mine) * .7):
-        raise novel.IncompleteDraft("这一版和原文过于相似，已保留原文。")
+    # Dialogue, blocking and continuity should often match exactly. The same
+    # events can be told in a new voice with only a few changed lines.
+    if _narration_key(text) == _narration_key(raw):
+        raise novel.IncompleteDraft("这一章的叙述没有改变，原文还在。")
     timeline = [novel.clock_marks(_text(pg)) for pg in original]
     _, last = novel.chronology([{"detail": _text(p)} for p in original])
     if (novel.premature(text, position, last or len(original) + 1) or novel.time_conflict(text, position, timeline)

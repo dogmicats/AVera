@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, Play } from 'lucide-react';
 import { transport } from '@/adapters/transport';
@@ -30,6 +30,8 @@ export interface DramaInventory {
 export interface DramaPosterProps {
   url?: string;
   title: string;
+  itemKey?: string;
+  sessionScope?: string;
   className?: string;
   size?: 'sm' | 'md';
 }
@@ -54,20 +56,31 @@ function cleanNotice(raw: unknown): string {
     .trim();
 }
 
-function resolvePosterUrl(raw?: string): string {
-  if (typeof raw !== 'string') return '';
+function parsePosterSource(raw?: string): { src: string; identity: string } {
+  if (typeof raw !== 'string') return { src: '', identity: '' };
   const trimmed = raw.trim();
-  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//')) return '';
-  if (/[\u0000-\u001f\u007f\s<>'"\\]/.test(trimmed)) return '';
-  const pathname = trimmed.split(/[?#]/, 1)[0];
-  if (!/^\/api\/v1\/media\/(?:asset|thumb\/[1-9]\d*)$/.test(pathname)) return '';
-  const query = new URLSearchParams(trimmed.split('?', 2)[1]);
-  if (!query.get('sig') || !query.get('exp')) return '';
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//')) return { src: '', identity: '' };
+  if (/[\u0000-\u001f\u007f\s<>'"\\]/.test(trimmed)) return { src: '', identity: '' };
+  const [beforeHash] = trimmed.split('#', 1);
+  const [pathname, search = ''] = beforeHash.split('?', 2);
+  if (!/^\/api\/v1\/media\/(?:asset|thumb\/[1-9]\d*)$/.test(pathname)) return { src: '', identity: '' };
+  const query = new URLSearchParams(search);
+  if (!query.get('sig') || !query.get('exp')) return { src: '', identity: '' };
   try {
     const resolved = transport.resolveMediaUrl(trimmed);
-    return typeof resolved === 'string' ? resolved : '';
+    if (typeof resolved !== 'string' || !resolved) return { src: '', identity: '' };
+    query.delete('sig');
+    query.delete('exp');
+    const entries = Array.from(query.entries()).sort(([ak, av], [bk, bv]) =>
+      ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk),
+    );
+    const canonical = new URLSearchParams(entries).toString();
+    return {
+      src: resolved,
+      identity: canonical ? `${pathname}?${canonical}` : pathname,
+    };
   } catch {
-    return '';
+    return { src: '', identity: '' };
   }
 }
 
@@ -131,12 +144,6 @@ function hashTitle(text: string): number {
   return h >>> 0;
 }
 
-function extractLeadGlyph(text: string): string {
-  const cleaned = text.replace(/[\s《》「」『』【】()（）[\]·•\-—_:：,，.。!！?？'"“”‘’/\\|]+/g, '');
-  const first = Array.from(cleaned)[0];
-  return first ? first.toUpperCase() : '';
-}
-
 function formatEpisodeLabel(ep: DramaInventoryEpisode): string {
   const seasonMatch = ep.label.match(/^第\s*(\d+)\s*季\s*第\s*(\d+)\s*集$/);
   if (seasonMatch) {
@@ -150,30 +157,145 @@ function formatEpisodeLabel(ep: DramaInventoryEpisode): string {
 }
 
 const POSTER_SURFACES = [
-  'radial-gradient(120% 80% at 16% 12%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 64%), linear-gradient(180deg, color-mix(in srgb, var(--soft) 85%, color-mix(in srgb, var(--text-primary) 3%, transparent)) 0%, color-mix(in srgb, var(--bg-root) 52%, transparent) 100%)',
-  'radial-gradient(110% 75% at 88% 88%, color-mix(in srgb, var(--gold) 22%, transparent), transparent 64%), linear-gradient(165deg, color-mix(in srgb, var(--text-primary) 6%, transparent) 0%, color-mix(in srgb, var(--soft) 55%, color-mix(in srgb, var(--bg-root) 28%, transparent)) 52%, color-mix(in srgb, var(--bg-root) 56%, transparent) 100%)',
-  'radial-gradient(100% 70% at 84% 18%, color-mix(in srgb, var(--ink) 18%, transparent), transparent 62%), linear-gradient(180deg, color-mix(in srgb, var(--text-primary) 5%, transparent) 0%, color-mix(in srgb, var(--bg-root) 48%, transparent) 100%)',
-  'radial-gradient(95% 75% at 50% 18%, color-mix(in srgb, var(--ink) 20%, transparent), transparent 68%), radial-gradient(90% 65% at 12% 92%, color-mix(in srgb, var(--gold) 14%, transparent), transparent 60%), linear-gradient(180deg, color-mix(in srgb, var(--text-primary) 4%, transparent) 0%, color-mix(in srgb, var(--bg-root) 54%, transparent) 100%)',
+  'radial-gradient(120% 85% at 14% 12%, color-mix(in srgb, var(--accent) 28%, transparent), transparent 64%), linear-gradient(175deg, color-mix(in srgb, var(--soft) 92%, color-mix(in srgb, var(--text-primary) 10%, transparent)) 0%, color-mix(in srgb, var(--bg-root) 36%, var(--soft)) 100%)',
+  'radial-gradient(115% 80% at 86% 88%, color-mix(in srgb, var(--gold) 24%, transparent), transparent 65%), linear-gradient(160deg, color-mix(in srgb, var(--text-primary) 11%, var(--soft)) 0%, color-mix(in srgb, var(--soft) 72%, var(--bg-root)) 56%, color-mix(in srgb, var(--bg-root) 42%, var(--soft)) 100%)',
+  'radial-gradient(105% 75% at 84% 16%, color-mix(in srgb, var(--ink) 24%, transparent), transparent 64%), linear-gradient(185deg, color-mix(in srgb, var(--text-primary) 10%, var(--soft)) 0%, color-mix(in srgb, var(--bg-root) 38%, var(--soft)) 100%)',
+  'radial-gradient(100% 78% at 50% 16%, color-mix(in srgb, var(--ink) 22%, transparent), transparent 68%), radial-gradient(92% 68% at 14% 92%, color-mix(in srgb, var(--gold) 18%, transparent), transparent 62%), linear-gradient(180deg, color-mix(in srgb, var(--text-primary) 9%, var(--soft)) 0%, color-mix(in srgb, var(--bg-root) 40%, var(--soft)) 100%)',
+  'radial-gradient(105% 75% at 18% 20%, color-mix(in srgb, var(--gold) 20%, transparent), transparent 62%), radial-gradient(105% 75% at 88% 84%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 64%), linear-gradient(155deg, color-mix(in srgb, var(--soft) 88%, color-mix(in srgb, var(--text-primary) 10%, transparent)) 0%, color-mix(in srgb, var(--bg-root) 38%, var(--soft)) 100%)',
+  'radial-gradient(110% 72% at 50% 88%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 66%), linear-gradient(180deg, color-mix(in srgb, var(--text-primary) 12%, var(--soft)) 0%, color-mix(in srgb, var(--soft) 68%, var(--bg-root)) 58%, color-mix(in srgb, var(--bg-root) 44%, var(--soft)) 100%)',
 ] as const;
 
-export function DramaPoster({ url, title, className = 'w-16 sm:w-[72px]', size = 'sm' }: DramaPosterProps) {
+interface DisplayedPoster {
+  ownerKey: string;
+  identity: string;
+  src: string;
+}
+
+interface FailedPoster {
+  ownerKey: string;
+  src: string;
+}
+
+export function DramaPoster({
+  url,
+  title,
+  itemKey = '',
+  sessionScope = '',
+  className = 'w-16 sm:w-[72px]',
+  size = 'sm',
+}: DramaPosterProps) {
   const displayTitle = cleanText(title) || '未命名剧目';
-  const src = useMemo(() => resolvePosterUrl(url), [url]);
-  const [failedSrc, setFailedSrc] = useState('');
-  const [loadedSrc, setLoadedSrc] = useState('');
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const showImage = Boolean(src) && failedSrc !== src;
-  const imageLoaded = showImage && loadedSrc === src;
+  const ownerKey = `${sessionScope}\u0000${itemKey ? itemKey : `title:${displayTitle}`}`;
+  const { src, identity } = useMemo(() => parsePosterSource(url), [url]);
+  const [displayed, setDisplayed] = useState<DisplayedPoster | null>(null);
+  const [failed, setFailed] = useState<FailedPoster | null>(null);
+  const targetImgRef = useRef<HTMLImageElement | null>(null);
+  const activeTargetRef = useRef({ ownerKey, identity, src });
+  activeTargetRef.current = { ownerKey, identity, src };
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    const el = imgRef.current;
-    if (showImage && el && el.complete && el.naturalWidth > 0) {
-      setLoadedSrc(src);
-    }
-  }, [showImage, src]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  const variant = useMemo(() => hashTitle(displayTitle) % POSTER_SURFACES.length, [displayTitle]);
-  const leadGlyph = useMemo(() => extractLeadGlyph(displayTitle), [displayTitle]);
+  useEffect(() => {
+    setDisplayed((prev) => (prev && prev.ownerKey === ownerKey ? prev : null));
+    setFailed((prev) => (prev && prev.ownerKey === ownerKey ? prev : null));
+  }, [ownerKey]);
+
+  const commitTargetLoaded = useCallback((k: string, id: string, s: string) => {
+    if (
+      !mountedRef.current ||
+      activeTargetRef.current.ownerKey !== k ||
+      activeTargetRef.current.identity !== id ||
+      activeTargetRef.current.src !== s
+    ) {
+      return;
+    }
+    setDisplayed((prev) =>
+      prev && prev.ownerKey === k && prev.identity === id && prev.src === s
+        ? prev
+        : { ownerKey: k, identity: id, src: s },
+    );
+    setFailed((prev) => (prev && prev.ownerKey === k && prev.src === s ? null : prev));
+  }, []);
+
+  const handleTargetError = useCallback((k: string, id: string, s: string) => {
+    if (
+      !mountedRef.current ||
+      activeTargetRef.current.ownerKey !== k ||
+      activeTargetRef.current.identity !== id ||
+      activeTargetRef.current.src !== s
+    ) {
+      return;
+    }
+    setFailed({ ownerKey: k, src: s });
+    setDisplayed((prev) => (prev && prev.ownerKey === k && prev.identity === id ? null : prev));
+  }, []);
+
+  const handleDisplayedError = useCallback((k: string, s: string) => {
+    if (!mountedRef.current || activeTargetRef.current.ownerKey !== k) return;
+    setFailed({ ownerKey: k, src: s });
+    setDisplayed((prev) => (prev && prev.ownerKey === k && prev.src === s ? null : prev));
+  }, []);
+
+  const handleTargetLoad = useCallback(
+    (el: HTMLImageElement, k: string, id: string, s: string) => {
+      if (
+        !mountedRef.current ||
+        activeTargetRef.current.ownerKey !== k ||
+        activeTargetRef.current.identity !== id ||
+        activeTargetRef.current.src !== s
+      ) {
+        return;
+      }
+      if (typeof el.decode === 'function') {
+        void el.decode().then(
+          () => commitTargetLoaded(k, id, s),
+          () => handleTargetError(k, id, s),
+        );
+        return;
+      }
+      commitTargetLoaded(k, id, s);
+    },
+    [commitTargetLoaded, handleTargetError],
+  );
+
+  const validDisplayed =
+    displayed &&
+    displayed.ownerKey === ownerKey &&
+    Boolean(identity) &&
+    displayed.identity === identity &&
+    !(failed && failed.ownerKey === ownerKey && failed.src === displayed.src)
+      ? displayed
+      : null;
+
+  const targetFailed = Boolean(failed && failed.ownerKey === ownerKey && failed.src === src);
+  const shouldLoadTarget = Boolean(src) && !targetFailed;
+  const isTargetDisplayed = Boolean(validDisplayed && validDisplayed.src === src);
+  const isRefreshingSame = Boolean(validDisplayed && shouldLoadTarget && !isTargetDisplayed);
+  const showFallback = !validDisplayed;
+  const imageLayers: { key: string; src: string; visible: boolean }[] = [];
+  if (validDisplayed) {
+    imageLayers.push({ key: validDisplayed.src, src: validDisplayed.src, visible: true });
+  }
+  if (shouldLoadTarget && !isTargetDisplayed) {
+    imageLayers.push({ key: src, src, visible: false });
+  }
+
+  useEffect(() => {
+    const el = targetImgRef.current;
+    if (shouldLoadTarget && !isTargetDisplayed && el && el.complete && el.naturalWidth > 0) {
+      handleTargetLoad(el, ownerKey, identity, src);
+    }
+  }, [shouldLoadTarget, isTargetDisplayed, ownerKey, identity, src, handleTargetLoad]);
+
+  const seed = useMemo(() => hashTitle(itemKey ? `${itemKey}:${displayTitle}` : displayTitle), [itemKey, displayTitle]);
+  const surfaceVariant = seed % POSTER_SURFACES.length;
+  const layoutVariant = Math.floor(seed / POSTER_SURFACES.length) % 4;
   const titleChars = useMemo(() => Array.from(displayTitle).length, [displayTitle]);
 
   const hasCustomAspect = /\baspect-/.test(className);
@@ -182,22 +304,13 @@ export function DramaPoster({ url, title, className = 'w-16 sm:w-[72px]', size =
 
   const titleClass = isMd
     ? titleChars <= 6
-      ? 'text-[11px] sm:text-lg leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
+      ? 'text-[11px] sm:text-lg tracking-wide leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
       : titleChars <= 14
-        ? 'text-[11px] sm:text-[15px] leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
-        : 'text-[11px] sm:text-[13.5px] leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
+        ? 'text-[11px] sm:text-[15px] tracking-tight leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
+        : 'text-[11px] sm:text-[13px] tracking-tight leading-tight sm:leading-snug line-clamp-3 sm:line-clamp-4'
     : titleChars <= 6
       ? 'text-xs leading-tight line-clamp-3'
       : 'text-[11px] leading-tight line-clamp-3';
-
-  const glyphPosClass =
-    variant === 0
-      ? 'top-1.5 right-2 sm:top-2 sm:right-2.5'
-      : variant === 1
-        ? 'top-1.5 left-2 sm:top-2.5 sm:left-3'
-        : variant === 2
-          ? 'bottom-1 right-2 sm:bottom-2 sm:right-2.5'
-          : 'top-2 right-2.5 sm:top-3 sm:right-3';
 
   return (
     <div
@@ -205,86 +318,102 @@ export function DramaPoster({ url, title, className = 'w-16 sm:w-[72px]', size =
         hasCustomRadius ? '' : 'rounded-xl'
       } ${hasCustomAspect ? '' : 'aspect-[3/4]'} ${className}`}
     >
-      {!imageLoaded && (
+      {showFallback && (
         <div
           aria-hidden="true"
-          style={{ backgroundImage: POSTER_SURFACES[variant] }}
+          style={{ backgroundImage: POSTER_SURFACES[surfaceVariant] }}
           className={`absolute inset-0 flex flex-col overflow-hidden ${
-            variant === 1
+            layoutVariant === 1
               ? isMd
-                ? 'justify-center items-center text-center p-2.5 sm:p-4 sm:pt-7'
+                ? 'justify-center items-center text-center p-2.5 sm:p-4 sm:pt-9'
                 : 'justify-center items-center text-center p-2'
-              : variant === 2
+              : layoutVariant === 2
                 ? isMd
-                  ? 'justify-end pl-3.5 pr-2 py-2 sm:pl-5 sm:pr-3.5 sm:pb-3.5 sm:pt-8'
+                  ? 'justify-end pl-3.5 pr-2 py-2 sm:pl-5 sm:pr-3.5 sm:pb-3.5 sm:pt-9'
                   : 'justify-end pl-3 pr-1.5 py-2'
                 : isMd
-                  ? 'justify-end p-2 sm:p-3.5 sm:pt-8'
+                  ? 'justify-end p-2 sm:p-3.5 sm:pt-9'
                   : 'justify-end p-2'
           }`}
         >
-          {variant === 1 && (
-            <span className="pointer-events-none absolute inset-1.5 sm:inset-2 rounded-lg border border-white/[0.08]" />
+          <span
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-3/5"
+            style={{
+              backgroundImage:
+                'linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--bg-root) 42%, transparent) 100%)',
+            }}
+          />
+          {layoutVariant === 0 && isMd && (
+            <span className="pointer-events-none hidden sm:block absolute inset-x-3.5 top-1/3 h-px bg-white/[0.08]" />
           )}
-          {variant === 2 && (
+          {layoutVariant === 1 && (
+            <span className="pointer-events-none absolute inset-1.5 sm:inset-2.5 rounded-lg border border-white/[0.10]" />
+          )}
+          {layoutVariant === 2 && (
             <span
               className="pointer-events-none absolute inset-y-0 left-0 w-1.5 sm:w-2.5 border-r border-[var(--stroke-hi)]"
-              style={{ backgroundColor: 'color-mix(in srgb, var(--soft) 90%, transparent)' }}
+              style={{ backgroundColor: 'color-mix(in srgb, var(--soft) 92%, transparent)' }}
             />
           )}
-          {leadGlyph && (
-            <span
-              className={`pointer-events-none absolute font-bold leading-none text-white opacity-[0.075] ${
-                isMd ? 'text-4xl sm:text-7xl' : 'text-4xl'
-              } ${glyphPosClass}`}
-            >
-              {leadGlyph}
-            </span>
-          )}
-          <div className={`relative z-[1] flex flex-col gap-1.5 min-w-0 w-full ${variant === 1 ? 'items-center' : ''}`}>
-            {variant === 0 && (
+          <div className={`relative z-[1] flex flex-col gap-1.5 min-w-0 w-full ${layoutVariant === 1 ? 'items-center' : ''}`}>
+            {layoutVariant === 0 && (
               <span
                 className="h-0.5 w-5 sm:w-7 rounded-full"
-                style={{ backgroundColor: 'color-mix(in srgb, var(--ink) 65%, transparent)' }}
+                style={{ backgroundColor: 'color-mix(in srgb, var(--ink) 70%, transparent)' }}
               />
             )}
-            {variant === 1 && (
+            {layoutVariant === 1 && (
               <span
-                className="h-px w-6 sm:w-9"
-                style={{ backgroundColor: 'color-mix(in srgb, var(--gold) 55%, transparent)' }}
+                className="h-px w-6 sm:w-10"
+                style={{ backgroundColor: 'color-mix(in srgb, var(--gold) 60%, transparent)' }}
               />
             )}
-            {variant === 3 && (
+            {layoutVariant === 3 && (
               <div className="flex items-center gap-1.5 w-full">
-                <span className="size-1 sm:size-1.5 rounded-full bg-[var(--ink)] opacity-75 shrink-0" />
-                <span className="h-px flex-1 bg-white/[0.14]" />
+                <span className="size-1 sm:size-1.5 rounded-full bg-[var(--ink)] opacity-80 shrink-0" />
+                <span className="h-px flex-1 bg-white/[0.15]" />
               </div>
             )}
-            <span className={`font-semibold tracking-tight text-white/95 [overflow-wrap:anywhere] ${titleClass}`}>
+            <span className={`font-semibold text-white/95 [overflow-wrap:anywhere] ${titleClass}`}>
               {displayTitle}
             </span>
-            {variant === 1 && (
+            {layoutVariant === 1 && (
               <span
-                className="h-px w-6 sm:w-9"
+                className="h-px w-6 sm:w-10"
                 style={{ backgroundColor: 'color-mix(in srgb, var(--gold) 45%, transparent)' }}
               />
+            )}
+            {layoutVariant === 2 && (
+              <span className="h-px w-7 sm:w-10 bg-white/[0.16]" />
             )}
           </div>
         </div>
       )}
-      {showImage && (
+      {imageLayers.map((layer) => (
         <img
-          ref={imgRef}
-          src={src}
-          alt={displayTitle}
-          loading="lazy"
+          key={layer.key}
+          ref={layer.src === src ? targetImgRef : undefined}
+          src={layer.src}
+          alt={layer.visible || !isRefreshingSame ? displayTitle : ''}
+          aria-hidden={!layer.visible && isRefreshingSame ? true : undefined}
+          loading={layer.visible ? 'lazy' : isRefreshingSame ? 'eager' : 'lazy'}
           decoding="async"
           referrerPolicy="no-referrer"
-          onLoad={() => setLoadedSrc(src)}
-          onError={() => setFailedSrc(src)}
-          className="absolute inset-0 h-full w-full object-cover block"
+          onLoad={
+            layer.visible
+              ? undefined
+              : (e) => handleTargetLoad(e.currentTarget, ownerKey, identity, layer.src)
+          }
+          onError={() =>
+            layer.visible
+              ? handleDisplayedError(ownerKey, layer.src)
+              : handleTargetError(ownerKey, identity, layer.src)
+          }
+          className={`absolute inset-0 h-full w-full object-cover block ${
+            layer.visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
         />
-      )}
+      ))}
     </div>
   );
 }

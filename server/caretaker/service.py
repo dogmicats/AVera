@@ -99,6 +99,50 @@ def _parse_iso(ts: str) -> dt.datetime | None:
         return None
 
 
+def _eligible_at(last: dt.datetime, mode: str, minutes: int) -> dt.datetime:
+    """First instant a scheduled run can start, in the same local zone as dispatch."""
+    due = last.astimezone(dt.timezone.utc) + dt.timedelta(minutes=max(15, minutes))
+    return _in_window(due, mode)
+
+
+def _in_window(due: dt.datetime, mode: str) -> dt.datetime:
+    local = due.astimezone()
+    if mode == "night_only" and local.hour >= 7:
+        # Convert that local midnight independently (DST may change overnight).
+        midnight = dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time())
+        return midnight.astimezone(dt.timezone.utc)
+    return due
+
+
+def _clear_early_alarm(conn, job, stamp: str) -> None:
+    """Repair only an obsolete age alarm. Never fabricate a successful check."""
+    if (job["state"] != "stalled" or job["consecutive_failures"] or job["last_error"]
+            or job["last_run_at"] != job["last_ok_at"]):
+        return
+    events = conn.execute(
+        "SELECT id, title, severity, diagnostics_json FROM caretaker_incidents WHERE job_id=? AND status='open'",
+        (job["job_id"],),
+    ).fetchall()
+    if len(events) != 1 or events[0]["severity"] != "stalled" or "已超时未报心跳" not in events[0]["title"]:
+        return
+    try:
+        diag = json.loads(events[0]["diagnostics_json"])
+    except (ValueError, TypeError):
+        return
+    if (not isinstance(diag, dict) or diag.get("job_id") != job["job_id"]
+            or diag.get("last_ok_at") != job["last_ok_at"] or diag.get("sla_minutes") != job["sla_minutes"]):
+        return
+    changed = conn.execute(
+        "UPDATE caretaker_jobs SET state='healthy', webhook_notified_at='', updated_at=? "
+        "WHERE job_id=? AND state='stalled' AND last_ok_at=? AND last_run_at=? "
+        "AND consecutive_failures=0 AND last_error='' AND updated_at=?",
+        (stamp, job["job_id"], job["last_ok_at"], job["last_run_at"], job["updated_at"]),
+    ).rowcount
+    if changed:
+        conn.execute("UPDATE caretaker_incidents SET status='resolved', updated_at=? WHERE id=? AND status='open'",
+                     (stamp, events[0]["id"]))
+
+
 # Apply before LIMIT so a few permanent exclusions cannot starve the retry queue.
 _SCRAPE_ELIGIBLE = """
     ci.is_non_standard=0 AND ci.id NOT IN (
@@ -146,8 +190,15 @@ class CaretakerService:
         self.pool = pool
         self.ingest_pipeline = ingest_pipeline
         self.plugin_manager = plugin_manager
+        self.watchdog_interval_sec = 60.0
         self.creator_visuals = None
         self._seed_jobs()
+
+    def _available(self, job) -> bool:
+        # Dormant plugin jobs keep their schedules and user choices. Never
+        # display or run them (including SLA escalation) without a handler.
+        return (job["category"] != "plugin" or
+                bool(self.plugin_manager and self.plugin_manager.has_schedule(job["job_id"])))
 
     def register_plugin_job(
         self,
@@ -205,6 +256,8 @@ class CaretakerService:
             ).fetchall()
         out = []
         for r in rows:
+            if not self._available(r):
+                continue
             d = dict(r)
             d["enabled"] = bool(d["enabled"])
             d["stats"] = json.loads(d.pop("stats_json", "{}") or "{}")
@@ -409,6 +462,34 @@ class CaretakerService:
                 ))
             queued = visuals.schedule_warmup(keys, limit=visual_limit)
         return {**result, "visuals_queued": queued}
+
+    def _plugin_failed(self, job_id: str, started: str) -> dict[str, Any]:
+        # Hooks are third-party code. Never include exception text, URLs or the
+        # hook's request/response in the digest, diagnostics or notification.
+        finished = utc_now_iso()
+        message = "插件未完成本次检查，已有记录保留。"
+        with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM caretaker_jobs WHERE job_id=? AND category='plugin'", (job_id,)).fetchone()
+            if row:
+                failures = row["consecutive_failures"] + 1
+                state = "stalled" if failures >= 3 else "degraded"
+                conn.execute(
+                    "UPDATE caretaker_jobs SET state=?, consecutive_failures=?, last_run_at=?, "
+                    "last_summary=?, last_error=?, updated_at=? WHERE job_id=?",
+                    (state, failures, finished, message, message, finished, job_id),
+                )
+                conn.execute(
+                    "INSERT INTO caretaker_runs(job_id,status,summary,started_at,finished_at) VALUES(?,'failed',?,?,?)",
+                    (job_id, message, started, finished),
+                )
+                self._upsert_incident(
+                    conn, job_id=job_id, severity=state, title=f"「{row['name']}」检查失败",
+                    reason_human=message, impact_scope="本次更新可能不完整，其他任务不受影响。",
+                    fix_hint=row["fix_hint"] or "在插件管理中检查设置，然后重新运行该任务。",
+                    diagnostics={"job_id": job_id, "consecutive_failures": failures},
+                )
+        return {"ok": False, "job_id": job_id, "summary": message, "error": message}
 
     def run_job(self, job_id: str, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
         # Do not advance the job cursor or its SLA until a batch actually finishes.
@@ -893,19 +974,15 @@ class CaretakerService:
         elif self.plugin_manager is not None and self.plugin_manager.has_schedule(job_id):
             try:
                 pres = self.plugin_manager.run_schedule(job_id)
+                if pres.get("ok") is False or pres.get("status") in ("failed", "error"):
+                    return self._plugin_failed(job_id, started)
                 affected = int(pres.get("affected") or pres.get("inserted_new") or 0)
                 summary = str(pres.get("summary") or f"插件任务 {job_id} 执行完成（处理 {affected} 项）")
                 stats = {k: v for k, v in pres.items() if k not in ("summary", "details")}
                 if isinstance(pres.get("details"), list):
                     details = pres["details"][:20]
-            except Exception as exc:
-                self.record_heartbeat(
-                    job_id=job_id,
-                    status="failed",
-                    error=f"{type(exc).__name__}: {exc}",
-                    summary=f"插件定时任务 {job_id} 运行异常",
-                )
-                return {"ok": False, "job_id": job_id, "error": f"{type(exc).__name__}: {exc}"}
+            except Exception:
+                return self._plugin_failed(job_id, started)
 
         else:
             raise FileNotFoundError(f"不支持立即运行未知任务：{job_id}")
@@ -1071,8 +1148,9 @@ class CaretakerService:
         ).fetchone()
         if existing:
             uconn.execute(
-                "UPDATE caretaker_incidents SET severity=?, title=?, reason_human=?, diagnostics_json=?, updated_at=? WHERE id=?",
-                (severity, title, reason_human, json.dumps(safe_diag, ensure_ascii=False), now, existing["id"]),
+                "UPDATE caretaker_incidents SET severity=?, title=?, reason_human=?, impact_scope=?, actionable_fixes=?, diagnostics_json=?, updated_at=? WHERE id=?",
+                (severity, title, reason_human, impact_scope, json.dumps(fixes, ensure_ascii=False),
+                 json.dumps(safe_diag, ensure_ascii=False), now, existing["id"]),
             )
             return int(existing["id"])
         cur = uconn.execute(
@@ -1103,53 +1181,77 @@ class CaretakerService:
                 "SELECT * FROM caretaker_jobs WHERE enabled = 1 AND schedule_mode != 'manual'"
             ).fetchall()
             for j in jobs:
+                if not self._available(j):
+                    continue
                 last_ok = _parse_iso(j["last_ok_at"])
                 if last_ok is None:
                     continue
                 age_min = (ref - last_ok).total_seconds() / 60.0
                 sla = int(j["sla_minutes"] or 1440)
-                if age_min > sla:
+                external = j["category"] == "external"
+                due = (last_ok + dt.timedelta(minutes=sla) if external else
+                       _eligible_at(last_ok, j["schedule_mode"], sla))
+                # This loop runs BEFORE dispatch. Give the dispatcher a full
+                # tick plus one to finish. An external sender owns its own SLA.
+                grace = dt.timedelta(seconds=0 if external else 2 * self.watchdog_interval_sec)
+                deadline = due + grace
+                if not external and j["schedule_mode"] == "night_only" and deadline.astimezone().hour >= 7:
+                    deadline = _in_window(deadline, "night_only") + grace
+                if ref <= deadline:
+                    if not external:
+                        _clear_early_alarm(uconn, j, ref_iso)
+                    continue
+                if j["category"] == "plugin" and j["last_error"] and j["consecutive_failures"]:
+                    # A failed run is accounted for separately, not a missing heartbeat.
+                    continue
+                uconn.execute(
+                    "UPDATE caretaker_jobs SET state='stalled', updated_at=? WHERE job_id=?",
+                    (ref_iso, j["job_id"]),
+                )
+                if external:
+                    title = f"「{j['name']}」超过约定时间未报到"
+                    reason = f"已 {int(age_min)} 分钟未收到外部脚本的成功报告，约定间隔 {sla} 分钟。"
+                else:
+                    title = f"「{j['name']}」错过了计划检查"
+                    due_text = due.astimezone().strftime("%m-%d %H:%M")
+                    reason = f"原定服务器时间 {due_text} 检查，尚未收到完成结果。"
+                    if j["schedule_mode"] == "night_only":
+                        reason += "这项检查只在每天 00:00–07:00 自动运行。"
+                inc_id = self._upsert_incident(
+                    uconn,
+                    job_id=j["job_id"],
+                    severity="stalled",
+                    title=title,
+                    reason_human=reason,
+                    impact_scope="这项任务的更新可能延迟，已保存的结果仍可使用。",
+                    fix_hint=j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
+                    diagnostics={"job_id": j["job_id"], "last_ok_at": j["last_ok_at"], "age_minutes": round(age_min, 1), "sla_minutes": sla},
+                )
+                notified = False
+                if self._should_notify(uconn, j["job_id"], ref):
                     uconn.execute(
-                        "UPDATE caretaker_jobs SET state='stalled', updated_at=? WHERE job_id=?",
+                        "UPDATE caretaker_jobs SET webhook_notified_at=? WHERE job_id=?",
                         (ref_iso, j["job_id"]),
                     )
-                    title = f"任务「{j['name']}」已超时未报心跳（超过 SLA {sla} 分钟）"
-                    reason = f"上次成功时间为 {j['last_ok_at']}，已滞后约 {int(age_min)} 分钟。"
-                    inc_id = self._upsert_incident(
-                        uconn,
-                        job_id=j["job_id"],
-                        severity="stalled",
-                        title=title,
-                        reason_human=reason,
-                        impact_scope="该项后台维护已停滞，请检查调度进程或网络出口。",
-                        fix_hint=j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
-                        diagnostics={"job_id": j["job_id"], "last_ok_at": j["last_ok_at"], "age_minutes": round(age_min, 1), "sla_minutes": sla},
-                    )
-                    notified = False
-                    if self._should_notify(uconn, j["job_id"], ref):
-                        uconn.execute(
-                            "UPDATE caretaker_jobs SET webhook_notified_at=? WHERE job_id=?",
-                            (ref_iso, j["job_id"]),
-                        )
-                        notified = True
-                        alerts_to_emit.append({
-                            "incident_id": inc_id,
-                            "job_id": j["job_id"],
-                            "job_name": j["name"],
-                            "severity": "stalled",
-                            "title": sanitize_diagnostics(title),
-                            "reason_human": sanitize_diagnostics(reason),
-                            "fix_hint": j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
-                            "age_minutes": round(age_min, 1),
-                            "sla_minutes": sla,
-                            "occurred_at": ref_iso,
-                        })
-                    escalated.append({
-                        "job_id": j["job_id"],
+                    notified = True
+                    alerts_to_emit.append({
                         "incident_id": inc_id,
+                        "job_id": j["job_id"],
+                        "job_name": j["name"],
+                        "severity": "stalled",
+                        "title": sanitize_diagnostics(title),
+                        "reason_human": sanitize_diagnostics(reason),
+                        "fix_hint": j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
                         "age_minutes": round(age_min, 1),
-                        "alert_emitted": notified,
+                        "sla_minutes": sla,
+                        "occurred_at": ref_iso,
                     })
+                escalated.append({
+                    "job_id": j["job_id"],
+                    "incident_id": inc_id,
+                    "age_minutes": round(age_min, 1),
+                    "alert_emitted": notified,
+                })
 
         if alerts_to_emit and callable(self.event_emitter):
             for payload in alerts_to_emit:
@@ -1167,22 +1269,21 @@ class CaretakerService:
 
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT job_id, schedule_mode, sla_minutes, last_run_at "
+                "SELECT job_id, category, schedule_mode, sla_minutes, last_run_at "
                 "FROM caretaker_jobs WHERE category IN ('builtin', 'plugin') AND enabled = 1 ORDER BY job_id ASC"
             ).fetchall()
 
         for r in rows:
+            if not self._available(r):
+                continue
             mode = str(r["schedule_mode"] or "manual")
             if mode == "manual":
                 continue
             if mode == "night_only" and not in_night_window:
                 continue
-            sla_min = max(15, int(r["sla_minutes"] or 1440))
             last_run = _parse_iso(str(r["last_run_at"] or ""))
-            if last_run is not None:
-                elapsed_min = (ref_utc - last_run).total_seconds() / 60.0
-                if elapsed_min < sla_min:
-                    continue
+            if last_run and ref_utc < _eligible_at(last_run, mode, int(r["sla_minutes"] or 1440)):
+                continue
             due_ids.append(str(r["job_id"]))
 
         executed: list[dict[str, Any]] = []

@@ -1,7 +1,7 @@
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
@@ -39,8 +39,8 @@ import {
   LibraryCoverHint,
   pickCoverVariant,
   normalizeCoverHint,
-  type NormalizedCoverHint,
 } from '@/components/media/LibraryCoverHint';
+import { CreatorWorkShelf } from './CreatorWorkShelf';
 import { useApp } from '@/state/appStore';
 
 interface CreatorWallViewProps {
@@ -96,10 +96,13 @@ function getCreatorPlatform(creator?: CreatorV1 | null): string {
 function getCreatorBio(creator?: CreatorV1 | null): string {
   const raw = creator?.display_bio ?? creator?.bio ?? '';
   if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
   // The work count already has its own badge. Never trim a person's biography.
-  return creator?.profile_label === LIBRARY_RECORD_LABEL && !creator.bio
-    ? raw.replace(/^片库中有 \d+ 部作品(?: · )?/, '').trim()
-    : raw.trim();
+  if (creator?.profile_label === LIBRARY_RECORD_LABEL && !creator.bio) {
+    return trimmed.replace(/^片库中有 \d+ 部作品(?: · )?/, '').trim();
+  }
+  return /^片库中有 \d+ 部作品$/.test(trimmed) ? '' : trimmed;
 }
 
 function getCreatorStyleTags(creator?: CreatorV1 | null): string[] {
@@ -119,26 +122,61 @@ function getCreatorProfileLabel(creator?: CreatorV1 | null): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-function buildCreatorLibraryCoverHint(
-  creator: CreatorV1,
-  displayPlatform: string,
-  socialHandle: string,
-  aliases: string[],
-): NormalizedCoverHint {
-  const safeMeta = [
-    displayPlatform,
-    socialHandle && socialHandle !== displayPlatform ? socialHandle : '',
-    !displayPlatform && !socialHandle && aliases[0] ? aliases[0] : '',
-  ].filter(Boolean).join(' · ');
-  return {
-    creator: '',
-    title: (creator.name || '').trim(),
-    group: '',
-    detail: [safeMeta, getCreatorBio(creator)].filter(Boolean).join(' · '),
-    variant: pickCoverVariant(creator.id || creator.name || 0),
-    cloud: false,
-  };
+interface CreatorDossierTone {
+  surface: React.CSSProperties;
+  rail: string;
 }
+
+const CREATOR_DOSSIER_TONES: readonly CreatorDossierTone[] = [
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 92% 14%, rgba(var(--accent-rgb), 0.16), transparent 56%), linear-gradient(160deg, var(--soft) 0%, var(--card) 58%, var(--bg-root) 100%)',
+    },
+    rail: 'var(--accent)',
+  },
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 14% 88%, color-mix(in srgb, var(--gold) 14%, transparent), transparent 58%), linear-gradient(155deg, color-mix(in srgb, var(--gold) 8%, var(--card)) 0%, var(--card) 56%, var(--bg-root) 100%)',
+    },
+    rail: 'var(--gold)',
+  },
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 88% 82%, rgba(var(--ink-rgb), 0.14), transparent 58%), linear-gradient(145deg, var(--card) 0%, var(--bg-root) 100%)',
+    },
+    rail: 'var(--ink)',
+  },
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--accent-2) 15%, transparent), transparent 56%), linear-gradient(165deg, var(--soft) 0%, var(--card) 54%, var(--bg-root) 100%)',
+    },
+    rail: 'var(--accent-2)',
+  },
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 16% 20%, rgba(var(--accent-rgb), 0.14), transparent 54%), radial-gradient(circle at 86% 80%, color-mix(in srgb, var(--gold) 11%, transparent), transparent 54%), linear-gradient(180deg, var(--card) 0%, var(--bg-root) 100%)',
+    },
+    rail: 'var(--accent-2)',
+  },
+  {
+    surface: {
+      backgroundColor: 'var(--card)',
+      backgroundImage:
+        'radial-gradient(circle at 50% 0%, rgba(var(--ink-rgb), 0.1), transparent 54%), linear-gradient(180deg, var(--card) 0%, var(--bg-root) 86%)',
+    },
+    rail: 'var(--stroke-hi)',
+  },
+];
 
 function getCreatorAliases(creator?: CreatorV1 | null): string[] {
   const nameKey = (creator?.name || '').trim().toLowerCase();
@@ -345,6 +383,7 @@ interface LocalInfluencerCardProps {
   isSubscribed: boolean;
   subscribeBusy: boolean;
   privacyMasked: boolean;
+  hasDuplicateName?: boolean;
   onToggleSubscribe: (creatorId: number, creatorName: string) => void;
   onCopySearchTerm: (term: string) => void;
   onSelect: (creatorId: number) => void;
@@ -355,6 +394,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   isSubscribed,
   subscribeBusy,
   privacyMasked,
+  hasDuplicateName = false,
   onToggleSubscribe,
   onCopySearchTerm,
   onSelect,
@@ -379,43 +419,77 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
     });
   };
 
-  const visiblePreviews = candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
-  const initial = (creator.name || '?').trim().slice(0, 1).toUpperCase() || '?';
+  const visiblePreviews = privacyMasked
+    ? []
+    : candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
   const platform = getCreatorPlatform(creator);
-  const displayPlatform = platform === getCreatorProfileLabel(creator) ? '' : platform;
-  const displayBio = getCreatorBio(creator);
-  const styleTags = getCreatorStyleTags(creator);
-  const signatureWorks = getCreatorSignatureWorks(creator);
   const profileLabel = getCreatorProfileLabel(creator);
-  const aliases = getCreatorAliases(creator);
-  const socialHandle = getCreatorHandle(creator);
+  const displayPlatform = platform === profileLabel ? '' : platform;
+  const displayBio = privacyMasked ? '' : getCreatorBio(creator);
+  const styleTags = privacyMasked ? [] : getCreatorStyleTags(creator);
+  const signatureWorks = privacyMasked ? [] : getCreatorSignatureWorks(creator);
+  const aliases = privacyMasked ? [] : getCreatorAliases(creator);
+  const socialHandle = privacyMasked ? '' : getCreatorHandle(creator);
   const copySearchTerm = getCreatorCopySearchTerm(creator);
-  const useLibraryRecordCover =
-    visiblePreviews.length === 0 &&
-    profileLabel === LIBRARY_RECORD_LABEL &&
-    Boolean(creator.name?.trim()) &&
-    !privacyMasked;
+  const hasVisualPreview = visiblePreviews.length > 0;
   const hasProfileBody =
-    (Boolean(displayBio) && !useLibraryRecordCover) ||
-    styleTags.length > 0 ||
-    signatureWorks.length > 0 ||
-    (aliases.length > 0 && !useLibraryRecordCover) ||
-    (visiblePreviews.length > 0 && Boolean(socialHandle && socialHandle !== displayPlatform));
+    hasVisualPreview &&
+    (Boolean(displayBio) ||
+      styleTags.length > 0 ||
+      signatureWorks.length > 0 ||
+      aliases.length > 0 ||
+      Boolean(socialHandle && socialHandle !== displayPlatform));
+  const dossierTone = CREATOR_DOSSIER_TONES[pickCoverVariant(creator.id || creator.name || 0)];
+  const eyebrowPrimary = displayPlatform || (socialHandle && socialHandle !== creator.name?.trim() ? socialHandle : '') || profileLabel;
+  const eyebrowSecondary = profileLabel && profileLabel !== eyebrowPrimary ? profileLabel : '';
+  const distinctHandle =
+    socialHandle &&
+    socialHandle !== eyebrowPrimary &&
+    socialHandle !== displayPlatform &&
+    socialHandle.toLowerCase() !== (creator.name || '').trim().toLowerCase()
+      ? socialHandle
+      : '';
+  const identityParts = [
+    distinctHandle,
+    aliases.length > 0 ? `别名：${aliases.slice(0, 2).join(' · ')}` : '',
+  ].filter(Boolean);
+  const duplicateCue =
+    hasDuplicateName && identityParts.length === 0 && !displayPlatform && signatureWorks.length > 0
+      ? `代表作：${signatureWorks[0]}`
+      : '';
+  const shownDossierTags = styleTags.slice(0, 4);
+  const showDossierSignature =
+    signatureWorks.length > 0 &&
+    !duplicateCue &&
+    (!displayBio || hasDuplicateName);
+  const hasDossierDetails =
+    Boolean(displayBio) ||
+    shownDossierTags.length > 0 ||
+    showDossierSignature ||
+    identityParts.length > 0 ||
+    Boolean(duplicateCue);
+  const visualSubline =
+    displayPlatform ||
+    (hasDuplicateName && (socialHandle || aliases[0])) ||
+    '';
 
   return (
     <article
+      role="button"
+      tabIndex={0}
       onClick={() => onSelect(creator.id)}
-      className="group glass-card overflow-hidden flex flex-col cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all min-w-0"
-    >
-      <div
-        className={
-          visiblePreviews.length > 0 || useLibraryRecordCover
-            ? 'relative aspect-[16/10] grow w-full bg-[var(--card)] overflow-hidden'
-            : 'relative min-h-[120px] w-full bg-[var(--card)] overflow-hidden'
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect(creator.id);
         }
-      >
-        {visiblePreviews.length > 0 ? (
-          <>
+      }}
+      className="group glass-card overflow-hidden flex flex-col cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:border-[rgba(var(--ink-rgb),0.65)] transition-all min-w-0"
+    >
+      {hasVisualPreview ? (
+        <>
+          <div className="relative aspect-[16/10] w-full bg-[var(--card)] overflow-hidden shrink-0">
             <CreatorPreviewCollage
               urls={visiblePreviews}
               alt={creator.name}
@@ -441,100 +515,151 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
                 >
                   {creator.name}
                 </div>
-                {displayPlatform ? (
-                  <div className="text-[11px] text-white/75 truncate">{displayPlatform}</div>
+                {visualSubline ? (
+                  <div className="text-[11px] text-white/75 truncate">{visualSubline}</div>
                 ) : null}
               </div>
             </div>
-          </>
-        ) : useLibraryRecordCover ? (
-          <LibraryCoverHint
-            hint={buildCreatorLibraryCoverHint(creator, displayPlatform, socialHandle, aliases)}
-            layout="creator"
-            badge={profileLabel}
-          />
-        ) : (
-          <div
-            className="w-full h-full p-3.5 flex flex-col justify-between gap-2 min-w-0"
-            style={{
-              background:
-                'radial-gradient(circle at 25% 25%, rgba(var(--accent-rgb),0.22), transparent 65%)',
-            }}
-          >
-            <div className="flex items-start justify-between gap-2 min-w-0">
-              <div className="w-10 h-10 rounded-xl bg-[var(--soft)] border border-[var(--stroke-hi)] flex items-center justify-center text-base font-bold text-[var(--ink)] shrink-0">
-                {initial}
-              </div>
-              {profileLabel ? (
-                <span
-                  className="px-2 py-0.5 rounded-full text-[10px] bg-black/50 border border-[var(--stroke)] text-[var(--text-dim)] max-w-[65%] truncate"
-                  title={profileLabel}
-                >
-                  {profileLabel}
-                </span>
-              ) : null}
-            </div>
-            <div className="min-w-0 space-y-1">
-              <div
-                className="text-sm font-bold text-white line-clamp-2 break-words leading-snug"
-                title={creator.name}
-              >
-                {creator.name}
-              </div>
-              {displayPlatform || socialHandle ? (
-                <div className="text-[11px] text-[var(--text-dim)] truncate">
-                  {[displayPlatform, socialHandle && socialHandle !== displayPlatform ? socialHandle : '']
-                    .filter(Boolean)
-                    .join(' · ')}
-                </div>
-              ) : styleTags.length === 0 && !displayBio && signatureWorks.length === 0 ? (
-                <div className="text-[11px] text-[var(--text-faint)]">暂无预览图</div>
-              ) : null}
-            </div>
           </div>
-        )}
-      </div>
 
-      {hasProfileBody ? (
-        <div className="px-3.5 pt-2.5 pb-2 space-y-1.5 min-w-0 flex-1">
-          {displayBio && !useLibraryRecordCover ? (
-            <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
-              {displayBio}
-            </p>
-          ) : null}
-          {styleTags.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1 min-w-0">
-              {styleTags.slice(0, 3).map((tag) => (
-                <span
-                  key={tag}
-                  className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-white/85 max-w-full truncate"
+          {hasProfileBody ? (
+            <div className="px-3.5 pt-2.5 pb-2 space-y-1.5 min-w-0 flex-1">
+              {displayBio ? (
+                <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
+                  {displayBio}
+                </p>
+              ) : null}
+              {styleTags.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  {styleTags.slice(0, 3).map((tag) => (
+                    <span
+                      key={tag}
+                      className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-white/85 max-w-full truncate"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                  {styleTags.length > 3 ? (
+                    <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
+                      +{styleTags.length - 3}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {signatureWorks.length > 0 ? (
+                <div
+                  className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words"
+                  title={`代表作：${signatureWorks.join(' · ')}`}
                 >
-                  {tag}
-                </span>
-              ))}
-              {styleTags.length > 3 ? (
-                <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
-                  +{styleTags.length - 3}
-                </span>
+                  代表作：{signatureWorks.slice(0, 2).join(' · ')}
+                </div>
+              ) : !displayBio && aliases.length > 0 ? (
+                <div className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words">
+                  别名：{aliases.slice(0, 2).join(' · ')}
+                </div>
+              ) : socialHandle && socialHandle !== displayPlatform && !displayBio ? (
+                <div className="text-[11px] text-[var(--text-faint)] truncate">{socialHandle}</div>
               ) : null}
             </div>
           ) : null}
-          {signatureWorks.length > 0 ? (
+        </>
+      ) : (
+        <div
+          className={`relative flex-1 flex flex-col px-4 py-3.5 min-h-[126px] min-w-0 overflow-hidden ${
+            hasDossierDetails ? 'justify-center gap-3' : 'justify-center gap-2'
+          }`}
+          style={privacyMasked ? { backgroundColor: 'var(--card)' } : dossierTone.surface}
+        >
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute left-0 top-3.5 bottom-3.5 w-[3px] rounded-r-full opacity-75 group-hover:opacity-100 transition-opacity"
+            style={{ background: privacyMasked ? 'var(--stroke-hi)' : dossierTone.rail }}
+          />
+          {!privacyMasked && (
+            <span
+              aria-hidden="true"
+              className="absolute pointer-events-none -right-4 -top-10 w-40 h-40 rounded-full opacity-[0.08]"
+              style={{ background: `repeating-radial-gradient(circle, transparent 0 6px, ${dossierTone.rail} 6px 7px)` }}
+            />
+          )}
+          <div className="relative space-y-1.5 min-w-0 pl-1">
+            {eyebrowPrimary ? (
+              <div className="flex items-center justify-between gap-2 min-w-0 text-[10px]">
+                <span
+                  className="font-medium tracking-wide text-[var(--text-dim)] truncate"
+                  title={eyebrowPrimary}
+                >
+                  {eyebrowPrimary}
+                </span>
+                {eyebrowSecondary ? (
+                  <span
+                    className="text-[var(--text-faint)] truncate max-w-[45%] shrink-0"
+                    title={eyebrowSecondary}
+                  >
+                    {eyebrowSecondary}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <div
-              className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words"
-              title={`代表作：${signatureWorks.join(' · ')}`}
+              className="text-base font-bold text-[var(--text-primary)] group-hover:text-[var(--ink)] leading-snug line-clamp-2 break-words transition-colors"
+              title={creator.name}
             >
-              代表作：{signatureWorks.slice(0, 2).join(' · ')}
+              {creator.name}
             </div>
-          ) : !displayBio && aliases.length > 0 ? (
-            <div className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words">
-              别名：{aliases.slice(0, 2).join(' · ')}
+            {identityParts.length > 0 || duplicateCue ? (
+              <div
+                className={`text-[11px] leading-snug line-clamp-1 break-words ${
+                  hasDuplicateName ? 'text-[var(--ink)]' : 'text-[var(--text-dim)]'
+                }`}
+                title={identityParts.join(' · ') || duplicateCue}
+              >
+                {identityParts.join(' · ') || duplicateCue}
+              </div>
+            ) : null}
+            {displayBio ? (
+              <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words pt-0.5">
+                {displayBio}
+              </p>
+            ) : null}
+          </div>
+
+          {shownDossierTags.length > 0 || showDossierSignature ? (
+            <div
+              className="pl-1 pt-2 border-t space-y-1 min-w-0"
+              style={{ borderColor: 'color-mix(in srgb, var(--stroke) 70%, transparent)' }}
+            >
+              {shownDossierTags.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
+                  {shownDossierTags.map((tag, idx) => (
+                    <React.Fragment key={tag}>
+                      {idx > 0 ? (
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">
+                          ·
+                        </span>
+                      ) : null}
+                      <span className="truncate max-w-full">{tag}</span>
+                    </React.Fragment>
+                  ))}
+                  {styleTags.length > shownDossierTags.length ? (
+                    <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
+                      +{styleTags.length - shownDossierTags.length}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {showDossierSignature ? (
+                <div
+                  className="text-[11px] text-[var(--text-faint)] line-clamp-1 break-words"
+                  title={`代表作：${signatureWorks.join(' · ')}`}
+                >
+                  代表作：{signatureWorks.slice(0, 2).join(' · ')}
+                </div>
+              ) : null}
             </div>
-          ) : visiblePreviews.length > 0 && socialHandle && socialHandle !== displayPlatform && !displayBio ? (
-            <div className="text-[11px] text-[var(--text-faint)] truncate">{socialHandle}</div>
           ) : null}
         </div>
-      ) : null}
+      )}
 
       <div className="mt-auto px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] min-w-0">
@@ -557,7 +682,10 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
               e.stopPropagation();
               onToggleSubscribe(creator.id, creator.name);
             }}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+            }}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60 disabled:cursor-not-allowed ${
               isSubscribed
                 ? 'bg-emerald-500/20 border-emerald-400/30 text-emerald-300 hover:bg-emerald-500/25'
                 : 'bg-white/[0.05] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white hover:border-[var(--stroke-hi)]'
@@ -569,12 +697,15 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
           {copySearchTerm ? (
             <button
               type="button"
-              title={`复制搜词：${copySearchTerm}`}
+              title={privacyMasked ? '复制搜词' : `复制搜词：${copySearchTerm}`}
               onClick={(e) => {
                 e.stopPropagation();
                 onCopySearchTerm(copySearchTerm);
               }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-white/[0.05] border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white hover:border-[var(--stroke-hi)] transition-colors cursor-pointer"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-full text-[11px] font-medium bg-white/[0.05] border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white hover:border-[var(--stroke-hi)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <Copy className="w-3 h-3 shrink-0" />
               <span>搜词</span>
@@ -596,6 +727,7 @@ interface LocalInfluencerProfileHeaderProps {
   isError: boolean;
   isSubscribed: boolean;
   isAdmin: boolean;
+  privacyMasked: boolean;
   showDedup: boolean;
   busyKey: string;
   onBack: () => void;
@@ -612,6 +744,7 @@ const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> 
   isError,
   isSubscribed,
   isAdmin,
+  privacyMasked,
   showDedup,
   busyKey,
   onBack,
@@ -652,7 +785,9 @@ const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> 
     });
   };
 
-  const visiblePreviews = candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
+  const visiblePreviews = privacyMasked
+    ? []
+    : candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
   const initial = (creator?.name || '?').trim().slice(0, 1).toUpperCase() || '?';
   const platform = getCreatorPlatform(creator);
   const displayPlatform = platform === getCreatorProfileLabel(creator) ? '' : platform;
@@ -1041,11 +1176,23 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       }),
   });
 
-  const { data: detailResp, isLoading: detailLoading, isError: detailError, refetch: refetchDetail } = useQuery({
+  const {
+    data: workPages, isLoading: detailLoading, isError, refetch: refetchDetail,
+    hasNextPage, fetchNextPage, isFetchingNextPage, isFetchNextPageError,
+  } = useInfiniteQuery({
     queryKey: ['v1-creator-detail', selectedId, viewer, isInfluencer],
-    queryFn: () => fetchCreatorDetailV1(selectedId!, isInfluencer),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchCreatorDetailV1(selectedId!, isInfluencer, pageParam),
+    getNextPageParam: (last, _, offset) =>
+      last.has_more && last.works.length ? offset + last.works.length : undefined,
     enabled: selectedId !== null,
   });
+  const detailResp = workPages?.pages[0];
+  const detailError = isError && !detailResp;
+  const works = useMemo(() => {
+    const rows = (workPages?.pages ?? []).flatMap(page => page.works);
+    return Array.from(new Map(rows.map(work => [work.id, work])).values());
+  }, [workPages]);
 
   const { data: suggestionsResp } = useQuery({
     queryKey: ['v1-creator-suggestions'],
@@ -1061,6 +1208,19 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
 
   const creators = listResp?.items ?? [];
   const totalCreators = listResp?.total ?? creators.length;
+  const duplicateNameKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of creators) {
+      const key = (c.name || '').trim().toLowerCase();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [key, count] of counts) {
+      if (count > 1) dups.add(key);
+    }
+    return dups;
+  }, [creators]);
   const unassignedItems = unassignedResp?.items ?? [];
   const unassignedTotal = unassignedResp?.total ?? unassignedItems.length;
   const suggestions = suggestionsResp?.items ?? [];
@@ -1267,19 +1427,32 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   // Sub-view B: Drilled-down creator works
   if (selectedId !== null) {
     const cr = detailResp?.creator;
-    const works = detailResp?.works ?? [];
     const avatarSrc = cr?.avatar_url || cr?.preview_images?.[0] || cr?.preview_posters?.[0] || '';
     const nonInfluencerPlatform = getCreatorPlatform(cr);
+    const handleUnlinkWork = async (workId: number) => {
+      if (busyKey.startsWith('unlink-')) return;
+      setBusyKey(`unlink-${workId}`);
+      try {
+        await unlinkCreatorWorkV1(selectedId, workId);
+        pushToast('已从该创作者档案移出', 'info');
+        invalidateAll();
+      } catch (err) {
+        pushToast(formatFriendlyError(err, '移出操作失败，请稍后重试'), 'danger');
+      } finally {
+        setBusyKey('');
+      }
+    };
     return (
       <div className="space-y-4">
         {isInfluencer ? (
           <LocalInfluencerProfileHeader
             creator={cr}
-            worksCount={works.length}
+            worksCount={cr?.item_count ?? works.length}
             isLoading={detailLoading}
             isError={detailError}
             isSubscribed={cr ? subscribedIds.has(cr.id) : false}
             isAdmin={isAdmin}
+            privacyMasked={privacyMasked}
             showDedup={showDedup}
             busyKey={busyKey}
             onBack={() => setSelectedId(null)}
@@ -1388,6 +1561,14 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           />
         ) : works.length === 0 ? (
           <EmptyGlassState title="该创作者名下暂无可见作品" desc="可能已被移出或不在当前权限范围内。" />
+        ) : isInfluencer ? (
+          <CreatorWorkShelf
+            works={works}
+            onOpen={(workId) => navigate(`/item/${workId}`)}
+            onUnlink={isAdmin ? (workId) => void handleUnlinkWork(workId) : undefined}
+            busy={busyKey.startsWith('unlink-')}
+            privacyMasked={privacyMasked}
+          />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {works.map((w) => {
@@ -1413,16 +1594,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                         disabled={busyKey === `unlink-${w.id}`}
                         onClick={async (e) => {
                           e.stopPropagation();
-                          setBusyKey(`unlink-${w.id}`);
-                          try {
-                            await unlinkCreatorWorkV1(selectedId, w.id);
-                            pushToast('已从该创作者档案移出', 'info');
-                            invalidateAll();
-                          } catch (err) {
-                            pushToast(formatFriendlyError(err, '移出操作失败，请稍后重试'), 'danger');
-                          } finally {
-                            setBusyKey('');
-                          }
+                          await handleUnlinkWork(w.id);
                         }}
                         className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/65 text-white/80 hover:text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer disabled:opacity-50"
                       >
@@ -1444,6 +1616,17 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                 </div>
               );
             })}
+          </div>
+        )}
+        {hasNextPage && (
+          <div className="flex items-center justify-center gap-3 py-3">
+            <span className="text-xs tabular-nums text-[var(--text-dim)]">
+              {isFetchNextPageError ? '后续作品未加载，已保留前面的内容' : `已显示 ${works.length} / ${detailResp?.total ?? cr?.item_count} 部`}
+            </span>
+            <GlassCapsule size="sm" disabled={isFetchingNextPage}
+              onClick={() => void fetchNextPage({ cancelRefetch: false })}>
+              {isFetchingNextPage ? '加载中…' : isFetchNextPageError ? '重试' : '显示更多作品'}
+            </GlassCapsule>
           </div>
         )}
         {!isInfluencer ? renderSniffModal() : null}
@@ -1845,6 +2028,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               isSubscribed={subscribedIds.has(c.id)}
               subscribeBusy={busyKey === `sub-${c.id}`}
               privacyMasked={privacyMasked}
+              hasDuplicateName={duplicateNameKeys.has((c.name || '').trim().toLowerCase())}
               onToggleSubscribe={(id, name) => void handleToggleSubscribe(id, name)}
               onCopySearchTerm={(term) => void handleCopySearchTerm(term)}
               onSelect={setSelectedId}

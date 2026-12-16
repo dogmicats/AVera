@@ -7,6 +7,8 @@ export interface MediaPalette {
 }
 
 export interface MediaItem {
+  metadata_origin?: { via: string; title_source: string; sites: string[]; label: string };
+  display_title?: string;
   match_reasons?: string[];
   cover_hint?: {
     creator: string;
@@ -245,6 +247,7 @@ export interface ActorDetail {
 }
 
 export interface ItemDetail extends MediaItem {
+  removal_revision?: string;
   needs_scrape?: boolean;
   suggested_number?: string;
   triage_reason?: string;
@@ -748,6 +751,9 @@ export interface RadarResponse {
     fail_count: number;
     in_cooldown: boolean;
     cooldown_mins: number;
+    updated_at?: string;
+    offline_ready?: boolean;
+    cooldown_until?: number;
     last_error: string;
   }>;
 }

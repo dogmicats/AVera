@@ -213,6 +213,22 @@ export const ShortsPage: React.FC = () => {
     }, 220);
   };
 
+  const touchStartYRef = useRef<number | null>(null);
+  const [videoWaiting, setVideoWaiting] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+
+  useEffect(() => {
+    setVideoWaiting(false);
+    setVideoFailed(false);
+  }, [current?.meta_id, current?.start, batchSeed]);
+
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current) window.clearTimeout(clickTimerRef.current);
+      if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
+    };
+  }, []);
+
   const handleWheel: React.WheelEventHandler<HTMLDivElement> = (e) => {
     const now = Date.now();
     if (now - lastWheelAtRef.current < 420 || Math.abs(e.deltaY) < 28) return;
@@ -221,18 +237,38 @@ export const ShortsPage: React.FC = () => {
     else goPrev();
   };
 
+  const handleTouchStart: React.TouchEventHandler<HTMLDivElement> = (e) => {
+    if (e.touches.length !== 1) return;
+    touchStartYRef.current = e.touches[0].clientY;
+  };
+
+  const handleTouchEnd: React.TouchEventHandler<HTMLDivElement> = (e) => {
+    if (touchStartYRef.current === null || e.changedTouches.length === 0) return;
+    const dy = e.changedTouches[0].clientY - touchStartYRef.current;
+    touchStartYRef.current = null;
+    if (Math.abs(dy) < 48) return;
+    if (dy < 0) goNext(false);
+    else goPrev();
+  };
+
   return (
     <div
       onWheel={handleWheel}
-      className="relative h-[calc(100vh-110px)] min-h-[540px] flex items-center justify-center"
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      className="relative h-[calc(100dvh-160px)] md:h-[calc(100vh-110px)] min-h-[460px] flex items-center justify-center touch-pan-x"
     >
       <AmbientBackdrop
         dominant={current?.palette?.dominant}
         secondary={current?.palette?.secondary}
       />
 
-      {current ? (
-        <div className="relative w-full max-w-[440px] h-full max-h-[760px] rounded-[28px] overflow-hidden border border-[var(--stroke-hi)] shadow-[0_28px_80px_rgba(0,0,0,0.75)] bg-black select-none">
+      {isLoading ? (
+        <div className="w-full max-w-[440px] lg:max-w-[780px] h-full max-h-[760px] rounded-[28px] bg-white/[0.04] border border-[var(--stroke)] animate-pulse flex items-center justify-center text-xs text-[var(--text-dim)]">
+          正在为你挑选高光片段…
+        </div>
+      ) : current ? (
+        <div className="relative w-full max-w-[440px] lg:max-w-[min(780px,72vw)] h-full max-h-[760px] rounded-[28px] overflow-hidden border border-[var(--stroke-hi)] shadow-[0_28px_80px_rgba(0,0,0,0.75)] bg-black select-none">
           {/* 模糊封面氛围底 */}
           {posterUrl ? (
             <img
@@ -244,7 +280,7 @@ export const ShortsPage: React.FC = () => {
 
           {/* 媒体层（单击暂停/继续 · 双击爱心爆发） */}
           <div onClick={handleCanvasClick} className="relative z-10 w-full h-full cursor-pointer">
-            {streamUrl ? (
+            {streamUrl && !videoFailed ? (
               <video
                 key={`${current.meta_id}-${current.start}-${batchSeed}`}
                 ref={videoRef}
@@ -252,17 +288,49 @@ export const ShortsPage: React.FC = () => {
                 muted={muted}
                 playsInline
                 autoPlay
+                onWaiting={() => setVideoWaiting(true)}
+                onCanPlay={() => setVideoWaiting(false)}
+                onPlaying={() => setVideoWaiting(false)}
+                onError={() => {
+                  setVideoWaiting(false);
+                  setVideoFailed(true);
+                }}
                 className="w-full h-full object-contain"
               />
             ) : (
-              <div className="w-full h-full flex items-center justify-center p-4">
-                <img
-                  src={posterUrl}
-                  alt={current.title}
-                  className="w-full rounded-2xl shadow-2xl object-cover aspect-video"
-                />
+              <div className="w-full h-full flex flex-col items-center justify-center gap-3 p-4">
+                {posterUrl ? (
+                  <img
+                    src={posterUrl}
+                    alt={current.title}
+                    className="w-full max-w-xl rounded-2xl shadow-2xl object-cover aspect-video"
+                  />
+                ) : null}
+                {videoFailed ? (
+                  <div className="px-3.5 py-2 rounded-2xl bg-black/75 border border-white/15 text-xs text-white/90 flex items-center gap-3">
+                    <span>当前片段暂不可播</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        goNext(false);
+                      }}
+                      className="text-[var(--ink)] font-semibold hover:underline cursor-pointer"
+                    >
+                      切下一条 →
+                    </button>
+                  </div>
+                ) : null}
               </div>
             )}
+
+            {videoWaiting && !videoFailed && !paused ? (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="px-3.5 py-1.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-xs text-white/90">
+                  缓冲中…
+                </div>
+              </div>
+            ) : null}
 
             {paused ? (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
@@ -279,12 +347,23 @@ export const ShortsPage: React.FC = () => {
             ) : null}
           </div>
 
-          {/* 顶部进度提示 & 换一批 */}
+          {/* 顶部进度提示 & 静音引导 & 换一批 */}
           <div className="absolute top-3 inset-x-4 z-30 flex items-center justify-between gap-2 text-[11px] text-white/80">
-            <span className="px-2.5 py-0.5 rounded-full bg-black/50 backdrop-blur-md border border-white/10 tabular-nums">
-              {index + 1} / {items.length}
-              {current.chapter_title ? ` · ${current.chapter_title}` : ''}
-            </span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="px-2.5 py-0.5 rounded-full bg-black/50 backdrop-blur-md border border-white/10 tabular-nums truncate">
+                {index + 1} / {items.length}
+                {current.chapter_title ? ` · ${current.chapter_title}` : ''}
+              </span>
+              {muted ? (
+                <button
+                  type="button"
+                  onClick={() => setMuted(false)}
+                  className="px-2.5 py-0.5 rounded-full bg-black/65 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <VolumeX className="w-3 h-3 text-[var(--ink)]" /> 点击开声
+                </button>
+              ) : null}
+            </div>
             <button
               type="button"
               onClick={() => {
@@ -320,23 +399,25 @@ export const ShortsPage: React.FC = () => {
               {current.title}
             </div>
 
-            {/* 片段内可拖动进度滑块 */}
-            <input
-              type="range"
-              min={0}
-              max={durMax}
-              step={0.2}
-              value={curProgress}
-              aria-label="片段进度"
-              onChange={(e) => {
-                const nextRel = Number(e.target.value);
-                setClipElapsedSec(nextRel);
-                if (videoRef.current) {
-                  videoRef.current.currentTime = current.start + nextRel;
-                }
-              }}
-              className="w-full h-1 accent-[var(--accent)] cursor-pointer"
-            />
+            {/* 片段内可拖动进度滑块（扩大触控热区） */}
+            <div className="py-1.5">
+              <input
+                type="range"
+                min={0}
+                max={durMax}
+                step={0.2}
+                value={curProgress}
+                aria-label="片段进度"
+                onChange={(e) => {
+                  const nextRel = Number(e.target.value);
+                  setClipElapsedSec(nextRel);
+                  if (videoRef.current) {
+                    videoRef.current.currentTime = current.start + nextRel;
+                  }
+                }}
+                className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
+              />
+            </div>
 
             <div className="flex items-center gap-2 pt-0.5">
               <GlassCapsule

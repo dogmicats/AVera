@@ -117,13 +117,16 @@ class _Listing(HTMLParser):
         self.count = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in _VOID and tag != "img":
+        if tag in _VOID and tag not in ("img", "source"):
             return
         self.count += 1
         if self.count > 14000 or len(self.stack) >= 60:
             raise Unavailable("来源页面过大，稍后再试。")
-        if tag == "img":
-            self.stack[-1].children.append(_Node(tag, ((k, v or "") for k, v in attrs if k in ("data-src", "src"))))
+        if tag == "img" or (tag == "source" and self.stack[-1].tag == "picture"):
+            keep = ("data-src", "data-original", "data-lazy-src", "src", "data-srcset", "srcset")
+            self.stack[-1].children.append(_Node("img", ((k, v or "") for k, v in attrs if k in keep)))
+            return
+        if tag == "source":
             return
         node = _Node(tag, ((k, v or "") for k, v in attrs if k in ("href", "title", "class")))
         if tag not in _SKIP:
@@ -191,12 +194,26 @@ def _select(element, rule, field):
     return element.first(*_node(secondary)) if found is None and secondary else found
 
 
+def _image_candidates(image):
+    for name in ("data-src", "data-original", "data-lazy-src", "src"):
+        yield image.attrs.get(name, "").strip()
+    for name in ("data-srcset", "srcset"):
+        variants = []
+        for option in image.attrs.get(name, "")[:8192].split(",")[:10]:
+            parts = option.strip().split()
+            if len(parts) == 2 and re.fullmatch(r"[1-9][0-9]{0,3}w", parts[1]):
+                variants.append((abs(int(parts[1][:-1]) - 512), parts[0]))
+            elif len(parts) == 2 and re.fullmatch(r"[123]x", parts[1]):
+                variants.append((int(parts[1][0]), parts[0]))
+        for _, candidate in sorted(variants):
+            yield candidate
+
+
 def _cover(board, card):
     # Only images in this exact card are candidates. An expiring query stays in memory.
     allowed = (board.origin, *board.rule.get("cover_origins", ()))
     for image in card.find("img"):
-        for attr in ("data-src", "src"):
-            raw = image.attrs.get(attr, "").strip()
+        for raw in _image_candidates(image):
             if not raw or len(raw) > 2048 or re.search(r"[\\\s\x00-\x1f\x7f]", raw):
                 continue
             try:

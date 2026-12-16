@@ -1536,8 +1536,34 @@ class MediaExperienceDomainService:
     # 4. Covers (`cover`, `cover-any`, 16:9 wide companion, animated GIF)
     # ------------------------------------------------------------------
 
-    def upload_item_cover(self, canonical_key: str, data: str, ext: str = "", *, user_id: int = 1) -> dict[str, Any]:
+    def upload_item_cover(self, canonical_key: str, data: str, ext: str = "", *, user_id: int = 1,
+                          selected_frame: bool = False) -> dict[str, Any]:
+        if selected_frame and len(data) > 3_000_000:
+            raise ValueError("这张画面太大，请换一帧。")
         blob, real_ext = decode_base64_image(data, ext)
+        if selected_frame:
+            # Explicit player pick. Use the displayed frame only, never read a
+            # movie and never lock scraping or replace an existing personal cover.
+            with Image.open(io.BytesIO(blob)) as frame:
+                if frame.format != "JPEG" or max(frame.size) > 1600 or min(frame.size) < 2:
+                    raise ValueError("请使用播放器中的有效画面。")
+                frame.load()
+                wide = build_wide_jpeg(frame)
+            with self.db.user_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM meta_override WHERE user_id=? AND canonical_key=? AND cover!='' "
+                                "UNION ALL SELECT 1 FROM cover_override WHERE user_id=? AND kind IN ('film','item') "
+                                "AND key=? AND url!=''", (user_id, canonical_key, user_id, canonical_key)).fetchone():
+                    raise FileExistsError
+                url = "/api/user/photo/" + self._save_photo(blob, real_ext)
+                wide_url = "/api/user/photo/" + self._save_photo(wide, "jpg")
+                conn.execute(
+                    "INSERT INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
+                    "VALUES(?, ?, '{}', ?, ?, ?) ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                    "cover=excluded.cover, wide=excluded.wide, updated_at=excluded.updated_at",
+                    (user_id, canonical_key, url, wide_url, utc_now_iso()),
+                )
+            return {"canonical_key": canonical_key, "url": self._pub_url(url), "wide": self._pub_url(wide_url)}
         fname = self._save_photo(blob, real_ext)
         url = f"/api/user/photo/{fname}"
         wide_url = ""

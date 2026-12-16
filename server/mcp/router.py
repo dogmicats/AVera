@@ -42,7 +42,8 @@ def build_mcp_router() -> APIRouter:
                 elif sc in ("mcp:curate", "curate"):
                     scope = "curate"
                 elif sc in ("mcp:admin", "admin", "api"):
-                    scope = "admin"
+                    # A previously issued token cannot retain admin access after demotion.
+                    scope = "admin" if principal.is_admin else "read"
             else:
                 scope = "admin" if principal.role == "admin" else "read"
 
@@ -55,7 +56,7 @@ def build_mcp_router() -> APIRouter:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="MCP 请求体必须为 JSON-RPC 2.0 对象")
         allowed_libs = resolve_allowed_library_keys(ctx, principal) if principal else None
-        uid = int(principal.user_id) if principal else 1
+        uid = int(principal.user_id)
         return await asyncio.to_thread(
             ctx.mcp.handle_jsonrpc,
             payload,

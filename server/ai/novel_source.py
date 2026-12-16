@@ -84,6 +84,39 @@ _WRITE_LIMIT = 10
 _BOUNDARY = re.compile(r"^(?:不|别|停|不要|住手|不行|等等|不可以|我不愿意|放开|算了|やめて|いや|だめ|no|stop)$", re.I)
 
 
+# A quantity or deadline and its consequence often span adjacent cues.
+# Picking isolated lines from such an exchange can change the event itself.
+_QUANTITY = r"[0-9０-９一二三四五六七八九十百两半]{1,8}"
+_TERMS = re.compile(
+    rf"(?:数到?|等到?|再来|限时|还剩|最多|至少){_QUANTITY}(?:下|次|遍|秒|分钟|小时|天)?"
+    rf"|{_QUANTITY}(?:下|秒钟?|分钟|小时|点钟?|天)(?:之内|以内|以前|之前|之后|为止|就|再|后)"
+    r"|(?:如果|要是|只要|除非|否则|不然|答应|约好|说好|约定|轮到|算我|算你)"
+)
+
+
+def _turn(cues: list, texts: list[str], room: int) -> list[int]:
+    """Densest short, continuous exchange around explicit terms, never a guessed summary."""
+    width = min(4, room)
+    if width < 1:
+        return []
+    marks = {i for i, s in enumerate(texts) if _TERMS.search(s)}
+    if not marks:
+        return []
+    best: list[int] = []
+    score = (0, 0)
+    for first in sorted(marks):
+        window = [first]
+        for i in range(first + 1, min(first + width, len(cues))):
+            if cues[i].start_ms - cues[i-1].end_ms > 12000:
+                break
+            window.append(i)
+        # Prefer the action AND its consequence, not a lone number.
+        rank = (len(marks.intersection(window)), sum(len(texts[i]) > 2 for i in window))
+        if rank > score:
+            best, score = window, rank
+    return best
+
+
 def writing_evidence(cues: list, quote_ms: int = 0, *, condensed: bool = False) -> str:
     """Small adjacent excerpts, separated at gaps. Preserve pivotal short replies.
 
@@ -116,8 +149,19 @@ def writing_evidence(cues: list, quote_ms: int = 0, *, condensed: bool = False) 
         if boundary is not None:
             add(boundary)
             beside(boundary)
+        turn = _turn(cues, texts, limit - len(chosen))
+        for i in turn:
+            add(i)
         if pivot is not None:
             beside(pivot)
+        if turn and not condensed:
+            add(len(cues) - 1)
+            # Preserve secondary conditions before spending space on filler.
+            for i, text in enumerate(texts):
+                if _TERMS.search(text):
+                    add(i)
+                    if len(chosen) >= limit:
+                        break
 
         # Sample across the entire scene like the original writer, but do
         # not let frequent filler crowd out distinct statements or the end.

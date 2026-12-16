@@ -27,7 +27,8 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
 from server.domains.creator_visuals import is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
-from server.domains.library_art import cached_stills, cover_hint, creator_facts
+from server.domains.library_art import cached_stills, cover_hint, creator_facts, reader_art
+from server.media.creator_titles import folder_label, locked_title, presentation_title, serial_order
 from server.media.metadata_common import ascii_tag_matches, is_address_token
 
 VALID_CREATOR_KINDS = ("jav_actor", "western_star", "western_performer", "comic_creator", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
@@ -567,6 +568,7 @@ class CreatorHubService:
     def list_creators(
         self,
         *,
+        user_id: int | None = None,
         creator_kind: str = "",
         content_type: str = "",
         owned_only: bool = False,
@@ -603,7 +605,53 @@ class CreatorHubService:
             if "preview_images" in card:
                 card["preview_images"] = [self._pub_url(ref) for ref in card["preview_images"]]
             card["avatar_url"] = self._pub_url(card.pop("_avatar")) or next(iter(card["preview_posters"]), "")
+        self._personal_art(result["items"], user_id, allowed_library_keys, owned_only, content_type=content_type)
         return result
+
+    def _personal_art(self, cards, user_id, allowed, owned_only, *, content_type="", works=()):
+        creators = {card["id"]: card for card in cards if card["creator_kind"] in CATALOG_KINDS}
+        if not user_id or not creators:
+            return
+        covers = reader_art(self.db, user_id)
+        if not covers:
+            return
+        # Work posters are explicit choices. Never cast one as an avatar.
+        for work in works:
+            picked = covers.get(work["canonical_key"])
+            if picked and (picked[2] or not work.get("poster")):
+                work["poster"] = self._pub_url(picked[0])
+                work["has_poster"] = True
+
+        # Find even a single saved cover outside the most recent eight works.
+        # Only a single credit can supply the creator wall's preview.
+        visible, args = _visible_work(allowed, owned_only)
+        ct = (content_type or "").strip().lower()
+        seen = defaultdict(list)
+        with self.db.catalog_db() as conn:
+            for row in conn.execute(
+                "SELECT ia.actor_id,ci.canonical_key,ci.content_type,ci.poster_path,ci.fanart_path "
+                "FROM catalog_items ci JOIN item_actors ia ON ia.item_id=ci.id "
+                "WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) "
+                "AND ia.actor_id IN (SELECT value FROM json_each(?)) "
+                "AND NOT EXISTS(SELECT 1 FROM item_actors other WHERE other.item_id=ci.id "
+                "AND other.actor_id<>ia.actor_id) "
+                f"AND {visible} ORDER BY ci.updated_at DESC,ci.id DESC",
+                (json.dumps(list(covers)), json.dumps(list(creators)), *args),
+            ):
+                cid = row["actor_id"]
+                kind = row["content_type"]
+                if len(seen[cid]) >= 3 or (ct and ct != kind and not (ct == "cn" and kind == "cn_studio")):
+                    continue
+                poster, _, custom = covers[row["canonical_key"]]
+                if custom or not (row["poster_path"] or row["fanart_path"]):
+                    if poster not in seen[cid]:
+                        seen[cid].append(poster)
+        for cid, refs in seen.items():
+            if refs:
+                card = creators[cid]
+                card["preview_images"] = list(dict.fromkeys([
+                    *(self._pub_url(src) for src in refs), *card.get("preview_images", []),
+                ]))[:3]
 
     def _list_creators(
         self,
@@ -753,7 +801,7 @@ class CreatorHubService:
         page = out[offset : offset + limit]
         for card in page:
             if card["creator_kind"] in CATALOG_KINDS and not card["bio"] and card["item_count"]:
-                card["_library_facts"] = creator_facts(actor_items[card["id"]], card["item_count"])
+                card["_library_facts"] = creator_facts(actor_items[card["id"]], card["item_count"], card["name"])
         if kind_filter in ("cn_selfie", "creators"):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
@@ -767,7 +815,6 @@ class CreatorHubService:
     def _work_art(self, works, allowed_library_keys, *, show_folder=False):
         """Fill visible work cards from the same catalog scope, without reading source files."""
         from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
-        from server.domains.library_art import label
 
         bare = {work["id"]: work for work in works if not (work.get("poster") or work.get("fanart"))}
         if not bare:
@@ -799,8 +846,8 @@ class CreatorHubService:
                 continue
             if show_folder and cloud and source is not None and not hint["group"]:
                 parts = str(source["rel_path"] or "").replace(chr(92), "/").split("/")
-                parent = label(parts[-2], 32) if len(parts) > 1 else ""
-                if parent not in {".", "..", hint["title"], hint["creator"]}:
+                parent = folder_label(parts, {hint["title"], hint["creator"]})
+                if parent:
                     hint["group"] = parent
             work["cover_hint"] = hint
 
@@ -812,6 +859,9 @@ class CreatorHubService:
         allowed_library_keys: set[str] | None = None,
         owned_only: bool = False,
         show_folder: bool = False,
+        user_id: int | None = None,
+        limit: int = 120,
+        offset: int = 0,
     ) -> dict[str, Any]:
         visible, params = _visible_work(allowed_library_keys, owned_only)
         works_sql = ("SELECT ia.item_id FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
@@ -823,27 +873,32 @@ class CreatorHubService:
             if not row:
                 raise FileNotFoundError(f"创作者不存在：#{creator_id}")
             als = _parse_aliases_json(row["aliases_json"])
-            items = [
-                dict(r)
-                for r in cconn.execute(
-                    "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.content_type, ci.runtime_sec, "
-                    "ci.release_date, ci.studio, ci.tags_json, ci.poster_path, ci.fanart_path, ci.updated_at "
-                    "FROM catalog_items ci "
-                    f"WHERE ci.id IN ({works_sql}) "
-                    "ORDER BY ci.release_date DESC, ci.updated_at DESC, ci.id DESC LIMIT 120",
-                    work_params,
-                ).fetchall()
-            ]
-            if (owned_only or allowed_library_keys is not None) and not items:
+            limit, offset = min(200, max(1, limit)), max(0, offset)
+            # Order the complete visible set before slicing. Only this page is
+            # signed and given artwork. Folder keys never leave this function.
+            scope, parts = _library_scope(allowed_library_keys)
+            fact_items = [dict(r) for r in cconn.execute(
+                "SELECT ci.id,ci.title,ci.content_type,ci.release_date,ci.tags_json,ci.locked_fields_json, "
+                "CASE WHEN ci.content_type='cn_selfie' THEN "
+                "(SELECT library_key||'/'||rel_path FROM catalog_sources "
+                f"WHERE item_id=ci.id AND ({scope}) ORDER BY id LIMIT 1) END AS _path "
+                f"FROM catalog_items ci WHERE ci.id IN ({works_sql}) "
+                "ORDER BY ci.release_date DESC, ci.updated_at DESC, ci.id DESC", (*parts, *work_params),
+            )]
+            total = len(fact_items)
+            if (owned_only or allowed_library_keys is not None) and not total:
                 raise FileNotFoundError(f"创作者不存在：#{creator_id}")
-            total = cconn.execute(f"SELECT COUNT(*) FROM ({works_sql})", work_params).fetchone()[0]
-            fact_items = items
-            if (row["creator_kind"] in CATALOG_KINDS and total > len(items)
-                    and not _parse_bio_text(row["bio_json"])):
-                fact_items = [dict(r) for r in cconn.execute(
-                    f"SELECT id, title, release_date, tags_json FROM catalog_items WHERE id IN ({works_sql})",
-                    work_params,
-                )]
+            if row["creator_kind"] in CATALOG_KINDS:
+                for it in fact_items:
+                    it["_bundle"] = str(it.pop("_path") or "").replace(chr(92), "/").rpartition("/")[0]
+                fact_items = serial_order(fact_items, row["canonical_name"])
+            items = fact_items[offset:offset + limit]
+            by_id = {it["id"]: it for it in items}
+            for attrs in cconn.execute(
+                "SELECT id,canonical_key,number,runtime_sec,studio,poster_path,fanart_path FROM catalog_items "
+                "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(by_id)),),
+            ):
+                by_id[attrs["id"]].update(attrs)
             open_dups = cconn.execute(
                 f"WITH works AS ({works_sql}) "
                 "SELECT COUNT(*) FROM duplicate_candidates WHERE status='open' "
@@ -893,20 +948,22 @@ class CreatorHubService:
                 "tags": _parse_aliases_json(row["tags_json"]) if "tags_json" in row.keys() else [],
                 "external_ids": json.loads(str(row["external_ids_json"] or "{}")) if "external_ids_json" in row.keys() and row["external_ids_json"] else {},
             },
-            "works": works,
+            "works": works, "total": total, "offset": offset, "limit": limit,
+            "has_more": offset + len(works) < total,
         }
         card = result["creator"]
         if card["creator_kind"] in CATALOG_KINDS:
             if not card["bio"] and total:
-                card["_library_facts"] = creator_facts(fact_items, total)
+                card["_library_facts"] = creator_facts(fact_items, total, card["name"])
             self._work_art(works, allowed_library_keys, show_folder=show_folder)
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
             with self.db.catalog_db() as conn:
-                card["_works"] = [work["id"] for work in works[:8]]
+                card["_works"] = [work["id"] for work in fact_items[:8]]
                 _local_previews(conn, [card], wall=True, cloud_roots=roots)
             Directory.read(self.db).decorate(card)
             card["preview_images"] = [self._pub_url(ref) for ref in card.get("preview_images", [])]
+            self._personal_art([card], user_id, allowed_library_keys, owned_only, works=works)
         return result
 
     def unlink_item(self, creator_id: int, item_id: int) -> dict[str, Any]:
@@ -1317,7 +1374,7 @@ class CreatorHubService:
                 allowed_ids = None
             rows = cconn.execute(
                 "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.release_date, ci.studio, "
-                "ci.poster_path, ci.fanart_path, ci.runtime_sec, ci.updated_at "
+                "ci.poster_path, ci.fanart_path, ci.runtime_sec, ci.updated_at, ci.locked_fields_json "
                 "FROM catalog_items ci "
                 "WHERE LOWER(COALESCE(ci.content_type,'')) = ? "
                 "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
@@ -1331,7 +1388,10 @@ class CreatorHubService:
                 continue
             if needle and needle not in str(r["title"] or "").lower() and needle not in str(r["number"] or "").lower():
                 continue
-            filtered.append(dict(r))
+            item = dict(r)
+            if ct_low == "cn_selfie" and not locked_title(r["locked_fields_json"]):
+                item["title"] = presentation_title(item["title"]) or item["title"]
+            filtered.append(item)
         total = len(filtered)
         page = filtered[off : off + lim]
         out = []

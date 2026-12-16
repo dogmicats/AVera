@@ -1,8 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Clock, Film, Info, Layers, Play, RefreshCw, Trash2, Users, X } from 'lucide-react';
-import { useQueryClient } from '@tanstack/react-query';
-import { toggleWatchLater } from '@/api/client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchWatchLater, toggleWatchLater } from '@/api/client';
 import { transport } from '@/adapters/transport';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
@@ -357,9 +357,19 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const clear = useCallback(() => {
+    const prev = [...idsRef.current];
+    if (prev.length === 0) return;
+    idsRef.current = [];
     setIds([]);
     if (activeStorageKey) writeIdsToStorage(activeStorageKey, []);
-    pushToast('已清空今晚候选', 'info');
+    pushToast(`已清空 ${prev.length} 部今晚候选`, 'info', {
+      label: '撤销',
+      run: () => {
+        idsRef.current = prev;
+        setIds(prev);
+        if (activeStorageKey) writeIdsToStorage(activeStorageKey, prev);
+      },
+    });
   }, [activeStorageKey, pushToast]);
 
   const openDrawer = useCallback(() => {
@@ -478,7 +488,13 @@ export const TonightDock: React.FC = () => {
 
   const qc = useQueryClient();
   const { pushToast } = useApp();
+  const [dockTab, setDockTab] = useState<'tonight' | 'watch_later'>('tonight');
   const [saving, setSaving] = useState<number | null>(null);
+  const watchLaterQuery = useQuery({
+    queryKey: ['watch-later'],
+    queryFn: fetchWatchLater,
+    enabled: drawerOpen && !suppressed && dockTab === 'watch_later',
+  });
   const [itemsById, setItemsById] = useState<Record<number, TonightMediaItem>>({});
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -580,24 +596,57 @@ export const TonightDock: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
             className="w-full md:max-w-5xl max-h-[86vh] md:max-h-[84vh] rounded-t-3xl md:rounded-3xl glass-bar edge-light flex flex-col overflow-hidden shadow-2xl"
           >
-            {/* 头部 */}
-            <div className="px-4 sm:px-6 py-4 border-b border-[var(--stroke)] flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  <h2 className="text-sm sm:text-base font-bold text-[var(--text-primary)] truncate">今晚候选</h2>
-                  <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-semibold tabular-nums">
-                    {loading ? count : orderedItems.length} / {MAX_TONIGHT_IDS}
-                  </span>
+            {/* 头部：今晚临时比选 / 稍后再看（持久）双标签统一收口 */}
+            <div className="px-4 sm:px-6 py-4 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="inline-flex items-center p-1 rounded-full bg-white/[0.05] border border-[var(--stroke)]">
+                  <button
+                    type="button"
+                    onClick={() => setDockTab('tonight')}
+                    className={[
+                      'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition-colors cursor-pointer',
+                      dockTab === 'tonight'
+                        ? 'bg-[rgba(var(--accent-rgb),0.26)] text-[var(--ink)]'
+                        : 'text-[var(--text-dim)] hover:text-white',
+                    ].join(' ')}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    今晚比选
+                    <span className="tabular-nums opacity-85">{loading ? count : orderedItems.length}/{MAX_TONIGHT_IDS}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDockTab('watch_later')}
+                    className={[
+                      'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition-colors cursor-pointer',
+                      dockTab === 'watch_later'
+                        ? 'bg-[rgba(var(--accent-rgb),0.26)] text-[var(--ink)]'
+                        : 'text-[var(--text-dim)] hover:text-white',
+                    ].join(' ')}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    稍后再看
+                  </button>
                 </div>
-                <p className="text-[11px] text-[var(--text-dim)] mt-0.5 truncate">
-                  仅本次浏览有效 · <button type="button" onClick={() => { closeDrawer(); navigate('/mine?tab=footprint&sub=watch_later'); }} className="text-[var(--ink)] cursor-pointer hover:underline">查看稍后再看</button>
-                </p>
+                <span className="hidden sm:inline text-[11px] text-[var(--text-faint)] truncate">
+                  {dockTab === 'tonight' ? '仅本次浏览有效的临时比选篮' : '跨设备持久保存的待看队列'}
+                </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {count > 0 ? (
+                {dockTab === 'tonight' && count > 0 ? (
                   <GlassCapsule size="sm" onClick={clear}>
                     <Trash2 className="w-3.5 h-3.5" /> 清空
+                  </GlassCapsule>
+                ) : null}
+                {dockTab === 'watch_later' ? (
+                  <GlassCapsule
+                    size="sm"
+                    onClick={() => {
+                      closeDrawer();
+                      navigate('/mine?tab=footprint&sub=watch_later');
+                    }}
+                  >
+                    去完整页 →
                   </GlassCapsule>
                 ) : null}
                 <button
@@ -613,7 +662,89 @@ export const TonightDock: React.FC = () => {
 
             {/* 内容区 */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-              {loading && orderedItems.length === 0 ? (
+              {dockTab === 'watch_later' ? (
+                watchLaterQuery.isLoading ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+                    {Array.from({ length: 4 }).map((_, idx) => (
+                      <div key={idx} className="glass-card p-2.5 space-y-2.5">
+                        <SkeletonBlock className="w-full aspect-[116/164] rounded-xl" />
+                        <SkeletonBlock className="h-3.5 w-3/4 rounded" />
+                      </div>
+                    ))}
+                  </div>
+                ) : (watchLaterQuery.data ?? []).length === 0 ? (
+                  <EmptyGlassState
+                    icon={<Clock className="w-6 h-6" />}
+                    title="稍后再看还是空的"
+                    desc="在今晚比选或影片详情点击「移入稍后再看」，这里会为你跨设备持久保存。"
+                  />
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+                    {(watchLaterQuery.data ?? []).map((item) => {
+                      const posterUrl = item.poster ? transport.resolveMediaUrl(item.poster) : '';
+                      const showPoster = Boolean(posterUrl && !brokenPosters[item.id]);
+                      return (
+                        <article key={item.id} className="glass-card overflow-hidden flex flex-col border border-[var(--stroke)]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closeDrawer();
+                              navigate(`/item/${item.id}`);
+                            }}
+                            className="relative aspect-[116/164] bg-[var(--card)] overflow-hidden text-left cursor-pointer"
+                          >
+                            {showPoster ? (
+                              <img
+                                src={posterUrl}
+                                alt={item.title || item.number}
+                                loading="lazy"
+                                onError={() => setBrokenPosters((prev) => ({ ...prev, [item.id]: true }))}
+                                className="w-full h-full object-cover object-top"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-[var(--text-dim)] bg-white/[0.03]">
+                                <Film className="w-7 h-7 opacity-60" strokeWidth={1.4} />
+                                <span className="text-[11px] truncate max-w-full">{item.number || '暂无封面'}</span>
+                              </div>
+                            )}
+                          </button>
+                          <div className="p-2.5 flex-1 flex flex-col gap-1.5 min-w-0">
+                            <div className="text-[11px] font-bold text-[var(--ink)] truncate tabular-nums">{item.number}</div>
+                            <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">{item.title || item.number}</div>
+                            <div className="mt-auto pt-2 flex items-center gap-1.5">
+                              <PrimaryCta
+                                size="sm"
+                                className="flex-1 justify-center !px-2"
+                                onClick={() => {
+                                  closeDrawer();
+                                  navigate(`/play/${item.id}`);
+                                }}
+                              >
+                                <Play className="w-3 h-3 fill-current" /> 播放
+                              </PrimaryCta>
+                              <GlassCapsule
+                                size="sm"
+                                title="移出稍后再看"
+                                onClick={async () => {
+                                  try {
+                                    await toggleWatchLater(item.id, false);
+                                    for (const key of ['watch-later', 'item', 'browse']) void qc.invalidateQueries({ queryKey: [key] });
+                                    pushToast('已移出稍后再看', 'info');
+                                  } catch {
+                                    pushToast('操作失败，请稍后重试', 'danger');
+                                  }
+                                }}
+                              >
+                                <X className="w-3 h-3" />
+                              </GlassCapsule>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )
+              ) : loading && orderedItems.length === 0 ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
                   {Array.from({ length: Math.min(Math.max(count, 2), 4) }).map((_, idx) => (
                     <div key={idx} className="glass-card p-2.5 space-y-2.5">
@@ -643,7 +774,7 @@ export const TonightDock: React.FC = () => {
                 <EmptyGlassState
                   icon={<Layers className="w-6 h-6" />}
                   title="暂无可查看的今晚候选"
-                  desc="从海报加号、首页或划卡加入，选好后可以在这里比较。想下次再看，点「留到以后」。"
+                  desc="从海报加号、首页或划卡加入，选好后可以在这里并排比较。想持久保留，点「移入稍后再看」。"
                   action={
                     count > 0 ? (
                       <GlassCapsule size="sm" onClick={clear}>
@@ -752,23 +883,21 @@ export const TonightDock: React.FC = () => {
 
                           {tags.length > 0 ? (
                             <div className="flex flex-wrap gap-1">
-                              {tags.slice(0, 4).map((tag) => (
+                              {tags.slice(0, 3).map((tag) => (
                                 <span
                                   key={tag}
-                                  className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-dim)] truncate max-w-full"
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/[0.05] text-[var(--text-dim)] truncate max-w-full"
                                 >
                                   {tag}
                                 </span>
                               ))}
-                              {tags.length > 4 ? (
-                                <span className="px-1.5 py-0.5 rounded-full text-[10px] text-[var(--text-faint)] tabular-nums">
-                                  +{tags.length - 4}
+                              {tags.length > 3 ? (
+                                <span className="px-1 py-0.5 text-[10px] text-[var(--text-faint)] tabular-nums">
+                                  +{tags.length - 3}
                                 </span>
                               ) : null}
                             </div>
-                          ) : (
-                            <div className="text-[10px] text-[var(--text-faint)]">暂无标签</div>
-                          )}
+                          ) : null}
 
                           <div className="mt-auto pt-2 border-t border-[var(--stroke)] space-y-2">
                             <button type="button" disabled={saving !== null}
@@ -781,12 +910,12 @@ export const TonightDock: React.FC = () => {
                                   if (seq !== fetchSeqRef.current) return;
                                   setItemsById((prev) => ({ ...prev, [item.id]: { ...item, watch_later: !item.watch_later } }));
                                   for (const key of ['watch-later', 'item', 'browse']) void qc.invalidateQueries({ queryKey: [key] });
-                                  pushToast(item.watch_later ? '已从稍后再看移出，仍在今晚候选' : '已留在「我的 · 稍后再看」', 'accent');
+                                  pushToast(item.watch_later ? '已移出稍后再看，仍在今晚比选' : '已移入「稍后再看」', 'accent');
                                 } catch {
                                   if (seq === fetchSeqRef.current) pushToast('未能保存，请稍后再试，今晚选择仍在', 'danger');
                                 } finally { setSaving(null); }
                               }} className="text-xs text-[var(--ink)] cursor-pointer hover:underline">
-                              {saving === item.id ? '保存中…' : item.watch_later ? '已留到以后 · 取消' : '留到以后'}
+                              {saving === item.id ? '保存中…' : item.watch_later ? '已在稍后再看 · 移出' : '移入稍后再看'}
                             </button>
                             {item.is_online === false ? (
                               <GlassCapsule size="sm" className="w-full justify-center !px-1" onClick={() => {

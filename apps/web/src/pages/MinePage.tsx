@@ -316,28 +316,35 @@ export const MinePage: React.FC = () => {
   return (
     <div className="min-w-0 space-y-5">
       <AmbientBackdrop />
-      <header className="glass-card p-5 relative grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-4">
-        <span
-          aria-hidden="true"
-          className="grid place-items-center size-11 sm:size-14 sm:row-span-2 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-xl font-bold text-[var(--ink)] shadow-[0_0_28px_var(--soft)]"
-        >
-          {Array.from(name.trim())[0]?.toUpperCase()}
-        </span>
-        <h1 className="truncate text-lg font-bold tracking-tight" title={name}>{name}</h1>
-        <GlassCapsule size="sm" className="sm:row-span-2" onClick={() => go('settings')}>
-          <Settings className="size-3.5" /> 设置
-        </GlassCapsule>
-        <div className="col-span-full sm:col-span-1 sm:col-start-2 flex flex-wrap gap-2">
-          {metrics.map(({ label, value, jump }) => (
-            <GlassCapsule key={label} size="sm" onClick={jump} className="whitespace-nowrap">
-              {label} <span className="font-semibold text-[var(--ink)] tabular-nums">{value ?? '—'}</span>
-            </GlassCapsule>
-          ))}
+      <header className="glass-card p-4 sm:p-5 relative flex flex-col sm:flex-row sm:items-center gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <span
+            aria-hidden="true"
+            className="grid place-items-center size-11 sm:size-13 shrink-0 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-lg font-bold text-[var(--ink)] shadow-[0_0_24px_var(--soft)]"
+          >
+            {Array.from(name.trim())[0]?.toUpperCase()}
+          </span>
+          <div className="min-w-0">
+            <h1 className="truncate text-lg font-bold tracking-tight" title={name}>{name}</h1>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1 text-xs text-[var(--text-dim)]">
+              {metrics.map(({ label, value, jump }) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={jump}
+                  className="inline-flex items-baseline gap-1 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <span>{label}</span>
+                  <span className="font-semibold text-[var(--ink)] tabular-nums">{value ?? '—'}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       </header>
 
-      <nav aria-label="我的空间" className="glass-bar edge-light-subtle edge-light rounded-full w-fit max-w-full">
-        <div ref={pillarBar} className="relative flex flex-nowrap gap-1.5 overflow-x-auto rounded-full p-1.5">
+      <nav aria-label="我的空间" className="glass-bar edge-light-subtle edge-light rounded-2xl w-fit max-w-full">
+        <div ref={pillarBar} className="relative flex flex-nowrap gap-1 overflow-x-auto no-scrollbar rounded-2xl p-1">
           {pillars.map(([key, label, Icon]) => (
             <GlassCapsule
               key={key}
@@ -1536,26 +1543,12 @@ function Taste() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--stroke)] text-xs">
           <span className="text-[var(--text-dim)]">探索惊喜比例（越高越常出现新演员与新厂牌）</span>
-          <div className="flex items-center gap-2.5">
-            <input
-              type="range"
-              min={0}
-              max={50}
-              step={5}
-              value={ratioPct}
-              onChange={async (e) => {
-                const nextRatio = Number(e.target.value) / 100;
-                try {
-                  await setDailyPreset(taste.preset, nextRatio);
-                  void qc.invalidateQueries({ queryKey: ['taste'] });
-                } catch {
-                  pushToast('保存探索比例失败', 'danger');
-                }
-              }}
-              className="w-36 accent-[var(--accent)] cursor-pointer"
-            />
-            <span className="w-10 text-right font-mono text-[var(--ink)] tabular-nums">{ratioPct}%</span>
-          </div>
+          <ExploreRatioSlider
+            preset={taste.preset}
+            ratioPct={ratioPct}
+            onSaved={() => void qc.invalidateQueries({ queryKey: ['taste'] })}
+            onError={() => pushToast('保存探索比例失败', 'danger')}
+          />
         </div>
       </section>
 
@@ -1688,5 +1681,57 @@ function AboutVersion() {
         </div>
       </div>
     </section>
+  );
+}
+
+function ExploreRatioSlider({
+  preset,
+  ratioPct,
+  onSaved,
+  onError,
+}: {
+  preset: string;
+  ratioPct: number;
+  onSaved: () => void;
+  onError: () => void;
+}) {
+  const [draft, setDraft] = useState(ratioPct);
+  const commitTimerRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    setDraft(ratioPct);
+  }, [ratioPct]);
+  React.useEffect(() => {
+    return () => {
+      if (commitTimerRef.current) window.clearTimeout(commitTimerRef.current);
+    };
+  }, []);
+  const commit = (val: number) => {
+    if (commitTimerRef.current) window.clearTimeout(commitTimerRef.current);
+    commitTimerRef.current = window.setTimeout(async () => {
+      try {
+        await setDailyPreset(preset, val / 100);
+        onSaved();
+      } catch {
+        onError();
+      }
+    }, 300);
+  };
+  return (
+    <div className="flex items-center gap-2.5">
+      <input
+        type="range"
+        min={0}
+        max={50}
+        step={5}
+        value={draft}
+        onChange={(e) => {
+          const v = Number(e.target.value);
+          setDraft(v);
+          commit(v);
+        }}
+        className="w-36 accent-[var(--accent)] cursor-pointer"
+      />
+      <span className="w-10 text-right font-mono text-[var(--ink)] tabular-nums">{draft}%</span>
+    </div>
   );
 }

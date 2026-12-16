@@ -554,12 +554,9 @@ export const CategorySourceConfigPanel: React.FC<{
                           >
                             <button
                               type="button"
-                              disabled={isAdding || (!isWinDrive && already)}
-                              onClick={() =>
-                                isWinDrive
-                                  ? setBrowsePath(ent.path)
-                                  : void handleQuickAddFolder(cat, ent)
-                              }
+                              disabled={isAdding}
+                              title="点击进入子文件夹，点右侧「添加」将此目录加入片源"
+                              onClick={() => setBrowsePath(ent.path)}
                               className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-60 disabled:cursor-default"
                             >
                               {ent.is_cloud_hint ? (

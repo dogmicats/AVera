@@ -6,6 +6,10 @@ then read its releases. Unknown layouts and ambiguous names never mean zero.
 from __future__ import annotations
 
 import hashlib
+import ssl
+import socket
+
+import httpx
 from html import unescape
 import re
 import unicodedata
@@ -88,6 +92,43 @@ def parse_release_page(html: str, base: str, normalize) -> tuple[list[dict], boo
     return items, bool(_NEXT.search(html)), ""
 
 
+def connection_reason(error: BaseException) -> str:
+    """Never expose addresses, credentials or server text in the shared status."""
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return "连接超时，请稍后再试。"
+    if isinstance(error, httpx.ProxyError):
+        return "代理连接失败，请检查刮削代理设置。"
+    if isinstance(error, PermissionError):
+        return "站点地址未通过核对，请检查来源设置。"
+    cause = error
+    for _ in range(5):
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return "站点证书无法确认，请检查站点地址和网络。"
+        if isinstance(cause, ssl.SSLError):
+            return "建立安全连接时中断，请检查网络。"
+        if isinstance(cause, socket.gaierror):
+            return "服务器无法解析域名，请检查网络。"
+        cause = cause.__cause__
+        if cause is None:
+            break
+    # SSLCertVerificationError is also a ValueError on CPython.
+    if isinstance(error, ValueError):
+        return "站点响应格式异常，请核对站点规则。"
+    return "连接中断，请检查网络或稍后重试。"
+
+
+def response_reason(code: int, body: str) -> str:
+    if not code:
+        return body or "未收到站点响应，请检查网络或稍后重试。"
+    if code == 429:
+        return "站点暂时限流，请稍后再试。"
+    if code in (401, 403):
+        return "站点拒绝访问，请检查是否需要登录或验证。"
+    if code == 200:
+        return "没有读到预期内容，请检查来源设置。"
+    return f"来源返回 HTTP {code}，请检查站点地址或稍后重试。"
+
+
 def read_pages(fetch, base: str, url: str, normalize, *, max_pages: int,
                initial_html: str | None = None, known: set[str] | None = None,
                cursor: dict | None = None) -> tuple[list[dict], str]:
@@ -107,7 +148,7 @@ def read_pages(fetch, base: str, url: str, normalize, *, max_pages: int,
         else:
             code, html = fetch(page_url)
         if code != 200:
-            return list(results.values()), "来源读取中断，已保留原有记录，请稍后重试。"
+            return list(results.values()), f"来源读取中断，已保留原有记录。{response_reason(code, html)}"
         items, more, error = parse_release_page(html, base, normalize)
         before = len(results)
         for item in items:
@@ -148,7 +189,11 @@ def catalogue_releases(service, kind: str, target: str, full: bool, normalize,
         base = base.rstrip("/")
         url = f"{base}/search?q={quote(target, safe='')}&f={category}"
         code, html = service._http_fetch(url)
-        if code != 200 or not html or _blocked(html):
+        if code != 200 or not html:
+            error = response_reason(code, html)
+            continue
+        if _blocked(html):
+            error = "来源要求登录或验证，请先核对站点访问状态。"
             continue
         if prefix:
             path, reason = _catalogue(html, prefix, target)

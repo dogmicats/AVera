@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import importlib.util
+import secrets
+import threading
 import io
 import json
 import re
@@ -75,6 +79,19 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
     }
 
 
+def _installation_change(method):
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with self._installation_lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
+def _revision(row) -> str:
+    identity = [row[k] for k in ("plugin_id", "version", "source_type", "enabled", "status", "updated_at")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 class PluginManager:
     """Scans `/plugins` (and optional examples), loads plugins in strict fault boundaries, and hot-reloads cleanly."""
 
@@ -92,6 +109,7 @@ class PluginManager:
     ) -> None:
         self.db = db
         self.plugins_dir = Path(plugins_dir)
+        self._installation_lock = threading.RLock()
         self.examples_dir = Path(examples_dir) if examples_dir else None
         self.extra_examples_dir = extra_examples_dir
         self.pool = pool
@@ -127,7 +145,7 @@ class PluginManager:
                 kw["proxy"] = px
         return httpx.Client(**kw)
 
-    def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "",
+    def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "", version: str = "",
                   declarations: list[dict] | None = None,
                   registrations: set[str] | None = None) -> SimpleNamespace:
         labels = registrations if registrations is not None else set()
@@ -176,6 +194,7 @@ class PluginManager:
                 "action_id": action_id,
                 "fn": fn,
                 "requires_admin": bool(spec.get("requires_admin")),
+                "version": version,
                 "delivery": spec.get("delivery") is True or mount in ("pool", "pool_batch", "wanted"),
                 "mount": mount,
             }
@@ -454,6 +473,7 @@ class PluginManager:
                         dirs.append((src_type, child))
         return dirs
 
+    @_installation_change
     def reload_all(self) -> dict[str, Any]:
         """Scan plugin directories, validate manifests, load enabled plugins with full fault isolation."""
         self._loaded_modules.clear()
@@ -473,7 +493,7 @@ class PluginManager:
         with self.db.user_db() as uconn:
             existing_rows = {
                 r["plugin_id"]: dict(r)
-                for r in uconn.execute("SELECT plugin_id, enabled, config_json, manifest_json, source_type FROM plugin_registry").fetchall()
+                for r in uconn.execute("SELECT plugin_id, enabled, config_json, manifest_json, source_type, status FROM plugin_registry").fetchall()
             }
 
         # IMPORTANT: Do NOT hold an outer user.db write transaction while running plugin setup_fn(),
@@ -489,12 +509,16 @@ class PluginManager:
                 raw_data = json.loads(manifest_file.read_text(encoding="utf-8"))
                 manifest = validate_plugin_manifest(raw_data)
             except Exception as exc:
+                if existing_rows.get(raw_id, {}).get("status") == "removed":
+                    continue
                 failed_n += 1
                 pending_error_writes.append((raw_id, raw_id, src_type, str(pdir), str(exc), now))
                 continue
 
             pid = manifest["id"]
             ex = existing_rows.get(pid)
+            if ex and ex["status"] == "removed":
+                continue
             enabled = bool(ex["enabled"]) if ex is not None else bool(manifest.get("default_enabled", True))
             cfg = json.loads(ex["config_json"] or "{}") if ex is not None else {}
 
@@ -517,7 +541,7 @@ class PluginManager:
                     setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
                     labels: set[str] = set()
                     if callable(setup_fn):
-                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"],
+                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], version=manifest["version"],
                                                 declarations=manifest["actions"], registrations=labels))
                     if labels:
                         manifest["_registered_purposes"] = sorted(labels)
@@ -525,9 +549,7 @@ class PluginManager:
                     status = "loaded"
                     loaded_n += 1
                 except Exception as exc:
-                    unregister_plugin_content_types(pid)
-                    self._creator_trend_providers.pop(pid, None)
-                    self._media_exports.pop(pid, None)
+                    self._detach(pid)
                     status = "error"
                     last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
@@ -798,11 +820,69 @@ class PluginManager:
             return {"type": "object", "properties": flat_props}
         return {"type": "object", "properties": {}}
 
-    def list_plugins(self) -> list[dict[str, Any]]:
+    def _detach(self, pid: str) -> None:
+        # Do not run setup() for other plugins just to unload this one. Hooks
+        # already executing can finish, but future lookups must not find them.
+        unregister_plugin_content_types(pid)
+        module = self._loaded_modules.pop(pid, None)
+        if module and sys.modules.get(module.__name__) is module:
+            sys.modules.pop(module.__name__, None)
+        self._creator_trend_providers.pop(pid, None)
+        self._media_exports.pop(pid, None)
+        self._action_handlers = {k: v for k, v in self._action_handlers.items() if not k.startswith(pid + ":")}
+        self._schedule_handlers = {k: v for k, v in self._schedule_handlers.items() if v["plugin_id"] != pid}
+        self._wash_filters = [p for p in self._wash_filters if p[0] != pid]
+        self._event_hooks = {name: [p for p in entries if p[0] != pid]
+                             for name, entries in self._event_hooks.items()}
+
+    def removed_plugins(self):
+        with self.db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT plugin_id,name,version,source_type,enabled,status,updated_at FROM plugin_registry "
+                "WHERE status='removed' ORDER BY updated_at DESC,plugin_id"
+            ).fetchall()
+        return [{"id": r["plugin_id"], "name": r["name"], "version": r["version"],
+                 "source_type": r["source_type"], "revision": _revision(r)} for r in rows]
+
+    def _original_package_exists(self, row) -> bool:
+        # Only rediscover in the configured roots. A registry path must never
+        # initiate file deletion, or redirect a restore to a different manifest.
+        for origin, folder in self._discover_dirs():
+            if origin != row["source_type"] or str(folder) != row["source_path"]:
+                continue
+            try:
+                manifest = validate_plugin_manifest(json.loads((folder / "manifest.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                return False
+            return manifest["id"] == row["plugin_id"]
+        return False
+
+    @_installation_change
+    def change_installation(self, plugin_id: str, revision: str, *, restore: bool) -> dict:
+        # Keep configuration separate from availability. External folders may
+        # be read-only or shared. Neither the package nor media is ours to erase.
+        with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT plugin_id,version,source_type,source_path,enabled,status,updated_at "
+                               "FROM plugin_registry WHERE plugin_id=?", (plugin_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError("插件已不在列表，请刷新。")
+            if (row["status"] == "removed") != restore or not secrets.compare_digest(_revision(row), revision):
+                raise PluginManifestError("插件状态已经变化，请刷新列表后重新确认。")
+            if restore and not self._original_package_exists(row):
+                raise PluginManifestError("原插件已移走或资料不完整。请先放回原插件，再尝试恢复。")
+            conn.execute("UPDATE plugin_registry SET enabled=0,status=?,last_error='',updated_at=? "
+                         "WHERE plugin_id=?", ("disabled" if restore else "removed", utc_now_iso(), plugin_id))
+        if not restore:
+            self._detach(plugin_id)
+        return {"ok": True, "id": plugin_id, "restored": restore}
+
+    def list_plugins(self, *, for_admin: bool = False) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT r.*, s.value_json AS override_json FROM plugin_registry r "
-                "LEFT JOIN app_settings s ON s.key = ? || r.plugin_id ORDER BY r.slot, r.plugin_id",
+                "LEFT JOIN app_settings s ON s.key = ? || r.plugin_id "
+                "WHERE r.status!='removed' ORDER BY r.slot, r.plugin_id",
                 (purposes.SETTING,),
             ).fetchall()
         sched_by_pid: dict[str, list[dict[str, Any]]] = {}
@@ -813,6 +893,8 @@ class PluginManager:
             d = dict(r)
             pid = str(d["plugin_id"])
             d["id"] = pid
+            if for_admin:
+                d["removal_revision"] = _revision(r)
             d["enabled"] = bool(d["enabled"])
             manifest = json.loads(d.pop("manifest_json", "{}") or "{}")
             cfg = json.loads(d.pop("config_json", "{}") or "{}")
@@ -839,6 +921,7 @@ class PluginManager:
             out.append(d)
         return out
 
+    @_installation_change
     def set_purposes(self, plugin_id: str, values: list[str]) -> dict[str, Any]:
         """Classifying is independent of configuration and never reloads plugin code."""
         if any(v not in purposes.OPTIONS for v in values):
@@ -846,7 +929,7 @@ class PluginManager:
         selected = purposes.normalized(values)
         key = purposes.SETTING + plugin_id
         with self.db.user_db() as conn:
-            if not conn.execute("SELECT 1 FROM plugin_registry WHERE plugin_id=?", (plugin_id,)).fetchone():
+            if not conn.execute("SELECT 1 FROM plugin_registry WHERE plugin_id=? AND status!='removed'", (plugin_id,)).fetchone():
                 raise FileNotFoundError("插件已不在列表中，请刷新后再试。")
             if selected:
                 conn.execute(
@@ -858,6 +941,7 @@ class PluginManager:
                 conn.execute("DELETE FROM app_settings WHERE key=?", (key,))
         return {"ok": True, "purpose_override": selected}
 
+    @_installation_change
     def update_plugin(
         self,
         plugin_id: str,
@@ -873,7 +957,7 @@ class PluginManager:
         if config is not None:
             with self.db.user_db() as uconn:
                 ex = uconn.execute(
-                    "SELECT manifest_json, config_json FROM plugin_registry WHERE plugin_id = ?",
+                    "SELECT manifest_json, config_json FROM plugin_registry WHERE plugin_id = ? AND status!='removed'",
                     (plugin_id,),
                 ).fetchone()
             merged_cfg = json.loads(ex["config_json"] or "{}") if ex else {}
@@ -907,17 +991,23 @@ class PluginManager:
         updates.append("updated_at = ?")
         params.extend([utc_now_iso(), plugin_id])
         with self.db.user_db() as uconn:
-            cur = uconn.execute(f"UPDATE plugin_registry SET {', '.join(updates)} WHERE plugin_id = ?", tuple(params))
+            cur = uconn.execute(f"UPDATE plugin_registry SET {', '.join(updates)} WHERE plugin_id = ? AND status!='removed'", tuple(params))
             if cur.rowcount == 0:
                 raise FileNotFoundError(f"插件 {plugin_id} 不存在")
         rel = self.reload_all()
         return {"ok": True, "plugin_id": plugin_id, "reload": rel}
 
-    def invoke_action(self, plugin_id: str, action_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def invoke_action(self, plugin_id: str, action_id: str, payload: dict[str, Any], *,
+                      is_admin: bool | None = None, expected_version: str | None = None) -> dict[str, Any]:
         key = f"{plugin_id}:{action_id}"
         entry = self._action_handlers.get(key)
         if not entry:
             raise FileNotFoundError(f"插件动作 {key} 未加载或不存在")
+        # Verify the concrete callback, even if a hot reload replaced its manifest.
+        if entry.get("requires_admin") and is_admin is False:
+            raise PermissionError("仅管理员可执行此操作。")
+        if expected_version is not None and entry.get("version") != expected_version:
+            raise ValueError("插件版本已经变化，请回到原页面重新打开。")
         try:
             res = entry["fn"](payload)
             return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res}

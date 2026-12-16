@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from server.media.cn_parser import strip_ad_domains
+from server.media.creator_titles import locked_title, presentation_title
 from server.media.metadata_common import is_address_token
 
 _DOMESTIC = frozenset(("cn", "cn_studio", "cn_selfie"))
@@ -48,6 +49,47 @@ def _size_text(size: int) -> str:
     scale = {"GB": 1 << 30, "MB": 1 << 20, "KB": 1024}[unit]
     value = f"{size / scale:.2f}".rstrip("0").rstrip(".")
     return f"{value} {unit}" if value != "0" else ""
+
+
+def reader_art(db, user_id: int, key: str | list[str] | None = None) -> dict[str, tuple[str, str, bool]]:
+    """Account-specific additions for use *after* library and private-group filtering.
+
+    Only AVera-hosted pictures are eligible here. A registered temp cover is
+    displayed via the existing ready-only route, never by seeking a video.
+    """
+    from urllib.parse import quote
+
+    if not user_id:
+        return {}
+    covers: dict[str, tuple[str, str, bool]] = {}
+    keys = [key] if isinstance(key, str) else key
+    if keys is not None and not keys:
+        return {}
+    suffix = f" IN ({','.join('?' * len(keys))})" if keys else ""
+    clause = " AND canonical_key" + suffix if keys else ""
+    args = (user_id, *(keys or []))
+    with db.user_db() as conn:
+        for row in conn.execute(
+            "SELECT canonical_key,updated_at FROM temp_cover WHERE user_id=? AND ready=1" + clause, args,
+        ):
+            ck, when = row
+            cv = re.sub(r"\D", "", str(when))[-10:]
+            url = f"/api/v1/media/tempcover/{quote(ck, safe='')}.jpg?cv={cv}"
+            covers[ck] = (url, url, False)
+        # Match the regular library's order of preference. Never reuse
+        # remote URLs, filesystem paths or a signed link from another session.
+        for sql in (
+            "SELECT canonical_key,cover,wide FROM meta_override WHERE user_id=? AND cover!=''" + clause,
+            "SELECT key,url,wide FROM cover_override WHERE user_id=? AND kind IN ('film','item') AND url!=''"
+            + (" AND key" + suffix if keys else ""),
+        ):
+            for ck, poster, wide in conn.execute(sql, args):
+                if _LOCAL_PHOTO.fullmatch(poster or ""):
+                    covers[ck] = (poster, wide if _LOCAL_PHOTO.fullmatch(wide or "") else poster, True)
+    return covers
+
+
+_LOCAL_PHOTO = re.compile(r"/api/(?:user|v1/media)/photo/[0-9a-f]{40}\.(?:jpe?g|png|webp|gif)", re.I)
 
 
 def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> dict[str, Any] | None:
@@ -88,7 +130,7 @@ def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> d
     }
 
 
-def creator_facts(items: list[dict], total: int) -> str:
+def creator_facts(items: list[dict], total: int, name: str = "") -> str:
     """Describe the visible works, never the person. No claims about their real life."""
     if not items or total <= 0:
         return ""
@@ -107,8 +149,16 @@ def creator_facts(items: list[dict], total: int) -> str:
     repeated = [tag for tag, n in sorted(topics.items(), key=lambda it: (-it[1], it[0]))[:3] if n > 1]
     if repeated:
         facts.append("常见标签 " + "、".join(repeated))
-    titles = ((str(it.get("release_date") or ""), int(it.get("id") or it.get("item_id") or 0), s)
-              for it in items if (s := label(it.get("title"), 26)) and not s.isdecimal())
+    def examples():
+        for it in items:
+            clean = presentation_title(it.get("title"), [name])
+            if (not clean or len(clean) > 32 or clean == name or is_address_token(clean)
+                    or re.fullmatch(r"作品 [0-9]+|[\d\W_]+|(?:[a-z0-9_]+|.{1,8})\s*[（(]\d+[)）]", clean, re.I)
+                    or re.search(r"(?:[更上]新|[资資]源|限[时時]|(?:^|\s)@-)", clean)):
+                continue
+            yield str(it.get("release_date") or ""), int(it.get("id") or it.get("item_id") or 0), clean
+
+    titles = examples()
     title = max(titles, default=("", 0, ""))[-1]
     if title:
         facts.append(f"《{title}》" if total == 1 else f"包括《{title}》")
@@ -168,3 +218,32 @@ def cached_stills(db, ids: list[int]) -> dict[int, str]:
             hits[int(iid)] = still_route(int(iid), ref, rev)
             break
     return hits
+
+
+def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | None, has_stills: bool) -> None:
+    """Present the same per-account title and artwork on both detail APIs."""
+    ck = row["canonical_key"]
+    if (row["content_type"] == "cn_selfie" and not locked_title(row["locked_fields_json"])
+            and not ((ov or {}).get("fields") or {}).get("title")):
+        clean = presentation_title(data["title"], data.get("actors") or [])
+        if clean and clean != data["title"]:
+            data["display_title"] = clean
+    if row["content_type"] in ("cn", "cn_studio", "cn_selfie"):
+        selected = reader_art(ctx.db, user_id, ck).get(ck)
+        if selected and (selected[2] or not (data.get("poster") or data.get("fanart"))):
+            data["poster"] = ctx.public_image_url(selected[0])
+            data["fanart"] = ctx.public_image_url(selected[1])
+            data["poster_is_custom"] = selected[2]
+        if not data.get("poster") and not data.get("fanart") and has_stills:
+            still = cached_stills(ctx.db, [data["id"]]).get(data["id"])
+            if still:
+                data["poster"] = ctx.public_image_url(still)
+        from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+        keys, roots = get_cloud_mount_scope(ctx.db)
+        cloud = bool(srcs) and all(
+            s["library_key"] in keys or is_path_on_cloud_mount(s["file_path"], roots) for s in srcs
+        )
+        size = int(srcs[0]["file_size"] or 0) if len(srcs) == 1 else 0
+        hint = cover_hint(dict(data, title=data.get("display_title") or data["title"]), cloud=cloud, size=size)
+        if hint:
+            data["cover_hint"] = hint

@@ -54,8 +54,11 @@ def resolve_ck_by_id(ctx: AppContext, item_id: int) -> tuple[int, str]:
     Exact `catalog_items.id` match always takes priority; `legacy_metadata_id` fallback is used
     ONLY when no row has `id == item_id`, preventing newly created items from colliding with migrated IDs.
     """
+    from server.domains.catalog_removal import retired
     with ctx.db.catalog_db() as cconn:
         row = cconn.execute("SELECT id, canonical_key FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+        if row is None and retired(cconn, item_id):
+            raise HTTPException(404, "这条资料已删除，请返回片库刷新。")
         if row is None:
             row = cconn.execute(
                 "SELECT id, canonical_key FROM catalog_items WHERE legacy_metadata_id = ? ORDER BY id ASC LIMIT 1",
@@ -3070,13 +3073,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     owned=[it for it in items if it["owned"]])
         now_ts = dt.datetime.now().timestamp()
         prov_out = []
+        if ctx.scraper.r18.ready and not any(h["provider"] == "r18dev" for h in health):
+            health.append({"provider": "r18dev"})
         for h in health:
             cd = float(h.get("cooldown_until") or 0)
             prov_out.append({
                 "provider": str(h.get("provider") or ""),
                 "fail_count": int(h.get("fail_count") or 0),
                 "in_cooldown": cd > now_ts,
-                "cooldown_mins": max(0, int((cd - now_ts) / 60)) if cd > now_ts else 0,
+                "cooldown_mins": max(1, int((cd - now_ts + 59) / 60)) if cd > now_ts else 0,
+                "updated_at": str(h.get("updated_at") or ""),
+                "cooldown_until": cd,
+                "offline_ready": h.get("provider") == "r18dev" and ctx.scraper.r18.ready,
                 "last_error": str(h.get("last_error") or ""),
             })
 

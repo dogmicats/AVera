@@ -614,22 +614,18 @@ export const StoryModePage: React.FC = () => {
             <GlassIconButton round onClick={() => navigate(-1)} title="返回">
               <ArrowLeft className="w-4 h-4" />
             </GlassIconButton>
-            <button
-              type="button"
-              onClick={() => pages.length > 0 && setTocOpen(true)}
-              className="min-w-0 text-left cursor-pointer group"
-            >
-              <div className="text-sm font-bold text-white truncate group-hover:text-[var(--ink)] transition-colors">
+            <div className="min-w-0 text-left">
+              <div className="text-sm font-bold text-white truncate">
                 {displayTitle}
               </div>
               <div className="text-[11px] text-white/65 tabular-nums">
                 {pages.length === 0
                   ? (detail?.number || '视觉小说')
                   : isBookMode
-                    ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''} · 目录 ▾`
+                    ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''}`
                     : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
               </div>
-            </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -872,8 +868,8 @@ export const StoryModePage: React.FC = () => {
             action={
               metaId > 0 ? (
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  <PrimaryCta size="sm" onClick={() => navigate(`/item/${metaId}`)}>
-                    返回影片详情
+                  <PrimaryCta size="sm" onClick={() => navigate(`/item/${metaId}?tab=chapters`)}>
+                    去拆解剧情章节
                   </PrimaryCta>
                   <GlassCapsule size="sm" onClick={() => navigate(`/play/${metaId}`)}>
                     <Play className="w-3.5 h-3.5 fill-current" /> 播放原片
@@ -908,9 +904,6 @@ export const StoryModePage: React.FC = () => {
 
             <div className="flex items-center justify-between gap-2 text-xs text-[#A8A298] tabular-nums">
               <span className="flex flex-wrap items-center gap-2">共 {pages.length} 章 · 约 {totalWords} 字 {cacheBadge}</span>
-              <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
-                <List className="w-3.5 h-3.5 text-[var(--ink)]" /> 章节目录
-              </GlassCapsule>
             </div>
 
             {story?.epigraph ? (
@@ -1041,7 +1034,7 @@ export const StoryModePage: React.FC = () => {
                 ? 'text-[#EAF2FF] italic tracking-[0.025em]'
                 : isFirstPerson
                   ? 'text-[#F7ECE6] italic tracking-[0.025em]'
-                  : 'text-[#F2FFFFFF]';
+                  : 'text-[#ECE7DF]';
           const quoteBarColor =
             effectiveStyle === 'erotica'
               ? '#FF5E99'

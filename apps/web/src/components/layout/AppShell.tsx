@@ -39,16 +39,39 @@ import { GlassIconButton } from '@/components/ui/GlassKit';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
 import { TonightDock, TonightEntry, TonightProvider, useTonight } from '@/components/Tonight';
 
-const NAV_ITEMS = [
+const NAV_GROUPS: Array<{
+  label: string;
+  items: Array<{ to: string; label: string; icon: React.ComponentType<{ className?: string }>; end?: boolean }>;
+}> = [
+  {
+    label: '观影',
+    items: [
+      { to: '/', label: '首页', icon: Home, end: true },
+      { to: '/library', label: '片库', icon: Film },
+      { to: '/facets', label: '分类', icon: Tag },
+      { to: '/discover', label: '发现', icon: Compass },
+      { to: '/shorts', label: '刷一刷', icon: Flame },
+    ],
+  },
+  {
+    label: '人脉与追更',
+    items: [
+      { to: '/actors', label: '演员', icon: Users },
+      { to: '/radar', label: '订阅池', icon: Radar },
+    ],
+  },
+  {
+    label: '个人',
+    items: [{ to: '/mine', label: '我的', icon: User }],
+  },
+];
+
+const MOBILE_NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
   { to: '/library', label: '片库', icon: Film },
-  { to: '/facets', label: '分类', icon: Tag },
-  { to: '/actors', label: '演员', icon: Users },
   { to: '/discover', label: '发现', icon: Compass },
-  { to: '/shorts', label: '刷一刷', icon: Flame },
+  { to: '/radar', label: '订阅', icon: Radar },
   { to: '/mine', label: '我的', icon: User },
-  { to: '/radar', label: '订阅池', icon: Radar },
-  { to: '/advanced-filter', label: '高级筛选', icon: SlidersHorizontal },
 ];
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -96,6 +119,8 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
   const paletteMenuRef = useRef<HTMLDivElement | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const [pinnedTop, setPinnedTop] = useState(false);
   const [histState, setHistState] = useState<{ idx: number; maxIdx: number }>(() => {
     const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
@@ -125,17 +150,20 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const canGoBack = histState.idx > 0;
   const canGoForward = histState.idx < histState.maxIdx;
 
-  // 主题菜单点界面任意空白处立即自动收起（绕开 header backdrop-filter 对 fixed 定位层的截断）
+  // 主题/账号菜单点界面任意空白处立即自动收起
   useEffect(() => {
-    if (!paletteMenuOpen) return;
+    if (!paletteMenuOpen && !accountMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
-      if (paletteMenuRef.current && !paletteMenuRef.current.contains(ev.target as Node)) {
+      if (paletteMenuOpen && paletteMenuRef.current && !paletteMenuRef.current.contains(ev.target as Node)) {
         setPaletteMenuOpen(false);
+      }
+      if (accountMenuOpen && accountMenuRef.current && !accountMenuRef.current.contains(ev.target as Node)) {
+        setAccountMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [paletteMenuOpen]);
+  }, [paletteMenuOpen, accountMenuOpen]);
 
   // 全局桌面效率快捷键总线（全部读取用户本机自定义 prefs.shortcuts，默认 Ctrl+F 搜索）
   useEffect(() => {
@@ -143,18 +171,24 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       // 正在录制自定义快捷键时由 ShortcutsModal 独占捕获
       if (document.body.dataset.recordingShortcut === '1') return;
 
-      // 全局三维智能搜索（默认 Ctrl/Cmd + F，兼容用户自定义组合键）
-      if (eventMatchesShortcut(e, sc.search)) {
+      // The active review surface owns its shortcuts. The privacy key stays global.
+      const reviewOpen = document.querySelector('dialog[data-review-page][open]');
+      const privacyKey = eventMatchesShortcut(e, sc.bossKey) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b');
+      if (reviewOpen && !privacyKey) return;
+      // Ctrl/Cmd + F remains the default. Don't steal a custom binding on K.
+      if (
+        eventMatchesShortcut(e, sc.search) ||
+        (eventMatchesShortcut(e, 'Mod+K') &&
+          !Object.entries(sc).some(([key, binding]) => key !== 'search' && eventMatchesShortcut(e, binding)))
+      ) {
         e.preventDefault();
         tonight.closeDrawer();
         setSearchOpen((v) => !v);
         return;
       }
       // 全局老板键（默认 F9，同时保留 Ctrl+Shift+B 备用）
-      if (
-        eventMatchesShortcut(e, sc.bossKey) ||
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b')
-      ) {
+      if (privacyKey) {
         e.preventDefault();
         tonight.closeDrawer();
         toggleBossMode();
@@ -172,9 +206,10 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         return;
       }
 
-      if (e.key === 'Escape' && paletteMenuOpen) {
+      if (e.key === 'Escape' && (paletteMenuOpen || accountMenuOpen)) {
         e.preventDefault();
         setPaletteMenuOpen(false);
+        setAccountMenuOpen(false);
         return;
       }
 
@@ -343,27 +378,36 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             ) : null}
           </div>
 
-          {/* 主导航 */}
-          <nav className="px-2.5 py-2 space-y-1 flex-1 overflow-y-auto no-scrollbar">
-            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={end}
-                title={railCollapsed ? label : undefined}
-                className={({ isActive }) =>
-                  [
-                    'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
-                    railCollapsed ? 'justify-center px-0' : '',
-                    isActive
-                      ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
-                      : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
-                  ].join(' ')
-                }
-              >
-                <Icon className="w-[18px] h-[18px] shrink-0" />
-                {!railCollapsed ? <span className="truncate">{label}</span> : null}
-              </NavLink>
+          {/* 主导航（按观影 / 人脉追更 / 个人分组，消除长列视觉疲劳） */}
+          <nav className="px-2.5 py-2 space-y-3 flex-1 overflow-y-auto no-scrollbar">
+            {NAV_GROUPS.map((group, gi) => (
+              <div key={group.label} className={gi > 0 ? 'pt-2 border-t border-[var(--stroke)]/70 space-y-1' : 'space-y-1'}>
+                {!railCollapsed && gi > 0 ? (
+                  <div className="px-3 pb-1 text-[10px] font-semibold tracking-wider text-[var(--text-faint)]">
+                    {group.label}
+                  </div>
+                ) : null}
+                {group.items.map(({ to, label, icon: Icon, end }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={end}
+                    title={railCollapsed ? label : undefined}
+                    className={({ isActive }) =>
+                      [
+                        'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
+                        railCollapsed ? 'justify-center px-0' : '',
+                        isActive
+                          ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
+                          : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
+                      ].join(' ')
+                    }
+                  >
+                    <Icon className="w-[18px] h-[18px] shrink-0" />
+                    {!railCollapsed ? <span className="truncate">{label}</span> : null}
+                  </NavLink>
+                ))}
+              </div>
             ))}
 
             {/* 常用筛选快捷入口区 */}
@@ -402,19 +446,45 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             ) : null}
           </nav>
 
-          {/* 侧栏底部展开按钮 */}
-          {railCollapsed ? (
-            <div className="p-3 flex justify-center border-t border-[var(--stroke)]">
-              <button
-                type="button"
-                title="展开侧栏 (Tab)"
-                onClick={toggleRail}
-                className="p-2 rounded-xl text-[var(--text-dim)] hover:text-white hover:bg-white/10 cursor-pointer"
+          {/* 侧栏底部独立工具停靠区：与观影主列表自然留白隔开，不突兀又一眼找得到 */}
+          <div className="p-2.5 border-t border-[var(--stroke)]/70 space-y-1 shrink-0">
+            {connected && authUser ? (
+              <NavLink
+                to={authUser.role === 'admin' ? '/admin' : '/mine?tab=settings'}
+                title={authUser.role === 'admin' ? '管理与设置' : '偏好设置'}
+                className={({ isActive }) => {
+                  const active =
+                    authUser.role === 'admin'
+                      ? isActive || location.pathname === '/admin'
+                      : location.pathname === '/mine' && location.search.includes('settings');
+                  return [
+                    'flex items-center gap-3 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all',
+                    railCollapsed ? 'justify-center px-0' : '',
+                    active
+                      ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)]'
+                      : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                  ].join(' ');
+                }}
               >
-                <PanelLeftOpen className="w-4 h-4" />
-              </button>
-            </div>
-          ) : null}
+                <Settings className="w-[17px] h-[17px] shrink-0" />
+                {!railCollapsed ? (
+                  <span className="truncate">{authUser.role === 'admin' ? '管理与设置' : '偏好设置'}</span>
+                ) : null}
+              </NavLink>
+            ) : null}
+            {railCollapsed ? (
+              <div className="flex justify-center pt-0.5">
+                <button
+                  type="button"
+                  title="展开侧栏 (Tab)"
+                  onClick={toggleRail}
+                  className="p-2 rounded-xl text-[var(--text-dim)] hover:text-white hover:bg-white/10 cursor-pointer"
+                >
+                  <PanelLeftOpen className="w-4 h-4" />
+                </button>
+              </div>
+            ) : null}
+          </div>
         </aside>
       ) : null}
 
@@ -433,7 +503,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 void desktopBridge.startDragging();
               }
             }}
-            className="sticky top-0 z-40 px-2.5 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 sm:gap-3 bg-gradient-to-b from-[#0B0B0F]/92 via-[#0B0B0F]/65 to-transparent backdrop-blur-md tauri-drag-region"
+            className="sticky top-0 z-40 px-2.5 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 sm:gap-3 bg-gradient-to-b from-[var(--bg-root)]/92 via-[var(--bg-root)]/65 to-transparent backdrop-blur-md tauri-drag-region"
           >
             {/* 左侧：全局后退/前进历史导航 + 三维智能搜索入口 */}
             <div className="tauri-no-drag flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-[82px] max-w-2xl">
@@ -492,56 +562,153 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             {/* 右侧快捷控制区 */}
             <div className="tauri-no-drag flex items-center gap-1 sm:gap-2 shrink-0 relative">
               <TonightEntry />
-              {/* 连接状态与成员头像胶囊 */}
-              <button
-                type="button"
-                onClick={() => {
-                  tonight.closeDrawer();
-                  openConnectModal();
-                }}
-                title="切换账号或调整服务器连接"
-                className="hidden sm:inline-flex items-center gap-2 h-9 pl-2 pr-3 rounded-full glass-capsule text-xs cursor-pointer"
-              >
-                {connected && authUser ? (
-                  <span className="w-5 h-5 rounded-full overflow-hidden bg-[var(--accent)] text-[var(--on-accent)] text-[10px] font-bold flex items-center justify-center shrink-0">
-                    {authUser.avatar_url ? (
-                      <img
-                        src={transport.resolveMediaUrl(authUser.avatar_url)}
-                        alt={authUser.display_name || authUser.username}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      (authUser.display_name || authUser.username || 'U').slice(0, 1).toUpperCase()
-                    )}
+              {/* 成员头像与账号菜单（移动端同样可达，收纳我的/切号/快捷键/退出登录） */}
+              <div ref={accountMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    tonight.closeDrawer();
+                    setPaletteMenuOpen(false);
+                    setAccountMenuOpen((v) => !v);
+                  }}
+                  title="账号与连接菜单"
+                  aria-label="账号与连接菜单"
+                  className="inline-flex items-center gap-2 h-9 px-2 sm:pl-2 sm:pr-3 rounded-full glass-capsule text-xs cursor-pointer"
+                >
+                  {connected && authUser ? (
+                    <span className="w-5 h-5 rounded-full overflow-hidden bg-[var(--accent)] text-[var(--on-accent)] text-[10px] font-bold flex items-center justify-center shrink-0">
+                      {authUser.avatar_url ? (
+                        <img
+                          src={transport.resolveMediaUrl(authUser.avatar_url)}
+                          alt={authUser.display_name || authUser.username}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        (authUser.display_name || authUser.username || 'U').slice(0, 1).toUpperCase()
+                      )}
+                    </span>
+                  ) : (
+                    <span
+                      className={[
+                        'w-2 h-2 rounded-full ml-1',
+                        transportCfg.mode === 'demo'
+                          ? 'bg-[var(--gold)]'
+                          : connected
+                            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                            : 'bg-[var(--danger)]',
+                      ].join(' ')}
+                    />
+                  )}
+                  <span className="hidden lg:inline max-w-[96px] truncate">
+                    {transportCfg.mode === 'demo'
+                      ? '离线预览'
+                      : connected
+                        ? authUser?.display_name || authUser?.username || '已连接'
+                        : '未登录'}
                   </span>
-                ) : (
-                  <span
-                    className={[
-                      'w-2 h-2 rounded-full ml-1',
-                      transportCfg.mode === 'demo'
-                        ? 'bg-[var(--gold)]'
-                        : connected
-                          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-                          : 'bg-[var(--danger)]',
-                    ].join(' ')}
-                  />
-                )}
-                <span className="hidden lg:inline max-w-[96px] truncate">
-                  {transportCfg.mode === 'demo'
-                    ? '离线预览'
-                    : connected
-                      ? authUser?.display_name || authUser?.username || '已连接'
-                      : '未登录'}
-                </span>
-              </button>
+                </button>
+                {accountMenuOpen ? (
+                  <div className="absolute right-0 mt-2 w-56 p-2 rounded-2xl glass-bar edge-light z-50 space-y-1 shadow-2xl text-xs">
+                    <div className="px-2.5 py-2 border-b border-[var(--stroke)]">
+                      <div className="font-semibold text-white truncate">
+                        {transportCfg.mode === 'demo'
+                          ? '离线预览'
+                          : authUser?.display_name || authUser?.username || '未登录'}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-faint)] mt-0.5 truncate">
+                        {transportCfg.mode === 'demo'
+                          ? '演示模式 · 本地样本'
+                          : connected
+                            ? authUser?.role === 'admin'
+                              ? '管理员账号'
+                              : '成员账号'
+                            : '尚未连接服务'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        navigate('/mine');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                    >
+                      <User className="w-3.5 h-3.5 text-[var(--ink)]" /> 我的空间与收藏
+                    </button>
+                    {connected && authUser?.role === 'admin' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          navigate('/admin');
+                        }}
+                        className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                      >
+                        <Settings className="w-3.5 h-3.5 text-[var(--ink)]" /> 管理与设置
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        navigate('/mine?tab=appearance');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 卡片标题与偏好
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setShortcutsOpen(true);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <Keyboard className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 快捷键指南
+                      </span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] text-[var(--text-faint)]">?</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        openConnectModal();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 切换账号 / 服务器连接
+                    </button>
+                    {connected && transportCfg.mode !== 'demo' ? (
+                      <div className="pt-1 mt-1 border-t border-[var(--stroke)]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            tonight.clearOnLogout();
+                            void logoutSession();
+                          }}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--danger)] hover:bg-[var(--danger)]/12 cursor-pointer text-left"
+                        >
+                          <LogOut className="w-3.5 h-3.5" /> 退出登录
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
 
               {/* 8 套宝石色系即时切换（点界面任意空白处自动收起） */}
               <div ref={paletteMenuRef} className="relative">
                 <GlassIconButton
                   round
                   active={paletteMenuOpen}
-                  title="切换 8 套暗夜宝石主题"
-                  onClick={() => setPaletteMenuOpen((v) => !v)}
+                  title="切换 8 套暗夜宝石主题与视觉偏好"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setPaletteMenuOpen((v) => !v);
+                  }}
                 >
                   <Palette className="w-4 h-4" />
                 </GlassIconButton>
@@ -581,9 +748,9 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       </div>
 
                       <div className="pt-2.5 border-t border-[var(--stroke)] space-y-2 text-xs px-1">
-                        <div className="text-[11px] font-semibold text-[var(--text-faint)]">本机显示与交互偏好</div>
+                        <div className="text-[11px] font-semibold text-[var(--text-faint)]">视觉与播放偏好</div>
                         <label className="flex items-center justify-between cursor-pointer">
-                          <span className="text-[var(--text-dim)]">Dynamic Ambient 氛围光</span>
+                          <span className="text-[var(--text-dim)]">随片氛围光</span>
                           <input
                             type="checkbox"
                             checked={prefs.ambientGlow}
@@ -592,7 +759,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                           />
                         </label>
                         <label className="flex items-center justify-between cursor-pointer">
-                          <span className="text-[var(--text-dim)]">海报悬停 300ms 擦洗预览</span>
+                          <span className="text-[var(--text-dim)]">悬停预览剧照</span>
                           <input
                             type="checkbox"
                             checked={prefs.hoverScrub}
@@ -611,37 +778,12 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                             }
                             className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
                           >
-                            <option value="mpv" className="bg-[#161215]">mpv://</option>
-                            <option value="potplayer" className="bg-[#161215]">potplayer://</option>
-                            <option value="iina" className="bg-[#161215]">iina://</option>
-                            <option value="vlc" className="bg-[#161215]">vlc://</option>
-                            <option value="infuse" className="bg-[#161215]">infuse://</option>
+                            <option value="mpv" className="bg-[var(--bg-raised)]">mpv</option>
+                            <option value="potplayer" className="bg-[var(--bg-raised)]">PotPlayer</option>
+                            <option value="iina" className="bg-[var(--bg-raised)]">IINA</option>
+                            <option value="vlc" className="bg-[var(--bg-raised)]">VLC</option>
+                            <option value="infuse" className="bg-[var(--bg-raised)]">Infuse</option>
                           </select>
-                        </div>
-                        <div className="pt-2 border-t border-[var(--stroke)] flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPaletteMenuOpen(false);
-                              navigate('/mine?tab=appearance');
-                            }}
-                            className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
-                          >
-                            自定义卡片标题模板 →
-                          </button>
-                          {connected && transportCfg.mode !== 'demo' ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setPaletteMenuOpen(false);
-                                tonight.clearOnLogout();
-                                void logoutSession();
-                              }}
-                              className="inline-flex items-center gap-1 text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
-                            >
-                              <LogOut className="w-3 h-3" /> 退出
-                            </button>
-                          ) : null}
                         </div>
                       </div>
                     </div>
@@ -652,31 +794,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <GlassIconButton round title={`老板键：瞬间静音暂停并最小化/黑屏 (${formatShortcutLabel(sc.bossKey)})`} onClick={toggleBossMode}>
                 <EyeOff className="w-4 h-4" />
               </GlassIconButton>
-
-              {/* 快捷键指南与自定义 */}
-              <GlassIconButton
-                round
-                className="max-lg:!hidden"
-                title={`快捷键设置与指南 (${formatShortcutLabel(sc.shortcutsHelp)})`}
-                onClick={() => {
-                  tonight.closeDrawer();
-                  setShortcutsOpen(true);
-                }}
-              >
-                <Keyboard className="w-4 h-4" />
-              </GlassIconButton>
-
-              {/* 右上角齿轮管理控制台（仅管理员可见） */}
-              {connected && authUser?.role === 'admin' ? (
-                <GlassIconButton
-                  round
-                  active={location.pathname === '/admin'}
-                  title="AVera 管理工作台（迁移向导 / 自治管家 / 刮削异常 / 洗版 / 整理 / 插件 / LLM / MCP / 备份）"
-                  onClick={() => navigate('/admin')}
-                >
-                  <Settings className="w-4 h-4" />
-                </GlassIconButton>
-              ) : null}
 
               {/* Tauri 2 桌面端无边框沉浸窗控制按钮 */}
               {isDesktop ? (
@@ -720,18 +837,18 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         </main>
       </div>
 
-      {/* 窄屏自动响应式悬浮底栏（与鸿蒙端一致的 6 项核心导航） */}
+      {/* 窄屏响应式悬浮底栏（5 项核心主入口，高遮蔽防透字，确保我的/订阅 100% 可达） */}
       {!isImmersiveRoute ? (
-        <nav className="md:hidden fixed bottom-3 inset-x-3 z-30 h-14 px-2 rounded-full glass-bar edge-light flex items-center justify-around">
-          {NAV_ITEMS.slice(0, 6).map(({ to, label, icon: Icon, end }) => (
+        <nav className="md:hidden fixed bottom-3 inset-x-3 z-30 h-14 px-2 rounded-full glass-nav-mobile flex items-center justify-around">
+          {MOBILE_NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
               end={end}
               className={({ isActive }) =>
                 [
-                  'flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-full text-[10px] font-medium transition-colors',
-                  isActive ? 'text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.22)]' : 'text-[var(--tab-idle)]',
+                  'flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-full text-[10px] font-medium transition-colors',
+                  isActive ? 'text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.24)]' : 'text-[var(--tab-idle)]',
                 ].join(' ')
               }
             >

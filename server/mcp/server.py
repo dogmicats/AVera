@@ -102,8 +102,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_plugin_sdk_spec",
         "scope": "read",
-        "description": "Return AVera 6-slot manifest.json schema, full PluginHostAPI signatures, password-field security rules, and complete sources+actions plugin templates for AI co-creation.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "AVera plugin SDK, host capabilities, permissions and templates. Optionally check needs before drafting. Missing capabilities are advisory and never grant permissions.",
+        "inputSchema": {"type": "object", "properties": {
+            "needs": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                      "description": "Capability identifiers only. See capabilities.catalog. Do not include user data."}
+        }},
     },
     # --- Curate Scope ---
     {
@@ -152,7 +155,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "trigger_caretaker_job",
         "scope": "curate",
-        "description": "Trigger an immediate run of one of the 7 built-in Caretaker jobs.",
+        "description": "Trigger an immediate run of a built-in Caretaker job. External schedulers are not available.",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
@@ -198,7 +201,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "test_plugin_sandbox",
         "scope": "admin",
-        "description": "Validate manifest.json, import plugin.py inside an isolated sandbox, and optionally dry-run an action or schedule callback returning output and full traceback.",
+        "description": "Validate a trusted plugin using simulated host callbacks. Python executes in the service process. This is not an OS sandbox. Never test untrusted code or a live delivery callback.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -400,6 +403,51 @@ def set_mcp_plugin_write_enabled(ctx: Any, enabled: bool) -> bool:
     return is_mcp_plugin_write_enabled(ctx)
 
 
+def _plugin_capabilities(*, scope: str, writing_enabled: bool, requested: Any) -> dict[str, Any]:
+    """Report the SDK boundary without persisting prompts, paths or account details."""
+    # This is advisory. Actions are authorized again by their actual handlers.
+    available = {
+        "plugin.action": ("available", "插件可注册动作，管理员通过 MCP 调用。当前账号由 AVera 指定。"),
+        "plugin.schedule": ("available", "插件可以注册自己的 AVera 内部任务，不会接管其他执行器。"),
+        "plugin.write": (
+            "requires_admin" if scope != "admin" else "available" if writing_enabled else "disabled",
+            "需要管理员授权及插件开发开关。在管理页确认，先预览再写入。",
+        ),
+        "plugin.invoke": (
+            "available" if scope == "admin" else "requires_admin",
+            "只可调用已启用插件的已登记动作，插件还会核对账号与资源。",
+        ),
+        "ui.review": ("available" if scope in ("curate", "admin") else "requires_curate",
+                      "可推送临时审阅卡片。具体交互取决于客户端。"),
+        "ui.page": ("host_integration", "完整页面需要受信任的客户端组件。可先用现有动作与列表预览。"),
+        "legacy.queue.read": ("unsupported", "无通用旧队列读取接口。可用已授权的只读快照在隔离环境核对顺序与状态。"),
+        "nas.schedule.handoff": ("unsupported", "保留原执行器。先对账，状态不明的提交不要重发。"),
+    }
+    if requested is None:
+        requested = []
+    if not isinstance(requested, list) or len(requested) > 32:
+        raise ValueError("一次最多检查 32 项插件能力。")
+    checks = []
+    for index, need in enumerate(requested):
+        info = available.get(need) if isinstance(need, str) else None
+        # Never reflect unknown strings. They may be private data, not identifiers.
+        checks.append({"index": index, "capability": need if info else None,
+                       "status": info[0] if info else "unknown",
+                       "next": info[1] if info else "请核对现有接口。若确实缺少能力，可生成一份需求草稿。"})
+    return {
+        "host_version": VERSION, "scope": scope,
+        "catalog": {key: {"status": status, "next": tip} for key, (status, tip) in available.items()},
+        "checks": checks,
+        "when_blocked": [
+            "区分权限、配置、客户端版本和未提供的能力。保留草稿，说明哪些步骤可用、哪些仍暂停。",
+            "不要自行放宽权限、直连私有数据库、注入脚本或接管外部任务。无法核对结果时只读回查。",
+            "按下列字段整理需求，请用户审阅后自行决定是否分享。不要包含路径、片名、链接、令牌、账号或队列原文。",
+        ],
+        "request_template": ["要完成的事", "所需的最小读取范围", "是否写入与如何撤销", "已有接口的限制",
+                             "可用的替代步骤", "如何验证", "宿主和插件版本"],
+    }
+
+
 class AveraMCPServer:
     """Stateless JSON-RPC 2.0 dispatcher bound to an AVera AppContext."""
 
@@ -520,7 +568,11 @@ class AveraMCPServer:
             return self.ctx.caretaker.get_sanitized_incident(int(args.get("incident_id") or 0))
 
         if name == "get_plugin_sdk_spec":
-            return self._build_plugin_sdk_spec()
+            spec_view = self._build_plugin_sdk_spec()
+            spec_view["capabilities"] = _plugin_capabilities(
+                scope=scope, writing_enabled=spec_view["plugin_write_enabled"], requested=args.get("needs")
+            )
+            return spec_view
 
         if name == "manage_collections":
             act = str(args.get("action") or "list_smart")
@@ -566,7 +618,12 @@ class AveraMCPServer:
             )
 
         if name == "trigger_caretaker_job":
-            return self.ctx.caretaker.run_job(str(args.get("job_id") or ""))
+            from server.caretaker.service import BUILTIN_CARETAKER_JOBS
+
+            job = str(args.get("job_id") or "")
+            if job not in {entry["job_id"] for entry in BUILTIN_CARETAKER_JOBS}:
+                raise PermissionError("这里只能触发 AVera 内置任务。外部任务请在原调度器核对。")
+            return self.ctx.caretaker.run_job(job)
 
         if name == "update_scraper_config":
             action = str(args.get("action") or "")
@@ -592,7 +649,7 @@ class AveraMCPServer:
             return self._write_plugin_draft(args)
 
         if name == "test_plugin_sandbox":
-            return self._test_plugin_sandbox(args)
+            return self._test_plugin_sandbox(args, user_id=user_id)
 
         if name == "reload_plugins":
             rel = self.ctx.plugins.reload_all()
@@ -639,7 +696,7 @@ class AveraMCPServer:
             if not pid or not aid:
                 raise ValueError("缺少 plugin_id 或 action_id")
             act_payload = dict(args.get("payload") or {}) if isinstance(args.get("payload"), dict) else {}
-            act_payload.setdefault("user_id", int(user_id))
+            act_payload["user_id"] = int(user_id)
             return self.ctx.plugins.invoke_action(pid, aid, act_payload)
 
         if name == "query_catalog_advanced":
@@ -895,6 +952,7 @@ class AveraMCPServer:
             "plugin_write_enabled": is_mcp_plugin_write_enabled(self.ctx),
             "valid_slots": list(VALID_SLOTS),
             "security_rules": [
+                "插件调试只模拟部分宿主回调。Python 代码与服务在同一进程执行，只试跑已审查的可信代码，勿试跑真实投递。",
                 "所有敏感凭据字段（Cookie / Token / API Key / Password）必须在 manifest.json 的 config_schema.properties 中显式声明 \"format\": \"password\"。",
                 "用户凭据只能由用户在 AVera 前端密码框自行填写，严禁经 AI 对话传递明文，严禁硬编码进 plugin.py。",
                 "MCP 写插件默认关闭，可在 AVera 管理台「系统 → 插件与 MCP」开启「允许 AI 通过 MCP 编写私有插件」，或设置环境变量 AVERA_MCP_ALLOW_PLUGIN_WRITE=1，并经 dry_run=true 预览确认后写入外部 plugins 目录。",
@@ -1071,14 +1129,15 @@ class AveraMCPServer:
             "next_step": "请先调用 test_plugin_sandbox 沙盒校验，通过后再调用 reload_plugins 热重载上线。",
         }
 
-    def _test_plugin_sandbox(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _test_plugin_sandbox(self, args: dict[str, Any], *, user_id: int) -> dict[str, Any]:
         slug, target_dir = self._resolve_external_plugin_dir(str(args.get("plugin_id") or ""))
         if not target_dir.is_dir():
             raise FileNotFoundError(f"插件目录不存在：{slug}")
         return self.ctx.plugins.sandbox_test_plugin(
             target_dir,
             action_id=str(args.get("action_id") or ""),
-            action_payload=args.get("action_payload") if isinstance(args.get("action_payload"), dict) else None,
+            action_payload={**(args["action_payload"] if isinstance(args.get("action_payload"), dict) else {}),
+                            "user_id": int(user_id)},
             schedule_job_id=str(args.get("schedule_job_id") or ""),
             config_override=args.get("config_override") if isinstance(args.get("config_override"), dict) else None,
         )

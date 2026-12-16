@@ -21,7 +21,9 @@ import re
 from collections import Counter
 from typing import Any, Callable
 
-from server.ai.radar_sources import LABELS, anime_releases, catalogue_releases, creator_releases, read_pages
+from server.ai.radar_sources import (
+    LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, read_pages, response_reason,
+)
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -1002,8 +1004,8 @@ class SearchAndCurateService:
                                             **({"follow_redirects": False} if site else {}))
             content = data.decode("utf-8", errors="replace")
             return status, view.page(site, url, content) if site else content
-        except (OSError, ValueError, httpx.HTTPError):
-            return 0, ""
+        except (OSError, ValueError, httpx.HTTPError) as exc:
+            return 0, connection_reason(exc)
 
     def _actor_source_hints(self, aid, name):
         with self.db.catalog_db() as conn:
@@ -1110,7 +1112,7 @@ class SearchAndCurateService:
                 if code != 200 or not html:
                     interrupted = True
                     if page == 1:
-                        last_err = f"AVBase 请求失败(HTTP {code or '超时'})"
+                        last_err = f"AVBase · {response_reason(code, html)}"
                     break
                 m_next = re.search(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
                 if not m_next:
@@ -1225,15 +1227,16 @@ class SearchAndCurateService:
         if ext_id.lower() in _JAVDB_RESERVED:
             ext_id = ""
 
+        access_problem = ""
         for base in mirrors:
             base = base.rstrip("/")
             if not ext_id:
                 code, html = self._http_fetch(f"{base}/search?q={urllib.parse.quote(actor_name)}&f=actor")
                 if code != 200 or not html:
-                    last_err = f"JavDB 搜索失败(HTTP {code or '超时'})"
+                    last_err = f"JavDB 搜索 · {response_reason(code, html)}"
                     continue
                 if "登入 | JavDB" in html or 'action="/users/sign_in"' in html:
-                    last_err = "JavDB 搜索触发登录限制（但已关联 ID 的演员可直连）"
+                    access_problem = "JavDB 的演员搜索需要登录，已关联的演员仍可单独检查。"
                     continue
                 # 仅从演员搜索结果卡片提取，跳过导航栏 /actors/censored 等保留路径
                 found_id = ""
@@ -1255,7 +1258,7 @@ class SearchAndCurateService:
             if items or not last_err:
                 self._provider_mark("javdb", not last_err or bool(cursor), last_err)
                 return items, last_err
-        err_msg = last_err or "JavDB 节点均不可达"
+        err_msg = access_problem or last_err or "JavDB 节点均不可达"
         self._provider_mark("javdb", False, err_msg)
         return [], err_msg
 
@@ -1267,15 +1270,16 @@ class SearchAndCurateService:
         mirrors = mf.get("javbus_mirrors") or ["https://www.javbus.com"]
         ext_id = self._actor_source_hints(actor_id, actor_name).get("javbus_id", "")
         last_err = ""
+        access_problem = ""
         for base in mirrors:
             base = base.rstrip("/")
             if not ext_id:
                 code, html = self._http_fetch(f"{base}/searchstar/{urllib.parse.quote(actor_name)}")
                 if code != 200 or not html:
-                    last_err = f"JavBus 搜索失败(HTTP {code or '超时'})"
+                    last_err = f"JavBus 搜索 · {response_reason(code, html)}"
                     continue
                 if "driver-verify" in html or "Age Verification" in html:
-                    last_err = "JavBus 触发 18+ 年龄确认页"
+                    access_problem = "JavBus 要求年龄确认，暂时无法读取搜索结果。"
                     continue
                 m = re.search(r'href="[^"]*/star/([A-Za-z0-9]+)"', html)
                 if m:
@@ -1286,8 +1290,11 @@ class SearchAndCurateService:
             if not ext_id:
                 continue
             code, html = self._http_fetch(f"{base}/star/{ext_id}")
+            if code == 200 and ("driver-verify" in html or "Age Verification" in html):
+                access_problem = "JavBus 要求年龄确认，暂时无法读取演员作品。"
+                continue
             if code != 200 or "movie-box" not in html:
-                last_err = f"JavBus 演员页异常(HTTP {code or '超时'})"
+                last_err = f"JavBus 演员页 · {response_reason(code, html)}"
                 continue
             items: list[dict] = []
             blocks = re.split(r'class="movie-box"', html)[1:45]
@@ -1311,26 +1318,31 @@ class SearchAndCurateService:
             if items:
                 self._provider_mark("javbus", True)
                 return items, ""
-        err_msg = last_err or "JavBus 镜像均不可达"
+        err_msg = access_problem or last_err or "JavBus 镜像均不可达"
         self._provider_mark("javbus", False, err_msg)
         return [], err_msg
 
 
     def _enrich_r18dev(self, item: dict) -> None:
         """用 r18.dev 补全精确 runtime、DMM 原生合集标签与 sample 剧照。"""
-        if not self._provider_ok("r18dev"):
-            return
-        base = str(self._manifest().get("r18dev_base") or "https://r18.dev").rstrip("/")
         num = _norm_number(item.get("number") or "")
         if not num:
             return
-        code, body = self._http_fetch(f"{base}/videos/vod/movies/detail/-/dvd_id={urllib.parse.quote(num)}/json", timeout=8)
-        if code != 200 or not body.lstrip().startswith("{"):
-            if code != 404:
-                self._provider_mark("r18dev", False, f"详情请求失败（HTTP {code}）")
-            return
+        offline = getattr(getattr(self, "scraper", None), "r18", None)
+        data = offline.lookup(num) if offline else None
+        local = bool(data)
+        if not local:
+            if not self._provider_ok("r18dev"):
+                return
+            base = str(self._manifest().get("r18dev_base") or "https://r18.dev").rstrip("/")
+            code, body = self._http_fetch(f"{base}/videos/vod/movies/detail/-/dvd_id={urllib.parse.quote(num)}/json", timeout=8)
+            if code != 200 or not body.lstrip().startswith("{"):
+                if code != 404:
+                    self._provider_mark("r18dev", False, response_reason(code, body))
+                return
         try:
-            data = json.loads(body)
+            if not local:
+                data = json.loads(body)
             from server.domains.radar_shelf import credits
             if data.get("dvd_id") and _norm_number(data["dvd_id"]) != num:
                 return
@@ -1353,9 +1365,11 @@ class SearchAndCurateService:
             gal = [u for u in gal if u][:8]
             if gal:
                 item["stills"] = gal
-            self._provider_mark("r18dev", True)
+            if not local:
+                self._provider_mark("r18dev", True)
         except (ValueError, TypeError, AttributeError):
-            self._provider_mark("r18dev", False, "详情格式已变化")
+            if not local:
+                self._provider_mark("r18dev", False, "详情格式已变化")
 
 
     def classify_compilation_noise(

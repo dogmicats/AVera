@@ -427,9 +427,9 @@ export const VirtualFacetsPanel: React.FC = () => {
   return (
     <div className="glass-card p-6 space-y-4">
       <SectionHeader
-        title="自建虚拟分类（Self Facets）"
+        title="自建分类"
         badge={`${list.length} 个`}
-        subtitle="无需改动原片 NFO，自由创建专属个人标签/系列/厂牌分类层"
+        subtitle="不改动原片文件，按个人偏好自由创建专属标签、系列或厂牌分类"
       />
       <div className="flex flex-wrap gap-2 text-xs">
         <select
@@ -437,9 +437,9 @@ export const VirtualFacetsPanel: React.FC = () => {
           onChange={(e) => setKind(e.target.value as typeof kind)}
           className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
         >
-          <option value="tag" className="bg-[#161215]">虚拟标签</option>
-          <option value="series" className="bg-[#161215]">虚拟系列</option>
-          <option value="studio" className="bg-[#161215]">虚拟厂牌</option>
+          <option value="tag" className="bg-[var(--bg-raised)]">自建标签</option>
+          <option value="series" className="bg-[var(--bg-raised)]">自建系列</option>
+          <option value="studio" className="bg-[var(--bg-raised)]">自建厂牌</option>
         </select>
         <input
           value={name}
@@ -468,7 +468,7 @@ export const VirtualFacetsPanel: React.FC = () => {
             <div key={`${String(vf.kind)}-${String(vf.name)}-${i}`} className="px-4 py-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between text-xs">
               <div>
                 <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] mr-2">
-                  {String(vf.kind)}
+                  {vf.kind === 'tag' ? '标签' : vf.kind === 'series' ? '系列' : vf.kind === 'studio' ? '厂牌' : String(vf.kind)}
                 </span>
                 <span className="font-semibold text-white">{String(vf.name)}</span>
               </div>

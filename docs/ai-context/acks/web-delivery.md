@@ -1000,3 +1000,79 @@ Neon 的只读复核建议补验旧数据、断点、慢首帧、拥堵和账号
 手机每日快选、今晚候选、片源状态与管理员指定及撤销已留存。安卓模拟器完成实播、前后台、切访客与回收，鸿蒙模拟器完成滑卡、撤回、资料及归属往返。两端清单与独立合包已核对。系统最近任务仍可能显示当前页面，未做隐私放行。ARM 鸿蒙播放与 iOS 未验。不重切 NAS。
 
 高额度 Neon 与 Codex 按原历次授权分工。前端候选含每日逐片选择，上下浏览经新现场差异补齐，主线简化交互、核对隔离和收回范围。首轮复核认为整包路径缺证，补充安卓本包与鸿蒙完整计数后，独立巡检认为本机挑片可单独交付，最近任务风险保留。下一次有相关设备或候选变更时用非敏感对照核对切窗、切到桌面再看和切号瞬间，不得把软件内清空说成系统遮蔽。按用户本轮决定，相邻场景集中修验，低风险改动复用依赖和条件未变的证据。人身隐私、身份、媒体、迁移、内核和实际切换继续严格核验。
+
+### 05R6 · 2026-12-16 17:47:28 · 05R5 后续，入口与复核同一批
+
+当前为主线开发整合，基于 `d1bfe71`。E01/E02，系统最近任务显示当前片名，旧实验仍露过渡帧。按用户要求处理遗留风险，安卓只做可由用户选择的本机缩略图保护，默认和原有使用不变。高额度 Neon 负责隔离前端，Codex 核实系统 API、实包和对照。登记 `apps/mobile/lib/pages/tools_settings_pages.dart`、`apps/mobile/lib/widgets/recent_preview.dart`、`apps/mobile/android/app/src/main/kotlin/io/github/dogmicats/avera/MainActivity.kt`、`apps/mobile/test/recent_preview_test.dart`。仅新增独立本机通道，不改公共播放桥、画中画、投屏、锁屏、系统截图与权限。B01–B06 / P03–P05、P10 先核对一周后未读、同作品多事件、来源异常、跨入口等待与资料去向。独立环境验证，已有其他会话的标签、播放与规划修改全程隔离。
+
+### 05R6-B · 2026-12-16 17:55:48 · 国产创作者与资料来源
+
+用户从 NAS 实际看到创作者只有首字，69 条宣传文件名被拿来作片名、例举和乱序显示，网盘封面没有起作用。另要求仅资料标明来处。主线开发整合接单，优先复核 8780 当前入口和只读统计。同一批实作范围为 `server/domains/{library_art,creators,creator_profiles,query_builder,catalog_origin}.py`、`server/media/cn_parser.py`、`server/compat/router.py`、`server/api/v1/{router,creators_router}.py`、`server/providers/{base,local_dir}.py`、对应 tests 及 `apps/web/src/components/media/{CreatorWallView,CreatorWorkShelf,LibraryCoverHint,PosterCard}.tsx`。`apps/web/src/pages/DetailPage.tsx` 和 `apps/web/src/types/amane.ts` 内只作本项增量，原有其他会话未提交修改保持不变。按真实证据决定落点，再登记多端。高额度 Neon 独立评审建议将无图作品做紧凑索引，保留每个文件和操作；主线负责资料依据、兼容、身份隔离、旧库验证与实际整合。不擅自洗库、合片、读取网盘正片、从观看行为自动取图或改播放默认。
+
+### 05R6-B · 2026-12-16 17:58:31 · 用户补充去掉默认分组及可确认删除资料
+
+用户指定移除内置“未看 4K、最近入库”，保留真实自建分组和筛选。新增 `apps/web/src/pages/LibraryPage.tsx`。仅资料条目在影片详情更多菜单中提供二次确认删除，全库没有任何片源才可删除，鉴权、并发和可恢复路径独立核实。仅实作功能，未授权在 NAS 试删真实条目。补充 `apps/web/src/components/media/MetadataRemoval.tsx`、`apps/web/src/api/catalogMetadata.ts`、`server/domains/catalog_removal.py`、`server/db/{connection,schema}.py`（如有必要）、`tests/test_catalog_{origin,removal}.py` 与头部和卡片关联的既有测试。
+
+### 05R6-B · 2026-12-16 18:07:55 · 真实旧编号冲突和图片证据
+
+只读查出无片源条目中有 4293 条本地编号与另一条旧编号相同。删除后旧链接不能落到别片；`server/compat/m35_compat.py` 与原兼容详情共用删后 ID 保护。只留已删除数字 ID 和短时可撤销的原行，保留个人数据，删除仅资料，不进文件清理。`server/media/creator_titles.py` 与 `tests/test_library_art.py` 负责国产展示投影。CloudDrive2 用户仅授权目录缓存结构与命中计数，查询已结束，未读账号凭据和媒体。
+
+### 05R6-B · 2026-12-16 18:14:38 · 同一作品在各端找得到
+
+多端补充范围 `apps/mobile/lib/core/models.dart`、`apps/mobile/lib/pages/{creators_page,detail_page}.dart`、`apps/mobile/lib/widgets/{poster_card,metadata_removal}.dart`、`apps/mobile/test/catalog_cards_test.dart` 及 `apps/harmony/entry/src/main/ets/{pages/CreatorsPage,pages/DetailPage,common/Types,common/Safe,view/PosterCard,view/MetadataRemoval}.ets`，Web `apps/web/src/api/averaV1.ts`。仅针对创作者作品翻页、无图与来源显示，更多里的元数据删除与撤销按同一身份及全库保护。暂不操作真实手机，不动播放内核。
+
+### 05R6-B · 2026-12-16 18:17:08 · 撤销与登录态
+
+`apps/web/src/state/appStore.tsx` 与 `apps/web/src/components/overlays/GlobalOverlays.tsx` 只增加可选的就地撤销操作。离开影片后回到原列表，无需再过中间页。仅原账号会话短时可用，不持久化撤销凭据，不改变其他提示。
+
+### 05R6-B · 2026-12-16 18:21:40 · 插件卸载
+
+用户要求能删除插件。主线负责 `server/plugins/manager.py`、`server/api/v1/m3_router.py`、`server/caretaker/service.py`（如涉及计划任务）、`tests/test_plugin_removal.py`。高额度 Neon 在隔离副本实作 `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`，主线对接 `apps/web/src/api/averaV1.ts`。移出已安装列表及生效的入口，不破坏挂载的插件源文件、用户配置或媒体。必须重载、重启后仍不自动回来，恢复后默认停用。仅在独立数据试卸载。用户要求验后立即清理本轮临时文件，保留可运行产物、回退节点和必要证据。
+
+### 05R6-C · 2026-12-16 18:27:25 · 追更来源时效及 R18 离线承接
+
+用户在追更来源看到 JavDB、JavBus 都超时，追问 R18dev 旧项目的离线做法。主线开发整合登记 `server/ai/search_and_curate.py`、`server/compat/m35_compat.py`、`server/scraper/{adapters,engine,mirrors,r18_offline}.py`、`server/domains/radar_shelf.py`、`server/api/v1/{m2_router,m3_router}.py`、`server/context.py` 及针对性 tests，必要的网盘 / 旧库访问按用户确认范围。Neon 主责 `apps/web/src/pages/RadarPage.tsx`，主线对接 `apps/web/src/types/amane.ts`。健康记录仅反映最后一次实际检查，不凭入站首页检测恢复，不绕过站点的年龄和登录校验。旧 self 对照 `246cb61` 中的 `nas/r18_update.py`、`nas/watch_scan.py`、`extensions/public/radar/server_ext.py`，未混用上游私有代码。
+
+### 05R6-C · 2026-12-16 18:32:28 · R18 面向新装用户
+
+用户澄清不能依赖其旧服务。停止旧目录方案，未访问旧 Amane 数据。所有用户通过 AVera 主动获取公开 R18.dev 包或导入同格式文件，选择更新方式。补充 `server/scraper/r18_index.py`、`server/app.py`、`tests/test_r18_offline.py`、`apps/web/src/components/admin/{ScraperCenterPanel,R18OfflinePanel}.tsx`。解析仅取公开字段，不执行源 SQL，不随应用分发数据，隔离验证含实际公共包，验完立即清理。
+
+### 05R6-C · 2026-12-16 18:36:59 · 热门短剧缺图
+
+主线接手 `server/ingest/{drama_art,drama_catalog,drama_tracker,drama_library}.py`、`server/plugins/{site_defaults.json,site_adapters.py}`、相关 tests 与 `apps/web/src/components/media/{DramaCatalog,DramaPoster}.tsx`。按来源实测首屏与后续页，修复请求、缓存、降级中的真故障，保留跟踪依据、当前订阅和外链访问限制。不保存临时外链或图片到项目。
+
+### 05R6-B · 2026-12-16 18:38:44 · 搜索开关
+
+用户指定魔法棒代替两颗模式胶囊，关键词结果少时可点开 AI。`apps/web/src/components/overlays/GlobalOverlays.tsx`、`apps/mobile/lib/pages/discover_page.dart`、`apps/harmony/entry/src/main/ets/pages/SearchPage.ets` 由 Neon 隔离候选后集成。默认仍是关键词，已有本地描述搜索保留，不自动调用付费模型，明示进入后仅主动搜索可调用，取消与降级不丢结果。初始验收“少”按 0–3 部。
+
+05R6-C · 2026-12-16 18:41:43 · `server/ai/radar_sources.py` 共用追更来源的真实连接诊断；区分请求失败、验证页与未匹配作品。既有追更、单独重查和冷却不越权。
+
+### 05R6-D · 2026-12-16 18:47:31 · 单章换视角与私有封面补齐
+
+用户明确保留视觉小说现有框架。主线仅核对 `server/ai/chapter_voice.py` 的单章改写校验、`tests/test_chapter_voice.py`，复现第一、第三人称互换误判，保留故事一致性、原稿和单次请求。创作者墙 / 详情沿用已有单用户封面与已授权作品，`server/api/v1/creators_router.py`、`server/domains/{creators,query_builder}.py`、`apps/web/src/pages/{DetailPage,PlayerPage}.tsx` 及对应 tests，按需复用当前用户已解码画面，不增加挂载读取，不改播放内核，不触碰并行的标签工作。
+
+05R6-D · 2026-12-16 18:48:38 · 用户要求同片同模型恢复段落文笔、成年亲密场面和不同视角的质感。补充 `server/ai/novel.py`、`server/ai/novel_source.py`、`server/ai/subtitles.py` 正文提示组装及相关小说 tests；不改变章节、稿本、模型选择或总请求预算，保留四条跨章要求。高额度 Neon 独立审读脱敏的新旧系统要求。真实模型限额外明确授权。
+
+### 05R6-D · 2026-12-16 19:02:43 · 夜间订阅任务告警、各端补齐与本地证据
+
+确认私有 RSS 插件夜间计划在白天误报超时。主线接手 `server/caretaker/service.py`、`server/app.py` 与任务测试，严格区分插件执行失败、外部脚本心跳和停机错过窗口。恢复只适用于可证实的误报，不触发外部执行，不改用户日程。高额度 Neon 继续 `apps/harmony/entry/src/main/ets/pages/CreatorsPage.ets`。正式构包及短剧封面在同一体验交付节点合并。小说四次同模型对照已完成，原稿与上一稿未变，原始请求未交给 Neon。独立评审同意精简堆叠指令、恢复具体感受，保留既定意愿与叙事事实；不接受再按字面相似度另设一档拒稿。
+
+05R6-C · 2026-12-16 19:09:36 · 短剧封面补图 UI 的实际文件为 `apps/web/src/components/media/{DramaCatalog,DramaLibrary}.tsx`，由 Neon 候选、主线整合。现有管理权限和修复入口支持首批单源封面重取。
+
+05R6-B/C · 2026-12-16 19:12:58 · `server/api/v1/short_dramas.py` 明确区分补封面请求与重试分页。`server/api/v1/m35_router.py`、`server/domains/media_experience.py` 及已登记的 compat，控制自选静态图作用域和鉴权。只共享当前用户有权看到的作品图，不替代创作者本人肖像。
+
+05R6-B · 2026-12-16 19:16:42 · Neon 隔离实作 `apps/web/src/components/media/FrameAsCover.tsx`，主线在播放页现有“存片段 / 动图”面板接线，保留原控件。仅明确点击，读取浏览器当前显示的有效一帧，保存到本人已获授权影片的自选封面，不触碰原片与共享锁，不使用用户浏览数据造图。
+
+05R6-B · 2026-12-16 19:21:20 · 对齐来源与已授权仅资料撤回。Neon 独立在 Flutter `apps/mobile/lib/core/{models,api_client}.dart`、`apps/mobile/lib/{pages/detail_page,widgets/poster_card}.dart`、鸿蒙 `apps/harmony/entry/src/main/ets/common/{Safe,Types}.ets`、`pages/DetailPage.ets`、`view/PosterCard.ets` 产出候选。只显示服务端允许的来源和操作，二次确认、可撤销、禁止删除真实媒体，未通过隔离前不交付。
+
+### 05R6-E · 2026-12-16 19:25:39 · 独立前端审核师共同交付
+
+用户明确要求两边改动均保留并合入同一版。请审核师按原计划完善前端，保留未提交工作；主线用只读快照比对、独立目录构包，合并时按差异集处理冲突，避免整文件覆盖与重置。交叉点 `apps/web/src/components/overlays/GlobalOverlays.tsx`（魔法棒与搜索、撤销通知 / 隐私遮罩与弹层）、`components/media/PosterCard.tsx`（来源和干净编号 / 标题布局）、`pages/LibraryPage.tsx`（移除内建分组 / 筛选收起），及本轮 Web 页面、样式与功能接线。保留已投用的本地注记版本行为。编译错误、身份边界、缩窄和真实交互集中复核。后端 / 桌面最终以并入审核修改的同一 Web 产物为准。
+
+### 05R6-F · 2026-12-16 19:48:52 · 插件协作与并行验收
+
+用户要求直接与插件开发会话同步。已确认由该会话独立维护外部插件、候选组件、模拟队列和交接清单。主线维护 `server/mcp/{server,router}.py`、`server/api/v1/m3_router.py`、`server/plugins/manager.py`、`apps/web/src/pages/RadarPage.tsx` 和 `apps/web/src/components/plugins/` 的通用受信任入口，以及 `tests/test_mcp_plugin_identity.py`。核对真实身份、当前账号、版本、停用后隐藏、关闭后回原位置。私人适配只在本地独立构包中集成，公版不携带私有脚本、来源或名称。无授权不启动外部调度、不动队列、不支付或投递。另补 `server/domains/discovery.py` 相似影片卡片的国产名称与图像，沿用原有推荐权重。
+
+### 05R6-G · 2026-12-16 19:54:47 · 重审全量接口与 MCP 扩充
+
+用户要求脱离最初 28 个工具，逐项审视当前 AVera 服务能力，补足适合经 MCP 开放的使用场景，区分主站授权与永久不转交边界。主线维护 `server/mcp/`、`server/api/v1/` 必要对接、配套 `tools/` 覆盖清单与 `tests/` 精确契约，Web 管理页复用现有工具入口。无通用 HTTP/SQL 转发、无主机命令或 NAS 调度权限、无凭据及跨用户信息外发；高影响动作的授权边界不被开发权限替代。高额度 Neon 仅接收脱敏的页面文件或问题，交叉评审与宿主面板候选，插件开发会话保留私有实现。
