@@ -76,6 +76,7 @@ def _rejection(resp: httpx.Response) -> tuple[str, str]:
             "model_not_found": "model", "model_not_available": "model",
             "model_not_allowed": "account", "invalid_api_key": "account",
             "all_fallbacks_failed": "upstream", "no_fallback_available": "upstream",
+            "fallback_blocked_for_cache_consistency": "upstream",
             "invalid_json": "format", "invalid_json_schema": "format",
             "unsupported_input_modality": "messages",
         }.get(code.lower())
@@ -118,15 +119,27 @@ def _rejection(resp: httpx.Response) -> tuple[str, str]:
         if unsupported and param in ("thinking", "reasoning_effort"):
             return "parameter", param
         return "parameter", ""
-    if unsupported:
-        for key in ("thinking", "reasoning_effort"):
-            if re.search(r"\b" + key + r"\b", msg):
-                return "parameter", key
+    # Free text must actually name the unsupported field. It is common for
+    # an unrelated parameter to be rejected *while thinking is enabled*.
+    message = fields.get("message") or fields.get("msg")
+    if unsupported and isinstance(message, str) and len(message) <= 160:
+        phrase = message.lower().strip().strip(".!。").translate(str.maketrans("", "", "'`\""))
+        match = re.fullmatch(
+            r"(?:unknown|unrecognized|unsupported|unexpected) (?:field|parameter|argument)[: ]+"
+            r"(thinking|reasoning_effort)", phrase,
+        ) or re.fullmatch(
+            r"(?:the )?(?:parameter |field )?(thinking|reasoning_effort) (?:is )?not supported"
+            r"(?: (?:for|by|with) this model)?", phrase,
+        )
+        if match:
+            return "parameter", match.group(1)
+    if re.search(r"\bmessages?(?:\[\d+\])?\.role\b", msg):
+        return "messages", ""
     if "temperature" in msg:
         return "temperature", ""
     if re.search(r"\bmax_(?:completion_|output_)?tokens\b", msg):
         return "tokens", ""
-    if unsupported or re.search(r"invalid[_ ](?:parameter|argument)|参数错误", msg):
+    if unsupported or re.search(r"missing_required_parameter|invalid[_ ](?:parameter|argument)|参数错误", msg):
         return "parameter", ""
     return "unknown", ""
 

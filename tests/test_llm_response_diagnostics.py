@@ -40,6 +40,12 @@ def call(llm, handler, *, task="story_plan"):
     ({"code": "model_not_allowed"}, "account", "账号"),
     ({"code": "all_fallbacks_failed"}, "upstream", "线路"),
     ({"code": "no_fallback_available"}, "upstream", "线路"),
+    ({"code": "fallback_blocked_for_cache_consistency"}, "upstream", "线路"),
+    ({"code": "missing_required_parameter", "param": "thinking"}, "parameter", "参数"),
+    ({"message": "temperature is not supported while thinking is disabled"}, "temperature", "温度"),
+    ({"message": "This model does not support max_tokens when thinking is enabled"}, "tokens", "输出长度"),
+    ({"message": "messages[0].role is not supported for thinking"}, "messages", "角色"),
+    ({"message": "Bad input: unsupported field in mode thinking"}, "parameter", "参数"),
     ({"param": "messages[0].role", "message": "unsupported role for thinking"}, "messages", "角色"),
     ({"param": "temperature", "message": "unsupported while thinking"}, "temperature", "温度"),
 ])
