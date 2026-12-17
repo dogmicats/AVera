@@ -651,6 +651,226 @@ List<BatchChoiceInfo> parseBatchChoices(Object? raw) {
   return List<BatchChoiceInfo>.unmodifiable(out);
 }
 
+class RetargetProviderOption {
+  const RetargetProviderOption({
+    required this.id,
+    required this.name,
+    required this.state,
+    this.reason = '',
+    this.quotaLeft,
+    this.quotaTotal,
+    this.needsLogin = false,
+  });
+
+  final String id;
+  final String name;
+  final String state;
+  final String reason;
+  final int? quotaLeft;
+  final int? quotaTotal;
+  final bool needsLogin;
+
+  bool get canBrowseFolders =>
+      !needsLogin && const {'ready', 'waiting_quota', 'waiting_space'}.contains(state);
+
+  static int? _optInt(Object? raw) => raw is num ? raw.toInt() : null;
+
+  static RetargetProviderOption? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = '${raw['id'] ?? raw['provider'] ?? ''}'.trim();
+    if (id.isEmpty) return null;
+    final name = '${raw['name'] ?? ''}'.trim();
+    final state = '${raw['state'] ?? raw['status'] ?? ''}'.trim().toLowerCase();
+    final reason = '${raw['reason'] ?? raw['message'] ?? ''}'.trim();
+    final quota = raw['quota'];
+    final quotaLeft = _optInt(raw['quota_left']) ??
+        (quota is Map ? (_optInt(quota['left']) ?? _optInt(quota['remaining'])) : null);
+    final quotaTotal = _optInt(raw['quota_total']) ??
+        (quota is Map ? (_optInt(quota['total']) ?? _optInt(quota['limit'])) : null);
+    final needsLogin = state == 'waiting_login' ||
+        state == 'unauthenticated' ||
+        state == 'disconnected' ||
+        raw['needs_login'] == true ||
+        raw['authorized'] == false ||
+        raw['logged_in'] == false;
+    return RetargetProviderOption(
+      id: id,
+      name: name.isNotEmpty ? name : id,
+      state: state,
+      reason: reason,
+      quotaLeft: quotaLeft,
+      quotaTotal: quotaTotal,
+      needsLogin: needsLogin,
+    );
+  }
+}
+
+List<RetargetProviderOption> parseRetargetProviders(Object? raw) {
+  if (raw is! List) return const [];
+  final out = <RetargetProviderOption>[];
+  final seen = <String>{};
+  for (final e in raw) {
+    final parsed = RetargetProviderOption.fromJson(e);
+    if (parsed != null && seen.add(parsed.id)) out.add(parsed);
+  }
+  return List<RetargetProviderOption>.unmodifiable(out);
+}
+
+class RetargetPreviewItem {
+  const RetargetPreviewItem({
+    required this.taskId,
+    required this.revision,
+    required this.title,
+    required this.canonicalKey,
+    required this.provider,
+    required this.service,
+    required this.folder,
+    required this.protocol,
+    required this.state,
+    required this.paused,
+    required this.eligible,
+    required this.reason,
+    required this.proof,
+  });
+
+  final String taskId;
+  final int revision;
+  final String title;
+  final String canonicalKey;
+  final String provider;
+  final String service;
+  final String folder;
+  final String protocol;
+  final String state;
+  final bool paused;
+  final bool eligible;
+  final String reason;
+  final String proof;
+
+  bool get canSubmit => eligible && taskId.isNotEmpty && proof.isNotEmpty;
+
+  static RetargetPreviewItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final taskId = '${raw['task_id'] ?? ''}'.trim();
+    if (taskId.isEmpty) return null;
+    final rev = raw['revision'] is num ? (raw['revision'] as num).toInt() : 0;
+    if (raw['eligible'] is! bool || raw['revision'] is! int) return null;
+    final rawProof = raw['proof'] is String ? raw['proof'] as String : '';
+    return RetargetPreviewItem(
+      taskId: taskId,
+      revision: rev,
+      title: '${raw['title'] ?? ''}'.trim(),
+      canonicalKey: '${raw['canonical_key'] ?? ''}'.trim(),
+      provider: '${raw['provider'] ?? ''}'.trim(),
+      service: '${raw['service'] ?? ''}'.trim(),
+      folder: '${raw['folder'] ?? ''}'.trim(),
+      protocol: '${raw['protocol'] ?? ''}'.trim().toLowerCase(),
+      state: '${raw['state'] ?? ''}'.trim().toLowerCase(),
+      paused: raw['paused'] == true,
+      eligible: raw['eligible'] == true,
+      reason: '${raw['reason'] ?? ''}'.trim(),
+      proof: rawProof,
+    );
+  }
+}
+
+class RetargetPreviewResponse {
+  const RetargetPreviewResponse({
+    required this.service,
+    required this.folder,
+    required this.state,
+    this.quotaLeft,
+    this.quotaTotal,
+    required this.items,
+    required this.eligible,
+  });
+
+  final String service;
+  final String folder;
+  final String state;
+  final int? quotaLeft;
+  final int? quotaTotal;
+  final List<RetargetPreviewItem> items;
+  final int eligible;
+
+  List<RetargetPreviewItem> get submittableItems =>
+      items.where((e) => e.canSubmit).toList(growable: false);
+
+  factory RetargetPreviewResponse.fromJson(Map<String, dynamic> json) {
+    final parsed = <RetargetPreviewItem>[];
+    final seen = <String>{};
+    if (json['items'] is List) {
+      for (final e in json['items'] as List) {
+        final item = RetargetPreviewItem.fromJson(e);
+        if (item != null && seen.add(item.taskId)) parsed.add(item);
+      }
+    }
+    final eligibleCount = json['eligible'] is num
+        ? (json['eligible'] as num).toInt()
+        : parsed.where((e) => e.eligible).length;
+    return RetargetPreviewResponse(
+      service: '${json['service'] ?? ''}'.trim(),
+      folder: '${json['folder'] ?? ''}'.trim(),
+      state: '${json['state'] ?? ''}'.trim().toLowerCase(),
+      quotaLeft: json['quota_left'] is num ? (json['quota_left'] as num).toInt() : null,
+      quotaTotal: json['quota_total'] is num ? (json['quota_total'] as num).toInt() : null,
+      items: List<RetargetPreviewItem>.unmodifiable(parsed),
+      eligible: eligibleCount,
+    );
+  }
+}
+
+class RetargetConfirmItem {
+  const RetargetConfirmItem({
+    required this.taskId,
+    required this.changed,
+    required this.reason,
+  });
+
+  final String taskId;
+  final bool changed;
+  final String reason;
+
+  static RetargetConfirmItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final taskId = '${raw['task_id'] ?? ''}'.trim();
+    if (taskId.isEmpty) return null;
+    if (raw['changed'] is! bool) return null;
+    return RetargetConfirmItem(
+      taskId: taskId,
+      changed: raw['changed'] == true,
+      reason: '${raw['reason'] ?? ''}'.trim(),
+    );
+  }
+}
+
+class RetargetConfirmResponse {
+  const RetargetConfirmResponse({
+    required this.changed,
+    required this.items,
+  });
+
+  final int changed;
+  final List<RetargetConfirmItem> items;
+
+  factory RetargetConfirmResponse.fromJson(Map<String, dynamic> json) {
+    final parsed = <RetargetConfirmItem>[];
+    if (json['items'] is List) {
+      for (final e in json['items'] as List) {
+        final item = RetargetConfirmItem.fromJson(e);
+        if (item != null) parsed.add(item);
+      }
+    }
+    final changed = json['changed'] is num
+        ? (json['changed'] as num).toInt()
+        : parsed.where((e) => e.changed).length;
+    return RetargetConfirmResponse(
+      changed: changed,
+      items: List<RetargetConfirmItem>.unmodifiable(parsed),
+    );
+  }
+}
+
 class DownloadSelectionResult {
   const DownloadSelectionResult({
     required this.created,
@@ -1720,6 +1940,91 @@ class AveraApiClient {
     return BatchChoiceInfo.fromJson(res) ??
         BatchChoiceInfo.fromJson(res['item']) ??
         BatchChoiceInfo.fromJson(res['choice']);
+  }
+
+  Future<RetargetPreviewResponse> previewRetargetDownloads({
+    required String provider,
+    required String folderId,
+    required List<({String taskId, int revision})> items,
+  }) async {
+    final cleanProvider = provider.trim();
+    final cleanFolder = folderId.trim();
+    if (cleanProvider.isEmpty ||
+        cleanFolder.isEmpty ||
+        cleanFolder == '0' ||
+        items.isEmpty) {
+      throw ApiException(400, '');
+    }
+    final dedup = <String>{};
+    final payloadItems = <Map<String, dynamic>>[];
+    for (final item in items) {
+      final tid = item.taskId.trim();
+      if (tid.isEmpty || !dedup.add(tid)) continue;
+      payloadItems.add({'task_id': tid, 'revision': item.revision});
+      if (payloadItems.length >= 50) break;
+    }
+    if (payloadItems.isEmpty || payloadItems.length != items.length) throw ApiException(400, '');
+    final res = await postJson(
+      '/api/v1/downloads/retarget/preview',
+      body: <String, dynamic>{
+        'provider': cleanProvider,
+        'folder_id': cleanFolder,
+        'items': payloadItems,
+      },
+    );
+    final expected = {for (final item in items) item.taskId: item.revision};
+    final preview = RetargetPreviewResponse.fromJson(res);
+    if (res['items'] is! List || (res['items'] as List).length != items.length ||
+        preview.items.length != items.length || preview.service.isEmpty || preview.folder.isEmpty ||
+        res['eligible'] is! int || preview.eligible != preview.submittableItems.length ||
+        preview.items.any((p) => expected[p.taskId] != p.revision || p.eligible != p.canSubmit)) {
+      throw ApiException(409, '');
+    }
+    return preview;
+  }
+
+  Future<RetargetConfirmResponse> confirmRetargetDownloads({
+    required String provider,
+    required String folderId,
+    required List<({String taskId, int revision, String proof})> items,
+  }) async {
+    final cleanProvider = provider.trim();
+    final cleanFolder = folderId.trim();
+    if (cleanProvider.isEmpty ||
+        cleanFolder.isEmpty ||
+        cleanFolder == '0' ||
+        items.isEmpty) {
+      throw ApiException(400, '');
+    }
+    final dedup = <String>{};
+    final payloadItems = <Map<String, dynamic>>[];
+    for (final item in items) {
+      final tid = item.taskId.trim();
+      if (tid.isEmpty || item.proof.isEmpty || !dedup.add(tid)) continue;
+      payloadItems.add({
+        'task_id': tid,
+        'revision': item.revision,
+        'proof': item.proof,
+      });
+      if (payloadItems.length >= 50) break;
+    }
+    if (payloadItems.isEmpty || payloadItems.length != items.length) throw ApiException(400, '');
+    final res = await postJson(
+      '/api/v1/downloads/retarget/confirm',
+      body: <String, dynamic>{
+        'provider': cleanProvider,
+        'folder_id': cleanFolder,
+        'confirm': true,
+        'items': payloadItems,
+      },
+    );
+    final result = RetargetConfirmResponse.fromJson(res);
+    if (res['items'] is! List || (res['items'] as List).length != items.length ||
+        result.items.length != items.length || result.items.any((r) => !dedup.remove(r.taskId)) ||
+        res['changed'] is! int || result.changed != result.items.where((e) => e.changed).length) {
+      throw ApiException(409, '');
+    }
+    return result;
   }
 
   /// Dedicated current-session request for connecting an account-auth download

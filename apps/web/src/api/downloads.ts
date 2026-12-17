@@ -24,6 +24,8 @@ export interface DownloadTask {
   actions: DownloadAction[];
   intent?: DownloadIntent;
   can_choose_folder?: boolean;
+  can_retarget?: boolean;
+  retarget_reason?: string;
   match_state?: "indexed" | "mapping";
   match_library?: string;
   matched_item_id?: number;
@@ -130,6 +132,7 @@ export interface DownloadList {
   edition_dispatch?: { target_mark: string; delayed: boolean }[];
   edition_routes?: EditionRoute[];
   batch_choices?: BatchChoice[];
+  retarget?: boolean;
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
@@ -188,6 +191,61 @@ export const chooseBatchDestination = (
     provider,
     duration,
     confirm: true,
+  });
+
+export interface RetargetPreviewItem {
+  task_id: string;
+  revision: number;
+  title: string;
+  canonical_key: string;
+  provider: string;
+  service: string;
+  folder: string;
+  protocol: string;
+  state: string;
+  paused: boolean;
+  eligible: boolean;
+  reason: string;
+  proof: string;
+}
+export interface RetargetPreview {
+  service: string;
+  folder: string;
+  state: string;
+  quota_left?: number | null;
+  quota_total?: number | null;
+  items: RetargetPreviewItem[];
+  eligible: number;
+}
+export interface RetargetConfirmItem {
+  task_id: string;
+  changed: boolean;
+  reason: string;
+}
+export interface RetargetConfirmResult {
+  changed: number;
+  items: RetargetConfirmItem[];
+}
+export const previewRetargetTasks = (
+  provider: string,
+  folderId: string,
+  items: { task_id: string; revision: number }[],
+) =>
+  send<RetargetPreview>('/retarget/preview', {
+    provider,
+    folder_id: folderId,
+    items,
+  });
+export const confirmRetargetTasks = (
+  provider: string,
+  folderId: string,
+  items: { task_id: string; revision: number; proof: string }[],
+) =>
+  send<RetargetConfirmResult>('/retarget/confirm', {
+    provider,
+    folder_id: folderId,
+    confirm: true,
+    items,
   });
 
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');

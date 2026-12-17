@@ -46,10 +46,11 @@ VOICE_BRIEF = {
 PLAN_RULES = (
     "通读全片再分轻重，把这部影片策划成起承转合完整、张力层层递进的中短篇小说。相邻章节可以同场、同视点，把篇幅给局面真正改变与情欲爆发的瞬间。"
     "明线是人物眼下要办的事，暗线是两人的性格防线、欲望动机、禁忌张力与各自不肯明说的私心。"
-    "给人物各自的用词和观察习惯。没有新信息就不换人讲。"
+    "给人物各自的用词和观察习惯，并固定全书唯一的人物/组织译名，后续章节严禁中途改名。没有新信息就不换人讲。"
+    "多视角模式（ultimate）下，若男主或对手方在原片中有独立行动与博弈，应安排其第一人称视角或近距观察，避免只在女主与第三人称间单调反复。"
     "beat_plan 写出本章的欲念钩子或情感转折、环境中撬动情绪的细节与局面变化；不要写心理诊断、虚构台词或新情节。"
     "按原片分清谁做了什么、谁知道什么、意愿与结局，不可改日期、条件和走向。题记要点破关系的宿命张力与禁忌暗涌，别概括主题。"
-    "短过场用 bridge，一般用 scene，真正的高潮与转折用 linger。章名取自本章独有的意象或欲念瞬间，别用行为标签或剧情摘要。"
+    "短过场用 bridge，一般用 scene，真正的高潮与转折用 linger。章名取自本章独有的意象或欲念瞬间，严禁写成直白动作标签或结果剧透。"
 )
 WRITING_RULES = (
     "写活生生的现场，让读者亲历心理松动与欲望爆发的每一刻；重要的试探、承诺与抉择必须在场，不能概述跳过去。"
@@ -72,8 +73,8 @@ INTIMACY = (
     "亲密正戏正面落笔、绝不客气，别把滚烫的欲念藏在‘火焰’‘潮水’‘理智断线’等空洞套话后面，也绝不一笔带过。"
     "顺着原片已发生的亲密互动把感官浓度拉满——大胆而细腻地写出体温炙烤、衣料摩擦、肌肤贴合的湿热触感、"
     "呼吸凌乱、声息从压抑到失控颤抖与理智融化的沉浸官能质感。"
+    "写到身体部位、体液与亲密动作时，按文风与讲述者口吻直接使用具体明确的中文实词与明确名称（如胸乳、乳尖、小穴/花穴、阴蒂、阴茎/肉棒、精液/白浊等，非人或异物触碰则写清其真实形态与质感），绝不沿用字幕里的审查泛称或含糊代词打码。"
     "每场只贴紧这个讲述者此刻最敏锐的感受，沿着它留下的变化一层层写深写透，绝不从头到脚套公式罗列五感或复读前章动作，让人认得出这是哪两个人的沉沦。"
-    "需要点明身体部位与亲密动作时，直接用人物自己会用的明确名称，清晰直白、不拿‘那里’‘那东西’遮掩，让读者一读就知道指什么。"
 )
 REGISTER = {
     "ultimate": "交织叙事融合体：剧情章用轻小说电影感近景、光影留白、微表情与禁忌暗涌蓄足张力；进入亲密正戏则彻底放开，把笔交给滚烫直白的官能体验与感官冲击。换人称时，欲望的来处、羞耻或掌控感也跟着彻底转换。",
@@ -282,6 +283,9 @@ def prose_request(
             "重场可用4–6自然段。逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
             + "\n".join(f"<<<CHAPTER_{n}>>>\n（约{word_target(paces[n-1], n_ch)}字的小说正文）\n<<<END_{n}>>>"
                         for n in range(lo + 1, hi + 1))
+            + ("\n若某章提供了带 #行号 的参考片段，可在该章 <<<END_n>>> 后另起一行附 <<<SNAP_n: 行1,行2,行3>>>"
+               "（从本章参考片段里按时间升序挑 3 个最贴合开场、转折、高潮画面的行号数字，无参考片段则不写）。"
+               if excerpts else "")
         )
     if dense:
         output += (
@@ -444,14 +448,37 @@ def resolve_outline(items: object, pages: list[dict], fixed: str, characters: ob
 
 
 _CHAPTER_MARK = re.compile(r"<<<(CHAPTER|END)_([1-9]\d{0,3})>>>")
+_SNAP_MARK = re.compile(r"<<<SNAP_([1-9]\d{0,3})\s*:\s*([0-9,，\s#]+)>>>")
+_SNAP_ANY = re.compile(r"<<<SNAP_[^>\n]{0,80}>>>")
+
+
+def _extract_snaps(text: str) -> tuple[str, dict[int, list[int]]]:
+    snaps: dict[int, list[int]] = {}
+    for m in _SNAP_MARK.finditer(text):
+        idx = int(m[1])
+        nums = []
+        for tok in re.findall(r"\d+", m[2]):
+            v = int(tok)
+            if v > 0 and v not in nums:
+                nums.append(v)
+        if len(nums) >= 3:
+            snaps[idx] = nums[:3]
+    cleaned = _SNAP_ANY.sub("", text) if (snaps or "<<<SNAP_" in text) else text
+    return cleaned, snaps
 
 
 def marked_pages(text: str, *, normal_stop: bool = False) -> list[dict] | None:
     """Preserve complete pairs. Only a confirmed normal stop can close the final slot."""
     from server.ai import novel_prose
+    text, snaps = _extract_snaps(text)
     marks = list(_CHAPTER_MARK.finditer(text))
     if not marks:
         return None
+    def _pack(idx: int, body: str) -> dict:
+        row: dict = {"idx": idx, "narration": body}
+        if idx in snaps:
+            row["frame_lines"] = snaps[idx]
+        return row
     # Some providers consistently emit only headings. Accept this format
     # only for a normally terminated, consecutive set of complete scenes.
     if (normal_stop and len(marks) > 1 and not text[:marks[0].start()].strip()
@@ -460,19 +487,19 @@ def marked_pages(text: str, *, normal_stop: bool = False) -> list[dict] | None:
         sections = [text[m.end():marks[i+1].start() if i+1 < len(marks) else len(text)].strip()
                     for i, m in enumerate(marks)]
         if all(novel_prose.standalone(body) for body in sections):
-            return [{"idx": int(mark[2]), "narration": body} for mark, body in zip(marks, sections)]
+            return [_pack(int(mark[2]), body) for mark, body in zip(marks, sections)]
     pages = []
     for start, end in zip(marks, marks[1:]):
         if start[1] != "CHAPTER" or end[1] != "END" or start[2] != end[2]:
             continue
         body = text[start.end():end.start()].strip()
         if body and "<<<" not in body and ">>>" not in body:
-            pages.append({"idx": int(start[2]), "narration": body})
+            pages.append(_pack(int(start[2]), body))
     last = marks[-1]
     if normal_stop and last[1] == "CHAPTER":
         body = text[last.end():].strip()
         if novel_prose.standalone(body):
-            pages.append({"idx": int(last[2]), "narration": body})
+            pages.append(_pack(int(last[2]), body))
     return pages
 
 
@@ -623,8 +650,8 @@ def handoff(written: list[dict[str, Any]]) -> str:
         landings.append(f"第{i}章 · {VOICES[page['pov']]} {end}")
     return (
         ("\n开篇实际文字（只取呼应，不复刻句子）：" + written[0]["narration"][:145] if len(written) > 1 else "")
-        + ("\n此前各章落点（只核对进度，不沿用句子）：" + "\n".join(landings) if landings else "")
-        + f"\n前一章正文 · {VOICES[written[-1]['pov']]}（从它的后果续写，不能把上一章的最后一段再表演一次）："
+        + ("\n此前各章落点（仅核对进度，严禁换人称或换道具照抄前章感官与高潮段落）：" + "\n".join(landings) if landings else "")
+        + f"\n前一章正文 · {VOICES[written[-1]['pov']]}（从它的后果续写，严禁把上一章的动作、感官或结尾段再表演一次）："
         + written[-1]["narration"]
         + ("\n已出现的叙述声音（延续各自的口吻，勿复述）：" + samples if samples else "")
         + "\n最近的起笔（已发生过，从新的变化切入，别再用相同动作开场）：" + " / ".join(
@@ -684,8 +711,9 @@ def consistent_voice(text: str, pov: str) -> bool:
 
 
 DIALOGUE_BRIEF = (
-    "字幕只用来辨明发生了什么。先看相邻问答，核对说话人和条件，别照抄翻译腔。"
-    "能改变关系的对白才值得让它单独响起来。词义或归属不明，就间接叙述或省略这句话，不要猜测原文。"
+    "字幕只用来辨明发生了什么。先看相邻问答，核对说话人和条件，绝不照抄机翻病句、断字残句、双标点（！？）或机翻审查词。"
+    "同一人物与组织全书必须沿用大纲定好的固定译名，绝不随字幕中途换名。"
+    "能改变关系的对白才值得让它单独响起来，且多把对白自然嵌进动作与心理段落中段，避免连续多段都以引号开头。词义或归属不明，就间接叙述或省略这句话，不要猜测原文。"
 )
 CONTINUITY = (
     "时间、地点、人物称谓和谁知道什么，接续前文。不要把前一幕的房间默认沿用，也不擅加离场、隔夜或重返。"
@@ -777,11 +805,26 @@ def prose_batches(paces: list[str]) -> list[tuple[int, int]]:
     return batches
 
 
+_CLICHE_TICS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("咬唇/咬牙", re.compile(r"咬[着住](?:下)?[嘴唇牙]")),
+    ("攥拳/掐掌心/指节发白", re.compile(r"攥紧拳头|指节发白|指甲掐进掌心|掌心掐")),
+    ("喉咙里漏/挤出一声", re.compile(r"喉咙里(?:漏|挤|冲|滚)出一声")),
+    ("眼前一白/光碎了", re.compile(r"眼前(?:白了一瞬|一白|一黑)|眼前的光[^，。！？\n]{0,6}碎")),
+    ("脚趾蜷起", re.compile(r"脚趾[^，。！？\n]{0,6}蜷")),
+    ("膝盖发软", re.compile(r"膝盖(?:一软|软了|软下去|发软)")),
+    ("慢悠悠/慢条斯理", re.compile(r"慢悠悠|慢条斯理")),
+    ("冷笑拖长", re.compile(r"笑了一声[，,]不响")),
+    ("意识飘出又落回", re.compile(r"意识[^，。！？\n]{0,8}飘[^，。！？\n]{0,8}落回来")),
+    ("裙摆堆/翻到腰上", re.compile(r"裙摆[^，。！？\n]{0,6}腰")),
+)
+
+
 def inventory(written: list[dict]) -> str:
-    """Surface repeated language and locations to the next writer; never edit by substring."""
+    """Surface repeated language, overused physical tics and locations; never edit by substring."""
     if not written:
         return ""
     figures, locations = [], []
+    tic_counts: dict[str, int] = {}
     for page in written:
         clean = outside_quotes(page["narration"])
         for m in re.finditer(r"[^。！？，\n]{0,6}(?:仿佛|好像|像|犹如|宛如|好似|陌生|自己的声音|别人的声音)[^。！？，\n]{2,21}", clean):
@@ -791,9 +834,16 @@ def inventory(written: list[dict]) -> str:
         for place in re.findall(r"[\u4e00-\u9fa5]{0,3}(?:房里|室里|门口|窗边|街角|床边|走廊|楼梯|站台|厨房|浴室|天台|车内|桌边|地板|瓷砖)", clean):
             if place not in locations:
                 locations.append(place)
+        for label, pat in _CLICHE_TICS:
+            hits = len(pat.findall(clean))
+            if hits:
+                tic_counts[label] = tic_counts.get(label, 0) + hits
     avoid = sample_dialogue(figures, 12)
-    return (("\n前文的修辞（连同近义说法一起避开）：" + " / ".join(avoid)) if avoid else "") + (
-        "\n已经写过的环境（不是本章的地点依据）：" + " / ".join(locations[-6:]) if locations else ""
+    overused = [f"{k}({v}次)" for k, v in sorted(tic_counts.items(), key=lambda kv: -kv[1]) if v >= 2][:6]
+    return (
+        (("\n前文的修辞（连同近义说法一起避开）：" + " / ".join(avoid)) if avoid else "")
+        + (("\n前文已用腻的动作与副词口癖（本章必须彻底换写法，严禁复用）：" + " / ".join(overused)) if overused else "")
+        + ("\n已经写过的环境（不是本章的地点依据）：" + " / ".join(locations[-6:]) if locations else "")
     )
 
 

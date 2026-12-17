@@ -130,6 +130,8 @@ class Planning:
                 raise Unavailable
         if not q.matches(c, uid, pid, entry):
             raise Unavailable
+        if "protocols" in entry and protocol(res.uri) not in entry["protocols"]:
+            raise ValueError("当前服务不支持此链接类型，请选择兼容服务。")
         if entry.get("authorization") == "account":
             from server.downloads.upgrades import _admin
             _admin(c, uid)

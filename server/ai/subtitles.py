@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v13_tension_contrast"
+ULTIMATE_STORY_PROMPT_VER = "v14_direct_craft"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -1865,9 +1865,14 @@ class SubtitlePlotService:
         # Never infer which chapter a bare paragraph belongs to in a batch.
         # Planning, viewpoint replacement and the illustrated short form have
         # their own structured contracts and must not enter this branch.
-        if (result is None and single_prose and not planning and not res.get("truncated")
-                and novel_prose.standalone(clean)):
-            return {"narration": clean}
+        if result is None and single_prose and not planning and not res.get("truncated"):
+            plain_body, snap_map = novel._extract_snaps(clean)
+            plain_body = plain_body.strip()
+            if novel_prose.standalone(plain_body):
+                out_single: dict[str, Any] = {"narration": plain_body}
+                if len(snap_map) == 1:
+                    out_single["frame_lines"] = next(iter(snap_map.values()))
+                return out_single
         return result
 
     def _story_cues(self, canonical_key: str, chapter_data: dict, user_id: int) -> list[SubtitleCue]:
@@ -2151,6 +2156,8 @@ class SubtitlePlotService:
                 return "", novel_prose.CODA
             # Editorial signals alone must never discard an otherwise intact
             # book. Keep a complete candidate if a stylistic revision misses.
+            if novel_prose.copied_body(nar, (pg["narration"] for pg in written)):
+                return nar, novel_prose.CLONE
             if num == n_ch and novel_prose.pasted_ending(nar, (c.text for c in chapter_lines[-1])):
                 return nar, novel_prose.LITERAL
             if novel_prose.copied_close(nar, (pg["narration"] for pg in written)):
@@ -2218,7 +2225,7 @@ class SubtitlePlotService:
                     repairs_left -= 1
                     following = block.get(num + 1)
                     next_text, _ = validate(following, num + 1) if following else ("", "")
-                    if nar and item and "\n\n" in nar:
+                    if nar and item and "\n\n" in nar and problem != novel_prose.CLONE:
                         revised = revise_ending(num, item, nar, problem, next_text)
                     else:
                         repaired = request_block(num - 1, num, repair=problem, following=next_text)
@@ -2249,23 +2256,23 @@ class SubtitlePlotService:
         if pages and len(by_position) == n_ch:
             # Share a single bounded pass for word and sentence corrections.
             # Give the editor only the surrounding excerpts, never the book.
-            if repairs_left:
-                slots, excerpts = novel_prose.reference_request([
-                    (n, by_position[n]["narration"]) for n, p in enumerate(pages, 1)
-                    if novel.intimate_scene(p)
-                ])
-                targets, lines = novel_prose.line_request(by_position, (c.text for c in chapter_lines[-1]))
-                if slots or targets:
-                    system = novel_prose.REFERENCE_EDITOR
-                    if targets:
-                        system += "\n" + novel_prose.LINE_EDITOR
-                        excerpts += "\n\n整句校读（另行编号）\n" + lines
-                    edits = self._call_story_llm_json(
-                        system, excerpts, canonical_key=canonical_key,
-                        max_tokens=min(2048, 128 + len(slots) * 42 + len(targets) * 160), user_id=user_id,
-                    )
-                    novel_prose.apply_references(by_position, slots, edits)
-                    novel_prose.apply_lines(by_position, targets, edits)
+            # Run independently of chapter-rewrite budget across all chapters so
+            # vague euphemisms cannot leak when earlier repairs were used.
+            slots, excerpts = novel_prose.reference_request([
+                (n, by_position[n]["narration"]) for n in range(1, n_ch + 1)
+            ])
+            targets, lines = novel_prose.line_request(by_position, (c.text for c in chapter_lines[-1]))
+            if slots or targets:
+                system = novel_prose.REFERENCE_EDITOR
+                if targets:
+                    system += "\n" + novel_prose.LINE_EDITOR
+                    excerpts = (excerpts + "\n\n" if excerpts else "") + "整句校读（另行编号）\n" + lines
+                edits = self._call_story_llm_json(
+                    system, excerpts, canonical_key=canonical_key,
+                    max_tokens=min(2048, 128 + len(slots) * 42 + len(targets) * 160), user_id=user_id,
+                )
+                novel_prose.apply_references(by_position, slots, edits)
+                novel_prose.apply_lines(by_position, targets, edits)
             for pidx, p in enumerate(pages, 1):
                 p.pop("_intimate", None)
                 hit = by_position[pidx]
@@ -2282,26 +2289,39 @@ class SubtitlePlotService:
                 s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
                 span_ch = max(3000, e_ms - s_ms)
                 min_gap = max(3500, span_ch // 5)
-                if not flines:
-                    times = novel_source.illustration_times(chapter_lines[pidx - 1], s_ms, e_ms, int(p["quote_ms"]))
-                    if times:
-                        p["frame_times"] = times
-                elif isinstance(flines, list) and len(flines) >= 3 and cue_by_i:
-                    pts: list[int] = []
+                fallback_times = novel_source.illustration_times(chapter_lines[pidx - 1], s_ms, e_ms, int(p["quote_ms"]))
+                pts: list[int] = []
+                if isinstance(flines, list) and cue_by_i:
                     for fl in flines[:3]:
                         try:
                             c_obj = cue_by_i.get(int(fl))
                         except (TypeError, ValueError):
                             c_obj = None
                         if c_obj is not None and s_ms <= c_obj.start_ms < e_ms:
-                            pts.append(int(c_obj.start_ms))
-                    if len(set(pts)) == 3:
-                        pts.sort()
-                        for k in range(1, 3):
-                            if pts[k] - pts[k - 1] < min_gap:
-                                pts[k] = min(e_ms, pts[k - 1] + min_gap)
-                        if pts[-1] < e_ms and len(set(pts)) == 3:
-                            p["frame_times"] = pts
+                            ts = int(c_obj.start_ms)
+                            if ts not in pts:
+                                pts.append(ts)
+                if pts and len(pts) < 3 and fallback_times:
+                    for ft in sorted(
+                        fallback_times,
+                        key=lambda t: min(abs(t - x) for x in pts),
+                        reverse=True,
+                    ):
+                        if ft not in pts and s_ms <= ft < e_ms:
+                            pts.append(ft)
+                        if len(pts) == 3:
+                            break
+                if len(pts) == 3:
+                    pts.sort()
+                    for k in range(1, 3):
+                        if pts[k] - pts[k - 1] < min_gap:
+                            pts[k] = min(e_ms - 1, pts[k - 1] + min_gap)
+                    if pts[-1] < e_ms and len(set(pts)) == 3:
+                        p["frame_times"] = pts
+                    elif fallback_times:
+                        p["frame_times"] = fallback_times
+                elif fallback_times:
+                    p["frame_times"] = fallback_times
             pages[0]["_reading"] = "book"
             pages[0]["_editorial"] = novel.editorial_notes(pages)
             novelized = True

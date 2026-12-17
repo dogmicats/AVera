@@ -36,6 +36,7 @@ REASONS = {
     "unavailable": "等待原接收服务恢复，其他服务不会自动接手",
     "receiver_changed": "接收插件或配置已更换。原任务已停下，请核对原服务和回执，不会交给新服务。",
     "folder_changed": "原保存目录已变更，请先核对原任务",
+    "unsupported_protocol": "所选网盘不支持此链接类型，请核对接收服务。",
     "already_owned": "片库已有对应片源，未重复提交",
     "unmapped": "云端下载完成。可在服务设置里关联对应的网盘库，核对入库。",
     "check_library": "云端下载完成。等待对应网盘库识别文件与版本。",

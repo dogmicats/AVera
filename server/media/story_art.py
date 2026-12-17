@@ -5,6 +5,7 @@ import base64
 import hashlib
 import html
 import io
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -235,17 +236,40 @@ def render(number: str, title: str, epigraph: str, pages: list[dict], labels: li
         links.append(f'<li><a href="#ch-{i}">{text}</a></li>')
         voice = esc(labels[i - 1])
         narrator = f" · {voice}" if voice else ""
-        block = (f'<section id="ch-{i}"><small>第 {i} 章{narrator}</small><h2>{text}</h2>')
+        block = f'<section id="ch-{i}"><small>第 {i} 章{narrator}</small><h2>{text}</h2>'
         imgs = [f'<figure><img loading="lazy" src="{uri}" alt="第 {i} 章画面"></figure>'
                 for uri in art.chapters.get(i, [])]
-        if imgs:
-            block += imgs[0]
         quote = p.get("quote") or p.get("quote_text")
-        if not p.get("inline_dialogue") and quote:
-            block += f'<blockquote>「{esc(str(quote))}」</blockquote>'
-        block += f'<p>{esc(str(p.get("narration") or ""))}</p>'
-        if len(imgs) > 1:
-            block += imgs[1]
+        quote_html = f'<blockquote>「{esc(str(quote))}」</blockquote>' if not p.get("inline_dialogue") and quote else ""
+        raw_nar = str(p.get("narration") or "").replace("\r\n", "\n").strip()
+        paras = [seg.strip() for seg in re.split(r"\n[ \t　]*\n+", raw_nar) if seg.strip()]
+        if len(paras) >= 4 and len(imgs) >= 2:
+            # Interleave illustrations with story beats: first frame after the
+            # opening paragraph, second frame near the turning/climax beat (~60%).
+            mid = max(3, min(len(paras) - 1, (len(paras) * 3) // 5))
+            block += quote_html
+            for idx_p, seg in enumerate(paras):
+                block += f"<p>{esc(seg)}</p>"
+                if idx_p == 0:
+                    block += imgs[0]
+                elif idx_p == mid - 1:
+                    block += imgs[1]
+        elif len(paras) >= 3 and len(imgs) == 1:
+            block += quote_html
+            for idx_p, seg in enumerate(paras):
+                block += f"<p>{esc(seg)}</p>"
+                if idx_p == 0:
+                    block += imgs[0]
+        else:
+            if imgs:
+                block += imgs[0]
+            block += quote_html
+            if paras:
+                block += "".join(f"<p>{esc(seg)}</p>" for seg in paras)
+            else:
+                block += "<p></p>"
+            if len(imgs) > 1:
+                block += imgs[1]
         blocks.append(block + '<a href="#top" class="back small">回到书首</a></section>')
     toc = '<nav><details><summary>目录</summary><ol>' + "".join(links) + '</ol></details></nav>'
     return header + '</header>' + toc + '<main>' + "".join(blocks) + '</main></body></html>'

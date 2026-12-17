@@ -62,6 +62,26 @@ class TaskAction(_Payload):
     revision: int = Field(ge=1, le=2**53 - 1)
 
 
+class ChangeTargetItem(_Payload):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class ConfirmTargetItem(ChangeTargetItem):
+    proof: str = Field(pattern=r"^[0-9]{10}\.[a-f0-9]{64}$")
+
+
+class PreviewTarget(_Payload):
+    provider: str = Field(min_length=1, max_length=120)
+    folder_id: str = Field(min_length=1, max_length=120)
+    items: list[ChangeTargetItem] = Field(min_length=1, max_length=50)
+
+
+class ConfirmTarget(PreviewTarget):
+    items: list[ConfirmTargetItem] = Field(min_length=1, max_length=50)
+    confirm: Literal[True]
+
+
 class AccountConnection(_Payload):
     endpoint: str = Field(min_length=1, max_length=320)
     username: str = Field(min_length=1, max_length=96)
@@ -241,6 +261,16 @@ def build_downloads_router():
     @router.post("/selections")
     def select_download(data: PoolPick, me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.planning.select(me.user_id, session=me.session_id, **data.model_dump())
+
+    @router.post("/retarget/preview")
+    def preview_target(data: PreviewTarget, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.retarget import change_targets
+        return change_targets(ctx.downloads, me.user_id, me.session_id, **data.model_dump())
+
+    @router.post("/retarget/confirm")
+    def confirm_target(data: ConfirmTarget, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.retarget import change_targets
+        return change_targets(ctx.downloads, me.user_id, me.session_id, **data.model_dump())
 
     @router.post("/tasks/{task_id}/folder")
     def choose_once(task_id: str, data: OrderFolder, me=Depends(_writer), ctx=Depends(get_ctx)):

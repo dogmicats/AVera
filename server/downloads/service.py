@@ -109,7 +109,9 @@ class DownloadCenter:
                         names.update(r["provider"] for r in selection["routes"].values())
                 providers = [self.access.describe(c, uid, pid, entries.get(pid), private=True) for pid in sorted(names)]
             if can:
+                from server.downloads.retarget import annotate
                 display(c, uid, data["items"])
+                annotate(c, uid, data["items"], entries)
                 inboxes.explain(self, c, uid, data["items"])
             available = {p["id"]: p["state"] for p in providers}
             for item in data["items"]:
@@ -124,6 +126,7 @@ class DownloadCenter:
             from server.downloads import batches
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
+                        retarget=can and (not self.dispatch.upgrades_only or admin),
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
                         restricted=self.dispatch.upgrades_only, selection=selection,

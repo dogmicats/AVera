@@ -2081,6 +2081,20 @@ CREATE TABLE IF NOT EXISTS download_batch_choices (
 """
 
 
+USER_SCHEMA_V33 = """
+-- An explicit one-order change. Labels remain private. Do not store URIs or account secrets.
+CREATE TABLE IF NOT EXISTS download_target_changes (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    old_provider TEXT NOT NULL, old_folder TEXT NOT NULL, old_binding TEXT NOT NULL,
+    new_provider TEXT NOT NULL, new_folder TEXT NOT NULL, new_binding TEXT NOT NULL,
+    authority TEXT NOT NULL, changed_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,task_id,revision)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2114,4 +2128,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (30, "Per-user local series arrivals, independent of discovery feeds", USER_SCHEMA_V30),
     (31, "Reversible personal review of a specific source and revision", USER_SCHEMA_V31),
     (32, "Bind approved download routes and refusals to an individual task", USER_SCHEMA_V32),
+    (33, "Record explicit destination changes for provably unsent tasks", USER_SCHEMA_V33),
 ]

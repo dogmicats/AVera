@@ -250,7 +250,10 @@ class PluginManager:
                                                 registration=declared_upgrades.get(key))
 
         def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr",
-                                       drivers=(), instructions="") -> None:
+                                       drivers=(), instructions="", protocols=("magnet", "ed2k")) -> None:
+            if (not isinstance(protocols, (list, tuple)) or not protocols
+                    or not all(p in ("magnet", "ed2k") for p in protocols)):
+                raise ValueError("请声明支持的链接类型。")
             # An external plugin can never solicit credentials through the host.
             if authorization == "account":
                 if not bundled_receiver or provider_id != plugin_id:
@@ -267,7 +270,7 @@ class PluginManager:
             self._download_providers[provider_id] = {
                 "revision": stamp(plugin_id, provider_id, version, config, code_digest, authorization),
                 "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
-                "authorization": authorization,
+                "authorization": authorization, "protocols": tuple(dict.fromkeys(protocols)),
                 **({"drivers": list(drivers), "instructions": str(instructions)[:300]} if authorization == "account" else {}),
             }
 
@@ -926,7 +929,7 @@ class PluginManager:
             fetch_rss_items=host_proto.fetch_rss_items,
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
-            register_download_provider=lambda provider_id, handler, *, authorization="qr": None,
+            register_download_provider=lambda provider_id, handler, *, authorization="qr", protocols=None: None,
             register_upgrade_target=lambda mark, verify, *, owner, refresh=None, batch_routes=False: None,
             upgrade_route=host_proto.upgrade_route,
             confirm_upgrade_route=host_proto.confirm_upgrade_route,

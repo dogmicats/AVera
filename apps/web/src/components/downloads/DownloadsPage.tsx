@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRightLeft,
   ArrowUp,
   Ban,
   CheckCircle2,
@@ -44,11 +45,13 @@ import { BatchDestination } from './BatchDestination';
 import { RoutePreferences } from './RoutePreferences';
 import { ProviderAccess } from './ProviderAccess';
 import { CompletedTransfers } from './CompletedTransfers';
+import { RetargetTasks } from './RetargetTasks';
 import { TaskFolderPicker } from './TaskFolderPicker';
 import { TransferIntent } from './TransferIntent';
 import { StoredLinks } from './StoredLinks';
 
 const PAGE_SIZE = 30;
+const MAX_RETARGET_SELECT = 50;
 
 const TABS: { key: DownloadTab; label: string }[] = [
   { key: 'active', label: '队列' },
@@ -462,6 +465,8 @@ function CloudDownloads({
   } | null>(null);
   const [cancelTarget, setCancelTarget] = useState<DownloadTask | null>(null);
   const [folderTask, setFolderTask] = useState<DownloadTask | null>(null);
+  const [retargetTasks, setRetargetTasks] = useState<DownloadTask[] | null>(null);
+  const [selectedRetargetIds, setSelectedRetargetIds] = useState<string[]>([]);
   const [batchEditing, setBatchEditing] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
@@ -491,26 +496,38 @@ function CloudDownloads({
     if (isBossMode || !authUser) {
       setCancelTarget(null);
       setFolderTask(null);
+      setRetargetTasks(null);
+      setSelectedRetargetIds([]);
       setSettingsOpen(false);
     }
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
       setCancelTarget(null);
       setFolderTask(null);
+      setRetargetTasks(null);
+      setSelectedRetargetIds([]);
       setSettingsOpen(false);
     }
   }, [isBossMode, authUser, sessionKey]);
+
+  useEffect(() => {
+    setSelectedRetargetIds([]);
+  }, [tab, offset]);
 
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) {
         setCancelTarget(null);
         setFolderTask(null);
+        setRetargetTasks(null);
+        setSelectedRetargetIds([]);
       }
     };
     const onPageHide = () => {
       setCancelTarget(null);
       setFolderTask(null);
+      setRetargetTasks(null);
+      setSelectedRetargetIds([]);
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
@@ -596,7 +613,7 @@ function CloudDownloads({
   // Refresh the host's queue, never a provider or a login ticket. Leave
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
-    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || batchEditing || busyAction ||
+    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || batchEditing || busyAction ||
         settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
@@ -622,7 +639,7 @@ function CloudDownloads({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
-      folderTask, batchEditing, settingsOpen, fetchList]);
+      folderTask, retargetTasks, batchEditing, settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -878,6 +895,45 @@ function CloudDownloads({
     () => Boolean(data?.items.some((item) => item.migration_hold)),
     [data],
   );
+
+  const retargetEnabled = Boolean(data?.retarget) && !isBossMode;
+
+  const pageRetargetableTasks = useMemo(() => {
+    if (!data?.retarget || isBossMode) return [];
+    const seen = new Set<string>();
+    const list: DownloadTask[] = [];
+    for (const t of data.items) {
+      const id = t.task_id.trim();
+      if (!t.can_retarget || !id || seen.has(id)) continue;
+      seen.add(id);
+      list.push(t);
+      if (list.length >= MAX_RETARGET_SELECT) break;
+    }
+    return list;
+  }, [data, isBossMode]);
+
+  const selectedRetargetTasks = useMemo(() => {
+    if (!data?.retarget || isBossMode || selectedRetargetIds.length === 0) return [];
+    const wanted = new Set(selectedRetargetIds);
+    const seen = new Set<string>();
+    const list: DownloadTask[] = [];
+    for (const t of data.items) {
+      const id = t.task_id.trim();
+      if (!id || !wanted.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      list.push(t);
+      if (list.length >= MAX_RETARGET_SELECT) break;
+    }
+    return list;
+  }, [data, isBossMode, selectedRetargetIds]);
+
+  const toggleRetargetSelect = useCallback((taskId: string) => {
+    setSelectedRetargetIds((prev) => {
+      if (prev.includes(taskId)) return prev.filter((id) => id !== taskId);
+      if (prev.length >= MAX_RETARGET_SELECT) return prev;
+      return [...prev, taskId];
+    });
+  }, []);
 
   const totalItems = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
@@ -1439,6 +1495,60 @@ function CloudDownloads({
                 })}
               </div>
 
+              {/* Batch retarget selection bar (current page only, up to 50) */}
+              {retargetEnabled && pageRetargetableTasks.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        const pageIds = pageRetargetableTasks.map((t) => t.task_id);
+                        const allSelected =
+                          pageIds.length > 0 &&
+                          pageIds.every((id) => selectedRetargetIds.includes(id));
+                        setSelectedRetargetIds(allSelected ? [] : pageIds);
+                      }}
+                      className="min-h-[30px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {pageRetargetableTasks.every((t) =>
+                        selectedRetargetIds.includes(t.task_id),
+                      )
+                        ? '取消全选'
+                        : `全选本页可改（${pageRetargetableTasks.length}）`}
+                    </button>
+
+                    {selectedRetargetTasks.length > 0 && (
+                      <span className="text-[var(--text-dim)] tabular-nums">
+                        已选 {selectedRetargetTasks.length} 笔（单次最多 {MAX_RETARGET_SELECT} 笔）
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedRetargetTasks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => setSelectedRetargetIds([])}
+                        className="min-h-[30px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        清空
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => setRetargetTasks(selectedRetargetTasks)}
+                        className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                      >
+                        <ArrowRightLeft className="h-3.5 w-3.5" />
+                        <span>更换网盘或目录（{selectedRetargetTasks.length}）</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Empty state */}
               {data.items.length === 0 ? (
                 <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-10 text-center space-y-1.5">
@@ -1506,6 +1616,10 @@ function CloudDownloads({
                       Number.isInteger(task.matched_source_id) &&
                       task.matched_source_id > 0;
 
+                    const showRetargetCheckbox = retargetEnabled && pageRetargetableTasks.length > 0;
+                    const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
+                    const canRetargetTask = retargetEnabled && Boolean(task.can_retarget);
+
                     return (
                       <article
                         key={task.task_id}
@@ -1513,7 +1627,35 @@ function CloudDownloads({
                       >
                         {/* Header row */}
                         <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                          <div className="min-w-0 space-y-1.5">
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {showRetargetCheckbox && (
+                              <input
+                                type="checkbox"
+                                aria-label={
+                                  canRetargetTask
+                                    ? `选择 ${displayTitle}`
+                                    : `${displayTitle}（不可更换）`
+                                }
+                                title={
+                                  canRetargetTask
+                                    ? !isRetargetChecked &&
+                                      selectedRetargetIds.length >= MAX_RETARGET_SELECT
+                                      ? `单次最多选择 ${MAX_RETARGET_SELECT} 笔`
+                                      : '勾选用于批量更换网盘或目录'
+                                    : task.retarget_reason?.trim() || '当前状态不可更换网盘或目录'
+                                }
+                                checked={isRetargetChecked}
+                                disabled={
+                                  anyActionBusy ||
+                                  !canRetargetTask ||
+                                  (!isRetargetChecked &&
+                                    selectedRetargetIds.length >= MAX_RETARGET_SELECT)
+                                }
+                                onChange={() => toggleRetargetSelect(task.task_id)}
+                                className="mt-1 h-4 w-4 shrink-0 disabled:opacity-35"
+                              />
+                            )}
+                            <div className="min-w-0 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               {!isBossMode && displayCode && (
                                 <span className="inline-flex items-center rounded-md border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 font-mono text-xs font-medium text-[var(--gold)]">
@@ -1603,6 +1745,7 @@ function CloudDownloads({
                             <h3 className="text-sm font-semibold text-[var(--ink)] break-words">
                               {isBossMode ? '隐私遮罩中' : displayTitle}
                             </h3>
+                            </div>
                           </div>
 
                           {task.legacy_order !== null && Number.isFinite(task.legacy_order) && (
@@ -1773,8 +1916,25 @@ function CloudDownloads({
                         {/* Backend-allowed actions only */}
                         {(allowedActions.length > 0 ||
                           canOpenMatchedFile ||
+                          canRetargetTask ||
                           (Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()))) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
+                            {canRetargetTask && (
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                onClick={() => setRetargetTasks([task])}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                style={{
+                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
+                                }}
+                              >
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
+                                <span>更换网盘或目录</span>
+                              </button>
+                            )}
                             {Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()) && (
                               <button
                                 type="button"
@@ -1900,6 +2060,21 @@ function CloudDownloads({
           </>
         )}
       </div>
+
+      {/* Retarget existing unsent tasks (single or batch) */}
+      {retargetTasks && retargetTasks.length > 0 && !isBossMode && data && (
+        <RetargetTasks
+          open
+          tasks={retargetTasks}
+          providers={data.providers}
+          onClose={() => setRetargetTasks(null)}
+          onRefresh={() => {
+            setSelectedRetargetIds([]);
+            handleSilentRefresh();
+          }}
+          onOpenSettings={handleOpenSettingsPanel}
+        />
+      )}
 
       {/* Per-task one-time folder picker */}
       {folderTask && !isBossMode && (

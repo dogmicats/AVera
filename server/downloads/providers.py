@@ -161,6 +161,8 @@ class InteractiveServices:
                "state": bound.get("state", "waiting_login") if enabled else "unavailable"}
         if enabled:
             out["authorization"] = entry.get("authorization", "qr")
+            if "protocols" in entry:
+                out["protocols"] = list(entry["protocols"])
             out["connection_checked"] = bool(bound)
             out["place_rules"] = True
             if private and c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin":
@@ -386,15 +388,34 @@ class InteractiveServices:
                 if not isinstance(item, dict):
                     raise Unavailable
                 key, name = _folder(item.get("id")), q.safe_text(item.get("name"), 128)
-                if not name or key in ("0", parent):
+                if (not name or key in ("0", parent) or item.get("read_only") is True
+                        or any(flag in item and item[flag] is not True for flag in ("writable", "can_write"))):
                     continue
                 if key in fresh and fresh[key] != name:
                     raise Unavailable
                 fresh[key] = name
             if len(seen) + len(fresh) > 4096:
                 seen.clear()
-            seen.update({key: (ref, value) for key, value in fresh.items()})
+            for key, evidence in list(seen.items()):
+                if evidence[2] == parent and key not in fresh:
+                    del seen[key]
+            seen.update({key: (ref, value, parent) for key, value in fresh.items()})
             return {"items": [{"id": k, "name": v} for k, v in fresh.items()]}
+
+    def recheck_folder(self, uid, provider, session, folder_id):
+        """Read the chosen parent again before confirming. No login, binding, settings or submission."""
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            seen = self._session(uid, provider, session, entry)["folders"]
+            item = seen.get(folder_id)
+            if (not item or bound.get("state") not in BOUND or item[0] != bound.get("account_ref")
+                    or folder_id in ("0", "/")):
+                raise Unavailable
+            latest = self.folders(uid, provider, session, item[2])["items"]
+            matching = [r["id"] for r in latest if r["name"] == item[1]]
+            if matching != [folder_id] or seen.get(folder_id) != item:
+                raise Unavailable
+            return entry, item
 
     def one_folder(self, c, uid, provider, session, entry, folder_id):
         """Only folders the same user browsed with this live plugin and session."""

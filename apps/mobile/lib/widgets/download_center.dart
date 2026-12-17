@@ -10,6 +10,7 @@ import 'download_connect.dart';
 import 'download_services.dart';
 import 'local_copies.dart';
 import 'one_order_folder.dart';
+import 'retarget_tasks.dart';
 import 'stored_links.dart';
 
 final _kCenterRawUriRe = RegExp(r'(https?|magnet|ed2k):', caseSensitive: false);
@@ -62,14 +63,30 @@ class _Task {
     this.number,
     this.matchedSourceId,
     this.canChooseFolder,
+    this.canRetarget,
+    this.retargetReason,
   );
-  final String id, title, provider, state, reason, matchState, matchLibrary, checkHint, number;
+  final String id, title, provider, state, reason, matchState, matchLibrary, checkHint, number, retargetReason;
   final int? matchedSourceId;
-  final bool paused, frozen, canChooseFolder;
+  final bool paused, frozen, canChooseFolder, canRetarget;
   final double? progress;
   final int revision;
   final List<String> actions;
   final DownloadIntentInfo? intent;
+
+  static const Set<String> _kBlockedRetargetStates = {
+    'sending',
+    'submitted',
+    'running',
+    'downloaded',
+    'completed',
+    'cancelled',
+    'needs_review',
+  };
+
+  bool get isRetargetable =>
+      canRetarget && !frozen && !_kBlockedRetargetStates.contains(state);
+
   factory _Task.fromJson(Map<String, dynamic> m) {
     final t = (m['title'] ?? '').toString().trim(), p = m['progress'], r = m['revision'], a = m['actions'];
     final intent = DownloadIntentInfo.fromJson(m['intent']);
@@ -91,6 +108,8 @@ class _Task {
       _safeCenterText('${m['canonical_key'] ?? ''}'),
       m['matched_item_id'] is int && m['matched_source_id'] is int ? m['matched_source_id'] as int : null,
       m['can_choose_folder'] == true,
+      m['can_retarget'] == true,
+      _safeCenterText('${m['retarget_reason'] ?? ''}'),
     );
   }
 }
@@ -101,7 +120,8 @@ class DownloadCenterPage extends StatefulWidget {
   State<DownloadCenterPage> createState() => _DownloadCenterPageState();
 }
 
-class _DownloadCenterPageState extends State<DownloadCenterPage> {
+class _DownloadCenterPageState extends State<DownloadCenterPage>
+    with WidgetsBindingObserver {
   String? _sessionKey;
   int _seq = 0, _offset = 0, _total = 0, _savedCount = 0;
   String _tab = 'active';
@@ -113,10 +133,14 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       _linkShelf = false,
       _intentPreview = false,
       _completedView = false,
-      _editionDelayed = false;
+      _editionDelayed = false,
+      _retargetEnabled = false,
+      _selectMode = false,
+      _retargetSheetOpen = false;
   String _editionNotice = '';
   List<_Task> _items = const [];
   List<DownloadProviderInfo> _providers = const [];
+  List<RetargetProviderOption> _retargetProviders = const [];
   List<BatchChoiceInfo> _batchChoices = const [];
   List<DownloadInstallableReceiver> _installable = const [];
   String? _enablingReceiverId;
@@ -124,7 +148,36 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   Map<String, String> _routes = const {};
   DownloadSelectionPolicy? _selection;
   final Set<String> _busy = <String>{};
+  final Set<String> _selectedRetargetIds = <String>{};
   _Err? _err;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && (_selectMode || _selectedRetargetIds.isNotEmpty)) {
+      if (mounted) {
+        setState(() {
+          _selectMode = false;
+          _selectedRetargetIds.clear();
+        });
+      } else {
+        _selectMode = false;
+        _selectedRetargetIds.clear();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _seq++;
+    super.dispose();
+  }
 
   @override
   void didChangeDependencies() {
@@ -135,7 +188,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (key == _sessionKey) return;
     _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0; _savedCount = 0;
     _dispatchEnabled = true; _restricted = false; _hasSelection = false; _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false;
-    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {};
+    _retargetEnabled = false; _selectMode = false; _selectedRetargetIds.clear();
+    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _retargetProviders = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {};
     _routes = const {}; _selection = null; _busy.clear();
     _err = authed ? null : _Err.unauth; _loading = authed;
     if (authed) _load(fromLifecycle: true);
@@ -148,8 +202,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (!app.isLoggedIn || !app.api.hasAuth) {
       if (!fromLifecycle && mounted) {
         setState(() {
-          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _retargetProviders = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
+          _retargetEnabled = false; _selectMode = false; _selectedRetargetIds.clear();
           _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _editionNotice = ''; _loading = false; _err = _Err.unauth;
         });
       }
@@ -162,7 +217,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final rawItems = data['items'];
       if (rawItems is! List) {
         setState(() {
-          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _routes = const {}; _selection = null;
+          _items = const []; _providers = const []; _retargetProviders = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _routes = const {}; _selection = null;
+          _retargetEnabled = false; _selectMode = false; _selectedRetargetIds.clear();
           _savedCount = 0; _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _loading = false; _err = _Err.unsupported;
         });
         return;
@@ -185,6 +241,30 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final restricted = data['restricted'] == true;
       final selection = restricted ? DownloadSelectionPolicy.fromJson(data['selection']) : null;
       final providers = parseDownloadProviders(data['providers']);
+      final providerById = <String, DownloadProviderInfo>{
+        for (final p in providers) p.id: p,
+      };
+      final rawRetargetProviders = parseRetargetProviders(data['providers']);
+      final retargetProviders = rawRetargetProviders
+          .map((rp) {
+            final match = providerById[rp.id];
+            if (match == null) return rp;
+            return RetargetProviderOption(
+              id: rp.id,
+              name: match.displayName.isNotEmpty ? match.displayName : rp.name,
+              state: rp.state.isNotEmpty
+                  ? rp.state
+                  : (match.isWaitingLogin
+                      ? 'waiting_login'
+                      : (match.isWaitingDestination ? 'waiting_destination' : 'ready')),
+              reason: rp.reason,
+              quotaLeft: rp.quotaLeft,
+              quotaTotal: rp.quotaTotal,
+              needsLogin: rp.needsLogin || match.isWaitingLogin,
+            );
+          })
+          .toList(growable: false);
+      final retargetEnabled = data['retarget'] == true;
       final batchChoices = parseBatchChoices(data['batch_choices']);
       final installable = parseInstallableReceivers(data['installable']);
       final linkShelf = data['link_shelf'] == true;
@@ -192,12 +272,21 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final completedView = data['completed_view'] == true;
       final rawSaved = data['saved_count'];
       final savedCount = rawSaved is num && rawSaved > 0 ? rawSaved.toInt() : 0;
+      final retargetableIds = parsed.where((t) => t.isRetargetable).map((t) => t.id).toSet();
       setState(() {
-        _items = parsed; _providers = providers; _batchChoices = batchChoices; _installable = installable; _counts = counts; _routes = routes; _total = total;
+        _items = parsed; _providers = providers; _retargetProviders = retargetProviders; _batchChoices = batchChoices; _installable = installable; _counts = counts; _routes = routes; _total = total;
         _dispatchEnabled = data['dispatch_enabled'] is bool ? data['dispatch_enabled'] as bool : true;
         _restricted = restricted;
         _selection = selection;
         _hasSelection = selection != null && selection.hasAvailableRule;
+        _retargetEnabled = retargetEnabled;
+        if (!retargetEnabled) {
+          _selectMode = false;
+          _selectedRetargetIds.clear();
+        } else {
+          _selectedRetargetIds.removeWhere((id) => !retargetableIds.contains(id));
+          if (retargetableIds.isEmpty) _selectMode = false;
+        }
         _linkShelf = linkShelf;
         _intentPreview = intentPreview;
         _completedView = completedView;
@@ -218,8 +307,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final err = _classify(e);
       setState(() {
         if (err == _Err.unauth || err == _Err.forbidden) {
-          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _retargetProviders = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
+          _retargetEnabled = false; _selectMode = false; _selectedRetargetIds.clear();
           _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _editionNotice = '';
         }
         _loading = false; _err = err;
@@ -360,7 +450,106 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     return (t.state == 'running' || v > 0) ? v : null;
   }
 
-  void _go(int next) { if (!_loading && next >= 0 && next != _offset) { setState(() => _offset = next); _load(); } }
+  void _toggleRetargetSelect(_Task task) {
+    if (!_retargetEnabled || !_canDownload || !task.isRetargetable) {
+      if (task.retargetReason.isNotEmpty) _toast(task.retargetReason);
+      return;
+    }
+    setState(() {
+      if (_selectedRetargetIds.contains(task.id)) {
+        _selectedRetargetIds.remove(task.id);
+      } else if (_selectedRetargetIds.length >= 50) {
+        _toast('单次最多选择 50 笔任务');
+      } else {
+        _selectedRetargetIds.add(task.id);
+      }
+    });
+  }
+
+  Future<void> _openRetargetForTasks(
+    List<_Task> rawTasks, {
+    bool fromMultiSelect = false,
+  }) async {
+    final session = _sessionKey;
+    if (!_retargetEnabled ||
+        !_canDownload ||
+        session == null ||
+        _retargetSheetOpen) {
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn ||
+        !app.api.hasAuth ||
+        app.role.trim().toLowerCase() == 'demo') {
+      return;
+    }
+    final dedup = <String>{};
+    final inputs = <RetargetTaskInput>[];
+    for (final t in rawTasks) {
+      if (!t.isRetargetable || !dedup.add(t.id)) continue;
+      final svc = _safeCenterText(t.intent?.service ?? '').isNotEmpty
+          ? _safeCenterText(t.intent!.service)
+          : _providerNameOf(t.provider);
+      final folder = _safeCenterText(t.intent?.folder ?? '').isNotEmpty
+          ? _safeCenterText(t.intent!.folder)
+          : _safeCenterText(t.intent?.destinationLabel ?? '');
+      inputs.add(
+        RetargetTaskInput(
+          taskId: t.id,
+          revision: t.revision,
+          title: t.title,
+          provider: t.provider,
+          service: svc,
+          folder: folder,
+          state: t.state,
+          paused: t.paused,
+        ),
+      );
+      if (inputs.length >= 50) break;
+    }
+    if (inputs.isEmpty) return;
+
+    _retargetSheetOpen = true;
+    RetargetSheetOutcome? outcome;
+    try {
+      outcome = await showRetargetTasksSheet(
+        context,
+        tasks: inputs,
+        providers: _retargetProviders,
+        sessionKey: session,
+      );
+    } finally {
+      _retargetSheetOpen = false;
+    }
+    if (!mounted || session != _sessionKey || outcome == null) return;
+    if (outcome.message.isNotEmpty) _toast(outcome.message);
+    if (outcome.refreshNeeded) {
+      if (fromMultiSelect) {
+        setState(() {
+          if (outcome!.failedTaskIds.isNotEmpty) {
+            _selectedRetargetIds
+              ..clear()
+              ..addAll(outcome.failedTaskIds);
+          } else if (outcome.changedCount > 0) {
+            _selectedRetargetIds.clear();
+            _selectMode = false;
+          }
+        });
+      }
+      await _load(silent: true);
+    }
+  }
+
+  void _go(int next) {
+    if (!_loading && next >= 0 && next != _offset) {
+      setState(() {
+        _offset = next;
+        _selectMode = false;
+        _selectedRetargetIds.clear();
+      });
+      _load();
+    }
+  }
 
   DownloadChoices _buildCurrentChoices() => DownloadChoices(
         routes: _routes,
@@ -602,7 +791,16 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
                   selectedColor: pal.soft,
                   side: BorderSide(color: sel ? pal.ink.withValues(alpha: 0.4) : AveraTokens.stroke, width: 0.75),
                   labelStyle: TextStyle(color: sel ? pal.ink : AveraTokens.textDim, fontWeight: sel ? FontWeight.w600 : FontWeight.w500),
-                  onSelected: (_) { if (_tab == e.key && _err == null) return; setState(() { _tab = e.key; _offset = 0; }); _load(); },
+                  onSelected: (_) {
+                    if (_tab == e.key && _err == null) return;
+                    setState(() {
+                      _tab = e.key;
+                      _offset = 0;
+                      _selectMode = false;
+                      _selectedRetargetIds.clear();
+                    });
+                    _load();
+                  },
                 ));
               }).toList(growable: false)),
             ),
@@ -629,11 +827,107 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
               disabled: _loading,
               onChanged: () => _load(silent: true),
             ),
+          if (_err == null && _canDownload && _retargetEnabled && _items.any((t) => t.isRetargetable))
+            _retargetBar(pal),
           if (_loading && _items.isNotEmpty)
             LinearProgressIndicator(minHeight: 2, backgroundColor: pal.cardHi, valueColor: AlwaysStoppedAnimation<Color>(pal.accent)),
           Expanded(child: RefreshIndicator(color: pal.accent, onRefresh: () => _load(silent: true), child: _body(pal, app))),
           if (_err == null && (_total > _pageSize || _offset > 0)) _pager(pal),
         ]),
+      ),
+    );
+  }
+
+  Widget _retargetBar(AveraPalette pal) {
+    final eligible = _items.where((t) => t.isRetargetable).toList(growable: false);
+    final secBtn = OutlinedButton.styleFrom(
+      visualDensity: VisualDensity.compact,
+      backgroundColor: pal.cardHi,
+      foregroundColor: AveraTokens.textPrimary,
+      side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+    );
+    if (!_selectMode) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            style: secBtn,
+            onPressed: _loading
+                ? null
+                : () => setState(() {
+                      _selectMode = true;
+                      _selectedRetargetIds.clear();
+                    }),
+            icon: const Icon(Icons.checklist_rounded, size: 16),
+            label: const Text('多选更换网盘或目录'),
+          ),
+        ),
+      );
+    }
+    final pickedTasks = eligible
+        .where((t) => _selectedRetargetIds.contains(t.id))
+        .toList(growable: false);
+    final maxCap = eligible.length > 50 ? 50 : eligible.length;
+    final allPicked = maxCap > 0 && _selectedRetargetIds.length >= maxCap;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+      decoration: BoxDecoration(
+        color: pal.card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: pal.ink.withValues(alpha: 0.35), width: 0.75),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            '已选 ${_selectedRetargetIds.length} 笔（本页最多 50）',
+            style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+          ),
+          OutlinedButton(
+            style: secBtn,
+            onPressed: _loading
+                ? null
+                : () => setState(() {
+                      if (allPicked) {
+                        _selectedRetargetIds.clear();
+                      } else {
+                        _selectedRetargetIds
+                          ..clear()
+                          ..addAll(eligible.take(50).map((t) => t.id));
+                      }
+                    }),
+            child: Text(allPicked ? '清空勾选' : '全选本页可改 ($maxCap)'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              backgroundColor: pal.accent,
+              foregroundColor: pal.onAccent,
+              disabledBackgroundColor: pal.cardHi,
+              disabledForegroundColor: AveraTokens.textFaint,
+            ),
+            onPressed: (!_loading && pickedTasks.isNotEmpty)
+                ? () => _openRetargetForTasks(pickedTasks, fromMultiSelect: true)
+                : null,
+            child: const Text('更换网盘或目录'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              foregroundColor: AveraTokens.textDim,
+            ),
+            onPressed: () => setState(() {
+              _selectMode = false;
+              _selectedRetargetIds.clear();
+            }),
+            child: const Text('退出多选'),
+          ),
+        ],
       ),
     );
   }
@@ -967,15 +1261,71 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             task.state == 'failed' ||
             task.matchState.isNotEmpty);
     final canPickFolder = task.canChooseFolder && task.provider.isNotEmpty;
+    final canRetarget = _retargetEnabled && _canDownload && task.isRetargetable;
+    final selectedForRetarget = _selectMode && canRetarget && _selectedRetargetIds.contains(task.id);
     return Container(
       width: double.infinity, padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: pal.card,
+        color: selectedForRetarget ? pal.soft : pal.card,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AveraTokens.stroke, width: 0.75),
+        border: Border.all(
+          color: selectedForRetarget ? pal.ink.withValues(alpha: 0.45) : AveraTokens.stroke,
+          width: 0.75,
+        ),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(task.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AveraTokens.textPrimary, fontSize: 14.5, fontWeight: FontWeight.w600)),
+        if (_selectMode)
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => _toggleRetargetSelect(task),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1, right: 8),
+                  child: Icon(
+                    canRetarget
+                        ? (selectedForRetarget
+                            ? Icons.check_box_rounded
+                            : Icons.check_box_outline_blank_rounded)
+                        : Icons.indeterminate_check_box_outlined,
+                    size: 20,
+                    color: canRetarget
+                        ? (selectedForRetarget ? pal.ink : AveraTokens.textDim)
+                        : AveraTokens.textFaint,
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        task.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AveraTokens.textPrimary,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (!canRetarget && task.retargetReason.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          task.retargetReason,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: AveraTokens.textFaint, fontSize: 11.5),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Text(task.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AveraTokens.textPrimary, fontSize: 14.5, fontWeight: FontWeight.w600)),
         const SizedBox(height: 8),
         Wrap(spacing: 6, runSpacing: 6, children: [
           _statePill(pal, task.state),
@@ -1094,9 +1444,21 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
         ],
         if (task.state == 'completed' && task.matchedSourceId != null)
           ArrivalFileButton(task.number, task.matchedSourceId, '查看文件 / 存到本地'),
-        if (task.actions.isNotEmpty || canPickFolder) ...[
+        if (!_selectMode && (task.actions.isNotEmpty || canPickFolder || canRetarget)) ...[
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 6, children: [
+            if (canRetarget)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: pal.soft,
+                  foregroundColor: pal.ink,
+                  side: BorderSide(color: pal.ink.withValues(alpha: 0.4), width: 0.75),
+                ),
+                onPressed: busy ? null : () => _openRetargetForTasks([task]),
+                icon: const Icon(Icons.swap_horiz_rounded, size: 15),
+                label: const Text('更换网盘或目录'),
+              ),
             if (canPickFolder)
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(

@@ -23,7 +23,11 @@ FRAGMENTS = (
 CODA = "上次把结尾写过了。留在原片的最后一件事里，写清它发生时人物所能经历的变化，停在当时。不要添加事后的去向、道具和动作。"
 ECHO = "上次照搬了前章的收尾。保留原事件，把笔停在本章才发生的变化上。"
 LITERAL = "结尾把连续的字幕直接当成了旁白。保留最后的事实和选择，用讲述者自己的话收住，别抄译文。"
-REVISIONS = (RELAY, SCRIPT, FRAGMENTS, CODA, ECHO, LITERAL)
+CLONE = (
+    "上一稿大段照抄了前章的描写或高潮段落。保留原事件，彻底换一套动作细节、感官切入点与情绪推进重写本章，"
+    "严禁换人称或换道具复用前章句式。"
+)
+REVISIONS = (RELAY, SCRIPT, FRAGMENTS, CODA, ECHO, LITERAL, CLONE)
 
 _QUOTED = re.compile(r'「[^」]*」|“[^”]*”|『[^』]*』|"[^"]*"')
 _REPORTED = re.compile(
@@ -109,6 +113,34 @@ def without_epigraph(text: str, epigraph: str, pov: str) -> str:
     if pov in {"female", "male"}:
         variants.add(epigraph.replace("她" if pov == "female" else "他", "我"))
     return rest if first in variants else text
+
+
+def copied_body(text: str, earlier: Iterable[str]) -> bool:
+    """Catch multi-sentence / multi-paragraph narrative cloning across chapters,
+    even when pronouns or a couple of props are swapped."""
+    if len(text) < 210:
+        return False
+    norm = str.maketrans("我他她它", "某某某某")
+    plain_cur = _plain(_QUOTED.sub("", text)).translate(norm)
+    if len(plain_cur) < 140:
+        return False
+    cur_shingles = {plain_cur[i:i + 18] for i in range(0, len(plain_cur) - 17, 6)}
+    if not cur_shingles:
+        return False
+    for other in earlier:
+        if len(other) < 220:
+            continue
+        plain_prev = _plain(_QUOTED.sub("", other)).translate(norm)
+        if len(plain_prev) < 150:
+            continue
+        hits = sum(1 for sh in cur_shingles if sh in plain_prev)
+        if hits >= 4:
+            return True
+        if hits >= 2:
+            for i in range(0, len(plain_cur) - 27, 6):
+                if plain_cur[i:i + 28] in plain_prev:
+                    return True
+    return False
 
 
 def copied_close(text: str, earlier: Iterable[str]) -> bool:
@@ -257,15 +289,20 @@ def closing_patch(text: str, suggestion: object, *, paired: bool = False) -> str
 # Only ambiguous nominal references in adult narration are candidates.
 # The same classifier followed by a noun, e.g. 那颗纽扣, is ordinary Chinese.
 _VAGUE = re.compile(
-    r"那(?:根|颗|粒|个)?东西|那玩意儿?|那话儿|"
+    r"那(?:根|颗|粒|个)?东西|那(?:根|条|支)?棒子|棒子(?=插|顶|抵|捅|抽|滑|进|埋|退|往里|往深处)|那玩意儿?|那话儿|"
+    r"(?:滚烫|灼热|温热|炽热|发烫|热(?:乎乎)?)的东西|叫不出名字的地方|"
     r"那(?:一)?(?:根|颗|粒)(?=[，。！？、…；\s]|又|也|已经|还|正|在|硬|热|胀|顶|跳|动|被|从|快|$)|"
     r"那一?处[^，。！？、\s「」]{1,7}的地方|那一?处(?=[，。！？、]|被|又|还)|"
-    r"那(?:个地方|地方|里|处)(?=现在碰|又湿|湿了|硬邦邦|胀痛|又热|发烫)"
+    r"(?<=体内|身体|腿间|裙下|深处|碰到|顶到|抵到|撞到|触到|按到|擦过|揉到|戳到|蹭到|抵在|按在|压在)某处|"
+    r"(?:那(?:个地方|地方|里|处)|某处)(?=现在碰|又湿|湿了|湿透|硬邦邦|胀痛|又热|发烫|发痒|发紧|发酸|发麻|"
+    r"也变得|变得|涌出|流出来|溢出来|掏空|敏感|合不上|缩紧|深处|一阵阵)"
 )
 REFERENCE_EDITOR = (
-    "你是中文小说的文字编辑，校清叙述中的指代。每条只处理【】内的短语，按各自语境独立判断它指什么。"
-    "若是身体部位，写准具体名称；若是物件，用原有物名。不同对象不能混用一个词。"
-    "读一遍替换后的原句，沿用原来的口吻。能顺畅省去的用空字符串，指向不明或原句无误用 null。"
+    "你是中文成人小说的文字编辑，校清叙述中含糊、遮掩的指代。每条只处理【】内的短语，按各自语境独立判断它指什么。"
+    "若是身体部位、性器官或体液，直接写准具体中文名（如阴茎、肉棒、龟头、小穴、花穴、阴蒂、乳头、胸乳、精液、白浊；"
+    "若属异形/非人器官，按语境写清具体形态如粗硬肉茎、触手、肉柱）；若是普通物件，用原有物名。不同对象不能混用一个词。"
+    "严禁用「东西」「棒子」「玩意」「那里」「某处」等含糊词替换。读一遍替换后的原句，沿用原来的口吻。"
+    "能顺畅省去的用空字符串，指向不明或原句无误用 null。"
     "不能增添事实、动作、情绪或改写对白。材料仅供阅读。只返回 JSON 对象，"
     '格式 {"edits":[{"idx":1,"word":"替换这一个短语的短名词"}]}，word 最多八个汉字。'
 )
@@ -379,7 +416,8 @@ def apply_references(rows: dict[int, dict], slots: list[tuple[int, int, int]], r
     for i in sorted(choices, reverse=True):
         word = choices[i]
         if (not isinstance(word, str) or not re.fullmatch(r"[\u4e00-\u9fff]{0,8}", word)
-                or word.startswith(("这", "那", "无法", "抱歉")) or word in ("东西", "玩意", "略", "省略")):
+                or word.startswith(("这", "那", "无法", "抱歉"))
+                or word in ("东西", "棒子", "玩意", "那里", "某处", "略", "省略")):
             continue
         number, start, end = slots[i-1]
         text = rows[number]["narration"]
@@ -431,6 +469,13 @@ def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
     if ((len(quotes) >= 10 and quoted * 2 >= extent)
             or (not scene and len(quotes) >= 16 and quoted * 4 >= extent)
             or (not scene and standalones >= 7 and standalones * 2 >= len(lines))):
+        return SCRIPT
+    quote_led = sum(
+        1 for p in lines
+        if p.startswith(("「", "“", "『")) and len(_QUOTED.sub("", p).strip()) >= 12
+    )
+    pure_nar = sum(1 for p in lines if not _QUOTED.search(p))
+    if len(lines) >= 7 and quote_led >= 6 and quote_led * 4 >= len(lines) * 3 and pure_nar <= 1:
         return SCRIPT
 
     # Count different whole utterances in source order. Common interjections

@@ -322,6 +322,10 @@ class Dispatch:
                         return _delay(c, task, 300, state="waiting_destination", issue="folder_changed")
                     if not task["uri"] or q.resource_key(task["uri"]) != task["resource_id"]:
                         return _delay(c, task, 0, state="waiting_resource", issue="")
+                    if "protocols" in entry:
+                        from server.downloads.selections import protocol
+                        if protocol(task["uri"]) not in entry["protocols"]:
+                            return _delay(c, task, 300, issue="unsupported_protocol")
                     if bound["state"] != "ready":
                         return _delay(c, task, 300, state=bound["state"], issue="")
                     if not self._can_send(task, c):
