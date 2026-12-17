@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { SaveResource, resourceLabel } from '@/components/downloads/SaveResource';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   dismissDiscoveredCreatorV1,
@@ -1322,19 +1323,20 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               <div className="overflow-y-auto space-y-2 pr-1">
                 {(sniffModal.data?.items ?? []).map((it, idx) => (
                   <div
-                    key={`${it.uri}-${idx}`}
-                    className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-3 text-xs"
+                    key={idx}
+                    className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-3 text-xs"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="font-medium text-white truncate" title={it.title}>
-                        {it.title}
+                      <div className="font-medium text-white truncate">
+                        {resourceLabel(it.title, `资源 ${idx + 1}`)}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
                         {it.size_text ? <span>{it.size_text}</span> : null}
                         {it.source ? <span>{it.source}</span> : null}
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isClueItem(it) && <SaveResource resource={{ selected_uri: it.uri, title: it.title, origin: 'discovery' }} />}
                       {isClueItem(it) && <button type="button" disabled={Boolean(clueStates[String(it.uri || '').trim()])} title="仅保留线索到我的待审池，不触发下载" onClick={() => void handleKeepClue(it)} className="cursor-pointer whitespace-nowrap rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-60">{clueLabels[clueStates[String(it.uri || '').trim()]] || '想看'}</button>}
                       <GlassCapsule
                         size="sm"

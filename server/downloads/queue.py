@@ -34,6 +34,7 @@ REASONS = {
     "cancelled": "已取消，未投递",
     "queued": "等待处理",
     "unavailable": "等待原接收服务恢复，其他服务不会自动接手",
+    "receiver_changed": "接收插件或配置已更换。原任务已停下，请核对原服务和回执，不会交给新服务。",
     "folder_changed": "原保存目录已变更，请先核对原任务",
     "already_owned": "片库已有对应片源，未重复提交",
     "unmapped": "云端下载完成。可在服务设置里关联对应的网盘库，核对入库。",
@@ -54,7 +55,7 @@ REASONS = {
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}\Z")
 _SOURCE_NAMES = {"companion": "浏览器伴侣", "creator": "创作者", "drama": "短剧", "pool": "订阅池",
-                 "radar": "追更", "manual": "手动选择", "bridge": "下载桥"}
+                 "radar": "追更", "manual": "手动选择", "bridge": "下载桥", "saved": "链接收藏"}
 _ED = re.compile(r"ed2k://\|file\|[^|\r\n]{1,2048}\|([0-9]{1,20})\|([0-9a-f]{32})\|(?:[^|\s]{1,2048}\|)*/?", re.I)
 
 
@@ -316,8 +317,23 @@ def matches(c, uid, provider, entry):
     return bool(entry and not (pinned(c, uid, provider) - {entry["plugin_id"]}))
 
 
+def _pin_receiver(c, task, revision):
+    if revision and task["provider"] not in ("pending", "bridge"):
+        c.execute("INSERT OR IGNORE INTO download_receiver_pins(task_id,provider,revision) VALUES(?,?,?)",
+                  (task["task_id"], task["provider"], revision))
+
+
+def receiver_changed(c, task, entry):
+    """Pre-migration orders keep the earlier authority checks."""
+    if not entry:
+        return False
+    pin = c.execute("SELECT provider,revision FROM download_receiver_pins WHERE task_id=?",
+                    (task["task_id"],)).fetchone()
+    return pin is not None and tuple(pin) != (task["provider"], entry.get("revision"))
+
+
 def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None, confirm_new=False,
-            additional_copy=None):
+            additional_copy=None, provider_revision=""):
     require_write(c)
     uid = payload["user_id"]
     check_user(c, uid)
@@ -412,6 +428,8 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
             changed["sources_json"] = json.dumps(merged)
         if changed:
             task = update(c, task, "resource" if "uri" in changed else "source", **changed)
+            if "uri" in changed:
+                _pin_receiver(c, task, provider_revision)
         return dict(present(task, internal=True), created=False, resource_added="uri" in changed)
 
     if legacy and order is not None:
@@ -441,6 +459,7 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
          dest_label, mark, grant, original),
     )
     task = get_task(c, uid, tid)
+    _pin_receiver(c, task, provider_revision)
     event(c, task, "import" if legacy else "selected")
     return dict(present(task, internal=True), created=True, resource_added=False)
 

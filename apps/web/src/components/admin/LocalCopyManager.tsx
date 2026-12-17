@@ -52,6 +52,7 @@ import {
   LOCAL_COPY_STATE_LABEL,
   LocalCopyCancelConfirm,
   LocalCopyJobCard,
+  LocalCopyPrecheckInfo,
   sanitizeCopyMessage,
   usePageVisible,
 } from '@/components/LocalCopies';
@@ -86,6 +87,7 @@ interface SelectedBatchEntry {
   choice: string;
   label: string;
   size_bytes: number;
+  method?: string;
   target_library_key: string;
 }
 
@@ -242,6 +244,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const [batchNotice, setBatchNotice] = useState('');
   const [batchSelected, setBatchSelected] = useState<Record<string, SelectedBatchEntry>>({});
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchSpaceInsufficient, setBatchSpaceInsufficient] = useState(false);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [batchReceipt, setBatchReceipt] = useState<BatchSubmitReceiptState | null>(null);
 
@@ -328,6 +331,17 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       ? queue.current
       : null;
   const hasMoreList = Boolean(listData?.has_more);
+
+  useEffect(() => {
+    if (bossMode) {
+      setBatchConfirmOpen(false);
+      setBatchSpaceInsufficient(false);
+    }
+  }, [bossMode]);
+
+  useEffect(() => {
+    if (!batchConfirmOpen) setBatchSpaceInsufficient(false);
+  }, [batchConfirmOpen, selectedTargetKey]);
 
   useEffect(() => {
     setConfirmCancelCurrent(false);
@@ -631,6 +645,10 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     () => activeSelectedEntries.filter((e) => !(e.size_bytes > 0)).length,
     [activeSelectedEntries],
   );
+  const selectedMethods = useMemo(
+    () => Array.from(new Set(activeSelectedEntries.map((e) => e.method).filter((m): m is string => Boolean(m)))),
+    [activeSelectedEntries],
+  );
 
   const itemClassifications = useMemo(() => {
     const map = new Map<number, BatchItemClassification>();
@@ -685,6 +703,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       choice: src.choice,
       label: safeLabel,
       size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
+      method: src.method,
       target_library_key: selectedTargetKey,
     };
 
@@ -732,6 +751,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           choice: src.choice,
           label: sanitizeCopyMessage(src.label, `版本 #${src.source_id}`),
           size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
+          method: src.method,
           target_library_key: selectedTargetKey,
         };
         currentCount += 1;
@@ -750,7 +770,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   };
 
   const handleBatchSubmit = async () => {
-    if (!canManage || !selectedTargetKey || batchSubmitLockRef.current) return;
+    if (!canManage || !selectedTargetKey || batchSubmitLockRef.current || batchSpaceInsufficient || bossModeRef.current) return;
     const entries = activeSelectedEntries.slice(0, maxChoices);
     if (entries.length === 0) return;
 
@@ -1873,6 +1893,16 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                           提示：其中 {selectedHasLocalFilmCount} 部作品已有其他本地版，已按你的明确勾选纳入本次副本保存。
                         </div>
                       ) : null}
+                      <LocalCopyPrecheckInfo
+                        targetKey={selectedTargetKey}
+                        requiredBytes={selectedKnownBytes}
+                        unknownSizeCount={selectedUnknownSizeCount}
+                        methods={selectedMethods}
+                        disabled={batchSubmitting}
+                        canSwitchTarget={targets.length > 1}
+                        onSwitchTarget={() => setBatchConfirmOpen(false)}
+                        onInsufficientChange={setBatchSpaceInsufficient}
+                      />
                       <div className="text-[var(--text-faint)]">
                         确认后开始按顺序复制。原文件和收藏保持不变。
                       </div>
@@ -1883,7 +1913,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                       </GlassCapsule>
                       <PrimaryCta
                         size="sm"
-                        disabled={batchSubmitting}
+                        disabled={batchSubmitting || batchSpaceInsufficient}
                         onClick={() => void handleBatchSubmit()}
                       >
                         {batchSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}

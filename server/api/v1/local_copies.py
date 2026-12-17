@@ -23,6 +23,11 @@ class SaveBatch(BaseModel):
     items: list[SaveChoice] = Field(min_length=1, max_length=1024)
 
 
+class SpaceTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_library_key: str = Field(min_length=1, max_length=256)
+
+
 class CancelSave(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
@@ -54,6 +59,16 @@ def build_local_copies_router():
         return ctx.local_copies.list(user.user_id, item_id, admin=user.is_admin,
                                      allowed=resolve_allowed_library_keys(ctx, user), bucket=bucket,
                                      offset=offset, q=q)
+
+    @router.post("/space")
+    def space(payload: SpaceTarget, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        try:
+            available = ctx.local_copies.available_space(user.user_id, payload.target_library_key)
+        except CopyIssue as exc:
+            _failure(exc)
+        except OSError:
+            available = None
+        return {"available_bytes": available}
 
     @router.get("/batch")
     def plan(q: str = Query("", max_length=160), actor_id: int = Query(0, ge=0),

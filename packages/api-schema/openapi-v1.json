@@ -29033,6 +29033,61 @@
         }
       }
     },
+    "/api/v1/downloads/completed": {
+      "get": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Completed Downloads",
+        "operationId": "completed_downloads_api_v1_downloads_completed_get",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 10000000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/downloads/choices": {
       "get": {
         "tags": [
@@ -29896,6 +29951,45 @@
               }
             }
           }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/local-copies/space": {
+      "post": {
+        "tags": [
+          "Local copies"
+        ],
+        "summary": "Space",
+        "operationId": "space_api_v1_local_copies_space_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceTarget"
+              }
+            }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -34909,6 +35003,22 @@
           "previous"
         ],
         "title": "RoutePreference"
+      },
+      "SpaceTarget": {
+        "properties": {
+          "target_library_key": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Target Library Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "target_library_key"
+        ],
+        "title": "SpaceTarget"
       }
     }
   }

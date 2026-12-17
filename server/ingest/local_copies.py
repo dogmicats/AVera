@@ -548,6 +548,24 @@ class LocalCopyService:
                 raise CopyIssue("changed")
         return src, libs[src["library_key"]], target, provider, identity
 
+    @staticmethod
+    def reserved_bytes(conn, key):
+        return conn.execute(
+            "SELECT coalesce(sum(max(0,bytes_total-bytes_done)),0) FROM local_copy_jobs "
+            "WHERE target_key=? AND state IN ('planned','queued','copying','checking','indexing')", (key,)
+        ).fetchone()[0]
+
+    def available_space(self, owner: int, key: str) -> int:
+        """On-demand estimate for one eligible target, never probe the source."""
+        self._authorise(owner)
+        target = self._targets(self._libraries()).get(key)
+        if not target:
+            raise CopyIssue("target")
+        dest = self._root(target)
+        with self.db.user_db() as conn:
+            pending = self.reserved_bytes(conn, key)
+        return max(0, shutil.disk_usage(dest).free - files.HEADROOM - pending)
+
     def submit(self, owner: int, item_id: int, source_id: int, target_key: str, choice: str) -> dict:
         job = dict(job_id=uuid.uuid4().hex, user_id=owner, item_id=item_id, source_id=source_id,
                    target_key=target_key, choice=choice)
@@ -927,6 +945,9 @@ class LocalCopyService:
                     raise CopyIssue("capacity")
                 files.verify_space(root, src["file_size"])
             else:
+                # Refuse an impossible copy before accessing the mounted file. The
+                # actual stream is checked again after its length is known.
+                files.verify_space(root, job["bytes_total"] - job["bytes_done"])
                 base = self.ctx.resolve_local_media_path(lib["root_path"])
                 source = files.confined(base, self.ctx.resolve_local_media_path(src["file_path"]))
                 origin_root = base.resolve(strict=True)

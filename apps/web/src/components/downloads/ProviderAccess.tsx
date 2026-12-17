@@ -21,12 +21,16 @@ import {
   startLogin,
 } from '@/api/downloads';
 import type { Destination, DownloadProvider, LoginStatus } from '@/api/downloads';
+import { FolderRules } from './FolderRules';
+import { InboxPair } from './InboxPair';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 
 export interface ProviderAccessProps {
   providers: DownloadProvider[];
   onProviderUpdated: (provider: DownloadProvider) => void;
   disabled?: boolean;
+  focusProviderId?: string | null;
+  focusToken?: number;
 }
 
 const POLL_INTERVAL_MS = 3000;
@@ -214,6 +218,8 @@ export function ProviderAccess({
   providers,
   onProviderUpdated,
   disabled = false,
+  focusProviderId = null,
+  focusToken = 0,
 }: ProviderAccessProps) {
   const { authUser, transportCfg, captureSession, bossMode, pushToast } = useApp();
   const isBossMode = Boolean(bossMode);
@@ -228,6 +234,7 @@ export function ProviderAccess({
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [loginSession, setLoginSession] = useState<ActiveLoginSession | null>(null);
   const [loginFeedback, setLoginFeedback] = useState<LoginFeedback | null>(null);
+  const [checkedExternalIds, setCheckedExternalIds] = useState<string[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [folderDialog, setFolderDialog] = useState<FolderDialogState | null>(null);
 
@@ -237,6 +244,7 @@ export function ProviderAccess({
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollInFlightRef = useRef(false);
   const folderSeqRef = useRef(0);
+  const providerCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevSessionKeyRef = useRef(sessionKey);
   const bossModeRef = useRef(isBossMode);
   bossModeRef.current = isBossMode;
@@ -258,6 +266,7 @@ export function ProviderAccess({
       setFolderDialog(null);
       if (clearFeedback) {
         setLoginFeedback(null);
+        setCheckedExternalIds([]);
       }
     },
     [stopPolling],
@@ -304,6 +313,16 @@ export function ProviderAccess({
       clearTransientState(true);
     }
   }, [sessionKey, authUser, clearTransientState]);
+
+  useEffect(() => {
+    if (!focusProviderId || isBossMode) return;
+    const el = providerCardRefs.current.get(focusProviderId);
+    if (!el) return;
+    const frame = window.requestAnimationFrame(() =>
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }),
+    );
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusProviderId, focusToken, isBossMode]);
 
   // Clear transient state if its target provider is no longer present.
   useEffect(() => {
@@ -560,17 +579,61 @@ export function ProviderAccess({
       if (disabled || isBossMode || actionLockRef.current) return;
       const isSameSession = captureSession();
       const displayName = formatProviderName(provider);
+      const isExternal = provider.authorization === 'external';
+      const wasWaitingLogin = provider.state.trim().toLowerCase() === 'waiting_login';
+
       actionLockRef.current = true;
       setBusyAction({ kind: 'refresh', providerId: provider.id });
+      setLoginFeedback((prev) => (prev?.providerId === provider.id ? null : prev));
 
       try {
         const updated = await refreshDownloadProvider(provider.id);
         if (!mountedRef.current || !isSameSession()) return;
         onProviderUpdated(updated);
-        pushToast(`${displayName} 状态已更新`, 'info');
+
+        const nextState = updated.state.trim().toLowerCase();
+        if (isExternal && nextState === 'waiting_login') {
+          setCheckedExternalIds((prev) =>
+            prev.includes(provider.id) ? prev : [...prev, provider.id],
+          );
+          pushToast('尚未检测到外部登录，请确认外部授权后再检查', 'info');
+        } else if (isExternal && wasWaitingLogin && nextState !== 'unavailable') {
+          setCheckedExternalIds((prev) => prev.filter((id) => id !== provider.id));
+          const needsFolder =
+            nextState === 'waiting_destination' ||
+            updated.destinations.some((d) => !d.name?.trim());
+          if (nextState !== 'waiting_destination') {
+            setLoginFeedback({
+              providerId: provider.id,
+              tone: needsFolder ? 'gold' : 'neutral',
+              message: needsFolder
+                ? '已确认连接，请在下方选择保存目录。'
+                : '已确认连接，当前服务已就绪。',
+            });
+          }
+          pushToast(
+            needsFolder ? '已确认连接，请选择保存目录' : `${displayName} 已确认连接`,
+            'accent',
+          );
+        } else {
+          if (isExternal) {
+            setCheckedExternalIds((prev) => prev.filter((id) => id !== provider.id));
+          }
+          pushToast(`${displayName} 状态已更新`, 'info');
+        }
       } catch {
         if (!mountedRef.current || !isSameSession()) return;
-        pushToast(`刷新 ${displayName} 状态失败，请稍后重试`, 'danger');
+        if (isExternal) {
+          setLoginFeedback({
+            providerId: provider.id,
+            tone: 'danger',
+            message:
+              '暂时未能确认连接状态，请确认外部服务正在运行且网络可达后，再点击「检查连接」重试。',
+          });
+          pushToast('检查连接失败，请确认外部服务可用后重试', 'danger');
+        } else {
+          pushToast(`刷新 ${displayName} 状态失败，请稍后重试`, 'danger');
+        }
       } finally {
         actionLockRef.current = false;
         if (mountedRef.current) {
@@ -584,6 +647,7 @@ export function ProviderAccess({
   const handleStartLogin = useCallback(
     async (provider: DownloadProvider) => {
       if (disabled || isBossMode || actionLockRef.current) return;
+      if (provider.authorization === 'external') return;
       if (provider.state.trim().toLowerCase() === 'unavailable') return;
       const isSameSession = captureSession();
       const displayName = formatProviderName(provider);
@@ -762,15 +826,15 @@ export function ProviderAccess({
   );
 
   const handleOpenFolderDialog = useCallback(
-    (provider: DownloadProvider, dest: { key: string; label: string; name: string }) => {
-      if (disabled || isBossMode || actionLockRef.current) return;
+    (provider: DownloadProvider, dest: DownloadProvider['destinations'][number]) => {
+      if (disabled || isBossMode || actionLockRef.current || dest.custom) return;
       if (provider.state.trim().toLowerCase() === 'unavailable') return;
       folderSeqRef.current += 1;
       setFolderDialog({
         providerId: provider.id,
         providerName: formatProviderName(provider),
         destKey: dest.key,
-        destLabel: dest.label || dest.key,
+        destLabel: dest.label || '保存目录',
         currentBoundName: dest.name,
         stack: [],
         items: [],
@@ -782,6 +846,15 @@ export function ProviderAccess({
       void loadFoldersForLevel(provider.id, '', []);
     },
     [disabled, isBossMode, loadFoldersForLevel],
+  );
+
+  const handleDestinationsChanged = useCallback(
+    (providerId: string, destinations: DownloadProvider['destinations']) => {
+      const target = providers.find((p) => p.id === providerId);
+      if (!target) return;
+      onProviderUpdated({ ...target, destinations });
+    },
+    [providers, onProviderUpdated],
   );
 
   const handleCloseFolderDialog = useCallback(() => {
@@ -849,11 +922,26 @@ export function ProviderAccess({
 
   return (
     <div className="space-y-3">
+      <p className="text-xs text-[var(--text-dim)]">
+        这里接收新下载任务。把已有网盘文件存到 NAS 或电脑，请用本地保存。
+      </p>
+
       {providers.map((provider) => {
         const displayName = formatProviderName(provider);
         const external = provider.authorization === 'external';
-        const stateMeta = external && provider.state === 'waiting_login'
-          ? { ...formatProviderState(provider.state), label: '待授权', hint: '请先在服务端完成本人授权，再回到这里刷新状态。' }
+        const externalWaiting = external && provider.state === 'waiting_login';
+        const externalChecked =
+          provider.connection_checked === true ||
+          (provider.connection_checked === undefined &&
+            checkedExternalIds.includes(provider.id));
+        const stateMeta = externalWaiting
+          ? {
+              ...formatProviderState(provider.state),
+              label: externalChecked ? '待授权' : '待检查连接',
+              hint: externalChecked
+                ? '尚未检测到外部服务登录状态。请检查外部服务是否已完成授权，完成后返回再点击「检查连接」。'
+                : '如果已在外部服务登录，先检查连接。连接后在这里选保存目录。',
+            }
           : formatProviderState(provider.state);
         const isRefreshing =
           busyAction?.kind === 'refresh' && busyAction.providerId === provider.id;
@@ -887,6 +975,11 @@ export function ProviderAccess({
         return (
           <div
             key={provider.id}
+            ref={(el) => {
+              if (el) providerCardRefs.current.set(provider.id, el);
+              else providerCardRefs.current.delete(provider.id);
+            }}
+            style={{ scrollMarginTop: '5rem' }}
             className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-3"
           >
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
@@ -931,10 +1024,30 @@ export function ProviderAccess({
                   type="button"
                   disabled={isAnyBusy}
                   onClick={() => void handleRefreshProvider(provider)}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                  className={
+                    externalWaiting
+                      ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2'
+                      : 'inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2'
+                  }
+                  style={
+                    externalWaiting
+                      ? {
+                          borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
+                          backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
+                        }
+                      : undefined
+                  }
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                  <span>{isRefreshing ? '刷新中' : '刷新状态'}</span>
+                  <span>
+                    {externalWaiting
+                      ? isRefreshing
+                        ? '检查中'
+                        : '检查连接'
+                      : isRefreshing
+                        ? '刷新中'
+                        : '刷新状态'}
+                  </span>
                 </button>
 
                 {!external && !stateMeta.unavailable && (
@@ -1102,57 +1215,99 @@ export function ProviderAccess({
               </div>
             )}
 
-            {provider.destinations.length > 0 && (
-              <div className="space-y-2 border-t border-[var(--stroke)] pt-2.5">
-                {provider.destinations.map((dest) => {
-                  const hasBound = Boolean(dest.name?.trim());
-                  const isSavingThis =
-                    busyAction?.kind === 'destination' &&
-                    busyAction.providerId === provider.id &&
-                    busyAction.destKey === dest.key;
+            {(() => {
+              const defaultDestinations = provider.destinations.filter((d) => !d.custom);
+              const normalizedState = provider.state.trim().toLowerCase();
+              const isConnected =
+                normalizedState === 'ready' ||
+                normalizedState === 'waiting_space' ||
+                normalizedState === 'waiting_quota';
+              const showPlaceRules = Boolean(provider.place_rules) && isConnected;
+              const showInboxPair =
+                Boolean(provider.inbox_mapping) &&
+                isConnected &&
+                provider.destinations.some((d) => Boolean(d.name?.trim()));
 
-                  return (
-                    <div
-                      key={dest.key}
-                      className="flex flex-col gap-2 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-xs font-medium text-[var(--ink)] break-words">
-                          {dest.label || dest.key}
-                        </div>
-                        <div className="flex items-center gap-1.5 text-xs text-[var(--text-dim)]">
-                          <Folder className="h-3.5 w-3.5 shrink-0" />
-                          <span
-                            className="truncate"
-                            style={!hasBound && !isBossMode ? { color: 'var(--gold)' } : undefined}
+              return (
+                <>
+                  {defaultDestinations.length > 0 && (
+                    <div className="space-y-2 border-t border-[var(--stroke)] pt-2.5">
+                      {defaultDestinations.map((dest) => {
+                        const hasBound = Boolean(dest.name?.trim());
+                        const isSavingThis =
+                          busyAction?.kind === 'destination' &&
+                          busyAction.providerId === provider.id &&
+                          busyAction.destKey === dest.key;
+
+                        return (
+                          <div
+                            key={dest.key}
+                            className="flex flex-col gap-2 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
                           >
-                            {isBossMode
-                              ? '已隐藏'
-                              : hasBound
-                                ? dest.name
-                                : provider.state === 'waiting_login' ? '连接账号后选择目录' : '未选目录'}
-                          </span>
-                        </div>
-                      </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-xs font-medium text-[var(--ink)] break-words">
+                                {dest.label || '保存目录'}
+                              </div>
+                              {dest.description?.trim() && (
+                                <p className="text-[11px] text-[var(--text-dim)] break-words">
+                                  {dest.description.trim()}
+                                </p>
+                              )}
+                              <div className="flex items-center gap-1.5 text-xs text-[var(--text-dim)]">
+                                <Folder className="h-3.5 w-3.5 shrink-0" />
+                                <span
+                                  className="truncate"
+                                  style={!hasBound && !isBossMode ? { color: 'var(--gold)' } : undefined}
+                                >
+                                  {isBossMode
+                                    ? '已隐藏'
+                                    : hasBound
+                                      ? dest.name
+                                      : externalWaiting
+                                        ? '检查连接后选择目录'
+                                        : provider.state === 'waiting_login'
+                                          ? '连接账号后选择目录'
+                                          : '未选目录'}
+                                </span>
+                              </div>
+                            </div>
 
-                      {!stateMeta.unavailable && (
-                        <button
-                          type="button"
-                          disabled={isAnyBusy || provider.state === 'waiting_login'}
-                          onClick={() => handleOpenFolderDialog(provider, dest)}
-                          className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5" />
-                          <span>
-                            {isSavingThis ? '保存中' : hasBound ? '更改目录' : '选择目录'}
-                          </span>
-                        </button>
-                      )}
+                            {!stateMeta.unavailable && (
+                              <button
+                                type="button"
+                                disabled={isAnyBusy || provider.state === 'waiting_login'}
+                                onClick={() => handleOpenFolderDialog(provider, dest)}
+                                className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                <span>
+                                  {isSavingThis ? '保存中' : hasBound ? '更改目录' : '选择目录'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  )}
+
+                  {showPlaceRules && (
+                    <FolderRules
+                      provider={provider}
+                      disabled={isAnyBusy}
+                      onDestinationsChanged={handleDestinationsChanged}
+                    />
+                  )}
+
+                  {showInboxPair && (
+                    <InboxPair
+                      provider={provider}
+                      disabled={isAnyBusy}
+                    />
+                  )}
+                </>
+              );
+            })()}
           </div>
         );
       })}

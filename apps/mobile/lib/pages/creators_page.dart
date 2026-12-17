@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/api_client.dart';
@@ -6,6 +7,7 @@ import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/stored_links.dart';
 import 'detail_page.dart';
 
 class _LibCreator {
@@ -93,6 +95,13 @@ final RegExp _kCredRe = RegExp(
   r'[a-z0-9._%+-]+:[^@\s]+@',
   caseSensitive: false,
 );
+
+bool _isDownloadableUri(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty || RegExp(r'[\x00-\x1f\x7f]').hasMatch(s)) return false;
+  final lower = s.toLowerCase();
+  return lower.startsWith('magnet:?') || lower.startsWith('ed2k://|file|');
+}
 
 String _cleanText(dynamic raw) =>
     raw is! String
@@ -859,12 +868,22 @@ class CreatorsPage extends StatefulWidget {
   State<CreatorsPage> createState() => _CreatorsPageState();
 }
 
-class _CreatorsPageState extends State<CreatorsPage> {
+class _CreatorsPageState extends State<CreatorsPage>
+    with WidgetsBindingObserver {
   static const int _kWorksPageSize = 120;
-  String _sniffTitle = '', _sniffError = '', _sniffNote = '';
-  bool _sniffOpen = false, _sniffLoading = false;
-  int _sniffSeq = 0;
-  final Set<String> _clueBusyUris = <String>{}, _clueDoneUris = <String>{};
+  String _sniffTitle = '',
+      _sniffError = '',
+      _sniffNote = '',
+      _sniffFeedback = '';
+  bool _sniffOpen = false,
+      _sniffLoading = false,
+      _sniffFeedbackCanViewSaved = false;
+  int _sniffSeq = 0, _choicesSeq = 0, _saveSeq = 0;
+  DownloadChoices? _downloadChoices;
+  final Set<String> _clueBusyUris = <String>{},
+      _clueDoneUris = <String>{},
+      _saveBusyUris = <String>{},
+      _saveDoneUris = <String>{};
   List<_SniffItem> _sniffItems = const [];
   String _activeTab = 'library',
       _libError = '',
@@ -902,11 +921,38 @@ class _CreatorsPageState extends State<CreatorsPage> {
   final Set<String> _subscribedDiscKeys = <String>{};
 
   String _scopeKey(AveraAppState app) =>
-      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+      '${app.isLoggedIn ? 1 : 0}|${app.api.hasAuth ? 1 : 0}|${app.currentUser.id}|${app.role}|${app.canDownload ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
   bool _reqAlive(int e, String scope) {
     if (!mounted || e != _epoch) return false;
     final app = AveraAppScope.of(context);
-    return app.isLoggedIn && _scopeKey(app) == scope;
+    return app.isLoggedIn && app.api.hasAuth && _scopeKey(app) == scope;
+  }
+
+  bool _hasDownloadPerm(AveraAppState app) =>
+      app.isLoggedIn &&
+      app.api.hasAuth &&
+      app.canDownload &&
+      app.role.trim().toLowerCase() != 'demo';
+
+  bool _canSaveToCenter(AveraAppState app) =>
+      _hasDownloadPerm(app) && _downloadChoices?.linkShelf == true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _choicesSeq++;
+      _saveSeq++;
+      _downloadChoices = null;
+      _closeSniff();
+    }
   }
 
   @override
@@ -937,21 +983,29 @@ class _CreatorsPageState extends State<CreatorsPage> {
   @override
   void dispose() {
     _epoch++;
+    _choicesSeq++;
+    _saveSeq++;
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   int _libTotal = 0, _discTotal = 0, _libOffset = 0, _discOffset = 0;
   void _closeSniff({bool notify = true}) {
     _sniffSeq++;
+    _saveSeq++;
     void clear() {
       _sniffOpen = false;
       _sniffTitle = '';
       _sniffLoading = false;
       _sniffError = '';
       _sniffNote = '';
+      _sniffFeedback = '';
+      _sniffFeedbackCanViewSaved = false;
       _sniffItems = const [];
       _clueBusyUris.clear();
       _clueDoneUris.clear();
+      _saveBusyUris.clear();
+      _saveDoneUris.clear();
     }
 
     if (notify && mounted) {
@@ -983,6 +1037,9 @@ class _CreatorsPageState extends State<CreatorsPage> {
     _libTotal = _discTotal = _libOffset = _discOffset = 0;
     _epoch++;
     _tabEpoch++;
+    _choicesSeq++;
+    _saveSeq++;
+    _downloadChoices = null;
     _isAdmin = false;
     _libItems = const [];
     _libLoading = false;
@@ -1382,6 +1439,95 @@ class _CreatorsPageState extends State<CreatorsPage> {
     }
   }
 
+  Future<void> _loadDownloadChoices() async {
+    final app = AveraAppScope.of(context);
+    if (!_hasDownloadPerm(app)) return;
+    final e = _epoch, scope = _scopeKey(app), seq = ++_choicesSeq;
+    try {
+      final res = await app.api.getDownloadChoices();
+      if (!_reqAlive(e, scope) || seq != _choicesSeq) return;
+      setState(() => _downloadChoices = res);
+    } catch (_) {}
+  }
+
+  void _openStoredLinks() {
+    if (!mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!_canSaveToCenter(app)) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StoredLinksPage(initialChoices: _downloadChoices),
+      ),
+    );
+  }
+
+  Future<void> _copySniffUri(String uri) async {
+    final clean = uri.trim();
+    if (!_isDownloadableUri(clean)) return;
+    final app = AveraAppScope.of(context);
+    final e = _epoch, scope = _scopeKey(app), seq = _sniffSeq;
+    if (!_reqAlive(e, scope)) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: clean));
+      if (!_reqAlive(e, scope) || seq != _sniffSeq) return;
+      setState(() {
+        _sniffFeedback = '已复制链接';
+        _sniffFeedbackCanViewSaved = false;
+      });
+    } catch (_) {
+      if (!_reqAlive(e, scope) || seq != _sniffSeq) return;
+      setState(() {
+        _sniffFeedback = '复制失败，请稍后重试。';
+        _sniffFeedbackCanViewSaved = false;
+      });
+    }
+  }
+
+  Future<void> _saveSniffLink(_SniffItem item) async {
+    final uri = item.uri.trim();
+    final app = AveraAppScope.of(context);
+    if (!_isDownloadableUri(uri) ||
+        !_canSaveToCenter(app) ||
+        _saveBusyUris.contains(uri)) {
+      return;
+    }
+    final e = _epoch, scope = _scopeKey(app), sSeq = _sniffSeq, saveEpoch = _saveSeq;
+    setState(() {
+      _saveBusyUris.add(uri);
+      _sniffFeedback = '';
+      _sniffFeedbackCanViewSaved = false;
+    });
+    try {
+      final candidateTitle =
+          item.title.isNotEmpty && item.title != '未命名资源'
+              ? item.title
+              : (_sniffTitle.isNotEmpty ? _sniffTitle : item.label);
+      final res = await app.api.saveDownloadLink(
+        selectedUri: uri,
+        title: candidateTitle,
+        origin: 'discovery',
+      );
+      if (!_reqAlive(e, scope) || sSeq != _sniffSeq || saveEpoch != _saveSeq) {
+        return;
+      }
+      setState(() {
+        _saveBusyUris.remove(uri);
+        _saveDoneUris.add(uri);
+        _sniffFeedback = res.created ? '链接已保存，尚未下载' : '该链接已在下载中心已存链接中';
+        _sniffFeedbackCanViewSaved = true;
+      });
+    } catch (_) {
+      if (!_reqAlive(e, scope) || sSeq != _sniffSeq || saveEpoch != _saveSeq) {
+        return;
+      }
+      setState(() {
+        _saveBusyUris.remove(uri);
+        _sniffFeedback = '保存链接失败，请稍后重试。';
+        _sniffFeedbackCanViewSaved = false;
+      });
+    }
+  }
+
   Future<void> _runSniff(
     String title,
     String path,
@@ -1390,16 +1536,24 @@ class _CreatorsPageState extends State<CreatorsPage> {
     final app = AveraAppScope.of(context);
     if (!_isAdmin || !app.isLoggedIn) return;
     final e = _epoch, t = _tabEpoch, scope = _scopeKey(app), seq = ++_sniffSeq;
+    _saveSeq++;
     setState(() {
       _sniffOpen = true;
       _sniffTitle = title;
       _sniffLoading = true;
       _sniffError = '';
       _sniffNote = '';
+      _sniffFeedback = '';
+      _sniffFeedbackCanViewSaved = false;
       _sniffItems = const [];
       _clueBusyUris.clear();
       _clueDoneUris.clear();
+      _saveBusyUris.clear();
+      _saveDoneUris.clear();
     });
+    if (_hasDownloadPerm(app) && _downloadChoices == null) {
+      unawaited(_loadDownloadChoices());
+    }
     try {
       final res = await app.api.postJson(
         path,
@@ -2272,147 +2426,249 @@ class _CreatorsPageState extends State<CreatorsPage> {
     );
   }
 
-  Widget _buildSniffOverlay(AveraPalette pal, Color danger) => Positioned.fill(
-    child: ColoredBox(
-      color: AveraTokens.bgRoot.withValues(alpha: 0.78),
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AveraTokens.pagePad),
-          child: Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: pal.card,
-              borderRadius: BorderRadius.circular(AveraTokens.rCard),
-              border: Border.all(color: AveraTokens.stroke, width: 0.75),
+  Widget _buildSniffOverlay(
+    AveraPalette pal,
+    Color danger,
+    AveraAppState app,
+  ) {
+    final canSaveCenter = _canSaveToCenter(app);
+    return Positioned.fill(
+      child: ColoredBox(
+        color: AveraTokens.bgRoot.withValues(alpha: 0.78),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AveraTokens.pagePad,
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '资源嗅探 · $_sniffTitle',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: AveraTokens.textPrimary,
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: pal.card,
+                borderRadius: BorderRadius.circular(AveraTokens.rCard),
+                border: Border.all(color: AveraTokens.stroke, width: 0.75),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '资源嗅探 · $_sniffTitle',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: AveraTokens.textPrimary,
+                          ),
                         ),
                       ),
+                      const SizedBox(width: 8),
+                      _pillBtn('关闭', pal, onTap: _closeSniff),
+                    ],
+                  ),
+                  if (_sniffFeedback.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pal.soft,
+                        borderRadius: BorderRadius.circular(AveraTokens.rImg),
+                        border: Border.all(
+                          color: pal.ink.withValues(alpha: 0.28),
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  _sniffFeedback,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: pal.ink,
+                                  ),
+                                ),
+                                if (_sniffFeedbackCanViewSaved && canSaveCenter)
+                                  GestureDetector(
+                                    onTap: _openStoredLinks,
+                                    behavior: HitTestBehavior.opaque,
+                                    child: Text(
+                                      '去查看',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: pal.accent,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          GestureDetector(
+                            onTap:
+                                () => setState(() {
+                                  _sniffFeedback = '';
+                                  _sniffFeedbackCanViewSaved = false;
+                                }),
+                            behavior: HitTestBehavior.opaque,
+                            child: const Padding(
+                              padding: EdgeInsets.all(2),
+                              child: Text(
+                                '✕',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: AveraTokens.textFaint,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    _pillBtn('关闭', pal, onTap: _closeSniff),
                   ],
-                ),
-                const SizedBox(height: 10),
-                if (_sniffLoading)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 18),
-                    child: Center(
+                  const SizedBox(height: 10),
+                  if (_sniffLoading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 18),
+                      child: Center(
+                        child: Text(
+                          '正在跨源嗅探资源…',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: AveraTokens.textDim,
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (_sniffError.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Text(
-                        '正在跨源嗅探资源…',
-                        style: TextStyle(
+                        _sniffError,
+                        style: TextStyle(fontSize: 12.5, color: danger),
+                      ),
+                    )
+                  else if (_sniffItems.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      child: Text(
+                        _sniffNote.isNotEmpty ? _sniffNote : '暂未嗅探到可用资源线索',
+                        style: const TextStyle(
                           fontSize: 12.5,
                           color: AveraTokens.textDim,
                         ),
                       ),
-                    ),
-                  )
-                else if (_sniffError.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(
-                      _sniffError,
-                      style: TextStyle(fontSize: 12.5, color: danger),
-                    ),
-                  )
-                else if (_sniffItems.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    child: Text(
-                      _sniffNote.isNotEmpty ? _sniffNote : '暂未嗅探到可用资源线索',
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        color: AveraTokens.textDim,
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 360),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: _sniffItems.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (_, idx) {
+                          final si = _sniffItems[idx],
+                              done = _clueDoneUris.contains(si.uri),
+                              busy = _clueBusyUris.contains(si.uri),
+                              canLink = _isDownloadableUri(si.uri),
+                              saveBusy = _saveBusyUris.contains(si.uri),
+                              saveDone = _saveDoneUris.contains(si.uri);
+                          return Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: pal.cardHi,
+                              borderRadius: BorderRadius.circular(
+                                AveraTokens.rImg,
+                              ),
+                              border: Border.all(
+                                color: AveraTokens.stroke,
+                                width: 0.5,
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  si.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    color: AveraTokens.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  '${si.source.isNotEmpty ? si.source : '公开源'}${si.sizeText.isNotEmpty ? ' · ${si.sizeText}' : ''}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: AveraTokens.textFaint,
+                                  ),
+                                ),
+                                if (si.uri.isNotEmpty) ...[
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: [
+                                      if (canLink && canSaveCenter)
+                                        _pillBtn(
+                                          saveBusy
+                                              ? '保存中…'
+                                              : (saveDone
+                                                  ? '已存到下载中心'
+                                                  : '保存链接到下载中心'),
+                                          pal,
+                                          active: true,
+                                          busy: saveBusy,
+                                          onTap: () => _saveSniffLink(si),
+                                        ),
+                                      if (canLink)
+                                        _pillBtn(
+                                          '复制',
+                                          pal,
+                                          onTap: () => _copySniffUri(si.uri),
+                                        ),
+                                      _pillBtn(
+                                        done
+                                            ? '已留存'
+                                            : (busy ? '保存中…' : '留存线索'),
+                                        pal,
+                                        active: !done && !(canLink && canSaveCenter),
+                                        busy: busy,
+                                        onTap: () => _keepClue(si),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        },
                       ),
                     ),
-                  )
-                else
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 360),
-                    child: ListView.separated(
-                      shrinkWrap: true,
-                      itemCount: _sniffItems.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 8),
-                      itemBuilder: (_, idx) {
-                        final si = _sniffItems[idx],
-                            done = _clueDoneUris.contains(si.uri),
-                            busy = _clueBusyUris.contains(si.uri);
-                        return Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: pal.cardHi,
-                            borderRadius: BorderRadius.circular(
-                              AveraTokens.rImg,
-                            ),
-                            border: Border.all(
-                              color: AveraTokens.stroke,
-                              width: 0.5,
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      si.title,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        color: AveraTokens.textPrimary,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 3),
-                                    Text(
-                                      '${si.source.isNotEmpty ? si.source : '公开源'}${si.sizeText.isNotEmpty ? ' · ${si.sizeText}' : ''}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 11,
-                                        color: AveraTokens.textFaint,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (si.uri.isNotEmpty) ...[
-                                const SizedBox(width: 8),
-                                _pillBtn(
-                                  done ? '已留存' : (busy ? '保存中…' : '留存线索'),
-                                  pal,
-                                  active: !done,
-                                  busy: busy,
-                                  onTap: () => _keepClue(si),
-                                ),
-                              ],
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _tabPill(String label, String tab, AveraPalette pal) {
     final active = _activeTab == tab;
@@ -2610,7 +2866,7 @@ class _CreatorsPageState extends State<CreatorsPage> {
               Expanded(child: body),
             ],
           ),
-          if (_sniffOpen && _isAdmin) _buildSniffOverlay(pal, danger),
+          if (_sniffOpen && _isAdmin) _buildSniffOverlay(pal, danger, app),
         ],
       ),
     );

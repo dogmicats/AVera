@@ -1929,6 +1929,11 @@ CREATE TABLE IF NOT EXISTS download_intents (
     rule TEXT NOT NULL, service TEXT NOT NULL, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_download_intents_user ON download_intents(user_id,task_id);
+-- A configured receiver can change behind an unchanged plugin id.
+CREATE TABLE IF NOT EXISTS download_receiver_pins (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    provider TEXT NOT NULL, revision TEXT NOT NULL
+);
 -- Matching a cloud folder with a media root never grants read, write, or
 -- dispatch rights. A changed root invalidates the mapping.
 CREATE TABLE IF NOT EXISTS download_inboxes (

@@ -22,6 +22,12 @@ export interface DownloadTask {
   updated_at: string;
   revision: number;
   actions: DownloadAction[];
+  intent?: DownloadIntent;
+  match_state?: "indexed" | "mapping";
+  match_library?: string;
+  matched_item_id?: number;
+  matched_source_id?: number;
+  check_hint?: string;
 }
 export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'prioritize' | 'normalize' | 'check';
 export type DownloadTab = 'active' | 'review' | 'completed' | 'all';
@@ -30,11 +36,14 @@ export interface DownloadProvider {
   name: string;
   state: string;
   authorization?: 'qr' | 'external';
+  connection_checked?: boolean;
   account_label?: string;
   quota_total?: number;
   quota_left?: number;
   free_bytes?: number;
-  destinations: { key: string; label: string; name: string }[];
+  destinations: { key: string; label: string; name: string; description?: string; custom?: boolean }[];
+  place_rules?: boolean;
+  inbox_mapping?: boolean;
 }
 export type DownloadProtocol = 'magnet' | 'ed2k';
 export type Routing = Partial<Record<DownloadProtocol, string>>;
@@ -43,6 +52,8 @@ export interface SelectionPolicy {
   routes: Partial<Record<DownloadProtocol, { provider: string; name: string; key: string; label: string; folder?: string; available: boolean }>>;
 }
 export interface DownloadChoices {
+  link_shelf?: boolean;
+  intent_preview?: boolean;
   restricted?: boolean;
   selection?: SelectionPolicy | null;
   attention?: number;
@@ -51,6 +62,10 @@ export interface DownloadChoices {
   dispatch_enabled: boolean;
 }
 export interface DownloadList {
+  completed_view?: boolean;
+  link_shelf?: boolean;
+  saved_count?: number;
+  intent_preview?: boolean;
   restricted?: boolean;
   selection?: SelectionPolicy | null;
   routes: Routing;
@@ -94,10 +109,11 @@ export const setDestination = (provider: string, key: string, folder: Destinatio
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');
 export const chooseRoute = (protocol: DownloadProtocol, provider: string, previous: string) =>
   send<{ protocol: DownloadProtocol; provider: string }>('/routes', { protocol, provider, previous });
-export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string) =>
+export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string, planRevision?: string, folderKey?: string) =>
   send<{ created: boolean; task: DownloadTask }>('/selections', {
     item_id: itemId, selected_uri: selectedUri, provider, use_route: useRoute,
     ...(selectionRevision ? { selection_revision: selectionRevision } : {}),
+    ...(planRevision ? { plan_revision: planRevision, folder_key: folderKey || '' } : {}),
   });
 
 export type TransferAction = Exclude<DownloadAction, 'cancel'> | 'retry';
@@ -155,3 +171,79 @@ export async function controlTransfer(row: TransferRow, action: TransferAction) 
 // No identifiers or titles cross components. Every listener reloads its current account.
 export const TRANSFERS_CHANGED = 'avera:transfers-changed';
 export const transfersChanged = () => window.dispatchEvent(new Event(TRANSFERS_CHANGED));
+
+export interface DownloadIntent {
+  source: string; decision: string; purpose: string; marks: string[]; library: string;
+  folder: string; destination_label: string; rule: string; service: string;
+}
+export interface StoredLink {
+  id: string; title: string; number: string; source: string; protocol: DownloadProtocol;
+  marks: string[]; created_at: string; submitted: boolean;
+}
+export interface SaveLink {
+  selected_uri: string; item_id?: number; catalog_id?: number; canonical_key?: string;
+  title?: string; origin?: 'manual' | 'discovery' | 'sniff';
+}
+export interface SelectionDraft {
+  item_id?: number; selected_uri?: string; link_id?: string;
+  provider: string; use_route?: boolean; selection_revision?: string; folder_key?: string;
+}
+export interface SelectionPreview extends DownloadIntent {
+  revision: string; can_confirm: boolean; note: string; title: string; number: string;
+  provider: string; folder_key: string; existing: boolean;
+  destinations: { key: string; name: string; label: string }[];
+}
+export const saveLink = (item: SaveLink) =>
+  send<{ created: boolean; id: string }>('/links/save', { ...item });
+export const listStoredLinks = (q = '', offset = 0, limit = 30) =>
+  send<{ items: StoredLink[]; total: number; user_id: number }>('/links/list', { q, offset, limit });
+export const copyStoredLinks = (ids: string[]) => send<{ uris: string[] }>('/links/copy', { ids });
+export const removeStoredLinks = (ids: string[]) => send<{ removed: number }>('/links/remove', { ids });
+export const previewDownloads = (picks: SelectionDraft[]) =>
+  send<{ items: SelectionPreview[]; groups: {service: string; folder: string; count: number}[] }>('/preview', { picks });
+export const confirmSelection = (draft: SelectionDraft, revision: string) =>
+  send<{ created: boolean; task: DownloadTask }>('/selections', { ...draft, plan_revision: revision });
+
+export interface FolderRule {
+  key: string; source?: string; decision?: string; purpose?: string; marks: string[];
+}
+export interface FolderPreferences {
+  revision: string; connected: boolean; needs_review: boolean;
+  options: {
+    source: Record<string,string>; decision: Record<string,string>; purpose: Record<string,string>;
+    marks: string[];
+  };
+  rules: FolderRule[];
+  destinations: { key: string; name: string; label: string; custom?: boolean; description?: string }[];
+}
+export type FolderChange = {revision: string} & (
+  { action: 'rules'; rules: FolderRule[] } |
+  { action: 'add'; folder_id: string; label: string } |
+  { action: 'remove'; key: string }
+);
+export const readPlaces = (provider: string) =>
+  transport.request<FolderPreferences>(base + providerPath(provider) + '/places');
+export const updatePlaces = (provider: string, info: FolderChange) =>
+  send<FolderPreferences>(providerPath(provider) + '/places', { ...info });
+
+export interface InboxSettings {
+  revision: string;
+  destinations: { key: string; label: string; name: string; library_id: number | null; stale: boolean }[];
+  libraries: { id: number; name: string; used: boolean }[];
+}
+export const readInboxes = (provider: string) =>
+  transport.request<InboxSettings>(base + providerPath(provider) + '/inboxes');
+export const setInbox = (provider: string, info: { revision: string; key: string; library_id: number | null }) =>
+  send<InboxSettings>(providerPath(provider) + '/inboxes', { ...info });
+
+export interface CompletedWork {
+  number: string;
+  title: string;
+  updated_at: string;
+  cloud: (Pick<DownloadTask,'task_id'|'provider'|'intent'|'matched_item_id'|'matched_source_id'|'match_library'> & {
+    state: 'downloaded' | 'completed'; already_present: boolean; reason?: string;
+  })[];
+  local: { item_id: number; local_source_id: number; target_name: string }[];
+}
+export const completedWorks = (offset: number, limit: number) =>
+  transport.request<{ items: CompletedWork[]; total: number }>(base + '/completed?offset=' + offset + '&limit=' + limit);

@@ -169,7 +169,9 @@ void main() {
         expect(polls,mode=='expired'?1:0);
       } else {
         expect(find.text('扫码登录'),findsNothing);
-        await tap(find.text('刷新状态'));
+        expect(find.textContaining('工具可能已经配好'), findsOneWidget);
+        expect(find.textContaining('请先在服务端'), findsNothing);
+        await tap(find.text('检查连接'));
         expect(posts,['status']);
         await tap(find.text('选择目录'));
         expect(posts,['status','folders']);

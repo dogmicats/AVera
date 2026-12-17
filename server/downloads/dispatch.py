@@ -165,7 +165,7 @@ class Dispatch:
                 "AND lower(cs.file_path) NOT GLOB '*.downloading' LIMIT 2",
                 (task["canonical_key"], task["canonical_key"], *args),
             ).fetchall()
-        if len(rows) == 1 and rows[0][0] not in self.center.smart_groups.get_hidden_item_ids():
+        if len(rows) == 1 and rows[0][0] not in self.center.smart_groups.get_hidden_item_ids(user_id=task["user_id"]):
             return rows[0][0]
         return None
 
@@ -248,7 +248,8 @@ class Dispatch:
             if entry and not query and not iid and task["state"] in ("waiting_quota", "waiting_space"):
                 with self.db.user_db() as c:
                     bound = account(c, uid, provider)
-                if bound.get("state") in ("waiting_quota", "waiting_space"):
+                    changed = q.receiver_changed(c, task, entry)
+                if not changed and bound.get("state") in ("waiting_quota", "waiting_space"):
                     try:
                         # Refresh account availability, never bind a new identity in the background.
                         access.status(uid, provider, interactive=False)
@@ -303,6 +304,8 @@ class Dispatch:
                 bound = account(c, uid, provider)
                 if not q.matches(c, uid, provider, entry):
                     return _delay(c, task, 300, issue="unavailable")
+                if q.receiver_changed(c, task, entry):
+                    return _delay(c, task, 300, issue="receiver_changed")
                 ref = bound.get("account_ref")
                 if not ref or (task["account_ref"] and ref != task["account_ref"]) or bound["state"] not in BOUND:
                     if query:

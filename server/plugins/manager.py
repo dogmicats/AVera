@@ -526,7 +526,7 @@ class PluginManager:
             register_download_provider=register_download_provider,
             register_upgrade_target=register_upgrade_target,
             enqueue_upgrade=enqueue_upgrade,
-            **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {}).get("plugin_id", "")),
+            **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {})),
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
             register_mounted_export=register_mounted_export,

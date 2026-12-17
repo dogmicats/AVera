@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
+import 'download_arrivals.dart';
+import 'folder_rules.dart';
 
 AveraPalette _servicesPaletteOf(BuildContext context) =>
     context.dependOnInheritedWidgetOfExactType<AveraThemeScope>()?.notifier?.palette ??
@@ -71,8 +73,15 @@ String _formatBytes(int? bytes) {
 String _providerPath(String id) => '/api/v1/downloads/providers/${Uri.encodeComponent(id)}';
 
 class DownloadDestinationInfo {
-  const DownloadDestinationInfo({required this.key, required this.label, required this.name});
-  final String key, label, name;
+  const DownloadDestinationInfo({
+    required this.key,
+    required this.label,
+    required this.name,
+    this.description = '',
+    this.custom = false,
+  });
+  final String key, label, name, description;
+  final bool custom;
   bool get hasBound => name.isNotEmpty;
   String get displayLabel => label.isNotEmpty ? label : key;
 
@@ -84,6 +93,8 @@ class DownloadDestinationInfo {
       key: key,
       label: '${raw['label'] ?? ''}'.trim(),
       name: '${raw['name'] ?? ''}'.trim(),
+      description: '${raw['description'] ?? ''}'.trim(),
+      custom: raw['custom'] == true,
     );
   }
 }
@@ -95,25 +106,52 @@ class DownloadProviderInfo {
     required this.state,
     required this.authorization,
     required this.accountLabel,
+    this.connectionChecked,
     this.quotaTotal,
     this.quotaLeft,
     this.freeBytes,
     this.destinations = const [],
+    this.placeRules = false,
+    this.inboxMapping = false,
   });
 
   final String id, name, state, authorization, accountLabel;
+  final bool? connectionChecked;
   final int? quotaTotal, quotaLeft, freeBytes;
   final List<DownloadDestinationInfo> destinations;
+  final bool placeRules;
+  final bool inboxMapping;
 
   String get normalizedState => state.trim().toLowerCase();
   bool get isExternal => authorization == 'external';
   bool get isUnavailable => normalizedState == 'unavailable';
   bool get isWaitingLogin => normalizedState == 'waiting_login';
   bool get isWaitingDestination =>
-      normalizedState == 'waiting_destination' || destinations.any((d) => !d.hasBound);
+      normalizedState == 'waiting_destination' || destinations.any((d) => !d.custom && !d.hasBound);
+  bool get canManagePlaceRules =>
+      placeRules &&
+      (normalizedState == 'ready' ||
+          normalizedState == 'waiting_quota' ||
+          normalizedState == 'waiting_space');
   bool get needsAttention =>
       isWaitingLogin || isWaitingDestination || normalizedState == 'waiting_quota' ||
-      normalizedState == 'waiting_space' || isUnavailable;
+      normalizedState == 'waiting_space' || isUnavailable || connectionChecked == false;
+
+  DownloadProviderInfo copyWithDestinations(List<DownloadDestinationInfo> next) =>
+      DownloadProviderInfo(
+        id: id,
+        name: name,
+        state: state,
+        authorization: authorization,
+        accountLabel: accountLabel,
+        connectionChecked: connectionChecked,
+        quotaTotal: quotaTotal,
+        quotaLeft: quotaLeft,
+        freeBytes: freeBytes,
+        destinations: List<DownloadDestinationInfo>.unmodifiable(next),
+        placeRules: placeRules,
+        inboxMapping: inboxMapping,
+      );
 
   String get displayName {
     final tid = id.trim(), tname = name.trim();
@@ -143,10 +181,13 @@ class DownloadProviderInfo {
       state: '${raw['state'] ?? ''}'.trim(),
       authorization: auth == 'external' ? 'external' : (auth == 'qr' ? 'qr' : ''),
       accountLabel: '${raw['account_label'] ?? ''}'.trim(),
+      connectionChecked: raw['connection_checked'] is bool ? raw['connection_checked'] as bool : null,
       quotaTotal: _optNonNegInt(raw['quota_total']),
       quotaLeft: _optNonNegInt(raw['quota_left']),
       freeBytes: _optNonNegInt(raw['free_bytes']),
       destinations: List<DownloadDestinationInfo>.unmodifiable(dests),
+      placeRules: raw['place_rules'] == true,
+      inboxMapping: raw['inbox_mapping'] == true,
     );
   }
 }
@@ -166,7 +207,9 @@ enum _Tone { neutral, gold, danger }
 
 ({String label, String hint, _Tone tone}) _stateMetaOf(DownloadProviderInfo p) {
   if (p.isExternal && p.isWaitingLogin) {
-    return (label: '待授权', hint: '请先在服务端完成本人授权，再回到这里点击「刷新状态」。', tone: _Tone.gold);
+    return p.connectionChecked == true
+        ? (label: '待授权', hint: '请在接收工具中完成本人授权，再点「检查连接」。', tone: _Tone.gold)
+        : (label: '待检查连接', hint: '工具可能已经配好。先点「检查连接」，连接后再选云端目录。', tone: _Tone.gold);
   }
   return switch (p.normalizedState) {
     'ready' => (label: '已就绪', hint: '', tone: _Tone.neutral),
@@ -657,8 +700,41 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     setState(() => _qrSession = null);
   }
 
+  Future<void> _openInboxMapping(DownloadProviderInfo provider) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isAdmin || !provider.inboxMapping || _actionLocked || !_sameSession(_sessionKey) || !_appResumed) {
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ProviderInboxMappingPage(provider: provider),
+      ),
+    );
+  }
+
+  Future<void> _openFolderRules(DownloadProviderInfo provider) async {
+    if (!provider.canManagePlaceRules || _actionLocked || !_sameSession(_sessionKey) || !_appResumed) {
+      return;
+    }
+    final captured = _sessionKey;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FolderRulesPage(
+          provider: provider,
+          onDestinationsChanged: (nextDests) {
+            if (!mounted || !_sameSession(captured)) return;
+            final idx = _providers.indexWhere((p) => p.id == provider.id);
+            if (idx >= 0) {
+              _applyProviderUpdate(_providers[idx].copyWithDestinations(nextDests));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _openFolderPicker(DownloadProviderInfo provider, DownloadDestinationInfo dest) async {
-    if (_actionLocked || provider.isUnavailable || provider.isWaitingLogin || !_sameSession(_sessionKey) || !_appResumed) {
+    if (dest.custom || _actionLocked || provider.isUnavailable || provider.isWaitingLogin || !_sameSession(_sessionKey) || !_appResumed) {
       return;
     }
 
@@ -1171,7 +1247,22 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                 ? const Center(
                     child: Padding(
                       padding: EdgeInsets.all(24),
-                      child: Text('当前账号暂无可用的下载服务', textAlign: TextAlign.center, style: TextStyle(color: AveraTokens.textDim, fontSize: 14)),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '当前未附网盘下载器',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: AveraTokens.textPrimary, fontSize: 15, fontWeight: FontWeight.w600),
+                          ),
+                          SizedBox(height: 8),
+                          Text(
+                            '可向可信开发者取得兼容插件，交由管理员从 MCP 安装；脚本属于高级自建方式，未装下载器也可先在下载中心保存链接。',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
+                          ),
+                        ],
+                      ),
                     ),
                   )
                 : ListView.separated(
@@ -1236,6 +1327,10 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
             children: [
               Text(provider.displayName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
               _tonePill(pal, meta.label, meta.tone),
+              if (provider.connectionChecked == true && provider.normalizedState == 'ready')
+                _tonePill(pal, '已核验', _Tone.neutral)
+              else if (provider.connectionChecked == false && !provider.isUnavailable)
+                _tonePill(pal, '未核验', _Tone.gold),
             ],
           ),
           const SizedBox(height: 6),
@@ -1256,7 +1351,11 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                 icon: isRefreshing
                     ? SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: pal.ink))
                     : const Icon(Icons.refresh, size: 16),
-                label: Text(isRefreshing ? '刷新中' : '刷新状态'),
+                label: Text(
+                  provider.isExternal
+                      ? (isRefreshing ? '检查中' : '检查连接')
+                      : (isRefreshing ? '刷新中' : '刷新状态'),
+                ),
               ),
               if (!provider.isExternal && !provider.isUnavailable)
                 FilledButton.tonalIcon(
@@ -1272,11 +1371,42 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                       : const Icon(Icons.qr_code_2, size: 16),
                   label: Text(isStartingLogin ? '获取中' : (activeQr != null ? '重新扫码' : '扫码登录')),
                 ),
+              if (provider.canManagePlaceRules)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: pal.cardHi,
+                    foregroundColor: AveraTokens.textPrimary,
+                    side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+                  ),
+                  onPressed: _actionLocked ? null : () => _openFolderRules(provider),
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('保存位置与规则'),
+                ),
+              if (AveraAppScope.of(context).isAdmin && provider.inboxMapping)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: pal.cardHi,
+                    foregroundColor: AveraTokens.textPrimary,
+                    side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+                  ),
+                  onPressed: _actionLocked ? null : () => _openInboxMapping(provider),
+                  icon: const Icon(Icons.link_rounded, size: 16),
+                  label: const Text('关联片库'),
+                ),
             ],
           ),
           if (meta.hint.isNotEmpty && (provider.isExternal || !provider.isWaitingLogin)) ...[
             const SizedBox(height: 10),
             _toneNotice(pal, meta.hint, meta.tone),
+          ] else if (provider.connectionChecked == false && !provider.isUnavailable && !provider.isWaitingLogin) ...[
+            const SizedBox(height: 10),
+            _toneNotice(
+              pal,
+              '连接状态尚未核验，请点击「${provider.isExternal ? '检查连接' : '刷新状态'}」确认。',
+              _Tone.gold,
+            ),
           ],
           if (provider.quotaLeft != null || provider.freeBytes != null) ...[
             const SizedBox(height: 10),
@@ -1382,7 +1512,19 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(dest.displayLabel, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(dest.displayLabel, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
+              if (dest.custom) _tonePill(pal, '自定义', _Tone.neutral),
+            ],
+          ),
+          if (dest.description.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(dest.description, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+          ],
           const SizedBox(height: 4),
           Row(
             children: [
@@ -1398,7 +1540,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
               ),
             ],
           ),
-          if (!provider.isUnavailable) ...[
+          if (!provider.isUnavailable && !dest.custom) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(

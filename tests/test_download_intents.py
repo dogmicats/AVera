@@ -207,3 +207,33 @@ def test_private_rules_bound_to_one_user_and_service(api):
     assert not planned(client, draft)["can_confirm"]
     assert confirm(client, draft, view).status_code == 409
     assert not sent(receiver)
+
+
+@pytest.mark.parametrize("prior", ["queued", "submitted", "waiting_quota"])
+def test_replaced_receiver_cannot_read_or_retarget_a_confirmed_order(api, prior):
+    from test_download_center import now
+    c, ctx = api
+    original = attach(ctx)
+    ctx.plugins._download_providers[LEFT]["revision"] = "original"
+    registered = ctx.plugins._download_providers[LEFT]
+    connect(c)
+    draft = dict(link_id=store(c, resource()), provider=LEFT)
+    task = confirm(c, draft, planned(c, draft)).json()["task"]
+    if prior != "queued":
+        if prior == "waiting_quota":
+            original.result = dict(state=prior)
+        assert now(ctx, task)["state"] == prior
+    replacement = attach(ctx)
+    ctx.plugins._download_providers[LEFT]["revision"] = "changed"
+    blocked = now(ctx, task)
+    assert blocked["issue"] == "receiver_changed" and blocked["state"] == prior
+    assert not replacement.calls
+    assert "不会交给新服务" in c.get(BASE).json()["items"][0]["reason"]
+    ctx.plugins._download_providers.pop(LEFT)
+    assert now(ctx, task)["issue"] == "unavailable"
+    assert len(sent(original)) == (0 if prior == "queued" else 1)
+    assert len(c.post(BASE + "/links/list", json={}).json()["items"]) == 1
+    if prior == "submitted":
+        ctx.plugins._download_providers[LEFT] = registered
+        assert now(ctx, task)["state"] == "running"
+        assert len(sent(original)) == 1

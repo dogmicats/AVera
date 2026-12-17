@@ -4,8 +4,18 @@ import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
+import 'download_arrivals.dart';
 import 'download_services.dart';
 import 'local_copies.dart';
+import 'stored_links.dart';
+
+final _kCenterRawUriRe = RegExp(r'(https?|magnet|ed2k):', caseSensitive: false);
+
+String _safeCenterText(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty || _kCenterRawUriRe.hasMatch(s)) return '';
+  return s;
+}
 
 AveraPalette _centerPaletteOf(BuildContext context) =>
     context.dependOnInheritedWidgetOfExactType<AveraThemeScope>()?.notifier?.palette ??
@@ -17,10 +27,10 @@ const _actions = {'prioritize': '优先', 'pause': '暂停', 'resume': '继续',
 const _states = {
   'queued': '排队中', 'waiting_login': '等待服务端登录', 'waiting_destination': '等待保存配置',
   'waiting_quota': '等待额度', 'waiting_space': '等待空间', 'waiting_resource': '等待资源',
-  'sending': '正在提交', 'submitted': '已提交', 'running': '云端下载中', 'downloaded': '云端完成待入库',
+  'sending': '正在提交', 'submitted': '已提交', 'running': '云端下载中', 'downloaded': '云端完成',
   'needs_review': '待核实', 'failed': '未完成', 'completed': '已入库', 'cancelled': '已取消',
 };
-const _emptyCopy = {'active': '暂无队列任务', 'review': '暂无待核实任务', 'completed': '暂无已入库记录', 'all': '下载队列为空'};
+const _emptyCopy = {'active': '暂无云端下载任务', 'review': '暂无待核实任务', 'completed': '暂无已入库记录', 'all': '云端下载队列为空'};
 
 enum _Err { unauth, forbidden, unsupported, offline, failed }
 
@@ -31,17 +41,50 @@ const _errCopy = {
 };
 
 class _Task {
-  const _Task(this.id, this.title, this.state, this.reason, this.paused, this.frozen, this.progress, this.revision, this.actions);
-  final String id, title, state, reason;
+  const _Task(
+    this.id,
+    this.title,
+    this.state,
+    this.reason,
+    this.matchState,
+    this.matchLibrary,
+    this.checkHint,
+    this.paused,
+    this.frozen,
+    this.progress,
+    this.revision,
+    this.actions,
+    this.intent,
+    this.number,
+    this.matchedSourceId,
+  );
+  final String id, title, state, reason, matchState, matchLibrary, checkHint, number;
+  final int? matchedSourceId;
   final bool paused, frozen;
   final double? progress;
   final int revision;
   final List<String> actions;
+  final DownloadIntentInfo? intent;
   factory _Task.fromJson(Map<String, dynamic> m) {
     final t = (m['title'] ?? '').toString().trim(), p = m['progress'], r = m['revision'], a = m['actions'];
-    return _Task((m['task_id'] ?? '').toString(), t.isEmpty ? (m['canonical_key'] ?? '未命名任务').toString() : t, (m['state'] ?? '').toString(), (m['reason'] ?? '').toString(),
-        m['paused'] == true, m['migration_hold'] == true, p is num ? p.toDouble() : null, r is num ? r.toInt() : 0,
-        a is List ? a.map((e) => e.toString()).where(_actions.containsKey).toList(growable: false) : const <String>[]);
+    final intent = DownloadIntentInfo.fromJson(m['intent']);
+    return _Task(
+      (m['task_id'] ?? '').toString(),
+      t.isEmpty ? (m['canonical_key'] ?? '未命名任务').toString() : t,
+      (m['state'] ?? '').toString(),
+      _safeCenterText('${m['reason'] ?? ''}'),
+      '${m['match_state'] ?? ''}'.trim().toLowerCase(),
+      _safeCenterText('${m['match_library'] ?? ''}'),
+      _safeCenterText('${m['check_hint'] ?? ''}'),
+      m['paused'] == true,
+      m['migration_hold'] == true,
+      p is num ? p.toDouble() : null,
+      r is num ? r.toInt() : 0,
+      a is List ? a.map((e) => e.toString()).where(_actions.containsKey).toList(growable: false) : const <String>[],
+      intent,
+      _safeCenterText('${m['canonical_key'] ?? ''}'),
+      m['matched_item_id'] is int && m['matched_source_id'] is int ? m['matched_source_id'] as int : null,
+    );
   }
 }
 
@@ -53,13 +96,22 @@ class DownloadCenterPage extends StatefulWidget {
 
 class _DownloadCenterPageState extends State<DownloadCenterPage> {
   String? _sessionKey;
-  int _seq = 0, _offset = 0, _total = 0;
+  int _seq = 0, _offset = 0, _total = 0, _savedCount = 0;
   String _tab = 'active';
-  bool _dispatchEnabled = true, _canDownload = true, _loading = false, _restricted = false, _hasSelection = false;
+  bool _dispatchEnabled = true,
+      _canDownload = true,
+      _loading = false,
+      _restricted = false,
+      _hasSelection = false,
+      _linkShelf = false,
+      _intentPreview = false,
+      _completedView = false;
   String _editionNotice = '';
   List<_Task> _items = const [];
   List<DownloadProviderInfo> _providers = const [];
   Map<String, int> _counts = const {};
+  Map<String, String> _routes = const {};
+  DownloadSelectionPolicy? _selection;
   final Set<String> _busy = <String>{};
   _Err? _err;
 
@@ -70,8 +122,10 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final authed = app.isLoggedIn && app.api.hasAuth;
     final key = '${app.api.sessionKey}|${app.currentUser.id}|${app.username}|${app.role}|${app.canDownload}|$authed';
     if (key == _sessionKey) return;
-    _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0;
-    _dispatchEnabled = true; _restricted = false; _hasSelection = false; _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _counts = const {}; _busy.clear();
+    _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0; _savedCount = 0;
+    _dispatchEnabled = true; _restricted = false; _hasSelection = false; _linkShelf = false; _intentPreview = false; _completedView = false;
+    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _counts = const {};
+    _routes = const {}; _selection = null; _busy.clear();
     _err = authed ? null : _Err.unauth; _loading = authed;
     if (authed) _load(fromLifecycle: true);
   }
@@ -81,7 +135,13 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final session = _sessionKey;
     final seq = ++_seq;
     if (!app.isLoggedIn || !app.api.hasAuth) {
-      if (!fromLifecycle && mounted) setState(() { _items = const []; _providers = const []; _counts = const {}; _total = 0; _restricted = false; _hasSelection = false; _editionNotice = ''; _loading = false; _err = _Err.unauth; });
+      if (!fromLifecycle && mounted) {
+        setState(() {
+          _items = const []; _providers = const []; _counts = const {}; _routes = const {};
+          _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
+          _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = ''; _loading = false; _err = _Err.unauth;
+        });
+      }
       return;
     }
     if (!fromLifecycle && !silent && mounted) setState(() { _loading = true; _err = null; });
@@ -89,22 +149,46 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final data = await app.api.getJson('/api/v1/downloads', query: {'tab': _tab, 'offset': _offset.toString(), 'limit': '$_pageSize'});
       if (!mounted || seq != _seq || session != _sessionKey) return;
       final rawItems = data['items'];
-      if (rawItems is! List) { setState(() { _items = const []; _providers = const []; _loading = false; _err = _Err.unsupported; }); return; }
+      if (rawItems is! List) {
+        setState(() {
+          _items = const []; _providers = const []; _routes = const {}; _selection = null;
+          _savedCount = 0; _linkShelf = false; _intentPreview = false; _completedView = false; _loading = false; _err = _Err.unsupported;
+        });
+        return;
+      }
       final parsed = rawItems.whereType<Map>().map((e) => _Task.fromJson(Map<String, dynamic>.from(e))).where((t) => t.id.isNotEmpty).toList(growable: false);
       final counts = <String, int>{};
       if (data['counts'] is Map) {
         for (final e in (data['counts'] as Map).entries) { if (e.value is num) counts[e.key.toString()] = (e.value as num).toInt(); }
+      }
+      final routes = <String, String>{};
+      if (data['routes'] is Map) {
+        for (final e in (data['routes'] as Map).entries) {
+          final k = e.key.toString().trim();
+          final v = (e.value ?? '').toString().trim();
+          if (k.isNotEmpty && v.isNotEmpty) routes[k] = v;
+        }
       }
       final total = data['total'] is num ? (data['total'] as num).toInt() : parsed.length;
       if (parsed.isEmpty && _offset > 0 && total > 0 && _offset >= total) { _offset = ((total - 1) ~/ _pageSize) * _pageSize; await _load(silent: true); return; }
       final restricted = data['restricted'] == true;
       final selection = restricted ? DownloadSelectionPolicy.fromJson(data['selection']) : null;
       final providers = parseDownloadProviders(data['providers']);
+      final linkShelf = data['link_shelf'] == true;
+      final intentPreview = data['intent_preview'] == true;
+      final completedView = data['completed_view'] == true;
+      final rawSaved = data['saved_count'];
+      final savedCount = rawSaved is num && rawSaved > 0 ? rawSaved.toInt() : 0;
       setState(() {
-        _items = parsed; _providers = providers; _counts = counts; _total = total;
+        _items = parsed; _providers = providers; _counts = counts; _routes = routes; _total = total;
         _dispatchEnabled = data['dispatch_enabled'] is bool ? data['dispatch_enabled'] as bool : true;
         _restricted = restricted;
+        _selection = selection;
         _hasSelection = selection != null && selection.hasAvailableRule;
+        _linkShelf = linkShelf;
+        _intentPreview = intentPreview;
+        _completedView = completedView;
+        _savedCount = savedCount;
         final upgrades = data['edition_dispatch'];
         _editionNotice = upgrades is List && upgrades.isNotEmpty
             ? (upgrades.whereType<Map>().any((e) => e['delayed'] == true)
@@ -119,8 +203,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final err = _classify(e);
       setState(() {
         if (err == _Err.unauth || err == _Err.forbidden) {
-          _items = const []; _providers = const []; _counts = const {}; _total = 0;
-          _restricted = false; _hasSelection = false; _editionNotice = '';
+          _items = const []; _providers = const []; _counts = const {}; _routes = const {};
+          _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
+          _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = '';
         }
         _loading = false; _err = err;
       });
@@ -151,8 +236,23 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       }
       final app = AveraAppScope.of(context);
       if (!app.isLoggedIn || !app.api.hasAuth) { _toast('请先登录服务器'); return; }
-      await app.api.postJson('/api/v1/downloads/tasks/${Uri.encodeComponent(task.id)}', body: <String, dynamic>{'action': action, 'revision': task.revision});
+      final res = await app.api.postJson('/api/v1/downloads/tasks/${Uri.encodeComponent(task.id)}', body: <String, dynamic>{'action': action, 'revision': task.revision});
       if (!mounted || session != _sessionKey) return;
+      if (action == 'check') {
+        final taskObj = res['task'] is Map ? res['task'] as Map : res;
+        final hint = _safeCenterText('${taskObj['check_hint'] ?? res['check_hint'] ?? ''}');
+        final reason = _safeCenterText('${taskObj['reason'] ?? res['reason'] ?? ''}');
+        final state = '${taskObj['state'] ?? res['state'] ?? ''}'.trim().toLowerCase();
+        if (hint.isNotEmpty) {
+          _toast(hint);
+        } else if (state == 'completed') {
+          _toast('已确认入库');
+        } else if (reason.isNotEmpty) {
+          _toast(reason);
+        } else {
+          _toast('已核对原单，未重新发送');
+        }
+      }
       await _load(silent: true);
     } catch (e) {
       if (!mounted || session != _sessionKey) return;
@@ -187,6 +287,104 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   }
 
   void _go(int next) { if (!_loading && next >= 0 && next != _offset) { setState(() => _offset = next); _load(); } }
+
+  DownloadChoices _buildCurrentChoices() => DownloadChoices(
+        routes: _routes,
+        services: _providers
+            .map((p) => DownloadServiceChoice(id: p.id, name: p.displayName))
+            .toList(growable: false),
+        dispatchEnabled: _dispatchEnabled,
+        restricted: _restricted,
+        selection: _selection,
+        linkShelf: _linkShelf,
+        intentPreview: _intentPreview,
+      );
+
+  Future<void> _openLocalCopies() async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || !app.isAdmin) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const LocalCopiesPage()),
+    );
+  }
+
+  Future<void> _openCompletedArrivals() async {
+    final session = _sessionKey;
+    if (session == null || !_completedView) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const CompletedArrivalsPage()),
+    );
+    if (mounted && session == _sessionKey) {
+      await _load(silent: true);
+    }
+  }
+
+  Future<void> _openStoredLinks({bool openPaste = false}) async {
+    final session = _sessionKey;
+    if (session == null || !_canDownload || !_linkShelf) return;
+    var changed = false;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StoredLinksPage(
+          initialChoices: _buildCurrentChoices(),
+          openPasteOnStart: openPaste,
+          onChanged: () => changed = true,
+        ),
+      ),
+    );
+    if (changed && mounted && session == _sessionKey) {
+      await _load(silent: true);
+    }
+  }
+
+  void _goPickResources() {
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _toast('可在「发现」订阅池挑选并保存链接');
+  }
+
+  Future<void> _showConnectToolGuide(AveraPalette pal) async {
+    if (_providers.isNotEmpty) {
+      await _openServices();
+      return;
+    }
+    final session = _sessionKey;
+    final goSave = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: pal.bgRaised,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AveraTokens.rCard),
+          side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+        ),
+        title: const Text('连接云下载服务'),
+        content: const SingleChildScrollView(
+          child: Text(
+            '当前未附网盘下载器。如需接入云端自动下载，可向可信开发者取得兼容插件，交由管理员从 MCP 安装；配置完成后会显示在「下载服务」中。\n\n脚本属于高级自建方式，日常可先在「链接收藏」保存并随时复制链接。',
+            style: TextStyle(fontSize: 13, height: 1.45, color: AveraTokens.textDim),
+          ),
+        ),
+        actions: [
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: AveraTokens.textDim),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('知道了'),
+          ),
+          if (_linkShelf)
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: pal.accent, foregroundColor: pal.onAccent),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('先收集链接'),
+            ),
+        ],
+      ),
+    );
+    if (goSave == true && mounted && session == _sessionKey) {
+      await _openStoredLinks(openPaste: true);
+    }
+  }
 
   Future<void> _openServices() async {
     final session = _sessionKey;
@@ -266,7 +464,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
           titleSpacing: compactLocalAction ? 4 : null,
           title: const Text('下载中心', maxLines: 1, overflow: TextOverflow.ellipsis),
           actions: [
-            if (app.isLoggedIn && app.isAdmin)
+            if (app.isLoggedIn && app.isAdmin && (hideTabs || !_linkShelf))
               compactLocalAction
                   ? IconButton(
                       tooltip: '本地保存',
@@ -283,10 +481,11 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
           ],
         ),
         body: Column(children: [
+          if (!hideTabs) _areaBar(pal, app),
           if (!hideTabs) SizedBox(
             width: double.infinity,
             child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              scrollDirection: Axis.horizontal, padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
               child: Row(children: _tabs.entries.map((e) {
                 final c = _counts[e.key], sel = _tab == e.key;
                 return Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(
@@ -316,14 +515,101 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             ]),
           ),
           if (_err == null && _canDownload && _providers.isNotEmpty) _servicesEntry(pal),
+          if (_err == null && _canDownload && _providers.isEmpty && _items.isNotEmpty) _noServiceEntry(pal),
           if (_loading && _items.isNotEmpty)
             LinearProgressIndicator(minHeight: 2, backgroundColor: pal.cardHi, valueColor: AlwaysStoppedAnimation<Color>(pal.accent)),
-          Expanded(child: RefreshIndicator(color: pal.accent, onRefresh: () => _load(silent: true), child: _body(pal))),
+          Expanded(child: RefreshIndicator(color: pal.accent, onRefresh: () => _load(silent: true), child: _body(pal, app))),
           if (_err == null && (_total > _pageSize || _offset > 0)) _pager(pal),
         ]),
       ),
     );
   }
+
+  Widget _areaBar(AveraPalette pal, AveraAppState app) {
+    final showSaved = _err == null && _canDownload && _linkShelf;
+    final showLocal = app.isLoggedIn && app.api.hasAuth && app.isAdmin;
+    final showCompleted = _err == null && _completedView;
+    Widget chip(String label, {bool active = false, VoidCallback? onTap}) => ChoiceChip(
+          showCheckmark: false,
+          label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          selected: active,
+          backgroundColor: pal.card,
+          selectedColor: pal.soft,
+          side: BorderSide(
+            color: active ? pal.ink.withValues(alpha: 0.45) : AveraTokens.stroke,
+            width: 0.75,
+          ),
+          labelStyle: TextStyle(
+            color: active ? pal.ink : AveraTokens.textPrimary,
+            fontSize: 12.5,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+          ),
+          onSelected: onTap == null ? null : (_) => onTap(),
+        );
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          if (showSaved)
+            chip(_savedCount > 0 ? '链接收藏 $_savedCount' : '链接收藏', onTap: () => _openStoredLinks()),
+          chip('云端下载', active: true, onTap: () => _go(0)),
+          if (showLocal) chip('保存到本地', onTap: _openLocalCopies),
+          if (showCompleted) chip('已完成', onTap: _openCompletedArrivals),
+        ],
+      ),
+    );
+  }
+
+  Widget _noServiceEntry(AveraPalette pal) => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: InkWell(
+          onTap: () => _showConnectToolGuide(pal),
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: pal.card,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AveraTokens.stroke, width: 0.75),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.extension_outlined, size: 18, color: AveraTokens.textDim),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '连接云下载服务',
+                        style: TextStyle(
+                          color: AveraTokens.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      SizedBox(height: 3),
+                      Text(
+                        '当前未附网盘下载器，可由管理员通过 MCP 安装兼容插件',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: AveraTokens.textDim, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(width: 6),
+                Icon(Icons.chevron_right, size: 18, color: AveraTokens.textDim),
+              ],
+            ),
+          ),
+        ),
+      );
 
   Widget _servicesEntry(AveraPalette pal) {
     final attention = _providers.where((p) => p.needsAttention).length;
@@ -401,16 +687,79 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     );
   }
 
-  Widget _body(AveraPalette pal) {
+  Widget _body(AveraPalette pal, AveraAppState app) {
     if (_loading && _items.isEmpty) return Center(child: CircularProgressIndicator(color: pal.accent));
     if (_err != null) return _notice(pal, _errCopy[_err]![0], _errCopy[_err]![1], canRetry: _err != _Err.unauth);
     if (_items.isEmpty) {
       if (!_canDownload) return _notice(pal, '暂无使用权限', '当前账号未开通服务器下载管理', canRetry: false);
-      return _notice(pal, _emptyCopy[_tab] ?? '下载队列为空', '与本机离线分开，仅显示服务端队列');
+      if (_providers.isEmpty || _tab == 'active' || _tab == 'all') {
+        return _emptyGuide(pal, app);
+      }
+      return _notice(pal, _emptyCopy[_tab] ?? '云端下载队列为空', '离线到此手机是独立功能，这里仅显示服务端队列');
     }
     return ListView.separated(
       physics: const AlwaysScrollableScrollPhysics(), padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
       itemCount: _items.length, separatorBuilder: (_, __) => const SizedBox(height: 8), itemBuilder: (_, i) => _card(pal, _items[i]),
+    );
+  }
+
+  Widget _emptyGuide(AveraPalette pal, AveraAppState app) {
+    final noService = _providers.isEmpty;
+    final isAdmin = app.isLoggedIn && app.api.hasAuth && app.isAdmin;
+    final hint = noService
+        ? '当前未连接云下载服务。保存到本地指存到运行 AVera 的电脑或 NAS，离线到此手机是独立功能。'
+        : '云端队列暂无任务。保存到本地指存到运行 AVera 的电脑或 NAS，离线到此手机是独立功能。';
+    final outlineStyle = OutlinedButton.styleFrom(
+      backgroundColor: pal.cardHi,
+      foregroundColor: AveraTokens.textPrimary,
+      side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+    );
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(20, 32, 20, 24),
+      children: [
+        Text(
+          _emptyCopy[_tab] ?? '暂无云端下载任务',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AveraTokens.textPrimary, fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          hint,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AveraTokens.textDim, fontSize: 12.5, height: 1.45),
+        ),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: pal.accent, foregroundColor: pal.onAccent),
+              onPressed: _linkShelf ? () => _openStoredLinks(openPaste: true) : _goPickResources,
+              child: const Text('先收集链接'),
+            ),
+            if (noService)
+              OutlinedButton(
+                style: outlineStyle,
+                onPressed: () => _showConnectToolGuide(pal),
+                child: const Text('连接云下载服务'),
+              ),
+            if (isAdmin)
+              OutlinedButton(
+                style: outlineStyle,
+                onPressed: _openLocalCopies,
+                child: const Text('把已有云盘影片存到本地'),
+              ),
+            OutlinedButton(
+              style: outlineStyle,
+              onPressed: _loading ? null : () => _load(),
+              child: const Text('刷新'),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -438,6 +787,38 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
 
   Widget _card(AveraPalette pal, _Task task) {
     final busy = _busy.contains(task.id), progress = _progressOf(task);
+    final intent = task.intent;
+    final intentPurpose = intent == null ? '' : _safeCenterText(intent.purpose);
+    final intentDecision = intent == null ? '' : _safeCenterText(intent.decision);
+    final intentService = intent == null ? '' : _safeCenterText(intent.service);
+    final intentFolder = intent == null ? '' : _safeCenterText(intent.folder);
+    final intentDestLabel = intent == null ? '' : _safeCenterText(intent.destinationLabel);
+    final intentSource = intent == null ? '' : _safeCenterText(intent.source);
+    final intentRule = intent == null ? '' : _safeCenterText(intent.rule);
+    final intentMarks = intent == null
+        ? const <String>[]
+        : intent.marks.map(_safeCenterText).where((s) => s.isNotEmpty).toList(growable: false);
+    final folderText = intentFolder.isNotEmpty
+        ? (intentDestLabel.isNotEmpty && intentDestLabel != intentFolder
+            ? '$intentDestLabel · $intentFolder'
+            : intentFolder)
+        : intentDestLabel;
+    final effectiveLibrary = task.matchLibrary;
+    final intentMeta = <String>[
+      if (intentService.isNotEmpty) intentService,
+      if (folderText.isNotEmpty) folderText,
+      if (effectiveLibrary.isNotEmpty) '片库：$effectiveLibrary',
+      if (intentSource.isNotEmpty) intentSource,
+      if (intentDecision.isNotEmpty && intentDecision != intentPurpose) intentDecision,
+      if (intentRule.isNotEmpty) intentRule,
+    ].join(' · ');
+    final showReason = task.reason.isNotEmpty &&
+        !task.frozen &&
+        (task.state.startsWith('waiting_') ||
+            task.state == 'downloaded' ||
+            task.state == 'needs_review' ||
+            task.state == 'failed' ||
+            task.matchState.isNotEmpty);
     return Container(
       width: double.infinity, padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -450,11 +831,47 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
         const SizedBox(height: 8),
         Wrap(spacing: 6, runSpacing: 6, children: [
           _statePill(pal, task.state),
+          if (task.matchState == 'mapping')
+            _pill('待关联片库', AveraTokens.gold.withValues(alpha: 0.14), AveraTokens.gold, border: AveraTokens.gold.withValues(alpha: 0.34))
+          else if (task.matchState == 'indexed' && task.state != 'completed')
+            _pill('等片库识别文件', pal.soft, pal.ink, border: pal.ink.withValues(alpha: 0.3)),
           if (task.paused) _pill('已暂停', pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
           if (task.frozen) _pill('已冻结', AveraTokens.gold.withValues(alpha: 0.14), AveraTokens.gold, border: AveraTokens.gold.withValues(alpha: 0.34)),
+          if (intentPurpose.isNotEmpty)
+            _pill(intentPurpose, pal.cardHi, pal.ink, border: AveraTokens.stroke),
+          for (final mark in intentMarks)
+            _pill(mark, pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
         ]),
-        if (task.reason.isNotEmpty && !task.frozen && task.state.startsWith('waiting_'))
-          Padding(padding: const EdgeInsets.only(top: 6), child: Text(task.reason, style: const TextStyle(color: AveraTokens.textDim, fontSize: 12))),
+        if (intentMeta.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              intentMeta,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.textDim, fontSize: 12),
+            ),
+          ),
+        if (showReason)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              task.reason,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.textDim, fontSize: 12),
+            ),
+          ),
+        if (task.checkHint.isNotEmpty && task.checkHint != task.reason)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              task.checkHint,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.textFaint, fontSize: 11.5),
+            ),
+          ),
         if (progress != null) ...[
           const SizedBox(height: 10),
           Row(children: [
@@ -473,6 +890,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             Text('${(progress * 100).round()}%', style: const TextStyle(color: AveraTokens.textDim, fontSize: 12)),
           ]),
         ],
+        if (task.state == 'completed' && task.matchedSourceId != null)
+          ArrivalFileButton(task.number, task.matchedSourceId, '查看文件 / 存到本地'),
         if (task.actions.isNotEmpty) ...[
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 6, children: task.actions.map((a) {

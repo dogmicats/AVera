@@ -58,8 +58,10 @@ def _methods(plugin_id: str, migration_user=None, lookup=None):
             raise PermissionError("新选择和资源补充请回主站确认。")
         check(conn, payload.get("user_id"))
         provider = queue.identifier(payload.get("provider"))
+        binding = lookup(provider) if lookup else ""
+        entry = binding if isinstance(binding, dict) else {"plugin_id": binding}
         return queue.enqueue(conn, dict(payload), origin=plugin_id, legacy=migration_user is not None,
-                             provider_plugin=lookup(provider) if lookup else "")
+                             provider_plugin=entry.get("plugin_id", ""), provider_revision=entry.get("revision", ""))
 
     def get_downloads(conn, *, user_id, task_ids=None, limit=100, offset=0):
         check(conn, user_id)

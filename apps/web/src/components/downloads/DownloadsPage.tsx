@@ -14,6 +14,7 @@ import {
   Download,
   HardDrive,
   Info,
+  Link2,
   Loader2,
   Lock,
   Pause,
@@ -37,13 +38,16 @@ import type {
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { RoutePreferences } from './RoutePreferences';
 import { ProviderAccess } from './ProviderAccess';
+import { CompletedTransfers } from './CompletedTransfers';
+import { TransferIntent } from './TransferIntent';
+import { StoredLinks } from './StoredLinks';
 
 const PAGE_SIZE = 30;
 
 const TABS: { key: DownloadTab; label: string }[] = [
   { key: 'active', label: '队列' },
   { key: 'review', label: '待核实' },
-  { key: 'completed', label: '已完成' },
+  { key: 'completed', label: '已入库' },
   { key: 'all', label: '全部' },
 ];
 
@@ -130,17 +134,17 @@ function getStateMeta(state: DownloadState): {
     case 'sending':
       return { label: '提交中', tone: 'gold' };
     case 'submitted':
-      return { label: '已提交', tone: 'gold' };
+      return { label: '已接收', tone: 'gold' };
     case 'running':
-      return { label: '下载中', tone: 'gold' };
+      return { label: '正在下载', tone: 'gold' };
     case 'downloaded':
-      return { label: '云端完成（待入库）', tone: 'gold' };
+      return { label: '云端下载完成', tone: 'gold' };
     case 'completed':
-      return { label: '已入库', tone: 'ink' };
+      return { label: '片库已确认', tone: 'ink' };
     case 'needs_review':
       return {
-        label: '待核实',
-        actionHint: '结果不明，仅可核对状态，不可重发',
+        label: '回执未知',
+        actionHint: '回执未知，仅可核对状态，不会重新发送',
         tone: 'danger',
       };
     case 'failed':
@@ -271,41 +275,94 @@ function summarizeProviders(providers: DownloadProvider[]): {
   return { label: `${providers.length} 项服务已就绪`, tone: 'neutral' };
 }
 
-function TransferSections({ local = false }: { local?: boolean }) {
-  const chip = (active: boolean) => 'flex items-center justify-center gap-1.5 min-h-9 px-3 text-sm rounded-xl transition-colors ' +
-    (active ? 'bg-[var(--soft)] text-[var(--ink)] font-medium' : 'text-[var(--text-dim)] hover:bg-[var(--hover)]');
-  return <nav aria-label="下载位置" className="grid grid-cols-2 gap-1 rounded-2xl border border-[var(--stroke)] p-1">
-    <Link replace to="/downloads" aria-current={!local ? 'page' : undefined} className={chip(!local)}>
-      <Download className="size-4" /> 云端接收
-    </Link>
-    <Link replace to="/downloads?tab=local" aria-current={local ? 'page' : undefined} className={chip(local)}>
-      <HardDrive className="size-4" /> 网盘存到本地
-    </Link>
-  </nav>;
+type Section = 'cloud' | 'links' | 'local' | 'finished';
+
+function TransferSections({ active, showLinks, showLocal, showFinished, savedCount }: {
+  active: Section; showLinks: boolean; showLocal: boolean; showFinished: boolean; savedCount?: number;
+}) {
+  if (!showLinks && !showLocal && !showFinished) return null;
+  const sections = [
+    { id: 'links', label: '链接收藏', icon: Link2, shown: showLinks },
+    { id: 'cloud', label: '云端下载', icon: Download, shown: true },
+    { id: 'local', label: '保存到本地', icon: HardDrive, shown: showLocal },
+    { id: 'finished', label: '已完成', icon: CheckCircle2, shown: showFinished },
+  ] as const;
+  return (
+    <nav aria-label="下载位置" className="grid w-full grid-cols-2 gap-1 rounded-2xl border border-[var(--stroke)] p-1 sm:flex sm:w-auto sm:flex-wrap">
+      {sections.map(({ id, label, icon: Icon, shown }) => shown && (
+        <Link key={id} to={id === 'cloud' ? '/downloads' : `/downloads?tab=${id}`}
+          aria-current={active === id ? 'page' : undefined}
+          className={'flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2 text-xs transition-colors lg:px-3 lg:text-sm ' +
+            (active === id ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'text-[var(--text-dim)] hover:bg-[var(--hover)]')}>
+          <Icon className="size-4 shrink-0" />
+          {label}
+          {id === 'links' && !!savedCount && <span className="text-[11px] tabular-nums">{savedCount > 99 ? '99+' : savedCount}</span>}
+        </Link>
+      ))}
+    </nav>
+  );
 }
+
+type Shelf = { scope: string; enabled: boolean; finished: boolean; count?: number };
 
 export function DownloadsPage({ onBack }: { onBack: () => void }) {
-  const { authUser, bossMode } = useApp();
+  const { authUser, transportCfg, bossMode, captureSession } = useApp();
   const navigate = useNavigate();
   const { search } = useLocation();
-  if (authUser?.role === 'admin' && new URLSearchParams(search).get('tab') === 'local') {
-    if (bossMode) return null;
-    return <div className="mx-auto w-full max-w-5xl space-y-4 py-4 sm:py-6">
-      <header className="flex flex-wrap gap-3 items-center justify-between">
-        <div className="inline-flex gap-3 items-center">
-          <button type="button" className="inline-flex min-h-9 items-center gap-1 px-3 rounded-xl bg-[var(--soft)] text-sm"
-            onClick={onBack}><ArrowLeft className="size-4" />返回</button>
+  const scope = `${authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon'}|${transportCfg.serverBase}`;
+  const [shelfMeta, setShelfMeta] = useState<Shelf | null>(null);
+  const meta = shelfMeta?.scope === scope ? shelfMeta : null;
+  const admin = authUser?.role === 'admin';
+  const tab = new URLSearchParams(search).get('tab');
+  const secondary = (tab === 'local' && admin) || (tab === 'finished' && !!authUser);
+  const remember = useCallback((data: DownloadList) => {
+    const enabled = data.can_download && data.link_shelf === true;
+    const finished = data.can_download && data.completed_view === true;
+    const count = data.saved_count;
+    setShelfMeta(prev => prev?.scope === scope && prev.enabled === enabled && prev.finished === finished &&
+      prev.count === count ? prev : { scope, enabled, finished, count });
+  }, [scope]);
+  useEffect(() => {
+    if (!secondary || bossMode || meta) return;
+    const same = captureSession();
+    let current = true;
+    listDownloads('active', 0, 1).then(data => {
+      if (current && same()) remember(data);
+    }).catch(() => {
+      if (current && same()) setShelfMeta({ scope, enabled: false, finished: false });
+    });
+    return () => { current = false; };
+  }, [secondary, bossMode, meta, scope, captureSession, remember]);
+
+  if (!secondary) return <CloudDownloads key={scope + ':' + (tab || 'cloud')} onBack={onBack} onShelfMeta={remember} />;
+  if (bossMode) return null;
+  return (
+    <div key={scope} className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-3">
+          <button type="button" className="inline-flex min-h-9 items-center gap-1 rounded-xl bg-[var(--soft)] px-3 text-sm" onClick={onBack}>
+            <ArrowLeft className="size-4" /> 返回
+          </button>
           <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
         </div>
-        <TransferSections local />
+        <TransferSections active={tab === 'local' ? 'local' : 'finished'} showLocal={admin}
+          showLinks={!!meta?.enabled} showFinished={!!meta?.finished} savedCount={meta?.count} />
       </header>
-      <LocalCopyManager onGoSources={() => navigate('/admin?tab=sources')} />
-    </div>;
-  }
-  return <CloudDownloads onBack={onBack} />;
+      {tab === 'local' ? <LocalCopyManager onGoSources={() => navigate('/admin?tab=sources')} /> :
+        !meta ? <p role="status">正在读取记录…</p> :
+        meta.finished ? <CompletedTransfers /> :
+        <Link to="/downloads" className="block p-4 text-sm">当前无法查看完成记录，返回下载中心</Link>}
+    </div>
+  );
 }
 
-function CloudDownloads({ onBack }: { onBack: () => void }) {
+function CloudDownloads({
+  onBack,
+  onShelfMeta,
+}: {
+  onBack: () => void;
+  onShelfMeta: (data: DownloadList) => void;
+}) {
   const { authUser, transportCfg, captureSession, bossMode, pushToast } = useApp();
   const isBossMode = Boolean(bossMode);
   const isAdmin = authUser?.role === 'admin';
@@ -316,10 +373,21 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
     return `${accountKey}|${serverAddr}`;
   }, [authUser, transportCfg]);
 
+  const navigate = useNavigate();
   const { search: query, key: routeKey } = useLocation();
-  const initial = new URLSearchParams(query).get('tab') === 'review' ? 'review' : 'active';
+  const urlParams = new URLSearchParams(query);
+  const urlTab = urlParams.get('tab');
+  const wantsAddLink = urlParams.get('add') === '1';
+  const initial: DownloadTab = urlTab === 'review' ? 'review' : 'active';
   const [tab, setTab] = useState<DownloadTab>(initial);
   const [loadedTab, setLoadedTab] = useState<DownloadTab>(initial);
+
+  useEffect(() => {
+    if (urlTab === 'review') {
+      setTab('review');
+      setOffset(0);
+    }
+  }, [urlTab]);
   const [offset, setOffset] = useState<number>(0);
   const [snapshot, setData] = useState<(DownloadList & { session: string }) | null>(null);
   const data = snapshot?.session === sessionKey ? snapshot : null;
@@ -340,6 +408,8 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
   const offsetRef = useRef<number>(offset);
   const prevSessionKeyRef = useRef(sessionKey);
   const settingsSectionRef = useRef<HTMLElement | null>(null);
+  const onShelfMetaRef = useRef(onShelfMeta);
+  onShelfMetaRef.current = onShelfMeta;
   tabRef.current = tab;
   offsetRef.current = offset;
 
@@ -418,6 +488,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
         }
 
         setData({ ...res, session: sessionKey });
+        onShelfMetaRef.current(res);
         setLoadedTab(targetTab);
         setLoadError(null);
       } catch {
@@ -485,6 +556,15 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
     });
   }, [authUser, fetchList]);
 
+  const handleSilentRefresh = useCallback(() => {
+    if (!authUser || actionLockRef.current) return;
+    void fetchList(tabRef.current, offsetRef.current, {
+      allowRewind: true,
+      showToastOnError: false,
+      silent: true,
+    });
+  }, [authUser, fetchList]);
+
   useEffect(() => {
     const reload = () => {
       if (!document.hidden && !isBossMode && !cancelTarget && !actionLockRef.current) {
@@ -526,9 +606,24 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
     transfersChanged();
   }, []);
 
+  const [focusProvider, setFocusProvider] = useState<{ id: string; token: number } | null>(null);
+
+  useEffect(() => {
+    setFocusProvider(null);
+  }, [sessionKey, isBossMode]);
+
   const handleOpenSettingsPanel = useCallback(() => {
     setSettingsOpen(true);
     settingsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, []);
+
+  const handleOpenProviderSettings = useCallback((providerId: string) => {
+    setSettingsOpen(true);
+    if (providerId.trim()) {
+      setFocusProvider((prev) => ({ id: providerId, token: (prev?.token ?? 0) + 1 }));
+    } else {
+      settingsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
   }, []);
 
   useEffect(() => {
@@ -656,12 +751,20 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
   }
 
   const canDownload = Boolean(data?.can_download);
+  const linkShelfEnabled = Boolean(data?.can_download && data?.link_shelf === true);
+  const isLinksView = urlTab === 'links' && linkShelfEnabled;
+  const showOnboarding = Boolean(
+    data &&
+      data.can_download &&
+      !isLinksView &&
+      !isBossMode && linkShelfEnabled && data.counts.all === 0 && (data.saved_count ?? 0) === 0,
+  );
 
   return (
     <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)]">
       <div className="mx-auto w-full max-w-5xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
         {/* Top bar */}
-        <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 sm:flex-row sm:items-center sm:justify-between">
+        <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 md:flex-row md:items-center md:justify-between">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <button
               type="button"
@@ -673,13 +776,20 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
             </button>
 
             <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
-
           </div>
 
           {(isAdmin || canDownload) && (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isAdmin && <TransferSections />}
-              {canDownload && (
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+              {(isAdmin || linkShelfEnabled) && (
+                <TransferSections
+                  active={isLinksView ? 'links' : 'cloud'}
+                  showLinks={linkShelfEnabled}
+                  showFinished={Boolean(data?.completed_view)}
+                  showLocal={isAdmin}
+                  savedCount={data?.saved_count}
+                />
+              )}
+              {canDownload && !isLinksView && !showOnboarding && (
                 <button
                   type="button"
                   disabled={loading || busyAction !== null}
@@ -779,7 +889,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
             )}
 
             {/* Concise status notices */}
-            {(!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
+            {!isLinksView && !showOnboarding && (!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
               <div className="space-y-2">
                 {!data.dispatch_enabled && (
                   <div
@@ -815,7 +925,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                         </>
                       ) : (
                         <>
-                          <strong className="font-medium text-[var(--ink)]">自动派发已关闭。</strong>
+                          <strong className="font-medium text-[var(--ink)]">自动发送已关闭。</strong>
                           新选择会留在这里，可调整顺序、暂停或取消。
                         </>
                       )}
@@ -851,6 +961,29 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
               </div>
             )}
 
+            {/* First-time empty or no-service friendly onboarding */}
+            {showOnboarding && (
+              <section aria-label="快速开始" className="space-y-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4">
+                <h2 className="font-medium text-[var(--ink)]">没连下载工具也能存链接</h2>
+                <div className={`grid gap-2 ${isAdmin ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
+                  <div className="space-y-2 rounded-xl bg-[var(--soft)] p-3 text-sm">
+                    <Link to="/downloads?tab=links&add=1" className="inline-flex items-center gap-2 font-medium text-[var(--ink)]">
+                      <Link2 className="size-4" />先收集链接
+                    </Link>
+                    <p className="text-xs leading-5 text-[var(--text-dim)]">粘贴链接，稍后复制到常用软件。<Link className="inline-block underline underline-offset-4" to="/radar?mode=pool">去订阅池选资源</Link></p>
+                  </div>
+                  <button type="button" onClick={handleOpenSettingsPanel} className="flex flex-col gap-2 rounded-xl bg-[var(--soft)] p-3 text-left text-sm">
+                    <span className="inline-flex items-center gap-2 font-medium"><Download className="size-4" />连接云下载服务</span>
+                    <span className="text-xs leading-5 text-[var(--text-dim)]">选服务、连接账号并指定网盘目录。确认后下载到云盘。</span>
+                  </button>
+                  {isAdmin && <Link to="/downloads?tab=local" className="flex flex-col gap-2 rounded-xl bg-[var(--soft)] p-3 text-sm">
+                    <span className="inline-flex items-center gap-2 font-medium"><HardDrive className="size-4" />保存已有网盘影片</span>
+                    <span className="text-xs leading-5 text-[var(--text-dim)]">从影片文件或批量保存入口，把副本存到运行 AVera 的 NAS 或电脑。</span>
+                  </Link>}
+                </div>
+              </section>
+            )}
+
             {/* Collapsible management & provider settings (collapsed by default) */}
             <section
               ref={settingsSectionRef}
@@ -878,7 +1011,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                         backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
                       }}
                     >
-                      未连接接收服务
+                      尚未连接
                     </span>
                   ) : (
                     providerSummary && (
@@ -942,24 +1075,40 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                         providers={data.providers}
                         onProviderUpdated={handleProviderUpdated}
                         disabled={busyAction !== null}
+                        focusProviderId={focusProvider?.id ?? null}
+                        focusToken={focusProvider?.token ?? 0}
                       />
-                      {isAdmin && (
-                        <div className="flex justify-end pt-1">
-                          <Link
-                            to="/admin?tab=plugins&sub=downloads"
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                          >
-                            <Settings className="h-3.5 w-3.5 text-[var(--gold)]" />
-                            <span>管理下载插件</span>
-                          </Link>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[var(--text-dim)]">
+                        <span>
+                          扫码或检查连接 → 选择云端文件夹
+                          {linkShelfEnabled ? ' → 从链接收藏确认下载' : ''}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {linkShelfEnabled && !isLinksView && (
+                            <Link
+                              to="/downloads?tab=links"
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--ink)]"
+                            >
+                              <Link2 className="h-3.5 w-3.5 text-[var(--gold)]" />
+                              <span>返回链接收藏</span>
+                            </Link>
+                          )}
+                          {isAdmin && (
+                            <Link
+                              to="/admin?tab=plugins&sub=downloads"
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                            >
+                              <Settings className="h-3.5 w-3.5 text-[var(--gold)]" />
+                              <span>管理下载插件</span>
+                            </Link>
+                          )}
                         </div>
-                      )}
+                      </div>
                     </>
                   ) : (
                     <div className="flex flex-col gap-3 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                      <p className="text-xs text-[var(--text-dim)]">
-                        当前没有可用的云端接收服务。
-                        {!isAdmin && '请联系管理员在后台完成配置。'}
+                      <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+                        当前没有可用的云下载插件。可请管理员安装兼容插件，也可以先收藏链接，复制到常用软件里下载。
                       </p>
                       {isAdmin && (
                         <Link
@@ -967,7 +1116,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                           className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1.5 text-xs font-semibold text-[var(--bg-root)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                         >
                           <Settings className="h-3.5 w-3.5" />
-                          <span>前往下载插件配置</span>
+                          <span>查看可用插件</span>
                         </Link>
                       )}
                     </div>
@@ -976,7 +1125,20 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
               )}
             </section>
 
-            {/* Task list */}
+            {/* Stored links view OR Cloud download queue */}
+            {showOnboarding ? null : isLinksView ? (
+              <StoredLinks
+                providers={data.providers}
+                routes={data.routes}
+                restricted={data.restricted}
+                selection={data.selection}
+                dispatchEnabled={data.dispatch_enabled}
+                defaultPasteOpen={wantsAddLink}
+                onChanged={handleSilentRefresh}
+                onOpenSettings={handleOpenSettingsPanel}
+                onGoQueue={() => navigate('/downloads')}
+              />
+            ) : (
             <section
               aria-label="后台下载任务列表"
               className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-4"
@@ -1081,7 +1243,26 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                     const needsProviderSetup =
                       !isProviderUnavailable &&
                       (task.state === 'waiting_login' || task.state === 'waiting_destination');
-                    const reasonText = task.reason.trim();
+                    const isDownloaded = task.state === 'downloaded';
+                    const needsInboxMapping =
+                      !isBossMode && !isProviderUnavailable && isDownloaded && task.match_state === 'mapping';
+                    const isIndexedWaiting = !isBossMode && isDownloaded && task.match_state === 'indexed';
+                    const reasonText = isBossMode ? '' : task.reason.trim();
+                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
+                    const checkHintText =
+                      task.check_hint?.trim() ||
+                      (isDownloaded && allowedActions.includes('check')
+                        ? '核对只复查已有索引，不重下，不触发扫描'
+                        : '');
+                    const canOpenMatchedFile =
+                      !isBossMode &&
+                      task.state === 'completed' &&
+                      typeof task.matched_item_id === 'number' &&
+                      Number.isInteger(task.matched_item_id) &&
+                      task.matched_item_id > 0 &&
+                      typeof task.matched_source_id === 'number' &&
+                      Number.isInteger(task.matched_source_id) &&
+                      task.matched_source_id > 0;
 
                     return (
                       <article
@@ -1194,7 +1375,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                           <div className="space-y-1">
                             <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
                               <span>
-                                {task.state === 'downloaded' ? '云端进度（待入库）' : '进度'}
+                                {isDownloaded ? '云盘进度' : '进度'}
                               </span>
                               <span className="font-medium text-[var(--text-primary)]">
                                 {progressPct !== null ? `${progressPct}%` : '同步中'}
@@ -1221,9 +1402,9 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
 
                         {/* Compact metadata */}
                         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--text-dim)]">
-                          <span>工具：{providerLabel}</span>
+                          {!task.intent && <span>工具：{providerLabel}</span>}
 
-                          {task.destination_key && (
+                          {!task.intent && task.destination_key && (
                             <span>
                               目录：
                               {isBossMode
@@ -1234,7 +1415,11 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                             </span>
                           )}
 
-                          {uniqueSources.length > 0 && (
+                          {matchLibraryText && (
+                            <span>关联片库：{matchLibraryText}</span>
+                          )}
+
+                          {!task.intent && uniqueSources.length > 0 && (
                             <span>来源：{isBossMode ? '已隐藏' : uniqueSources.join('、')}</span>
                           )}
 
@@ -1246,8 +1431,16 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                           )}
                         </div>
 
+                        {/* Structured intent destination details */}
+                        {task.intent && !isBossMode && <TransferIntent value={task.intent} booked />}
+
                         {/* Actionable hint / reason only when needed */}
-                        {(reasonText || stateMeta.actionHint || isProviderUnavailable) && (
+                        {(reasonText ||
+                          stateMeta.actionHint ||
+                          isProviderUnavailable ||
+                          isIndexedWaiting ||
+                          needsInboxMapping ||
+                          checkHintText) && (
                           <div
                             className="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                             style={
@@ -1261,11 +1454,19 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                                       'color-mix(in srgb, var(--danger) 8%, transparent)',
                                     color: 'var(--text-primary)',
                                   }
-                                : {
-                                    borderColor: 'var(--stroke)',
-                                    backgroundColor: 'var(--card)',
-                                    color: 'var(--text-dim)',
-                                  }
+                                : isDownloaded
+                                  ? {
+                                      borderColor:
+                                        'color-mix(in srgb, var(--gold) 35%, transparent)',
+                                      backgroundColor:
+                                        'color-mix(in srgb, var(--gold) 8%, transparent)',
+                                      color: 'var(--text-primary)',
+                                    }
+                                  : {
+                                      borderColor: 'var(--stroke)',
+                                      backgroundColor: 'var(--card)',
+                                      color: 'var(--text-dim)',
+                                    }
                             }
                           >
                             <div className="space-y-0.5 min-w-0">
@@ -1278,12 +1479,35 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                               {!reasonText && stateMeta.actionHint && (
                                 <p>{stateMeta.actionHint}</p>
                               )}
+                              {isAdmin && isIndexedWaiting && !isBossMode && (
+                                <p className="text-[11px] text-[var(--text-dim)]">
+                                  <Link to="/admin?tab=sources" className="underline underline-offset-4">查看扫描进度</Link>
+                                </p>
+                              )}
+                              {checkHintText && (
+                                <p className="text-[11px] text-[var(--text-dim)]">
+                                  {checkHintText}
+                                </p>
+                              )}
                             </div>
 
-                            {needsProviderSetup && (
+                            {needsInboxMapping && !isBossMode ? (
                               <button
                                 type="button"
-                                onClick={handleOpenSettingsPanel}
+                                onClick={() => handleOpenProviderSettings(task.provider)}
+                                className="inline-flex min-h-[30px] shrink-0 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium text-[var(--gold)]"
+                                style={{
+                                  borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--gold) 12%, transparent)',
+                                }}
+                              >
+                                去服务设置关联片库
+                              </button>
+                            ) : needsProviderSetup ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenProviderSettings(task.provider)}
                                 className="inline-flex min-h-[30px] shrink-0 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium text-[var(--gold)]"
                                 style={{
                                   borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
@@ -1293,27 +1517,47 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                               >
                                 去服务设置处理
                               </button>
-                            )}
+                            ) : null}
                           </div>
                         )}
 
                         {/* Backend-allowed actions only */}
-                        {allowedActions.length > 0 && (
+                        {(allowedActions.length > 0 || canOpenMatchedFile) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
+                            {canOpenMatchedFile && (
+                              <Link
+                                to={`/item/${task.matched_item_id}?tab=files&via=downloads&arrival=${task.matched_source_id}`}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                style={{
+                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
+                                }}
+                              >
+                                <HardDrive className="h-3.5 w-3.5" />
+                                <span>查看文件 / 存到本地</span>
+                              </Link>
+                            )}
                             {allowedActions.map((action) => {
                               const meta = getActionMeta(action);
                               const isThisRunning =
                                 isTaskBusy && busyAction?.action === action;
                               const displayLabel =
-                                action === 'check' && task.state === 'needs_review'
-                                  ? '核对状态（不重发）'
+                                action === 'check'
+                                  ? isDownloaded
+                                    ? '核对入库'
+                                    : '核对状态'
                                   : meta.label;
+                              const actionTitle =
+                                action === 'check'
+                                  ? checkHintText || meta.title
+                                  : meta.title;
 
                               return (
                                 <button
                                   key={action}
                                   type="button"
-                                  title={meta.title}
+                                  title={actionTitle}
                                   disabled={anyActionBusy}
                                   onClick={() => handleTaskActionClick(task, action)}
                                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
@@ -1354,8 +1598,7 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                 </div>
               )}
 
-              {/* Pagination */}
-              <div className="flex flex-col gap-2.5 border-t border-[var(--stroke)] pt-3 sm:flex-row sm:items-center sm:justify-between">
+              {totalPages > 1 && <div className="flex flex-col gap-2.5 border-t border-[var(--stroke)] pt-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs text-[var(--text-dim)]">
                   {totalItems > 0
                     ? `第 ${rangeStart}–${rangeEnd} 条 / 共 ${totalItems} 条（${currentPage}/${totalPages} 页）`
@@ -1384,8 +1627,9 @@ function CloudDownloads({ onBack }: { onBack: () => void }) {
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
-              </div>
+              </div>}
             </section>
+            )}
           </>
         )}
       </div>

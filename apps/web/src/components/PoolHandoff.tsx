@@ -1,8 +1,16 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { selectDownload, transfersChanged, type DownloadChoices } from '@/api/downloads';
+import {
+  previewDownloads,
+  saveLink,
+  selectDownload,
+  transfersChanged,
+  type DownloadChoices,
+  type SelectionPreview,
+} from '@/api/downloads';
 import { type PoolItem, type ReceivingTool, batchDecidePoolItems } from '@/api/averaV1';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+import { TransferIntent } from './downloads/TransferIntent';
 import { useApp } from '@/state/appStore';
 
 type Candidate = NonNullable<PoolItem['links']>[number];
@@ -21,17 +29,26 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
   item: PoolItem; links: Candidate[]; tools: ReceivingTool[]; busy: boolean;
   onChange: (sending: boolean) => void; refresh: () => Promise<unknown>;
 }) {
-  const { pushToast, captureSession } = useApp();
+  const { pushToast, captureSession, bossMode } = useApp();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [more, setMore] = useState(false);
   const [external, setExternal] = useState('');
   const [spec, setSpec] = useState('');
   const [link, setLink] = useState('');
+  const [folderKey, setFolderKey] = useState('');
+  const [preview, setPreview] = useState<SelectionPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const [savingShelf, setSavingShelf] = useState(false);
+  const [manualCopy, setManualCopy] = useState<string | null>(null);
   const sending = useRef(false);
+  const previewSeq = useRef(0);
   const form = useRef<HTMLDivElement>(null);
   const reviewed = useRef('');
   const [changed, setChanged] = useState(false);
+
   useLayoutEffect(() => {
     // Keep confirmation clear of the sticky search and bottom navigation.
     if (!open || !form.current) return;
@@ -40,15 +57,45 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
     if (top < 76 || bottom > window.innerHeight - 94) {
       pane.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-  }, [open, more, external, link, choices, loading, changed]);
+  }, [open, more, external, link, choices, loading, changed, preview, manualCopy]);
+
+  useEffect(() => {
+    if (bossMode) {
+      previewSeq.current += 1;
+      setPreview(null);
+      setManualCopy(null);
+      setOpen(false);
+    }
+  }, [bossMode]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        previewSeq.current += 1;
+        setManualCopy(null);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   const destinations = tools.map(tool => ({ ...tool, spec: `${tool.plugin_id}:${tool.id}` }));
   const protocol = (uri: string) => /^ed2k:/i.test(uri) ? 'ed2k' : 'magnet';
   const preferred = (uri: string) => uri && !choices?.restricted ? choices?.routes[protocol(uri)] : undefined;
+  const resetPreview = () => {
+    previewSeq.current += 1;
+    setFolderKey('');
+    setPreview(null);
+    setPreviewLoading(false);
+    setPreviewError('');
+  };
   const choose = (uri: string) => {
     setChanged(false);
     setLink(uri);
     setMore(false);
     setExternal('');
+    setManualCopy(null);
+    resetPreview();
     setSpec(preferred(uri) ? 'preferred' : '');
   };
   const route = preferred(link);
@@ -73,24 +120,128 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       setSpec('');
       setMore(false);
       setExternal('');
+      resetPreview();
     } else if (!reviewed.current && !external && !spec && route) {
       setSpec('preferred');
     }
     reviewed.current = policy;
   }, [open, policy, loading, external, spec, route]);
-  const available = !changed && n >= 0 && Boolean(destination || (service && !loading && !failed));
-  const disabled = busy || !available;
+
+  const needsPreview = Boolean(choices?.intent_preview && !external && service);
+  const selectionRevision = rule ? choices?.selection?.revision : undefined;
+  const usePreferredRoute = spec === 'preferred';
+
+  useEffect(() => {
+    if (!open || !needsPreview || !service || n < 0 || changed || loading || failed || bossMode) {
+      previewSeq.current += 1;
+      setPreview(null);
+      setPreviewLoading(false);
+      setPreviewError('');
+      return;
+    }
+    const current = captureSession();
+    const seq = ++previewSeq.current;
+    setPreviewLoading(true);
+    setPreviewError('');
+    setPreview(null);
+    void (async () => {
+      try {
+        const res = await previewDownloads([{
+          item_id: item.id,
+          selected_uri: link,
+          provider: service,
+          use_route: usePreferredRoute,
+          selection_revision: selectionRevision,
+          ...(folderKey ? { folder_key: folderKey } : {}),
+        }]);
+        if (!current() || seq !== previewSeq.current || document.hidden) return;
+        const first = Array.isArray(res.items) ? res.items[0] : undefined;
+        if (!first) {
+          setPreviewError('未能生成去向预览，请稍后重试。');
+        } else {
+          setPreview(first);
+        }
+      } catch {
+        if (!current() || seq !== previewSeq.current) return;
+        setPreviewError('生成去向预览失败，请检查服务状态后重试。');
+      } finally {
+        if (current() && seq === previewSeq.current) setPreviewLoading(false);
+      }
+    })();
+  }, [
+    open, needsPreview, service, n, link, item.id, usePreferredRoute,
+    selectionRevision, folderKey, changed, loading, failed, bossMode,
+    previewNonce, captureSession,
+  ]);
+
+  const previewReady = !needsPreview || Boolean(preview && !previewLoading && !previewError && preview.can_confirm);
+  const available = !changed && n >= 0 && Boolean(destination || (service && !loading && !failed && previewReady));
+  const disabled = busy || savingShelf || !available;
   const queueOnly = !choices?.dispatch_enabled && !rule;
+  const linkShelfEnabled = Boolean(choices?.link_shelf);
+  const hasUsableDownload = Boolean(
+    destination ||
+    (choices && !failed && (choices.restricted ? rule?.available : choices.services.length > 0 || route)),
+  );
   if (!links.length || item.state === 'fulfilled' || item.state === 'deferred' ||
       item.delivery && item.delivery.state !== 'failed') return null;
+
+  const handleSaveToShelf = async () => {
+    if (sending.current || busy || savingShelf || n < 0 || !link || !linkShelfEnabled) return;
+    const current = captureSession();
+    sending.current = true;
+    setSavingShelf(true);
+    onChange(true);
+    try {
+      const res = await saveLink({ item_id: item.id, selected_uri: link, origin: 'discovery' });
+      if (!current()) return;
+      transfersChanged();
+      const action = {
+        label: '查看已存链接',
+        run: () => { if (current()) navigate('/downloads?tab=links'); },
+      };
+      pushToast(
+        res.created ? '链接已保存，尚未下载。' : '该链接已在下载中心保存。',
+        res.created ? 'accent' : 'info',
+        action,
+      );
+      setOpen(false);
+    } catch {
+      if (current()) pushToast('保存链接失败，请稍后重试。', 'danger');
+    } finally {
+      sending.current = false;
+      setSavingShelf(false);
+      onChange(false);
+    }
+  };
+
+  const handleCopyNow = async () => {
+    if (n < 0 || !link) return;
+    setManualCopy(null);
+    try {
+      await navigator.clipboard.writeText(link);
+      pushToast('已复制链接', 'accent');
+    } catch {
+      setManualCopy(link);
+      pushToast('浏览器阻止自动复制，请在下方手动复制', 'info');
+    }
+  };
+
   const send = async () => {
     if (sending.current || disabled) return;
     const current = captureSession();
     sending.current = true; onChange(true);
     try {
       if (service) {
-        const { task, created } = await selectDownload(item.id, link, service, spec === 'preferred',
-          rule ? choices?.selection?.revision : undefined);
+        const { task, created } = await selectDownload(
+          item.id,
+          link,
+          service,
+          usePreferredRoute,
+          selectionRevision,
+          needsPreview ? preview?.revision : undefined,
+          needsPreview ? (folderKey || preview?.folder_key || '') : undefined,
+        );
         if (!current()) return;
         transfersChanged();
         const setup = task.state === 'waiting_login' || task.state === 'waiting_destination';
@@ -117,6 +268,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       }
     } finally {
       setOpen(false);
+      resetPreview();
       try { if (current()) await refresh(); } finally { sending.current = false; onChange(false); }
     }
   };
@@ -133,7 +285,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       </div>}
       {(links.length > 1 || n < 0) && <label className="block">选择一条链接
         <select className="mt-1 block w-full min-w-0 rounded-xl bg-[var(--bg-raised)] p-2" aria-label="选择一条链接"
-          value={n} onChange={e => choose(links[Number(e.target.value)]?.uri ?? '')} disabled={busy}>
+          value={n} onChange={e => choose(links[Number(e.target.value)]?.uri ?? '')} disabled={busy || savingShelf}>
           <option value={-1}>请选择要交付的文件</option>
           {links.map((v, i) => <option key={i} value={i}>{i + 1}. {describeResource(v)} {v.size_text}</option>)}
         </select>
@@ -144,22 +296,82 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       ) : !choices ? <p role="status">正在查看可用服务…</p> : choices.restricted ? (
         n >= 0 && (rule ? <p className="text-[var(--text-primary)] break-words">
           {rule.name} · {rule.label}{rule.folder && ` → ${rule.folder}`}{!rule.available && ' · 暂不可用，请检查原服务。'}
-        </p> : <p>此链接暂未开放手动下载，可先加入想看或复制链接。</p>)
+        </p> : <p>此链接暂未开放手动下载，{linkShelfEnabled ? '可先保存链接或复制。' : '可先加入想看或复制链接。'}</p>)
       ) : (choices.services.length || route) ? (
         <select className="block w-full min-w-0 rounded-xl bg-[var(--bg-raised)] p-2" aria-label="下载服务"
-          value={spec} onChange={e => { setChanged(false); setSpec(e.target.value); setExternal(''); }} disabled={busy || n < 0}>
+          value={spec} onChange={e => { setChanged(false); setSpec(e.target.value); setExternal(''); resetPreview(); }} disabled={busy || savingShelf || n < 0}>
           <option value="">请选择下载服务</option>
           {route && <option value="preferred">我的偏好 · {assigned?.name || route + '（等服务恢复）'}</option>}
           {choices.services.filter(s => s.id !== route).map(s =>
             <option key={s.id} value={'service/' + s.id}>{s.name}</option>)}
         </select>
-      ) : <p>未接入下载服务，可先加入想看或复制链接。</p>}
+      ) : <p>{linkShelfEnabled ? '未接入下载服务，可先保存链接到下载中心或直接复制。' : '未接入下载服务，可先加入想看或复制链接。'}</p>}
+
+      {/* Intent preview & temporary destination override */}
+      {needsPreview && n >= 0 && !changed && (
+        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-2.5 space-y-1.5">
+          {previewLoading ? (
+            <p role="status" className="text-[var(--text-dim)]">正在核对去向与目录…</p>
+          ) : previewError ? (
+            <div role="alert" className="flex items-center justify-between gap-2 text-[var(--danger)]">
+              <span>{previewError}</span>
+              <button type="button" className="underline shrink-0" onClick={() => setPreviewNonce(v => v + 1)}>重试</button>
+            </div>
+          ) : preview ? (
+            <>
+              <TransferIntent value={preview} />
+              {preview.note && <p className="text-[11px] text-[var(--gold)] break-words">{preview.note}</p>}
+              {preview.destinations.some(d => d.key !== preview.folder_key) && (
+                <label className="block pt-0.5 text-[11px] text-[var(--text-dim)]">
+                  本次保存目录
+                  <select
+                    aria-label="本次保存目录"
+                    disabled={busy || savingShelf || previewLoading}
+                    value={folderKey || preview.folder_key}
+                    onChange={e => setFolderKey(e.target.value)}
+                    className="mt-1 block w-full min-w-0 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] p-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    {preview.destinations.map(d => (
+                      <option key={d.key} value={d.key}>
+                        {d.label || d.key}{d.name ? `（${d.name}）` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
+
       {!external && service && <p className="text-[var(--text-dim)] leading-relaxed">
         {item.state === 'wanted' ? '' : '同时加入想看。'}{queueOnly ? '当前只排队。' : '一分钟内可撤回。未连接或未选目录会原地等待。'}
       </p>}
+
+      {manualCopy !== null && (
+        <div className="space-y-1 rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-2">
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-dim)]">
+            <span>手动全选复制（关闭后清除）</span>
+            <button type="button" className="underline" onClick={() => setManualCopy(null)}>关闭</button>
+          </div>
+          <textarea
+            readOnly
+            rows={2}
+            value={manualCopy}
+            onFocus={e => e.currentTarget.select()}
+            className="w-full rounded-lg border border-[var(--stroke)] bg-[var(--soft)] p-1.5 font-mono text-[11px] text-[var(--text-primary)]"
+          />
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link className="py-1 text-[var(--ink)] underline" to="/downloads">下载中心</Link>
-        {(destinations.length > 0 || more) && <button type="button" disabled={busy} aria-expanded={more}
+        <div className="flex flex-wrap items-center gap-3">
+          <Link className="py-1 text-[var(--ink)] underline" to="/downloads">下载中心</Link>
+          {linkShelfEnabled && (
+            <Link className="py-1 text-[var(--gold)] underline" to="/downloads?tab=links">已存链接</Link>
+          )}
+        </div>
+        {(destinations.length > 0 || more) && <button type="button" disabled={busy || savingShelf} aria-expanded={more}
           className="py-1 text-[var(--text-dim)]" onClick={() => { setMore(!more); setExternal(''); }}>
           {more ? '收起更多方式' : '更多方式'}
         </button>}
@@ -168,7 +380,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       {more && destinations.length > 0 && <div className="space-y-1.5 border-t border-[var(--stroke)] pt-2">
         <label>改用外部接收工具
           <select className="mt-1 block w-full min-w-0 rounded-xl bg-[var(--bg-raised)] p-2"
-            value={destination?.spec ?? ''} disabled={busy || n < 0} onChange={e => { setChanged(false); setExternal(e.target.value); }}>
+            value={destination?.spec ?? ''} disabled={busy || savingShelf || n < 0} onChange={e => { setChanged(false); setExternal(e.target.value); }}>
             <option value="">不使用外部工具</option>
             {destinations.map(d => <option key={d.spec} value={d.spec}>{d.label}</option>)}
           </select>
@@ -176,11 +388,36 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
         {destination && <p>确认后将本条链接和作品编号直接发给所选工具，无法在下载中心撤回。</p>}
       </div>}
       <div className="flex gap-1.5 flex-wrap">
-        {(service || destination || (!choices?.restricted && !!choices?.services.length)) &&
-          <PrimaryCta size="sm" disabled={disabled} onClick={send}>
-            {sending.current ? '正在确认…' : destination ? '确认交给工具' : queueOnly ? '加入下载中心（仅排队）' : '加入下载中心'}
-          </PrimaryCta>}
-        <GlassCapsule size="sm" disabled={busy} onClick={() => setOpen(false)}>取消</GlassCapsule>
+        {linkShelfEnabled && !hasUsableDownload ? (
+          <>
+            <PrimaryCta size="sm" disabled={busy || savingShelf || n < 0} onClick={() => void handleSaveToShelf()}>
+              {savingShelf ? '正在保存…' : '保存链接到下载中心'}
+            </PrimaryCta>
+            {n >= 0 && (
+              <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => void handleCopyNow()}>
+                复制链接
+              </GlassCapsule>
+            )}
+          </>
+        ) : (
+          <>
+            {(service || destination || (!choices?.restricted && !!choices?.services.length)) &&
+              <PrimaryCta size="sm" disabled={disabled} onClick={() => void send()}>
+                {sending.current && !savingShelf ? '正在确认…' : destination ? '确认交给工具' : queueOnly ? '加入下载中心（仅排队）' : '加入下载中心'}
+              </PrimaryCta>}
+            {linkShelfEnabled && n >= 0 && (
+              <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => void handleSaveToShelf()}>
+                {savingShelf ? '保存中…' : '保存链接到下载中心'}
+              </GlassCapsule>
+            )}
+            {linkShelfEnabled && n >= 0 && (
+              <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => void handleCopyNow()}>
+                复制链接
+              </GlassCapsule>
+            )}
+          </>
+        )}
+        <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => { setOpen(false); setManualCopy(null); }}>取消</GlassCapsule>
       </div>
     </div>}
   </>;

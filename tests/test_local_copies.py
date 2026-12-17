@@ -380,3 +380,77 @@ def test_full_play_url_is_not_saved_as_a_plugin_setting(api):
     with ctx.db.user_db() as user:
         row = user.execute("SELECT enabled,config_json FROM plugin_registry WHERE plugin_id='owned_http_export'").fetchone()
     assert not row["enabled"] and json.loads(row["config_json"]) == good
+
+
+def test_completed_groups_cloud_arrival_and_independent_saved_copy(api, tmp_path, sample, monkeypatch):
+    from test_download_center import BASE as CENTER, LEFT, attach, connect, now, put
+    from test_source_clues import viewer
+
+    client, ctx = api
+    url = CENTER + "/completed"
+    assert client.get(url).json() == {"items": [], "total": 0}
+    receiver = attach(ctx)
+    connect(client)
+    job = put(ctx, ck="ARC-284")
+    assert now(ctx, job)["state"] == "submitted"
+    assert client.get(url).json()["total"] == 0
+    receiver.query = {"state": "downloaded"}
+    assert now(ctx, job)["state"] == "downloaded"
+    pending = client.get(url)
+    assert pending.json()["items"][0]["cloud"][0]["match_state"] == "mapping"
+    assert "no-store" in pending.headers["cache-control"]
+    file, _, iid, sid = prepare(api, tmp_path, sample, name="ARC-284-C")
+    mapping = CENTER + "/providers/" + LEFT + "/inboxes"
+    options = client.get(mapping).json()
+    payload = dict(revision=options["revision"], key="default", library_id=options["libraries"][0]["id"])
+    assert client.post(mapping, json=payload).is_success
+    assert now(ctx, job)["state"] == "completed"
+    result = client.get(url).json()["items"][0]
+    assert result["cloud"][0]["matched_source_id"] == sid
+    assert not result["local"]
+    accept(client, select(client, iid, sid))
+    copied = finish(ctx, iid)
+    assert copied["state"] == "ready" and file.read_bytes() == sample
+    result = client.get(url)
+    assert result.json()["total"] == 1
+    group = result.json()["items"][0]
+    assert group["cloud"][0]["matched_item_id"] == group["local"][0]["item_id"] == iid
+    assert group["local"][0]["local_source_id"] != sid
+    assert "magnet:" not in result.text and str(tmp_path.name) not in result.text
+    assert client.get(url + "?offset=1").json() == {"items": [], "total": 1}
+    other = client.get(url, headers=viewer(client))
+    assert other.status_code == 403 or other.json() == {"items": [], "total": 0}
+    monkeypatch.setattr(ctx.smart_groups, "get_hidden_item_ids", lambda **kw: {iid})
+    assert client.get(url).json() == {"items": [], "total": 0}
+    assert len([k for k, _ in receiver.calls if k == "submit"]) == 1
+
+
+def test_space_only_for_approved_target_accounts_for_current_queue(api, tmp_path, sample, monkeypatch):
+    from types import SimpleNamespace
+    from test_source_clues import viewer
+
+    c, ctx = api
+    _, root, iid, sid = prepare(api, tmp_path, sample)
+    request = select(c, iid, sid)
+    monkeypatch.setattr(ctx.local_copies, "_wake", lambda: None)
+    seen = []
+
+    def capacity(path):
+        assert path == root.resolve()
+        seen.append(path)
+        return SimpleNamespace(free=files.HEADROOM + len(sample) + 42)
+
+    monkeypatch.setattr(files.shutil, "disk_usage", capacity)
+    uri = BASE + "/space"
+    body = {"target_library_key": "to"}
+    assert c.post(uri, json=body, headers=viewer(c)).status_code == 403
+    for unknown in ("from", "../mounted", "absent"):
+        assert c.post(uri, json={"target_library_key": unknown}).status_code == 409
+    assert c.post(uri, json=dict(body, root_path="anything")).status_code == 422
+    assert not seen
+    assert c.post(uri, json=body).json() == {"available_bytes": len(sample) + 42}
+    first = accept(c, request)
+    assert c.post(uri, json=body).json() == {"available_bytes": 42}
+    assert c.post(BASE + "/" + first["job_id"] + "/cancel?generation=1", json={"confirm": True}).is_success
+    assert c.post(uri, json=body).json() == {"available_bytes": len(sample) + 42}
+    assert len(seen) == 3 and not any(root.iterdir())

@@ -216,7 +216,8 @@ class Planning:
             accepted = q.enqueue(c, dict(
                 user_id=uid, canonical_key=res.key, title=res.title, source=origin, source_ref=choice.source_ref,
                 uri=res.uri, provider=choice.provider, destination_key=choice.slot,
-            ), origin=origin, confirm_new=True, provider_plugin=choice.plugin_id, additional_copy=choice.original)
+            ), origin=origin, confirm_new=True, provider_plugin=choice.plugin_id, additional_copy=choice.original,
+               provider_revision=entries[choice.provider].get("revision", ""))
             tid = accepted["task_id"]
             if accepted["created"]:
                 if choice.proof:
@@ -252,7 +253,7 @@ class Planning:
         if route["needs_review"]:
             raise ValueError("请先核对接收目录。")
         result = q.enqueue(c, data, origin=origin, provider_plugin=entry.get("plugin_id", ""),
-                           upgrade=(mark, grant, original))
+                           provider_revision=entry.get("revision", ""), upgrade=(mark, grant, original))
         if result["created"]:
             tid = result["task_id"]
             record(c, uid, tid, dict(source="插件清单", decision=DECISIONS[mode], purpose="洗版",

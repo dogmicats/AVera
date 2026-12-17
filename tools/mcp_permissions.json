@@ -587,6 +587,7 @@
     "methods": [
       "GET /api/v1/downloads/activity",
       "GET /api/v1/downloads/choices",
+      "GET /api/v1/downloads/completed",
       "GET /api/v1/downloads/providers/{provider}/inboxes",
       "GET /api/v1/downloads/providers/{provider}/places",
       "POST /api/v1/downloads/links/save",
@@ -860,6 +861,7 @@
       "POST /api/v1/local-copies",
       "POST /api/v1/local-copies/batch",
       "POST /api/v1/local-copies/control",
+      "POST /api/v1/local-copies/space",
       "POST /api/v1/local-copies/{job_id}/cancel",
       "POST /api/v1/local-copies/{job_id}/discard",
       "POST /api/v1/local-copies/{job_id}/pause",

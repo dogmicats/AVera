@@ -134,10 +134,7 @@ def submit_batch(service, owner, selections):
             jobs.append(result)
         # Reserve headroom for already scheduled work on this same target.
         if jobs:
-            reserved = conn.execute(
-                "SELECT coalesce(sum(max(0,bytes_total-bytes_done)),0) FROM local_copy_jobs "
-                "WHERE target_key=? AND state IN ('planned','queued','copying','checking','indexing')", (key,)
-            ).fetchone()[0]
+            reserved = service.reserved_bytes(conn, key)
             files.verify_space(dest, max(size, reserved))
     if jobs:
         service._wake()

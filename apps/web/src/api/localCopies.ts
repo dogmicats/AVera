@@ -21,6 +21,7 @@ export interface CopySource {
   part_group?: number;
   part_number?: number;
   part_count?: number;
+  method?: string;
 }
 export interface LocalCopyJob {
   job_id: string;
@@ -219,6 +220,17 @@ export const fetchBatchCopyPreview = (params: BatchCopyPreviewParams, signal?: A
     signal ? { signal } : undefined,
   );
 };
+
+export interface LocalCopySpace {
+  available_bytes: number | null;
+}
+
+export const checkLocalCopySpace = (targetLibraryKey: string, signal?: AbortSignal) =>
+  transport.request<LocalCopySpace>('/api/v1/local-copies/space', {
+    method: 'POST',
+    body: JSON.stringify({ target_library_key: targetLibraryKey }),
+    ...(signal ? { signal } : {}),
+  });
 
 export const submitBatchLocalCopies = (items: BatchCopySubmitItem[]) =>
   transport.request<BatchCopySubmitResult>('/api/v1/local-copies/batch', {

@@ -22,6 +22,7 @@ import { formatBytes } from '@/adapters/player';
 import { transport, TransportError } from '@/adapters/transport';
 import {
   cancelLocalCopy,
+  checkLocalCopySpace,
   discardLocalCopy,
   fetchLocalCopies,
   listCopyCandidates,
@@ -271,6 +272,118 @@ export const LocalCopySourceLine: React.FC<{
   );
 };
 
+export const LocalCopyPrecheckInfo: React.FC<{
+  targetKey: string;
+  requiredBytes: number;
+  unknownSizeCount: number;
+  methods: string[];
+  disabled?: boolean;
+  canSwitchTarget?: boolean;
+  onSwitchTarget?: () => void;
+  onInsufficientChange: (insufficient: boolean) => void;
+}> = ({ targetKey, requiredBytes, unknownSizeCount, methods, disabled = false, canSwitchTarget = false, onSwitchTarget, onInsufficientChange }) => {
+  const { authUser, capabilities, transportCfg, captureSession, bossMode } = useApp();
+  const scope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
+  const [state, setState] = useState<'idle' | 'loading' | 'known' | 'unknown' | 'conflict'>('idle');
+  const [availableBytes, setAvailableBytes] = useState<number | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const seqRef = useRef(0);
+  const onInsufficientRef = useRef(onInsufficientChange);
+  onInsufficientRef.current = onInsufficientChange;
+
+  useEffect(() => {
+    if (!targetKey || bossMode || transport.isDemoMode()) {
+      seqRef.current += 1;
+      setState('idle'); setAvailableBytes(null); onInsufficientRef.current(false);
+      return;
+    }
+    const isSameSession = captureSession();
+    const seq = ++seqRef.current;
+    const ctrl = new AbortController();
+    setState('loading'); setAvailableBytes(null); onInsufficientRef.current(true);
+    // Coalesce a same-turn unmount or target change before touching the disk.
+    void Promise.resolve().then(() => {
+      if (!ctrl.signal.aborted && isSameSession()) return checkLocalCopySpace(targetKey, ctrl.signal);
+    })
+      .then((res) => {
+        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession()) return;
+        const avail = res?.available_bytes;
+        if (typeof avail === 'number' && Number.isFinite(avail) && avail >= 0) {
+          setAvailableBytes(avail); setState('known');
+        } else {
+          setAvailableBytes(null); setState('unknown');
+        }
+      })
+      .catch((err: unknown) => {
+        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession()) return;
+        setAvailableBytes(null);
+        setState(err instanceof TransportError && err.status === 409 ? 'conflict' : 'unknown');
+      });
+    return () => { seqRef.current += 1; ctrl.abort(); };
+  }, [targetKey, scope, bossMode, refreshTick, captureSession]);
+
+  const insufficient = !bossMode && state === 'known' && availableBytes !== null && requiredBytes > 0 && availableBytes < requiredBytes;
+  const pending = Boolean(targetKey && !transport.isDemoMode() &&
+    (state === 'idle' || state === 'loading' || state === 'conflict' || bossMode));
+  useEffect(() => { onInsufficientRef.current(insufficient || pending); }, [insufficient, pending]);
+
+  if (bossMode) return null;
+  const uniqueMethods = Array.from(new Set(methods.map((m) => sanitizeCopyMessage(m, '')).filter(Boolean)));
+  const hasDedicated = uniqueMethods.some((m) => m.includes('专用取回'));
+
+  return (
+    <div className="space-y-1.5 text-[11px] leading-relaxed">
+      {uniqueMethods.length > 0 ? (
+        <div className="text-[var(--text-dim)] break-words">传输方式：<span className="text-white/90">{uniqueMethods.join('、')}</span></div>
+      ) : null}
+      {hasDedicated ? (
+        <div className="text-[var(--gold)]">暂停或取消只停止本地接收，外部取回可能继续。原片保留。</div>
+      ) : null}
+      {targetKey && !transport.isDemoMode() ? (
+        <div
+          role={insufficient ? 'alert' : undefined}
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+            insufficient ? 'border-[var(--danger)] bg-black/35 text-[var(--danger)]' : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)]'
+          }`}
+        >
+          <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
+            {state === 'loading' ? (
+              <span className="inline-flex items-center gap-1.5"><Loader2 className="w-3 h-3 animate-spin" />正在核查目标可用空间…</span>
+            ) : insufficient && availableBytes !== null ? (
+              <>
+                <div className="font-semibold">
+                  可用空间不足：至少需要 {formatBytes(requiredBytes)}{unknownSizeCount > 0 ? `（另有 ${unknownSizeCount} 份大小未知）` : ''}，当前可用 {formatBytes(availableBytes)}
+                </div>
+                <div className="text-[var(--text-dim)]">已扣除预留与待写入任务。请{canSwitchTarget ? '更换其他保存目标或' : ''}清理空间后刷新。</div>
+              </>
+            ) : state === 'known' && availableBytes !== null ? (
+              <>
+                <div>
+                  目标可用空间：<span className="text-[var(--ink)] font-medium">{formatBytes(availableBytes)}</span>
+                  <span className="text-[var(--text-faint)]">（已扣除预留与待写入任务）</span>
+                </div>
+                {unknownSizeCount > 0 ? <div className="text-[var(--gold)]">存在大小未知的文件，无法提前保证空间足够，实际开始前会再次核实。</div> : null}
+              </>
+            ) : state === 'conflict' ? (
+              <span>目标目录已变化，请刷新空间或重新选择本地库。</span>
+            ) : (
+              <span>目标可用空间暂未获取，实际开始前会再次核实。</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {insufficient && canSwitchTarget && onSwitchTarget ? (
+              <GlassCapsule size="sm" disabled={disabled} onClick={onSwitchTarget}>更换目标</GlassCapsule>
+            ) : null}
+            <GlassCapsule size="sm" disabled={disabled || state === 'loading'} onClick={() => setRefreshTick((n) => n + 1)}>
+              <RefreshCw className={`w-3 h-3 ${state === 'loading' ? 'animate-spin' : ''}`} />刷新空间
+            </GlassCapsule>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
 export const LocalCopyConfirmPanel: React.FC<{
   source: CopySource;
   fallbackLabel?: string;
@@ -282,6 +395,7 @@ export const LocalCopyConfirmPanel: React.FC<{
   onCancel: () => void;
 }> = ({ source, fallbackLabel, fallbackSize = 0, targets, submitting, errorText, onConfirm, onCancel }) => {
   const [selectedTarget, setSelectedTarget] = useState<string>(() => targets[0]?.library_key ?? '');
+  const [spaceInsufficient, setSpaceInsufficient] = useState(false);
 
   useEffect(() => {
     if (targets.length === 0) {
@@ -294,7 +408,8 @@ export const LocalCopyConfirmPanel: React.FC<{
   }, [targets, selectedTarget]);
 
   const versionLabel = source.label || fallbackLabel || `版本 #${source.source_id}`;
-  const displaySize = source.size_bytes > 0 ? source.size_bytes : fallbackSize;
+  const displaySize = source.size_bytes > 0 ? source.size_bytes : source.kind === 'link' ? 0 : fallbackSize;
+  const methodList = useMemo(() => (source.method ? [source.method] : []), [source.method]);
 
   return (
     <div className="mt-2 p-3 rounded-xl bg-black/35 border border-[var(--stroke-hi)] space-y-2.5 text-xs">
@@ -349,6 +464,16 @@ export const LocalCopyConfirmPanel: React.FC<{
         )}
       </div>
 
+      <LocalCopyPrecheckInfo
+        targetKey={selectedTarget}
+        requiredBytes={displaySize > 0 ? displaySize : 0}
+        unknownSizeCount={displaySize > 0 ? 0 : 1}
+        methods={methodList}
+        disabled={submitting}
+        canSwitchTarget={targets.length > 1}
+        onInsufficientChange={setSpaceInsufficient}
+      />
+
       <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
         此版本将另存到 AVera 所在的电脑或 NAS。原文件和收藏状态都会保留。
       </p>
@@ -365,9 +490,9 @@ export const LocalCopyConfirmPanel: React.FC<{
         </GlassCapsule>
         <PrimaryCta
           size="sm"
-          disabled={submitting || !selectedTarget}
+          disabled={submitting || !selectedTarget || spaceInsufficient}
           onClick={() => {
-            if (!submitting && selectedTarget) onConfirm(selectedTarget);
+            if (!submitting && selectedTarget && !spaceInsufficient) onConfirm(selectedTarget);
           }}
         >
           {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <HardDrive className="w-3 h-3" />}

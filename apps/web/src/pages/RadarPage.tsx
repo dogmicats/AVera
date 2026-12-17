@@ -1,3 +1,4 @@
+import { SaveResource } from '@/components/downloads/SaveResource';
 import { downloadChoices } from '@/api/downloads';
 import { PoolHandoff, describeResource } from '@/components/PoolHandoff';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
@@ -2125,12 +2126,15 @@ export const RadarPage: React.FC = () => {
               </button>
             </div>
             {resources.slice(0, 3).map((link, index) => (
-              <button type="button" key={index} onClick={() => void copy(link.uri, '已复制资源链接')}
+              <div key={index} className="flex flex-wrap items-center gap-1.5">
+              <button type="button" onClick={() => void copy(link.uri, '已复制资源链接')}
                 className="flex w-full cursor-pointer items-center gap-2 rounded-lg bg-[var(--bg-root)]/50 px-2.5 py-2 text-left hover:bg-[var(--soft)]">
                 <span className="flex-1 truncate">{index + 1}. {describeResource(link)}</span>
                 <span className="text-[var(--text-dim)]">{link.size_text}</span>
                 <span className="inline-flex shrink-0 items-center gap-1 text-[var(--ink)]"><ClipboardCopy className="size-3" />复制</span>
               </button>
+              {swipe && <SaveResource resource={{ item_id: it.id, selected_uri: link.uri }} />}
+              </div>
             ))}
             {!swipe && !transport.isDemoMode() && (isAdmin || authUser?.can_download !== false) && <PoolHandoff
               key={JSON.stringify([authKey, transportCfg.serverBase, it.id])}
@@ -3258,9 +3262,9 @@ export const RadarPage: React.FC = () => {
                     优选磁力/ED2K 链接 · 复制全部（{links.length}）
                   </button> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「嗅探磁力」实时拉取）'}</span>}
                   {links.map((link, i) => (
-                    <div key={i} className="flex gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
+                    <div key={i} className="flex flex-wrap gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="truncate font-medium text-[var(--text-primary)]" title={link.uri}>{i + 1}. {link.label || link.uri}</div>
+                        <div className="truncate font-medium text-[var(--text-primary)]">{i + 1}. {describeResource(link)}</div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-dim)]">
                           {(link.badges || []).slice(0, 4).map((b) => (
                             <span key={b} className="rounded-md bg-white/[0.08] px-1.5 py-0.5 text-[var(--text-secondary)]">{b}</span>
@@ -3268,6 +3272,7 @@ export const RadarPage: React.FC = () => {
                           {link.size_text && <span className="tabular-nums font-medium text-[var(--accent)]">{link.size_text}</span>}
                         </div>
                       </div>
+                      <SaveResource resource={{ selected_uri: link.uri, canonical_key: preview.number, origin: 'sniff' }} />
                       <GlassCapsule size="sm" onClick={() => void copy(link.uri, '已复制资源链接')}>复制</GlassCapsule>
                     </div>
                   ))}

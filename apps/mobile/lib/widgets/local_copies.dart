@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/formatters.dart';
@@ -153,6 +154,25 @@ String _mapApiError(
   return fallback;
 }
 
+bool _isNetworkError(Object err) {
+  if (err is TimeoutException) return true;
+  if (err is ApiException) {
+    return err.statusCode == 408 || err.statusCode == 504;
+  }
+  final s = err.toString().toLowerCase();
+  return s.contains('socket') ||
+      s.contains('timeout') ||
+      s.contains('timed out') ||
+      s.contains('connection') ||
+      s.contains('network') ||
+      s.contains('offline') ||
+      s.contains('failed host') ||
+      s.contains('handshake') ||
+      s.contains('clientexception');
+}
+
+String _bytesTextZeroable(int bytes) => bytes <= 0 ? '0 B' : sizeText(bytes);
+
 bool _isUnsupportedStatus(Object err, {bool includeBadRequest = false}) {
   if (err is! ApiException) return false;
   final c = err.statusCode;
@@ -223,6 +243,7 @@ class LocalCopySource {
     this.targetKeys = const [],
     this.isLocal = false,
     this.usesNetwork = false,
+    this.method = '',
     this.partGroup,
     this.partNumber,
     this.partCount,
@@ -242,9 +263,14 @@ class LocalCopySource {
   final List<String> targetKeys;
   final bool isLocal;
   final bool usesNetwork;
+  final String method;
   final int? partGroup;
   final int? partNumber;
   final int? partCount;
+
+  String get methodDisplay => _methodLabel(method);
+
+  bool get isDedicatedFetch => methodDisplay == '专用取回';
 
   bool get isPart => partNumber != null && partNumber! > 0;
 
@@ -342,6 +368,7 @@ class LocalCopySource {
       targetKeys: targetKeys,
       isLocal: isLocal,
       usesNetwork: usesNet,
+      method: _str(j['method']),
       partGroup: _posInt(j['part_group']),
       partNumber: _posInt(j['part_number']),
       partCount: _posInt(j['part_count']),
@@ -355,18 +382,24 @@ String _methodLabel(String raw) {
   switch (m) {
     case 'mount':
     case 'mounted':
+    case 'mount_copy':
     case 'filesystem':
     case 'local_mount':
     case 'copy':
       return '普通挂载复制';
     case 'provider':
+    case 'provider_fetch':
     case 'dedicated':
+    case 'dedicated_fetch':
+    case 'remote_fetch':
     case 'connector':
     case 'plugin':
     case 'fetch':
       return '专用取回';
     case 'link':
     case 'direct':
+    case 'direct_link':
+    case 'original_link':
     case 'url':
     case 'stream':
     case 'full_link':
@@ -1575,6 +1608,444 @@ LocalCopyJob? _extractJobFromResponse(Map<String, dynamic> res) {
   return null;
 }
 
+enum _SpaceCheckStatus {
+  checking,
+  ready,
+  unknown,
+  unsupported,
+  failed,
+  networkLost,
+  authBlocked,
+  invalidated,
+}
+
+class _LocalCopyConfirmResult {
+  const _LocalCopyConfirmResult({
+    required this.confirmed,
+    required this.target,
+  });
+
+  final bool confirmed;
+  final LocalCopyTarget target;
+}
+
+class _LocalCopyConfirmDialog extends StatefulWidget {
+  const _LocalCopyConfirmDialog({
+    required this.expectedScope,
+    required this.title,
+    required this.initialTarget,
+    required this.requiredKnownBytes,
+    required this.unknownSizeCount,
+    required this.isBatch,
+    required this.summaryBuilder,
+    required this.notes,
+    this.switchableTargets = const [],
+    this.canReturnToSwitchTarget = false,
+  });
+
+  final String expectedScope;
+  final String title;
+  final LocalCopyTarget initialTarget;
+  final int requiredKnownBytes;
+  final int unknownSizeCount;
+  final bool isBatch;
+  final Widget Function(
+    BuildContext context,
+    LocalCopyTarget target,
+    String freeHint,
+  )
+  summaryBuilder;
+  final String notes;
+  final List<LocalCopyTarget> switchableTargets;
+  final bool canReturnToSwitchTarget;
+
+  @override
+  State<_LocalCopyConfirmDialog> createState() =>
+      _LocalCopyConfirmDialogState();
+}
+
+class _LocalCopyConfirmDialogState extends State<_LocalCopyConfirmDialog>
+    with WidgetsBindingObserver {
+  late LocalCopyTarget _activeTarget;
+  _SpaceCheckStatus _status = _SpaceCheckStatus.checking;
+  int? _availableBytes;
+  int _checkSeq = 0;
+  bool _appResumed = true;
+  bool _invalidated = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _activeTarget = widget.initialTarget;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkSpace();
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_isScopeAlive()) {
+      _invalidateAndClose();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _appResumed = false;
+      _invalidateAndClose();
+    } else if (state == AppLifecycleState.resumed) {
+      _appResumed = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _checkSeq++;
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  bool _isScopeAlive() {
+    if (!mounted || _invalidated) return false;
+    final app = AveraAppScope.of(context);
+    return app.isLoggedIn &&
+        app.isAdmin &&
+        _scopeKeyFor(app) == widget.expectedScope;
+  }
+
+  void _invalidateAndClose() {
+    if (_invalidated) return;
+    _invalidated = true;
+    _checkSeq++;
+    _availableBytes = null;
+    _status = _SpaceCheckStatus.invalidated;
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    void remove() {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    }
+
+    if (WidgetsBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => remove());
+    } else {
+      remove();
+    }
+  }
+
+  Future<void> _checkSpace() async {
+    if (!mounted || _invalidated || !_appResumed || !_isScopeAlive()) {
+      _invalidateAndClose();
+      return;
+    }
+    final targetKey = _activeTarget.libraryKey;
+    if (targetKey.isEmpty) {
+      setState(() {
+        _status = _SpaceCheckStatus.authBlocked;
+        _availableBytes = null;
+      });
+      return;
+    }
+    final seq = ++_checkSeq;
+    setState(() {
+      _status = _SpaceCheckStatus.checking;
+      _availableBytes = null;
+    });
+    try {
+      final app = AveraAppScope.of(context);
+      final res = await app.api.postJson(
+        '$_kLocalCopiesBase/space',
+        body: {'target_library_key': targetKey},
+        timeout: const Duration(seconds: 12),
+      );
+      if (!mounted ||
+          _invalidated ||
+          !_appResumed ||
+          seq != _checkSeq ||
+          targetKey != _activeTarget.libraryKey) {
+        return;
+      }
+      if (!_isScopeAlive()) {
+        _invalidateAndClose();
+        return;
+      }
+      final avail = _nonNegInt(res['available_bytes']);
+      setState(() {
+        _availableBytes = avail;
+        _status =
+            avail != null
+                ? _SpaceCheckStatus.ready
+                : _SpaceCheckStatus.unknown;
+      });
+    } catch (err) {
+      if (!mounted ||
+          _invalidated ||
+          !_appResumed ||
+          seq != _checkSeq ||
+          targetKey != _activeTarget.libraryKey) {
+        return;
+      }
+      if (!_isScopeAlive()) {
+        _invalidateAndClose();
+        return;
+      }
+      setState(() {
+        _availableBytes = null;
+        if (err is ApiException &&
+            (err.statusCode == 401 || err.statusCode == 403)) {
+          _status = _SpaceCheckStatus.authBlocked;
+        } else if (_isUnsupportedStatus(err)) {
+          _status = _SpaceCheckStatus.unsupported;
+        } else if (_isNetworkError(err)) {
+          _status = _SpaceCheckStatus.networkLost;
+        } else {
+          _status = _SpaceCheckStatus.failed;
+        }
+      });
+    }
+  }
+
+  void _switchTarget(LocalCopyTarget next) {
+    if (_invalidated ||
+        next.libraryKey.isEmpty ||
+        next.libraryKey == _activeTarget.libraryKey) {
+      return;
+    }
+    setState(() {
+      _activeTarget = next;
+      _availableBytes = null;
+      _status = _SpaceCheckStatus.checking;
+    });
+    unawaited(_checkSpace());
+  }
+
+  bool get _isInsufficient =>
+      _status == _SpaceCheckStatus.ready &&
+      _availableBytes != null &&
+      widget.requiredKnownBytes > 0 &&
+      _availableBytes! < widget.requiredKnownBytes;
+
+  bool get _canConfirm =>
+      !_invalidated &&
+      _appResumed &&
+      !_isInsufficient &&
+      (_status == _SpaceCheckStatus.ready ||
+          _status == _SpaceCheckStatus.unknown ||
+          _status == _SpaceCheckStatus.unsupported ||
+          _status == _SpaceCheckStatus.failed);
+
+  String get _freeHint {
+    switch (_status) {
+      case _SpaceCheckStatus.checking:
+        return '（正在核对空间…）';
+      case _SpaceCheckStatus.ready:
+        if (_availableBytes == null) return '';
+        return '（可用 ${_bytesTextZeroable(_availableBytes!)}，已扣除预留和队列）';
+      case _SpaceCheckStatus.unsupported:
+        final fb = _activeTarget.freeBytes;
+        return fb != null && fb > 0 ? '（可用 ${sizeText(fb)}）' : '';
+      case _SpaceCheckStatus.unknown:
+      case _SpaceCheckStatus.failed:
+      case _SpaceCheckStatus.networkLost:
+      case _SpaceCheckStatus.authBlocked:
+      case _SpaceCheckStatus.invalidated:
+        return '';
+    }
+  }
+
+  void _handleConfirm() {
+    if (!_canConfirm || !_isScopeAlive()) return;
+    Navigator.of(
+      context,
+    ).pop(_LocalCopyConfirmResult(confirmed: true, target: _activeTarget));
+  }
+
+  Widget? _buildSpaceBox(AveraPalette pal) {
+    switch (_status) {
+      case _SpaceCheckStatus.checking:
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: pal.cardHi,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: AveraTokens.stroke, width: 0.75),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: pal.accent,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '正在核对目标剩余空间（已扣除预留和队列）…',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.4,
+                    color: AveraTokens.textDim,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      case _SpaceCheckStatus.ready:
+        if (_isInsufficient) {
+          final needStr = sizeText(widget.requiredKnownBytes);
+          final availStr = _bytesTextZeroable(_availableBytes!);
+          final msg =
+              widget.isBatch
+                  ? '目标片库可用空间不足：仅已知大小部分就需要 $needStr，当前可用 $availStr（已扣除预留和队列）${widget.unknownSizeCount > 0 ? '，另有 ${widget.unknownSizeCount} 份未知大小' : ''}。先不提交，可释放空间后重新检查、精简勾选或更换目标片库。'
+                  : '目标片库可用空间不足：需要 $needStr，当前可用 $availStr（已扣除预留和队列）。先不提交，可释放空间后重新检查或更换目标片库。';
+          return _noticeBox(msg, pal: pal, isError: true);
+        }
+        if (widget.unknownSizeCount > 0) {
+          final msg =
+              widget.isBatch
+                  ? '所选包含 ${widget.unknownSizeCount} 份未知大小文件，提交后将按实际执行时检查剩余空间。'
+                  : '当前片源大小未知，提交后将按实际执行时检查剩余空间。';
+          return _noticeBox(msg, pal: pal);
+        }
+        return null;
+      case _SpaceCheckStatus.unknown:
+        return _noticeBox(
+          '暂未能获取目标剩余空间，提交后将按实际执行时检查。',
+          pal: pal,
+        );
+      case _SpaceCheckStatus.unsupported:
+        return _noticeBox(
+          '当前服务端暂不支持提交前核对空间，提交后将按实际执行时检查。',
+          pal: pal,
+        );
+      case _SpaceCheckStatus.failed:
+        return _noticeBox(
+          '空间核对失败，提交后将按实际执行时检查，也可点击重新检查。',
+          pal: pal,
+        );
+      case _SpaceCheckStatus.networkLost:
+        return _noticeBox(
+          '网络连接已失效或超时，暂不提交，请恢复网络后点击重新检查。',
+          pal: pal,
+          isError: true,
+        );
+      case _SpaceCheckStatus.authBlocked:
+        return _noticeBox(
+          '登录状态或管理员权限已失效，暂不提交，请关闭后重新登录。',
+          pal: pal,
+          isError: true,
+        );
+      case _SpaceCheckStatus.invalidated:
+        return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_invalidated || !_isScopeAlive()) return const SizedBox.shrink();
+    final pal = AveraThemeScope.paletteOf(context);
+    final spaceBox = _buildSpaceBox(pal);
+    final otherTargets =
+        widget.switchableTargets
+            .where((t) => t.libraryKey != _activeTarget.libraryKey)
+            .toList();
+    final showRecheck =
+        _status != _SpaceCheckStatus.checking &&
+        _status != _SpaceCheckStatus.authBlocked &&
+        _status != _SpaceCheckStatus.unsupported;
+    final showReturnSwitch =
+        _isInsufficient &&
+        otherTargets.isEmpty &&
+        widget.canReturnToSwitchTarget;
+
+    return AlertDialog(
+      backgroundColor: pal.bgRaised,
+      title: Text(
+        widget.title,
+        style: const TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.bold,
+          color: AveraTokens.textPrimary,
+        ),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            widget.summaryBuilder(context, _activeTarget, _freeHint),
+            if (spaceBox != null) ...[
+              const SizedBox(height: 8),
+              spaceBox,
+            ],
+            if (_isInsufficient && otherTargets.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              const Text(
+                '更换目标片库',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AveraTokens.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final t in otherTargets)
+                    GlassCapsule(
+                      label: t.name,
+                      fontSize: 11,
+                      padH: 9,
+                      padV: 5,
+                      onTap: () => _switchTarget(t),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            Text(
+              widget.notes,
+              style: const TextStyle(
+                fontSize: 11.5,
+                height: 1.5,
+                color: AveraTokens.textDim,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: Text(showReturnSwitch ? '换目标' : '取消'),
+        ),
+        if (showRecheck)
+          TextButton(
+            onPressed: _checkSpace,
+            child: const Text('重新检查'),
+          ),
+        TextButton(
+          onPressed: _canConfirm ? _handleConfirm : null,
+          child: const Text('确认提交'),
+        ),
+      ],
+    );
+  }
+}
+
 /// Opens the admin-only item-scoped Local Copy bottom sheet for a film.
 /// Returns `true` if any job was submitted or mutated during this sheet session.
 Future<bool> showLocalCopyItemSheet({
@@ -1872,6 +2343,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     LocalCopyItemData data,
     LocalCopySource source,
     LocalCopyTarget target,
+    List<LocalCopyTarget> allowedTargets,
   ) async {
     if (_submitting ||
         !data.canManage ||
@@ -1880,30 +2352,33 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     }
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKeyFor(app);
-    if (!_isAlive(reqScope)) return;
+    if (!_isAlive(reqScope) || !_appResumed) return;
 
+    final gen = _sessionGen;
     final sizeLabel =
         source.hasKnownSize ? sizeText(source.sizeBytes!) : '大小未知';
-    final freeHint =
-        target.freeBytes != null && target.freeBytes! > 0
-            ? '（可用 ${sizeText(target.freeBytes!)}）'
-            : '';
-    final ok = await showDialog<bool>(
+    final methodText = source.methodDisplay;
+    final notes = [
+      '• 副本将存到运行 AVera 的电脑或 NAS。手机离线需另选。',
+      '• 原片文件完整保留，不会被删除或修改。',
+      if (source.isDedicatedFetch)
+        '• 专用取回中途暂停或取消只影响 AVera 接收，外部服务可能仍在继续。',
+      '• ${source.usesNetwork ? '该版本来自网盘或远端存储，复制会消耗对应网盘流量与服务器网络。' : '复制会占用目标片库存储空间，若经由远端存储将消耗对应流量。'}',
+    ].join('\n');
+
+    final result = await showDialog<_LocalCopyConfirmResult>(
       context: context,
-      builder: (ctx) {
-        final pal = AveraThemeScope.paletteOf(ctx);
-        return AlertDialog(
-          backgroundColor: pal.bgRaised,
-          title: const Text(
-            '确认保存到电脑或 NAS？',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: AveraTokens.textPrimary,
-            ),
-          ),
-          content: SingleChildScrollView(
-            child: Column(
+      builder:
+          (_) => _LocalCopyConfirmDialog(
+            expectedScope: reqScope,
+            title: '确认保存到电脑或 NAS？',
+            initialTarget: target,
+            switchableTargets: allowedTargets,
+            requiredKnownBytes: source.hasKnownSize ? source.sizeBytes! : 0,
+            unknownSizeCount: source.hasKnownSize ? 0 : 1,
+            isBatch: false,
+            notes: notes,
+            summaryBuilder: (_, activeTarget, freeHint) => Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1927,20 +2402,9 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                 ],
                 const SizedBox(height: 6),
                 Text(
-                  '大小：$sizeLabel\n目标片库：${target.name}$freeHint',
+                  '${methodText.isNotEmpty ? '方式：$methodText\n' : ''}大小：$sizeLabel\n目标片库：${activeTarget.name}$freeHint',
                   style: const TextStyle(
                     fontSize: 12.5,
-                    height: 1.5,
-                    color: AveraTokens.textDim,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '• 将存到 AVera 所在电脑或 NAS 的片库，非下载到此设备离线缓存。\n'
-                  '• 原片文件完整保留，不会被删除或修改。\n'
-                  '• ${source.usesNetwork ? '该版本来自网盘或远端存储，复制会消耗对应网盘流量与服务器网络。' : '复制会占用目标片库存储空间，若经由远端存储将消耗对应流量。'}',
-                  style: const TextStyle(
-                    fontSize: 11.5,
                     height: 1.5,
                     color: AveraTokens.textDim,
                   ),
@@ -1948,23 +2412,19 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('确认提交'),
-            ),
-          ],
-        );
-      },
     );
-    if (ok != true || !_isAlive(reqScope)) return;
+    if (result == null ||
+        !result.confirmed ||
+        !_isAlive(reqScope) ||
+        !_appResumed ||
+        gen != _sessionGen) {
+      return;
+    }
+    final chosenTarget = result.target;
+    if (!source.canSaveTo(chosenTarget.libraryKey)) return;
 
-    final gen = _sessionGen;
     setState(() {
+      _selectedTargetKey = chosenTarget.libraryKey;
       _submitting = true;
       _notice = '';
       _noticeIsError = false;
@@ -1975,7 +2435,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         body: {
           'item_id': widget.itemId,
           'source_id': source.sourceId,
-          'target_library_key': target.libraryKey,
+          'target_library_key': chosenTarget.libraryKey,
           'choice': source.choice,
         },
         timeout: const Duration(seconds: 20),
@@ -2343,6 +2803,8 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                       : '大小未知';
                               final meta = <String>[
                                 if (src.libraryName.isNotEmpty) src.libraryName,
+                                if (src.methodDisplay.isNotEmpty)
+                                  src.methodDisplay,
                                 sizeStr,
                                 saveable ? '可保存' : '不可保存',
                               ].join(' · ');
@@ -2540,6 +3002,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                               data,
                                               selectedSource,
                                               selectedTarget!,
+                                              allowedTargets,
                                             )
                                             : null,
                                   ),
@@ -3371,8 +3834,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     }
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKeyFor(app);
-    if (!_isAlive(reqScope)) return;
+    if (!_isAlive(reqScope) || !_appResumed) return;
 
+    final gen = _sessionGen;
+    final submitTargetKey = _batchTargetKey;
     final entries = _selectedSources.values.toList();
     if (entries.length > _batchMaxChoices) {
       setState(() {
@@ -3383,23 +3848,21 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     }
     LocalCopyTarget? target;
     for (final t in _targets) {
-      if (t.libraryKey == _batchTargetKey) {
+      if (t.libraryKey == submitTargetKey) {
         target = t;
         break;
       }
     }
-    final targetName = target?.name ?? '本地片库';
-    final targetFree = target?.freeBytes;
-    final freeHint =
-        targetFree != null && targetFree > 0
-            ? '（可用 ${sizeText(targetFree)}）'
-            : '';
+    final resolvedTarget =
+        target ?? LocalCopyTarget(libraryKey: submitTargetKey, name: '本地片库');
 
     int knownBytes = 0;
     int knownCount = 0;
     int unknownCount = 0;
     final workIds = <int>{};
     final localWorkIds = <int>{};
+    final methods = <String>[];
+    bool hasDedicatedFetch = false;
     for (final e in entries) {
       workIds.add(e.itemId);
       if (e.hasLocal) localWorkIds.add(e.itemId);
@@ -3409,30 +3872,40 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       } else {
         unknownCount++;
       }
+      final m = e.source.methodDisplay;
+      if (m.isNotEmpty && !methods.contains(m)) methods.add(m);
+      if (e.source.isDedicatedFetch) hasDedicatedFetch = true;
     }
 
-    final ok = await showDialog<bool>(
+    final notes = [
+      '• 副本将存到运行 AVera 的电脑或 NAS。手机离线需另选。',
+      '• 所有原片文件完整保留，不会被删除或修改。',
+      if (hasDedicatedFetch)
+        '• 包含专用取回任务，中途暂停或取消只影响 AVera 接收，外部服务可能仍在继续。',
+      '• 来自网盘或远端存储的文件将消耗网盘流量与服务器网络。',
+      '• 提交仅代表加入服务端队列，不等于已保存完成。',
+    ].join('\n');
+
+    final result = await showDialog<_LocalCopyConfirmResult>(
       context: context,
-      builder: (ctx) {
-        final pal = AveraThemeScope.paletteOf(ctx);
-        return AlertDialog(
-          backgroundColor: pal.bgRaised,
-          title: const Text(
-            '确认批量提交到本地片库？',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: AveraTokens.textPrimary,
-            ),
-          ),
-          content: SingleChildScrollView(
-            child: Column(
+      builder:
+          (_) => _LocalCopyConfirmDialog(
+            expectedScope: reqScope,
+            title: '确认批量提交到本地片库？',
+            initialTarget: resolvedTarget,
+            canReturnToSwitchTarget: _targets.length > 1,
+            requiredKnownBytes: knownBytes,
+            unknownSizeCount: unknownCount,
+            isBatch: true,
+            notes: notes,
+            summaryBuilder: (_, activeTarget, freeHint) => Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '目标片库：$targetName$freeHint\n'
+                  '目标片库：${activeTarget.name}$freeHint\n'
                   '总文件数：${entries.length} 份（涉及 ${workIds.length} 部影片）\n'
+                  '${methods.isNotEmpty ? '方式：${methods.join(' / ')}\n' : ''}'
                   '已知大小：${knownCount > 0 ? '${sizeText(knownBytes)}（$knownCount 份）' : '0 份'}\n'
                   '未知大小：$unknownCount 份',
                   style: const TextStyle(
@@ -3451,35 +3924,19 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                     ),
                   ),
                 ],
-                const SizedBox(height: 8),
-                const Text(
-                  '• 将存到 AVera 所在电脑或 NAS 的片库，非下载到此设备离线缓存。\n'
-                  '• 所有原片文件完整保留，不会被删除或修改。\n'
-                  '• 来自网盘或远端存储的文件将消耗网盘流量与服务器网络。\n'
-                  '• 提交仅代表加入服务端队列，不等于已保存完成。',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    height: 1.5,
-                    color: AveraTokens.textDim,
-                  ),
-                ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('确认提交'),
-            ),
-          ],
-        );
-      },
     );
-    if (ok != true || !_isAlive(reqScope)) return;
+    if (result == null ||
+        !result.confirmed ||
+        !_isAlive(reqScope) ||
+        !_appResumed ||
+        gen != _sessionGen ||
+        _batchTargetKey != submitTargetKey ||
+        _selectedSources.isEmpty) {
+      return;
+    }
 
     final submitSeq = ++_batchSubmitSeq;
     setState(() {
@@ -3496,7 +3953,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                   (e) => {
                     'item_id': e.itemId,
                     'source_id': e.source.sourceId,
-                    'target_library_key': _batchTargetKey,
+                    'target_library_key': submitTargetKey,
                     'choice': e.source.choice,
                   },
                 )
@@ -4923,6 +5380,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                     src.hasKnownSize ? sizeText(src.sizeBytes!) : '大小未知';
                 final meta = <String>[
                   if (src.libraryName.isNotEmpty) src.libraryName,
+                  if (src.methodDisplay.isNotEmpty) src.methodDisplay,
                   sizeStr,
                 ].join(' · ');
                 return InkWell(

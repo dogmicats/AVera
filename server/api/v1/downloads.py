@@ -155,6 +155,12 @@ def build_downloads_router():
         from server.downloads.activity import snapshot
         return snapshot(ctx, me.user_id, details=details)
 
+    @router.get("/completed")
+    def completed_downloads(offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
+                            me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.completed import listing
+        return listing(ctx, me.user_id, offset=offset, limit=limit)
+
     @router.get("/choices")
     def download_choices(me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.choices(me.user_id)

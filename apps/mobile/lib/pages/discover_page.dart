@@ -13,6 +13,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/radar_shelf.dart';
 import '../widgets/download_center.dart';
 import '../widgets/stills_wall.dart';
+import '../widgets/stored_links.dart';
 import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
 import 'library_page.dart';
@@ -1266,20 +1267,49 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final resolved = resolveSelection();
     if (!retry && (uri == null || (resolved.provider == null && resolved.legacyTool == null))) return;
 
-    _poolSaving = true;
-    final saveSeq = ++_poolSaveSeq;
-    final canOpenCenter = app.role.trim().toLowerCase() != 'demo';
-    SnackBarAction? centerAction() =>
-        canOpenCenter ? SnackBarAction(label: '下载中心', onPressed: _openDownloadCenter) : null;
-
-    try {
-      if (!retry && resolved.provider != null) {
-        final result = await app.api.selectDownload(
+    String? planRevision;
+    String? folderKey;
+    if (!mounted || !sameOwner()) return;
+    if (!retry && resolved.provider != null && choices?.intentPreview == true) {
+      final previewRes = await showSingleDownloadPreviewSheet(
+        context,
+        initialDraft: SelectionDraft(
           itemId: id,
           selectedUri: uri!,
           provider: resolved.provider!,
           useRoute: resolved.useRoute,
           selectionRevision: resolved.selectionRevision,
+        ),
+        confirmLabel: (resolved.selectionRevision == null && choices?.dispatchEnabled != true)
+            ? '确认加入下载中心（仅排队）'
+            : '确认加入下载中心',
+        footerHint: (resolved.selectionRevision == null && choices?.dispatchEnabled != true)
+            ? '同时加入想看。自动派发未启用，确认后仅排队并留出一分钟撤回。'
+            : '同时加入想看。确认后留出一分钟撤回；若未连账号或未设目录将在原单等候，不会自动改投。',
+      );
+      if (previewRes == null || !sameOwner() || _poolSaving) return;
+      planRevision = previewRes.planRevision;
+      folderKey = previewRes.folderKey;
+    }
+
+    if (!mounted || !sameOwner()) return;
+    _poolSaving = true;
+    final saveSeq = ++_poolSaveSeq;
+    final activeApp = AveraAppScope.of(context);
+    final canOpenCenter = activeApp.role.trim().toLowerCase() != 'demo';
+    SnackBarAction? centerAction() =>
+        canOpenCenter ? SnackBarAction(label: '下载中心', onPressed: _openDownloadCenter) : null;
+
+    try {
+      if (!retry && resolved.provider != null) {
+        final result = await activeApp.api.selectDownload(
+          itemId: id,
+          selectedUri: uri!,
+          provider: resolved.provider!,
+          useRoute: resolved.useRoute,
+          selectionRevision: resolved.selectionRevision,
+          planRevision: planRevision,
+          folderKey: folderKey,
         );
         if (!sameOwner()) return;
         final safeTitle = result.taskTitle.isNotEmpty && !_rawSchemeRe.hasMatch(result.taskTitle)
@@ -1300,8 +1330,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
       }
 
       final response = retry
-          ? await app.api.postJson('/api/v1/pool/items/$id/retry-delivery', body: {})
-          : await app.api.postJson('/api/v1/pool/items/batch-decide', body: {
+          ? await activeApp.api.postJson('/api/v1/pool/items/$id/retry-delivery', body: {})
+          : await activeApp.api.postJson('/api/v1/pool/items/batch-decide', body: {
               'item_ids': [id],
               'decision': 'want',
               'trigger_action': resolved.legacyTool,
@@ -2634,6 +2664,153 @@ class _DiscoverPageState extends State<DiscoverPage> {
     });
   }
 
+  void _openStoredLinks() {
+    if (!mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn ||
+        !app.api.hasAuth ||
+        !app.canDownload ||
+        app.role.trim().toLowerCase() == 'demo' ||
+        _downloadChoices?.linkShelf != true) {
+      return;
+    }
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => StoredLinksPage(initialChoices: _downloadChoices)))
+        .then((_) {
+      if (mounted && _seg == 5) {
+        _downloadChoicesAttempted = false;
+        _loadPoolAndRadar();
+      }
+    });
+  }
+
+  Future<void> _savePoolLink(
+    int id,
+    String ck,
+    String title,
+    List<({String uri, String label, String sizeText})> entries,
+  ) async {
+    if (_poolSaving || entries.isEmpty) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn ||
+        !app.api.hasAuth ||
+        !app.canDownload ||
+        app.role.trim().toLowerCase() == 'demo' ||
+        _downloadChoices?.linkShelf != true) {
+      return;
+    }
+    final owner = _scopeKey(app);
+    bool sameOwner() {
+      if (!mounted) return false;
+      final cur = AveraAppScope.of(context);
+      return cur.isLoggedIn &&
+          cur.api.hasAuth &&
+          cur.canDownload &&
+          owner == _scopeKey(cur) &&
+          _downloadChoices?.linkShelf == true;
+    }
+
+    String? selectedUri;
+    if (entries.length == 1) {
+      selectedUri = entries.first.uri;
+    } else {
+      final pal = AveraThemeScope.paletteOf(context);
+      String? picked = entries.first.uri;
+      selectedUri = await showModalBottomSheet<String>(
+        context: context,
+        useSafeArea: true,
+        isScrollControlled: true,
+        backgroundColor: pal.bgRaised,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (sheet) => StatefulBuilder(
+          builder: (sheet, change) {
+            final sheetApp = AveraAppScope.of(sheet);
+            if (!mounted ||
+                !sheetApp.isLoggedIn ||
+                !sheetApp.api.hasAuth ||
+                !sheetApp.canDownload ||
+                owner != _scopeKey(sheetApp)) {
+              return Padding(
+                padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
+                child: TextButton(
+                  onPressed: () => Navigator.pop(sheet),
+                  child: const Text('账号已切换，返回订阅池'),
+                ),
+              );
+            }
+            return SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(20, 18, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    '保存链接到下载中心',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: AveraTokens.textPrimary),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '仅保存所选链接到「已存链接」，尚未下载，也不会改动当前条目的订阅池状态。',
+                    style: TextStyle(fontSize: 12.5, color: AveraTokens.textDim, height: 1.4),
+                  ),
+                  const SizedBox(height: 10),
+                  for (final (i, entry) in entries.indexed)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        picked == entry.uri ? Icons.check_circle : Icons.radio_button_unchecked,
+                        color: picked == entry.uri ? pal.ink : AveraTokens.textFaint,
+                      ),
+                      title: Text(
+                        '${i + 1}. ${_resourceName(entry.uri, label: entry.label, sizeText: entry.sizeText)}',
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13.5, color: AveraTokens.textPrimary),
+                      ),
+                      onTap: () => change(() => picked = entry.uri),
+                    ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: pal.accent, foregroundColor: pal.onAccent),
+                    onPressed: picked == null ? null : () => Navigator.pop(sheet, picked),
+                    child: const Text('保存这条链接'),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      );
+    }
+
+    if (selectedUri == null || selectedUri.isEmpty || !mounted || !sameOwner() || _poolSaving) return;
+    _poolSaving = true;
+    final saveSeq = ++_poolSaveSeq;
+    try {
+      final activeApp = AveraAppScope.of(context);
+      await activeApp.api.saveDownloadLink(
+        selectedUri: selectedUri,
+        itemId: id > 0 ? id : null,
+        canonicalKey: ck,
+        title: title,
+        origin: 'discovery',
+      );
+      if (!sameOwner()) return;
+      _poolNote(
+        '链接已保存，尚未下载',
+        action: SnackBarAction(label: '去查看', onPressed: _openStoredLinks),
+      );
+    } catch (_) {
+      if (sameOwner()) {
+        _poolNote('保存链接失败，请稍后重试');
+      }
+    } finally {
+      if (saveSeq == _poolSaveSeq) _poolSaving = false;
+    }
+  }
+
   Widget _buildRadarFollowsSection(AveraPalette pal) {
     final app = AveraAppScope.of(context);
     final canOpenShelf =
@@ -2790,6 +2967,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   Widget _buildPoolItemCard(AveraPalette pal, Map<String, dynamic> item) {
+    final app = AveraAppScope.of(context);
     final id = (item['id'] as num?)?.toInt() ?? 0;
     final ck = '${item['canonical_key'] ?? ''}';
     final title = '${item['title'] ?? ''}';
@@ -2801,6 +2979,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final delivery = item['delivery'] as Map?;
     final linkEntries = _candidateLinkEntries(item);
     final links = linkEntries.map((e) => e.uri).toList(growable: false);
+    final canSaveLink = app.isLoggedIn &&
+        app.api.hasAuth &&
+        app.canDownload &&
+        app.role.trim().toLowerCase() != 'demo' &&
+        _downloadChoices?.linkShelf == true &&
+        linkEntries.isNotEmpty;
     final canUseDownloadChoice = _hasDownloadChoiceForLinks(linkEntries);
     final canRetryChoices = _downloadChoices == null && _downloadChoicesFailed;
     final canHandoff = state != 'deferred' && state != 'fulfilled' &&
@@ -2906,14 +3090,26 @@ class _DiscoverPageState extends State<DiscoverPage> {
             ],
             if (delivery != null)
               Text('${delivery["message"] ?? ""}', style: const TextStyle(color: AveraTokens.textDim, fontSize: 12)),
-            if (!_batchMode && state != 'fulfilled') ...[
+            if (!_batchMode && (state != 'fulfilled' || canSaveLink)) ...[
               const SizedBox(height: 8),
               Wrap(spacing: 8, runSpacing: 8, children: [
-                GlassCapsule(label: _targetLabel(target, item['target_met'] == true), active: target != null,
-                  fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
-                if (delivery?['can_retry'] == true)
+                if (canSaveLink)
+                  GlassCapsule(
+                    label: '保存链接到下载中心',
+                    active: true,
+                    fontSize: 11,
+                    padH: 10,
+                    padV: 5,
+                    onTap: () => _savePoolLink(id, ck, title, linkEntries),
+                  ),
+                if (state != 'fulfilled')
+                  GlassCapsule(label: _targetLabel(target, item['target_met'] == true), active: target != null,
+                    fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
+                if (state != 'fulfilled' && delivery?['can_retry'] == true)
                   GlassCapsule(label: '重试交付', onTap: () => _deliver(id, linkEntries, retry: true)),
-                if (canHandoff && (delivery?['can_retry'] != true || canUseDownloadChoice || canRetryChoices))
+                if (state != 'fulfilled' &&
+                    canHandoff &&
+                    (delivery?['can_retry'] != true || canUseDownloadChoice || canRetryChoices))
                   GlassCapsule(
                     label: '下载',
                     onTap: () => _deliver(id, linkEntries),

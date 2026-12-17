@@ -9,6 +9,7 @@ import { SiteRepairLink } from '@/components/SiteRepairLink';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import type { MediaItem } from '@/types/amane';
+import { SaveResource, resourceLabel } from '@/components/downloads/SaveResource';
 import { copyToClipboard } from '@/utils/clipboard';
 
 export interface ShelfFileTarget {
@@ -202,7 +203,7 @@ export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchPro
   );
 }
 
-export function LinkFinder({ code, scope }: { code: string; scope: string }) {
+export function LinkFinder({ code, scope, catalogId }: { code: string; scope: string; catalogId?: number }) {
   const { pushToast } = useApp();
   const [failed, setFailed] = useState<SniffSource[]>([]);
   const links = useQuery({
@@ -237,11 +238,14 @@ export function LinkFinder({ code, scope }: { code: string; scope: string }) {
         : sniff.data?.skipped_unreleased ? <p>尚未到发行日，可先追更。</p>
         : sniff.isSuccess && !rows.length && !links.isFetching ? <p>暂时没有可用链接。</p> : null}
       {rows.map((r, idx) => (
-        <button key={r.uri} type="button" onClick={() => void copy(r.uri)}
-          className="cursor-pointer flex items-center gap-2 p-3 rounded-xl text-left bg-[var(--card-hi)] w-full hover:bg-[var(--soft)]">
-          <span className="break-all line-clamp-2 flex-1">{r.title || r.label || `资源 ${idx + 1}`} {r.size_text}</span>
+        <div key={idx} className="flex flex-wrap gap-2 items-center">
+        <button type="button" onClick={() => void copy(r.uri)}
+          className="cursor-pointer flex items-center gap-2 p-3 rounded-xl text-left bg-[var(--card-hi)] min-w-0 grow basis-48 hover:bg-[var(--soft)]">
+          <span className="break-all line-clamp-2 flex-1">{resourceLabel(r.title || r.label, `资源 ${idx + 1}`)} {r.size_text}</span>
           <Copy className="size-4 text-[var(--ink)]" />复制
         </button>
+        <SaveResource resource={{ selected_uri: r.uri, catalog_id: catalogId, canonical_key: code, origin: 'sniff' }} />
+        </div>
       ))}
     </div>
   );
@@ -256,7 +260,11 @@ export function SourceFinder({ item }: { item: MediaItem }) {
     && !code.startsWith('NONSTD-') && !/[/?#]/.test(code);
   return (
     <div className="space-y-3 text-xs text-[var(--text-dim)]" key={scope + item.id}>
-      {canSniff && item.is_online === false && <LinkFinder code={code} scope={scope} />}
+      {canSniff && (item.is_online === false || item.source_count === 0
+        ? <LinkFinder code={code} scope={scope} catalogId={item.id} />
+        : <details><summary className="cursor-pointer py-2">查找其他版本</summary>
+            <LinkFinder code={code} scope={scope} catalogId={item.id} />
+          </details>)}
       {authUser.role === 'admin' && <LibraryMatch item={item} scope={scope} />}
     </div>
   );

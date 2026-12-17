@@ -16,6 +16,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   const path = '/api/v1/downloads';
   for (final mode in [
+    'first',
+    'arrivals',
+    'pending',
     'read',
     'empty',
     'offline',
@@ -31,9 +34,35 @@ void main() {
       final reads = <String>[];
       var rev = 1;
       var paused = false;
-      var removed = false;
+      var removed = false, saved = false;
+      final modern = const ['first', 'arrivals', 'pending'].contains(mode);
+      http.Response reply(Map<String, dynamic> body) => http.Response(
+          jsonEncode(body), 200, headers: {'content-type': 'application/json; charset=utf-8'});
       final c = MockClient((req) async {
         final uri = req.url;
+        if (modern && uri.path == '$path/completed') {
+          return reply({'items': [
+            {'number': 'ARC-284', 'title': '蓝色列车', 'cloud': [
+              {'task_id': 'first', 'state': 'completed', 'matched_item_id': 1, 'matched_source_id': 2}
+            ], 'local': [
+              {'item_id': 1, 'local_source_id': 9, 'target_name': '书房'}
+            ]}
+          ], 'total': 1});
+        }
+        if (modern && uri.path == '$path/choices') {
+          return reply({'services': [], 'link_shelf': true});
+        }
+        if (modern && uri.path == '$path/links/list') {
+          return reply({'items': [
+            if (saved) {'number': 'ARC-284', 'title': '蓝色列车', 'source': '手动保存',
+              'protocol': 'magnet', 'id': 'first', 'marks': ['中字']}
+          ], 'total': saved ? 1 : 0});
+        }
+        if (modern && uri.path == '$path/links/save') {
+          expect(jsonDecode(req.body)['selected_uri'], 'magnet:?xt=urn:btih:${'d'*40}');
+          saved = true;
+          return reply({'created': true, 'id': 'first'});
+        }
         if (req.method == 'POST') {
           expect(uri.path, '$path/tasks/demo');
           final body = jsonDecode(req.body) as Map<String, dynamic>;
@@ -51,11 +80,13 @@ void main() {
         if (mode == 'offline') throw http.ClientException('connection');
         if (mode == 'blocked') return http.Response('{}', 403);
         if (mode == 'obsolete') return http.Response('{}', 404);
-        final hide = mode == 'empty' || removed || tab != 'active';
+        final hide = mode == 'empty' || mode == 'first' || mode == 'arrivals' || removed || tab != 'active';
         return http.Response(
           jsonEncode({
             'dispatch_enabled': false,
             'can_download': mode != 'readonly',
+            'link_shelf': modern,
+            'completed_view': modern,
             'total': hide ? 0 : 1,
             'counts': {'active': removed ? 0 : 1, 'review': 0},
             'items': [
@@ -63,7 +94,9 @@ void main() {
                 {
                   'task_id': 'demo',
                   'title': '南方车站',
-                  'state': mode == 'read' ? 'running' : 'waiting_destination',
+                  'state': mode == 'pending' ? 'downloaded' : mode == 'read' ? 'running' : 'waiting_destination',
+                  if (mode == 'pending') 'match_state': 'indexed',
+                  if (mode == 'pending') 'reason': '等待网盘片库识别文件',
                   'paused': paused,
                   'migration_hold': mode == 'frozen',
                   'revision': rev,
@@ -131,6 +164,30 @@ void main() {
       }
 
       await open();
+      if (modern) {
+        expect(find.text('保存到本地'), findsOneWidget);
+        if (mode == 'first') {
+          await tap(find.text('先收集链接'));
+          expect(find.text('粘贴保存链接'), findsOneWidget);
+          await tester.enterText(find.descendant(of: find.byType(AlertDialog),
+              matching: find.byType(TextField)).first, 'magnet:?xt=urn:btih:${'d'*40}');
+          await tap(find.text('保存链接'));
+          expect(saved, isTrue);
+          expect(find.text('蓝色列车'), findsOneWidget);
+          expect(find.textContaining('urn:btih:'), findsNothing);
+        } else if (mode == 'arrivals') {
+          await tap(find.text('已完成'));
+          expect(find.text('蓝色列车'), findsOneWidget);
+          expect(find.text('查看云端文件'), findsOneWidget);
+          expect(find.text('查看本地文件'), findsOneWidget);
+        } else {
+          expect(find.text('等片库识别文件'), findsOneWidget);
+          expect(find.text('已入库'), findsOneWidget); // category only
+        }
+        expect(actions, isEmpty);
+        expect(tester.takeException(), isNull);
+        return;
+      }
       expect(find.byTooltip('本地保存'), findsOneWidget);
       expect(find.text('下载中心'), findsOneWidget);
       expect(reads, ['active']);
@@ -141,7 +198,7 @@ void main() {
         expect(
           find.text(
             {
-              'empty': '暂无队列任务',
+              'empty': '暂无云端下载任务',
               'blocked': '暂无查看权限',
               'obsolete': '当前服务端暂不支持',
               'offline': '暂未连接到服务器',

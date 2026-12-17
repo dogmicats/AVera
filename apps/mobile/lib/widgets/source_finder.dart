@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
+import 'stored_links.dart';
 
 const Set<String> _retryableSources = <String>{'javdb', 'javbus', 'sukebei'};
 
@@ -21,6 +24,8 @@ class SourceFinderSheet extends StatefulWidget {
     required this.canSniff,
     required this.onChanged,
     required this.onRepair,
+    this.poolItemId,
+    this.canonicalKey = '',
   });
 
   final int itemId;
@@ -29,12 +34,15 @@ class SourceFinderSheet extends StatefulWidget {
   final bool canSniff;
   final VoidCallback onChanged;
   final VoidCallback onRepair;
+  final int? poolItemId;
+  final String canonicalKey;
 
   @override
   State<SourceFinderSheet> createState() => _SourceFinderSheetState();
 }
 
-class _SourceFinderSheetState extends State<SourceFinderSheet> {
+class _SourceFinderSheetState extends State<SourceFinderSheet>
+    with WidgetsBindingObserver {
   final TextEditingController _queryCtrl = TextEditingController();
 
   String _boundScope = '';
@@ -44,6 +52,12 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
   int _sniffSeq = 0;
   int _fileSeq = 0;
   int _pairSeq = 0;
+  int _choicesSeq = 0;
+  int _saveSeq = 0;
+  DownloadChoices? _downloadChoices;
+  final Set<String> _savingUris = <String>{};
+  final Set<String> _savedUris = <String>{};
+  bool _noticeCanViewSaved = false;
 
   // Sniff state
   List<_LinkRow> _links = const <_LinkRow>[];
@@ -83,15 +97,25 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
   }
 
   String _scopeOf(AveraAppState app) {
-    if (!app.isLoggedIn) return '';
+    if (!app.isLoggedIn || !app.api.hasAuth) return '';
     final key = app.api.sessionKey.trim();
     if (key.isEmpty) return '';
-    return '$key|${app.isAdmin ? 1 : 0}|${widget.itemId}|${widget.code.trim()}|${widget.canSniff}';
+    return '$key|${app.currentUser.id}|${app.role}|${app.isAdmin ? 1 : 0}|${app.canDownload ? 1 : 0}|${widget.itemId}|${widget.poolItemId ?? 0}|${widget.code.trim()}|${widget.canonicalKey.trim()}|${widget.canSniff}';
   }
+
+  bool _hasDownloadPerm(AveraAppState app) =>
+      app.isLoggedIn &&
+      app.api.hasAuth &&
+      app.canDownload &&
+      app.role.trim().toLowerCase() != 'demo';
+
+  bool _canSaveToCenter(AveraAppState app) =>
+      _hasDownloadPerm(app) && _downloadChoices?.linkShelf == true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _queryCtrl.text = widget.code.trim();
   }
 
@@ -102,10 +126,45 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _choicesSeq++;
+      _saveSeq++;
+      if (mounted) {
+        setState(() {
+          _downloadChoices = null;
+          _savingUris.clear();
+          _savedUris.clear();
+          _notice = null;
+          _noticeCanViewSaved = false;
+        });
+      } else {
+        _downloadChoices = null;
+        _savingUris.clear();
+        _savedUris.clear();
+      }
+    } else if (state == AppLifecycleState.resumed &&
+        mounted &&
+        !_closing &&
+        _downloadChoices == null &&
+        _effectiveCanSniff) {
+      final app = AveraAppScope.of(context);
+      final scope = _scopeOf(app);
+      if (scope.isNotEmpty && scope == _boundScope && _hasDownloadPerm(app)) {
+        unawaited(_loadDownloadChoices(app, scope));
+      }
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant SourceFinderSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.itemId != widget.itemId ||
+        oldWidget.poolItemId != widget.poolItemId ||
         oldWidget.code != widget.code ||
+        oldWidget.canonicalKey != widget.canonicalKey ||
         oldWidget.canSniff != widget.canSniff) {
       _syncScope();
     }
@@ -116,6 +175,9 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     _sniffSeq++;
     _fileSeq++;
     _pairSeq++;
+    _choicesSeq++;
+    _saveSeq++;
+    WidgetsBinding.instance.removeObserver(this);
     _queryCtrl.dispose();
     super.dispose();
   }
@@ -123,7 +185,8 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
   void _syncScope() {
     final app = AveraAppScope.of(context);
     final next = _scopeOf(app);
-    final account = '${app.api.sessionKey}|${app.isAdmin}';
+    final account =
+        '${app.api.sessionKey}|${app.currentUser.id}|${app.role}|${app.isAdmin}|${app.canDownload}';
     _account ??= account;
     if (next.isEmpty || _closing || account != _account) {
       final shouldPop = !_closing;
@@ -144,11 +207,14 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     if (next == _boundScope) return;
     _resetAll(next);
     _queryCtrl.text = widget.code.trim();
-    if (widget.itemId <= 0) return;
+    if (widget.itemId <= 0 && (widget.poolItemId ?? 0) <= 0) return;
     if (_effectiveCanSniff) {
       _loadCachedLinks(app, next);
+      if (_hasDownloadPerm(app)) {
+        unawaited(_loadDownloadChoices(app, next));
+      }
     }
-    if (app.isAdmin) {
+    if (app.isAdmin && widget.itemId > 0) {
       _loadAssignedSummary(app, next);
     }
   }
@@ -160,6 +226,12 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     _sniffSeq++;
     _fileSeq++;
     _pairSeq++;
+    _choicesSeq++;
+    _saveSeq++;
+    _downloadChoices = null;
+    _savingUris.clear();
+    _savedUris.clear();
+    _noticeCanViewSaved = false;
     _links = const <_LinkRow>[];
     _failedSources = const <String>[];
     _loadingLinks = false;
@@ -185,6 +257,115 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     _notice = null;
   }
 
+  Future<void> _loadDownloadChoices(AveraAppState app, String reqScope) async {
+    if (!_hasDownloadPerm(app)) return;
+    final seq = ++_choicesSeq;
+    try {
+      final res = await app.api.getDownloadChoices();
+      if (!mounted || seq != _choicesSeq || _scopeOf(AveraAppScope.of(context)) != reqScope) {
+        return;
+      }
+      setState(() => _downloadChoices = res);
+    } catch (_) {}
+  }
+
+  void _openStoredLinks() {
+    if (!mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!_canSaveToCenter(app) || _scopeOf(app) != _boundScope) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StoredLinksPage(initialChoices: _downloadChoices),
+      ),
+    );
+  }
+
+  Future<void> _saveLink(_LinkRow row, int index) async {
+    final uri = row.uri.trim();
+    final lower = uri.toLowerCase();
+    if (!(lower.startsWith('magnet:?') || lower.startsWith('ed2k://|file|')) ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(uri)) {
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    final reqScope = _boundScope;
+    if (reqScope.isEmpty ||
+        _scopeOf(app) != reqScope ||
+        !_canSaveToCenter(app) ||
+        _savingUris.contains(uri)) {
+      return;
+    }
+
+    final saveEpoch = _saveSeq;
+    setState(() {
+      _savingUris.add(uri);
+      _notice = null;
+      _noticeCanViewSaved = false;
+    });
+    try {
+      final poolId = widget.poolItemId;
+      final ({bool created, String id}) res;
+      if (poolId != null && poolId > 0) {
+        res = await app.api.saveDownloadLink(
+          selectedUri: uri,
+          itemId: poolId,
+          origin: 'discovery',
+        );
+      } else {
+        final rawCk =
+            widget.canonicalKey.trim().isNotEmpty
+                ? widget.canonicalKey.trim()
+                : widget.code.trim();
+        final reliableCode =
+            rawCk.isNotEmpty &&
+            !rawCk.startsWith('NONSTD-') &&
+            !_invalidCodeRe.hasMatch(rawCk);
+        final rawTitle = widget.title.trim();
+        final safeTitle =
+            (rawTitle.isNotEmpty && !_isUnsafeText(rawTitle))
+                ? rawTitle
+                : _safeResourceName(row.title, row.label, index);
+        if (reliableCode) {
+          res = await app.api.saveDownloadLink(
+            selectedUri: uri,
+            catalogId: widget.itemId > 0 ? widget.itemId : null,
+            canonicalKey: rawCk,
+            title: safeTitle,
+            origin: 'sniff',
+          );
+        } else {
+          res = await app.api.saveDownloadLink(
+            selectedUri: uri,
+            title: safeTitle,
+            origin: 'discovery',
+          );
+        }
+      }
+      if (!mounted ||
+          saveEpoch != _saveSeq ||
+          _scopeOf(AveraAppScope.of(context)) != reqScope) {
+        return;
+      }
+      setState(() {
+        _savingUris.remove(uri);
+        _savedUris.add(uri);
+        _notice = res.created ? '链接已保存，尚未下载' : '该链接已在下载中心已存链接中';
+        _noticeCanViewSaved = true;
+      });
+    } catch (_) {
+      if (!mounted ||
+          saveEpoch != _saveSeq ||
+          _scopeOf(AveraAppScope.of(context)) != reqScope) {
+        return;
+      }
+      setState(() {
+        _savingUris.remove(uri);
+        _notice = '保存链接失败，请稍后重试';
+        _noticeCanViewSaved = false;
+      });
+    }
+  }
+
   Future<void> _copyText(String value, String label) async {
     final text = value.trim();
     final reqScope = _boundScope;
@@ -196,10 +377,16 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     try {
       await Clipboard.setData(ClipboardData(text: text));
       if (!mounted || _boundScope != reqScope) return;
-      setState(() => _notice = '已复制$label');
+      setState(() {
+        _notice = '已复制$label';
+        _noticeCanViewSaved = false;
+      });
     } catch (_) {
       if (!mounted || _boundScope != reqScope) return;
-      setState(() => _notice = '复制失败，请重试');
+      setState(() {
+        _notice = '复制失败，请重试';
+        _noticeCanViewSaved = false;
+      });
     }
   }
 
@@ -591,14 +778,44 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
                     child: Row(
                       children: [
                         Expanded(
-                          child: Text(
-                            _notice!,
-                            style: TextStyle(fontSize: 12.5, color: pal.ink),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                _notice!,
+                                style: TextStyle(fontSize: 12.5, color: pal.ink),
+                              ),
+                              if (_noticeCanViewSaved && _canSaveToCenter(app))
+                                InkWell(
+                                  onTap: _openStoredLinks,
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 2,
+                                    ),
+                                    child: Text(
+                                      '去查看',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: pal.accent,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                         IconButton(
                           visualDensity: VisualDensity.compact,
-                          onPressed: () => setState(() => _notice = null),
+                          onPressed:
+                              () => setState(() {
+                                _notice = null;
+                                _noticeCanViewSaved = false;
+                              }),
                           icon: const Icon(
                             Icons.close_rounded,
                             size: 16,
@@ -612,7 +829,7 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                     child:
-                        widget.itemId <= 0
+                        widget.itemId <= 0 && (widget.poolItemId ?? 0) <= 0
                             ? const Padding(
                               padding: EdgeInsets.symmetric(vertical: 28),
                               child: Text(
@@ -629,8 +846,8 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
                                 _buildItemSummary(pal, code, title),
                                 const SizedBox(height: AveraTokens.gM),
                                 if (_effectiveCanSniff)
-                                  _buildSniffSection(pal, code),
-                                if (app.isAdmin) ...[
+                                  _buildSniffSection(pal, code, app),
+                                if (app.isAdmin && widget.itemId > 0) ...[
                                   const SizedBox(height: AveraTokens.gL),
                                   const Divider(
                                     height: 1,
@@ -710,7 +927,7 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
     );
   }
 
-  Widget _buildSniffSection(AveraPalette pal, String code) {
+  Widget _buildSniffSection(AveraPalette pal, String code, AveraAppState app) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -792,64 +1009,135 @@ class _SourceFinderSheetState extends State<SourceFinderSheet> {
           const SizedBox(height: 10),
           for (var i = 0; i < _links.length; i++) ...[
             if (i > 0) const SizedBox(height: 8),
-            _buildLinkTile(pal, _links[i], i),
+            _buildLinkTile(pal, _links[i], i, app),
           ],
         ],
       ],
     );
   }
 
-  Widget _buildLinkTile(AveraPalette pal, _LinkRow row, int index) {
+  Widget _buildLinkTile(
+    AveraPalette pal,
+    _LinkRow row,
+    int index,
+    AveraAppState app,
+  ) {
     final name = _safeResourceName(row.title, row.label, index);
     final size = _safeSizeText(row.sizeText);
-    return Material(
-      color: pal.cardHi,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AveraTokens.rDefault),
-        side: const BorderSide(color: AveraTokens.stroke),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => _copyText(row.uri, '链接'),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: AveraTokens.textPrimary,
-                      ),
-                    ),
-                    if (size.isNotEmpty) ...[
-                      const SizedBox(height: 3),
+    final canSave = _canSaveToCenter(app);
+    final saving = _savingUris.contains(row.uri);
+    final saved = _savedUris.contains(row.uri);
+    if (!canSave) {
+      return Material(
+        color: pal.cardHi,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AveraTokens.rDefault),
+          side: const BorderSide(color: AveraTokens.stroke),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _copyText(row.uri, '链接'),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       Text(
-                        size,
-                        maxLines: 1,
+                        name,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 11.5,
-                          color: AveraTokens.textDim,
+                          fontSize: 13,
+                          color: AveraTokens.textPrimary,
                         ),
                       ),
+                      if (size.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          size,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AveraTokens.textDim,
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Icon(Icons.copy_rounded, size: 15, color: pal.ink),
-              const SizedBox(width: 4),
-              Text('复制', style: TextStyle(fontSize: 12, color: pal.ink)),
-            ],
+                const SizedBox(width: 10),
+                Icon(Icons.copy_rounded, size: 15, color: pal.ink),
+                const SizedBox(width: 4),
+                Text('复制', style: TextStyle(fontSize: 12, color: pal.ink)),
+              ],
+            ),
           ),
         ),
+      );
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: pal.cardHi,
+        borderRadius: BorderRadius.circular(AveraTokens.rDefault),
+        border: Border.all(color: AveraTokens.stroke),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 13,
+              color: AveraTokens.textPrimary,
+            ),
+          ),
+          if (size.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              size,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AveraTokens.textDim,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _capsule(
+                pal: pal,
+                icon:
+                    saved
+                        ? Icons.bookmark_added_outlined
+                        : Icons.bookmark_add_outlined,
+                label:
+                    saving
+                        ? '保存中…'
+                        : (saved ? '已存到下载中心' : '保存链接到下载中心'),
+                active: true,
+                onTap: saving ? null : () => _saveLink(row, index),
+              ),
+              _capsule(
+                pal: pal,
+                icon: Icons.copy_rounded,
+                label: '复制',
+                onTap: () => _copyText(row.uri, '链接'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

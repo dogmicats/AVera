@@ -101,7 +101,7 @@ class DownloadCenter:
                         item["reason"] = q.REASONS[state]
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
-                        link_shelf=can, intent_preview=can,
+                        link_shelf=can, intent_preview=can, completed_view=can,
                         saved_count=self.links.count(c, uid) if can else 0,
                         restricted=self.dispatch.upgrades_only, selection=selection,
                         edition_dispatch=editions, edition_check_in=next_check,

@@ -99,6 +99,8 @@ class DownloadChoices {
     this.services = const [],
     this.dispatchEnabled = false,
     this.restricted = false,
+    this.linkShelf = false,
+    this.intentPreview = false,
     this.selection,
   });
 
@@ -106,14 +108,29 @@ class DownloadChoices {
   final List<DownloadServiceChoice> services;
   final bool dispatchEnabled;
   final bool restricted;
+  final bool linkShelf;
+  final bool intentPreview;
   final DownloadSelectionPolicy? selection;
 
   bool get hasServices => services.isNotEmpty;
+
+  String? routeForProtocol(String protocol) {
+    final p = protocol.trim().toLowerCase();
+    if (p == 'ed2k' || p == 'magnet') return routes[p];
+    return null;
+  }
 
   String? routeForUri(String uri) {
     final lower = uri.trim().toLowerCase();
     if (lower.startsWith('ed2k:')) return routes['ed2k'];
     if (lower.startsWith('magnet:')) return routes['magnet'];
+    return null;
+  }
+
+  DownloadSelectionRule? selectionRuleForProtocol(String protocol) {
+    if (!restricted) return null;
+    final p = protocol.trim().toLowerCase();
+    if (p == 'ed2k' || p == 'magnet') return selection?.routes[p];
     return null;
   }
 
@@ -162,7 +179,320 @@ class DownloadChoices {
       services: List<DownloadServiceChoice>.unmodifiable(parsedServices),
       dispatchEnabled: json['dispatch_enabled'] == true,
       restricted: restricted,
+      linkShelf: json['link_shelf'] == true,
+      intentPreview: json['intent_preview'] == true,
       selection: restricted ? DownloadSelectionPolicy.fromJson(json['selection']) : null,
+    );
+  }
+}
+
+class DownloadIntentInfo {
+  const DownloadIntentInfo({
+    this.source = '',
+    this.decision = '',
+    this.purpose = '',
+    this.marks = const [],
+    this.library = '',
+    this.folder = '',
+    this.destinationLabel = '',
+    this.rule = '',
+    this.service = '',
+  });
+
+  final String source;
+  final String decision;
+  final String purpose;
+  final List<String> marks;
+  final String library;
+  final String folder;
+  final String destinationLabel;
+  final String rule;
+  final String service;
+
+  bool get isEmpty =>
+      source.isEmpty &&
+      decision.isEmpty &&
+      purpose.isEmpty &&
+      marks.isEmpty &&
+      library.isEmpty &&
+      folder.isEmpty &&
+      destinationLabel.isEmpty &&
+      rule.isEmpty &&
+      service.isEmpty;
+
+  static DownloadIntentInfo? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final marks = <String>[];
+    if (raw['marks'] is List) {
+      for (final m in raw['marks'] as List) {
+        final s = '$m'.trim();
+        if (s.isNotEmpty && !marks.contains(s)) marks.add(s);
+      }
+    }
+    final info = DownloadIntentInfo(
+      source: '${raw['source'] ?? ''}'.trim(),
+      decision: '${raw['decision'] ?? ''}'.trim(),
+      purpose: '${raw['purpose'] ?? ''}'.trim(),
+      marks: List<String>.unmodifiable(marks),
+      library: '${raw['library'] ?? ''}'.trim(),
+      folder: '${raw['folder'] ?? ''}'.trim(),
+      destinationLabel: '${raw['destination_label'] ?? ''}'.trim(),
+      rule: '${raw['rule'] ?? ''}'.trim(),
+      service: '${raw['service'] ?? ''}'.trim(),
+    );
+    return info.isEmpty ? null : info;
+  }
+}
+
+class StoredLinkInfo {
+  const StoredLinkInfo({
+    required this.id,
+    required this.title,
+    required this.number,
+    required this.source,
+    required this.protocol,
+    required this.marks,
+    required this.createdAt,
+    required this.submitted,
+  });
+
+  final String id;
+  final String title;
+  final String number;
+  final String source;
+  final String protocol;
+  final List<String> marks;
+  final String createdAt;
+  final bool submitted;
+
+  String get displayTitle =>
+      title.isNotEmpty ? title : (number.isNotEmpty ? number : '未命名资源');
+
+  static StoredLinkInfo? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = '${raw['id'] ?? ''}'.trim();
+    if (id.isEmpty) return null;
+    final proto = '${raw['protocol'] ?? ''}'.trim().toLowerCase();
+    final marks = <String>[];
+    if (raw['marks'] is List) {
+      for (final m in raw['marks'] as List) {
+        final s = '$m'.trim();
+        if (s.isNotEmpty && !marks.contains(s)) marks.add(s);
+      }
+    }
+    return StoredLinkInfo(
+      id: id,
+      title: '${raw['title'] ?? ''}'.trim(),
+      number: '${raw['number'] ?? ''}'.trim(),
+      source: '${raw['source'] ?? ''}'.trim(),
+      protocol: proto == 'ed2k' ? 'ed2k' : 'magnet',
+      marks: List<String>.unmodifiable(marks),
+      createdAt: '${raw['created_at'] ?? ''}'.trim(),
+      submitted: raw['submitted'] == true,
+    );
+  }
+}
+
+class StoredLinksResult {
+  const StoredLinksResult({
+    required this.items,
+    required this.total,
+    required this.userId,
+  });
+
+  final List<StoredLinkInfo> items;
+  final int total;
+  final int userId;
+
+  factory StoredLinksResult.fromJson(Map<String, dynamic> json) {
+    final parsed = <StoredLinkInfo>[];
+    if (json['items'] is List) {
+      for (final e in json['items'] as List) {
+        final item = StoredLinkInfo.fromJson(e);
+        if (item != null) parsed.add(item);
+      }
+    }
+    final total = json['total'] is num ? (json['total'] as num).toInt() : parsed.length;
+    final userId = json['user_id'] is num ? (json['user_id'] as num).toInt() : 0;
+    return StoredLinksResult(
+      items: List<StoredLinkInfo>.unmodifiable(parsed),
+      total: total < 0 ? 0 : total,
+      userId: userId < 0 ? 0 : userId,
+    );
+  }
+}
+
+class SelectionDraft {
+  const SelectionDraft({
+    this.itemId,
+    this.selectedUri,
+    this.linkId,
+    required this.provider,
+    this.useRoute = false,
+    this.selectionRevision,
+    this.folderKey,
+  });
+
+  final int? itemId;
+  final String? selectedUri;
+  final String? linkId;
+  final String provider;
+  final bool useRoute;
+  final String? selectionRevision;
+  final String? folderKey;
+
+  SelectionDraft copyWith({String? folderKey}) => SelectionDraft(
+        itemId: itemId,
+        selectedUri: selectedUri,
+        linkId: linkId,
+        provider: provider,
+        useRoute: useRoute,
+        selectionRevision: selectionRevision,
+        folderKey: folderKey ?? this.folderKey,
+      );
+
+  Map<String, dynamic> toJson() {
+    final selRev = selectionRevision?.trim() ?? '';
+    final fk = folderKey?.trim() ?? '';
+    return <String, dynamic>{
+      if (itemId != null) 'item_id': itemId,
+      if (selectedUri != null && selectedUri!.isNotEmpty) 'selected_uri': selectedUri,
+      if (linkId != null && linkId!.isNotEmpty) 'link_id': linkId,
+      'provider': provider,
+      'use_route': useRoute,
+      if (selRev.isNotEmpty) 'selection_revision': selRev,
+      if (fk.isNotEmpty) 'folder_key': fk,
+    };
+  }
+}
+
+class PreviewDestinationChoice {
+  const PreviewDestinationChoice({
+    required this.key,
+    required this.name,
+    required this.label,
+  });
+
+  final String key;
+  final String name;
+  final String label;
+
+  String get displayText =>
+      label.isNotEmpty && name.isNotEmpty
+          ? '$label · $name'
+          : (label.isNotEmpty ? label : (name.isNotEmpty ? name : key));
+
+  static PreviewDestinationChoice? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final key = '${raw['key'] ?? ''}'.trim();
+    if (key.isEmpty) return null;
+    return PreviewDestinationChoice(
+      key: key,
+      name: '${raw['name'] ?? ''}'.trim(),
+      label: '${raw['label'] ?? ''}'.trim(),
+    );
+  }
+}
+
+class SelectionPreviewItem {
+  const SelectionPreviewItem({
+    required this.intent,
+    required this.revision,
+    required this.canConfirm,
+    required this.note,
+    required this.title,
+    required this.number,
+    required this.provider,
+    required this.folderKey,
+    required this.existing,
+    required this.destinations,
+  });
+
+  final DownloadIntentInfo intent;
+  final String revision;
+  final bool canConfirm;
+  final String note;
+  final String title;
+  final String number;
+  final String provider;
+  final String folderKey;
+  final bool existing;
+  final List<PreviewDestinationChoice> destinations;
+
+  static SelectionPreviewItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final dests = <PreviewDestinationChoice>[];
+    if (raw['destinations'] is List) {
+      for (final d in raw['destinations'] as List) {
+        final parsed = PreviewDestinationChoice.fromJson(d);
+        if (parsed != null) dests.add(parsed);
+      }
+    }
+    return SelectionPreviewItem(
+      intent: DownloadIntentInfo.fromJson(raw) ?? const DownloadIntentInfo(),
+      revision: '${raw['revision'] ?? ''}'.trim(),
+      canConfirm: raw['can_confirm'] == true,
+      note: '${raw['note'] ?? ''}'.trim(),
+      title: '${raw['title'] ?? ''}'.trim(),
+      number: '${raw['number'] ?? ''}'.trim(),
+      provider: '${raw['provider'] ?? ''}'.trim(),
+      folderKey: '${raw['folder_key'] ?? ''}'.trim(),
+      existing: raw['existing'] == true,
+      destinations: List<PreviewDestinationChoice>.unmodifiable(dests),
+    );
+  }
+}
+
+class SelectionPreviewGroup {
+  const SelectionPreviewGroup({
+    required this.service,
+    required this.folder,
+    required this.count,
+  });
+
+  final String service;
+  final String folder;
+  final int count;
+
+  static SelectionPreviewGroup? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final count = raw['count'] is num ? (raw['count'] as num).toInt() : 0;
+    if (count <= 0) return null;
+    return SelectionPreviewGroup(
+      service: '${raw['service'] ?? ''}'.trim(),
+      folder: '${raw['folder'] ?? ''}'.trim(),
+      count: count,
+    );
+  }
+}
+
+class SelectionPreviewResponse {
+  const SelectionPreviewResponse({
+    required this.items,
+    required this.groups,
+  });
+
+  final List<SelectionPreviewItem> items;
+  final List<SelectionPreviewGroup> groups;
+
+  factory SelectionPreviewResponse.fromJson(Map<String, dynamic> json) {
+    final items = <SelectionPreviewItem>[];
+    if (json['items'] is List) {
+      for (final e in json['items'] as List) {
+        final parsed = SelectionPreviewItem.fromJson(e);
+        if (parsed != null) items.add(parsed);
+      }
+    }
+    final groups = <SelectionPreviewGroup>[];
+    if (json['groups'] is List) {
+      for (final g in json['groups'] as List) {
+        final parsed = SelectionPreviewGroup.fromJson(g);
+        if (parsed != null) groups.add(parsed);
+      }
+    }
+    return SelectionPreviewResponse(
+      items: List<SelectionPreviewItem>.unmodifiable(items),
+      groups: List<SelectionPreviewGroup>.unmodifiable(groups),
     );
   }
 }
@@ -979,8 +1309,12 @@ class AveraApiClient {
     required String provider,
     required bool useRoute,
     String? selectionRevision,
+    String? planRevision,
+    String? folderKey,
   }) async {
     final rev = selectionRevision?.trim() ?? '';
+    final planRev = planRevision?.trim() ?? '';
+    final fk = folderKey?.trim() ?? '';
     final res = await postJson(
       '/api/v1/downloads/selections',
       body: {
@@ -989,6 +1323,97 @@ class AveraApiClient {
         'provider': provider,
         'use_route': useRoute,
         if (rev.isNotEmpty) 'selection_revision': rev,
+        if (planRev.isNotEmpty) ...{
+          'plan_revision': planRev,
+          'folder_key': fk,
+        },
+      },
+    );
+    return DownloadSelectionResult.fromJson(res);
+  }
+
+  Future<({bool created, String id})> saveDownloadLink({
+    required String selectedUri,
+    int? itemId,
+    int? catalogId,
+    String? canonicalKey,
+    String? title,
+    String origin = 'manual',
+  }) async {
+    final ck = canonicalKey?.trim() ?? '';
+    final cleanTitle = title?.trim() ?? '';
+    final res = await postJson(
+      '/api/v1/downloads/links/save',
+      body: {
+        'selected_uri': selectedUri,
+        if (itemId != null && itemId > 0) 'item_id': itemId,
+        if (catalogId != null && catalogId > 0) 'catalog_id': catalogId,
+        if ((itemId == null || itemId <= 0) && ck.isNotEmpty) 'canonical_key': ck,
+        if (cleanTitle.isNotEmpty) 'title': cleanTitle,
+        'origin': origin,
+      },
+    );
+    return (created: res['created'] == true, id: '${res['id'] ?? ''}'.trim());
+  }
+
+  Future<StoredLinksResult> listStoredLinks({
+    String q = '',
+    int offset = 0,
+    int limit = 30,
+  }) async {
+    final res = await postJson(
+      '/api/v1/downloads/links/list',
+      body: {
+        'q': q,
+        'offset': offset,
+        'limit': limit,
+      },
+    );
+    return StoredLinksResult.fromJson(res);
+  }
+
+  Future<List<String>> copyStoredLinks(List<String> ids) async {
+    final res = await postJson(
+      '/api/v1/downloads/links/copy',
+      body: {'ids': ids},
+    );
+    final out = <String>[];
+    if (res['uris'] is List) {
+      for (final u in res['uris'] as List) {
+        final s = '$u'.trim();
+        if (s.isNotEmpty) out.add(s);
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  Future<int> removeStoredLinks(List<String> ids) async {
+    final res = await postJson(
+      '/api/v1/downloads/links/remove',
+      body: {'ids': ids},
+    );
+    return res['removed'] is num ? (res['removed'] as num).toInt() : 0;
+  }
+
+  Future<SelectionPreviewResponse> previewDownloads(
+    List<SelectionDraft> picks,
+  ) async {
+    final res = await postJson(
+      '/api/v1/downloads/preview',
+      body: {'picks': picks.map((p) => p.toJson()).toList(growable: false)},
+    );
+    return SelectionPreviewResponse.fromJson(res);
+  }
+
+  Future<DownloadSelectionResult> confirmDownloadSelection(
+    SelectionDraft draft,
+    String planRevision,
+  ) async {
+    final res = await postJson(
+      '/api/v1/downloads/selections',
+      body: {
+        ...draft.toJson(),
+        'plan_revision': planRevision.trim(),
       },
     );
     return DownloadSelectionResult.fromJson(res);

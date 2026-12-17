@@ -391,6 +391,7 @@ export const DetailPage: React.FC = () => {
       chapterBookmarkBusyRef.current = false;
     };
   }, [metaId, tab, memoryScope]);
+  const fromTransfer = params.get('via') === 'downloads';
   const arrivalId = Number(params.get('arrival') || 0);
   const arrivalNode = useRef<HTMLDivElement | null>(null);
   const rawMomentMs = params.get('moment_ms');
@@ -2937,7 +2938,9 @@ export const DetailPage: React.FC = () => {
                 >
                   {arrivalId > 0 && arrivalId === copySourceId ? (
                     <span className="text-xs font-semibold text-[var(--ink)]">
-                      {sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
+                      {fromTransfer
+                        ? (sourceMeta.isPart ? `本次下载的分段（${sourceMeta.displayTitle}）` : '下载中心选中的版本')
+                        : sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
                     </span>
                   ) : null}
                   <div className="flex items-center justify-between gap-2">
@@ -2955,7 +2958,9 @@ export const DetailPage: React.FC = () => {
                         </span>
                       ) : null}
                       {(!showSourceBadge || label !== sourceMeta.displayTitle) ? (
-                        <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
+                        <span className="text-xs font-semibold text-white truncate" title={label}>
+                          {fromTransfer ? (copySrc?.filename || label.split(/[\\/]/).pop()) : label}
+                        </span>
                       ) : null}
                     </div>
                     <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
