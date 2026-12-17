@@ -2,6 +2,35 @@ part of 'short_drama_page.dart';
 
 typedef _Record = Map<String, dynamic>;
 
+final RegExp _kCoverKeyRe = RegExp(r'^[0-9a-f]{24}$');
+final RegExp _kCoverSourceRe = RegExp(r'^[a-z][a-z0-9_]{0,31}$');
+
+bool _hasCoverStatus(_Record b) =>
+    _toSafeInt(b['cover_missing']) > 0 ||
+    (b['cover_retryable'] is num && _toSafeInt(b['cover_retryable']) > 0) ||
+    _sanitizeNotice(b['cover_issue']).isNotEmpty ||
+    b['cover_pending'] == true;
+
+String _coverStateText(
+  String state,
+  String hint,
+  bool pending,
+  bool retryable,
+) {
+  if (pending) return '正在补封面';
+  if (hint.isNotEmpty && _kSafeZhRe.hasMatch(hint)) return hint;
+  switch (state) {
+    case 'network':
+      return '封面暂时连不上，先显示剧名';
+    case 'unavailable':
+      return '来源封面暂时无法显示，稍后再试';
+    case 'missing':
+      return '来源暂未提供封面';
+    default:
+      return retryable ? '暂缺封面' : '';
+  }
+}
+
 List<_Record> _rows(dynamic values) =>
     values is List ? values.whereType<_Record>().toList() : [];
 
@@ -75,6 +104,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
       _boards = const [];
       _expanded = '';
       _explained = '';
+      _coverDetailsOpen = false;
+      _retryingCoverSource = '';
+      _retryingCoverKey = '';
       _error = '';
       _feedback = '';
       _busy = false;
@@ -131,11 +163,15 @@ class _DramaCatalogState extends State<_DramaCatalog> {
         _data = data;
         _items = _rows(data['items']);
         _boards = _rows(data['boards']);
+        if (!_boards.any(_hasCoverStatus)) _coverDetailsOpen = false;
         if (route.isNotEmpty) _feedback = _sanitizeNotice(data['message']);
         _busy = false;
       });
       final waiting = _active && _toSafeInt(data['pending']) > 0;
-      final covers = data['covers_pending'] == true;
+      final covers =
+          data['covers_pending'] == true ||
+          _boards.any((b) => b['cover_pending'] == true) ||
+          _items.any((it) => it['cover_state'] == 'pending');
       if ((_checking || covers || waiting) && _tab != 3) {
         _poll = Timer(
           Duration(
@@ -159,6 +195,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           _boards = const [];
           _data = null;
           _expanded = '';
+          _coverDetailsOpen = false;
+          _retryingCoverSource = '';
+          _retryingCoverKey = '';
         }
         _error = _toSafeError(e, '暂时读不到短剧目录，稍后可重试或查看「我的来源」。');
         _busy = false;
@@ -174,6 +213,9 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     setState(() {
       _tab = i;
       _expanded = '';
+      _coverDetailsOpen = false;
+      _retryingCoverSource = '';
+      _retryingCoverKey = '';
       _feedback = '';
       _settings = false;
       _filter.clear();
@@ -219,7 +261,242 @@ class _DramaCatalogState extends State<_DramaCatalog> {
   );
 
   String _explained = '';
+  bool _coverDetailsOpen = false;
+  String _retryingCoverSource = '';
+  String _retryingCoverKey = '';
   bool get _supportsRepair => _data?['supports_repair'] == true;
+
+  _Record? _boardBySource(String source) {
+    if (source.isEmpty) return null;
+    for (final b in _boards) {
+      if (b['source'] == source) return b;
+    }
+    return null;
+  }
+
+  Future<void> _retryBoardCovers(String source, int shownAt) async {
+    if (shownAt != _seq) return;
+    if (!_manage || !_active || _busy || !_kCoverSourceRe.hasMatch(source)) return;
+    if (_retryingCoverSource.isNotEmpty || _retryingCoverKey.isNotEmpty) return;
+    final board = _boardBySource(source);
+    if (board == null ||
+        board['checking'] == true ||
+        board['cover_pending'] == true ||
+        board['retry'] == 'board' ||
+        board['retry'] == 'more') {
+      return;
+    }
+    final retryable =
+        board['cover_retryable'] is num ? _toSafeInt(board['cover_retryable']) : 0;
+    if (retryable <= 0) return;
+    final scope = _loadedScopeKey;
+    _retryingCoverSource = source;
+    try {
+      await _load('/retry', {'source': source, 'covers_only': true});
+    } finally {
+      if (mounted && _loadedScopeKey == scope && _retryingCoverSource == source) {
+        setState(() => _retryingCoverSource = '');
+      }
+    }
+  }
+
+  Future<void> _retryItemCover(_Record it, String posterUrl, int shownAt) async {
+    if (shownAt != _seq) return;
+    if (!_manage || !_active || _busy) return;
+    if (_retryingCoverSource.isNotEmpty || _retryingCoverKey.isNotEmpty) return;
+    final rawSource = it['source'] is String ? (it['source'] as String).trim() : '';
+    final rawKey = it['key'] is String ? (it['key'] as String).trim() : '';
+    if (!_kCoverSourceRe.hasMatch(rawSource) || !_kCoverKeyRe.hasMatch(rawKey)) return;
+    if (it['disabled'] == true ||
+        it['checking'] == true ||
+        it['cover_retryable'] != true ||
+        it['cover_state'] == 'ready' ||
+        it['cover_state'] == 'pending' ||
+        posterUrl.isNotEmpty) {
+      return;
+    }
+    final board = _boardBySource(rawSource);
+    if (board == null || board['checking'] == true || board['cover_pending'] == true) return;
+    final scope = _loadedScopeKey;
+    _retryingCoverKey = rawKey;
+    try {
+      await _load('/retry', {
+        'source': rawSource,
+        'covers_only': true,
+        'cover_key': rawKey,
+      });
+    } finally {
+      if (mounted && _loadedScopeKey == scope && _retryingCoverKey == rawKey) {
+        setState(() => _retryingCoverKey = '');
+      }
+    }
+  }
+
+  Widget _coverSummary(List<_Record> boards, AveraPalette pal) {
+    // A prompt reply can finish before the old control is repainted.
+    final shownAt = _seq;
+    final entries =
+        boards
+            .where(_hasCoverStatus)
+            .map((b) {
+              final rawSource =
+                  b['source'] is String ? (b['source'] as String).trim() : '';
+              final name = _sanitizeSingleLine(b['name']);
+              final missing = _toSafeInt(b['cover_missing']);
+              final retryable =
+                  b['cover_retryable'] is num
+                      ? _toSafeInt(b['cover_retryable'])
+                      : 0;
+              final issue = _sanitizeNotice(b['cover_issue']);
+              final retryingThis =
+                  rawSource.isNotEmpty &&
+                  _retryingCoverSource == rawSource &&
+                  _busy;
+              final pending = b['cover_pending'] == true || retryingThis;
+              final checking = b['checking'] == true;
+              final dirRetry = b['retry'] == 'board' || b['retry'] == 'more';
+              return (
+                source: rawSource,
+                name: name.isNotEmpty ? name : '其他来源',
+                missing: missing > 0 ? missing : 0,
+                retryable: retryable > 0 ? retryable : 0,
+                issue: _kSafeZhRe.hasMatch(issue) ? issue : '',
+                pending: pending,
+                retryingThis: retryingThis,
+                checking: checking,
+                dirRetry: dirRetry,
+              );
+            })
+            .toList();
+    if (entries.isEmpty) return const SizedBox.shrink();
+
+    final totalMissing = entries.fold<int>(0, (s, e) => s + e.missing);
+    final totalRetryable = entries.fold<int>(0, (s, e) => s + e.retryable);
+    final pendingCount = entries.where((e) => e.pending).length;
+    final canRepairAny =
+        _manage &&
+        _active &&
+        entries.any(
+          (e) =>
+              _kCoverSourceRe.hasMatch(e.source) &&
+              !e.dirRetry &&
+              !e.checking &&
+              !e.pending &&
+              e.retryable > 0,
+        );
+    final label = entries.length == 1 ? entries.first.name : '${entries.length} 个来源';
+    final summaryText = [
+      if (totalMissing > 0) '${label}暂缺 $totalMissing 张封面'
+      else if (totalRetryable > 0) '${label}有 $totalRetryable 张封面可补'
+      else if (pendingCount == 0) '${label}的封面说明',
+      if (pendingCount > 0) '正在补封面',
+    ].join('，');
+    final toggleHint =
+        _coverDetailsOpen ? '收起' : canRepairAny ? '查看 / 补封面' : '查看';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          button: true,
+          expanded: _coverDetailsOpen,
+          child: InkWell(
+            onTap: () => setState(() => _coverDetailsOpen = !_coverDetailsOpen),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 36),
+              child: Row(
+                children: [
+                  if (pendingCount > 0) ...[
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: pal.ink,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Expanded(
+                    child: _line('$summaryText · $toggleHint'),
+                  ),
+                  Icon(
+                    _coverDetailsOpen ? Icons.expand_less : Icons.expand_more,
+                    color: AveraTokens.textDim,
+                    size: 15,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (_coverDetailsOpen)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(top: 4, bottom: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: pal.card,
+              borderRadius: BorderRadius.circular(AveraTokens.rCard),
+              border: Border.all(color: AveraTokens.stroke),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var i = 0; i < entries.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 6),
+                  Builder(
+                    builder: (_) {
+                      final e = entries[i];
+                      final detail = <String>[
+                        if (e.name.isNotEmpty) e.name,
+                        if (e.pending)
+                          '补图中…${e.missing > 0 ? "（暂缺 ${e.missing} 张）" : ""}'
+                        else if (e.missing > 0)
+                          '暂缺 ${e.missing} 张封面${e.retryable > 0 && e.retryable < e.missing ? "（可补 ${e.retryable} 张）" : ""}'
+                        else if (e.retryable > 0)
+                          '可补 ${e.retryable} 张封面',
+                        if (e.issue.isNotEmpty) e.issue,
+                      ].join(' · ');
+                      final canShowBtn =
+                          _manage &&
+                          _active &&
+                          _kCoverSourceRe.hasMatch(e.source) &&
+                          !e.dirRetry &&
+                          (e.retryable > 0 || e.retryingThis);
+                      final btnDisabled =
+                          _busy || e.checking || e.pending;
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            detail,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              height: 1.4,
+                              color: AveraTokens.textDim,
+                            ),
+                          ),
+                          if (canShowBtn)
+                            _button(
+                              e.pending ? '补图中…' : '补此来源',
+                              btnDisabled
+                                  ? null
+                                  : () => _retryBoardCovers(e.source, shownAt),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+      ],
+    );
+  }
 
   List<String> _sameTitleSourceNames(_Record item) {
     final keys = item['same_title'];
@@ -357,7 +634,43 @@ class _DramaCatalogState extends State<_DramaCatalog> {
     final disabled = it['disabled'] == true;
     final notice = _sanitizeNotice(it['notice']);
     final rank = _toSafeInt(it['rank']);
+    final shownAt = _seq;
     final posterUrl = _safeDramaPosterUrl(api, it['poster_url']);
+    final rawSource = it['source'] is String ? (it['source'] as String).trim() : '';
+    final coverState =
+        it['cover_state'] is String ? (it['cover_state'] as String).trim() : '';
+    final coverHint = _sanitizeNotice(it['cover_hint']);
+    final coverRetrying =
+        rawKey.isNotEmpty && _retryingCoverKey == rawKey && _busy;
+    final coverPending = coverState == 'pending' || coverRetrying;
+    final hasCover = posterUrl.isNotEmpty;
+    final missingCover = !hasCover && coverState != 'ready';
+    final itemBoard = _boardBySource(rawSource);
+    final canShowCoverRetry =
+        opened &&
+        missingCover &&
+        _manage &&
+        _active &&
+        !disabled &&
+        itemBoard != null &&
+        _kCoverSourceRe.hasMatch(rawSource) &&
+        _kCoverKeyRe.hasMatch(rawKey) &&
+        (it['cover_retryable'] == true || coverRetrying);
+    final boardCoverBusy =
+        itemBoard?['checking'] == true || itemBoard?['cover_pending'] == true;
+    final coverRetryDisabled =
+        _busy || checking || coverPending || boardCoverBusy;
+    final coverNoteText =
+        missingCover
+            ? _coverStateText(
+              coverState,
+              coverHint,
+              coverPending,
+              canShowCoverRetry,
+            )
+            : '';
+    final showExpandedCoverInfo =
+        opened && missingCover && (coverNoteText.isNotEmpty || canShowCoverRetry);
     final library = _parseDramaLibrary(it['library']);
     final legacyEpNumbers = _extractEpisodeNumbers(it['episodes']);
     final freshList = _sortedFreshNumbers(it['new_numbers']);
@@ -549,6 +862,57 @@ class _DramaCatalogState extends State<_DramaCatalog> {
           ],
           if (canExpand && opened) ...[
             const Divider(color: AveraTokens.stroke, height: 18),
+            if (showExpandedCoverInfo) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (coverNoteText.isNotEmpty)
+                    coverPending && !canShowCoverRetry
+                        ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.6,
+                                color: pal.ink,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                coverNoteText,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  height: 1.4,
+                                  color: AveraTokens.textDim,
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                        : Text(
+                          coverNoteText,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: AveraTokens.textDim,
+                          ),
+                        ),
+                  if (canShowCoverRetry)
+                    _button(
+                      coverPending ? '补图中…' : '补这一张',
+                      coverRetryDisabled
+                          ? null
+                          : () => _retryItemCover(it, posterUrl, shownAt),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
             _DramaLibraryPanel(
               key: ValueKey('cat-lib-$key'),
               pal: pal,
@@ -733,6 +1097,7 @@ class _DramaCatalogState extends State<_DramaCatalog> {
               if (_sanitizeNotice(b['warning']).isNotEmpty ||
                   _sanitizeNotice(b['notice']).isNotEmpty)
                 _sourceStatus(b),
+          if (_tab != 1 || _settings) _coverSummary(boards.toList(), pal),
           if (_tab == 1 && _toSafeInt(_data?['pending']) > 0)
             _line('还有 ${_data?["pending"]} 部排队等候核对，可稍后回来查看。'),
           if (_feedback.isNotEmpty) _line(_feedback, color: pal.ink),

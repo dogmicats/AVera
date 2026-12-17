@@ -23,6 +23,7 @@ void main() {
       'Directory, private update, original sources and explicit acknowledgement $admin / repair $repair',
       (tester) async {
         final mutations = <String>[];
+        final repaired = <String>[];
         bool following = true;
         bool newEpisode = true;
         bool active = true;
@@ -35,14 +36,26 @@ void main() {
           const key = '0123456789abcdef01234567';
           if (request.method == 'POST') {
             final body = jsonDecode(utf8.decode(request.bodyBytes));
-            mutations.add(path.substring(catalog.length));
+            final covers = path == '$catalog/retry' && body['covers_only'] == true;
+            if (covers) {
+              expect(admin && repair, true);
+              final single = body.containsKey('cover_key');
+              expect(body, {
+                'source': 'recent',
+                'covers_only': true,
+                if (single) 'cover_key': key,
+              });
+              repaired.add(single ? 'item' : 'board');
+            } else {
+              mutations.add(path.substring(catalog.length));
+            }
             switch (path) {
               case '$catalog/episodes':
                 expect(body['key'], key);
                 expect(admin, true);
               case '$catalog/retry':
                 expect(admin && repair, true);
-                expect(body, {'source': 'net'});
+                if (!covers) expect(body, {'source': 'net'});
               case '$catalog/repair':
                 expect(admin && repair, true);
                 expect(body, {'key': key});
@@ -86,7 +99,14 @@ void main() {
                     'more': !mutations.contains('/more'),
                     'unread': newEpisode ? 1 : 0,
                     'boards': [
-                      {'name': '剧场', 'source': 'recent', 'count': 1},
+                      {
+                        'name': '剧场', 'source': 'recent', 'count': 1,
+                        if (repair && !repaired.contains('board')) ...{
+                          'cover_missing': 1,
+                          'cover_issue': '这部分封面暂时连不上。',
+                          'cover_retryable': 1,
+                        },
+                      },
                       {
                         'name': '第二站',
                         'source': 'net',
@@ -118,6 +138,11 @@ void main() {
                         'title': '银河来信',
                         'source': 'recent',
                         'source_name': '剧场',
+                        if (repair) ...{
+                          'cover_retryable': !repaired.contains('item'),
+                          'cover_state': repaired.contains('item') ? 'ready' : 'network',
+                          'cover_hint': '暂用剧名，保留追更。https://unseen.invalid/secret',
+                        },
                         if (repair) 'site_origin': 'https://moved.example',
                         'following': following,
                         'status': '已列出 2 集',
@@ -250,7 +275,7 @@ void main() {
                   home: MediaQuery(
                     data: MediaQueryData(
                       size: tester.view.physicalSize,
-                      textScaler: TextScaler.linear(1.4),
+                      textScaler: TextScaler.linear(1.5),
                     ),
                     child: page,
                   ),
@@ -278,6 +303,20 @@ void main() {
         await press('查看分集');
         expect(find.text('第 2 集 · 新提醒'), findsOneWidget);
         expect(find.text('已列分集（8 集）'), findsOneWidget);
+        expect(repaired, isEmpty);
+        expect(find.text('补这一张'), admin && repair ? findsOneWidget : findsNothing);
+        expect(find.textContaining('unseen.invalid'), findsNothing);
+        if (admin && repair) {
+          final target = find.text('补这一张');
+          await tester.ensureVisible(target);
+          await tester.pumpAndSettle();
+          await tester.tap(target);
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+          expect(repaired, ['item']);
+          expect(find.text('补这一张'), findsNothing);
+          expect(find.text('第 2 集 · 新提醒'), findsOneWidget);
+        }
         for (var n = 3; n <= 8; n++) {
           expect(find.text('第 $n 集'), findsOneWidget);
         }
@@ -307,6 +346,24 @@ void main() {
         expect(find.text('查看分集'), findsNothing);
         await press('站外新剧');
         if (repair) {
+          final summary = find.textContaining('剧场暂缺 1 张封面');
+          await tester.ensureVisible(summary);
+          await tester.pumpAndSettle();
+          await tester.tap(summary);
+          await tester.pumpAndSettle();
+          expect(find.text('补此来源'), admin ? findsOneWidget : findsNothing);
+          if (admin) {
+            final sourceButton = find.text('补此来源');
+            await tester.ensureVisible(sourceButton);
+            await tester.pumpAndSettle();
+            await tester.tap(sourceButton);
+            await tester.tap(sourceButton);
+            await tester.pumpAndSettle();
+            expect(repaired, ['item', 'board']);
+            expect(find.text('补此来源'), findsNothing);
+          } else {
+            expect(repaired, isEmpty);
+          }
           expect(find.text('第二站 · 目录暂不可用'), findsOneWidget);
           expect(find.text('稍后再试'), findsNothing);
           await press('第二站 · 目录暂不可用');
