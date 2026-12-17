@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v12_scene_interior"
+ULTIMATE_STORY_PROMPT_VER = "v13_tension_contrast"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -2083,7 +2083,7 @@ class SubtitlePlotService:
             p["tone"] = pl["tone"]
             bp = pl["beat_plan"] or str(p["narration"])[:155]
             facts = str(p["narration"])[:220]
-            note = f" 写作重点（仅供参考）：{bp}" if bp != facts else ""
+            note = f" 文学焦距：{bp}" if bp != facts else ""
             outline_lines.append(
                 f"第{num}章《{p['title']}》[{novel.VOICES[p['pov']]} · {novel.TONES[p['tone']]}] 原片：{facts}{note}"
             )
