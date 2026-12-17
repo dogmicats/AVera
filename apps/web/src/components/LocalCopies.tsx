@@ -272,7 +272,15 @@ export const LocalCopySourceLine: React.FC<{
   );
 };
 
+export interface LocalCopyPrecheckVerdict {
+  checkKey: string;
+  canSubmit: boolean;
+}
+
+type SpaceCheckState = 'known' | 'unknown' | 'conflict' | 'unauthorized' | 'offline';
+
 export const LocalCopyPrecheckInfo: React.FC<{
+  checkKey: string;
   targetKey: string;
   requiredBytes: number;
   unknownSizeCount: number;
@@ -280,52 +288,73 @@ export const LocalCopyPrecheckInfo: React.FC<{
   disabled?: boolean;
   canSwitchTarget?: boolean;
   onSwitchTarget?: () => void;
-  onInsufficientChange: (insufficient: boolean) => void;
-}> = ({ targetKey, requiredBytes, unknownSizeCount, methods, disabled = false, canSwitchTarget = false, onSwitchTarget, onInsufficientChange }) => {
+  onVerdictChange: (verdict: LocalCopyPrecheckVerdict) => void;
+}> = ({ checkKey, targetKey, requiredBytes, unknownSizeCount, methods, disabled = false, canSwitchTarget = false, onSwitchTarget, onVerdictChange }) => {
   const { authUser, capabilities, transportCfg, captureSession, bossMode } = useApp();
   const scope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
-  const [state, setState] = useState<'idle' | 'loading' | 'known' | 'unknown' | 'conflict'>('idle');
-  const [availableBytes, setAvailableBytes] = useState<number | null>(null);
+  const scopeTarget = JSON.stringify([scope, targetKey, checkKey]);
+  const [result, setResult] = useState<{ scopeTarget: string; state: SpaceCheckState; availableBytes: number | null } | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const seqRef = useRef(0);
-  const onInsufficientRef = useRef(onInsufficientChange);
-  onInsufficientRef.current = onInsufficientChange;
+  const bossRef = useRef(Boolean(bossMode));
+  bossRef.current = Boolean(bossMode);
+  const onVerdictRef = useRef(onVerdictChange);
+  onVerdictRef.current = onVerdictChange;
 
   useEffect(() => {
     if (!targetKey || bossMode || transport.isDemoMode()) {
       seqRef.current += 1;
-      setState('idle'); setAvailableBytes(null); onInsufficientRef.current(false);
+      setResult(null);
       return;
     }
     const isSameSession = captureSession();
     const seq = ++seqRef.current;
     const ctrl = new AbortController();
-    setState('loading'); setAvailableBytes(null); onInsufficientRef.current(true);
+    setResult(null);
     // Coalesce a same-turn unmount or target change before touching the disk.
     void Promise.resolve().then(() => {
-      if (!ctrl.signal.aborted && isSameSession()) return checkLocalCopySpace(targetKey, ctrl.signal);
+      if (!ctrl.signal.aborted && isSameSession() && !bossRef.current) return checkLocalCopySpace(targetKey, ctrl.signal);
     })
       .then((res) => {
-        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession()) return;
+        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession() || bossRef.current) return;
         const avail = res?.available_bytes;
         if (typeof avail === 'number' && Number.isFinite(avail) && avail >= 0) {
-          setAvailableBytes(avail); setState('known');
+          setResult({ scopeTarget, state: 'known', availableBytes: avail });
         } else {
-          setAvailableBytes(null); setState('unknown');
+          setResult({ scopeTarget, state: avail === null ? 'unknown' : 'offline', availableBytes: null });
         }
       })
       .catch((err: unknown) => {
-        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession()) return;
-        setAvailableBytes(null);
-        setState(err instanceof TransportError && err.status === 409 ? 'conflict' : 'unknown');
+        if (seq !== seqRef.current || ctrl.signal.aborted || !isSameSession() || bossRef.current) return;
+        let nextState: SpaceCheckState = 'offline';
+        if (err instanceof TransportError) {
+          if (err.status === 409) nextState = 'conflict';
+          else if (err.status === 401 || err.status === 403) nextState = 'unauthorized';
+          else if (err.status === 404 || err.status === 405 || err.status === 501) nextState = 'unknown';
+        }
+        setResult({ scopeTarget, state: nextState, availableBytes: null });
       });
     return () => { seqRef.current += 1; ctrl.abort(); };
-  }, [targetKey, scope, bossMode, refreshTick, captureSession]);
+  }, [targetKey, scope, scopeTarget, bossMode, refreshTick, captureSession]);
 
-  const insufficient = !bossMode && state === 'known' && availableBytes !== null && requiredBytes > 0 && availableBytes < requiredBytes;
-  const pending = Boolean(targetKey && !transport.isDemoMode() &&
-    (state === 'idle' || state === 'loading' || state === 'conflict' || bossMode));
-  useEffect(() => { onInsufficientRef.current(insufficient || pending); }, [insufficient, pending]);
+  const matched = !bossMode && result !== null && result.scopeTarget === scopeTarget;
+  const effectiveState: 'idle' | 'loading' | SpaceCheckState = !targetKey || bossMode || transport.isDemoMode()
+    ? 'idle'
+    : matched
+      ? result.state
+      : 'loading';
+  const availableBytes = matched ? result.availableBytes : null;
+  const insufficient = effectiveState === 'known' && availableBytes !== null && requiredBytes > 0 && availableBytes < requiredBytes;
+  const blockedError = effectiveState === 'conflict' || effectiveState === 'unauthorized' || effectiveState === 'offline';
+  const canSubmit = Boolean(
+    targetKey &&
+      !bossMode &&
+      (transport.isDemoMode() || (matched && ((effectiveState === 'known' && !insufficient) || effectiveState === 'unknown'))),
+  );
+
+  useEffect(() => {
+    onVerdictRef.current({ checkKey, canSubmit });
+  }, [checkKey, canSubmit]);
 
   if (bossMode) return null;
   const uniqueMethods = Array.from(new Set(methods.map((m) => sanitizeCopyMessage(m, '')).filter(Boolean)));
@@ -341,13 +370,17 @@ export const LocalCopyPrecheckInfo: React.FC<{
       ) : null}
       {targetKey && !transport.isDemoMode() ? (
         <div
-          role={insufficient ? 'alert' : undefined}
+          role={insufficient || blockedError ? 'alert' : undefined}
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
-            insufficient ? 'border-[var(--danger)] bg-black/35 text-[var(--danger)]' : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)]'
+            insufficient || effectiveState === 'unauthorized' || effectiveState === 'offline'
+              ? 'border-[var(--danger)] bg-black/35 text-[var(--danger)]'
+              : effectiveState === 'conflict'
+                ? 'border-[var(--gold)] bg-black/35 text-[var(--gold)]'
+                : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)]'
           }`}
         >
           <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
-            {state === 'loading' ? (
+            {effectiveState === 'loading' ? (
               <span className="inline-flex items-center gap-1.5"><Loader2 className="w-3 h-3 animate-spin" />正在核查目标可用空间…</span>
             ) : insufficient && availableBytes !== null ? (
               <>
@@ -356,7 +389,7 @@ export const LocalCopyPrecheckInfo: React.FC<{
                 </div>
                 <div className="text-[var(--text-dim)]">已扣除预留与待写入任务。请{canSwitchTarget ? '更换其他保存目标或' : ''}清理空间后刷新。</div>
               </>
-            ) : state === 'known' && availableBytes !== null ? (
+            ) : effectiveState === 'known' && availableBytes !== null ? (
               <>
                 <div>
                   目标可用空间：<span className="text-[var(--ink)] font-medium">{formatBytes(availableBytes)}</span>
@@ -364,18 +397,30 @@ export const LocalCopyPrecheckInfo: React.FC<{
                 </div>
                 {unknownSizeCount > 0 ? <div className="text-[var(--gold)]">存在大小未知的文件，无法提前保证空间足够，实际开始前会再次核实。</div> : null}
               </>
-            ) : state === 'conflict' ? (
+            ) : effectiveState === 'conflict' ? (
               <span>目标目录已变化，请刷新空间或重新选择本地库。</span>
+            ) : effectiveState === 'unauthorized' ? (
+              <span>当前账号未获空间核查授权，请重新登录管理员账号后刷新空间。</span>
+            ) : effectiveState === 'offline' ? (
+              <span>暂时无法连接服务端核查空间，请检查网络后刷新空间。</span>
             ) : (
               <span>目标可用空间暂未获取，实际开始前会再次核实。</span>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {insufficient && canSwitchTarget && onSwitchTarget ? (
+            {(insufficient || effectiveState === 'conflict') && canSwitchTarget && onSwitchTarget ? (
               <GlassCapsule size="sm" disabled={disabled} onClick={onSwitchTarget}>更换目标</GlassCapsule>
             ) : null}
-            <GlassCapsule size="sm" disabled={disabled || state === 'loading'} onClick={() => setRefreshTick((n) => n + 1)}>
-              <RefreshCw className={`w-3 h-3 ${state === 'loading' ? 'animate-spin' : ''}`} />刷新空间
+            <GlassCapsule
+              size="sm"
+              disabled={disabled || effectiveState === 'loading'}
+              onClick={() => {
+                setResult(null);
+                onVerdictRef.current({ checkKey, canSubmit: false });
+                setRefreshTick((n) => n + 1);
+              }}
+            >
+              <RefreshCw className={`w-3 h-3 ${effectiveState === 'loading' ? 'animate-spin' : ''}`} />刷新空间
             </GlassCapsule>
           </div>
         </div>
@@ -394,8 +439,10 @@ export const LocalCopyConfirmPanel: React.FC<{
   onConfirm: (targetKey: string) => void;
   onCancel: () => void;
 }> = ({ source, fallbackLabel, fallbackSize = 0, targets, submitting, errorText, onConfirm, onCancel }) => {
+  const { authUser, capabilities, transportCfg, bossMode } = useApp();
+  const userScope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
   const [selectedTarget, setSelectedTarget] = useState<string>(() => targets[0]?.library_key ?? '');
-  const [spaceInsufficient, setSpaceInsufficient] = useState(false);
+  const [spaceVerdict, setSpaceVerdict] = useState<LocalCopyPrecheckVerdict | null>(null);
 
   useEffect(() => {
     if (targets.length === 0) {
@@ -410,6 +457,12 @@ export const LocalCopyConfirmPanel: React.FC<{
   const versionLabel = source.label || fallbackLabel || `版本 #${source.source_id}`;
   const displaySize = source.size_bytes > 0 ? source.size_bytes : source.kind === 'link' ? 0 : fallbackSize;
   const methodList = useMemo(() => (source.method ? [source.method] : []), [source.method]);
+  const checkKey = `${userScope}|${selectedTarget}|${source.source_id}:${source.choice}:${displaySize}`;
+  const canSubmitSpace = Boolean(
+    selectedTarget &&
+      !bossMode &&
+      (transport.isDemoMode() || (spaceVerdict?.checkKey === checkKey && spaceVerdict.canSubmit)),
+  );
 
   return (
     <div className="mt-2 p-3 rounded-xl bg-black/35 border border-[var(--stroke-hi)] space-y-2.5 text-xs">
@@ -451,7 +504,9 @@ export const LocalCopyConfirmPanel: React.FC<{
                   size="sm"
                   active={active}
                   disabled={submitting}
-                  onClick={() => setSelectedTarget(t.library_key)}
+                  onClick={() => {
+                    if (!active) { setSpaceVerdict(null); setSelectedTarget(t.library_key); }
+                  }}
                 >
                   <HardDrive className="w-3 h-3" />
                   {t.name}
@@ -465,13 +520,14 @@ export const LocalCopyConfirmPanel: React.FC<{
       </div>
 
       <LocalCopyPrecheckInfo
+        checkKey={checkKey}
         targetKey={selectedTarget}
         requiredBytes={displaySize > 0 ? displaySize : 0}
         unknownSizeCount={displaySize > 0 ? 0 : 1}
         methods={methodList}
         disabled={submitting}
         canSwitchTarget={targets.length > 1}
-        onInsufficientChange={setSpaceInsufficient}
+        onVerdictChange={setSpaceVerdict}
       />
 
       <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
@@ -490,9 +546,9 @@ export const LocalCopyConfirmPanel: React.FC<{
         </GlassCapsule>
         <PrimaryCta
           size="sm"
-          disabled={submitting || !selectedTarget || spaceInsufficient}
+          disabled={submitting || !canSubmitSpace}
           onClick={() => {
-            if (!submitting && selectedTarget && !spaceInsufficient) onConfirm(selectedTarget);
+            if (!submitting && selectedTarget && canSubmitSpace) onConfirm(selectedTarget);
           }}
         >
           {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <HardDrive className="w-3 h-3" />}

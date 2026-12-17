@@ -53,6 +53,7 @@ import {
   LocalCopyCancelConfirm,
   LocalCopyJobCard,
   LocalCopyPrecheckInfo,
+  type LocalCopyPrecheckVerdict,
   sanitizeCopyMessage,
   usePageVisible,
 } from '@/components/LocalCopies';
@@ -244,7 +245,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const [batchNotice, setBatchNotice] = useState('');
   const [batchSelected, setBatchSelected] = useState<Record<string, SelectedBatchEntry>>({});
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
-  const [batchSpaceInsufficient, setBatchSpaceInsufficient] = useState(false);
+  const [batchSpaceVerdict, setBatchSpaceVerdict] = useState<LocalCopyPrecheckVerdict | null>(null);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [batchReceipt, setBatchReceipt] = useState<BatchSubmitReceiptState | null>(null);
 
@@ -335,12 +336,12 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   useEffect(() => {
     if (bossMode) {
       setBatchConfirmOpen(false);
-      setBatchSpaceInsufficient(false);
+      setBatchSpaceVerdict(null);
     }
   }, [bossMode]);
 
   useEffect(() => {
-    if (!batchConfirmOpen) setBatchSpaceInsufficient(false);
+    if (!batchConfirmOpen) setBatchSpaceVerdict(null);
   }, [batchConfirmOpen, selectedTargetKey]);
 
   useEffect(() => {
@@ -649,6 +650,22 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     () => Array.from(new Set(activeSelectedEntries.map((e) => e.method).filter((m): m is string => Boolean(m)))),
     [activeSelectedEntries],
   );
+  const batchSelectionSig = useMemo(
+    () =>
+      activeSelectedEntries
+        .map((e) => `${e.item_id}:${e.source_id}:${e.choice}:${e.size_bytes}`)
+        .sort()
+        .join(','),
+    [activeSelectedEntries],
+  );
+  const batchCheckKey = `${userScope}|${selectedTargetKey}|${batchSelectionSig}`;
+  const canSubmitBatchSpace = Boolean(
+    batchConfirmOpen &&
+      selectedTargetKey &&
+      selectedCount > 0 &&
+      !bossMode &&
+      (transport.isDemoMode() || (batchSpaceVerdict?.checkKey === batchCheckKey && batchSpaceVerdict.canSubmit)),
+  );
 
   const itemClassifications = useMemo(() => {
     const map = new Map<number, BatchItemClassification>();
@@ -770,7 +787,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   };
 
   const handleBatchSubmit = async () => {
-    if (!canManage || !selectedTargetKey || batchSubmitLockRef.current || batchSpaceInsufficient || bossModeRef.current) return;
+    if (!canManage || !selectedTargetKey || batchSubmitLockRef.current || !canSubmitBatchSpace || bossModeRef.current) return;
     const entries = activeSelectedEntries.slice(0, maxChoices);
     if (entries.length === 0) return;
 
@@ -1894,6 +1911,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                         </div>
                       ) : null}
                       <LocalCopyPrecheckInfo
+                        checkKey={batchCheckKey}
                         targetKey={selectedTargetKey}
                         requiredBytes={selectedKnownBytes}
                         unknownSizeCount={selectedUnknownSizeCount}
@@ -1901,7 +1919,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                         disabled={batchSubmitting}
                         canSwitchTarget={targets.length > 1}
                         onSwitchTarget={() => setBatchConfirmOpen(false)}
-                        onInsufficientChange={setBatchSpaceInsufficient}
+                        onVerdictChange={setBatchSpaceVerdict}
                       />
                       <div className="text-[var(--text-faint)]">
                         确认后开始按顺序复制。原文件和收藏保持不变。
@@ -1913,7 +1931,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                       </GlassCapsule>
                       <PrimaryCta
                         size="sm"
-                        disabled={batchSubmitting || batchSpaceInsufficient}
+                        disabled={batchSubmitting || !canSubmitBatchSpace}
                         onClick={() => void handleBatchSubmit()}
                       >
                         {batchSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
