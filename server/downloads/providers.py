@@ -85,6 +85,17 @@ def destination(conn, uid, provider, ref, key):
     return row[0] if row else ""
 
 
+def task_destination(c, task, ref):
+    uid, pid = task["user_id"], task["provider"]
+    key = q.storage_key(c, task)
+    if not key.startswith("!"):
+        return destination(c, uid, pid, ref, key)
+    folder = task["folder_id"]
+    if folder and ref and ref == task["account_ref"] and key == q.once_key(uid, pid, ref, folder):
+        return folder
+    return ""
+
+
 def _opaque(value, maximum=256):
     if (not isinstance(value, str) or not 0 < len(value) <= maximum or not value.isprintable()
             or value != value.strip()):
@@ -204,12 +215,34 @@ class InteractiveServices:
                 "SELECT destination_key,name FROM download_destinations WHERE user_id=? AND provider=? AND account_ref=?",
                 (uid, provider, bound["account_ref"]),
             ) if k in extra})
+        # A default change can make older confirmed orders eligible. Bind the
+        # warning to that exact set and to the currently displayed destination.
+        waiting = {}
+        if enabled and bound.get("state") in BOUND:
+            for task in c.execute(
+                "SELECT t.*, COALESCE(i.folder_key,t.destination_key) AS slot FROM download_tasks t "
+                "LEFT JOIN download_intents i ON t.task_id=i.task_id AND t.user_id=i.user_id "
+                "WHERE t.user_id=? AND t.provider=? AND t.migration_hold=0 AND t.folder_id='' "
+                "AND t.remote_id='' AND t.request_id='' AND t.state IN ('waiting_login','waiting_destination',"
+                "'waiting_quota','waiting_space','queued') AND t.account_ref IN ('',?) ORDER BY t.id",
+                (uid, provider, bound["account_ref"]),
+            ):
+                if scoped and not self.upgrades.center.dispatch._can_send(task, c):
+                    continue
+                waiting.setdefault(task["slot"], []).append((task["task_id"], task["paused"]))
         repeats = Counter(labels.values())
         for key in sorted(labels.keys() | names.keys(), key=lambda k: (k != DEFAULT_DIRECTORY, k)):
             label = labels.get(key, key)
             if repeats[label] > 1:
                 label = f"{label} ({key})"
-            out["destinations"].append({"key": key, "label": label, "name": names.get(key, ""),
+            impact = {}
+            if enabled and bound.get("state") in BOUND and key not in extra:
+                orders = waiting.get(key, [])
+                before = destination(c, uid, provider, bound["account_ref"], key)
+                data = (uid, provider, key, entry.get("revision"), bound["account_ref"], before, orders)
+                impact = {"waiting_count": len(orders),
+                          "waiting_revision": hashlib.sha256(json.dumps(data).encode()).hexdigest()[:32]}
+            out["destinations"].append({"key": key, "label": label, "name": names.get(key, ""), **impact,
                                         **({"description": descriptions[key]} if key in descriptions else {}),
                                         **({"custom": True} if key in extra else {})})
         return out
@@ -362,7 +395,17 @@ class InteractiveServices:
             seen.update({key: (ref, value) for key, value in fresh.items()})
             return {"items": [{"id": k, "name": v} for k, v in fresh.items()]}
 
-    def bind_folder(self, uid, provider, session, key, folder_id):
+    def one_folder(self, c, uid, provider, session, entry, folder_id):
+        """Only folders the same user browsed with this live plugin and session."""
+        bound = account(c, uid, provider)
+        value = self._session(uid, provider, session, entry)["folders"].get(folder_id)
+        if (not value or value[0] != bound.get("account_ref") or bound.get("state") not in BOUND
+                or not q.matches(c, uid, provider, entry)):
+            raise ValueError("文件夹或服务已变化，请重新选择。")
+        self._unchanged(provider, entry)
+        return q.once_key(uid, provider, value[0], folder_id), value[1]
+
+    def bind_folder(self, uid, provider, session, key, folder_id, *, waiting_revision=None):
         with self.guard(uid, provider):
             entry, bound = self._entry(uid, provider)
             folder = self._session(uid, provider, session, entry)["folders"].get(folder_id)
@@ -372,7 +415,8 @@ class InteractiveServices:
                 c.execute("BEGIN IMMEDIATE")
                 q.check_user(c, uid)
                 offered = self.describe(c, uid, provider, entry, private=True)["destinations"]
-                if key not in {d["key"] for d in offered if not d.get("custom")}:
+                displayed = next((d for d in offered if d["key"] == key and not d.get("custom")), None)
+                if not displayed or waiting_revision is not None and displayed.get("waiting_revision") != waiting_revision:
                     raise ValueError("没有对应的保存位置。")
                 c.execute(
                     "INSERT INTO download_destinations(user_id,provider,account_ref,destination_key,folder_id,name)"

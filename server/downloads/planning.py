@@ -5,12 +5,13 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import time
 
 from server.db.connection import utc_now_iso
 from server.downloads import editions, queue as q
 from server.downloads.directories import DECISIONS, PURPOSES, digest, source_code
 from server.downloads.links import Resource, pool_resource, filename, file_marks
-from server.downloads.providers import DEFAULT_DIRECTORY, Unavailable, account, destination
+from server.downloads.providers import BOUND, DEFAULT_DIRECTORY, Unavailable, account, destination
 from server.downloads.selections import protocol
 from server.downloads.upgrades import _operator
 from server.ingest.pool import _RADAR_CHANNELS
@@ -29,6 +30,21 @@ class Choice:
     source_ref: str
 
 
+def explain(purpose, marks, rule, protocol_name, *, automatic=False):
+    kind = "ED2K" if protocol_name == "ed2k" else "磁力链接" if protocol_name == "magnet" else ""
+    version = "、".join(marks)
+    if purpose == "首次入库":
+        reason = "片库里还没有正片，首次收录" + (version + "版" if version else "这部作品")
+    elif purpose == "洗版":
+        reason = "已有其他版本，" + ("按授权" if automatic else "本次") + "补入" + (version or "目标版本") + "，保留原片"
+    else:
+        reason = "保留原片，另存" + (version or "所选版本")
+    where = ("只对这一笔生效" if rule == "仅本次指定" else
+             "按文件夹偏好保存" if rule.startswith("目录规则") else
+             "使用默认文件夹" if rule == "对应的默认目录" else "")
+    return "。".join(v for v in (f"{kind} · {reason}" if kind else reason, where) if v) + "。"
+
+
 def visible_intent(row):
     return dict(source=row["source"], purpose=row["purpose"], decision=row["decision"],
                 library=row["library"], marks=json.loads(row["marks_json"]), folder=row["folder_name"],
@@ -40,13 +56,24 @@ def display(c, uid, tasks):
         return
     index = {t["task_id"]: t for t in tasks}
     for row in c.execute(
-        "SELECT * FROM download_intents WHERE user_id=? AND task_id IN (SELECT value FROM json_each(?))",
+        "SELECT i.*,CASE WHEN lower(t.uri) LIKE 'ed2k:%' THEN 'ed2k' "
+        "WHEN lower(t.uri) LIKE 'magnet:%' THEN 'magnet' ELSE '' END AS protocol,"
+        "t.folder_id='' AND t.request_id='' AND t.remote_id='' AND t.state='waiting_destination' "
+        "AND t.issue='' AND t.migration_hold=0 AND i.folder_name='' AS vacant "
+        "FROM download_intents i JOIN download_tasks t ON t.user_id=i.user_id AND t.task_id=i.task_id "
+        "WHERE i.user_id=? AND i.task_id IN (SELECT value FROM json_each(?))",
         (uid, json.dumps(list(index))),
     ):
-        index[row["task_id"]]["intent"] = visible_intent(row)
+        task = index[row["task_id"]]
+        intent = task["intent"] = visible_intent(row)
+        intent.update(protocol=row["protocol"], explanation=explain(
+            row["purpose"], intent["marks"], row["rule"], row["protocol"],
+            automatic=row["decision"] == DECISIONS["authorized"]))
+        if row["vacant"] and row["decision"] == DECISIONS["selected"]:
+            task["can_choose_folder"] = True
 
 
-def record(c, uid, tid, data, original):
+def record(c, uid, tid, data, original, once_folder_id=""):
     """Capture where the user intended this to go, not just the rule that happened to match."""
     c.execute(
         "INSERT INTO download_intents(task_id,user_id,source,decision,purpose,marks_json,library,original_id,"
@@ -58,9 +85,10 @@ def record(c, uid, tid, data, original):
     task = q.get_task(c, uid, tid)
     pid, key = task["provider"], data["folder_key"]
     ref = account(c, uid, pid).get("account_ref") or ""
-    folder = destination(c, uid, pid, ref, key) if ref else ""
+    folder = once_folder_id or (destination(c, uid, pid, ref, key) if ref else "")
     if task["state"] in q.WAIT:
-        state = q.prerequisite(c, uid, pid, key)
+        state = (q.once_state(uid, pid, account(c, uid, pid), key, folder) if once_folder_id
+                 else q.prerequisite(c, uid, pid, key))
         if ref or state != task["state"]:
             q.update(c, task, "location", state=state, account_ref=ref, folder_id=folder or "")
 
@@ -99,7 +127,7 @@ class Planning:
         return proof, slot, entry
 
     def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="",
-             use_route=False, selection_revision="", folder_key=""):
+             use_route=False, selection_revision="", folder_key="", once_folder_id="", session=None):
         _operator()
         if link_id:
             if selected_uri or item_id is not None:
@@ -120,6 +148,13 @@ class Planning:
         purpose = "first" if not seen.item_id else "upgrade" if upgrades.intersection(res.marks) else "edition"
         facts = dict(source=source_code(res.source), purpose=purpose, decision="selected", marks=res.marks)
         route = self.center.directories.choose(c, uid, provider, entry, facts, slot, override=folder_key)
+        state = account(c, uid, provider).get("state", "waiting_login")
+        if once_folder_id:
+            if folder_key:
+                raise ValueError("本次文件夹不能与预设位置同时选择。")
+            token, label = self.center.access.one_folder(c, uid, provider, session, entry, once_folder_id)
+            route.update(folder_key="", folder=label, destination_label="本次文件夹", rule="仅本次指定",
+                         revision=digest(route["revision"], token), needs_review=False)
         rk = q.resource_key(res.uri)
         ref = f"pool:{res.item_id}" if res.item_id else "saved:" + link_id
         status = ""
@@ -152,12 +187,24 @@ class Planning:
         result = dict(source=res.source, decision=DECISIONS["selected"], purpose=PURPOSES[purpose],
                       marks=list(res.marks), library=seen.description, title=res.title, number=res.key,
                       provider=provider, existing=existing or seen.present, can_confirm=not status, **route)
+        result.update(protocol=protocol(res.uri), service_state=state,
+                      can_choose_folder=state in BOUND and (not status or route["needs_review"]) and not existing,
+                      auto_submit=bool(self.center.dispatch.enabled or proof))
+        result["explanation"] = explain(result["purpose"], result["marks"], result["rule"], result["protocol"])
+        if not result["folder"]:
+            result["explanation"] = result["explanation"].removesuffix("使用默认文件夹。")
         if status:
             result["note"] = status
         elif not (self.center.dispatch.enabled or proof):
             result["note"] = "当前仅排队。开启派发后会按此次确认的目标执行。"
+        elif state == "waiting_login":
+            result["note"] = "账号尚未连接。确认后先排队，连接账号并选好文件夹后才会提交。"
         elif not route["folder"]:
-            result["note"] = "尚未指定目录。确认后会等待连接账号并设置对应目录，不会猜测根目录。"
+            result["note"] = "尚未指定目录。可只为这次选文件夹，也可先排队，选好后才提交。"
+        elif state == "waiting_quota":
+            result["note"] = "暂无可用额度。确认后先排队，额度恢复后按本次去向自动提交。"
+        elif state == "waiting_space":
+            result["note"] = "剩余空间不足。确认后先排队，有空间后按本次去向自动提交。"
         else:
             result["note"] = "确认后可在一分钟内撤回。"
         # An explicit client may echo the resolved key. Treat this as the
@@ -166,9 +213,9 @@ class Planning:
                                     hashlib.sha256(res.uri.encode()).hexdigest(), proof, slot, use_route,
                                     selection_revision, seen.item_id, result)
         return Choice(res, provider, entry["plugin_id"], slot, proof, seen.item_id, result,
-                      bool(link_id or folder_key or seen.item_id or route["rule"] != "对应的默认目录"), ref)
+                      bool(link_id or folder_key or once_folder_id or seen.item_id or route["rule"] != "对应的默认目录"), ref)
 
-    def preview(self, uid, picks):
+    def preview(self, uid, picks, *, session=None):
         output = []
         groups = Counter()
         entries = self.center.plugins.download_providers()
@@ -177,7 +224,7 @@ class Planning:
             q.check_user(c, uid)
             for pick in picks:
                 try:
-                    data = self.plan(c, uid, entries, **pick).result
+                    data = self.plan(c, uid, entries, session=session, **pick).result
                 except (ValueError, PermissionError, Unavailable) as error:
                     if len(picks) == 1 and not pick.get("link_id"):
                         raise
@@ -200,6 +247,8 @@ class Planning:
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
             q.check_user(c, uid)
+            if pick.get("once_folder_id") and (not plan_revision or pick.get("folder_key")):
+                raise ValueError("请核对所选文件夹。")
             if plan_revision and pick.get("folder_key"):
                 normal = self.plan(c, uid, entries, **{**pick, "folder_key": ""})
                 if (normal.result["folder_key"] == pick["folder_key"]
@@ -225,7 +274,11 @@ class Planning:
             if accepted["created"]:
                 if choice.proof:
                     self.center.selections.confirm(c, q.get_task(c, uid, tid), res.item_id, res.uri, choice.proof)
-                record(c, uid, tid, result, choice.original)
+                one = pick.get("once_folder_id", "")
+                if one:
+                    ref = account(c, uid, choice.provider)["account_ref"]
+                    result = dict(result, folder_key=q.once_key(uid, choice.provider, ref, one))
+                record(c, uid, tid, result, choice.original, one)
                 if res.item_id:
                     row = c.execute("SELECT channel FROM subscription_pool_items WHERE id=? AND user_id=?",
                                     (res.item_id, uid)).fetchone()
@@ -240,6 +293,48 @@ class Planning:
             task = q.present(q.get_task(c, uid, tid))
             display(c, uid, [task])
             return {"task": task, "created": accepted["created"]}
+
+    def assign(self, uid, tid, revision, folder_id, session):
+        """Set a missing location for exactly one never-sent, explicitly selected order."""
+        _operator()
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            pid = q.get_task(c, uid, tid)["provider"]
+        with self.center.access.guard(uid, pid):
+            entry, _ = self.center.access._entry(uid, pid)
+            with self.db.user_db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                q.check_user(c, uid)
+                task = q.get_task(c, uid, tid)
+                view = q.present(task)
+                display(c, uid, [view])
+                if (task["provider"] != pid or task["revision"] != revision or not view.get("can_choose_folder")
+                        or q.receiver_changed(c, task, entry) or task["provider_plugin"] != entry["plugin_id"]):
+                    raise ValueError("请刷新并核对任务状态。")
+                if self.center.dispatch.upgrades_only and not self.center.dispatch._can_send(task, c):
+                    raise PermissionError
+                if task["target_mark"]:
+                    if self.center.upgrades.check(c, task):
+                        raise PermissionError
+                elif self.center.dispatch.upgrades_only and self.center.selections.check(c, task):
+                    raise PermissionError
+                elif not self.center.dispatch.upgrades_only and c.execute(
+                    "SELECT 1 FROM download_confirmations WHERE task_id=?", (tid,),
+                ).fetchone():
+                    raise PermissionError
+                key, name = self.center.access.one_folder(c, uid, pid, session, entry, folder_id)
+                bound = account(c, uid, pid)
+                ref = bound["account_ref"]
+                if task["account_ref"] and task["account_ref"] != ref:
+                    raise PermissionError
+                c.execute("UPDATE download_intents SET folder_key=?,folder_name=?,label=?,rule=? "
+                          "WHERE user_id=? AND task_id=?", (key, name, "本次文件夹", "仅本次指定", uid, tid))
+                state = q.once_state(uid, pid, bound, key, folder_id)
+                data = q.update(c, task, "folder", account_ref=ref, folder_id=folder_id, state=state,
+                                not_before=max(task["not_before"], int(time.time()) + 60))
+                out = q.present(data)
+                display(c, uid, [out])
+                return out
 
     def upgrade(self, c, data, mark, original, entry, origin, grant):
         """The verified issuer fixes service and scope. A folder rule cannot alter these."""

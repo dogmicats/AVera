@@ -80,7 +80,8 @@ class Directories:
         # The client only sees a revision. No folder ID, account reference or
         # service credentials leave this boundary.
         revision = digest(uid, pid, entry["plugin_id"], entry.get("revision"), ref, bound_dirs, rules,
-                          invalid, status["destinations"])
+                          invalid, [{k:v for k,v in d.items() if k not in ("waiting_count", "waiting_revision")}
+                                    for d in status["destinations"]])
         return dict(revision=revision, rules=rules, needs_review=invalid,
                     connected=bool(ref and bound.get("state") in BOUND),
                     destinations=status["destinations"], options={**OPTIONS, "marks": list(MARKS)})
@@ -162,6 +163,7 @@ class Directories:
         place = places.get(key, {})
         if conflict:
             reason = "请先核对保存规则或单独指定目录"
-        return dict(service=name, destinations=[d for d in places.values() if d["name"]],
+        return dict(service=name, destinations=[{k: d[k] for k in ("key", "label", "name")}
+                                                for d in places.values() if d["name"]],
                     folder_key=key, folder=place.get("name", ""), destination_label=place.get("label", key),
                     rule=reason, revision=snapshot["revision"], needs_review=conflict)

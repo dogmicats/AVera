@@ -81,8 +81,15 @@ class Parent(_Payload):
 
 
 class Folder(_Payload):
+    waiting_revision: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     key: str = Field(min_length=1, max_length=120)
     folder_id: str = Field(min_length=1, max_length=120)
+
+
+class OrderFolder(_Payload):
+    revision: int = Field(ge=1, le=2**53 - 1)
+    folder_id: str = Field(min_length=1, max_length=120)
+    confirm: bool
 
 
 class RoutePreference(_Payload):
@@ -115,6 +122,7 @@ class SelectionDraft(_Payload):
     selected_uri: str = Field(default="", max_length=8192)
     link_id: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     folder_key: str = Field(default="", max_length=120)
+    once_folder_id: str = Field(default="", max_length=120)
     provider: str = Field(min_length=1, max_length=49)
     use_route: bool = False
     selection_revision: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
@@ -197,7 +205,8 @@ def build_downloads_router():
 
     @router.post("/preview")
     def preview_selection(data: PreviewList, me=Depends(_writer), ctx=Depends(get_ctx)):
-        return ctx.downloads.planning.preview(me.user_id, [item.model_dump() for item in data.picks])
+        return ctx.downloads.planning.preview(me.user_id, [item.model_dump() for item in data.picks],
+                                              session=me.session_id)
 
     @router.get("/providers/{provider}/inboxes")
     def incoming_folders(provider: str, me=Depends(_writer), ctx=Depends(get_ctx)):
@@ -218,7 +227,13 @@ def build_downloads_router():
 
     @router.post("/selections")
     def select_download(data: PoolPick, me=Depends(_writer), ctx=Depends(get_ctx)):
-        return ctx.downloads.planning.select(me.user_id, **data.model_dump())
+        return ctx.downloads.planning.select(me.user_id, session=me.session_id, **data.model_dump())
+
+    @router.post("/tasks/{task_id}/folder")
+    def choose_once(task_id: str, data: OrderFolder, me=Depends(_writer), ctx=Depends(get_ctx)):
+        if not data.confirm:
+            raise ValueError
+        return ctx.downloads.planning.assign(me.user_id, task_id, data.revision, data.folder_id, me.session_id)
 
     @router.post("/tasks/{task_id}")
     def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):
@@ -261,6 +276,7 @@ def build_downloads_router():
 
     @router.post("/providers/{provider}/destination")
     def provider_destination(provider: str, data: Folder, me=Depends(_writer), ctx=Depends(get_ctx)):
-        return ctx.downloads.access.bind_folder(me.user_id, provider, me.session_id, data.key, data.folder_id)
+        return ctx.downloads.access.bind_folder(me.user_id, provider, me.session_id, data.key, data.folder_id,
+                                                waiting_revision=data.waiting_revision)
 
     return router

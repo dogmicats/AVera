@@ -213,6 +213,20 @@ def storage_key(c, task):
     return row[0] if row else task["destination_key"]
 
 
+def once_key(uid, provider, account_ref, folder_id):
+    """A task-local folder can never be configured as a service default."""
+    raw = json.dumps([uid, provider, account_ref, folder_id], separators=(",", ":"))
+    return "!" + hashlib.sha256(raw.encode()).hexdigest()
+
+
+def once_state(uid, provider, account, key, folder_id):
+    if not account or account["state"] == "waiting_login":
+        return "waiting_login"
+    if not folder_id or key != once_key(uid, provider, account["account_ref"], folder_id):
+        return "waiting_destination"
+    return "queued" if account["state"] == "ready" else account["state"]
+
+
 def ready_after_change(c, uid, provider, key=None, *, restricted=False):
     # A settings change never reassigns an accepted task or unlocks a migration.
     rows = c.execute(
@@ -235,9 +249,15 @@ def ready_after_change(c, uid, provider, key=None, *, restricted=False):
             ).fetchone():
                 continue
         target = r["chosen_key"] or r["destination_key"]
-        if target not in states:
-            states[target] = prerequisite(c, uid, provider, target)
-        state = states[target]
+        if target.startswith("!"):
+            # Never borrow a newly configured default or let a rebind move an order.
+            bound = c.execute("SELECT state, account_ref FROM download_accounts WHERE user_id=? AND provider=?",
+                              (uid, provider)).fetchone()
+            state = once_state(uid, provider, bound, target, r["folder_id"])
+        else:
+            if target not in states:
+                states[target] = prerequisite(c, uid, provider, target)
+            state = states[target]
         binding = {}
         if (r["chosen_key"] or scoped_manual and not r["target_mark"]) and key is not None:
             dest = c.execute(

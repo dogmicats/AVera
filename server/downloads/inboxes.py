@@ -96,6 +96,21 @@ def manage(center, uid, pid, change=None):
                                  "WHERE user_id=? AND provider=? AND account_ref=?", (uid, pid, ref)))
             locations = {d["key"]:dict(id=ids[d["key"]], name=d["name"], label=d["label"])
                          for d in choices if d["key"] in ids}
+            # Single-use folders never become selectable defaults. While a
+            # transfer or mapping exists they can still be paired for indexing.
+            occupied = {v["id"] for v in locations.values()}
+            for task in c.execute(
+                "SELECT i.folder_key, i.folder_name, t.folder_id FROM download_intents i "
+                "JOIN download_tasks t ON t.task_id=i.task_id AND t.user_id=i.user_id "
+                "WHERE i.user_id=? AND t.provider=? AND t.account_ref=? AND i.folder_key LIKE '!%' "
+                "AND (t.state NOT IN ('completed','cancelled','failed') OR EXISTS (SELECT 1 FROM download_inboxes b "
+                "WHERE b.user_id=t.user_id AND b.account_ref=t.account_ref AND b.provider=t.provider "
+                "AND b.folder_id=t.folder_id)) ORDER BY t.id", (uid, pid, ref),
+            ):
+                key, name, folder = task
+                if folder and folder not in occupied and key == q.once_key(uid, pid, ref, folder):
+                    locations[key] = dict(id=folder, name=name, label="单笔选定的文件夹")
+                    occupied.add(folder)
             roots = _roots(center.db, uid)
             status = _status(c, uid, pid, ref, roots, locations)
             if not change:

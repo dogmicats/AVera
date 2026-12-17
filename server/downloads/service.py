@@ -103,6 +103,8 @@ class DownloadCenter:
                     item["actions"] = []
                 elif item["state"] in q.WAIT and item["state"] != "waiting_resource" and not item["migration_hold"]:
                     state = available.get(item["provider"])
+                    if state in ("unavailable", "waiting_login", None):
+                        item.pop("can_choose_folder", None)
                     if state == "unavailable" or (state == "waiting_login" and item["state"] != "waiting_login"):
                         item["reason"] = q.REASONS[state]
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)

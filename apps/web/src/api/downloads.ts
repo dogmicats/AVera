@@ -23,6 +23,7 @@ export interface DownloadTask {
   revision: number;
   actions: DownloadAction[];
   intent?: DownloadIntent;
+  can_choose_folder?: boolean;
   match_state?: "indexed" | "mapping";
   match_library?: string;
   matched_item_id?: number;
@@ -65,7 +66,7 @@ export interface DownloadProvider {
   quota_total?: number;
   quota_left?: number;
   free_bytes?: number;
-  destinations: { key: string; label: string; name: string; description?: string; custom?: boolean }[];
+  destinations: { key: string; label: string; name: string; description?: string; custom?: boolean; waiting_count?: number; waiting_revision?: string }[];
   place_rules?: boolean;
   inbox_mapping?: boolean;
   account_setup?: AccountSetup;
@@ -142,17 +143,22 @@ export function connectDownloadProvider(
 export interface Destination { id: string; name: string }
 export const listDownloadFolders = (provider: string, parent: string) =>
   send<{ items: Destination[] }>(providerPath(provider) + '/folders', { parent_id: parent || '0' });
-export const setDestination = (provider: string, key: string, folder: Destination) =>
-  send<DownloadProvider>(providerPath(provider) + '/destination', { key, folder_id: folder.id });
+export const setDestination = (provider: string, key: string, folder: Destination, waitingRevision?: string) =>
+  send<DownloadProvider>(providerPath(provider) + '/destination', { key, folder_id: folder.id,
+    ...(waitingRevision ? { waiting_revision: waitingRevision } : {}) });
+export const chooseTaskFolder = (task: DownloadTask, folder: Destination) =>
+  send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id) + '/folder', {
+    revision: task.revision, folder_id: folder.id, confirm: true,
+  });
 
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');
 export const chooseRoute = (protocol: DownloadProtocol, provider: string, previous: string) =>
   send<{ protocol: DownloadProtocol; provider: string }>('/routes', { protocol, provider, previous });
-export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string, planRevision?: string, folderKey?: string) =>
+export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string, planRevision?: string, folderKey?: string, onceFolderId?: string) =>
   send<{ created: boolean; task: DownloadTask }>('/selections', {
     item_id: itemId, selected_uri: selectedUri, provider, use_route: useRoute,
     ...(selectionRevision ? { selection_revision: selectionRevision } : {}),
-    ...(planRevision ? { plan_revision: planRevision, folder_key: folderKey || '' } : {}),
+    ...(planRevision ? { plan_revision: planRevision, ...(onceFolderId ? { once_folder_id: onceFolderId } : { folder_key: folderKey || '' }) } : {}),
   });
 
 export type TransferAction = Exclude<DownloadAction, 'cancel'> | 'retry';
@@ -214,6 +220,7 @@ export const transfersChanged = () => window.dispatchEvent(new Event(TRANSFERS_C
 export interface DownloadIntent {
   source: string; decision: string; purpose: string; marks: string[]; library: string;
   folder: string; destination_label: string; rule: string; service: string;
+  protocol?: DownloadProtocol; explanation?: string; fallback?: string;
 }
 export interface StoredLink {
   id: string; title: string; number: string; source: string; protocol: DownloadProtocol;
@@ -225,11 +232,12 @@ export interface SaveLink {
 }
 export interface SelectionDraft {
   item_id?: number; selected_uri?: string; link_id?: string;
-  provider: string; use_route?: boolean; selection_revision?: string; folder_key?: string;
+  provider: string; use_route?: boolean; selection_revision?: string; folder_key?: string; once_folder_id?: string;
 }
 export interface SelectionPreview extends DownloadIntent {
   revision: string; can_confirm: boolean; note: string; title: string; number: string;
   provider: string; folder_key: string; existing: boolean;
+  can_choose_folder?: boolean; service_state?: string; auto_submit?: boolean;
   destinations: { key: string; name: string; label: string }[];
 }
 export const saveLink = (item: SaveLink) =>

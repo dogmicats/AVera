@@ -9,7 +9,7 @@ import threading
 import time
 
 from server.downloads import editions, inboxes, queue as q
-from server.downloads.providers import BOUND, Unavailable, account, call, destination
+from server.downloads.providers import BOUND, Unavailable, account, call, task_destination
 from server.ingest.inventory import inventory_scope, source_condition
 
 log = logging.getLogger(__name__)
@@ -184,7 +184,7 @@ class Dispatch:
                 return current
             ref, provider = current["account_ref"], current["provider"]
             if (account(c, uid, provider).get("account_ref") != ref or not ref
-                    or destination(c, uid, provider, ref, q.storage_key(c, current)) != current["folder_id"]):
+                    or task_destination(c, current, ref) != current["folder_id"]):
                 return _delay(c, current, 300, state="waiting_destination", issue="folder_changed")
             if not current["target_mark"]:
                 issue = "selection_permission"
@@ -315,7 +315,7 @@ class Dispatch:
                         return _delay(c, task, 300, issue="waiting_login")
                     return _delay(c, task, 300, state="waiting_login", issue="")
                 if not query:
-                    target = destination(c, uid, provider, ref, q.storage_key(c, task))
+                    target = task_destination(c, task, ref)
                     if not target:
                         return _delay(c, task, 120, state="waiting_destination", issue="")
                     if task["folder_id"] and task["folder_id"] != target:
