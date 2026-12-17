@@ -208,3 +208,77 @@ def test_closing_translation_in_quotes_requires_a_long_exact_final_cue():
     normal = line.replace("那东西", "那封信")
     assert not novel_prose.pasted_ending("「" + normal + "。」", [normal])
     assert not novel_prose.pasted_ending("「那东西给你。」", ["那东西给你"])
+
+
+def test_subtext_is_not_an_instruction_to_skip_an_event():
+    # Same mood, different jobs: a quiet conversation can leave its
+    # implication open. An event already in the source still happens.
+    assert set(novel.INTIMATE_BEATS) == set(novel.BEAT_NOTES) == set(novel.TONES)
+    for tone in novel.TONES:
+        plain = dict(kind="plot", pov="third", tone=tone)
+        assert novel.BEAT_NOTES[tone] in novel.scene_direction(plain)
+        for scene in (dict(plain, kind="nsfw"), dict(plain, _intimate=True)):
+            direction = novel.scene_direction(scene)
+            assert novel.INTIMATE_BEATS[tone] in direction
+            assert "具体过程和结果" in direction and "暂不说破" not in direction
+    assert "反复的动作一笔带过" not in novel.INTIMACY
+
+
+def test_writer_and_repair_preserve_interior_voice_across_a_cut():
+    previous = "她用指甲刮掉桌上的蜡，才看清底下的字。"
+    for style, fixed in novel.LONG_STYLES.items():
+        rows = [dict(title="留言", pov=fixed or "female", tone="climax", kind="nsfw")] * 2
+        for repair in ("", novel_prose.RELAY):
+            system, user = novel.prose_request(
+                "关店前", style, 1, 2, pages=rows, ch_rows=rows, chapter_lines=[[], []],
+                write_briefs=["看见留言", "认出了笔迹"], paces=["scene", "linger"],
+                bible_block="", timeline="", continuation=previous, repair=repair,
+            )
+            assert previous in user and "认出了笔迹" in user
+            assert "最敏锐的感受" in system and "沿着它留下的变化" in system
+            assert "不能替人表示同意" in system and "原片中成年人物" in system
+            assert "别用近义词照搬前文" in system and "这一次不同" in system
+            assert novel.INTIMATE_BEATS["climax"] in user and "感官接管节拍" in user
+            assert ("章号由编辑保管" in system) == bool(repair)
+
+
+def test_editor_finds_repeated_opening_and_split_literal_without_rewriting_other_passages():
+    start = "把船票压在手心里的时候，夜班车的灯已经从对面山上转过来了。"
+    cue = "我再也不想回到小时候总能听见火车进站的那个车站去拿那东西了"
+    first = "他" + start
+    second = "售票员" + start
+    close = "「我再也不想回到小时候，」她说，「总能听见火车进站的那个车站去拿那东西了。」"
+    body = "她守着窗前那盏旧灯，仔细核对手中的收据。下一班车还没有到。"
+    rows = {1: {"narration": first + body * 10},
+            2: {"narration": second + body * 10},
+            3: {"narration": body * 4 + "\n\n" + close + "\n\n门开了。"}}
+    targets, notes = novel_prose.line_request(rows, [cue, "片尾"])
+    assert targets == [(2, second), (3, close)]
+    assert "起笔撞句" in notes and "片尾直译" in notes
+    assert novel_prose.line_request(rows, ["无关原话"])[0] == [(2, second)]
+    bad = {"lines": [{"idx": 1, "text": second}, {"idx": 2, "text": "前一段。\\n\\n另一段。"}]}
+    novel_prose.apply_lines(rows, targets, bad)
+    assert rows[2]["narration"].startswith(second) and close in rows[3]["narration"]
+    fresh = "售票员已经听见晚班车转弯时那声喇叭。"
+    natural = "「我不想再回车站拿那只箱子了。」她说。"
+    novel_prose.apply_lines(rows, targets, {"lines": [{"idx": 2, "text": natural}, {"idx": 1, "text": fresh}]})
+    assert rows[1]["narration"] == first + body * 10
+    assert rows[2]["narration"] == fresh + body * 10
+    assert rows[3]["narration"] == body * 4 + "\n\n" + natural + "\n\n门开了。"
+
+
+def test_appended_opening_keeps_time_and_new_clause_without_copying_the_old_description():
+    opener = "她登上最后一班船的时候，岸边的水面很静，远处全是雾。"
+    after = "她把票根塞回口袋。" * 15
+    rows = {2: {"narration": opener + after}}
+    edit = opener[:-1] + "，脚下的木板还在发颤。"
+    novel_prose.apply_lines(rows, [(2, opener)], {"lines": [{"idx": 1, "text": edit}]})
+    assert rows[2]["narration"] == "她登上最后一班船的时候，脚下的木板还在发颤。" + after
+
+
+def test_naming_the_object_preserves_its_modifier():
+    scene = "她从袋子里抽出那根还带着水的东西，看了看，放在桌上。"
+    rows = {1: {"narration": scene}}
+    slots, _ = novel_prose.reference_request([(1, scene)])
+    novel_prose.apply_references(rows, slots, {"edits": [{"idx": 1, "word": "绳子"}]})
+    assert rows[1]["narration"] == "她从袋子里抽出还带着水的绳子，看了看，放在桌上。"

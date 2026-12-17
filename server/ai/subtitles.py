@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v11_scene_paragraphs"
+ULTIMATE_STORY_PROMPT_VER = "v12_scene_interior"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -2247,20 +2247,25 @@ class SubtitlePlotService:
         # the sparse playback ids. No missing prose can become an outline page.
         by_position = novel.indexed(accepted, 1, n_ch)
         if pages and len(by_position) == n_ch:
-            # One bounded editorial pass within the existing repair budget,
-            # only if narration contains ambiguous placeholders. Quotes and
-            # chapter boundaries are never handed to the editor for rewriting.
+            # Share a single bounded pass for word and sentence corrections.
+            # Give the editor only the surrounding excerpts, never the book.
             if repairs_left:
                 slots, excerpts = novel_prose.reference_request([
                     (n, by_position[n]["narration"]) for n, p in enumerate(pages, 1)
                     if novel.intimate_scene(p)
                 ])
-                if slots:
+                targets, lines = novel_prose.line_request(by_position, (c.text for c in chapter_lines[-1]))
+                if slots or targets:
+                    system = novel_prose.REFERENCE_EDITOR
+                    if targets:
+                        system += "\n" + novel_prose.LINE_EDITOR
+                        excerpts += "\n\n整句校读（另行编号）\n" + lines
                     edits = self._call_story_llm_json(
-                        novel_prose.REFERENCE_EDITOR, excerpts, canonical_key=canonical_key,
-                        max_tokens=min(1536, 128 + len(slots) * 42), user_id=user_id,
+                        system, excerpts, canonical_key=canonical_key,
+                        max_tokens=min(2048, 128 + len(slots) * 42 + len(targets) * 160), user_id=user_id,
                     )
                     novel_prose.apply_references(by_position, slots, edits)
+                    novel_prose.apply_lines(by_position, targets, edits)
             for pidx, p in enumerate(pages, 1):
                 p.pop("_intimate", None)
                 hit = by_position[pidx]

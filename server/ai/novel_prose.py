@@ -259,6 +259,7 @@ def closing_patch(text: str, suggestion: object, *, paired: bool = False) -> str
 _VAGUE = re.compile(
     r"那(?:根|颗|粒|个)?东西|那玩意儿?|那话儿|"
     r"那(?:一)?(?:根|颗|粒)(?=[，。！？、…；\s]|又|也|已经|还|正|在|硬|热|胀|顶|跳|动|被|从|快|$)|"
+    r"那一?处[^，。！？、\s「」]{1,7}的地方|那一?处(?=[，。！？、]|被|又|还)|"
     r"那(?:个地方|地方|里|处)(?=现在碰|又湿|湿了|硬邦邦|胀痛|又热|发烫)"
 )
 REFERENCE_EDITOR = (
@@ -290,6 +291,81 @@ def reference_request(chapters: list[tuple[int, str]]) -> tuple[list[tuple[int, 
     return slots, "\n\n".join(excerpts)
 
 
+LINE_EDITOR = (
+    "另有单独编号的【整句】。只替换指定的一句，不动两侧，保留人称、事实和意愿。"
+    "起笔撞句时，换成这个人此刻独有的感受，承接上文，别重说同一动作。"
+    "片尾直译要写成当事人的自然中文，保留原意及说话事实，不添事后情节。"
+    '在同一 JSON 对象增加 "lines":[{"idx":1,"text":"一个完整的替换句"}]，不要捎带前后原文。'
+)
+
+
+def line_request(rows: dict[int, dict], last_cues: Iterable[str]) -> tuple[list[tuple[int, str]], str]:
+    """Only exact narrative opening echoes and a split verbatim closing cue."""
+    targets, prompts = [], []
+    seen = set()
+    if not rows:
+        return [], ""
+    for number in sorted(rows):
+        text = rows[number]["narration"]
+        # A change of subject can hide a long verbatim opening. Do not
+        # rewrite quoted refrains, dates, short echoes or isolated fragments.
+        match = re.match(r'[^。！？\n「」“”『』"\d]{20,85}[。！？]', text)
+        if not match or len(text) < 300:
+            continue
+        sentence = match[0]
+        key = sentence[-21:]
+        if key in seen and text.count(sentence) == 1 and len(targets) < 3:
+            targets.append((number, sentence))
+            before = rows.get(number - 1, {}).get("narration", "")[-72:]
+            prompts.append(f"{len(targets)}. 起笔撞句。前章末尾 {before}\n【{sentence}】{text[len(sentence):len(sentence)+90]}")
+        seen.add(key)
+    last = max(rows)
+    text = rows[last]["narration"]
+    cues = {_plain(c) for c in list(last_cues)[-2:]}
+    for line in text.split("\n\n")[-3:]:
+        quoted = _QUOTED.findall(line)
+        if not (2 <= len(quoted) <= 3 and len(line) <= 120 and line.startswith(quoted[0])
+                and line.endswith(quoted[-1]) and text.count(line) == 1):
+            continue
+        full = _plain("".join(quoted))
+        if len(full) >= 24 and full in cues and re.search(r"的那里|那(?:根|颗)?东西|那玩意儿?", full):
+            targets.append((last, line))
+            left, _, right = text.partition(line)
+            prompts.append(f"{len(targets)}. 片尾直译。{left[-90:]}【{line}】{right[:90]}")
+    return targets, "\n\n".join(prompts)
+
+
+def apply_lines(rows: dict[int, dict], targets: list[tuple[int, str]], result: object) -> None:
+    lines = result.get("lines") if isinstance(result, dict) else None
+    if not isinstance(lines, list):
+        return
+    for i, (number, old) in enumerate(targets, 1):
+        found = [r.get("text") for r in lines if isinstance(r, dict) and type(r.get("idx")) is int and r["idx"] == i]
+        if len(found) != 1 or not isinstance(found[0], str):
+            continue
+        new = found[0].strip()
+        text = rows[number]["narration"]
+        # A revision can echo the entire old opener and append a fresh
+        # clause. Retain its time anchor only when the intervening description
+        # is exactly the recurring span. Never splice dialogue or a negation.
+        if new.startswith(old[:-1] + "，") and old.endswith("。"):
+            anchor, _, echo = old.partition("，")
+            addition = new[len(old):]
+            if (anchor.endswith(("的时候", "之时")) and 12 <= len(echo) <= 21
+                    and not re.search(r"不|没|未|却|但|才|只", echo)
+                    and not re.search(r"[「」“”]", addition)
+                    and re.fullmatch(r"[^，。！？]{6,30}[。！？]", addition)):
+                new = anchor + "，" + addition
+        if (text.count(old) != 1 or not 8 <= len(new) <= len(old) + 36 or new in text
+                or old[-21:-1] in new or re.search(r"[\\\n\r<>#{}\d【】]|那里|那东西|^抱歉|^作为AI", new)
+                or not re.search(r"[。！？…][」”』]?$", new)
+                or new.count("「") != new.count("」") or new.count("“") != new.count("”")):
+            continue
+        updated = text.replace(old, new, 1)
+        if 100 <= len(updated) <= MAX_CHAPTER_CHARS:
+            rows[number]["narration"] = updated
+
+
 def apply_references(rows: dict[int, dict], slots: list[tuple[int, int, int]], result: object) -> None:
     """Only change a uniquely addressed, preselected span. Never import a new scene."""
     edits = result.get("edits") if isinstance(result, dict) else None
@@ -315,7 +391,16 @@ def apply_references(rows: dict[int, dict], slots: list[tuple[int, int, int]], r
         if word and text[start:end] in ("那里", "那处", "那地方", "那个地方") and word in left[-8:]:
             # A named place in the same clause already supplies the referent.
             continue
-        if word and re.search(r"(?:手心|掌心|手|嘴|怀|口|眼|袋|箱|包)里$", left):
+        # Preserve modifiers between a demonstrative and the noun. The
+        # model may name the object without restating its adjective.
+        if text[start:end] in ("那根", "那颗", "那粒"):
+            modifier = re.match(r"([\u4e00-\u9fff]{1,6}的)东西", right)
+            if modifier:
+                if not word:
+                    continue
+                word = modifier[1] + word
+                right = right[modifier.end():]
+        if word and re.search(r"(?:(?:手心|掌心|手|嘴|怀|口|眼|袋|箱|包|身体)里|里面)$", left):
             word = "的" + word
         updated = left + word + right
         if updated.strip() and (len(text) < 100 or len(updated) >= 100) and len(updated) <= MAX_CHAPTER_CHARS:
