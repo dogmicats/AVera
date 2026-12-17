@@ -78,7 +78,8 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
         "runtime_sec": int(row["runtime_sec"] or 0),
         "content_type": row["content_type"] or "",
         "score": round(score, 2),
-        "poster": urls["thumb_md"] if row["poster_path"] else "",
+        "poster": (row["poster_path"] if str(row["poster_path"] or "").startswith("/api/v1/pool/art/")
+                   else urls["thumb_md"] if row["poster_path"] else ""),
         "fanart": urls["thumb_orig"] if row["fanart_path"] else "",
         "updated_at": row["updated_at"] or "",
         "marks": marks or [],
@@ -744,15 +745,16 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        with ctx.db.catalog_db() as cconn:
-            row = _resolve_item_row(cconn, item_id)
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            from server.db.personal_catalog import resolve_id
+            row = _resolve_item_row(cconn, resolve_id(cconn, principal.user_id, item_id))
             if not row:
                 raise HTTPException(status_code=404, detail="条目不存在")
         assert_item_allowed(ctx, principal, item_id=int(row["id"]))
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         from server.ingest.inventory import source_condition
         owned, _ = source_condition(None)
-        with ctx.db.catalog_db() as cconn:
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
             srcs = [
                 s
                 for s in cconn.execute(
@@ -791,9 +793,10 @@ def build_compat_router() -> APIRouter:
                 suggested_number = ident.number
         data["source_count"] = sum(bool(s["owned"]) for s in srcs)
         if not data["source_count"]:
-            with ctx.db.catalog_db() as cconn:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 attach_origins(cconn, [data])
-            if not srcs and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
+            from server.db.personal_catalog import FIRST_PERSONAL_ID
+            if not srcs and int(row["id"]) < FIRST_PERSONAL_ID and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
                 data["removal_revision"] = removal_revision(row)
         data["is_online"] = any(s["owned"] and s["is_online"] for s in srcs)
         data["needs_scrape"] = needs_scrape
@@ -843,7 +846,7 @@ def build_compat_router() -> APIRouter:
         data["my_comment_count"] = len(mine_comments)
         data["my_rating"] = ctx.discovery.get_rating(ck, user_id=principal.user_id)["score"]
         data["collection_ids"] = ctx.discovery.get_item_collections(ck, user_id=principal.user_id)["ids"]
-        cast_rows = ctx.discovery.get_item_cast(ck).get("items") or []
+        cast_rows = ctx.discovery.get_item_cast(ck, user_id=principal.user_id).get("items") or []
         cast_by_name = {str(c.get("name") or ""): c for c in cast_rows if c.get("name")}
         ordered_cast: list[dict[str, Any]] = []
         seen_cast_names: set[str] = set()
@@ -914,7 +917,7 @@ def build_compat_router() -> APIRouter:
             ]
         items: list[dict[str, Any]] = []
         if cks:
-            with ctx.db.catalog_db() as cconn:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
             items = [by_ck[ck] for ck in cks if ck in by_ck]
         return {"items": items, "total": total}
@@ -928,7 +931,7 @@ def build_compat_router() -> APIRouter:
             cks = [r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (principal.user_id,))]
         ids: list[int] = []
         if cks:
-            with ctx.db.catalog_db() as cconn:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 for i in range(0, len(cks), _SQLITE_IN_BATCH):
                     chunk = cks[i : i + _SQLITE_IN_BATCH]
                     ph = ",".join("?" * len(chunk))
@@ -944,8 +947,11 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        with ctx.db.catalog_db() as cconn:
-            row = _resolve_item_row(cconn, item_id)
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            from server.db.personal_catalog import FIRST_PERSONAL_ID, resolve_id
+            row = _resolve_item_row(cconn, resolve_id(cconn, principal.user_id, item_id))
+            if row is None and item_id >= FIRST_PERSONAL_ID:
+                raise HTTPException(404, "未找到这部作品。")
         ck = row["canonical_key"] if row else f"LEGACY-ID-{item_id}"
         with ctx.db.user_db() as uconn:
             uconn.execute(
@@ -961,8 +967,11 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        with ctx.db.catalog_db() as cconn:
-            row = _resolve_item_row(cconn, item_id)
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            from server.db.personal_catalog import FIRST_PERSONAL_ID, resolve_id
+            row = _resolve_item_row(cconn, resolve_id(cconn, principal.user_id, item_id))
+            if row is None and item_id >= FIRST_PERSONAL_ID:
+                raise HTTPException(404, "未找到这部作品。")
         ck = row["canonical_key"] if row else f"LEGACY-ID-{item_id}"
         with ctx.db.user_db() as uconn:
             uconn.execute("DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck))

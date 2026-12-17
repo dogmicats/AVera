@@ -20,7 +20,7 @@ import { STORY_STYLE_OPTIONS, ChapterVoicePicker } from '@/components/StoryReadi
 import { invalidateExperienceCapabilities, useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
-import type { StoryPage, VoiceChoice } from '@/types/amane';
+import type { StoryPage, StoryScriptResp, VoiceChoice } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
 
@@ -120,9 +120,15 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const [previous, setPrevious] = useState(false);
   const [confirmSwap, setConfirmSwap] = useState(false);
   const [progress, setProgress] = useState('');
-  const onProgress = (written: number, total: number) =>
-    setProgress(!total ? '准备素材…' : !written ? `正在安排 ${total} 章的讲述者和情节…`
-      : written < total ? `已写 ${written} / ${total} 章，正在接着写…` : '正在保存全书…');
+  const [liveDraft, setLiveDraft] = useState<StoryScriptResp | null>(null);
+  const [liveCounts, setLiveCounts] = useState<{ written: number; total: number }>({ written: 0, total: 0 });
+  const [previewNewDraft, setPreviewNewDraft] = useState(false);
+  const clearLiveProgress = () => {
+    setProgress('');
+    setLiveDraft(null);
+    setLiveCounts({ written: 0, total: 0 });
+    setPreviewNewDraft(false);
+  };
 
   const [style, setStyle] = useState<string>(() => {
     try {
@@ -187,13 +193,33 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     }
   }, [canGenerateStory, capReady, rawCachedStyles, style]);
 
+  const activeScope = `${metaId}|${effectiveStyle}|${previous ? 1 : 0}|${resumeJob}`;
+  const activeScopeRef = useRef(activeScope);
+  activeScopeRef.current = activeScope;
+  const prevScopeRef = useRef(activeScope);
+  const makeProgressHandler = (capturedScope: string, signal?: AbortSignal) =>
+    (written: number, total: number, draft?: StoryScriptResp) => {
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return;
+      setLiveCounts({ written, total });
+      if (draft && Array.isArray(draft.pages) && draft.pages.length > 0) {
+        setLiveDraft(draft);
+      }
+      setProgress(!total ? '准备素材…' : !written ? `正在安排 ${total} 章的讲述者和情节…`
+        : written < total ? `已写 ${written} / ${total} 章，正在接着写…` : '全书初稿已写完，正在润色收尾…');
+    };
+
   const storyKey = resumeJob ? [...scope, 'receipt', resumeJob] : [...scope, effectiveStyle, autoPreferCached, previous];
   const { data: story, isLoading, isError, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
-    queryFn: ({ signal }) => fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached, {
-      resumeJob, previous: resumeJob ? false : previous, readOnly: Boolean(resumeJob) || !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
-      signal, onProgress,
-    }).finally(() => setProgress('')),
+    queryFn: ({ signal }) => {
+      const capturedScope = activeScope;
+      return fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached, {
+        resumeJob, previous: resumeJob ? false : previous, readOnly: Boolean(resumeJob) || !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
+        signal, onProgress: makeProgressHandler(capturedScope, signal),
+      }).finally(() => {
+        if (!signal?.aborted && activeScopeRef.current === capturedScope) clearLiveProgress();
+      });
+    },
     enabled: canFetchStory,
     retry: false,
     refetchOnWindowFocus: false,
@@ -223,7 +249,6 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     document.addEventListener('visibilitychange', viewed);
     return () => document.removeEventListener('visibilitychange', viewed);
   }, [story, resumeJob, queryClient]);
-  const isBookMode = story?.reading === 'book' || effectiveStyle === 'ultimate';
   useEffect(() => {
     if (autoPreferCached && story?.style && STORY_STYLE_OPTIONS.some((o) => o.id === story.style) && story.style !== style) {
       setStyle(story.style);
@@ -248,10 +273,16 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   });
 
   const regenerate = useMutation({
-    mutationFn: ({ id, style: st }: { id: number; style: string }) =>
-      fetchStoryScript(id, st, true, false, { revision: story?.active_revision, onProgress }),
+    mutationFn: ({ id, style: st }: { id: number; style: string }) => {
+      const capturedScope = activeScope;
+      return fetchStoryScript(id, st, true, false, {
+        revision: story?.active_revision,
+        onProgress: makeProgressHandler(capturedScope),
+      }).finally(() => {
+        if (activeScopeRef.current === capturedScope) clearLiveProgress();
+      });
+    },
     retry: false,
-    onSettled: () => setProgress(''),
     onSuccess: (data, args) => {
       if (!data.ok) {
         pushToast(data.error || '没有写完，旧稿仍可阅读', 'danger');
@@ -271,6 +302,11 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
         'danger',
       ),
   });
+  const isStreamingDraft = Boolean(
+    liveDraft && liveDraft.pages.length > 0 && ((!story?.pages?.length) || (regenerate.isPending && previewNewDraft)),
+  );
+  const displayStory = isStreamingDraft ? liveDraft : story;
+  const isBookMode = displayStory?.reading === 'book' || effectiveStyle === 'ultimate';
   const [switching, setSwitching] = useState(0);
   const activeSwitch = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -311,17 +347,19 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       }
     }
   };
-  const voicePicker = (page: StoryPage) => !previous && story?.voice_revision && page.voice &&
+  const voicePicker = (page: StoryPage) => !isStreamingDraft && !previous && story?.voice_revision && page.voice &&
     (canGenerateStory || page.voice.saved.length > 0) ? (
       <ChapterVoicePicker key={page.voice.position} page={page} canWrite={canGenerateStory}
         disabled={isFetching} busy={switching === page.voice.position}
         onChoose={(target, write) => void changeVoice(page, target, write)} />
     ) : null;
-  const cacheBadge = story?.cached === true && story.novelized !== false ? (
+  const cacheBadge = isStreamingDraft ? (
+    <span className="rounded-full px-2 py-0.5 text-[10px] bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)]">边写边读</span>
+  ) : story?.cached === true && story.novelized !== false ? (
     <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已保存</span>
   ) : null;
 
-  const allPages = story?.pages ?? [];
+  const allPages = displayStory?.pages ?? [];
   const pages = useMemo(() => {
     if (!plotOnly) return allPages;
     const filtered = allPages.filter((p) => p.kind === 'plot');
@@ -381,6 +419,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     setConfirmRegen(false);
     setConfirmSwap(false);
   }, [style, plotOnly, metaId, previous]);
+
+  useEffect(() => {
+    if (prevScopeRef.current !== activeScope) {
+      prevScopeRef.current = activeScope;
+      clearLiveProgress();
+    }
+  }, [activeScope]);
 
   // 分幕模式下支持键盘 ← / → 翻幕
   useEffect(() => {
@@ -455,19 +500,19 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   };
 
   const displayTitle = useMemo(() => {
-    if (story?.story_title?.trim()) return story.story_title.trim();
+    if (displayStory?.story_title?.trim()) return displayStory.story_title.trim();
     let s = (detail?.title || '').trim();
     const num = (detail?.number || '').trim();
     if (num && s.toUpperCase().startsWith(num.toUpperCase())) {
       s = s.slice(num.length).replace(/^[\s\-·:：/|]+/, '').trim();
     }
     return s || '视觉小说';
-  }, [story?.story_title, detail?.title, detail?.number]);
+  }, [displayStory?.story_title, detail?.title, detail?.number]);
 
   const totalWords = useMemo(() => {
-    if (story?.word_count && story.word_count > 0) return story.word_count;
+    if (!isStreamingDraft && displayStory?.word_count && displayStory.word_count > 0) return displayStory.word_count;
     return pages.reduce((acc, p) => acc + (p.narration || '').replace(/\s+/g, '').length, 0);
-  }, [story?.word_count, pages]);
+  }, [isStreamingDraft, displayStory?.word_count, pages]);
 
   const openFrameLightbox = (pg: StoryPage, frameIdx: number) => {
     const frames = pageFrames(pg);
@@ -670,7 +715,9 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 {pages.length === 0
                   ? (detail?.number || '视觉小说')
                   : isBookMode
-                    ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''}`
+                    ? isStreamingDraft && liveCounts.total > pages.length
+                      ? `第 ${curIdx + 1}/${liveCounts.total} 章（已写 ${pages.length} 章）${detail?.number ? ` · ${detail.number}` : ''}`
+                      : `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''}`
                     : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
               </div>
             </div>
@@ -755,7 +802,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
               </GlassCapsule>
             ) : null}
 
-            {pages.length > 0 ? (
+            {pages.length > 0 && !isStreamingDraft ? (
               <div ref={exportMenuRef} className="relative">
                 <GlassCapsule
                   size="sm"
@@ -801,8 +848,31 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       </header>
 
       {regenerate.isPending && (
-        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5 text-sm text-[var(--text-dim)]">
-          {progress ? `${progress} 可离开，稍后从「写作记录」回来。` : '正在提交写作请求…'}
+        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
+          <div className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] bg-white/[0.05] px-4 py-3 text-xs text-white/80 flex flex-wrap items-center justify-between gap-2.5">
+            <span className="inline-flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin shrink-0" />
+              {progress ? `${progress} 可离开，稍后从「写作记录」回来。` : '正在提交写作请求…'}
+            </span>
+            {liveDraft && liveDraft.pages.length > 0 ? (
+              <GlassCapsule size="sm" active={previewNewDraft} onClick={() => setPreviewNewDraft((v) => !v)}>
+                {previewNewDraft ? '回到当前稿' : `先读新稿前 ${liveDraft.pages.length} 章`}
+              </GlassCapsule>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {isStreamingDraft && !regenerate.isPending && (
+        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
+          <div className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] bg-white/[0.05] px-4 py-3 text-xs text-white/80 flex items-center gap-2.5">
+            <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin shrink-0" />
+            <span>
+              {liveCounts.total > 0 && liveCounts.written >= liveCounts.total
+                ? '全书初稿已就绪，正在做最终润色，完成后自动更新…'
+                : `边写边读 · 已完稿 ${pages.length}${liveCounts.total > 0 ? ` / ${liveCounts.total}` : ''} 章，后续章节会自动续接`}
+            </span>
+          </div>
         </div>
       )}
 
@@ -819,7 +889,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           </div>
         </div>
       )}
-      {story && (story.novelized === false || story.warning) && (
+      {!isStreamingDraft && story && (story.novelized === false || story.warning) && (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-5">
           <aside role="alert" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-200 p-4 space-y-3 text-sm">
             <p>
@@ -886,7 +956,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
             }
           />
         </div>
-      ) : isLoading ? (
+      ) : isLoading && !isStreamingDraft ? (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
           <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
             <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
@@ -942,7 +1012,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 />
                 <div className="absolute bottom-3.5 left-4 flex items-center gap-2">
                   <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold tracking-wider text-[var(--ink)] bg-[#101018]/70 border border-[rgba(var(--ink-rgb),0.45)]">
-                    {story?.novelized === false ? '原始章节' : activeStyleMeta.label}
+                    {displayStory?.novelized === false ? '原始章节' : activeStyleMeta.label}
                   </span>
                   {detail?.number ? <span className="text-[11px] text-white/80 tabular-nums">{detail.number}</span> : null}
                 </div>
@@ -952,13 +1022,17 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
             <h1 className="text-2xl md:text-3xl font-bold text-[#F7F3EB] leading-snug">{displayTitle}</h1>
 
             <div className="flex items-center justify-between gap-2 text-xs text-[#A8A298] tabular-nums">
-              <span className="flex flex-wrap items-center gap-2">共 {pages.length} 章 · 约 {totalWords} 字 {cacheBadge}</span>
+              <span className="flex flex-wrap items-center gap-2">
+                {isStreamingDraft && liveCounts.total > pages.length
+                  ? `已写 ${pages.length} / ${liveCounts.total} 章`
+                  : `共 ${pages.length} 章`} · 约 {totalWords} 字 {cacheBadge}
+              </span>
             </div>
 
-            {story?.epigraph ? (
+            {displayStory?.epigraph ? (
               <div className="flex items-stretch gap-3 p-3.5 rounded-xl bg-white/[0.06]">
                 <div className="w-[2.5px] rounded-full bg-[var(--ink)]/75 shrink-0" />
-                <p className="text-[13.5px] italic text-[#D8D1C5] leading-relaxed">{story.epigraph}</p>
+                <p className="text-[13.5px] italic text-[#D8D1C5] leading-relaxed">{displayStory.epigraph}</p>
               </div>
             ) : null}
           </section>
@@ -992,7 +1066,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                       onClick={() => openFrameLightbox(pg, 0)}
                       className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in group"
                     >
-                      <img src={transport.resolveMediaUrl(frames[0])} alt="" className="w-full h-full object-cover" />
+                      <img
+                        src={transport.resolveMediaUrl(frames[0])}
+                        alt=""
+                        loading={idx > 0 ? 'lazy' : 'eager'}
+                        decoding="async"
+                        className="w-full h-full object-cover"
+                      />
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1013,7 +1093,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                             onClick={() => openFrameLightbox(pg, subIdx + 1)}
                             className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
                           >
-                            <img src={transport.resolveMediaUrl(subUrl)} alt="" className="w-full h-full object-cover" />
+                            <img
+                              src={transport.resolveMediaUrl(subUrl)}
+                              alt=""
+                              loading={idx > 0 ? 'lazy' : 'eager'}
+                              decoding="async"
+                              className="w-full h-full object-cover"
+                            />
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1063,13 +1149,27 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
             );
           })}
 
-          {/* 书末收束 */}
-          <div className="pt-6 pb-8 text-center space-y-4">
-            <div className="text-xs tracking-[0.35em] text-white/50">— 全 篇 终 —</div>
-            <PrimaryCta size="lg" onClick={() => navigate(`/play/${metaId}`)} className="w-full max-w-sm justify-center">
-              <Play className="w-4 h-4 fill-current" /> 进入正片
-            </PrimaryCta>
-          </div>
+          {/* 书末收束 / 边写边读续写提示 */}
+          {isStreamingDraft ? (
+            <div className="pt-4 pb-8">
+              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-center space-y-1.5">
+                <div className="inline-flex items-center justify-center gap-2 text-xs text-white/80">
+                  <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin" />
+                  {liveCounts.total > 0 && pages.length >= liveCounts.total
+                    ? '全书已写完，正在进行最终润色与保存…'
+                    : `正在续写第 ${pages.length + 1} 章${liveCounts.total > 0 ? `（共 ${liveCounts.total} 章）` : ''}…`}
+                </div>
+                <p className="text-[11px] text-white/45">无需刷新，后续章节写完会自动衔接在下方</p>
+              </div>
+            </div>
+          ) : (
+            <div className="pt-6 pb-8 text-center space-y-4">
+              <div className="text-xs tracking-[0.35em] text-white/50">— 全 篇 终 —</div>
+              <PrimaryCta size="lg" onClick={() => navigate(`/play/${metaId}`)} className="w-full max-w-sm justify-center">
+                <Play className="w-4 h-4 fill-current" /> 进入正片
+              </PrimaryCta>
+            </div>
+          )}
         </div>
       ) : activePage ? (
         /* === 模式 B：其余 5 种经典分幕文风（轻小说 / 女主 / 男主 / 速览 / 官能） === */

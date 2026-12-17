@@ -564,7 +564,7 @@ class DiscoveryDomainService:
             if not personal:
                 return {}
         buckets: dict[str, dict[str, Any]] = {}
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             allowed_ids: set[int] | None = None
             if allowed_library_keys is not None:
                 lkeys = sorted(allowed_library_keys)
@@ -936,7 +936,7 @@ class DiscoveryDomainService:
         tag_counts: Counter[str] = Counter()
         total_films = 0
         if resolved:
-            with self.db.catalog_db() as cconn:
+            with self.db.catalog_for_user(user_id) as cconn:
                 query = "SELECT canonical_key,tags_json,series,studio,publisher,director FROM catalog_items"
                 if allowed_library_keys is not None:
                     marks = ",".join("?" for _ in allowed_library_keys) or "NULL"
@@ -966,6 +966,7 @@ class DiscoveryDomainService:
         self,
         tags_raw: str,
         *,
+        user_id: int | None = None,
         limit: int = 40,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -975,7 +976,7 @@ class DiscoveryDomainService:
             return {"items": [], "total": 0, "tags": []}
 
         # Resolve tag IDs or direct tag names
-        tag_buckets = self._collect_native_facets("tag")
+        tag_buckets = self._collect_native_facets("tag", user_id=user_id)
         id_to_tag = {int(b["id"]): nm for nm, b in tag_buckets.items()}
         wanted_names: list[str] = []
         parsed_ids: list[int] = []
@@ -995,7 +996,7 @@ class DiscoveryDomainService:
         series_tags: dict[str, set[str]] = {}
         series_counts: Counter[str] = Counter()
         series_sample: dict[str, int] = {}
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             for r in cconn.execute(
                 "SELECT id, series, tags_json, poster_path FROM catalog_items WHERE series != '' ORDER BY id ASC"
             ):
@@ -1048,7 +1049,7 @@ class DiscoveryDomainService:
             raise ValueError(f"不支持评分的维度：{kind}")
         st = max(0, min(5, int(stars)))
         resolved = name.strip() or (
-            self._resolve_actor_name_by_id(facet_id) if kind == "actor" else self.resolve_facet_name(kind, facet_id, user_id=user_id)
+            self._resolve_actor_name_by_id(facet_id, user_id) if kind == "actor" else self.resolve_facet_name(kind, facet_id, user_id=user_id)
         ) or str(facet_id)
         now = utc_now_iso()
         with self.db.user_db() as uconn:
@@ -1089,8 +1090,8 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        native_series = set(self._collect_native_facets("series").keys())
-        native_tags = set(self._collect_native_facets("tag").keys())
+        native_series = set(self._collect_native_facets("series", user_id=user_id).keys())
+        native_tags = set(self._collect_native_facets("tag", user_id=user_id).keys())
 
         vf_cks: dict[tuple[str, str], set[str]] = {}
         with self.db.user_db() as uconn:
@@ -1119,7 +1120,7 @@ class DiscoveryDomainService:
         all_cks = sorted({ck for s in vf_cks.values() for ck in s})
         ck_poster: dict[str, str] = {}
         if all_cks and sign_fn:
-            with self.db.catalog_db() as cconn:
+            with self.db.catalog_for_user(user_id) as cconn:
                 for i in range(0, len(all_cks), 500):
                     chunk = all_cks[i : i + 500]
                     ph = ",".join("?" * len(chunk))
@@ -1148,7 +1149,7 @@ class DiscoveryDomainService:
         nm = name.strip()
         if not nm or len(nm) > 60:
             raise ValueError("名称需为 1–60 个字符")
-        if nm in self._collect_native_facets(kind):
+        if nm in self._collect_native_facets(kind, user_id=user_id):
             raise FileExistsError(f"片库中已存在同名 {kind}：{nm}")
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -1172,7 +1173,7 @@ class DiscoveryDomainService:
                 "DELETE FROM self_facets WHERE user_id = ? AND kind = ? AND name = ?",
                 (user_id, kind, src),
             )
-            native_exists = dst in self._collect_native_facets(kind)
+            native_exists = dst in self._collect_native_facets(kind, user_id=user_id)
             if not native_exists:
                 uconn.execute(
                     "INSERT OR IGNORE INTO self_facets(user_id, kind, name, created_at) VALUES(?,?,?,?)",
@@ -1247,8 +1248,8 @@ class DiscoveryDomainService:
     # 2. Actors Suite (List / Lookup / Detail / Favorite / Gallery / Stills / Series / Co-Actors / Cast)
     # ------------------------------------------------------------------
 
-    def _resolve_actor_name_by_id(self, actor_id: int) -> str:
-        with self.db.catalog_db() as cconn:
+    def _resolve_actor_name_by_id(self, actor_id: int, user_id=None) -> str:
+        with self.db.catalog_for_user(user_id) as cconn:
             r = cconn.execute("SELECT canonical_name FROM actors WHERE id = ?", (actor_id,)).fetchone()
         return str(r["canonical_name"]) if r else ""
 
@@ -1284,8 +1285,8 @@ class DiscoveryDomainService:
         self._actors_gallery.clear()
         self._actors_pages.clear()
 
-    def _actor_catalog_base(self):
-        with self.db.catalog_db() as conn:
+    def _actor_catalog_base(self, user_id):
+        with self.db.catalog_for_user(user_id) as conn:
             actors = [dict(r) for r in conn.execute(
                 "SELECT id,canonical_name,bio_json,aliases_json,gender,birthday,avatar_path,external_ids_json,updated_at FROM actors"
             )]
@@ -1358,7 +1359,7 @@ class DiscoveryDomainService:
                    birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
                    hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits)
         version = self.db.version("actors", "item_actors", "catalog_items", "actor_gallery",
-                                  "actor_favorites", "facet_rating")
+                                  "actor_favorites", "facet_rating", "personal_works", "personal_cast", "users")
         page = self._actors_pages.get_or_create(
             filters, lambda: self._filter_actors(*filters), version=(version, self._gf.get("at")),
         )
@@ -1408,7 +1409,8 @@ class DiscoveryDomainService:
         off = max(0, int(offset or 0))
         ct_allowed = content_type_filter(content_type)
         actors, counts, by_type = self._actors_base.get_or_create(
-            (), self._actor_catalog_base, version=self.db.version("actors", "item_actors", "catalog_items"),
+            (user_id,), lambda: self._actor_catalog_base(user_id),
+            version=self.db.version("actors", "item_actors", "catalog_items", "personal_works", "personal_cast", "users"),
             shared=True,
         )
         if ct_allowed:
@@ -1417,7 +1419,7 @@ class DiscoveryDomainService:
                 counts.update(by_type.get(ct, {}))
         sample_items: dict[int, list[tuple[int, str]]] = {}
         if favorite:
-            with self.db.catalog_db() as cconn:
+            with self.db.catalog_for_user(user_id) as cconn:
                 for r in cconn.execute(
                     "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
                     "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
@@ -1540,12 +1542,12 @@ class DiscoveryDomainService:
             card["_samples"] = sample_items.get(aid, [])
         return {"items": page, "total": len(out), "offset": off, "limit": lim}
 
-    def lookup_actor(self, name: str) -> dict[str, Any]:
+    def lookup_actor(self, name: str, *, user_id: int | None = None) -> dict[str, Any]:
         target = name.strip()
         if not target:
             return {"id": 0, "name": ""}
         t_low = norm_query(target).lower()
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             row = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name = ?", (target,)).fetchone()
             if row:
                 return {"id": int(row["id"]), "name": str(row["canonical_name"])}
@@ -1559,7 +1561,7 @@ class DiscoveryDomainService:
 
     def get_actor_detail(self, actor_id: int, *, user_id: int = 1,
                          allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (actor_id,)).fetchone()
             if not row:
                 raise FileNotFoundError(f"演员 #{actor_id} 不存在")
@@ -1649,7 +1651,7 @@ class DiscoveryDomainService:
         }
 
     def set_actor_favorite(self, actor_id: int, favorite: bool, *, user_id: int = 1) -> dict[str, Any]:
-        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        nm = self._resolve_actor_name_by_id(actor_id, user_id) or str(actor_id)
         now = utc_now_iso()
         with self.db.user_db() as uconn:
             if favorite:
@@ -2249,6 +2251,13 @@ class DiscoveryDomainService:
         return True
 
     def list_actor_gallery(self, actor_id: int, *, user_id: int = 1, auto_fill: bool = True) -> dict[str, Any]:
+        from server.db.personal_catalog import FIRST_PERSONAL_ID
+
+        if actor_id >= FIRST_PERSONAL_ID:
+            # A private credit is not a permission to search for photos or generate a portrait.
+            if not self._resolve_actor_name_by_id(actor_id, user_id):
+                raise FileNotFoundError("演员不存在")
+            return {"items": [], "photos": [], "total": 0}
         actor = self._actor_row(actor_id)
         name = actor["canonical_name"]
         aliases = json.loads(actor["aliases_json"] or "[]")
@@ -2916,7 +2925,7 @@ class DiscoveryDomainService:
         u = url.strip()
         if not u.startswith(("http://", "https://", "/api/")):
             raise ValueError("无效的写真图片地址")
-        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        nm = self._resolve_actor_name_by_id(actor_id, user_id) or str(actor_id)
         with self.db.user_db() as uconn:
             uconn.execute(
                 "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
@@ -2930,7 +2939,7 @@ class DiscoveryDomainService:
         url = f"/api/user/photo/{fname}"
         # Uploads and crawls can share the same SHA-1 filename.
         self._save_photo_fp(f"upload:{fname}", local_url=url)
-        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        nm = self._resolve_actor_name_by_id(actor_id, user_id) or str(actor_id)
         with self.db.user_db() as uconn:
             uconn.execute(
                 "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
@@ -2939,7 +2948,7 @@ class DiscoveryDomainService:
         return {"ok": True, "url": self._pub_url(url), "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
 
     def delete_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
-        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        nm = self._resolve_actor_name_by_id(actor_id, user_id) or str(actor_id)
         raw = url.strip()
         parsed = urllib.parse.urlsplit(raw)
         if parsed.path == "/api/user/vision/portrait":
@@ -3043,11 +3052,12 @@ class DiscoveryDomainService:
         self,
         actor_id: int,
         *,
+        user_id: int | None = None,
         limit: int = 24,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 24), 60))
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             rows = cconn.execute(
                 "SELECT ci.series AS name, COUNT(*) AS n, MAX(ci.release_date) AS last_rel, MIN(ci.id) AS sample_id "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
@@ -3069,6 +3079,7 @@ class DiscoveryDomainService:
         self,
         actor_id: int,
         *,
+        user_id: int | None = None,
         limit: int = 24,
         offset: int = 0,
         search: str = "",
@@ -3078,7 +3089,7 @@ class DiscoveryDomainService:
         off = max(0, int(offset or 0))
         q_low = norm_query(search).lower() if search else ""
         g_low = gender.strip().lower()
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             rows = cconn.execute(
                 "SELECT a.id, a.canonical_name AS name, a.gender, a.avatar_path, COUNT(*) AS shared "
                 "FROM item_actors ma JOIN actors a ON a.id = ma.actor_id "
@@ -3102,8 +3113,9 @@ class DiscoveryDomainService:
             })
         return {"items": filtered[off : off + lim], "total": len(filtered), "offset": off, "limit": lim}
 
-    def get_item_cast(self, canonical_key: str) -> dict[str, Any]:
-        with self.db.catalog_db() as cconn:
+    def get_item_cast(self, canonical_key: str, *, user_id: int | None = None) -> dict[str, Any]:
+        reader = self.db.catalog_for_user(user_id) if user_id else self.db.catalog_db()
+        with reader as cconn:
             item = cconn.execute(
                 "SELECT id, release_date, actors_json FROM catalog_items WHERE canonical_key = ?",
                 (canonical_key,),
@@ -3276,7 +3288,7 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             if not row:
                 raise FileNotFoundError(f"影片 {canonical_key} 不存在")
@@ -3575,7 +3587,7 @@ class DiscoveryDomainService:
         ids: list[int] = []
         if cks:
             ck_to_id: dict[str, int] = {}
-            with self.db.catalog_db() as cconn:
+            with self.db.catalog_for_user(user_id) as cconn:
                 for i in range(0, len(cks), 500):
                     chunk = cks[i : i + 500]
                     ph = ",".join("?" * len(chunk))

@@ -239,3 +239,75 @@ def illustration_times(cues: list, start: int, end: int, anchor: int = 0) -> lis
     first = min((ms for ms in times if ms <= mid - gap), key=lambda ms: abs(ms - (start + span // 6)))
     last = min((ms for ms in times if ms >= mid + gap), key=lambda ms: abs(ms - (start + span * 5 // 6)))
     return [first, mid, last]
+
+
+def align_illustration_times(narration: str, cues: list, start: int, end: int, anchor: int = 0) -> list[int]:
+    """Deterministically align 3 chapter frames to the opening, turning, and closing
+    thirds of the written prose via subtitle lexical overlap—without distracting the
+    prose writer with subtitle line numbers."""
+    base = illustration_times(cues, start, end, anchor)
+    if not cues or not narration or end <= start:
+        return base
+    span = end - start
+    gap = max(3500, span // 5)
+    margin = min(3000, span // 12)
+    usable = [c for c in cues if start + margin <= int(c.start_ms) < end - margin]
+    if len(usable) < 3:
+        usable = [c for c in cues if start <= int(c.start_ms) < end]
+    if len(usable) < 3:
+        return base
+
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", narration.strip()) if p.strip()]
+    if len(paras) >= 3:
+        cut1 = max(1, len(paras) // 3)
+        cut2 = max(cut1 + 1, (len(paras) * 2) // 3)
+        thirds = [" ".join(paras[:cut1]), " ".join(paras[cut1:cut2]), " ".join(paras[cut2:])]
+    else:
+        n = len(narration)
+        thirds = [narration[: n // 3], narration[n // 3 : (n * 2) // 3], narration[(n * 2) // 3 :]]
+
+    def _bigrams(text: str) -> set[str]:
+        plain = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", text).casefold()
+        return {plain[i:i + 2] for i in range(len(plain) - 1)} if len(plain) >= 2 else set()
+
+    zone_grams = [_bigrams(t) for t in thirds]
+    zone_bounds = [
+        (start, start + int(span * 0.42)),
+        (start + int(span * 0.28), start + int(span * 0.72)),
+        (start + int(span * 0.58), end - margin),
+    ]
+    picked: list[int | None] = [None, None, None]
+    for z, (lo_ms, hi_ms) in enumerate(zone_bounds):
+        grams = zone_grams[z]
+        if not grams:
+            continue
+        best_score = 0
+        best_ms: int | None = None
+        target_ms = start + int(span * (0.18 if z == 0 else 0.52 if z == 1 else 0.82))
+        for c in usable:
+            ms = int(c.start_ms)
+            if not (lo_ms <= ms <= hi_ms):
+                continue
+            cg = _bigrams(str(c.text))
+            score = len(grams & cg)
+            if score > best_score or (
+                score == best_score and score > 0 and best_ms is not None
+                and abs(ms - target_ms) < abs(best_ms - target_ms)
+            ):
+                best_score = score
+                best_ms = ms
+        if best_score >= 2:
+            picked[z] = best_ms
+
+    if not any(picked):
+        return base
+    fallback = base if len(base) == 3 else [start + span // 6, start + span // 2, start + span * 5 // 6]
+    pts = [picked[i] if picked[i] is not None else fallback[i] for i in range(3)]
+    pts.sort()
+    end_cap = max(start + 2, end - margin)
+    for k in range(1, 3):
+        if pts[k] - pts[k - 1] < gap:
+            pts[k] = min(end_cap, pts[k - 1] + gap)
+    if pts[-1] < end and len(set(pts)) == 3:
+        return pts
+    return base

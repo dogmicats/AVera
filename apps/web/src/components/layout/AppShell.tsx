@@ -17,7 +17,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
-  Radar,
   Search,
   Settings,
   SlidersHorizontal,
@@ -61,10 +60,9 @@ const NAV_GROUPS: Array<{
     ],
   },
   {
-    label: '人脉与追更',
+    label: '人脉',
     items: [
       { to: '/actors', label: '演员', icon: Users },
-      { to: '/radar', label: '订阅池', icon: Radar },
     ],
   },
   {
@@ -77,7 +75,6 @@ const MOBILE_NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
   { to: '/library', label: '片库', icon: Film },
   { to: '/discover', label: '发现', icon: Compass },
-  { to: '/radar', label: '订阅', icon: Radar },
   { to: '/mine', label: '我的', icon: User },
 ];
 
@@ -429,15 +426,16 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                     to={to}
                     end={end}
                     title={railCollapsed ? label : undefined}
-                    className={({ isActive }) =>
-                      [
+                    className={({ isActive }) => {
+                      const active = isActive || (to === '/library' && location.pathname.startsWith('/radar'));
+                      return [
                         'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
                         railCollapsed ? 'justify-center px-0' : '',
-                        isActive
+                        active
                           ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
                           : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
-                      ].join(' ')
-                    }
+                      ].join(' ');
+                    }}
                   >
                     <Icon className="w-[18px] h-[18px] shrink-0" />
                     {!railCollapsed ? <span className="truncate">{label}</span> : null}
@@ -905,7 +903,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         </main>
       </div>
 
-      {/* 窄屏响应式悬浮底栏（5 项核心主入口，高遮蔽防透字，确保我的/订阅 100% 可达） */}
+      {/* 窄屏响应式悬浮底栏（核心主入口，高遮蔽防透字） */}
       {!isImmersiveRoute ? (
         <nav className="md:hidden fixed bottom-3 inset-x-3 z-30 h-14 px-2 rounded-full glass-nav-mobile flex items-center justify-around">
           {MOBILE_NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
@@ -913,12 +911,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               key={to}
               to={to}
               end={end}
-              className={({ isActive }) =>
-                [
+              className={({ isActive }) => {
+                const active = isActive || (to === '/library' && location.pathname.startsWith('/radar'));
+                return [
                   'flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-full text-[10px] font-medium transition-colors',
-                  isActive ? 'text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.24)]' : 'text-[var(--tab-idle)]',
-                ].join(' ')
-              }
+                  active ? 'text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.24)]' : 'text-[var(--tab-idle)]',
+                ].join(' ');
+              }}
             >
               <Icon className="w-4 h-4" />
               <span>{label}</span>

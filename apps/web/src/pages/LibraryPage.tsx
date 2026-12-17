@@ -11,7 +11,6 @@ import {
 import {
   ArrowDown,
   ArrowUp,
-  BookOpen,
   ChevronDown,
   ChevronUp,
   BookmarkPlus,
@@ -45,7 +44,7 @@ import {
   previewSmartGroupV1,
 } from '@/api/averaV1';
 import { browsePageKey } from '@/api/warmRoutes';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
   EmptyGlassState,
@@ -150,7 +149,7 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode, transportCfg } = useApp();
   const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
   const owner = authUser?.user_id ?? authUser?.id ?? 0;
@@ -217,13 +216,24 @@ export const LibraryPage: React.FC = () => {
     : contentType === 'western' && westernViewMode === 'actors' ? 'western_performer' : null;
   const studioWallActive = contentType === 'western' && westernViewMode === 'studios';
   const customWallActive = Boolean(creatorKind || studioWallActive);
-  const showShelfEntry =
-    Boolean(authUser) &&
-    !transport.isDemoMode() &&
-    connected !== false &&
-    !customWallActive &&
-    !activeGroupKey &&
-    (!contentType || contentType === 'jav');
+  const summarySessionKey = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
+  const canShowPicks = Boolean(authUser) && !transport.isDemoMode() && connected !== false && !bossMode;
+  const { data: poolSummary } = useQuery({
+    queryKey: ['v1-pool-summary', summarySessionKey, transportCfg.serverBase],
+    queryFn: () =>
+      transport.request<{
+        review: number;
+        recent: number;
+        wanted: number;
+        issues: number;
+        catalog_total?: number;
+        owned?: number;
+        metadata_only?: number;
+      }>('/api/v1/pool/summary'),
+    enabled: canShowPicks,
+    retry: false,
+    staleTime: 30_000,
+  });
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
@@ -743,6 +753,19 @@ export const LibraryPage: React.FC = () => {
   const total = hasUnfetchedDiscovery
     ? Math.max(browseTotal, effectiveDiscovered, items.length)
     : Math.max(browseTotal, pinActive ? items.length : 0);
+  const summaryCatalogTotal = typeof poolSummary?.catalog_total === 'number' ? poolSummary.catalog_total : 0;
+  const summaryOwned = typeof poolSummary?.owned === 'number' ? poolSummary.owned : null;
+  const summaryMetadataOnly = typeof poolSummary?.metadata_only === 'number'
+    ? poolSummary.metadata_only
+    : Math.max(0, summaryCatalogTotal - (summaryOwned ?? 0));
+  const isZeroOwnedWithMetadata =
+    !hasActiveFilter &&
+    stock === 'owned' &&
+    !isLoading &&
+    !isError &&
+    items.length === 0 &&
+    total === 0 &&
+    summaryMetadataOnly > 0;
   const canLoadMorePage =
     Boolean(hasNextPage) && (!scanSessionActive || items.length < total || hasUnfetchedDiscovery);
   const canRefreshNextBatch =
@@ -1270,23 +1293,73 @@ export const LibraryPage: React.FC = () => {
             </h1>
             {!customWallActive ? (
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-                {total} {seriesCollapse ? '个系列' : '部'}
+                {isZeroOwnedWithMetadata
+                  ? '有片源 0 部'
+                  : `${total} ${seriesCollapse ? '个系列' : '部'}`}
               </span>
+            ) : null}
+            {canShowPicks ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="片库挑选入口"
+                  className="inline-flex items-center gap-0.5 rounded-full glass-bar edge-light-subtle p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => navigate('/library/picks?state=review')}
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium text-[var(--ink)] bg-[var(--soft)]/70 hover:bg-[var(--soft)] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>待挑选</span>
+                    {(poolSummary?.review ?? 0) > 0 ? (
+                      <span className="rounded-full bg-[var(--bg-root)]/60 px-1.5 text-[11px] tabular-nums">
+                        {poolSummary!.review}
+                      </span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/library/picks?state=recent')}
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>新收录</span>
+                    {(poolSummary?.recent ?? 0) > 0 ? (
+                      <span className="rounded-full bg-[var(--stroke)] px-1.5 text-[11px] tabular-nums">
+                        {poolSummary!.recent}
+                      </span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/library/picks?state=wanted')}
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <span>想看</span>
+                    {(poolSummary?.wanted ?? 0) > 0 ? (
+                      <span className="rounded-full bg-[var(--stroke)] px-1.5 text-[11px] tabular-nums">
+                        {poolSummary!.wanted}
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+                <GlassCapsule
+                  size="sm"
+                  dim
+                  title="关注雷达与来源管理"
+                  onClick={() => navigate('/library/picks?mode=radar')}
+                >
+                  <span>追更雷达</span>
+                  {(poolSummary?.issues ?? 0) > 0 ? (
+                    <span className="rounded-full bg-[var(--gold)]/20 px-1.5 text-[11px] text-[var(--gold)] tabular-nums">
+                      {poolSummary!.issues}
+                    </span>
+                  ) : null}
+                </GlassCapsule>
+              </div>
             ) : null}
             {!bossMode && (cfg?.owned_counts?.comic_3d ?? 0) > 0 && !customWallActive && (
               <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧</GlassCapsule>
             )}
-            {showShelfEntry ? (
-              <GlassCapsule
-                size="sm"
-                dim
-                title="查看追更订阅资料"
-                onClick={() => navigate('/radar/shelf')}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>订阅资料</span>
-              </GlassCapsule>
-            ) : null}
             {activeGroupKey ? (
               <GlassCapsule size="sm" onClick={exitGroup}>
                 退出分组 <X className="w-3 h-3" />
@@ -1955,25 +2028,42 @@ export const LibraryPage: React.FC = () => {
             ))}
           </div>
         ) : items.length === 0 ? (
-          <EmptyGlassState
-            title={
-              filters.length
-                ? '没有符合条件的影片'
-                : (discoveryEmptyMeta?.title ?? '媒体库里还没有影片')
-            }
-            desc={
-              filters.length
-                ? '试试其他关键词，或移除上方的筛选条件。'
-                : (discoveryEmptyMeta?.desc ?? '添加片库并完成扫描后，影片会显示在这里。')
-            }
-            action={
-              !filters.length && discoveryEmptyMeta?.actionLabel ? (
-                <GlassCapsule onClick={handleManualDiscoveryRefresh}>
-                  {discoveryEmptyMeta.actionLabel}
-                </GlassCapsule>
-              ) : undefined
-            }
-          />
+          isZeroOwnedWithMetadata && !scanning ? (
+            <EmptyGlassState
+              title="有片源 0 部"
+              desc={`已收录的作品暂时没有片源（当前有 ${summaryMetadataOnly} 部仅资料记录）。`}
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <PrimaryCta size="sm" onClick={() => setCriterion('stock', 'missing')}>
+                    查看仅资料（{summaryMetadataOnly}）
+                  </PrimaryCta>
+                  <GlassCapsule size="sm" onClick={() => setCriterion('stock', 'all')}>
+                    查看全部条目{summaryCatalogTotal > 0 ? `（${summaryCatalogTotal}）` : ''}
+                  </GlassCapsule>
+                </div>
+              }
+            />
+          ) : (
+            <EmptyGlassState
+              title={
+                filters.length
+                  ? '没有符合条件的影片'
+                  : (discoveryEmptyMeta?.title ?? '媒体库里还没有影片')
+              }
+              desc={
+                filters.length
+                  ? '试试其他关键词，或移除上方的筛选条件。'
+                  : (discoveryEmptyMeta?.desc ?? '添加片库并完成扫描后，影片会显示在这里。')
+              }
+              action={
+                !filters.length && discoveryEmptyMeta?.actionLabel ? (
+                  <GlassCapsule onClick={handleManualDiscoveryRefresh}>
+                    {discoveryEmptyMeta.actionLabel}
+                  </GlassCapsule>
+                ) : undefined
+              }
+            />
+          )
         ) : layout === 'masonry' ? (
           <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 gap-4 space-y-4">
             {items.map((item, idx) => (

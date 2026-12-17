@@ -48,13 +48,23 @@ def _sign_play_fn(ctx: AppContext):
     return lambda sid: ctx.sign_media_urls(0, source_id=sid)
 
 
-def resolve_ck_by_id(ctx: AppContext, item_id: int) -> tuple[int, str]:
+def resolve_ck_by_id(ctx: AppContext, item_id: int, user_id: int | None = None) -> tuple[int, str]:
     """Resolve item_id -> (canonical catalog_items.id, canonical_key) safely without dual-ID collision.
 
     Exact `catalog_items.id` match always takes priority; `legacy_metadata_id` fallback is used
     ONLY when no row has `id == item_id`, preventing newly created items from colliding with migrated IDs.
     """
     from server.domains.catalog_removal import retired
+    from server.db.personal_catalog import FIRST_PERSONAL_ID, resolve_id
+    if item_id >= FIRST_PERSONAL_ID:
+        if user_id is None:
+            raise HTTPException(404, "当前操作需要实际片源。")
+        with ctx.db.catalog_for_user(user_id) as cconn:
+            row = cconn.execute("SELECT id,canonical_key FROM catalog_items WHERE id=?",
+                                (resolve_id(cconn, user_id, item_id),)).fetchone()
+        if row is None:
+            raise HTTPException(404, "未找到这部作品。")
+        return int(row["id"]), str(row["canonical_key"])
     with ctx.db.catalog_db() as cconn:
         row = cconn.execute("SELECT id, canonical_key FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if row is None and retired(cconn, item_id):
@@ -321,7 +331,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/item/{item_id}/facets")
     def compat_item_facets(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, _user.user_id)
         assert_item_allowed(ctx, _user, item_id=item_id, canonical_key=ck)
         try:
             owner = _user.user_id if _user.auth_mode not in ("scoped_token", "cast") else 0
@@ -331,8 +341,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/item/{item_id}/cast")
     def compat_item_cast(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.discovery.get_item_cast(ck)
+        _, ck = resolve_ck_by_id(ctx, item_id, _user.user_id)
+        return ctx.discovery.get_item_cast(ck, user_id=_user.user_id)
 
     def _chapter_frame_response(
         ctx: AppContext,
@@ -399,7 +409,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     "-frames:v", "1", "-an", "-sn", "-dn", "-vf", "scale=640:-2", "-q:v", "4",
                     str(tmp_jpg),
                 ]
-                run_ffmpeg_guarded(cmd, mode="snap", timeout=6, wait_timeout=0.35, check=False)
+                run_ffmpeg_guarded(cmd, mode="snap", timeout=8, wait_timeout=10.0, check=False)
                 if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 1024:
                     tmp_jpg.replace(cache_file)
                     return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
@@ -408,6 +418,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 pass
 
         # Step 2: Zero-failure visual fallback -> distinct extrafanart still -> fanart -> poster
+        # When a real local video exists, a fallback still is only transient (e.g. queue saturation)
+        # and must NEVER be cached in browsers for 7 days as if it were the real extracted frame.
+        fallback_cache = "no-store" if local_video is not None else "public, max-age=604800"
         fallback_candidates: list[str] = []
         if item_row:
             try:
@@ -425,11 +438,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
         for raw in fallback_candidates:
             if raw.startswith(("http://", "https://")):
-                return RedirectResponse(url=ctx.public_image_url(raw), status_code=302)
+                return RedirectResponse(url=ctx.public_image_url(raw), status_code=302, headers={"Cache-Control": fallback_cache})
             p = ctx.resolve_local_media_path(raw)
             if p.is_file():
                 mt = mimetypes.guess_type(str(p))[0] or "image/jpeg"
-                return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+                return FileResponse(p, media_type=mt, headers={"Cache-Control": fallback_cache})
 
         raise HTTPException(status_code=404, detail="Chapter frame unavailable")
 
@@ -574,7 +587,52 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     ck, style=eff_style, regenerate=bool(regen), auto_prefer_cached=bool(auto),
                     user_id=principal.user_id, alongside=alongside, revision=revision, deferred=deferred,
                 )
+        def _normalize_story_pages(
+            raw_pages_in: list[dict[str, Any]],
+            init_title: str,
+            init_epigraph: str,
+        ) -> tuple[list[dict[str, Any]], str, str]:
+            out_pages: list[dict[str, Any]] = []
+            st_title = init_title
+            st_epi = init_epigraph
+            for pos, raw_pg in enumerate(raw_pages_in, 1):
+                pg = dict(raw_pg)
+                p_idx = int(pg.get("idx") or pg.get("page") or pos)
+                s_ms = int(pg.get("start_ms") or pg.get("quote_ms") or 0)
+                e_ms = int(pg.get("end_ms") or (s_ms + 60000))
+                if not st_title and pg.get("_story_title"):
+                    st_title = str(pg.get("_story_title"))
+                if not st_epi and (pg.get("_epigraph") or pg.get("epigraph")):
+                    st_epi = str(pg.get("_epigraph") or pg.get("epigraph"))
+                t0, t1, t2 = story_art.frame_slots(pg, s_ms, e_ms)
+                pg["idx"] = p_idx
+                pg["start_ms"] = s_ms
+                pg["end_ms"] = e_ms
+                pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
+                pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
+                pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}&v=2")
+                pg["frames"] = [
+                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}&v=2"),
+                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}&v=2"),
+                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}&v=2"),
+                ]
+                out_pages.append(pg)
+            return out_pages, st_title, st_epi
+
         if res.get("pending"):
+            raw_pending = list(res.get("pages") or [])
+            if raw_pending:
+                norm_pending, pend_title, pend_epi = _normalize_story_pages(
+                    raw_pending, str(res.get("story_title") or ""), str(res.get("epigraph") or "")
+                )
+                return {
+                    **res,
+                    "metadata_id": cid,
+                    "title": pend_title,
+                    "story_title": pend_title,
+                    "epigraph": pend_epi,
+                    "pages": norm_pending,
+                }
             return {**res, "metadata_id": cid}
         if not res.get("ok"):
             return {
@@ -590,32 +648,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             }
         if voices and not previous:
             chapter_voice.decorate(ctx.db, res, principal.user_id)
-        raw_pages = list(res.get("pages") or [])
-        norm_pages: list[dict[str, Any]] = []
-        story_title = str(res.get("story_title") or "")
-        epigraph = str(res.get("epigraph") or "")
-        for pos, raw_pg in enumerate(raw_pages, 1):
-            pg = dict(raw_pg)
-            p_idx = int(pg.get("idx") or pg.get("page") or pos)
-            s_ms = int(pg.get("start_ms") or pg.get("quote_ms") or 0)
-            e_ms = int(pg.get("end_ms") or (s_ms + 60000))
-            if not story_title and pg.get("_story_title"):
-                story_title = str(pg.get("_story_title"))
-            if not epigraph and (pg.get("_epigraph") or pg.get("epigraph")):
-                epigraph = str(pg.get("_epigraph") or pg.get("epigraph"))
-            t0, t1, t2 = story_art.frame_slots(pg, s_ms, e_ms)
-            pg["idx"] = p_idx
-            pg["start_ms"] = s_ms
-            pg["end_ms"] = e_ms
-            pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
-            pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
-            pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}")
-            pg["frames"] = [
-                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}"),
-                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}"),
-                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}"),
-            ]
-            norm_pages.append(pg)
+        norm_pages, story_title, epigraph = _normalize_story_pages(
+            list(res.get("pages") or []),
+            str(res.get("story_title") or ""),
+            str(res.get("epigraph") or ""),
+        )
         return {
             "ok": True,
             "metadata_id": cid,
@@ -780,14 +817,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/meta_override/{item_id}")
     def compat_meta_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        cid, ck = resolve_ck_by_id(ctx, item_id)
+        cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         res = ctx.discovery.get_meta_override(ck, user_id=principal.user_id)
         return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
 
     @router.put("/meta_override/{item_id}")
     async def compat_meta_put(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_can_edit_meta(principal)
-        cid, ck = resolve_ck_by_id(ctx, item_id)
+        cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         res = ctx.discovery.put_meta_override(ck, await request.json(), user_id=principal.user_id)
         return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
@@ -795,7 +832,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.delete("/meta_override/{item_id}")
     def compat_meta_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_can_edit_meta(principal)
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return {"ok": True, "data": ctx.discovery.delete_meta_override(ck, user_id=principal.user_id)}
 
@@ -803,7 +840,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/facets/series/by-tags")
     def compat_series_by_tags(tags: str = "", limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id)
 
     @router.get("/facets/studio/{fid}/logo")
     def compat_studio_logo_meta(fid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -940,7 +977,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/actors/lookup")
     def compat_actor_lookup(name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.lookup_actor(name)
+        return ctx.discovery.lookup_actor(name, user_id=_user.user_id)
 
     @router.get("/actors/{aid}")
     def compat_actor_detail(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -993,11 +1030,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/actors/{aid}/series")
     def compat_actor_series(aid: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_series(aid, limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.get_actor_series(aid, user_id=_user.user_id, limit=limit, sign_fn=_sign_fn(ctx))
 
     @router.get("/actors/{aid}/co-actors")
     def compat_actor_co(aid: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_co_actors(aid, limit=limit, offset=offset, search=search, gender=gender)
+        return ctx.discovery.get_actor_co_actors(aid, user_id=_user.user_id, limit=limit, offset=offset, search=search, gender=gender)
 
     @router.get("/vision/portrait")
     def portrait(src: str, box: str = "", mode: str = "crop", actor_id: int = 0, item_id: int = 0,
@@ -1573,13 +1610,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/collections/of/{item_id}")
     def compat_coll_of(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.get_item_collections(ck, user_id=principal.user_id)
 
     @router.put("/collections/of/{item_id}")
     async def compat_coll_of_set(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         body = await request.json()
         assert_item_allowed(ctx, principal, canonical_key=ck)
         ids = body.get("ids") if isinstance(body, dict) else None
@@ -1595,13 +1632,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/watch_later/{item_id}")
     def compat_wl_add(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        cid, ck = resolve_ck_by_id(ctx, item_id)
+        cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         res = ctx.discovery.add_watch_later(ck, user_id=principal.user_id)
         return {**res, "id": cid}
 
     @router.delete("/watch_later/{item_id}")
     def compat_wl_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        cid, ck = resolve_ck_by_id(ctx, item_id)
+        cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         res = ctx.discovery.remove_watch_later(ck, user_id=principal.user_id)
         return {**res, "id": cid}
 
@@ -1611,19 +1648,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/ratings/{item_id}")
     def compat_rating_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.get_rating(ck, user_id=principal.user_id)
 
     @router.put("/ratings/{item_id}")
     def compat_rating_put(item_id: int, body: EditStars, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.set_rating(ck, body.score, user_id=principal.user_id, previous_score=body.previous_score)
 
     @router.delete("/ratings/{item_id}")
     def compat_rating_del(item_id: int, previous_score: int | None = Query(None, ge=0, le=5), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+        _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
         assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.set_rating(ck, 0, user_id=principal.user_id, previous_score=previous_score)
 

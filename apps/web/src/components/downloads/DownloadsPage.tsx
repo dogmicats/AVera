@@ -41,6 +41,7 @@ import type {
   InstallableReceiver,
 } from '@/api/downloads';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { ArrivalLibrary } from './ArrivalLibrary';
 import { BatchDestination } from './BatchDestination';
 import { RoutePreferences } from './RoutePreferences';
 import { ProviderAccess } from './ProviderAccess';
@@ -468,6 +469,7 @@ function CloudDownloads({
   const [retargetTasks, setRetargetTasks] = useState<DownloadTask[] | null>(null);
   const [selectedRetargetIds, setSelectedRetargetIds] = useState<string[]>([]);
   const [batchEditing, setBatchEditing] = useState<boolean>(false);
+  const [arrivalOpenId, setArrivalOpenId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
 
@@ -498,6 +500,7 @@ function CloudDownloads({
       setFolderTask(null);
       setRetargetTasks(null);
       setSelectedRetargetIds([]);
+      setArrivalOpenId(null);
       setSettingsOpen(false);
     }
     if (prevSessionKeyRef.current !== sessionKey) {
@@ -506,12 +509,14 @@ function CloudDownloads({
       setFolderTask(null);
       setRetargetTasks(null);
       setSelectedRetargetIds([]);
+      setArrivalOpenId(null);
       setSettingsOpen(false);
     }
   }, [isBossMode, authUser, sessionKey]);
 
   useEffect(() => {
     setSelectedRetargetIds([]);
+    setArrivalOpenId(null);
   }, [tab, offset]);
 
   useEffect(() => {
@@ -521,6 +526,7 @@ function CloudDownloads({
         setFolderTask(null);
         setRetargetTasks(null);
         setSelectedRetargetIds([]);
+        setArrivalOpenId(null);
       }
     };
     const onPageHide = () => {
@@ -528,6 +534,7 @@ function CloudDownloads({
       setFolderTask(null);
       setRetargetTasks(null);
       setSelectedRetargetIds([]);
+      setArrivalOpenId(null);
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
@@ -613,7 +620,7 @@ function CloudDownloads({
   // Refresh the host's queue, never a provider or a login ticket. Leave
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
-    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || batchEditing || busyAction ||
+    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || batchEditing || arrivalOpenId || busyAction ||
         settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
@@ -639,7 +646,7 @@ function CloudDownloads({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
-      folderTask, retargetTasks, batchEditing, settingsOpen, fetchList]);
+      folderTask, retargetTasks, batchEditing, arrivalOpenId, settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -1173,7 +1180,7 @@ function CloudDownloads({
                     <Link to="/downloads?tab=links&add=1" className="inline-flex items-center gap-2 font-medium text-[var(--ink)]">
                       <Link2 className="size-4" />先收集链接
                     </Link>
-                    <p className="text-xs leading-5 text-[var(--text-dim)]">粘贴链接，稍后复制到常用软件。<Link className="inline-block underline underline-offset-4" to="/radar?mode=pool">去订阅池选资源</Link></p>
+                    <p className="text-xs leading-5 text-[var(--text-dim)]">粘贴链接，稍后复制到常用软件。<Link className="inline-block underline underline-offset-4" to="/library/picks">去片库选资源</Link></p>
                   </div>
                   <button type="button" onClick={handleOpenSettingsPanel} className="flex flex-col gap-2 rounded-xl bg-[var(--soft)] p-3 text-left text-sm">
                     <span className="inline-flex items-center gap-2 font-medium"><Download className="size-4" />连接云下载服务</span>
@@ -1595,17 +1602,31 @@ function CloudDownloads({
                     const needsProviderSetup =
                       !isProviderUnavailable &&
                       (task.state === 'waiting_login' || task.state === 'waiting_destination');
+                    const isDemoMode = transportCfg.mode === 'demo';
                     const isDownloaded = task.state === 'downloaded';
-                    const needsInboxMapping =
-                      !isBossMode && !isProviderUnavailable && isDownloaded && task.match_state === 'mapping';
+                    const canPairArrival =
+                      isAdmin &&
+                      !isBossMode &&
+                      !isDemoMode &&
+                      !isProviderUnavailable &&
+                      isDownloaded &&
+                      task.match_state === 'mapping' &&
+                      task.can_pair_arrival === true;
+                    const legacyInboxMapping =
+                      !isBossMode &&
+                      !isProviderUnavailable &&
+                      isDownloaded &&
+                      task.match_state === 'mapping' &&
+                      task.can_pair_arrival === undefined;
                     const isIndexedWaiting = !isBossMode && isDownloaded && task.match_state === 'indexed';
                     const reasonText = isBossMode ? '' : task.reason.trim();
                     const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
-                    const checkHintText =
-                      task.check_hint?.trim() ||
-                      (isDownloaded && allowedActions.includes('check')
-                        ? '核对只复查已有索引，不重下，不触发扫描'
-                        : '');
+                    const checkHintText = isBossMode
+                      ? ''
+                      : task.check_hint?.trim() ||
+                        (isDownloaded && !isIndexedWaiting && allowedActions.includes('check')
+                          ? '核对只复查已有索引，不重下，不触发扫描'
+                          : '');
                     const canOpenMatchedFile =
                       !isBossMode &&
                       task.state === 'completed' &&
@@ -1831,7 +1852,7 @@ function CloudDownloads({
                           stateMeta.actionHint ||
                           isProviderUnavailable ||
                           isIndexedWaiting ||
-                          needsInboxMapping ||
+                          legacyInboxMapping ||
                           checkHintText) && (
                           <div
                             className="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
@@ -1873,7 +1894,7 @@ function CloudDownloads({
                               )}
                               {isAdmin && isIndexedWaiting && !isBossMode && (
                                 <p className="text-[11px] text-[var(--text-dim)]">
-                                  <Link to="/admin?tab=sources" className="underline underline-offset-4">查看扫描进度</Link>
+                                  <Link to="/admin?tab=sources" className="underline underline-offset-4">查看片库来源</Link>
                                 </p>
                               )}
                               {checkHintText && (
@@ -1883,7 +1904,7 @@ function CloudDownloads({
                               )}
                             </div>
 
-                            {needsInboxMapping && !isBossMode ? (
+                            {legacyInboxMapping && !isBossMode ? (
                               <button
                                 type="button"
                                 onClick={() => handleOpenProviderSettings(task.provider)}
@@ -1911,6 +1932,19 @@ function CloudDownloads({
                               </button>
                             ) : null}
                           </div>
+                        )}
+
+                        {canPairArrival && (
+                          <ArrivalLibrary
+                            taskId={task.task_id}
+                            disabled={anyActionBusy}
+                            onPaired={handleSilentRefresh}
+                            onOpenChange={(isOpen) =>
+                              setArrivalOpenId((prev) =>
+                                isOpen ? task.task_id : prev === task.task_id ? null : prev,
+                              )
+                            }
+                          />
                         )}
 
                         {/* Backend-allowed actions only */}

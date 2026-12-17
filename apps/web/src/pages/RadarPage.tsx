@@ -1,16 +1,29 @@
 import { SaveResource } from '@/components/downloads/SaveResource';
 import { downloadChoices } from '@/api/downloads';
 import { PoolHandoff, describeResource } from '@/components/PoolHandoff';
+import {
+  PoolReviewAutoToggle,
+  PoolReviewCardDetails,
+  PoolReviewCover,
+  PoolReviewDialog,
+  PoolReviewEnableConfirmBanner,
+  cleanPoolCardTitle,
+  formatPoolReleaseDate,
+  usePoolReviewController,
+  type PoolItemsResponseWithReview,
+  type PoolReviewItem,
+} from '@/components/PoolReview';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import type { SniffSource } from '@/api/averaV1';
 import React, { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ClipboardCopy,
   GalleryHorizontalEnd,
   LayoutGrid,
@@ -32,7 +45,6 @@ import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/ty
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import { isShelfNumber } from '@/api/radarShelf';
 import {
-  batchDecidePoolItems,
   createRadarSubscription,
   deleteRadarSubscription,
   fetchRadarSubscriptions,
@@ -42,7 +54,6 @@ import {
   type RadarSyncStatus,
   type RadarKind,
   createOrUpdatePoolChannel,
-  decidePoolItem,
   fetchPoolChannels,
   fetchPoolItems,
   listReceivingTools,
@@ -69,20 +80,97 @@ import {
 } from '@/components/ui/GlassKit';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { SubscriptionReviewEntries } from '@/components/plugins/SubscriptionReviewEntries';
+import { WorkSources, type PoolIntakeFeed } from '@/components/WorkSources';
 
 type MainMode = 'radar' | 'pool' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
-type PoolDecision = 'wanted' | 'ignored' | 'skipped';
+type PoolDecision = 'want' | 'tombstone' | 'defer' | 'cancel' | 'undo' | 'revert';
 type PoolLink = NonNullable<PoolItem['links']>[number] & { badges?: string[] };
 
-// 部分来源将海报、链接和版本对比放在导入时的原始资料中。
-type ReviewItem = PoolItem & {
+interface PoolSummaryCounts {
+  review: number;
+  recent: number;
+  wanted: number;
+  issues: number;
+}
+
+const VALID_POOL_STATES = new Set(['', 'review', 'recent', 'history', 'wanted', 'deferred', 'fulfilled', 'needs_review', 'new', 'upgrade_available']);
+function parsePoolStateParam(raw: string | null): string | undefined {
+  if (raw == null) return undefined;
+  const clean = raw.trim();
+  if (!clean || clean === 'all') return '';
+  return VALID_POOL_STATES.has(clean) ? clean : undefined;
+}
+
+async function postPoolDecisionV1(
+  itemId: number,
+  decision: PoolDecision,
+  revision?: string,
+): Promise<Record<string, unknown>> {
+  const payload: Record<string, unknown> = { decision };
+  if (revision) payload.revision = revision;
+  return transport.request(`/api/v1/pool/items/${itemId}/decide`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+async function postPoolBatchDecideV1(payload: {
+  item_ids: number[];
+  decision: 'want' | 'tombstone' | 'defer';
+  trigger_action?: string;
+  revisions?: Record<number, string>;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/pool/items/batch-decide', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+function extractBatchFailedIds(result: Record<string, unknown>, requested: number[]): number[] {
+  const allowed = new Set(requested);
+  const found = new Set<number>();
+  const addId = (raw: unknown) => {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && allowed.has(n)) found.add(n);
+  };
+  for (const field of ['failed_ids', 'failed_item_ids'] as const) {
+    const arr = result[field];
+    if (Array.isArray(arr)) arr.forEach(addId);
+  }
+  if (Array.isArray(result.errors)) {
+    for (const err of result.errors) {
+      if (err && typeof err === 'object') {
+        const rec = err as Record<string, unknown>;
+        addId(rec.item_id ?? rec.id);
+      }
+    }
+  }
+  if (Array.isArray(result.results)) {
+    for (const row of result.results) {
+      if (row && typeof row === 'object') {
+        const rec = row as Record<string, unknown>;
+        if (rec.ok === false || rec.failed === true || Boolean(rec.error) || rec.status === 'failed' || rec.status === 'conflict') {
+          addId(rec.item_id ?? rec.id);
+        }
+      }
+    }
+  }
+  return Array.from(found);
+}
+
+// 部分来源将链接和版本对比放在导入时的原始资料中；补资料字段通过交叉类型接入。
+type ReviewItem = PoolReviewItem<PoolItem> & {
   payload?: {
     poster_url?: string;
     links?: string[];
     compare?: { current_label?: string; incoming_label?: string };
   };
 };
+
+function historicalDecision(item: ReviewItem) {
+  return ['queued', 'verify', 'uncertain', 'ignored'].includes(item.work?.stage ?? '');
+}
 
 const kindLabels: Record<RadarKind, string> = {
   actor: '演员',
@@ -370,25 +458,32 @@ const FALLBACK_CHANNELS: PoolChannelConfig[] = Object.entries(CHANNEL_LABELS).fi
   channel, name, is_builtin: true, enabled: true, dispatch_mode: 'manual_review',
 }));
 
+const isFeedChannel = (channel: string) => channel.startsWith('@feed.');
+
 function channelLabel(channel: string, name?: string) {
+  if (isFeedChannel(channel)) {
+    return name && name !== channel && !isFeedChannel(name) ? name : '订阅来源';
+  }
   if (Object.hasOwn(CHANNEL_LABELS, channel)) return CHANNEL_LABELS[channel];
   if (name && name !== channel) return name;
   return channel?.startsWith('custom:') ? channel.slice(7) : '其他来源';
 }
 
 const POOL_FILTERS = [
-  { key: '', label: '全部' },
-  { key: 'new', label: '待审' },
-  { key: 'upgrade_available', label: '可洗版' },
+  { key: 'review', label: '待挑选' },
+  { key: 'recent', label: '新收录' },
   { key: 'wanted', label: '想看' },
-  { key: 'deferred', label: '延后' },
-  { key: 'fulfilled', label: '已入库' },
+  { key: 'deferred', label: '稍后决定' },
+  { key: 'history', label: '历史回填' },
+  { key: 'fulfilled', label: '已有片源' },
+  { key: '', label: '全部状态' },
 ];
 
 const STATE_LABELS: Record<string, string> = {
-  new: '待审', pending: '待审', upgrade_available: '待审',
-  wanted: '已想看', deferred: '已延后', tombstoned: '已忽略',
-  owned_sufficient: '已入库', fulfilled: '已入库',
+  new: '待挑选', pending: '待挑选', review: '待挑选', upgrade_available: '待挑选',
+  recent: '新收录', history: '历史回填', needs_review: '待核对',
+  wanted: '想看', deferred: '稍后决定', tombstoned: '已跳过',
+  owned_sufficient: '已有片源', fulfilled: '已有片源',
 };
 
 const MIN_RES_OPTIONS: ReadonlyArray<[WaitTarget['min_resolution'], string]> = [[0, '画质不限'], [720, '至少720p'], [1080, '至少1080p'], [2160, '至少4K']];
@@ -428,6 +523,7 @@ const stripRawUri = (s: unknown) => String(s || '').replace(RAW_URI_RE, '').repl
 const formatOrigin = (raw: string, chs: PoolChannelConfig[]) => {
   const v = stripRawUri(raw);
   if (!v) return '';
+  if (isFeedChannel(v)) return '订阅来源';
   if (Object.hasOwn(CHANNEL_LABELS, v)) return CHANNEL_LABELS[v];
   const name = chs.find(c => c.channel === v)?.name;
   return name && name !== v ? name : v.startsWith('custom:') ? v.slice(7) : v === 'creator_clue' || v === 'creator_sniff' ? '创作者线索' : v;
@@ -1183,11 +1279,27 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   );
 }
 
+interface PoolViewSnapshot {
+  mode: MainMode;
+  channel: string;
+  stateFilter: string;
+  poolSearch: string;
+  query: string;
+  offset: number;
+  poolView: PoolView;
+  reviewedIds: number[];
+  anchorKey?: string;
+}
+const poolViewCache = new Map<string, PoolViewSnapshot>();
+
 const pageSize = 36;
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const { pushToast, authUser, connected, transportCfg, openLightbox } = useApp();
+  const location = useLocation();
+  const navType = useNavigationType();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isPicksRoute = location.pathname.startsWith('/library/picks');
+  const { pushToast, authUser, bossMode, connected, transportCfg, openLightbox } = useApp();
   const canOpenShelf = Boolean(authUser) && !transport.isDemoMode() && connected !== false;
   const isAdmin = authUser?.role === 'admin';
   const [confirmBatchIgnore, setConfirmBatchIgnore] = useState(false);
@@ -1196,17 +1308,54 @@ export const RadarPage: React.FC = () => {
   authKeyRef.current = authKey;
   const prevAuthKeyRef = React.useRef(authKey);
   const saveReqIdRef = React.useRef(0);
+  const decideReqRef = React.useRef(0);
+  const decideBusyRef = React.useRef(false);
+  const latestItemRevisionRef = React.useRef<Map<number, { authKey: string; revision: string }>>(new Map());
+  const batchReqRef = React.useRef(0);
+  const bossModeRef = React.useRef(bossMode);
+  bossModeRef.current = bossMode;
+  const poolTabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
+  const workSourcesAnchorRef = React.useRef<HTMLDivElement>(null);
+  const [feedLabels, setFeedLabels] = useState<Record<string, string>>({});
+  const hasActorParam = Boolean(Number(searchParams.get('actor_id') || 0));
+  const rawUrlMode = searchParams.get('mode');
+  const parsedUrlState = parsePoolStateParam(searchParams.get('state'));
+  const urlChannelParam = searchParams.get('channel');
+  const focusKey = searchParams.get('key')?.trim().slice(0, 96);
+  const initialMode: MainMode = hasActorParam
+    ? 'radar'
+    : (rawUrlMode === 'radar' || rawUrlMode === 'pool' || rawUrlMode === 'tombstones')
+      ? rawUrlMode
+      : parsedUrlState !== undefined
+        ? 'pool'
+        : isPicksRoute
+          ? 'pool'
+          : 'radar';
+  const rawSnap = authUser && !hasActorParam && navType === 'POP' ? poolViewCache.get(authKey) : undefined;
+  const initialStateFilter = parsedUrlState !== undefined
+    ? parsedUrlState
+    : (rawSnap && rawSnap.mode === 'pool' ? rawSnap.stateFilter : 'review');
+  const initialChannel = urlChannelParam !== null
+    ? urlChannelParam
+    : (rawSnap && rawSnap.stateFilter === initialStateFilter ? rawSnap.channel : '');
+  const initialPopSnap = rawSnap && rawSnap.stateFilter === initialStateFilter && rawSnap.channel === initialChannel
+    ? rawSnap
+    : undefined;
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
-  const [mode, setMode] = useState<MainMode>(() => searchParams.get('mode') === 'pool' ? 'pool' : 'radar');
-  const [offset, setOffset] = useState(0);
-  const [query, setQuery] = useState('');
-  const [poolSearch, setPoolSearch] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [mode, setMode] = useState<MainMode>(initialMode);
+  const [offset, setOffset] = useState(() => initialPopSnap?.offset ?? 0);
+  const [query, setQuery] = useState(() => focusKey || initialPopSnap?.query || '');
+  const [poolSearch, setPoolSearch] = useState(() => focusKey || initialPopSnap?.poolSearch || '');
   const [handingOff, setHandingOff] = useState(false);
   const poolTop = React.useRef<HTMLElement>(null);
-  const [channel, setChannel] = useState('');
-  const [stateFilter, setStateFilter] = useState('');
-  const [poolView, setPoolView] = useState<PoolView>('cards');
-  const [reviewedIds, setReviewedIds] = useState<number[]>([]);
+  const [channel, setChannel] = useState(initialChannel);
+  const [stateFilter, setStateFilter] = useState(initialStateFilter);
+  const [poolView, setPoolView] = useState<PoolView>(() => initialPopSnap?.poolView ?? 'cards');
+  const [reviewedIds, setReviewedIds] = useState<number[]>(() => initialPopSnap?.reviewedIds ?? []);
+  const [previewPoolAnchor, setPreviewPoolAnchor] = useState<{ id: number; canonicalKey: string } | null>(null);
+  const previewTriggerRef = React.useRef<HTMLElement | null>(null);
+  const pendingAnchorRef = React.useRef<string>(initialPopSnap?.anchorKey ?? '');
   const [deciding, setDeciding] = useState(false);
   const [ignoredSearch, setIgnoredSearch] = useState('');
   const [batchMode, setBatchMode] = useState(false);
@@ -1223,6 +1372,10 @@ export const RadarPage: React.FC = () => {
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
   const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null;
+  const busyRef = React.useRef(busy);
+  busyRef.current = busy;
+  const poolViewRef = React.useRef<PoolView>(poolView);
+  poolViewRef.current = poolView;
   const sniffSequence = React.useRef(0);
   const [sniffIssues, setSniffIssues] = useState<Record<string, SniffSource[]>>({});
   const [sniffedMap, setSniffedMap] = useState<Record<string, PoolLink[]>>({});
@@ -1263,25 +1416,54 @@ export const RadarPage: React.FC = () => {
   const [preview, setPreview] = useState<RadarItem | null>(null);
   const [sniffing, setSniffing] = useState('');
 
-  const { data: poolRes, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
-    queryKey: ['v1-pool-items', channel, stateFilter, poolSearch, offset],
+  const { data: poolResRaw, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
+    queryKey: ['v1-pool-items', authKey, channel, stateFilter, poolSearch, offset],
     queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: pageSize, offset, search: poolSearch }),
-    enabled: !transport.isDemoMode() && mode === 'pool',
+    enabled: !transport.isDemoMode() && mode === 'pool' && !bossMode,
+  });
+  const poolRes = poolResRaw as (PoolItemsResponseWithReview<NonNullable<typeof poolResRaw>> & { selected_source?: string }) | undefined;
+
+  const { data: poolSummary } = useQuery({
+    queryKey: ['v1-pool-summary', authKey, transportCfg.serverBase],
+    queryFn: () => transport.request<PoolSummaryCounts>('/api/v1/pool/summary'),
+    enabled: canOpenShelf && !bossMode,
+    retry: false,
+    staleTime: 30_000,
   });
 
   const { data: poolChannelsRaw = [], refetch: refetchChannels } = useQuery({
-    queryKey: ['v1-pool-channels'],
+    queryKey: ['v1-pool-channels', authKey],
     queryFn: fetchPoolChannels,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && !bossMode,
   });
 
   const poolChannels: PoolChannelConfig[] = poolChannelsRaw.length > 0 ? poolChannelsRaw : FALLBACK_CHANNELS;
-  const activeChannelObj = channel ? poolChannels.find((c) => c.channel === channel) : undefined;
-  const pendingCount = poolChannelsRaw.some(ch => ch.pending_count != null)
-    ? poolChannelsRaw.reduce((total, ch) => total + (ch.pending_count ?? 0), 0)
-    : poolRes?.counts && Object.keys(poolRes.counts).length
-      ? (poolRes.counts.new ?? 0) + (poolRes.counts.upgrade_available ?? 0)
-      : poolRes?.total;
+  // 个人细分订阅来源（@feed. 开头）仅用于筛选，绝不作为可配置派发策略的频道。
+  const activeChannelObj = channel && !isFeedChannel(channel)
+    ? poolChannels.find((c) => c.channel === channel)
+    : undefined;
+  const resolveActiveChannelLabel = (ch: string) => {
+    if (!ch) return '全部来源';
+    if (isFeedChannel(ch)) {
+      const cached = feedLabels[ch]?.trim();
+      if (cached && !isFeedChannel(cached)) return cached;
+      const fromServer = typeof poolRes?.selected_source === 'string' ? poolRes.selected_source.trim() : '';
+      if (fromServer && !isFeedChannel(fromServer)) return fromServer;
+      return '已选订阅来源';
+    }
+    return channelLabel(ch, poolChannels.find((c) => c.channel === ch)?.name);
+  };
+  // 严格优先顶层去重 counts.review 与 /api/v1/pool/summary，绝不将可能重叠的频道计数相加。
+  const pendingCount =
+    typeof poolRes?.counts?.review === 'number' && !channel && !poolSearch
+      ? poolRes.counts.review
+      : typeof poolSummary?.review === 'number'
+        ? poolSummary.review
+        : typeof poolRes?.counts?.review === 'number'
+          ? poolRes.counts.review
+          : poolRes?.counts && Object.keys(poolRes.counts).length
+            ? (poolRes.counts.new ?? 0) + (poolRes.counts.pending ?? 0) + (poolRes.counts.upgrade_available ?? 0)
+            : undefined;
   const tools = useQuery({
     queryKey: ['pool-tools', authKey, transportCfg.serverBase, authUser?.role], queryFn: listReceivingTools,
     enabled: !transport.isDemoMode() && mode === 'pool', staleTime: 0, refetchOnMount: 'always',
@@ -1315,8 +1497,11 @@ export const RadarPage: React.FC = () => {
     setPolicyMaxPerRun(String(f.max_per_run ?? 20));
   }, [activeChannelObj]);
 
-  const poolItems: ReviewItem[] = poolRes?.items ?? [];
-  const selectedOnPage = poolItems.filter(it => selectedIds.includes(it.id)).map(it => it.id);
+  const poolItems: ReviewItem[] = poolError || bossMode ? [] : (poolRes?.items ?? []);
+  const poolItemsRef = React.useRef<ReviewItem[]>(poolItems);
+  poolItemsRef.current = poolItems;
+  const selectable = poolItems.filter(it => !historicalDecision(it) && it.state !== 'fulfilled');
+  const selectedOnPage = selectable.filter(it => selectedIds.includes(it.id)).map(it => it.id);
   const batchActive = batchMode || selectedIds.length > 0;
   const selectedBatchTool = moreBatchTools && poolPluginActions.find(
     a => `${a.plugin_id}:${a.id}` === batchActionSpec,
@@ -1348,13 +1533,83 @@ export const RadarPage: React.FC = () => {
   const pager = pageCount > 1 && (
     <div className="flex flex-wrap items-center justify-center gap-2 text-xs tabular-nums">
       <GlassCapsule size="sm" disabled={busy || offset === 0} onClick={() => pageTo(offset - pageSize)}>上一页</GlassCapsule>
-      <label>第 <select value={pageNumber} aria-label="待审池页码" disabled={busy}
+      <label>第 <select value={pageNumber} aria-label="挑选列表页码" disabled={busy}
         className="rounded-lg px-2 py-1 bg-[var(--bg-raised)]" onChange={e => pageTo((Number(e.target.value) - 1) * pageSize)}>
         {Array.from({ length: pageCount }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
       </select> / {pageCount} 页</label>
       <GlassCapsule size="sm" disabled={busy || !poolRes?.has_more} onClick={() => pageTo(offset + pageSize)}>下一页</GlassCapsule>
     </div>
   );
+  const prevLocSearchRef = React.useRef(`${location.pathname}${location.search}`);
+  const syncPicksUrl = (nextMode: MainMode, nextState: string, nextChannel: string) => {
+    if (!isPicksRoute) return;
+    const next = new URLSearchParams();
+    if (nextMode === 'radar') {
+      next.set('mode', 'radar');
+      if (actorId > 0) next.set('actor_id', String(actorId));
+    } else if (nextMode === 'tombstones') {
+      next.set('mode', 'tombstones');
+    } else {
+      next.set('state', nextState || 'all');
+      if (nextChannel) next.set('channel', nextChannel);
+    }
+    const qs = next.toString();
+    prevLocSearchRef.current = `${location.pathname}${qs ? `?${qs}` : ''}`;
+    setSearchParams(next, { replace: true });
+  };
+
+  // 旧入口 /radar?mode=pool 直达片库挑选页，保留状态与来源过滤参数。
+  useEffect(() => {
+    if (isPicksRoute || hasActorParam || rawUrlMode !== 'pool') return;
+    const next = new URLSearchParams();
+    const st = parsedUrlState !== undefined ? (parsedUrlState || 'all') : 'review';
+    next.set('state', st);
+    if (urlChannelParam) next.set('channel', urlChannelParam);
+    navigate(`/library/picks?${next.toString()}`, { replace: true });
+  }, [isPicksRoute, hasActorParam, rawUrlMode, parsedUrlState, urlChannelParam, navigate]);
+
+  // 当在同一路由下切换查询参数（如从片库点新收录/待挑选/想看或浏览器前进后退）时同步视图。
+  useEffect(() => {
+    const locSig = `${location.pathname}${location.search}`;
+    if (prevLocSearchRef.current === locSig) return;
+    prevLocSearchRef.current = locSig;
+    const params = new URLSearchParams(location.search);
+    const nextHasActor = Boolean(Number(params.get('actor_id') || 0));
+    const nextUrlMode = params.get('mode');
+    const nextUrlState = parsePoolStateParam(params.get('state'));
+    const nextUrlChannel = params.get('channel');
+    const nextMode: MainMode = nextHasActor
+      ? 'radar'
+      : (nextUrlMode === 'radar' || nextUrlMode === 'pool' || nextUrlMode === 'tombstones')
+        ? nextUrlMode
+        : nextUrlState !== undefined
+          ? 'pool'
+          : location.pathname.startsWith('/library/picks')
+            ? 'pool'
+            : 'radar';
+    setMode(nextMode);
+    if (nextHasActor) {
+      setActorId(Number(params.get('actor_id') || 0) || 0);
+    }
+    if (nextMode === 'pool') {
+      const targetState = nextUrlState !== undefined ? nextUrlState : 'review';
+      const targetChannel = nextUrlChannel !== null ? nextUrlChannel : '';
+      const snap = authUser && navType === 'POP' ? poolViewCache.get(authKey) : undefined;
+      const matchedSnap = snap && snap.stateFilter === targetState && snap.channel === targetChannel ? snap : undefined;
+      setStateFilter(targetState);
+      setChannel(targetChannel);
+      setOffset(matchedSnap?.offset ?? 0);
+      setReviewedIds(matchedSnap?.reviewedIds ?? []);
+      const focus = params.get('key')?.trim().slice(0, 96);
+      setQuery(focus || matchedSnap?.query || '');
+      setPoolSearch(focus || matchedSnap?.poolSearch || '');
+      if (matchedSnap?.poolView) setPoolView(matchedSnap.poolView);
+      pendingAnchorRef.current = matchedSnap?.anchorKey ?? '';
+      exitBatch();
+      setPreviewPoolAnchor(null);
+    }
+  }, [location.pathname, location.search, navType, authUser, authKey]);
+
   const selectChannel = (next: string) => {
     setOffset(0);
     setChannel(next);
@@ -1362,6 +1617,16 @@ export const RadarPage: React.FC = () => {
     setCreatePoolOpen(false);
     setReviewedIds([]);
     exitBatch();
+    syncPicksUrl('pool', stateFilter, next);
+  };
+
+  const selectStateFilter = (nextState: string) => {
+    if (stateFilter === nextState) return;
+    setOffset(0);
+    setStateFilter(nextState);
+    setReviewedIds([]);
+    exitBatch();
+    syncPicksUrl('pool', nextState, channel);
   };
 
   const toggleSelectPoolId = (id: number) =>
@@ -1369,35 +1634,61 @@ export const RadarPage: React.FC = () => {
 
   const handleBatchDecide = async (decision: 'want' | 'tombstone' | 'defer') => {
     if (!selectedOnPage.length || busy || poolError) return;
+    const reqId = ++batchReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    const revisions: Record<number, string> = {};
+    for (const it of poolItems) {
+      if (selectedOnPage.includes(it.id) && it.work?.revision) {
+        revisions[it.id] = it.work.revision;
+      }
+    }
     setBatchBusy(true);
     try {
-      const result = await batchDecidePoolItems({
+      const result = await postPoolBatchDecideV1({
         item_ids: selectedOnPage,
         decision,
         trigger_action: decision === 'want' && selectedBatchTool ? batchActionSpec : undefined,
+        ...(Object.keys(revisions).length > 0 ? { revisions } : {}),
       });
+      if (batchReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+      selectedOnPage.forEach((id) => latestItemRevisionRef.current.delete(id));
       const failed = Number(result.failed || 0);
       const deliveryFailed = Number(result.delivery_failed || 0);
       const deliveryUnknown = Number(result.delivery_unknown || 0);
-      const action = decision === 'want' ? '加入想看' : decision === 'tombstone' ? '忽略' : '延后';
+      const action = decision === 'want' ? '加入想看' : decision === 'tombstone' ? '跳过' : '设为稍后决定';
       const toolIssue = [deliveryFailed > 0 ? `${deliveryFailed} 部交付失败` : '', deliveryUnknown > 0 ? `${deliveryUnknown} 部结果不明` : ''].filter(Boolean).join('、');
-      if (failed) pushToast(toolIssue ? `有 ${failed} 部未能${action}；其余仅想看已保留（${toolIssue}）` : `有 ${failed} 部未能${action}，请刷新后重试`, 'danger');
-      else if (toolIssue) pushToast(`仅想看已保留：${toolIssue}，未确认交付完成`, deliveryFailed > 0 ? 'danger' : 'info');
-      else if (decision === 'want' && selectedBatchTool) pushToast(`已将 ${selectedOnPage.length} 部加入想看并交给工具，待文件出现`, 'accent');
-      else pushToast(`已将 ${selectedOnPage.length} 部作品${action}`, 'accent');
-      exitBatch();
+      if (failed) {
+        const failedIds = extractBatchFailedIds(result, selectedOnPage);
+        setSelectedIds(failedIds.length > 0 ? failedIds : selectedOnPage);
+        setBatchMode(true);
+        pushToast(
+          toolIssue
+            ? `有 ${failed} 部未能${action}（已保留选中）；其余仅想看已保留（${toolIssue}）`
+            : `有 ${failed} 部未能${action}，已保留失败项，请刷新核对后重试`,
+          'danger',
+        );
+      } else {
+        if (toolIssue) pushToast(`仅想看已保留：${toolIssue}，未确认交付完成`, deliveryFailed > 0 ? 'danger' : 'info');
+        else if (decision === 'want' && selectedBatchTool) pushToast(`已将 ${selectedOnPage.length} 部加入想看并交给工具，待文件出现`, 'accent');
+        else pushToast(`已将 ${selectedOnPage.length} 部作品${action}`, 'accent');
+        exitBatch();
+      }
       await refreshPoolAndRadar();
     } catch (e) {
-      pushToast(`批量操作失败，${radarError(e)}`, 'danger');
+      if (batchReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        pushToast(`批量操作失败，${radarError(e)}`, 'danger');
+      }
     } finally {
-      setBatchBusy(false);
+      if (batchReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        setBatchBusy(false);
+      }
     }
   };
 
   const { data: tombstones = [], refetch: refetchTombstones, isLoading: ignoredLoading, isError: ignoredError } = useQuery({
-    queryKey: ['v1-pool-tombstones'],
+    queryKey: ['v1-pool-tombstones', authKey],
     queryFn: fetchPoolTombstones,
-    enabled: !transport.isDemoMode() && mode === 'tombstones',
+    enabled: !transport.isDemoMode() && mode === 'tombstones' && !bossMode,
   });
 
   const {
@@ -1417,30 +1708,157 @@ export const RadarPage: React.FC = () => {
   const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
   const syncing = startingSync || running;
 
-  const swipeCandidates = poolItems.filter(it => !reviewedIds.includes(it.id) &&
-    (!it.state || ['pending', 'new', 'wanted', 'upgrade_available'].includes(it.state) ||
+  const swipeCandidates = selectable.filter(it => !reviewedIds.includes(it.id) &&
+    (!it.state || ['pending', 'new', 'review', 'recent', 'history', 'wanted', 'upgrade_available', 'needs_review'].includes(it.state) ||
       (stateFilter === 'deferred' && it.state === 'deferred')));
   const currentSwipe = poolError ? undefined : swipeCandidates[0];
-  const handleDecision = async (item: PoolItem, decision: PoolDecision) => {
-    if (busy) return;
+  const poolReview = usePoolReviewController({
+    active: mode === 'pool' && !poolError,
+    authorized: canOpenShelf,
+    authKey,
+    bossMode,
+    demoMode: transport.isDemoMode(),
+    poolView,
+    pageScopeKey: `${mode}|${channel}|${stateFilter}|${poolSearch}|${offset}|${poolView}`,
+    items: poolItems,
+    activeSwipeId: currentSwipe?.id ?? null,
+    reviewSettings: poolRes?.review_settings ?? null,
+    refreshingPool,
+    onRefresh: () => refetchPool(),
+    pushToast,
+  });
+  const openPoolPreview = (item: ReviewItem, trigger: HTMLElement | null) => {
+    previewTriggerRef.current = trigger;
+    setPreviewPoolAnchor({ id: item.id, canonicalKey: item.canonical_key });
+  };
+  const closePoolPreview = () => {
+    setPreviewPoolAnchor(null);
+    const trigger = previewTriggerRef.current;
+    if (trigger && trigger.isConnected) {
+      window.requestAnimationFrame(() => trigger.focus({ preventScroll: true }));
+    }
+  };
+  const openPoolArchive = (itemId: number, hasFiles: boolean) => {
+    const matched = poolItems.find(x => x.work?.item_id === itemId || x.matched_item_id === itemId);
+    if (authUser && prevAuthKeyRef.current === authKey) {
+      poolViewCache.set(authKey, {
+        mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
+        anchorKey: matched?.canonical_key || '',
+      });
+    }
+    navigate(hasFiles ? `/item/${itemId}?tab=files` : `/item/${itemId}`);
+  };
+  const previewPoolItem = previewPoolAnchor !== null && mode === 'pool' && !bossMode && !poolError
+    ? (poolItems.find(x => previewPoolAnchor.canonicalKey && x.canonical_key === previewPoolAnchor.canonicalKey)
+        ?? poolItems.find(x => x.id === previewPoolAnchor.id)
+        ?? null)
+    : null;
+  useEffect(() => {
+    if (previewPoolAnchor === null) return;
+    if (bossMode || poolError || mode !== 'pool' || !previewPoolItem) {
+      setPreviewPoolAnchor(null);
+    }
+  }, [bossMode, poolError, mode, previewPoolItem, previewPoolAnchor]);
+  useEffect(() => {
+    if (mode !== 'pool' || !pendingAnchorRef.current || poolItems.length === 0) return;
+    const anchor = pendingAnchorRef.current;
+    pendingAnchorRef.current = '';
+    window.requestAnimationFrame(() => {
+      const nodes = document.querySelectorAll<HTMLElement>('[data-canonical-key]');
+      for (const el of nodes) {
+        if (el.dataset.canonicalKey === anchor) {
+          el.scrollIntoView({ block: 'nearest' });
+          break;
+        }
+      }
+    });
+  }, [mode, poolItems]);
+  useEffect(() => {
+    if (!authUser) {
+      poolViewCache.clear();
+      return;
+    }
+    if (prevAuthKeyRef.current !== authKey) return;
+    const prevAnchor = poolViewCache.get(authKey)?.anchorKey;
+    poolViewCache.set(authKey, {
+      mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
+      anchorKey: prevAnchor,
+    });
+  }, [authUser, authKey, mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds]);
+  const handleDecision = async (item: ReviewItem, decision: PoolDecision, previousRevision?: string) => {
+    if (decideBusyRef.current || busyRef.current || historicalDecision(item) || bossModeRef.current || transport.isDemoMode()) return;
+    const reqId = ++decideReqRef.current;
+    const reqAuthKey = authKeyRef.current;
     const label = item.number || item.canonical_key;
+    decideBusyRef.current = true;
     setDeciding(true);
     try {
-      await decidePoolItem(item.id, decision);
-      pushToast(
-        decision === 'wanted' ? `${label} 已加入想看` : decision === 'ignored' ? `${label} 已忽略` : `已跳过 ${label}`,
-        decision === 'wanted' ? 'accent' : 'info',
-      );
+      const receipt = await postPoolDecisionV1(item.id, decision, previousRevision || item.work?.revision);
+      if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+      const msg = decision === 'want'
+        ? `${label} 已加入想看`
+        : decision === 'tombstone'
+          ? `${label} 已跳过`
+          : decision === 'defer'
+            ? `${label} 已设为稍后决定`
+            : decision === 'cancel'
+              ? `${label} 已取消想看（保留档案，不影响已有下载）`
+              : decision === 'revert' ? `${label} 已撤销上次选择` : `${label} 已恢复待挑选`;
+      const next = typeof receipt.revision === 'string' ? receipt.revision : '';
+      latestItemRevisionRef.current.set(item.id, { authKey: reqAuthKey, revision: next });
+      pushToast(msg, decision === 'want' ? 'accent' : 'info', next && decision !== 'revert' ? {
+        label: '撤销', run: () => {
+          handleUndoFromToastRef.current(item, next, reqAuthKey);
+        },
+      } : undefined);
       // 操作会改变服务端排序，按已审 ID 前进，避免刷新后跳过下一部。
-      if (poolView === 'swipe') setReviewedIds(prev => [...prev, item.id]);
+      if (poolViewRef.current === 'swipe') setReviewedIds(prev => decision === 'revert'
+        ? prev.filter(id => id !== item.id) : [...prev, item.id]);
       setSelectedIds(prev => prev.filter(id => id !== item.id));
       await refreshPoolAndRadar();
     } catch (e) {
-      pushToast(`操作失败，${radarError(e)}`, 'danger');
+      if (decideReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        const status = e && typeof e === 'object' ? Number((e as { status?: unknown }).status ?? 0) : 0;
+        const msg = e instanceof Error ? e.message : '';
+        if (decision === 'revert' && (status === 409 || status === 400 || status === 412 || /revision|变化|冲突/i.test(msg))) {
+          latestItemRevisionRef.current.delete(item.id);
+          pushToast(`${label} 的状态已变化，无法撤销旧选择`, 'info');
+        } else {
+          pushToast(`操作失败，${radarError(e)}`, 'danger');
+        }
+        void refreshPool();
+      }
     } finally {
-      setDeciding(false);
+      if (decideReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        decideBusyRef.current = false;
+        setDeciding(false);
+      }
     }
   };
+
+  const handleUndoFromToast = (item: ReviewItem, targetRevision: string, reqAuthKey: string) => {
+    if (authKeyRef.current !== reqAuthKey || bossModeRef.current || transport.isDemoMode()) return;
+    const label = item.number || item.canonical_key;
+    if (decideBusyRef.current || busyRef.current) {
+      pushToast('正在处理上一项操作，请稍后再撤销', 'info');
+      return;
+    }
+    const tracked = latestItemRevisionRef.current.get(item.id);
+    if (tracked && (tracked.authKey !== reqAuthKey || tracked.revision !== targetRevision)) {
+      pushToast(`${label} 的状态已变化，无法撤销旧选择`, 'info');
+      return;
+    }
+    const live = poolItemsRef.current.find(x => x.id === item.id);
+    if (live?.work?.revision && live.work.revision !== targetRevision) {
+      latestItemRevisionRef.current.set(item.id, { authKey: reqAuthKey, revision: live.work.revision });
+      pushToast(`${label} 的状态已变化，无法撤销旧选择`, 'info');
+      void refreshPool();
+      return;
+    }
+    void handleDecision(item, 'revert', targetRevision);
+  };
+  const handleUndoFromToastRef = React.useRef(handleUndoFromToast);
+  handleUndoFromToastRef.current = handleUndoFromToast;
 
   useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); }, [mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
   useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
@@ -1500,7 +1918,7 @@ export const RadarPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || createPoolOpen || policyOpen || targetOpenId !== null) return;
+    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || moreOpen || createPoolOpen || policyOpen || targetOpenId !== null || previewPoolAnchor !== null || poolReview.confirmEnableOpen || poolReview.confirmItemId !== null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
       if (document.querySelector('dialog[data-review-page][open]')) return;
@@ -1508,11 +1926,41 @@ export const RadarPage: React.FC = () => {
       const key = e.key.toLowerCase();
       if (key !== 'y' && key !== 's' && key !== 'n') return;
       e.preventDefault();
-      void handleDecision(currentSwipe, key === 'y' ? 'wanted' : key === 's' ? 'skipped' : 'ignored');
+      void handleDecision(currentSwipe, key === 'y' ? 'want' : key === 's' ? 'defer' : 'tombstone');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, poolView, currentSwipe, busy, drawer, createPoolOpen, policyOpen, targetOpenId]);
+  }, [mode, poolView, currentSwipe, busy, drawer, moreOpen, createPoolOpen, policyOpen, targetOpenId, previewPoolAnchor, poolReview.confirmEnableOpen, poolReview.confirmItemId]);
+
+  const openResources = async (item: ReviewItem) => {
+    if (!authUser || bossMode || sniffing || transport.isDemoMode()) return;
+    const seq = ++sniffSequence.current;
+    const owner = authKeyRef.current;
+    const key = item.canonical_key;
+    setSniffing(key);
+    try {
+      const data = await transport.request<{ canonical_key: string; items: PoolLink[] }>(
+        `/api/v1/pool/items/${item.id}/resources`, { method: 'POST', body: '{}' },
+      );
+      if (seq !== sniffSequence.current || owner !== authKeyRef.current || data.canonical_key !== key) return;
+      const found = data.items.filter(link => /^(magnet:\?|ed2k:\/\/)/i.test(link.uri));
+      if (!found.length) pushToast('原来的资源已变化，请刷新作品。', 'info');
+      setSniffedMap(prev => ({ ...prev, [key]: found }));
+    } catch {
+      if (seq === sniffSequence.current && owner === authKeyRef.current) {
+        pushToast('暂时无法查看这部的资源，刷新后可再试。', 'danger');
+      }
+    } finally {
+      if (seq === sniffSequence.current) setSniffing('');
+    }
+  };
+
+  useEffect(() => {
+    if (!bossMode) return;
+    sniffSequence.current += 1;
+    setSniffedMap({});
+    setSniffing('');
+  }, [bossMode]);
 
   const handleSniff = async (ck: string, source?: SniffSource) => {
     const seq = ++sniffSequence.current;
@@ -1596,11 +2044,12 @@ export const RadarPage: React.FC = () => {
     staleTime: 0,
   });
 
-  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels', 'v1-pool-tombstones', 'discovery-updates'].map(key =>
+  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels', 'v1-pool-tombstones', 'v1-pool-summary', 'v1-pool-intake', 'discovery-updates'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
   const refreshPoolAndRadar = () => Promise.all([
     refreshPool(),
     qc.invalidateQueries({ queryKey: ['radar', 'feed'] }),
+    qc.invalidateQueries({ queryKey: ['work-intent'] }),
   ]);
   const restore = useMutation({
     mutationFn: restoreTombstone,
@@ -1626,6 +2075,10 @@ export const RadarPage: React.FC = () => {
     prevAuthKeyRef.current = authKey;
     sniffSequence.current += 1;
     saveReqIdRef.current += 1;
+    decideReqRef.current += 1;
+    decideBusyRef.current = false;
+    latestItemRevisionRef.current.clear();
+    batchReqRef.current += 1;
     syncReqIdRef.current += 1;
     syncActiveRef.current = false;
     syncStartedAtRef.current = 0;
@@ -1637,16 +2090,50 @@ export const RadarPage: React.FC = () => {
     setTarget('');
     setPost('');
     setSaving(false);
+    setDeciding(false);
+    setBatchBusy(false);
     setStartingSync(false);
     setSyncLabel('');
     setSyncTargetActorId(null);
     setPreview(null);
+    setPreviewPoolAnchor(null);
+    previewTriggerRef.current = null;
+    pendingAnchorRef.current = '';
+    if (prevKey !== authKey) {
+      poolViewCache.delete(prevKey);
+      setFeedLabels({});
+      qc.removeQueries({ queryKey: ['v1-pool-items', prevKey] });
+      qc.removeQueries({ queryKey: ['v1-pool-channels', prevKey] });
+      qc.removeQueries({ queryKey: ['v1-pool-tombstones', prevKey] });
+      qc.removeQueries({ queryKey: ['v1-pool-summary', prevKey] });
+      qc.removeQueries({ queryKey: ['v1-pool-intake', prevKey] });
+    }
     if (prevKey !== 'anon' && prevKey !== authKey) {
       setActorId(0);
       setRadarTab('all');
+      setOffset(0);
+      setQuery('');
+      setPoolSearch('');
+      setChannel('');
+      setStateFilter('review');
+      setReviewedIds([]);
+      setSelectedIds([]);
+      setBatchMode(false);
+      setBatchActionSpec('');
+      setMoreBatchTools(false);
+      setMoreOpen(false);
     }
     return () => { sniffSequence.current += 1; };
   }, [authKey]);
+
+  // 窄屏横向筛选条：切页或返回定位后确保当前选中 role="tab" 可见。
+  useEffect(() => {
+    if (mode !== 'pool') return;
+    const tabEl = poolTabRefs.current[stateFilter || 'all'];
+    if (tabEl && typeof tabEl.scrollIntoView === 'function') {
+      tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [mode, stateFilter, channel]);
   useEffect(() => {
     if (!radarData) return;
     if (running) {
@@ -1829,10 +2316,17 @@ export const RadarPage: React.FC = () => {
         if (!added && !skipped) throw new Error('没有识别到番号，请使用 ABC-123 格式');
         pushToast(`已添加 ${added} 条，跳过已入库或已过滤的 ${skipped} 条`, added ? 'accent' : 'info');
         setPost('');
-        setQuery(''); setPoolSearch(''); selectChannel('manual_mcp');
+        setQuery(''); setPoolSearch('');
+        setOffset(0);
+        setChannel('manual_mcp');
         setStateFilter('');
+        setPolicyOpen(false);
+        setCreatePoolOpen(false);
+        setReviewedIds([]);
+        exitBatch();
         setPoolView('cards');
         setMode('pool');
+        syncPicksUrl('pool', '', 'manual_mcp');
         await refreshPoolAndRadar();
       }
       if (saveReqIdRef.current === reqId && authKeyRef.current === reqAuthKey) {
@@ -2014,21 +2508,33 @@ export const RadarPage: React.FC = () => {
   const switchTab = (next: MainMode) => {
     if (mode === next) return;
     setDrawer(null);
+    setMoreOpen(false);
     setPolicyOpen(false);
     setCreatePoolOpen(false);
     exitBatch();
     setReviewedIds([]);
+    if (!isPicksRoute && next === 'pool') {
+      const nextParams = new URLSearchParams();
+      nextParams.set('state', stateFilter || 'review');
+      if (channel) nextParams.set('channel', channel);
+      navigate(`/library/picks?${nextParams.toString()}`);
+      return;
+    }
     setMode(next);
+    syncPicksUrl(next, stateFilter, channel);
   };
 
-  const renderPoolCard = (item: ReviewItem) => {
-    const it = { ...item, cover: item.cover || item.payload?.poster_url };
+  const renderPoolCard = (it: ReviewItem) => {
     const untitledClue = /^CR-[0-9A-F]{24}$/.test(it.canonical_key);
     const number = untitledClue ? '待确认作品' : it.number || it.canonical_key;
+    const cleanedTitle = cleanPoolCardTitle(it.title, number);
     const source = channelLabel(it.source_channel, poolChannels.find(ch => ch.channel === it.source_channel)?.name);
     const uniqueOrigins = Array.from(new Set((it.origins ?? []).map(o => formatOrigin(o, poolChannels)).filter(Boolean)));
-    const displaySource = source === '其他来源' && uniqueOrigins[0] ? uniqueOrigins[0] : source;
-    const extraOrigins = uniqueOrigins.filter(o => o !== displaySource);
+    const rawSourceLabel = typeof it.source_label === 'string' ? it.source_label.trim() : '';
+    const cleanSourceLabel = rawSourceLabel && !isFeedChannel(rawSourceLabel) ? rawSourceLabel : '';
+    const displaySource = cleanSourceLabel || (source === '其他来源' && uniqueOrigins[0] ? uniqueOrigins[0] : source);
+    const historyOnly = historicalDecision(it);
+    const canChoose = !historyOnly && it.state !== 'fulfilled';
     const clueNotes = safeClueNotes(it.clue_notes);
     const delivery = it.delivery;
     const deliveryDetail = delivery ? stripRawUri(delivery.message) : '';
@@ -2038,7 +2544,7 @@ export const RadarPage: React.FC = () => {
     const upgrade = !!it.upgrade_available || it.state === 'upgrade_available';
     const importedLinks = Array.isArray(it.payload?.links) ? it.payload.links : [];
     const existingLinks = it.links?.length ? it.links : importedLinks
-      .filter(uri => /^(magnet:|ed2k:)/i.test(uri)).map(uri => ({ uri }));
+      .filter(uri => typeof uri === 'string' && /^(magnet:|ed2k:)/i.test(uri)).map(uri => ({ uri }));
     const resources: PoolLink[] = sniffedMap[it.canonical_key]?.length ? sniffedMap[it.canonical_key] : existingLinks;
     const sniffButton = !untitledClue && (
       <GlassCapsule size="sm" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(it.canonical_key)}>
@@ -2046,65 +2552,104 @@ export const RadarPage: React.FC = () => {
         {sniffing === it.canonical_key ? '嗅探中…' : swipe ? '嗅探磁力' : '磁力'}
       </GlassCapsule>
     );
-    const canWaitTarget = canEditWaitTarget(it);
+    const canCardSniff = !swipe && !historyOnly && !bossMode && canChoose && !untitledClue;
+    const cardSniffIconButton = canCardSniff && (
+      <button
+        type="button"
+        disabled={!!sniffing || transport.isDemoMode()}
+        aria-label={sniffing === it.canonical_key ? '正在搜索磁力资源' : '搜索磁力资源'}
+        title={sniffing === it.canonical_key ? '正在搜索磁力资源…' : '搜索磁力资源'}
+        onClick={() => void handleSniff(it.canonical_key)}
+        className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/45 text-[var(--text-dim)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {sniffing === it.canonical_key ? <RefreshCw className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
+      </button>
+    );
+    const hasCardResourceRow = !historyOnly && !bossMode && (resources.length > 0 || !!it.work?.resource_count);
+    const canWaitTarget = !historyOnly && canEditWaitTarget(it);
     const targetSummary = formatWaitTarget(it.wait_target);
     const statusTags = getPoolStatusTags(it);
-    const canOpenFiles = Boolean(it.owned && it.matched_item_id && it.matched_item_id > 0);
+    const releaseInfo = formatPoolReleaseDate(it.release_date);
+    const isReviewLikeState = !it.state || ['new', 'pending', 'review', 'upgrade_available'].includes(it.state);
+    const showCardState = stateFilter === '' || !isReviewLikeState;
     const targetOpen = canWaitTarget && targetOpenId === it.id;
     const isOwned = Boolean(it.owned) || it.state === 'owned_sufficient' || it.state === 'fulfilled';
 
     return (
-      <article key={it.id} className={`group glass-card flex min-w-0 flex-col overflow-hidden ${swipe ? 'mx-auto max-w-xl edge-light' : ''} ${checked ? 'ring-2 ring-[var(--ink)]' : ''}`}>
-        <div className="relative aspect-[16/9] overflow-hidden bg-linear-to-br from-[var(--soft)] via-[var(--card)] to-[var(--bg-root)]">
-          <div className="absolute inset-0 grid place-items-center px-4" aria-hidden="true">
-            <strong className="max-w-full truncate font-mono text-2xl tracking-wider text-[var(--ink)]">{number}</strong>
-          </div>
-          {it.cover && <img key={it.cover} src={transport.resolveMediaUrl(it.cover)} alt={number}
-            loading={swipe ? 'eager' : 'lazy'} onError={e => { e.currentTarget.hidden = true; }}
-            className="absolute inset-0 w-full h-full object-cover object-[50%_20%]" />}
-          <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-1.5 p-2.5 text-[11px] font-medium">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate rounded-full bg-[var(--bg-root)]/80 px-2 py-1 backdrop-blur-md" title={displaySource}>{displaySource}</span>
-              <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-1 text-[var(--ink)]">{STATE_LABELS[it.state] || '待审'}</span>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {upgrade && <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-root)]/90 px-2 py-1 text-[var(--gold)]">
+      <article
+        key={it.id}
+        data-canonical-key={it.canonical_key}
+        ref={!swipe ? poolReview.registerVisibleNode(it.id) : undefined}
+        className={`group glass-card flex min-w-0 flex-col overflow-hidden ${swipe ? 'mx-auto max-w-xl edge-light' : ''} ${checked ? 'ring-2 ring-[var(--ink)]' : ''}`}
+      >
+        <PoolReviewCover
+          authKey={authKey}
+          itemId={it.id}
+          cover={it.cover}
+          number={number}
+          swipe={swipe}
+          canLoadImages={poolReview.canLoadImages}
+          onOpenPreview={(el) => openPoolPreview(it, el)}
+          topLeft={
+            <>
+              <span className="truncate rounded-full bg-[var(--bg-root)]/75 px-2 py-0.5 text-[var(--text-dim)] backdrop-blur-md" title={displaySource}>{displaySource}</span>
+              {showCardState && (
+                <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-0.5 text-[var(--ink)]">{STATE_LABELS[it.state] || '待挑选'}</span>
+              )}
+            </>
+          }
+          topRight={
+            <>
+              {upgrade && <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-root)]/90 px-2 py-0.5 text-[var(--gold)]">
                 <Sparkles className="size-3" /> 可洗版
               </span>}
-              {!swipe && <label className={`cursor-pointer items-center rounded-lg bg-[var(--bg-root)]/75 p-1.5 ${batchActive ? 'flex' : 'hidden group-hover:flex'}`}>
+              {!swipe && canChoose && <label className={`cursor-pointer items-center rounded-lg bg-[var(--bg-root)]/75 p-1 ${batchActive ? 'flex' : 'hidden group-hover:flex'}`}>
                 <input type="checkbox" aria-label={`选择 ${number}`} checked={checked} disabled={busy}
                   onChange={() => toggleSelectPoolId(it.id)} className="size-4 cursor-pointer accent-[var(--accent)]" />
               </label>}
-            </div>
-          </div>
-          <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 bg-linear-to-t from-[var(--bg-root)]/90 to-transparent px-3 pb-2.5 pt-8">
-            <strong className="truncate font-mono text-sm tracking-wide">{it.cover && number}</strong>
-            <span className="shrink-0 text-xs tabular-nums">{swipe ? `剩余 ${swipeCandidates.length} 部` : it.release_date}</span>
-          </div>
-        </div>
+            </>
+          }
+          bottomRight={swipe ? `剩余 ${swipeCandidates.length} 部` : releaseInfo.text}
+        />
 
-        <div className={`flex flex-1 flex-col gap-3 ${swipe ? 'p-4 sm:p-5' : 'p-3'}`}>
+        <div className={`flex flex-col gap-2 ${swipe ? 'p-4' : 'p-3 pt-2.5'}`}>
           <div className="flex items-start justify-between gap-2">
-            <h3 className={`line-clamp-2 break-words font-semibold ${swipe ? 'text-base' : 'min-h-10 text-sm leading-5'}`}>
-              {it.title || it.actor_name || number}
-            </h3>
-            {swipe && <div className="shrink-0">{sniffButton}</div>}
+            <button
+              type="button"
+              onClick={(e) => openPoolPreview(it, e.currentTarget)}
+              className="min-w-0 flex-1 cursor-pointer text-left"
+            >
+              <h3 className={`line-clamp-2 break-words font-semibold hover:text-[var(--ink)] transition-colors ${swipe ? 'text-base leading-snug' : 'text-sm leading-snug'}`}>
+                {cleanedTitle || clueNotes[0] || <span className="font-normal text-[var(--text-dim)]">{number}</span>}
+              </h3>
+            </button>
+            {swipe ? <div className="shrink-0">{sniffButton}</div> : !hasCardResourceRow ? cardSniffIconButton : null}
           </div>
-          {upgrade && <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--gold)]/25 bg-[var(--gold)]/10 px-2.5 py-2 text-xs text-[var(--gold)]">
+          <PoolReviewCardDetails
+            item={it}
+            number={number}
+            channelSource={displaySource}
+            swipe={swipe}
+            demoMode={transport.isDemoMode()}
+            busy={busy}
+            controller={poolReview}
+            onOpenPreview={(el) => openPoolPreview(it, el)}
+            onOpenArchive={openPoolArchive}
+          />
+          {upgrade && <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--gold)]/25 bg-[var(--gold)]/10 px-2.5 py-1.5 text-xs text-[var(--gold)]">
             <span>库内 · {it.owned_summary || comparison?.current_label || '已有版本'}</span>
             {!!it.owned_marks?.length && <MarkBadges marks={it.owned_marks} size="xs" />}
             <span>→ {comparison?.incoming_label || '更高画质'}</span>
           </div>}
-          {(statusTags.length > 0 || targetSummary || canOpenFiles) && (
+          {(statusTags.length > 0 || targetSummary) && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] leading-4">
               {statusTags.map(([text, tone]) => <span key={text} className={`rounded-full px-2 py-0.5 font-medium ${tone}`}>{text}</span>)}
               {targetSummary && <span className="rounded-full border border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 px-2 py-0.5 text-[var(--text-dim)]" title="已选等待条件">{it.target_met ? '' : '等 '}{targetSummary}</span>}
-              {canOpenFiles && <button type="button" onClick={() => navigate(`/item/${it.matched_item_id}?tab=files`)} className="ml-auto shrink-0 cursor-pointer text-[var(--ink)] hover:underline">查看文件 ›</button>}
             </div>
           )}
-          {it.source_label && <div className="text-[11px] text-[var(--text-dim)] break-words">{it.source_label}</div>}
-          {extraOrigins.length > 0 && <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-dim)]" title={uniqueOrigins.join(' · ')}><span className="max-w-full truncate rounded-full bg-[var(--stroke)] px-2 py-0.5">另见：{extraOrigins.slice(0, 2).join(' · ')}{extraOrigins.length > 2 ? ` +${extraOrigins.length - 2}` : ''}</span></div>}
-          {clueNotes.length > 0 && <p className="truncate text-[11px] text-[var(--text-dim)]" title={clueNotes.join(' · ')}>线索：{clueNotes.slice(0, 2).join(' · ')}{clueNotes.length > 2 ? ` +${clueNotes.length - 2}` : ''}</p>}
+          {!it.plot && cleanedTitle && clueNotes.length > 0 && (
+            <p className="line-clamp-1 text-[11px] text-[var(--text-dim)]" title={clueNotes.join(' · ')}>线索：{clueNotes[0]}</p>
+          )}
           {sniffNotice(it.canonical_key)}
           {delivery && (
             <div className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] ${delivery.state === 'failed' ? 'border-[var(--danger)]/30 bg-[var(--danger)]/10 text-[var(--danger)]' : delivery.state === 'unknown' ? 'border-[var(--gold)]/30 bg-[var(--gold)]/10 text-[var(--gold)]' : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 text-[var(--text-dim)]'}`}>
@@ -2118,12 +2663,23 @@ export const RadarPage: React.FC = () => {
             </div>
           )}
 
-          {resources.length > 0 && <div className="space-y-1 text-xs">
-            <div className="flex items-center justify-between pb-1 text-[var(--text-dim)]">
+          {!historyOnly && !bossMode && !resources.length && !!it.work?.resource_count && (
+            <div className="flex items-center justify-between gap-1.5">
+              <GlassCapsule size="sm" disabled={!!sniffing} onClick={() => void openResources(it)}>
+                <Magnet className="size-3.5" />查看资源（{it.work.resource_count}）
+              </GlassCapsule>
+              {cardSniffIconButton}
+            </div>
+          )}
+          {!historyOnly && !bossMode && resources.length > 0 && <div className="space-y-1 text-xs">
+            <div className="flex items-center justify-between gap-2 pb-1 text-[var(--text-dim)]">
               <span>优选链接</span>
-              <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline" onClick={() => copyAllLinks(resources)}>
-                复制全部（{resources.length}）
-              </button>
+              <div className="flex items-center gap-2">
+                {cardSniffIconButton}
+                <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline" onClick={() => copyAllLinks(resources)}>
+                  复制全部（{resources.length}）
+                </button>
+              </div>
             </div>
             {resources.slice(0, 3).map((link, index) => (
               <div key={index} className="flex flex-wrap items-center gap-1.5">
@@ -2144,19 +2700,43 @@ export const RadarPage: React.FC = () => {
               onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
 
-          {swipe ? <div className="space-y-3">
-            <p className="text-center text-xs tracking-wide text-[var(--text-dim)]">Y 想看 · S 跳过 · N 忽略</p>
+          {historyOnly ? <p className="text-xs text-[var(--text-dim)]">原记录仅供核对，不会再次提交。</p>
+           : !canChoose ? null : swipe ? <div className="space-y-3">
+            <p className="text-center text-xs tracking-wide text-[var(--text-dim)]">Y 想看 · S 稍后决定 · N 跳过</p>
             <div className="grid grid-cols-3 gap-2 whitespace-nowrap">
-              <PrimaryCta size="lg" className="px-2!" disabled={busy} onClick={() => void handleDecision(it, 'wanted')}>♡ 想看</PrimaryCta>
-              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'skipped')}>跳过</GlassCapsule>
-              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'ignored')}>忽略</GlassCapsule>
+              {it.state === 'wanted' ? (
+                <GlassCapsule size="lg" active disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>取消想看</GlassCapsule>
+              ) : (
+                <PrimaryCta size="lg" className="px-2!" disabled={busy} onClick={() => void handleDecision(it, 'want')}>♡ 想看</PrimaryCta>
+              )}
+              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后决定</GlassCapsule>
+              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
             </div>
-          </div> : <div className="mt-auto flex items-center gap-1.5 whitespace-nowrap">
-            <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'wanted')}>
-              {it.state === 'wanted' ? '♥ 想看' : '♡ 想看'}
-            </PrimaryCta>
-            <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'ignored')}>忽略</GlassCapsule>
-            {sniffButton}
+          </div> : <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap pt-0.5">
+            {it.state === 'wanted' ? (
+              <>
+                <GlassCapsule size="sm" active className="flex-1" disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>
+                  取消想看
+                </GlassCapsule>
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
+              </>
+            ) : it.state === 'deferred' ? (
+              <>
+                <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'want')}>
+                  ♡ 想看
+                </PrimaryCta>
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'undo')}>移回待挑选</GlassCapsule>
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
+              </>
+            ) : (
+              <>
+                <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'want')}>
+                  ♡ 想看
+                </PrimaryCta>
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后决定</GlassCapsule>
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
+              </>
+            )}
           </div>}
           {canWaitTarget && (
             <div className="border-t border-[var(--stroke)]/60 pt-2">
@@ -2198,27 +2778,110 @@ export const RadarPage: React.FC = () => {
     );
   };
 
+  const conflictCount = typeof poolRes?.counts?.needs_review === 'number' ? poolRes.counts.needs_review : 0;
+  const issuesCount = typeof poolSummary?.issues === 'number' ? poolSummary.issues : 0;
+  const hasSourceIssues = !bossMode && !transport.isDemoMode() && (issuesCount > 0 || conflictCount > 0);
+  const visiblePoolFilters = (stateFilter === 'needs_review' || conflictCount > 0)
+    ? [POOL_FILTERS[0], { key: 'needs_review', label: '待核对' }, ...POOL_FILTERS.slice(1)]
+    : POOL_FILTERS;
+
   return (
-    <div className="min-w-0 space-y-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-6">
+    <div className="min-w-0 space-y-3 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-6">
       <AmbientBackdrop />
 
-      <header className="relative flex flex-wrap items-center justify-between gap-3">
-        <div className="flex max-w-full flex-wrap items-center gap-3">
-          <h1 className="text-2xl font-bold tracking-tight">订阅池</h1>
-          <nav aria-label="订阅池" className="glass-bar edge-light edge-light-subtle flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap rounded-full p-1">
-            <GlassCapsule size="sm" active={mode === 'radar'} aria-pressed={mode === 'radar'} onClick={() => switchTab('radar')}>
-              <RadarIcon className="size-3.5" /> 追更雷达
+      <header className="relative flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          {isPicksRoute && (
+            <GlassCapsule size="sm" dim className="shrink-0" onClick={() => navigate('/library')}>
+              <ChevronLeft className="size-3.5" /> 片库
             </GlassCapsule>
-            <GlassCapsule size="sm" active={mode === 'pool'} aria-pressed={mode === 'pool'} onClick={() => switchTab('pool')}>
-              待审池
-              {pendingCount != null && <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums" aria-live="polite">
-                {pendingCount}
-              </span>}
-            </GlassCapsule>
-            <GlassCapsule size="sm" dim active={mode === 'tombstones'} aria-pressed={mode === 'tombstones'} onClick={() => switchTab('tombstones')}>
-              已忽略
-            </GlassCapsule>
-          </nav>
+          )}
+          <h1 className="truncate text-lg font-bold tracking-tight sm:text-xl">
+            {mode === 'pool' ? '片库挑选' : mode === 'tombstones' ? '跳过历史' : '追更雷达'}
+          </h1>
+          {mode === 'pool' && poolRes && !poolError && (
+            <span className="shrink-0 text-xs text-[var(--text-dim)] tabular-nums">
+              {total.toLocaleString()} 部
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {mode === 'pool' ? (
+            <>
+              {hasSourceIssues && (
+                <GlassCapsule
+                  size="sm"
+                  active={moreOpen || stateFilter === 'needs_review'}
+                  title="查看待核对来源线索或旧决定冲突"
+                  onClick={() => {
+                    setMoreOpen(true);
+                    window.requestAnimationFrame(() => {
+                      workSourcesAnchorRef.current?.scrollIntoView({ block: 'nearest' });
+                    });
+                  }}
+                >
+                  <AlertCircle className="size-3.5 text-[var(--gold)]" />
+                  <span>核对来源</span>
+                  <span className="rounded-full bg-[var(--gold)]/20 px-1.5 text-[11px] text-[var(--gold)] tabular-nums">
+                    {issuesCount > 0 ? issuesCount : conflictCount}
+                  </span>
+                </GlassCapsule>
+              )}
+              <GlassCapsule size="sm" dim title="追更雷达与来源管理" onClick={() => switchTab('radar')}>
+                <RadarIcon className="size-3.5" /> 来源管理
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={moreOpen || Boolean(channel || poolSearch)}
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen(v => !v)}
+              >
+                <SlidersHorizontal className="size-3.5" />
+                <span>更多</span>
+                {(channel || poolSearch) && <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />}
+              </GlassCapsule>
+            </>
+          ) : mode === 'tombstones' ? (
+            <>
+              <GlassCapsule size="sm" onClick={() => switchTab('pool')}>返回挑选</GlassCapsule>
+              <GlassCapsule size="sm" dim onClick={() => switchTab('radar')}>
+                <RadarIcon className="size-3.5" /> 来源管理
+              </GlassCapsule>
+            </>
+          ) : (
+            <>
+              <GlassCapsule size="sm" onClick={() => switchTab('pool')}>
+                待挑选
+                {pendingCount != null && pendingCount > 0 && (
+                  <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{pendingCount}</span>
+                )}
+              </GlassCapsule>
+              <GlassCapsule size="sm" dim onClick={() => switchTab('tombstones')}>跳过历史</GlassCapsule>
+              <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
+                onClick={() => openDrawer('subscribe')}>
+                <Plus className="size-3.5" /> 追更
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving}
+                onClick={() => openDrawer('import')}>
+                <Plus className="size-3.5" /> 粘贴番号
+              </GlassCapsule>
+              <GlassCapsule size="sm" dim disabled={syncing || transport.isDemoMode()}
+                title={effectiveActorId > 0 ? `仅深度检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '深度检查全部追更订阅'}
+                onClick={() => void handleSync('full', effectiveActorId)}>
+                {effectiveActorId > 0 ? '深扫此演员' : '深扫全部'}
+              </GlassCapsule>
+              <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
+                title={effectiveActorId > 0 ? `仅增量检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '增量检查全部追更订阅'}
+                onClick={() => void handleSync('incremental', effectiveActorId)}>
+                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '仅更新此演员' : '增量更新全部'}
+              </PrimaryCta>
+            </>
+          )}
+        </div>
+      </header>
+
+      {mode === 'radar' && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <ArrivalsEntry variant="radar" />
           {canOpenShelf && <GlassCapsule size="sm" onClick={() => navigate(!choices.isError && choices.data?.attention ? '/downloads?tab=review' : '/downloads')}>
             下载中心{!choices.isError && Boolean(choices.data?.attention) && (
@@ -2227,34 +2890,12 @@ export const RadarPage: React.FC = () => {
           </GlassCapsule>}
           {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
           {canOpenShelf && (
-            <GlassCapsule size="sm" title="查看追更订阅资料" onClick={() => navigate('/radar/shelf')}>
-              <BookOpen className="size-3.5" /> 订阅资料
+            <GlassCapsule size="sm" dim title="查看关注与查缺资料" onClick={() => navigate('/radar/shelf')}>
+              <BookOpen className="size-3.5" /> 关注查缺资料
             </GlassCapsule>
           )}
         </div>
-        <div className="flex max-w-full flex-wrap items-center gap-1.5 py-1 [&>button]:shrink-0">
-          <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
-            onClick={() => openDrawer('subscribe')}>
-            <Plus className="size-3.5" /> 追更
-          </GlassCapsule>
-          <GlassCapsule size="sm" active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving}
-            onClick={() => openDrawer('import')}>
-            <Plus className="size-3.5" /> 粘贴番号
-          </GlassCapsule>
-          {mode === 'radar' && <>
-            <GlassCapsule size="sm" dim disabled={syncing || transport.isDemoMode()}
-              title={effectiveActorId > 0 ? `仅深度检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '深度检查全部追更订阅'}
-              onClick={() => void handleSync('full', effectiveActorId)}>
-              {effectiveActorId > 0 ? '深扫此演员' : '深扫全部'}
-            </GlassCapsule>
-            <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
-              title={effectiveActorId > 0 ? `仅增量检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '增量检查全部追更订阅'}
-              onClick={() => void handleSync('incremental', effectiveActorId)}>
-              <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '仅更新此演员' : '增量更新全部'}
-            </PrimaryCta>
-          </>}
-        </div>
-      </header>
+      )}
 
       {drawer && (
         <form key={drawer} onSubmit={saveEntry}
@@ -2276,7 +2917,7 @@ export const RadarPage: React.FC = () => {
                 value={post} onChange={e => setPost(e.target.value)} placeholder="粘贴多个番号或整段帖子，自动拆分去重。例如 ABC-123、DEF-456" />
             )}
             <PrimaryCta type="submit" disabled={saving || !(drawer === 'subscribe' ? target : post).trim()}>
-              {saving ? (drawer === 'subscribe' ? '保存中…' : '提交中…') : drawer === 'subscribe' ? '保存订阅' : '加入待审池'}
+              {saving ? (drawer === 'subscribe' ? '保存中…' : '提交中…') : drawer === 'subscribe' ? '保存订阅' : '加入挑选列表'}
             </PrimaryCta>
             <GlassCapsule disabled={saving} onClick={() => setDrawer(null)}>取消</GlassCapsule>
           </fieldset>
@@ -2287,27 +2928,151 @@ export const RadarPage: React.FC = () => {
       )}
 
       {mode === 'pool' && (
-        <section ref={poolTop} className="relative min-w-0 space-y-4 scroll-mt-24">
-          <div className="flex flex-wrap gap-3 items-center">
-            <form className="flex min-w-0 flex-1 basis-60 items-center gap-2" onSubmit={e => {
+        <section ref={poolTop} className="relative min-w-0 space-y-3 scroll-mt-24">
+          <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+            <div
+              role="tablist"
+              aria-label="挑选视图"
+              className="flex w-full min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar rounded-full glass-bar edge-light-subtle p-0.5 text-xs whitespace-nowrap md:w-auto md:flex-1"
+            >
+              {visiblePoolFilters.map(st => {
+                const filteredView = Boolean(channel || poolSearch);
+                const serverCount = st.key && typeof poolRes?.counts?.[st.key] === 'number'
+                  ? poolRes.counts[st.key]
+                  : undefined;
+                const badgeCount = filteredView
+                  ? serverCount
+                  : serverCount ?? (
+                      st.key === 'review'
+                        ? poolSummary?.review
+                        : st.key === 'recent'
+                          ? poolSummary?.recent
+                          : st.key === 'wanted'
+                            ? poolSummary?.wanted
+                            : undefined
+                    );
+                const active = stateFilter === st.key;
+                return (
+                  <button
+                    key={st.key || 'all'}
+                    ref={(el) => { poolTabRefs.current[st.key || 'all'] = el; }}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => selectStateFilter(st.key)}
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 transition-colors ${
+                      active
+                        ? 'bg-[var(--soft)] font-semibold text-[var(--ink)]'
+                        : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <span>{st.label}</span>
+                    {typeof badgeCount === 'number' && badgeCount > 0 && (
+                      <span className="rounded-full bg-[var(--bg-root)]/55 px-1.5 text-[11px] tabular-nums">{badgeCount}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex shrink-0 items-center justify-between gap-1.5 md:justify-end">
+              <div role="group" aria-label="浏览方式" className="glass-bar inline-flex items-center gap-0.5 rounded-full p-0.5 text-xs">
+                <button
+                  type="button"
+                  aria-pressed={poolView === 'cards'}
+                  onClick={() => changePoolView('cards')}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 transition-colors whitespace-nowrap ${
+                    poolView === 'cards' ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  <LayoutGrid className="size-3.5" /> 卡片
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={poolView === 'swipe'}
+                  onClick={() => changePoolView('swipe')}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 transition-colors whitespace-nowrap ${
+                    poolView === 'swipe' ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  <GalleryHorizontalEnd className="size-3.5" /> 滑卡
+                </button>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <GlassCapsule size="sm" active={batchActive} aria-pressed={batchActive} disabled={busy}
+                  onClick={() => {
+                    if (batchActive) exitBatch();
+                    else {
+                      changePoolView('cards');
+                      setBatchMode(true);
+                    }
+                  }}>批量</GlassCapsule>
+                <GlassIconButton round className="!w-8 !h-8" title="刷新列表" aria-label="刷新列表" disabled={refreshingPool || transport.isDemoMode() || bossMode}
+                  onClick={() => {
+                    setReviewedIds([]);
+                    void Promise.all([refetchPool(), refetchChannels()]);
+                  }}>
+                  <RefreshCw className={`size-3.5 ${refreshingPool ? 'animate-spin' : ''}`} />
+                </GlassIconButton>
+              </div>
+            </div>
+          </div>
+
+          {(channel || poolSearch) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {channel && (
+                <button
+                  type="button"
+                  onClick={() => selectChannel('')}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--soft)] px-2.5 py-0.5 text-[var(--ink)]"
+                >
+                  <span className="max-w-44 truncate">来源：{resolveActiveChannelLabel(channel)}</span>
+                  <X className="size-3 shrink-0" />
+                </button>
+              )}
+              {poolSearch && (
+                <button
+                  type="button"
+                  onClick={() => { setOffset(0); setQuery(''); setPoolSearch(''); setReviewedIds([]); exitBatch(); }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--soft)] px-2.5 py-0.5 text-[var(--ink)]"
+                >
+                  <span className="max-w-44 truncate">搜索：{poolSearch}</span>
+                  <X className="size-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOffset(0); setQuery(''); setPoolSearch(''); setChannel(''); setReviewedIds([]); exitBatch();
+                  syncPicksUrl('pool', stateFilter, '');
+                }}
+                className="cursor-pointer px-1 text-[var(--text-dim)] hover:text-[var(--ink)]"
+              >
+                清除条件
+              </button>
+            </div>
+          )}
+
+          {/* 按需展开的搜索、来源筛选与扩展工具区（折叠时保持 0 高度且不卸载私有插件挂载点） */}
+          <div className={moreOpen ? 'glass-card space-y-3 p-3 text-xs' : 'hidden'}>
+            <form className="flex items-center gap-2" onSubmit={e => {
               e.preventDefault();
               if (busy) return;
               setOffset(0); setPoolSearch(query.trim()); setReviewedIds([]); exitBatch();
             }}>
-              <input type="search" aria-label="搜索订阅池" placeholder="在订阅池搜番号或标题" maxLength={96}
-                className="min-w-0 w-full max-w-lg text-sm bg-[var(--bg-raised)] rounded-xl border border-[var(--stroke)] px-3 py-2"
+              <input type="search" aria-label="搜索挑选列表" placeholder="搜番号、片名或演员" maxLength={96}
+                className="min-w-0 flex-1 text-sm bg-[var(--bg-raised)] rounded-xl border border-[var(--stroke)] px-3 py-1.5"
                 value={query} onChange={e => { setQuery(e.target.value); if (!e.target.value) {
                   setOffset(0); setPoolSearch(''); setReviewedIds([]); exitBatch();
                 }}}/>
-              <GlassCapsule size="sm" type="submit" disabled={busy}><Search className="size-4"/>查找</GlassCapsule>
+              <GlassCapsule size="sm" type="submit" disabled={busy} className="shrink-0 whitespace-nowrap">
+                <Search className="size-3.5 shrink-0" />
+                <span>搜索</span>
+              </GlassCapsule>
             </form>
-            {isAdmin && !transport.isDemoMode() && <GlassCapsule size="sm"
-              onClick={() => navigate('/downloads?settings=1')}>接收账号与目录</GlassCapsule>}
-          </div>
-          <div className="space-y-1">
-            <div data-testid="pool-channels-bar" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] pb-2">
-              <div role="group" aria-label="来源" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 py-1">
-                <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} onClick={() => selectChannel('')}>全部</GlassCapsule>
+
+            <div data-testid="pool-channels-bar" className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--stroke)] pt-2.5">
+              <div role="group" aria-label="来源筛选" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} onClick={() => selectChannel('')}>全部来源</GlassCapsule>
                 {poolChannels.map(ch => (
                   <GlassCapsule key={ch.channel} size="sm" active={channel === ch.channel} aria-pressed={channel === ch.channel}
                     onClick={() => selectChannel(ch.channel)} className={ch.enabled ? 'shrink-0' : 'shrink-0 opacity-60'}>
@@ -2325,7 +3090,7 @@ export const RadarPage: React.FC = () => {
                       setPolicyOpen(false);
                       setCreatePoolOpen(v => !v);
                     }}>
-                    <Plus className="size-3.5" /> 新建子池
+                    <Plus className="size-3.5" /> 新增来源分组
                   </GlassCapsule>
                 )}
               </div>
@@ -2339,65 +3104,92 @@ export const RadarPage: React.FC = () => {
               </GlassCapsule>}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 whitespace-nowrap">
-              <div role="group" aria-label="作品状态" className="flex min-w-0 flex-wrap items-center gap-1.5 py-2">
-                {POOL_FILTERS.map(st => (
-                  <GlassCapsule key={st.key} size="sm" active={stateFilter === st.key} aria-pressed={stateFilter === st.key}
-                    onClick={() => {
-                      if (stateFilter === st.key) return;
-                      setOffset(0); setStateFilter(st.key);
-                      setReviewedIds([]);
-                      exitBatch();
-                    }}>
-                    {st.label}
-                  </GlassCapsule>
-                ))}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <div role="group" aria-label="浏览方式" className="glass-bar flex gap-1 rounded-full p-1">
-                  <GlassCapsule size="sm" active={poolView === 'cards'} aria-pressed={poolView === 'cards'} onClick={() => changePoolView('cards')}>
-                    <LayoutGrid className="hidden size-3.5 sm:block" /> 卡片
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" active={poolView === 'swipe'} aria-pressed={poolView === 'swipe'} onClick={() => changePoolView('swipe')}>
-                    <GalleryHorizontalEnd className="hidden size-3.5 sm:block" /> 滑卡
-                  </GlassCapsule>
-                </div>
-                <GlassCapsule size="sm" active={batchActive} aria-pressed={batchActive} disabled={busy}
-                  onClick={() => {
-                    if (batchActive) exitBatch();
-                    else {
-                      changePoolView('cards');
-                      setBatchMode(true);
+            <div ref={workSourcesAnchorRef}>
+              <WorkSources
+                open={moreOpen && mode === 'pool'}
+                enabled={canOpenShelf && !bossMode}
+                authKey={authKey}
+                serverBase={transportCfg.serverBase}
+                selectedChannel={channel}
+                conflictCount={conflictCount}
+                issuesCount={issuesCount}
+                onSelectFeed={(feedKey, label) => {
+                  if (feedKey && label) {
+                    setFeedLabels(prev => (prev[feedKey] === label ? prev : { ...prev, [feedKey]: label }));
+                  }
+                  selectChannel(feedKey);
+                }}
+                onOpenConflicts={() => {
+                  selectStateFilter('needs_review');
+                  setMoreOpen(false);
+                }}
+                onFeedsLoaded={(loadedFeeds: PoolIntakeFeed[]) => {
+                  setFeedLabels(prev => {
+                    let changed = false;
+                    const next = { ...prev };
+                    for (const f of loadedFeeds) {
+                      const clean = (f.label || '').trim();
+                      if (f.key && clean && !isFeedChannel(clean) && next[f.key] !== clean) {
+                        next[f.key] = clean;
+                        changed = true;
+                      }
                     }
-                  }}>批量</GlassCapsule>
-                <GlassIconButton round title="刷新待审池" aria-label="刷新待审池" disabled={refreshingPool || transport.isDemoMode()}
-                  onClick={() => {
-                    setReviewedIds([]);
-                    void Promise.all([refetchPool(), refetchChannels()]);
-                  }}>
-                  <RefreshCw className={`size-3.5 ${refreshingPool ? 'animate-spin' : ''}`} />
-                </GlassIconButton>
-              </div>
+                    return changed ? next : prev;
+                  });
+                }}
+                onConfirmed={() => {
+                  void refreshPoolAndRadar();
+                }}
+                pushToast={pushToast}
+              />
             </div>
-          </div>
 
-          {poolRes && !poolError && <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-dim)]">
-            <div className="min-w-0 flex flex-wrap gap-3 items-center">
-              <span>{poolSearch && <button className="text-[var(--ink)] mr-2 break-all" onClick={() => {
-                setOffset(0); setQuery(''); setPoolSearch(''); setReviewedIds([]); exitBatch();
-              }}>“{poolSearch}” ×</button>}共 {total.toLocaleString()} 部</span>
-              {!!legacy && legacy.matched + legacy.unconfirmed > 0 && <details className="max-w-lg">
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--stroke)] pt-2.5">
+              <PoolReviewAutoToggle controller={poolReview} disabled={busy || bossMode || poolError} />
+              <GlassCapsule size="sm" dim onClick={() => switchTab('tombstones')}>跳过历史</GlassCapsule>
+              <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
+                onClick={() => openDrawer('subscribe')}>
+                <Plus className="size-3.5" /> 新增追更
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving}
+                onClick={() => openDrawer('import')}>
+                <Plus className="size-3.5" /> 粘贴番号
+              </GlassCapsule>
+              <ArrivalsEntry variant="radar" />
+              {canOpenShelf && <GlassCapsule size="sm" onClick={() => navigate(!choices.isError && choices.data?.attention ? '/downloads?tab=review' : '/downloads')}>
+                下载中心{!choices.isError && Boolean(choices.data?.attention) && (
+                  <span className="text-[var(--gold)] ml-1.5">{choices.data?.attention} 待核实</span>
+                )}
+              </GlassCapsule>}
+              {canOpenShelf && (
+                <GlassCapsule size="sm" dim title="查看关注与查缺资料" onClick={() => navigate('/radar/shelf')}>
+                  <BookOpen className="size-3.5" /> 关注查缺资料
+                </GlassCapsule>
+              )}
+              {isAdmin && !transport.isDemoMode() && (
+                <GlassCapsule size="sm" dim onClick={() => navigate('/downloads?settings=1')}>接收账号与目录</GlassCapsule>
+              )}
+              {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
+            </div>
+
+            {!!legacy && legacy.matched + legacy.unconfirmed > 0 && (
+              <details className="border-t border-[var(--stroke)] pt-2 text-[var(--text-dim)]">
                 <summary className="cursor-pointer">这些历史记录从哪来？</summary>
-                <p className="pt-2 leading-relaxed">全池有 {legacy.matched.toLocaleString()} 条旧记录与 RSS 资源对应，已归到「RSS 订阅」。
+                <p className="pt-1.5 leading-relaxed">全池有 {legacy.matched.toLocaleString()} 条旧记录与 RSS 资源对应，已归到「RSS 订阅」。
                   {legacy.unconfirmed > 0 && `另有 ${legacy.unconfirmed.toLocaleString()} 条与订阅同批到达，具体来源无法确认，单列在「历史批量」。`}
                   原来的处理决定和备注保持不变。</p>
-              </details>}
-            </div>
-            {pager}
-          </div>}
+              </details>
+            )}
+          </div>
+
+          <PoolReviewEnableConfirmBanner controller={poolReview} />
+
+          {poolRes && !poolError && pageCount > 1 && (
+            <div className="flex justify-end">{pager}</div>
+          )}
           {tools.isError && <details className="text-xs text-[var(--text-dim)]"><summary className="cursor-pointer">更多方式</summary>
             <button type="button" className="mt-2 text-[var(--ink)]" onClick={() => void tools.refetch()}>接收脚本暂不可用，点此重试。</button></details>}
-          {/* 管理员新建子池表单 */}
+          {/* 管理员新增来源分组表单 */}
           {createPoolOpen && isAdmin ? (
             <form
               data-testid="create-subpool-form"
@@ -2405,7 +3197,7 @@ export const RadarPage: React.FC = () => {
                 e.preventDefault();
                 const rawSlug = newPoolSlug.trim().toLowerCase();
                 if (!rawSlug) {
-                  pushToast('请填写子池短名（如 s1_4k）', 'danger');
+                  pushToast('请填写分组短名（如 s1_4k）', 'danger');
                   return;
                 }
                 const slug = rawSlug.includes(':') ? rawSlug : `custom:${rawSlug}`;
@@ -2418,7 +3210,7 @@ export const RadarPage: React.FC = () => {
                     dispatch_mode: newPoolMode,
                     poll_interval_minutes: Math.max(0, Number(newPoolInterval) || 0),
                   });
-                  pushToast(`自定义子池「${newPoolName.trim() || rawSlug}」已创建`, 'accent');
+                  pushToast(`来源分组「${newPoolName.trim() || rawSlug}」已创建`, 'accent');
                   setNewPoolSlug('');
                   setNewPoolName('');
                   setNewPoolMode('manual_review');
@@ -2427,19 +3219,19 @@ export const RadarPage: React.FC = () => {
                   await refetchChannels();
                   selectChannel(slug);
                 } catch (err) {
-                  pushToast(`创建子池失败，${radarError(err)}`, 'danger');
+                  pushToast(`创建分组失败，${radarError(err)}`, 'danger');
                 } finally {
                   setCreatingPool(false);
                 }
               }}
               className="glass-card p-4 space-y-3 text-xs"
             >
-              <div className="font-semibold text-[var(--text-primary)]">新建子池</div>
+              <div className="font-semibold text-[var(--text-primary)]">新增来源分组</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <input
                   value={newPoolSlug}
                   onChange={(e) => setNewPoolSlug(e.target.value)}
-                  placeholder="子池短名（如 s1_4k）"
+                  placeholder="分组短名（如 s1_4k）"
                   className={inputClass}
                 />
                 <input
@@ -2453,7 +3245,7 @@ export const RadarPage: React.FC = () => {
                   onChange={(e) => setNewPoolMode(e.target.value as 'manual_review' | 'auto_push')}
                   className={inputClass}
                 >
-                  <option value="manual_review" className="bg-[var(--card)]">人工审片（先看卡再决定）</option>
+                  <option value="manual_review" className="bg-[var(--card)]">人工挑选（先看卡再决定）</option>
                   <option value="auto_push" className="bg-[var(--card)]">按规则加入想看（通知已启用的插件）</option>
                 </select>
                 <label className="flex items-center gap-2 whitespace-nowrap text-[var(--text-dim)]">
@@ -2466,7 +3258,7 @@ export const RadarPage: React.FC = () => {
               <div className="flex justify-end gap-2">
                 <GlassCapsule size="sm" onClick={() => setCreatePoolOpen(false)}>取消</GlassCapsule>
                 <PrimaryCta size="sm" type="submit" disabled={creatingPool || !newPoolSlug.trim()}>
-                  {creatingPool ? '创建中…' : '创建子池'}
+                  {creatingPool ? '创建中…' : '创建分组'}
                 </PrimaryCta>
               </div>
             </form>
@@ -2633,8 +3425,8 @@ export const RadarPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <span className="font-semibold tabular-nums text-[var(--ink)]">已选 {selectedOnPage.length} 部</span>
                 <GlassCapsule size="sm" disabled={busy || !poolItems.length}
-                  onClick={() => setSelectedIds(selectedOnPage.length === poolItems.length ? [] : poolItems.map(it => it.id))}>
-                  {poolItems.length && selectedOnPage.length === poolItems.length ? '取消全选' : '全选本页'}
+                  onClick={() => setSelectedIds(selectedOnPage.length === selectable.length ? [] : selectable.map(it => it.id))}>
+                  {selectable.length && selectedOnPage.length === selectable.length ? '取消全选' : '全选本页'}
                 </GlassCapsule>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2671,28 +3463,39 @@ export const RadarPage: React.FC = () => {
                     void handleBatchDecide('tombstone');
                   }}
                 >
-                  {confirmBatchIgnore ? `再点确认忽略 (${selectedOnPage.length})` : '批量忽略'}
+                  {confirmBatchIgnore ? `再点确认跳过 (${selectedOnPage.length})` : '批量跳过'}
                 </GlassCapsule>
                 <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('defer')}>
-                  批量延后
+                  批量稍后决定
                 </GlassCapsule>
                 <GlassCapsule size="sm" disabled={busy} onClick={exitBatch}>取消</GlassCapsule>
               </div>
             </div>
           )}
 
-          {poolLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载待审池" />
-            : poolError ? <EmptyGlassState title="暂时无法读取待审池" desc="请检查连接后重试"
+          {poolLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载挑选列表" />
+            : poolError ? <EmptyGlassState title="暂时无法读取挑选列表" desc="请检查连接后重试"
               action={<GlassCapsule onClick={() => void refetchPool()}>重新加载</GlassCapsule>} />
             : !poolItems.length ? (
               <EmptyGlassState icon={<Layers className="size-6" />}
-                title={channel || poolSearch || stateFilter ? '没有符合筛选条件的作品' : '待审池还是空的'}
+                title={channel || poolSearch || (stateFilter && stateFilter !== 'review') ? '没有符合筛选条件的作品' : '当前暂无待挑选作品'}
                 desc="可以追更新作、粘贴番号，或用油猴伴侣导入想看片单"
-                action={channel || poolSearch || stateFilter
-                  ? <GlassCapsule onClick={() => { selectChannel(''); setStateFilter(''); setQuery(''); setPoolSearch(''); }}>清除筛选</GlassCapsule>
+                action={channel || poolSearch || (stateFilter && stateFilter !== 'review')
+                  ? <GlassCapsule onClick={() => {
+                    setOffset(0);
+                    setChannel('');
+                    setStateFilter('review');
+                    setQuery('');
+                    setPoolSearch('');
+                    setPolicyOpen(false);
+                    setCreatePoolOpen(false);
+                    setReviewedIds([]);
+                    exitBatch();
+                    syncPicksUrl('pool', 'review', '');
+                  }}>回到待挑选</GlassCapsule>
                   : <PrimaryCta size="sm" onClick={() => switchTab('radar')}>前往追更雷达</PrimaryCta>} />
             ) : poolView === 'cards' ? (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] gap-4">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] items-start gap-3">
                 {poolItems.map(renderPoolCard)}
               </div>
             ) : currentSwipe ? renderPoolCard(currentSwipe) : (
@@ -2700,24 +3503,59 @@ export const RadarPage: React.FC = () => {
                 action={<GlassCapsule onClick={() => changePoolView('cards')}>查看卡片</GlassCapsule>} />
             )}
           {poolView === 'cards' && !poolError && poolItems.length > 6 && pager}
+          {previewPoolItem && (() => {
+            const untitled = /^CR-[0-9A-F]{24}$/.test(previewPoolItem.canonical_key);
+            const previewNum = untitled ? '待确认作品' : previewPoolItem.number || previewPoolItem.canonical_key;
+            const previewSource = channelLabel(
+              previewPoolItem.source_channel,
+              poolChannels.find(ch => ch.channel === previewPoolItem.source_channel)?.name,
+            );
+            const mergedOrigins = Array.from(new Set(
+              [...(previewPoolItem.origins ?? []), ...(previewPoolItem.review?.origins ?? [])]
+                .map(o => formatOrigin(o, poolChannels))
+                .filter(Boolean),
+            ));
+            const previewChannelDisplay = previewSource === '其他来源' && mergedOrigins[0] ? mergedOrigins[0] : previewSource;
+            return (
+              <PoolReviewDialog
+                item={previewPoolItem}
+                authKey={authKey}
+                number={previewNum}
+                channelDisplay={previewChannelDisplay}
+                allOrigins={mergedOrigins}
+                clueNotes={safeClueNotes(previewPoolItem.clue_notes)}
+                demoMode={transport.isDemoMode()}
+                busy={busy}
+                controller={poolReview}
+                onClose={closePoolPreview}
+                onDefer={() => {
+                  const targetItem = previewPoolItem;
+                  closePoolPreview();
+                  void handleDecision(targetItem, 'defer');
+                }}
+                onOpenArchive={openPoolArchive}
+                onOpenLightbox={openLightbox}
+              />
+            );
+          })()}
         </section>
       )}
 
       {mode === 'tombstones' && (
         <section className="relative">
           <div className="flex flex-wrap items-start justify-between gap-x-4">
-            <SectionHeader title="已忽略" badge={ignoredLoading || ignoredError ? undefined : `${ignoredItems.length} 部`}
-              subtitle="已忽略的番号不会再重复推送，随时可恢复" />
+            <SectionHeader title="跳过历史" badge={ignoredLoading || ignoredError ? undefined : `${ignoredItems.length} 部`}
+              subtitle="已跳过的作品不会再重复推送，随时可恢复" />
             <label className="mb-4 flex items-center gap-2 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 focus-within:border-[var(--ink)]">
               <Search className="size-4 text-[var(--text-dim)]" />
               <input type="search" aria-label="筛选番号" placeholder="筛选番号…" className="w-40 bg-transparent text-sm outline-none"
                 value={ignoredSearch} onChange={e => setIgnoredSearch(e.target.value)} />
             </label>
           </div>
-          {ignoredLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载已忽略的作品" />
-            : ignoredError ? <EmptyGlassState title="暂时无法读取已忽略的作品" desc="请检查连接后重试"
+          {ignoredLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载跳过历史" />
+            : ignoredError ? <EmptyGlassState title="暂时无法读取跳过历史" desc="请检查连接后重试"
               action={<GlassCapsule onClick={() => void refetchTombstones()}>重新加载</GlassCapsule>} />
-            : !ignoredItems.length ? <EmptyGlassState title={ignoredQuery ? '没有匹配的番号' : '暂无已忽略的作品'}
+            : !ignoredItems.length ? <EmptyGlassState title={ignoredQuery ? '没有匹配的番号' : '暂无跳过的作品'}
               action={ignoredQuery && <GlassCapsule onClick={() => setIgnoredSearch('')}>清除筛选</GlassCapsule>} />
             : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -3251,7 +4089,7 @@ export const RadarPage: React.FC = () => {
                         navigate(`/radar/shelf?number=${encodeURIComponent(previewShelfNumber)}`);
                       }}
                     >
-                      <BookOpen className="size-4" /> 订阅资料
+                      <BookOpen className="size-4" /> 关注查缺资料
                     </GlassCapsule>
                   )}
                   {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}

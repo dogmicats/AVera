@@ -253,17 +253,23 @@ class UnifiedQueryBuilder:
             "source_observations", "catalog_metadata_changes", "local_copy_proofs",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata",
+            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata", "personal_works", "personal_cast", "users",
         )
 
-    def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
+    def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None,
+                          *, owner: int | None = None) -> dict[str, Any]:
         version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
-                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs")
+                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                                  "personal_works", "personal_cast", "users")
         scope = tuple(sorted(allowed)) if allowed is not None else None
-        snap = self._snapshots.get_or_create(
-            (scope,), self._load_snapshot if allowed is None else lambda: self._load_snapshot(allowed=allowed),
-            version=version, shared=True,
-        )
+
+        def load():
+            if owner is not None:
+                with self.db.catalog_for_user(owner) as reader:
+                    return self._load_snapshot(connection=reader, allowed=allowed)
+            return self._load_snapshot(allowed=allowed)
+
+        snap = self._snapshots.get_or_create((scope, owner), load, version=version, shared=True)
         if not excluded_directors:
             return snap
         excluded = set(excluded_directors)
@@ -578,7 +584,7 @@ class UnifiedQueryBuilder:
             if self.smart_groups is not None
             else set()
         )
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             allowed_ids: set[int] | None = None
             if allowed_library_keys is not None:
                 lkeys = sorted(allowed_library_keys)
@@ -891,7 +897,7 @@ class UnifiedQueryBuilder:
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
         excluded = exclude_director or str(params.get("exclude_director") or "")
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
-        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys)
+        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id)
         lib_id_to_key = snap["lib_id_to_key"]
         src_info = snap["src_info"]
         item_actor_ids = snap["item_actor_ids"]
@@ -1501,6 +1507,10 @@ class UnifiedQueryBuilder:
                 cv_tag = re.sub(r"[^0-9]", "", cov_ov[2])[-10:]
                 poster_url = self._pub_url(cov_ov[0], cache_v=cv_tag)
                 fanart_url = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
+            elif (r["poster_path"] or "").startswith("/api/v1/pool/art/"):
+                # Caller-specific works do not exist on the shared thumbnail endpoint.
+                poster_url = r["poster_path"]
+                fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else ""
             elif r["poster_path"] or r["fanart_path"]:
                 poster_url = urls.get("thumb_md", "")
                 fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else ""
@@ -1622,7 +1632,7 @@ class UnifiedQueryBuilder:
             items_out.append(card)
 
         if any(c['source_count'] == 0 for c in items_out):
-            with self.db.catalog_db() as conn:
+            with self.db.catalog_for_user(user_id) as conn:
                 attach_origins(conn, items_out)
 
         return {

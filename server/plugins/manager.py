@@ -128,6 +128,8 @@ class PluginManager:
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._download_providers: dict[str, dict[str, Any]] = {}
         self._upgrade_targets: dict[tuple[int, str, str], Any] = {}
+        self._review_metadata: dict[str, dict[int, Any]] = {}
+        self._review_history: dict[str, dict[int, Any]] = {}
         self._upgrade_center = None
         self._creator_trend_providers: dict[str, Any] = {}
         self._media_exports: dict[str, dict[str, Any]] = {}
@@ -187,6 +189,22 @@ class PluginManager:
                 raise ValueError("本地保存需要指定媒体库、授权范围和完整媒体读取方法。")
             self._media_exports.setdefault(plugin_id, {})[lib] = provider
             labels.add("transfer")
+
+        def _register_review(registry, lookup, owner: int) -> None:
+            if type(owner) is not int or owner < 1 or not callable(lookup) or not version:
+                raise ValueError("请指定资料来源及所属账号。")
+            owners = registry.setdefault(plugin_id, {})
+            if owner in owners:
+                raise ValueError("同一来源的同一能力不能重复注册。")
+            owners[owner] = lookup
+
+        def register_review_metadata(lookup, *, owner: int) -> None:
+            """Exact-key local metadata. This capability cannot approve a candidate."""
+            _register_review(self._review_metadata, lookup, owner)
+
+        def register_review_history(lookup, *, owner: int) -> None:
+            """Read prior choices separately from metadata and execution permissions."""
+            _register_review(self._review_history, lookup, owner)
 
         def register_mounted_export(library_key: str, open_export: Any, *, owner: int) -> None:
             from server.ingest.copy_files import stamp
@@ -299,25 +317,22 @@ class PluginManager:
             channel: str = "",
             blocked_keywords: list[str] | None = None,
             user_id: int = 1,
+            subscribed: bool | None = None,
+            historical: bool = False,
         ) -> dict[str, Any]:
             if self.pool is None:
                 raise RuntimeError("SubscriptionPoolService 未挂载到 PluginManager")
             user_id = action_user(user_id)
             eff_channel = (channel or "").strip() or f"custom:{plugin_id}"
             entries = list(items or [])
-            if self.sniffer is not None:
-                for it in entries:
-                    links = it.get("links") or []
-                    ck = str(it.get("number") or it.get("canonical_key") or "").strip()
-                    if ck and links:
-                        try:
-                            self.sniffer.ingest_links_for_item(ck, links, source_plugin=eff_channel, user_id=user_id)
-                        except Exception:
-                            pass
             return self.pool.ingest_items(
                 entries,
                 source_channel=eff_channel,
                 from_plugin=True,
+                index_links=True,
+                historical=historical,
+                subscribed=subscribed,
+                origin_label=plugin_name or "",
                 blocked_keywords=blocked_keywords,
                 user_id=user_id,
             )
@@ -568,6 +583,8 @@ class PluginManager:
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
             register_mounted_export=register_mounted_export,
+            register_review_metadata=register_review_metadata,
+            register_review_history=register_review_history,
             ingest_creator_trends=ingest_creator_trends,
             http_client=get_http_client,
             on_event=on_event,
@@ -645,6 +662,8 @@ class PluginManager:
         self._review_pages.clear()
         self._download_providers.clear()
         self._upgrade_targets.clear()
+        self._review_metadata.clear()
+        self._review_history.clear()
         self._creator_trend_providers.clear()
         self._media_exports.clear()
         self._mounted_exports.clear()
@@ -774,6 +793,35 @@ class PluginManager:
             "registered_schedules": sorted(self._schedule_handlers.keys()),
         }
 
+    def review_metadata(self, uid, keys):
+        return self._review_project(self._review_metadata, uid, keys)
+
+    def review_history(self, uid, keys):
+        return self._review_project(self._review_history, uid, keys)
+
+    def _review_project(self, registry, uid, keys):
+        """Read only the caller's candidates and never share provider data between users."""
+        if not keys or type(uid) is not int or uid < 1 or not registry:
+            return {}
+        result = {}
+        requested = sorted({k for k in keys if isinstance(k, str) and 0 < len(k) <= 180})
+        with self._installation_lock:
+            for pid, owners in tuple(registry.items()):
+                if uid not in owners or pid not in self._loaded_modules:
+                    continue
+                for start in range(0, len(requested), 512):
+                    page = requested[start:start + 512]
+                    try:
+                        data = owners[uid](page.copy())
+                        if type(data) is dict:
+                            for key in page:
+                                if type(data.get(key)) is dict:
+                                    result.setdefault(key, []).append(data[key])
+                    except Exception:
+                        # No untrusted text or user history in diagnostic logs.
+                        continue
+        return result
+
     def mounted_export_provider(self, library_key: str, plugin_id: str, owner: int):
         if plugin_id not in self._loaded_modules or type(owner) is not int:
             return None
@@ -901,6 +949,8 @@ class PluginManager:
             channel: str = "",
             blocked_keywords: list[str] | None = None,
             user_id: int = 1,
+            subscribed: bool | None = None,
+            historical: bool = False,
         ) -> dict[str, Any]:
             eff_ch = (channel or "").strip() or f"custom:{pid}"
             rec = {"channel": eff_ch, "count": len(list(items or [])), "items_preview": list(items or [])[:5]}
@@ -938,6 +988,8 @@ class PluginManager:
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
             register_mounted_export=lambda *args, **kw: None,
+            register_review_metadata=lambda *args, **kw: None,
+            register_review_history=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
             http_client=host_proto.http_client,
             on_event=_sb_on_event,
@@ -1023,6 +1075,8 @@ class PluginManager:
         self._download_providers = {k: v for k, v in self._download_providers.items() if v["plugin_id"] != pid}
         self._media_exports.pop(pid, None)
         self._mounted_exports.pop(pid, None)
+        self._review_metadata.pop(pid, None)
+        self._review_history.pop(pid, None)
         for key in tuple(self._upgrade_targets):
             if key[1] == pid:
                 self._upgrade_targets.pop(key, None)

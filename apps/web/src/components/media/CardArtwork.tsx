@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Film, Play } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { isReviewArtworkPath, ReviewArtwork, reviewArtworkUrl } from '@/components/MemoryImage';
 import type { AuthUser } from '@/types/amane';
 
 const EMPTY: string[] = [];
@@ -29,7 +30,7 @@ export const CardArtwork: React.FC<CardArtworkProps> = ({
 }) => {
   const candidates: string[] = [];
   for (const raw of sources) {
-    const url = typeof raw === 'string' && raw.trim() ? transport.resolveMediaUrl(raw.trim()) : '';
+    const url = reviewArtworkUrl(raw);
     if (url && !candidates.includes(url)) candidates.push(url);
   }
   const [failed, setFailed] = useState<{ scope: string; urls: string[] }>({ scope: scopeKey, urls: EMPTY });
@@ -63,18 +64,31 @@ export const CardArtwork: React.FC<CardArtworkProps> = ({
     </span>
   ));
 
+  const handleStaticFailed = (src: string) => {
+    const next = failedUrls.includes(src) ? failedUrls : [...failedUrls, src];
+    markFailed(src);
+    if (!candidates.some((u) => !next.includes(u))) onExhausted?.();
+  };
+
   return (
     <div className={`overflow-hidden bg-[var(--card)] ${className}`}>
       {activeSrc ? (
-        <img
-          key={`${scopeKey}:${activeSrc}`} src={activeSrc} alt="" loading={loading}
-          onError={() => {
-            const next = failedUrls.includes(activeSrc) ? failedUrls : [...failedUrls, activeSrc];
-            markFailed(activeSrc);
-            if (!candidates.some((u) => !next.includes(u))) onExhausted?.();
-          }}
-          className={`w-full h-full object-cover ${imgClassName}`}
-        />
+        isReviewArtworkPath(activeSrc) ? (
+          <ReviewArtwork
+            key={`${scopeKey}:${activeSrc}`}
+            url={activeSrc}
+            alt=""
+            loading={loading}
+            onUnavailable={() => handleStaticFailed(activeSrc)}
+            className={`w-full h-full object-cover ${imgClassName}`}
+          />
+        ) : (
+          <img
+            key={`${scopeKey}:${activeSrc}`} src={activeSrc} alt="" loading={loading}
+            onError={() => handleStaticFailed(activeSrc)}
+            className={`w-full h-full object-cover ${imgClassName}`}
+          />
+        )
       ) : (
         <div className="w-full h-full flex items-center justify-center" style={FALLBACK_BG}>{placeholder}</div>
       )}

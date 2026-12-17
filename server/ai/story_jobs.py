@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
-Progress = Callable[[int, int], None]
+Progress = Callable[..., None]
 Write = Callable[[Progress], dict]
 
 
@@ -19,14 +19,21 @@ class _Job:
     ticket: str = field(default_factory=lambda: uuid.uuid4().hex)
     done: int = 0
     total: int = 0
+    preview: dict | None = None
     finished: float | None = None
     result: dict | None = None
 
     def status(self) -> dict:
         if self.result is not None:
             return self.result
-        return {"ok": True, "pending": True, "job_id": self.ticket, "style": self.style,
-                "written": self.done, "total": self.total, "pages": []}
+        out = {"ok": True, "pending": True, "job_id": self.ticket, "style": self.style,
+               "written": self.done, "total": self.total, "pages": []}
+        if self.preview:
+            out["story_title"] = str(self.preview.get("story_title") or "")
+            out["epigraph"] = str(self.preview.get("epigraph") or "")
+            out["reading"] = str(self.preview.get("reading") or "")
+            out["pages"] = list(self.preview.get("pages") or [])
+        return out
 
 
 class StoryJobs:
@@ -78,9 +85,11 @@ class StoryJobs:
             return new_job.status()
 
     def _run(self, job: _Job, write: Write) -> None:
-        def progress(done: int, total: int) -> None:
+        def progress(done: int, total: int, *, preview: dict | None = None) -> None:
             with self._lock:
                 job.done, job.total = done, total
+                if preview is not None:
+                    job.preview = preview
             if self.receipts is not None:
                 self.receipts.progress(job)
 
@@ -98,4 +107,5 @@ class StoryJobs:
             self.receipts.finish(job, saved)
         with self._lock:
             job.finished = time.monotonic()
+            job.preview = None
             job.result = result

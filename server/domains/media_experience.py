@@ -940,19 +940,29 @@ class MediaExperienceDomainService:
     # ------------------------------------------------------------------
 
     def list_catalog_comments(self, canonical_key: str, *, user_id: int) -> list[dict[str, Any]]:
-        # Versions before per-account subscriptions copied personal notes into the
-        # shared catalogue. Keep those records intact, but show only proven notes.
+        # Old releases copied subscription notes into a shared table. Read only
+        # ordinary shared comments there. Reconstruct private notes exclusively
+        # from the caller's own fulfilled records, including their own timestamp.
+        from server.ingest.work_records import text
         with self.db.user_db() as conn:
-            notes = [str(r[0]).strip() for r in conn.execute(
-                "SELECT ingest_note FROM subscription_pool_items WHERE user_id=? AND canonical_key=? "
-                "AND decision='fulfilled' AND ingest_note!=''", (user_id, canonical_key),
-            )]
+            notes = {}
+            for item_id, body, updated in conn.execute(
+                "SELECT id,ingest_note,updated_at FROM subscription_pool_items "
+                "WHERE user_id=? AND canonical_key=? AND decision='fulfilled' AND ingest_note!='' "
+                "ORDER BY updated_at DESC,id DESC", (user_id, canonical_key),
+            ):
+                clean = text(body, 4000)
+                if clean:
+                    notes.setdefault(clean, dict(id=-item_id, source="subscription_pool",
+                                                 body=clean, created_at=updated))
+                if len(notes) >= 40:
+                    break
         with self.db.catalog_db() as conn:
-            return [dict(r) for r in conn.execute(
+            shared = [dict(r) for r in conn.execute(
                 "SELECT id,source,body,created_at FROM catalog_comments WHERE canonical_key=? "
-                "AND (source!='subscription_pool' OR body IN (SELECT value FROM json_each(?))) "
-                "ORDER BY created_at DESC LIMIT 40", (canonical_key, json.dumps(notes)),
+                "AND source!='subscription_pool' ORDER BY created_at DESC,id DESC LIMIT 40", (canonical_key,),
             )]
+        return sorted([*notes.values(), *shared], key=lambda row: row["created_at"] or "", reverse=True)[:40]
 
     def list_item_comments(self, canonical_key: str, *, user_id: int = 1) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:

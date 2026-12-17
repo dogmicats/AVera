@@ -122,6 +122,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             finish_jobs.set()
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
             await asyncio.to_thread(ctx.drama_tracker.close)
+            await asyncio.to_thread(ctx.pool.reviews.close)
             await asyncio.to_thread(ctx.scraper.r18.close)
             await asyncio.to_thread(ctx.downloads.close)
             await asyncio.to_thread(ctx.local_copies.close)

@@ -42,30 +42,69 @@ def test_marked_pages_extracts_and_strips_snap_anchors():
     assert all("SNAP" not in p["narration"] for p in hp)
 
 
-def test_snap_lines_resolve_to_exact_frame_times_with_partial_fallback():
+def test_prose_aligned_illustration_times_without_writer_snap_distraction():
     svc = SubtitlePlotService.__new__(SubtitlePlotService)
-    cues = [SubtitleCue(i, i * 10000, i * 10000 + 3000, f"第{i}句台词内容") for i in range(1, 21)]
+    cues = [
+        SubtitleCue(1, 15000, 18000, "站台顶灯在雨雾里亮起"),
+        SubtitleCue(2, 35000, 38000, "随便一句无关寒暄"),
+        SubtitleCue(3, 60000, 63000, "检票口传来一阵急促脚步声"),
+        SubtitleCue(4, 100000, 103000, "他递过来那封没贴邮票的旧信"),
+        SubtitleCue(5, 140000, 143000, "广播播报下一班车晚点"),
+        SubtitleCue(6, 170000, 173000, "列车进站的风卷起满地落叶"),
+    ]
     rows = [dict(idx=1, start_ms=10000, end_ms=200000, kind="plot", title="站台", detail="两人在雨夜相遇并道别。")]
 
     def model(system, user, **kw):
         if kw.get("planning"):
             return {"chapters": [{"idx": 1, "pov": "third", "chapter_title": "雨夜站台"}]}
-        assert "<<<SNAP_" in system
+        # Writer prompt must NOT distract the prose writer with <<<SNAP_ tags
+        assert "<<<SNAP_" not in system and "最多只能有 1 段以引号" in system
         body = (
-            "站台上的顶灯在雨雾里晕开一圈冷白。她把衣领竖起来，目光越过空荡的铁轨，停在对面那块褪色的站牌上。"
-            "\n\n脚步声从检票口传来的时候，她并没有转身。雨水顺着伞骨滴在鞋尖，溅起细小的水花。"
-            "\n\n他站定在两步之外，把那封没贴邮票的信递过来。纸角已经受潮，微微卷着边。"
-            "\n\n列车进站的风把站台上的落叶卷上半空。等车门合上，月台又空得只剩雨声。"
+            "站台顶灯在雨雾里亮起，晕开一圈冷白。她把衣领竖起来，目光越过空荡的铁轨，停在对面褪色的站牌上。"
+            "\n\n他站定在两步之外，递过来那封没贴邮票的旧信，纸角已经受潮微微卷起。"
+            "\n\n列车进站的风卷起满地落叶，等车门合上，月台又空得只剩雨声。"
         )
-        # Include 2 valid line numbers and 1 out-of-range (999) to verify graceful partial fill.
-        return {"pages": [{"idx": 1, "narration": body, "frame_lines": [3, 12, 999]}]}
+        return {"pages": [{"idx": 1, "narration": body}]}
 
     svc._call_story_llm_json = model
-    _, _, pages, ok = svc._generate_ultimate_novel("SNAP-TEST", {}, "", rows, cues, style="light_novel")
+    _, _, pages, ok = svc._generate_ultimate_novel("ALIGN-TEST", {}, "", rows, cues, style="light_novel")
     assert ok and len(pages) == 1
     ft = pages[0]["frame_times"]
-    assert len(ft) == 3 and ft == sorted(ft) and len(set(ft)) == 3
-    assert 30000 in ft and 120000 in ft
+    assert ft == [15000, 100000, 170000]
+
+
+def test_recast_cadence_rewrites_quote_led_draft_without_subtitle_list():
+    svc = SubtitlePlotService.__new__(SubtitlePlotService)
+    cues = [SubtitleCue(i, i * 5000, i * 5000 + 2000, f"台词第{i}句") for i in range(1, 8)]
+    rows = [dict(idx=1, start_ms=0, end_ms=60000, kind="plot", title="走廊", detail="两人在走廊对峙后分道扬镳。")]
+    bad_draft = "\n\n".join([
+        "「第一句台词。」她往后退了半步，后背贴上冰凉的墙壁，指节因为过度用力而微微发白，呼吸也跟着急促起来。",
+        "「第二句台词。」他没有再往前逼近，只是把手里折好的信封在掌心轻轻敲了两下，目光始终停在她垂下的眉眼上。",
+        "「第三句台词。」走廊尽头的白灯忽然闪烁了一下，把两人的影子拉得很长，空气里弥漫着雨夜潮湿的铁锈气息。",
+        "「第四句台词。」她终于抬起头来，喉咙干得发紧，却还是强撑着没有移开视线，看着他把钥匙慢慢放回桌面。",
+    ])
+    good_draft = "\n\n".join([
+        "她往后退了半步，后背贴上冰凉的墙壁，指节因为过度用力而微微发白，呼吸跟着急促起来，只从齿缝里挤出一句「第一句台词」。",
+        "他没有再往前逼近，只把手里的信封在掌心轻轻敲了两下，目光始终停在她垂下的眉眼上，声音压得很低：「第二句台词。」",
+        "走廊尽头的白灯忽然闪烁了一下，把两人的影子拉得很长，空气里弥漫着雨夜潮湿的铁锈气息。",
+        "她终于抬起头来，喉咙干得发紧，却还是强撑着没有移开视线，看着他把钥匙慢慢放回桌面，转身推开了楼道铁门。",
+    ])
+    recast_calls = []
+
+    def model(system, user, **kw):
+        if kw.get("planning"):
+            return {"chapters": [{"idx": 1, "pov": "third", "chapter_title": "白灯走廊"}]}
+        if "重排分段与段首起笔" in system:
+            recast_calls.append((system, user))
+            assert "#1 " not in user  # Must NOT feed raw subtitle list back into recast!
+            assert "本章原稿" in user
+            return {"narration": good_draft}
+        return {"pages": [{"idx": 1, "narration": bad_draft}]}
+
+    svc._call_story_llm_json = model
+    _, _, pages, ok = svc._generate_ultimate_novel("RECAST-TEST", {}, "", rows, cues, style="light_novel")
+    assert ok and len(recast_calls) == 1
+    assert pages[0]["narration"] == good_draft
 
 
 def test_copied_body_catches_pronoun_and_prop_swapped_cloning_and_rewrites_whole_chapter():
@@ -259,3 +298,124 @@ def test_malformed_snap_tags_never_leak_and_quote_led_guard_avoids_false_positiv
         "窗外最后一班电车驶过路口，车厢的暖光在天花板上掠过一道斜影，很快又暗了下去。",
     ])
     assert novel_prose.problem(natural) == ""
+
+
+def test_v18_epigraph_decliche_kv_prefix_cache_and_long_book_batches():
+    plan_p = novel.plan_prompt("ultimate", 12)
+    assert "她以为……直到/却不知……才发现……" in plan_p
+    assert "视频剪辑词" in plan_p
+    assert "直角引号「」" in novel.DIALOGUE_BRIEF
+    assert "语无伦次" in novel.DIALOGUE_BRIEF
+
+    # KV prefix cache: prose_prompt must stay byte-identical across batches with the same intimacy flag.
+    p1 = novel.prose_prompt("夜班渡轮", 0, 3, 16, "ultimate", has_intimacy=True)
+    p2 = novel.prose_prompt("夜班渡轮", 3, 6, 16, "ultimate", has_intimacy=True)
+    assert p1 == p2
+
+    rows = [dict(kind="nsfw", pov="third", title=f"第{i}幕", tone="climax") for i in range(1, 17)]
+    paces16 = ["scene", "linger", "scene", "scene"] * 4
+    sys1, _ = novel.prose_request(
+        "夜班渡轮", "ultimate", 0, 3, pages=rows, ch_rows=rows, chapter_lines=[[]] * 16,
+        write_briefs=["夜里码头。"] * 16, paces=paces16, bible_block="大纲", timeline="", continuation="",
+    )
+    sys2, _ = novel.prose_request(
+        "夜班渡轮", "ultimate", 3, 6, pages=rows, ch_rows=rows, chapter_lines=[[]] * 16,
+        write_briefs=["夜里码头。"] * 16, paces=paces16, bible_block="大纲", timeline="", continuation="",
+    )
+    assert sys1.startswith(p1) and sys2.startswith(p2)
+    assert len(p1) >= 800  # long static prefix before batch-specific tail
+
+    # Calibrated PACE allows scene+linger+scene in 1 batch (<=2670) without wasteful 2-ch splits,
+    # while preserving <=4 ch/batch and all existing scene/linger batching invariants.
+    assert novel.prose_batches(["scene", "linger", "scene"]) == [(0, 3)]
+    batches16 = novel.prose_batches(paces16)
+    assert len(batches16) <= 6
+    assert max(hi - lo for lo, hi in batches16) <= 4
+    assert [i for lo, hi in batches16 for i in range(lo, hi)] == list(range(16))
+    assert novel.prose_batches(["scene"] * 10) == [(0, 3), (3, 6), (6, 9), (9, 10)]
+
+
+def test_v18_concurrent_intrabatch_cadence_recast_and_progressive_preview():
+    import threading
+    from server.ai import story_jobs
+    from server.ai.subtitles import SubtitleCue, SubtitlePlotService
+
+    robotic = "\n\n".join(
+        f"「第{i}句台词。」她抬手扶住桌沿，低头盯着杯口慢慢晃动的涟漪，心里盘算着要不要现在开口。"
+        for i in range(1, 5)
+    )
+    clean_ch = lambda n: "\n\n".join([
+        f"第{n}段开场没有急着说话，走廊尽头的旧灯泡滋滋作响，把两人的影子斜斜拉长在潮湿的水泥地上。",
+        f"她把雨伞靠在墙边，听见门外风声掠过屋檐。「进来把外套脱了。」他侧过身让开半步，指尖搭在门把手上。",
+        f"屋里飘着淡淡的茶香，她把捏皱的票根摊开在桌上，指腹来回摩挲着已经模糊的日期，久久没有抬头。",
+        f"墙上的挂钟敲过十一点，窗外最后一班电车拖着光带驶过桥面，屋里的安静才算真正落定下来。",
+    ])
+
+    barrier = threading.Barrier(2)
+    concurrent_hits = []
+    svc = SubtitlePlotService.__new__(SubtitlePlotService)
+
+    def reply(system, user, **kw):
+        if kw.get("planning"):
+            return {
+                "story_title": "渡口旧票",
+                "epigraph": "票根上的油墨遇潮便化开半边。",
+                "chapters": [
+                    {"idx": 1, "chapter_title": "湿雨伞", "pov": "third", "tone": "atmosphere", "pace": "scene"},
+                    {"idx": 2, "chapter_title": "旧票根", "pov": "female", "tone": "tension", "pace": "scene"},
+                    {"idx": 3, "chapter_title": "末班车", "pov": "third", "tone": "afterglow", "pace": "scene"},
+                ],
+            }
+        if "资深文字编辑" in system:
+            # Both chapter 1 and chapter 2 CADENCE recasts must arrive at the barrier concurrently.
+            barrier.wait(timeout=3.0)
+            m = re.search(r"第 (\d+) 章", user)
+            n = int(m.group(1))
+            concurrent_hits.append(n)
+            body = clean_ch(n)
+            if n == 2:
+                body = body.replace("她把雨伞", "我把雨伞").replace("她把捏皱", "我把捏皱")
+            return {"narration": body}
+        # Initial batch 1..3 returns CADENCE drafts for ch1 & ch2 and a clean ch3.
+        return {
+            "pages": [
+                {"idx": 1, "narration": robotic},
+                {"idx": 2, "narration": robotic.replace("她", "我")},
+                {"idx": 3, "narration": clean_ch(3)},
+            ],
+        }
+
+    svc._call_story_llm_json = reply
+    ch_rows = [
+        {"idx": i, "start_ms": (i - 1) * 60000, "end_ms": i * 60000, "detail": f"第{i}幕经过。", "kind": "plot"}
+        for i in range(1, 4)
+    ]
+    cues = [SubtitleCue(i, i * 15000, i * 15000 + 3000, f"台词{i}") for i in range(1, 11)]
+
+    snapshots = []
+    jobs = story_jobs.StoryJobs()
+    done_ev = threading.Event()
+
+    def write(prog):
+        def wrapped(done, total, *, preview=None):
+            prog(done, total, preview=preview)
+            if preview is not None:
+                snapshots.append((done, total, len(preview.get("pages") or []), preview.get("story_title")))
+        title, epi, pgs, ok = svc._generate_ultimate_novel("K-18", {"number": "K-18"}, "", ch_rows, cues, progress=wrapped)
+        done_ev.set()
+        return {"ok": True, "novelized": ok, "style": "ultimate", "story_title": title, "epigraph": epi, "pages": pgs}
+
+    st = jobs.start("K-18", "ultimate", 1, write)
+    assert st["pending"] and done_ev.wait(5)
+    assert sorted(concurrent_hits) == [1, 2]
+    assert any(cnt == 1 and title == "渡口旧票" for _, _, cnt, title in snapshots)
+    assert snapshots[-1] == (3, 3, 3, "渡口旧票")
+
+    # Legacy 2-arg progress callback must remain 100% compatible without TypeError.
+    legacy_calls = []
+    barrier = threading.Barrier(2)
+    title, epi, pages, ok = svc._generate_ultimate_novel(
+        "K-18B", {"number": "K-18B"}, "", ch_rows, cues,
+        progress=lambda done, total: legacy_calls.append((done, total)),
+    )
+    assert ok and len(pages) == 3 and legacy_calls[-1] == (3, 3)

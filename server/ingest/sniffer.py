@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import datetime as dt
 import html
 import json
@@ -704,6 +705,7 @@ class ResourceSnifferService:
         source_plugin: str = "manual_or_userscript",
         release_date: str = "",
         user_id: int = 1,
+        connection=None,
     ) -> dict[str, Any]:
         ck = normalize_number(canonical_key) or canonical_key
         # Skip unreleased films (anti-empty-request guard)
@@ -724,7 +726,7 @@ class ResourceSnifferService:
         blob = "\n".join(raw_text_or_links) if isinstance(raw_text_or_links, list) else str(raw_text_or_links or "")
         parsed = parse_resource_links(blob, ck)
         now = utc_now_iso()
-        with self.db.user_db() as uconn:
+        with (nullcontext(connection) if connection is not None else self.db.user_db()) as uconn:
             for r in parsed:
                 uconn.execute(
                     "INSERT INTO sniff_scoped(user_id, canonical_key, protocol, title, uri, file_size, badges_json, quality_score, source_plugin, published_at, created_at) "

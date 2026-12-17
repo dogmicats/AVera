@@ -137,7 +137,22 @@ class Planning:
             _admin(c, uid)
         return proof, slot, entry, route
 
-    def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="",
+    def _prior(self, uid, picks):
+        """Consult a caller's adapter outside the order transaction, never during a write lock."""
+        history = getattr(self.center.plugins, "review_history", None)
+        if not history:
+            return {}
+        ids = [p["item_id"] for p in picks if p.get("item_id")]
+        saved = [p["link_id"] for p in picks if p.get("link_id")]
+        with self.db.user_db() as c:
+            keys = [r[0] for r in c.execute(
+                "SELECT canonical_key FROM subscription_pool_items WHERE user_id=? AND id IN "
+                "(SELECT value FROM json_each(?)) UNION SELECT canonical_key FROM download_saved_links "
+                "WHERE user_id=? AND id IN (SELECT value FROM json_each(?))",
+                (uid, json.dumps(ids), uid, json.dumps(saved)))]
+        return history(uid, keys)
+
+    def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="", prior=None,
              use_route=False, selection_revision="", folder_key="", once_folder_id="", session=None):
         _operator()
         if link_id:
@@ -148,6 +163,8 @@ class Planning:
             if not item_id or not selected_uri:
                 raise ValueError
             res = pool_resource(c, uid, item_id, selected_uri, sending=True)
+        from server.ingest.work_index import guard_history
+        guard_history(c, uid, res.key, prior)
         self.center.links.check(uid, res)
         proof, slot, entry, approval = self._service(c, uid, provider, res, use_route, selection_revision, entries)
         seen = editions.inspect(self.center, uid, res.key, res.marks)
@@ -233,13 +250,14 @@ class Planning:
     def preview(self, uid, picks, *, session=None):
         output = []
         groups = Counter()
+        prior = self._prior(uid, picks)
         entries = self.center.plugins.download_providers()
         with self.db.user_db() as c:
             c.execute("BEGIN")
             q.check_user(c, uid)
             for pick in picks:
                 try:
-                    data = self.plan(c, uid, entries, session=session, **pick).result
+                    data = self.plan(c, uid, entries, session=session, prior=prior, **pick).result
                 except (ValueError, PermissionError, Unavailable) as error:
                     if len(picks) == 1 and not pick.get("link_id"):
                         raise
@@ -258,6 +276,7 @@ class Planning:
         return dict(items=output, groups=[dict(service=s, folder=f, count=n) for (s, f), n in groups.items()])
 
     def select(self, uid, *, plan_revision="", **pick):
+        prior = self._prior(uid, [pick])
         entries = self.center.plugins.download_providers()
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -265,11 +284,11 @@ class Planning:
             if pick.get("once_folder_id") and (not plan_revision or pick.get("folder_key")):
                 raise ValueError("请核对所选文件夹。")
             if plan_revision and pick.get("folder_key"):
-                normal = self.plan(c, uid, entries, **{**pick, "folder_key": ""})
+                normal = self.plan(c, uid, entries, prior=prior, **{**pick, "folder_key": ""})
                 if (normal.result["folder_key"] == pick["folder_key"]
                         and normal.result["revision"] == plan_revision):
                     pick["folder_key"] = ""
-            choice = self.plan(c, uid, entries, **pick)
+            choice = self.plan(c, uid, entries, prior=prior, **pick)
             result = choice.result
             if plan_revision:
                 if result["revision"] != plan_revision or not result["can_confirm"]:

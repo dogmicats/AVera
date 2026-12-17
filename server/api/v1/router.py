@@ -1602,7 +1602,7 @@ def build_v1_router() -> APIRouter:
         poster_by_id: dict[int, bool] = {}
         if item_ids:
             ph = ",".join("?" * len(item_ids))
-            with ctx.db.catalog_db() as cconn:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 for s in cconn.execute(
                     f"SELECT * FROM catalog_sources WHERE item_id IN ({ph}) ORDER BY is_online DESC, id ASC",
                     tuple(item_ids),
@@ -1794,9 +1794,10 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.db.personal_catalog import FIRST_PERSONAL_ID
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
-        with ctx.db.catalog_db() as cconn:
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
             r = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             if not r:
                 raise HTTPException(status_code=404, detail="Item not found")
@@ -1814,7 +1815,7 @@ def build_v1_router() -> APIRouter:
             ]
             availability = {"id": int(r["id"]), "source_count": len(srcs)}
             attach_origins(cconn, [availability])
-            if not srcs and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
+            if not srcs and int(r["id"]) < FIRST_PERSONAL_ID and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
                 availability["removal_revision"] = removal_revision(r)
             ext_comments = ctx.media_exp.list_catalog_comments(canonical_key, user_id=principal.user_id)
             comp_row = cconn.execute(

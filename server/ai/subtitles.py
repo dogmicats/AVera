@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import inspect
 import io
 import json
 import logging
@@ -60,7 +61,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v16_universal_craft"
+ULTIMATE_STORY_PROMPT_VER = "v18_fast_progressive"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -1923,8 +1924,25 @@ class SubtitlePlotService:
         if not ch_rows:
             raise novel.IncompleteDraft("没有可用的剧情章节。")
         fixed_pov = novel.LONG_STYLES[style]
-        if progress:
-            progress(0, len(ch_rows))
+        _accepts_preview = False
+        if progress is not None:
+            try:
+                _sig = inspect.signature(progress)
+                _accepts_preview = "preview" in _sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                _accepts_preview = False
+
+        def report_progress(done: int, total: int, preview: dict[str, Any] | None = None) -> None:
+            if not progress:
+                return
+            if _accepts_preview and preview is not None:
+                progress(done, total, preview=preview)
+            else:
+                progress(done, total)
+
+        report_progress(0, len(ch_rows))
         timeline, last_day = novel.chronology(ch_rows)
         anchors = [
             novel.clock_marks("。".join(str(beat.get(k) or "") for k in ("title", "detail")))
@@ -2110,6 +2128,59 @@ class SubtitlePlotService:
         written: list[dict[str, Any]] = []
         accepted: list[dict] = []
 
+        def populate_page_presentation(pidx: int, page_obj: dict[str, Any], hit: dict[str, Any], nar: str) -> dict[str, Any]:
+            page_obj["narration"] = nar
+            page_obj["inline_dialogue"] = True
+            choice = novel.anchor_quote(_clean_story_quote(str(hit.get("quote") or "")), nar, quotes_by_id[pidx])
+            if choice:
+                page_obj["quote"] = page_obj["quote_text"] = choice[0]
+                page_obj["quote_ms"] = choice[1]
+            else:
+                page_obj["quote"] = page_obj["quote_text"] = ""
+            flines = hit.get("frame_lines")
+            s_ms, e_ms = ch_bounds_map.get(pidx, (int(page_obj["start_ms"]), int(page_obj["end_ms"])))
+            span_ch = max(3000, e_ms - s_ms)
+            min_gap = max(3500, span_ch // 5)
+            fallback_times = novel_source.align_illustration_times(
+                nar, chapter_lines[pidx - 1], s_ms, e_ms, int(page_obj["quote_ms"]),
+            )
+            pts: list[int] = []
+            if isinstance(flines, list) and cue_by_i:
+                for fl in flines[:3]:
+                    try:
+                        c_obj = cue_by_i.get(int(fl))
+                    except (TypeError, ValueError):
+                        c_obj = None
+                    if c_obj is not None and s_ms <= c_obj.start_ms < e_ms:
+                        ts = int(c_obj.start_ms)
+                        if ts not in pts:
+                            pts.append(ts)
+            if pts and len(pts) < 3 and fallback_times:
+                for ft in sorted(
+                    fallback_times,
+                    key=lambda t: min(abs(t - x) for x in pts),
+                    reverse=True,
+                ):
+                    if ft not in pts and s_ms <= ft < e_ms:
+                        pts.append(ft)
+                    if len(pts) == 3:
+                        break
+            if len(pts) == 3:
+                pts.sort()
+                end_cap = max(s_ms + 2, e_ms - min(3000, span_ch // 10))
+                for k in range(1, 3):
+                    if pts[k] - pts[k - 1] < min_gap:
+                        pts[k] = min(end_cap, pts[k - 1] + min_gap)
+                if pts[-1] < e_ms and len(set(pts)) == 3:
+                    page_obj["frame_times"] = pts
+                elif fallback_times:
+                    page_obj["frame_times"] = fallback_times
+            elif fallback_times:
+                page_obj["frame_times"] = fallback_times
+            return page_obj
+
+        preview_pages: list[dict[str, Any]] = []
+
         def request_block(lo: int, hi: int, *, repair: str = "", following: str = "") -> dict[int, dict]:
             sys_w, usr_w = novel.prose_request(
                 story_title, style, lo, hi, pages=pages, ch_rows=ch_rows, chapter_lines=chapter_lines,
@@ -2204,6 +2275,30 @@ class SubtitlePlotService:
             patched = novel_prose.closing_patch(original if paired else text, end, paired=paired)
             return dict(item, narration=patched + suffix if patched else "")
 
+        def recast_cadence(num: int, item: dict, text: str) -> dict:
+            """Recast a quote-led draft WITHOUT feeding the raw subtitle list back,
+            so the model rewrites paragraph openings cleanly into narration-led prose."""
+            voice = novel.VOICES[pages[num - 1]["pov"]]
+            system = (
+                "你是中文成人小说的资深文字编辑。下面这章原稿有太多自然段以引号「」开头再配动作描述，读起来像逐句配旁白。"
+                "请在完全保留原稿全部事件、人物称谓、视角、情感张力与直白官能尺度的前提下，重排分段与段首起笔：\n"
+                "1. 全章所有自然段里，最多只能有 1 个自然段以引号「」开头，其余所有自然段一律必须以动作、画面、感官或心理叙述起笔。\n"
+                "2. 把原本放在段首的台词自然融进段落中段或段尾；去掉多余的「我听见自己说 / 她低声说」式配解说腔；把零碎无信息量的短叹词直接化成呼吸、声息与身体反应。\n"
+                "3. 合并过碎的孤立台词行，保持 4–6 个连贯自然段（段间空一行），不增删情节、不降尺度、不加标题或说明。直接输出改好的整章正文。"
+            )
+            material = f"第 {num} 章 · 唯一视角={voice}（不可更改人称与事件，直接输出重排后的整章正文）\n\n本章原稿：\n{text}"
+            res = self._call_story_llm_json(
+                system, material, canonical_key=canonical_key, max_tokens=2048, user_id=user_id,
+                single_prose=True,
+            )
+            if isinstance(res, dict):
+                cand = res.get("narration")
+                if not cand and isinstance(res.get("pages"), list) and len(res["pages"]) == 1 and isinstance(res["pages"][0], dict):
+                    cand = res["pages"][0].get("narration")
+                if isinstance(cand, str) and cand.strip():
+                    return dict(item, narration=cand.strip())
+            return dict(item, narration="")
+
         # Repair only unsound chapters. Valid prose stays in place. Only
         # split future batches after repeated evidence of dropped chapters.
         # Never repeat a failed transport call, a refusal or an entire book.
@@ -2216,6 +2311,36 @@ class SubtitlePlotService:
                 damaged_batches += 1
                 if damaged_batches >= 2:
                     chunks = [(k, k + 1) for k in range(hi, n_ch)]
+
+            # When >=2 chapters in the same completed batch trigger CADENCE,
+            # recast them concurrently before advancing sequentially into the next batch.
+            # Strict sequential continuity across batches is untouched.
+            pre_recast: dict[int, dict] = {}
+            prelim_cadence: list[tuple[int, dict, str]] = []
+            structural_misses = 0
+            for num in range(lo + 1, hi + 1):
+                item0 = block.get(num)
+                nar0, prob0 = validate(item0, num)
+                if prob0 and not nar0:
+                    structural_misses += 1
+                elif item0 and nar0 and prob0 == novel_prose.CADENCE:
+                    prelim_cadence.append((num, item0, nar0))
+            avail_cadence = max(0, repairs_left - structural_misses - (1 if hi < n_ch else 0))
+            if len(prelim_cadence) >= 2 and avail_cadence >= 2:
+                cadence_targets = prelim_cadence[:avail_cadence]
+                with ThreadPoolExecutor(max_workers=min(3, len(cadence_targets))) as pool:
+                    futs = {
+                        num: (item0, pool.submit(recast_cadence, num, dict(item0), nar0))
+                        for num, item0, nar0 in cadence_targets
+                    }
+                    for num, (item0, fut) in futs.items():
+                        try:
+                            pre_recast[num] = fut.result()
+                        except (LLMFuseTrippedError, LLMRefusalError):
+                            raise
+                        except Exception:
+                            pre_recast[num] = dict(item0, narration="")
+
             for num in range(lo + 1, hi + 1):
                 item = block.get(num)
                 nar, problem = validate(item, num)
@@ -2227,13 +2352,19 @@ class SubtitlePlotService:
                     repairs_left -= 1
                     following = block.get(num + 1)
                     next_text, _ = validate(following, num + 1) if following else ("", "")
-                    if nar and item and "\n\n" in nar and problem not in (novel_prose.CLONE, novel_prose.CADENCE):
+                    if nar and item and problem == novel_prose.CADENCE:
+                        revised = pre_recast.get(num) or recast_cadence(num, item, nar)
+                    elif nar and item and "\n\n" in nar and problem != novel_prose.CLONE:
                         revised = revise_ending(num, item, nar, problem, next_text)
                     else:
                         repaired = request_block(num - 1, num, repair=problem, following=next_text)
                         revised = repaired.get(num)
                     new_text, new_problem = validate(revised, num)
-                    if not nar or not new_problem:
+                    improved_cadence = (
+                        problem == novel_prose.CADENCE and new_problem == novel_prose.CADENCE
+                        and new_text and novel_prose.quote_led_score(new_text) < novel_prose.quote_led_score(nar)
+                    )
+                    if not nar or not new_problem or improved_cadence:
                         item, nar, problem = revised, new_text, new_problem
                 if not nar or not item:
                     # problem is a fixed local rule. Never log provider output,
@@ -2247,10 +2378,19 @@ class SubtitlePlotService:
                     }.get(problem, "没有收到能与这一章对应的完整正文")
                     raise novel.IncompleteDraft(f"第 {num} 章{reason}，已停止本次写作。")
                 page = pages[num - 1]
-                accepted.append(dict(item, narration=nar))
+                accepted_item = dict(item, narration=nar)
+                accepted.append(accepted_item)
                 written.append({"pov": page["pov"], "narration": nar})
-                if progress:
-                    progress(len(written), n_ch)
+                snap = dict(page)
+                snap.pop("_intimate", None)
+                populate_page_presentation(num, snap, accepted_item, nar)
+                preview_pages.append(snap)
+                report_progress(len(written), n_ch, {
+                    "story_title": story_title,
+                    "epigraph": epigraph,
+                    "reading": "book",
+                    "pages": list(preview_pages),
+                })
 
         novelized = False
         # One last strict check on the entire dense manuscript before restoring
@@ -2279,53 +2419,7 @@ class SubtitlePlotService:
             for pidx, p in enumerate(pages, 1):
                 p.pop("_intimate", None)
                 hit = by_position[pidx]
-                nar = hit["narration"]
-                p["narration"] = nar
-                p["inline_dialogue"] = True
-                choice = novel.anchor_quote(_clean_story_quote(str(hit.get("quote") or "")), nar, quotes_by_id[pidx])
-                if choice:
-                    p["quote"] = p["quote_text"] = choice[0]
-                    p["quote_ms"] = choice[1]
-                else:
-                    p["quote"] = p["quote_text"] = ""
-                flines = hit.get("frame_lines")
-                s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
-                span_ch = max(3000, e_ms - s_ms)
-                min_gap = max(3500, span_ch // 5)
-                fallback_times = novel_source.illustration_times(chapter_lines[pidx - 1], s_ms, e_ms, int(p["quote_ms"]))
-                pts: list[int] = []
-                if isinstance(flines, list) and cue_by_i:
-                    for fl in flines[:3]:
-                        try:
-                            c_obj = cue_by_i.get(int(fl))
-                        except (TypeError, ValueError):
-                            c_obj = None
-                        if c_obj is not None and s_ms <= c_obj.start_ms < e_ms:
-                            ts = int(c_obj.start_ms)
-                            if ts not in pts:
-                                pts.append(ts)
-                if pts and len(pts) < 3 and fallback_times:
-                    for ft in sorted(
-                        fallback_times,
-                        key=lambda t: min(abs(t - x) for x in pts),
-                        reverse=True,
-                    ):
-                        if ft not in pts and s_ms <= ft < e_ms:
-                            pts.append(ft)
-                        if len(pts) == 3:
-                            break
-                if len(pts) == 3:
-                    pts.sort()
-                    end_cap = max(s_ms + 2, e_ms - min(3000, span_ch // 10))
-                    for k in range(1, 3):
-                        if pts[k] - pts[k - 1] < min_gap:
-                            pts[k] = min(end_cap, pts[k - 1] + min_gap)
-                    if pts[-1] < e_ms and len(set(pts)) == 3:
-                        p["frame_times"] = pts
-                    elif fallback_times:
-                        p["frame_times"] = fallback_times
-                elif fallback_times:
-                    p["frame_times"] = fallback_times
+                populate_page_presentation(pidx, p, hit, hit["narration"])
             pages[0]["_reading"] = "book"
             pages[0]["_editorial"] = novel.editorial_notes(pages)
             novelized = True

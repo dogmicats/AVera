@@ -293,13 +293,13 @@ def closing_patch(text: str, suggestion: object, *, paired: bool = False) -> str
 # Only ambiguous nominal references in adult narration are candidates.
 # The same classifier followed by a noun, e.g. 那颗纽扣, is ordinary Chinese.
 _VAGUE = re.compile(
-    r"那(?:根|颗|粒|个)?东西|那(?:根|条|支)?棒子|棒子(?=插|顶|抵|捅|抽|滑|进|埋|退|往里|往深处)|那玩意儿?|那话儿|"
-    r"(?:滚烫|灼热|温热|炽热|发烫|热(?:乎乎)?)的东西|叫不出名字的地方|"
+    r"那(?:根|颗|粒|个|截)?东西|那(?:根|条|支)?棒子|棒子(?=插|顶|抵|捅|抽|滑|进|埋|退|往里|往深处)|那玩意儿?|那话儿|"
+    r"(?:滚烫|灼热|温热|炽热|发烫|粗硬|沉甸甸|热(?:乎乎)?)的东西|叫不出名字的地方|某个地方|"
     r"那(?:一)?(?:根|颗|粒)(?=[，。！？、…；\s]|又|也|已经|还|正|在|硬|热|胀|顶|跳|动|被|从|快|$)|"
     r"那一?处[^，。！？、\s「」]{1,7}的地方|那一?处(?=[，。！？、]|被|又|还)|"
-    r"(?<=体内|身体|腿间|裙下|深处|碰到|顶到|抵到|撞到|触到|按到|擦过|揉到|戳到|蹭到|抵在|按在|压在)某处|"
+    r"(?<=体内|身体|腿间|裙下|深处|碰到|顶到|抵到|撞到|触到|按到|擦过|揉到|戳到|蹭到|抵在|按在|压在|刮过)某处|"
     r"(?:那(?:个地方|地方|里|处)|某处)(?=现在碰|又湿|湿了|湿透|还湿|硬邦邦|胀痛|又热|发烫|发痒|发紧|发酸|发麻|发软|"
-    r"酸得|烫得|被撞|被顶|被磨|就缩|漏出去|渗水|也变得|变得|涌出|流出来|溢出来|掏空|敏感|合不上|缩紧|深处|一阵阵)"
+    r"酸得|烫得|被撞|被顶|被磨|顶得|就缩|漏出去|渗水|也变得|变得|涌出|流出来|溢出来|掏空|敏感|合不上|缩紧|深处|一阵阵)"
 )
 REFERENCE_EDITOR = (
     "你是中文成人小说的文字编辑，校清叙述中含糊、遮掩的指代。每条只处理【】内的短语，按各自语境独立判断它指什么。"
@@ -351,11 +351,11 @@ def line_request(rows: dict[int, dict], last_cues: Iterable[str]) -> tuple[list[
         text = rows[number]["narration"]
         # A change of subject can hide a long verbatim opening. Do not
         # rewrite quoted refrains, dates, short echoes or isolated fragments.
-        match = re.match(r'[^。！？\n「」“”『』"\d]{20,85}[。！？]', text)
+        match = re.match(r'[^。！？\n「」“”『』"\d]{14,85}[。！？]', text)
         if not match or len(text) < 300:
             continue
         sentence = match[0]
-        key = sentence[-21:]
+        key = sentence[-min(21, len(sentence)):]
         if key in seen and text.count(sentence) == 1 and len(targets) < 3:
             targets.append((number, sentence))
             before = rows.get(number - 1, {}).get("narration", "")[-72:]
@@ -399,7 +399,7 @@ def apply_lines(rows: dict[int, dict], targets: list[tuple[int, str]], result: o
                     and re.fullmatch(r"[^，。！？]{6,30}[。！？]", addition)):
                 new = anchor + "，" + addition
         if (text.count(old) != 1 or not 8 <= len(new) <= len(old) + 36 or new in text
-                or old[-21:-1] in new or re.search(r"[\\\n\r<>#{}\d【】]|那里|那东西|^抱歉|^作为AI", new)
+                or old[-min(21, len(old)):-1] in new or re.search(r"[\\\n\r<>#{}\d【】]|那里|那东西|^抱歉|^作为AI", new)
                 or not re.search(r"[。！？…][」”』]?$", new)
                 or new.count("「") != new.count("」") or new.count("“") != new.count("”")):
             continue
@@ -450,6 +450,22 @@ def apply_references(rows: dict[int, dict], slots: list[tuple[int, int, int]], r
             rows[number]["narration"] = updated
 
 
+def quote_led_score(text: str) -> int:
+    """Count paragraphs following the 'opening quote + extended description' or
+    isolated-quote alternating pattern so a cadence recast can verify strict improvement."""
+    lines = [p.strip() for p in text.splitlines() if p.strip()]
+    long_gq = sum(
+        1 for p in lines
+        if p.startswith(("「", "“", "『")) and len(_QUOTED.sub("", p).strip()) >= 32
+    )
+    is_sq = [bool(_QUOTED.fullmatch(p)) for p in lines]
+    isolated_sq = sum(
+        1 for i, sq in enumerate(is_sq)
+        if sq and (i == 0 or not is_sq[i - 1]) and (i + 1 == len(is_sq) or not is_sq[i + 1])
+    )
+    return long_gq + isolated_sq
+
+
 def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
     """Look for a sustained pattern rather than the occurrence of a word."""
     lines = [p.strip() for p in text.splitlines() if p.strip()]
@@ -475,16 +491,24 @@ def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
             or (not scene and len(quotes) >= 16 and quoted * 4 >= extent)
             or (not scene and standalones >= 7 and standalones * 2 >= len(lines))):
         return SCRIPT
-    max_gq_run = cur_gq_run = total_gq = 0
+    max_gq_run = cur_gq_run = total_gq = long_gq = 0
     for p in lines:
-        if p.startswith(("「", "“", "『")) and len(_QUOTED.sub("", p).strip()) >= 15:
-            cur_gq_run += 1
-            total_gq += 1
-            if cur_gq_run > max_gq_run:
-                max_gq_run = cur_gq_run
+        if p.startswith(("「", "“", "『")):
+            gloss_len = len(_QUOTED.sub("", p).strip())
+            if gloss_len >= 15:
+                cur_gq_run += 1
+                total_gq += 1
+                if cur_gq_run > max_gq_run:
+                    max_gq_run = cur_gq_run
+            else:
+                cur_gq_run = 0
+            if gloss_len >= 32:
+                long_gq += 1
         else:
             cur_gq_run = 0
-    if max_gq_run >= 3 or (len(lines) >= 6 and total_gq >= 5 and total_gq * 3 >= len(lines) * 2):
+    if (long_gq >= 3
+            or max_gq_run >= 3
+            or (len(lines) >= 6 and total_gq >= 5 and total_gq * 3 >= len(lines) * 2)):
         return CADENCE
     # Catch alternating [isolated standalone quote] \n\n [narration gloss] script
     # layout without harming genuine back-and-forth exchanges (adjacent quotes).

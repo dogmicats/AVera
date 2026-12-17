@@ -81,7 +81,48 @@ def _status(c, uid, pid, ref, roots, locations):
     ])
 
 
-def manage(center, uid, pid, change=None):
+def _pair_task(c, uid, task_id, pid, entry, ref, status, locations, roots, change):
+    """An explicit, scoped first association. The client never supplies an account or a folder ID."""
+    task = q.get_task(c, uid, task_id)
+    folder = task["folder_id"]
+    if (task["state"] != "downloaded" or task["migration_hold"] or not folder or task["provider"] != pid
+            or task["paused"] or not ref or ref != task["account_ref"] or not task["remote_id"] or not task["request_id"]
+            or not q.matches(c, uid, pid, entry) or q.receiver_changed(c, task, entry)):
+        raise ValueError
+    loc = next((v for v in locations.values() if v["id"] == folder), None)
+    if not loc or c.execute("SELECT 1 FROM download_inboxes WHERE user_id=? AND provider=? AND account_ref=? "
+                            "AND folder_id=?", (uid, pid, ref, folder)).fetchone():
+        raise ValueError
+    todo = c.execute(
+        "SELECT task_id,revision FROM download_tasks WHERE user_id=? AND provider=? AND account_ref=? "
+        "AND folder_id=? AND state='downloaded' AND migration_hold=0 AND paused=0 ORDER BY task_id",
+        (uid, pid, ref, folder),
+    ).fetchall()
+    rev = digest(uid, pid, ref, task_id, list(map(tuple, todo)), entry.get("revision"), status["revision"])
+    candidates = [dict(id=lib["id"], name=lib["name"],
+                       suggested=bool(loc["name"] and ntpath.basename(roots[lib["id"]]["root"].rstrip("/\\"))
+                                      == loc["name"]))
+                  for lib in status["libraries"] if not lib["used"]]
+    # A matching name is a hint for the owner, never evidence for automatic matching.
+    if change is None:
+        return dict(revision=rev, folder=q.safe_text(loc["name"], 96), libraries=candidates, count=len(todo))
+    lid = change["library_id"]
+    if (change.get("confirm") is not True or change["revision"] != rev
+            or lid not in {s["id"] for s in candidates}):
+        raise ValueError
+    c.execute("INSERT INTO download_inboxes VALUES(?,?,?,?,?,?,?)",
+              (uid, pid, ref, folder, lid, roots[lid]["digest"], utc_now_iso()))
+    return {"ok": True}
+
+
+def arrival(center, uid, task_id, change=None):
+    with center.db.user_db() as c:
+        _admin(c, uid)
+        pid = q.get_task(c, uid, task_id)["provider"]
+    return manage(center, uid, pid, change, task_id=task_id)
+
+
+def manage(center, uid, pid, change=None, *, task_id=""):
     _operator()
     with center.access.guard(uid, pid):
         entry, bound = center.access._entry(uid, pid)
@@ -113,6 +154,12 @@ def manage(center, uid, pid, change=None):
                     occupied.add(folder)
             roots = _roots(center.db, uid)
             status = _status(c, uid, pid, ref, roots, locations)
+            if task_id:
+                result = _pair_task(c, uid, task_id, pid, entry, ref, status, locations, roots, change)
+                if change:
+                    folder = q.get_task(c, uid, task_id)["folder_id"]
+                    _after_pairing(center, c, uid, pid, entry, ref, folder)
+                return result
             if not change:
                 return status
             key, lid = change["key"], change["library_id"]
@@ -127,7 +174,28 @@ def manage(center, uid, pid, change=None):
                     raise ValueError
                 c.execute("INSERT INTO download_inboxes VALUES(?,?,?,?,?,?,?)",
                           (uid, pid, ref, f, lid, roots[lid]["digest"], utc_now_iso()))
+                _after_pairing(center, c, uid, pid, entry, ref, f)
             return _status(c, uid, pid, ref, roots, locations)
+
+
+def _after_pairing(center, c, uid, pid, entry, ref, folder):
+    # Pairing is not permission to send, query or release a held task.
+    rows = c.execute(
+        "SELECT * FROM download_tasks WHERE user_id=? AND provider=? AND account_ref=? "
+        "AND folder_id=? AND state='downloaded' AND migration_hold=0 AND paused=0 ORDER BY id LIMIT 32",
+        (uid, pid, ref, folder),
+    ).fetchall()
+    for row in rows:
+        confirm_indexed(center, c, dict(row), entry)
+
+
+def confirm_indexed(center, c, task, entry):
+    """Advance only an already accepted and completed cloud transfer."""
+    linked, _ = match(center, c, task, entry)
+    if not linked:
+        return False
+    q.update(c, task, "indexed", item_id=linked, state="completed", progress=100, issue="", not_before=0)
+    return True
 
 
 def pin(c, task):
@@ -145,14 +213,42 @@ def pin(c, task):
     return tuple(row) if tuple(row) == tuple(pinned) else ()
 
 
-def match(center, c, task):
-    """A receiver receipt and a matching catalog source are separate evidence."""
-    pair = pin(c, task)
-    if pair is None:
-        return None, "unmapped"
-    if not pair:
-        return None, "match_changed"
+def _current_inbox(c, task):
+    return c.execute(
+        "SELECT library_id,root_digest FROM download_inboxes WHERE user_id=? AND provider=? "
+        "AND account_ref=? AND folder_id=?",
+        (task["user_id"], task["provider"], task["account_ref"], task["folder_id"]),
+    ).fetchone()
+
+
+def match(center, c, task, entry, *, fresh=False):
+    """Read only this account's indexed evidence. Never move a confirmed match."""
     uid, tid = task["user_id"], task["task_id"]
+    if (task["state"] != "downloaded" or task["migration_hold"] or task["paused"]
+            or not all(task[key] for key in ("request_id", "remote_id", "account_ref", "folder_id"))):
+        return None, "check_library"
+    if not q.matches(c, uid, task["provider"], entry) or q.receiver_changed(c, task, entry):
+        return None, "receiver_changed"
+    if entry.get("authorization") == "account" and not c.execute(
+            "SELECT 1 FROM users WHERE id=? AND role='admin' AND is_disabled=0", (uid,)).fetchone():
+        return None, "access"
+    bound = account(c, uid, task["provider"])
+    if bound.get("account_ref") != task["account_ref"] or bound.get("state") not in BOUND:
+        return None, "waiting_login"
+    if not fresh and not c.execute(
+            "SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? AND revision=? AND state='downloaded'",
+            (uid, tid, task["revision"])).fetchone():
+        return None, "check_library"
+    pair = _current_inbox(c, task)
+    if not pair:
+        return None, "unmapped"
+    seen = c.execute("SELECT library_id,root_digest,source_id,confirmed_at FROM download_matches "
+                     "WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+    if seen and (seen[2] is not None or seen[3]):
+        return None, "match_changed"
+    # The original reservation is about the remote folder, not an immutable
+    # library choice. A later owner correction must still match that exact
+    # account and folder. Keep the old evidence until a unique file qualifies.
     root = _roots(center.db, uid).get(pair[0])
     if not root or root["digest"] != pair[1]:
         return None, "match_changed"
@@ -160,7 +256,13 @@ def match(center, c, task):
                        (uid, tid)).fetchone()
     original = task["original_item_id"] or (intent and intent[0])
     if intent:
-        marks = set(json.loads(intent[1]))
+        try:
+            labels = json.loads(intent[1])
+            if not isinstance(labels, list) or not all(isinstance(v, str) and v for v in labels):
+                return None, "check_library"
+            marks = set(labels)
+        except (TypeError, ValueError):
+            return None, "check_library"
     elif task["target_mark"]:
         marks = {task["target_mark"]}
     else:
@@ -168,6 +270,8 @@ def match(center, c, task):
             marks = set(file_marks(filename(task["uri"])))
         except (ValueError, IndexError):
             return None, "check_library"
+    if task["target_mark"]:
+        marks.add(task["target_mark"])
     key = task["canonical_key"]
     visible, args = source_condition(inventory_scope(center.db, uid))
     with center.db.catalog_db() as cat:
@@ -196,8 +300,19 @@ def match(center, c, task):
             continue
     if len(found) != 1:
         return None, "check_library"
-    c.execute("UPDATE download_matches SET source_id=?,confirmed_at=? WHERE user_id=? AND task_id=?",
-              (found[0], utc_now_iso(), uid, tid))
+    # One indexed source cannot satisfy two separate receipts.
+    if c.execute("SELECT 1 FROM download_matches WHERE user_id=? AND source_id=? AND task_id!=?",
+                 (uid, found[0], tid)).fetchone():
+        return None, "check_library"
+    saved = c.execute(
+        "INSERT INTO download_matches(task_id,user_id,library_id,root_digest,source_id,confirmed_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET library_id=excluded.library_id,"
+        "root_digest=excluded.root_digest,source_id=excluded.source_id,confirmed_at=excluded.confirmed_at "
+        "WHERE user_id=excluded.user_id AND source_id IS NULL AND confirmed_at IS NULL",
+        (tid, uid, pair[0], pair[1], found[0], utc_now_iso()),
+    )
+    if not saved.rowcount:
+        return None, "match_changed"
     return iid, ""
 
 
@@ -209,8 +324,11 @@ def explain(center, c, uid, tasks):
     roots = _roots(center.db, uid)
     records = c.execute(
         "SELECT t.task_id,t.state,t.issue,t.item_id,t.target_mark,m.source_id,m.library_id,m.root_digest,"
+        "t.remote_id!='' AND t.request_id!='' AND t.folder_id!='' AND NOT t.migration_hold AND NOT t.paused AS eligible,"
+        "a.account_ref=t.account_ref AS same_account,a.state AS connection,"
         "d.name AS folder,b.library_id AS configured,b.root_digest AS configured_root "
         "FROM download_tasks t LEFT JOIN download_matches m ON m.task_id=t.task_id AND m.user_id=t.user_id "
+        "LEFT JOIN download_accounts a ON a.provider=t.provider AND a.user_id=t.user_id "
         "LEFT JOIN download_inboxes b ON b.provider=t.provider AND b.user_id=t.user_id AND b.folder_id=t.folder_id "
         "AND b.account_ref=t.account_ref LEFT JOIN download_destinations d ON d.provider=t.provider AND "
         "d.user_id=t.user_id AND d.account_ref=t.account_ref AND d.folder_id=t.folder_id "
@@ -243,14 +361,24 @@ def explain(center, c, uid, tasks):
             continue
         if row["state"] != "downloaded":
             continue
-        mapped = root and root["digest"] == row["configured_root"] and (
-            not row["library_id"] or row["library_id"] == row["configured"])
+        # Only a confirmed match follows its immutable recorded source.
+        # Pending tasks use the owner's current explicit association.
+        configured = roots.get(row["configured"])
+        mapped = bool(configured and configured["digest"] == row["configured_root"])
+        connected = bool(row["same_account"] and row["connection"] in BOUND)
         item["match_state"] = "indexed" if mapped else "mapping"
-        item["match_library"] = root["name"] if mapped else ""
+        item["match_library"] = configured["name"] if mapped else ""
+        item["can_pair_arrival"] = bool(connected and row["eligible"] and not row["configured"] and roots)
         location = f"「{folder}」" if folder else "所选目录"
-        if mapped:
-            item["reason"] = (f"已下载到云盘{location}。正在等「{root['name']}」识别{label}。"
-                              "可检查云盘文件和片库扫描进度。")
+        if not connected:
+            item["reason"] = f"云端下载已完成。请检查原网盘账号的连接，恢复后将继续核对{label}。"
+        elif mapped:
+            item["reason"] = (f"已下载到云盘{location}。正在自动核对「{configured['name']}」中的{label}，"
+                              "识别到唯一匹配文件后会显示已入库。")
+        elif row["configured"]:
+            item["reason"] = "原片库位置或访问权限有变化，请在服务设置中检查原关联。"
+        elif not roots:
+            item["reason"] = f"已下载到云盘{location}。还没有可用的网盘库，请先添加对应的挂载或 STRM 目录。"
         else:
-            item["reason"] = f"已下载到云盘{location}。核对{label}入库前，请在服务设置关联对应网盘库。"
+            item["reason"] = f"已下载到云盘{location}。首次选择它对应的片库后，同一文件夹会自动核对。"
         item["check_hint"] = "核对只查看已索引的文件，不触发扫描、重下或保存到本地。"

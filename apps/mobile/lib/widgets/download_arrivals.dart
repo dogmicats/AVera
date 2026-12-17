@@ -1246,3 +1246,582 @@ class _ProviderInboxMappingPageState extends State<ProviderInboxMappingPage>
     );
   }
 }
+
+class _TaskArrivalLibrary {
+  const _TaskArrivalLibrary({
+    required this.id,
+    required this.name,
+    required this.suggested,
+  });
+
+  final int id;
+  final String name;
+  final bool suggested;
+
+  static _TaskArrivalLibrary? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = _optPosInt(raw['id']);
+    if (id == null) return null;
+    final name = _safeArrivalText(raw['name']);
+    return _TaskArrivalLibrary(
+      id: id,
+      name: name.isEmpty ? '片库 #$id' : name,
+      suggested: raw['suggested'] == true,
+    );
+  }
+}
+
+class _TaskArrivalOptions {
+  const _TaskArrivalOptions({
+    required this.revision,
+    required this.folder,
+    required this.count,
+    required this.libraries,
+  });
+
+  final String revision;
+  final String folder;
+  final int count;
+  final List<_TaskArrivalLibrary> libraries;
+
+  int? get uniqueSuggestedId {
+    int? found;
+    for (final lib in libraries) {
+      if (!lib.suggested) continue;
+      if (found != null) return null;
+      found = lib.id;
+    }
+    return found;
+  }
+
+  factory _TaskArrivalOptions.fromJson(Map<String, dynamic> json) {
+    final libs = <_TaskArrivalLibrary>[];
+    final seen = <int>{};
+    if (json['libraries'] is List) {
+      for (final raw in json['libraries'] as List) {
+        final parsed = _TaskArrivalLibrary.fromJson(raw);
+        if (parsed != null && seen.add(parsed.id)) libs.add(parsed);
+      }
+    }
+    final rawCount = json['count'];
+    final count = rawCount is num && rawCount > 0 ? rawCount.toInt() : 0;
+    return _TaskArrivalOptions(
+      revision: '${json['revision'] ?? ''}'.trim(),
+      folder: _safeArrivalText(json['folder']),
+      count: count,
+      libraries: List<_TaskArrivalLibrary>.unmodifiable(libs),
+    );
+  }
+}
+
+/// Inline card library pairing for an admin's downloaded task awaiting mapping.
+/// Loads options strictly on tap, marks only a unique suggestion without
+/// auto-submitting, and clears transient state on account switch or occlusion.
+class TaskArrivalPairBox extends StatefulWidget {
+  const TaskArrivalPairBox({
+    super.key,
+    required this.taskId,
+    required this.sessionKey,
+    required this.onPaired,
+    this.disabled = false,
+  });
+
+  final String taskId;
+  final String sessionKey;
+  final Future<void> Function() onPaired;
+  final bool disabled;
+
+  @override
+  State<TaskArrivalPairBox> createState() => _TaskArrivalPairBoxState();
+}
+
+class _TaskArrivalPairBoxState extends State<TaskArrivalPairBox>
+    with WidgetsBindingObserver {
+  String _ownerKey = '';
+  bool _appResumed = true;
+  bool _open = false;
+  bool _loading = false;
+  bool _submitting = false;
+  bool _stale = false;
+  int _seq = 0;
+  _TaskArrivalOptions? _options;
+  int? _selectedLibId;
+  String? _err;
+
+  String get _path =>
+      '/api/v1/downloads/tasks/${Uri.encodeComponent(widget.taskId)}/arrival';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  bool _isAllowed(AveraAppState app) =>
+      app.isLoggedIn &&
+      app.api.hasAuth &&
+      app.isAdmin &&
+      app.role.trim().toLowerCase() != 'demo';
+
+  void _clearTransient({bool notify = true}) {
+    _seq++;
+    if (!_open &&
+        !_loading &&
+        !_submitting &&
+        !_stale &&
+        _options == null &&
+        _selectedLibId == null &&
+        _err == null) {
+      return;
+    }
+    void reset() {
+      _open = false;
+      _loading = false;
+      _submitting = false;
+      _stale = false;
+      _options = null;
+      _selectedLibId = null;
+      _err = null;
+    }
+
+    if (notify && mounted) {
+      setState(reset);
+    } else {
+      reset();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final key = _arrivalsSessionKeyOf(app);
+    final visible = TickerMode.of(context);
+    if (_ownerKey.isEmpty) {
+      _ownerKey = key;
+    }
+    if (key != _ownerKey || !_isAllowed(app) || !visible) {
+      _ownerKey = key;
+      _clearTransient(notify: false);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TaskArrivalPairBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sessionKey != widget.sessionKey || oldWidget.taskId != widget.taskId) {
+      _clearTransient(notify: false);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (!resumed) {
+      _appResumed = false;
+      _clearTransient();
+    } else if (!_appResumed) {
+      if (mounted) {
+        setState(() => _appResumed = true);
+      } else {
+        _appResumed = true;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _seq++;
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  bool _sameSession(String capturedOwner, String capturedParentKey) {
+    if (!mounted || !_appResumed || !TickerMode.of(context)) return false;
+    if (widget.sessionKey != capturedParentKey) return false;
+    final app = AveraAppScope.of(context);
+    return _isAllowed(app) && _arrivalsSessionKeyOf(app) == capturedOwner;
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _openAndLoad() async {
+    if (widget.disabled || _loading || _submitting || !_appResumed) return;
+    final app = AveraAppScope.of(context);
+    if (!_isAllowed(app) || !TickerMode.of(context)) return;
+    final capturedOwner = _arrivalsSessionKeyOf(app);
+    final capturedParent = widget.sessionKey;
+    final seq = ++_seq;
+    setState(() {
+      _open = true;
+      _loading = true;
+      _stale = false;
+      _err = null;
+      _selectedLibId = null;
+    });
+    try {
+      final res = await app.api.getJson(_path);
+      if (!mounted || seq != _seq || !_sameSession(capturedOwner, capturedParent)) return;
+      final parsed = _TaskArrivalOptions.fromJson(res);
+      if (parsed.revision.isEmpty) {
+        setState(() {
+          _options = null;
+          _loading = false;
+          _stale = true;
+          _err = '当前关联状态已变化，请刷新队列核对。';
+        });
+        return;
+      }
+      setState(() {
+        _options = parsed;
+        _selectedLibId = null;
+        _loading = false;
+        _stale = false;
+        _err = null;
+      });
+    } catch (e) {
+      if (!mounted || seq != _seq || !_sameSession(capturedOwner, capturedParent)) return;
+      final code = e is ApiException ? e.statusCode : 0;
+      setState(() {
+        _loading = false;
+        _options = null;
+        _selectedLibId = null;
+        _stale = code == 404 || code == 409;
+        _err = switch (code) {
+          401 => '登录状态已失效，请重新登录。',
+          403 => '仅管理员可设置片库关联。',
+          404 || 409 => '该任务状态已变化或无需关联，请刷新队列核对。',
+          _ => '暂时无法读取可选片库，请稍后重试。',
+        };
+      });
+    }
+  }
+
+  Future<void> _confirmPair() async {
+    final opts = _options;
+    final libId = _selectedLibId;
+    if (widget.disabled ||
+        _loading ||
+        _submitting ||
+        !_appResumed ||
+        opts == null ||
+        opts.revision.isEmpty ||
+        libId == null) {
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    if (!_isAllowed(app) || !TickerMode.of(context)) return;
+    final capturedOwner = _arrivalsSessionKeyOf(app);
+    final capturedParent = widget.sessionKey;
+    final seq = ++_seq;
+    setState(() {
+      _submitting = true;
+      _err = null;
+      _stale = false;
+    });
+    try {
+      final res = await app.api.postJson(
+        _path,
+        body: <String, dynamic>{
+          'revision': opts.revision,
+          'library_id': libId,
+          'confirm': true,
+        },
+      );
+      if (!mounted || seq != _seq || !_sameSession(capturedOwner, capturedParent)) return;
+      if (res['ok'] == true) {
+        _clearTransient();
+        _toast('已关联片库，后台将自动核对已索引文件');
+        unawaited(widget.onPaired());
+        return;
+      }
+      setState(() {
+        _submitting = false;
+        _stale = true;
+        _err = '关联未生效，请刷新后核对。';
+      });
+    } catch (e) {
+      if (!mounted || seq != _seq || !_sameSession(capturedOwner, capturedParent)) return;
+      final code = e is ApiException ? e.statusCode : 0;
+      setState(() {
+        _submitting = false;
+        _stale = code == 404 || code == 409;
+        if (_stale) {
+          _options = null;
+          _selectedLibId = null;
+        }
+        _err = switch (code) {
+          401 => '登录状态已失效，请重新登录。',
+          403 => '仅管理员可设置片库关联。',
+          404 || 409 => '关联状态已失效或被更新，请刷新队列后重新选择。',
+          _ => '未确认关联结果，请刷新核对后再试。',
+        };
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    if (!_appResumed ||
+        !TickerMode.of(context) ||
+        !_isAllowed(app) ||
+        widget.taskId.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final pal = _arrivalsPaletteOf(context);
+    final secBtn = OutlinedButton.styleFrom(
+      visualDensity: VisualDensity.compact,
+      backgroundColor: pal.cardHi,
+      foregroundColor: AveraTokens.textPrimary,
+      side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+    );
+    if (!_open) {
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            backgroundColor: AveraTokens.gold.withValues(alpha: 0.12),
+            foregroundColor: AveraTokens.gold,
+            side: BorderSide(color: AveraTokens.gold.withValues(alpha: 0.42), width: 0.75),
+          ),
+          onPressed: widget.disabled ? null : _openAndLoad,
+          icon: const Icon(Icons.link_rounded, size: 15),
+          label: const Text('选择关联片库'),
+        ),
+      );
+    }
+
+    final opts = _options;
+    final uniqueSugId = opts?.uniqueSuggestedId;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: pal.cardHi,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '选择关联片库',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: AveraTokens.textDim,
+                ),
+                onPressed: _submitting ? null : () => _clearTransient(),
+                child: const Text('收起'),
+              ),
+            ],
+          ),
+          if (opts != null) ...[
+            if (opts.folder.isNotEmpty || opts.count > 1)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  <String>[
+                    if (opts.folder.isNotEmpty) '文件夹：${opts.folder}',
+                    if (opts.count > 1) '同目录 ${opts.count} 笔任务可沿用',
+                  ].join(' · '),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: AveraTokens.textPrimary),
+                ),
+              ),
+            const Text(
+              '选定后供本人同一网盘同账号该文件夹沿用，后台自动核对已索引文件；不下载、不扫描、不影响原片。',
+              style: TextStyle(fontSize: 11.5, color: AveraTokens.textDim, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (_loading)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: pal.accent),
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '正在读取可选片库…',
+                      style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (_err != null) ...[
+            Text(
+              _err!,
+              style: const TextStyle(fontSize: 12, color: AveraTokens.gold, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (!_stale)
+                  OutlinedButton(
+                    style: secBtn,
+                    onPressed: _openAndLoad,
+                    child: const Text('重试'),
+                  ),
+                OutlinedButton(
+                  style: secBtn,
+                  onPressed: () {
+                    _clearTransient();
+                    unawaited(widget.onPaired());
+                  },
+                  child: const Text('刷新队列'),
+                ),
+              ],
+            ),
+          ] else if (opts != null && opts.libraries.isEmpty) ...[
+            const Text(
+              '当前没有可关联的片库。请先在服务端为该网盘添加片库并完成索引，再回来重新读取。',
+              style: TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton(
+                  style: secBtn,
+                  onPressed: _openAndLoad,
+                  child: const Text('重新读取'),
+                ),
+                OutlinedButton(
+                  style: secBtn,
+                  onPressed: () {
+                    _clearTransient();
+                    unawaited(widget.onPaired());
+                  },
+                  child: const Text('刷新队列'),
+                ),
+              ],
+            ),
+          ] else if (opts != null) ...[
+            for (final lib in opts.libraries) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                decoration: BoxDecoration(
+                  color: _selectedLibId == lib.id ? pal.soft : pal.card,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: _selectedLibId == lib.id
+                        ? pal.ink.withValues(alpha: 0.45)
+                        : AveraTokens.stroke,
+                    width: 0.75,
+                  ),
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: _submitting
+                      ? null
+                      : () => setState(() {
+                            _selectedLibId = lib.id;
+                            _err = null;
+                          }),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Icon(
+                            _selectedLibId == lib.id
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            size: 17,
+                            color: _selectedLibId == lib.id ? pal.ink : AveraTokens.textDim,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                lib.name,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: AveraTokens.textPrimary,
+                                ),
+                              ),
+                              if (uniqueSugId == lib.id)
+                                _arrivalPill(
+                                  '推荐',
+                                  pal.soft,
+                                  pal.ink,
+                                  border: pal.ink.withValues(alpha: 0.35),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: pal.accent,
+                    foregroundColor: pal.onAccent,
+                    disabledBackgroundColor: pal.card,
+                    disabledForegroundColor: AveraTokens.textFaint,
+                  ),
+                  onPressed: (_selectedLibId != null && !_submitting) ? _confirmPair : null,
+                  child: Text(_submitting ? '保存中…' : '确认关联'),
+                ),
+                OutlinedButton(
+                  style: secBtn,
+                  onPressed: _submitting ? null : () => _clearTransient(),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

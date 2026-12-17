@@ -62,6 +62,12 @@ class TaskAction(_Payload):
     revision: int = Field(ge=1, le=2**53 - 1)
 
 
+class ConfirmArrival(_Payload):
+    library_id: int = Field(gt=0, le=2**53 - 1)
+    revision: str = Field(pattern="^[a-f0-9]{32}$")
+    confirm: bool
+
+
 class ChangeTargetItem(_Payload):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     revision: int = Field(ge=1, le=2**53 - 1)
@@ -271,6 +277,18 @@ def build_downloads_router():
     def confirm_target(data: ConfirmTarget, me=Depends(_writer), ctx=Depends(get_ctx)):
         from server.downloads.retarget import change_targets
         return change_targets(ctx.downloads, me.user_id, me.session_id, **data.model_dump())
+
+    @router.get("/tasks/{task_id}/arrival")
+    def read_arrival(task_id: str, me=Depends(_writer), ctx=Depends(get_ctx)):
+        if not me.is_admin:
+            raise PermissionError
+        return inboxes.arrival(ctx.downloads, me.user_id, task_id)
+
+    @router.post("/tasks/{task_id}/arrival")
+    def pair_arrival(task_id: str, data: ConfirmArrival, me=Depends(_writer), ctx=Depends(get_ctx)):
+        if not me.is_admin or not data.confirm:
+            raise PermissionError
+        return inboxes.arrival(ctx.downloads, me.user_id, task_id, data.model_dump())
 
     @router.post("/tasks/{task_id}/folder")
     def choose_once(task_id: str, data: OrderFolder, me=Depends(_writer), ctx=Depends(get_ctx)):

@@ -244,13 +244,14 @@ def fetch_remote_image_cached(
     *,
     max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
     cache_max_mb: int = DEFAULT_PROXY_CACHE_MAX_MB,
+    public_art_only: bool = False,
 ) -> tuple[Path, str] | None:
     """Safely fetch a remote image via ProxyRouter with SSRF protection, Referer & bounded disk cache."""
-    emby_bases = configured_emby_bases(ctx)
+    emby_bases = [] if public_art_only else configured_emby_bases(ctx)
     allowed_bases = tuple(b for b, _k in emby_bases)
     view = sites(ctx)
     # A plugin cannot acquire a configured library's authentication by choosing its origin.
-    moved = view.asset(url) if not any(_url_matches_origin_base(url, b) for b in allowed_bases) else url
+    moved = view.asset(url) if not public_art_only and not any(_url_matches_origin_base(url, b) for b in allowed_bases) else url
     if moved != url and any(_url_matches_origin_base(moved, b) for b in allowed_bases):
         raise PermissionError("请核对图片站点地址。")
     adjusted = bool(view.match(moved, view.overrides)) and not any(
@@ -303,6 +304,8 @@ def fetch_remote_image_cached(
             with httpx.Client(**client_kwargs) as client:
                 with client.stream("GET", current_url, headers=headers) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
+                        if public_art_only:
+                            return None
                         loc = resp.headers.get("location", "").strip()
                         if not loc:
                             return None

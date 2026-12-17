@@ -678,7 +678,7 @@ export async function fetchStoryScript(
   autoPreferCached = false,
   opts: {
     previous?: boolean; readOnly?: boolean; revision?: string; resumeJob?: string;
-    onProgress?: (written: number, total: number) => void; signal?: AbortSignal;
+    onProgress?: (written: number, total: number, draft?: StoryScriptResp) => void; signal?: AbortSignal;
   } = {},
 ): Promise<StoryScriptResp> {
   if (demo()) return getDemoStory(id, style);
@@ -699,7 +699,11 @@ export async function fetchStoryScript(
   while (response.pending) {
     ticket = response.job_id;
     if (!response.job_id) throw new Error('未取得写作进度');
-    opts.onProgress?.(response.written || 0, response.total || 0);
+    opts.onProgress?.(
+      response.written || 0,
+      response.total || 0,
+      Array.isArray(response.pages) && response.pages.length > 0 ? response : undefined,
+    );
     await new Promise((resolve) => window.setTimeout(resolve, 2400));
     if (opts.signal?.aborted) throw new DOMException('已离开阅读页', 'AbortError');
     response = await read(opts.resumeJob ? qs : new URLSearchParams({ wait_for: response.job_id, read_only: '1', voices: '1' }));

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/api_client.dart';
@@ -19,6 +20,8 @@ import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
 import 'library_page.dart';
 
+part 'work_selection.dart';
+
 /// Top-Level Tab #4: Discovery Hub (发现)
 ///
 /// Covers all parity sections:
@@ -31,15 +34,24 @@ import 'library_page.dart';
 enum _SearchMode { none, keyword, local, ai }
 
 class DiscoverPage extends StatefulWidget {
-  const DiscoverPage({super.key, this.initialTab = 0});
+  const DiscoverPage({
+    super.key,
+    this.initialTab = 0,
+    this.initialPoolState = '',
+    this.standaloneSelection = false,
+    this.focusSources = false,
+  });
   final int initialTab;
+  final String initialPoolState;
+  final bool standaloneSelection;
+  final bool focusSources;
 
   @override
   State<DiscoverPage> createState() => _DiscoverPageState();
 }
 
-class _DiscoverPageState extends State<DiscoverPage> {
-  late int _seg; // 0:3D搜 1:桥段墙 2:视觉频道 3:反差盲盒 4:分类 5:订阅池&雷达
+class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver {
+  late int _seg; // 0:3D搜 1:桥段墙 2:视觉频道 3:反差盲盒 4:分类 5:新收录与挑选
 
   // 3D Search state
   final _searchCtrl = TextEditingController();
@@ -74,10 +86,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
   String _loadedScopeKey = '';
 
   String _scopeKey(AveraAppState app) =>
-      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}|${app.role}';
+      '${app.isLoggedIn ? 1 : 0}|${app.api.hasAuth ? 1 : 0}|${app.displayName}|${app.api.sessionKey}|${app.role}';
 
-  // Subscription Pool + Radar
+  // Work Selection + Radar
   String _poolChannel = '';
+  String _selectedSourceLabel = '';
+  String _selectedSourceFromServer = '';
   final _poolSearch = TextEditingController();
   String _poolQuery = '';
   int _poolOffset = 0;
@@ -85,6 +99,21 @@ class _DiscoverPageState extends State<DiscoverPage> {
   int _poolSerial = 0;
   int _poolSaveSeq = 0;
   bool _poolSaving = false;
+  bool _appBackgrounded = false;
+  bool _reviewAutoEnabled = false;
+  bool _pendingFocusSources = false;
+  Timer? _reviewPollTimer;
+  int _reviewPollSeq = 0;
+  int? _activeDetailItemId;
+  void Function(_SelectionCardData updated)? _onActiveDetailUpdated;
+  int? _lastSwipeAutoItemId;
+  _PoolCounts _poolCounts = const _PoolCounts();
+  _PoolSummary _poolSummary = const _PoolSummary();
+  final Set<int> _autoCheckedIds = <int>{};
+  final Set<int> _reviewBusyIds = <int>{};
+  final Set<int> _resourceFetchingIds = <int>{};
+  final Map<int, List<({String uri, String label, String sizeText})>> _resourceCache =
+      <int, List<({String uri, String label, String sizeText})>>{};
   DownloadChoices? _downloadChoices;
   bool _downloadChoicesAttempted = false;
   bool _downloadChoicesLoading = false;
@@ -102,11 +131,41 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _radarLoaded = false, _radarUnavailable = false;
   int _radarLimit = 3;
 
+  void _updateSelectionState(VoidCallback fn) {
+    if (mounted) setState(fn);
+  }
+
+  void _stopReviewPoll() {
+    _reviewPollSeq++;
+    _reviewPollTimer?.cancel();
+    _reviewPollTimer = null;
+  }
+
   @override
   void initState() {
     super.initState();
-    _seg = widget.initialTab.clamp(0, 5);
+    WidgetsBinding.instance.addObserver(this);
+    _seg = (widget.standaloneSelection || widget.focusSources) ? 5 : widget.initialTab.clamp(0, 5);
+    _poolState = widget.initialPoolState.isNotEmpty
+        ? widget.initialPoolState
+        : (_seg == 5 ? 'review' : '');
+    _pendingFocusSources = widget.focusSources;
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadCurrentSegment());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = state != AppLifecycleState.resumed;
+    if (hidden == _appBackgrounded) return;
+    if (hidden) {
+      _stopReviewPoll();
+      _resourceCache.clear();
+    }
+    if (mounted) {
+      setState(() => _appBackgrounded = hidden);
+    } else {
+      _appBackgrounded = hidden;
+    }
   }
 
   @override
@@ -131,12 +190,29 @@ class _DiscoverPageState extends State<DiscoverPage> {
       _downloadChoicesFuture = null;
       _poolSearch.clear();
       _poolOffset = _poolTotal = 0;
-      _poolQuery = _poolChannel = _poolState = '';
+      _poolQuery = _poolChannel = '';
+      _selectedSourceLabel = _selectedSourceFromServer = '';
+      _poolState = widget.initialPoolState.isNotEmpty
+          ? widget.initialPoolState
+          : (_seg == 5 ? 'review' : '');
+      _poolCounts = const _PoolCounts();
+      _poolSummary = const _PoolSummary();
+      _reviewAutoEnabled = false;
+      _pendingFocusSources = false;
+      _stopReviewPoll();
+      _activeDetailItemId = null;
+      _onActiveDetailUpdated = null;
+      _lastSwipeAutoItemId = null;
+      _autoCheckedIds.clear();
+      _reviewBusyIds.clear();
+      _resourceFetchingIds.clear();
+      _resourceCache.clear();
       _poolItems = _poolTools = _radarFollows = const [];
       _radarLoaded = _radarUnavailable = false;
       _radarLimit = 3;
       _poolChannels = const [];
       _selectedPoolIds.clear();
+      if (mounted) ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
       _resetSearch();
       ++_capsSeq;
       _aiAvailable = false;
@@ -158,12 +234,17 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopReviewPoll();
+    _activeDetailItemId = null;
+    _onActiveDetailUpdated = null;
     ++_searchSeq;
     ++_capsSeq;
     _facetSeq++;
     _poolSerial++;
     _poolSaveSeq++;
     _downloadChoicesSeq++;
+    _resourceCache.clear();
     _poolSearch.dispose();
     _searchFocus.dispose();
     _searchCtrl.dispose();
@@ -617,8 +698,23 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final app = AveraAppScope.of(context);
     final serial = ++_poolSerial;
     final owner = _scopeKey(app);
-    if (!app.isLoggedIn || !app.api.hasAuth) {
-      if (mounted) setState(() { _radarFollows = const []; _radarLoaded = _radarUnavailable = false; _radarLimit = 3; });
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
+      if (mounted) {
+        setState(() {
+          _poolItems = const [];
+          _poolTotal = 0;
+          _poolCounts = const _PoolCounts();
+          _poolSummary = const _PoolSummary();
+          _reviewAutoEnabled = false;
+          _selectedSourceLabel = '';
+          _selectedSourceFromServer = '';
+          _radarFollows = const [];
+          _radarLoaded = _radarUnavailable = false;
+          _radarLimit = 3;
+          _selectedPoolIds.clear();
+          _resourceCache.clear();
+        });
+      }
       return;
     }
     _loadDownloadChoices(app);
@@ -635,6 +731,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
         }),
         radarFuture,
         app.api.getJson('/api/v1/pool/tools').catchError((_) => <String, dynamic>{}),
+        app.api.getJson('/api/v1/pool/summary').catchError((_) => <String, dynamic>{}),
       ]);
       if (!mounted) return;
       final curApp = AveraAppScope.of(context);
@@ -650,22 +747,43 @@ class _DiscoverPageState extends State<DiscoverPage> {
         return;
       }
       final tools = results[3] as Map<String, dynamic>;
+      final summaryRaw = results[4] as Map<String, dynamic>;
+      final nextCounts = _PoolCounts.fromJson(poolRes['counts']);
+      final nextSummary = summaryRaw.isNotEmpty ? _PoolSummary.fromJson(summaryRaw) : _poolSummary;
+      final reviewSettings = poolRes['review_settings'];
+      final reviewAutoEnabled = reviewSettings is Map && reviewSettings['enabled'] == true;
+      final selectedSourceRaw = '${poolRes['selected_source'] ?? ''}'.trim();
+      final selectedSourceFromServer =
+          selectedSourceRaw.startsWith('@') ? '' : selectedSourceRaw;
       final validIds = items.map((e) => (e['id'] as num?)?.toInt() ?? -1).toSet();
+      _resourceCache.removeWhere((id, _) => !validIds.contains(id));
       setState(() {
         _poolChannels = channels;
         _poolItems = items;
         _poolTotal = total;
+        _poolCounts = nextCounts;
+        _poolSummary = nextSummary;
+        _reviewAutoEnabled = reviewAutoEnabled;
+        _selectedSourceFromServer = _poolChannel.isEmpty ? '' : selectedSourceFromServer;
         _poolTools = ((tools['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
         _selectedPoolIds.removeWhere((id) => !validIds.contains(id));
         _applyRadarState(radarRes);
       });
+      if (_pendingFocusSources) {
+        _pendingFocusSources = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && owner == _scopeKey(AveraAppScope.of(context))) {
+            _openSourcesSheet();
+          }
+        });
+      }
     } catch (_) {
       final radarRes = await radarFuture;
       if (!mounted) return;
       final curApp = AveraAppScope.of(context);
       if (owner == _scopeKey(curApp) && serial == _poolSerial && curApp.isLoggedIn) {
         setState(() => _applyRadarState(radarRes));
-        if (_seg == 5) _poolNote('订阅池暂时加载失败，保留上一次结果');
+        if (_seg == 5) _poolNote('新收录与挑选暂时加载失败，保留上一次结果');
       }
     }
   }
@@ -1379,6 +1497,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   void _queryPool({int offset = 0}) {
+    _lastSwipeAutoItemId = null;
+    _stopReviewPoll();
     setState(() {
       _poolOffset = offset;
       _poolQuery = _poolSearch.text.trim();
@@ -1387,44 +1507,169 @@ class _DiscoverPageState extends State<DiscoverPage> {
     _loadPoolAndRadar();
   }
 
-  Future<void> _decidePoolItem(int itemId, String decision) async {
+  Future<void> _decidePoolItem(int itemId, String decision, {String revision = ''}) async {
+    if (_poolSaving || itemId <= 0) return;
+    final cleanRev = revision.trim();
+    if (decision == 'revert' && cleanRev.isEmpty) {
+      _poolNote('记录版本已过期，请刷新核对后再试');
+      return;
+    }
     final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') return;
+    final owner = _scopeKey(app);
+    _poolSaving = true;
+    final saveSeq = ++_poolSaveSeq;
     try {
-      await app.api.postJson('/api/v1/pool/items/$itemId/decide', body: {'decision': decision});
+      final res = await app.api.postJson('/api/v1/pool/items/$itemId/decide', body: {
+        'decision': decision,
+        if (cleanRev.isNotEmpty) 'revision': cleanRev,
+      });
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (owner != _scopeKey(curApp) || !curApp.isLoggedIn) return;
+      if (res['ok'] == false) {
+        _poolNote('操作暂未完成，请刷新后重试');
+        await _loadPoolAndRadar();
+        return;
+      }
+      final nextRev = res['revision'] is String
+          ? (res['revision'] as String).trim()
+          : (res['work'] is Map ? '${(res['work'] as Map)['revision'] ?? ''}'.trim() : '');
+      final noteText = switch (decision) {
+        'want' => '已加入想看',
+        'cancel' => '已取消想看',
+        'defer' => '已设为稍后决定',
+        'tombstone' => '已跳过该条目',
+        'undo' => '已回到待挑选',
+        'revert' => '已撤销上次决定',
+        _ => '已更新选择',
+      };
+      final canOfferRevert = decision != 'undo' && decision != 'revert' && nextRev.isNotEmpty;
+      _poolNote(
+        noteText,
+        action: canOfferRevert
+            ? SnackBarAction(
+                label: '撤销',
+                onPressed: () {
+                  if (!mounted || owner != _scopeKey(AveraAppScope.of(context))) return;
+                  _decidePoolItem(itemId, 'revert', revision: nextRev);
+                },
+              )
+            : null,
+      );
       await _loadPoolAndRadar();
-    } catch (_) {}
+    } catch (e) {
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (owner != _scopeKey(curApp) || !curApp.isLoggedIn) return;
+      if (e is ApiException && (e.statusCode == 400 || e.statusCode == 409)) {
+        _poolNote(
+          decision == 'revert'
+              ? '该条目状态或版本已变化，无法撤销刚才的选择，正在刷新'
+              : '该条目状态或版本已变化，正在刷新最新记录',
+        );
+        await _loadPoolAndRadar();
+      } else {
+        _poolNote('操作暂未完成，请刷新后重试');
+      }
+    } finally {
+      if (saveSeq == _poolSaveSeq) _poolSaving = false;
+    }
   }
 
   Future<void> _batchDecidePool(String decision) async {
-    if (_selectedPoolIds.isEmpty) return;
+    if (_selectedPoolIds.isEmpty || _poolSaving) return;
     final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') return;
+    final owner = _scopeKey(app);
     final ids = _selectedPoolIds.toList();
+    final revisions = <String, String>{};
+    for (final raw in _poolItems) {
+      final id = (raw['id'] as num?)?.toInt() ?? 0;
+      if (!_selectedPoolIds.contains(id)) continue;
+      final work = raw['work'];
+      final rev = work is Map ? '${work['revision'] ?? ''}'.trim() : '';
+      if (rev.isNotEmpty) revisions['$id'] = rev;
+    }
+    _poolSaving = true;
+    final saveSeq = ++_poolSaveSeq;
     try {
       final res = await app.api.postJson('/api/v1/pool/items/batch-decide', body: {
         'item_ids': ids,
         'decision': decision,
         'reason': '',
+        if (revisions.isNotEmpty) 'revisions': revisions,
       });
       if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (owner != _scopeKey(curApp) || !curApp.isLoggedIn) return;
       final updated = ((res['succeeded'] ?? res['updated']) as num?)?.toInt() ?? 0;
+      final failedIds = <int>{};
+      final rawFailedIds = res['failed_ids'];
+      if (rawFailedIds is List) {
+        for (final e in rawFailedIds) {
+          final fid = (e as num?)?.toInt() ?? 0;
+          if (fid > 0) failedIds.add(fid);
+        }
+      }
+      final rawReceipts = res['receipts'];
+      if (rawReceipts is List) {
+        for (final r in rawReceipts) {
+          if (r is Map && r['ok'] != true) {
+            final fid = ((r['item_id'] ?? r['id']) as num?)?.toInt() ?? 0;
+            if (fid > 0) failedIds.add(fid);
+          }
+        }
+      }
+      final rawFailed = res['failed'];
+      if (rawFailed is List) {
+        for (final e in rawFailed) {
+          if (e is num && e.toInt() > 0) {
+            failedIds.add(e.toInt());
+          } else if (e is Map) {
+            final fid = ((e['id'] ?? e['item_id']) as num?)?.toInt() ?? 0;
+            if (fid > 0) failedIds.add(fid);
+          }
+        }
+      }
+      final failedCount = failedIds.isNotEmpty
+          ? failedIds.length
+          : (rawFailed is num ? rawFailed.toInt() : 0);
       setState(() {
-        _selectedPoolIds.clear();
-        _batchMode = false;
+        if (failedIds.isNotEmpty) {
+          _selectedPoolIds
+            ..clear()
+            ..addAll(failedIds);
+        } else if (failedCount > 0) {
+          // Keep remaining selections when failed count > 0 without explicit IDs
+        } else {
+          _selectedPoolIds.clear();
+          _batchMode = false;
+        }
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            decision == 'tombstone'
-                ? '已批量移入永久墓碑（$updated 条）'
-                : '已批量标记想看（$updated 条）',
-          ),
-        ),
-      );
+      final actionName = switch (decision) {
+        'tombstone' => '跳过',
+        'defer' => '稍后决定',
+        _ => '加入想看',
+      };
+      if (failedCount > 0) {
+        _poolNote('已$actionName $updated 条，另有 $failedCount 条未更新，已保留勾选');
+      } else {
+        _poolNote('已批量$actionName（$updated 条）');
+      }
       await _loadPoolAndRadar();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('批量操作失败：$e')));
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (owner != _scopeKey(curApp) || !curApp.isLoggedIn) return;
+      if (e is ApiException && (e.statusCode == 400 || e.statusCode == 409)) {
+        _poolNote('部分条目状态或版本已变化，请刷新核对后再操作');
+        await _loadPoolAndRadar();
+      } else {
+        _poolNote('批量操作暂未完成，请刷新后重试');
       }
+    } finally {
+      if (saveSeq == _poolSaveSeq) _poolSaving = false;
     }
   }
 
@@ -1491,8 +1736,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 child: items.isEmpty
                     ? const AveraEmptyState(
                         icon: Icons.verified_outlined,
-                        title: '墓碑台账为空',
-                        subtitle: '在订阅池左滑或标记“永久跳过”的条目会记入此处，避免重复推送。',
+                        title: '已跳过记录为空',
+                        subtitle: '在待挑选列表左滑或标记“跳过”的条目会记入此处，避免重复推送。',
                       )
                     : ListView.separated(
                         controller: sc,
@@ -1755,7 +2000,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
     blockedKwCtrl.dispose();
   }
 
+  String get _activeFeedDisplayLabel {
+    if (_selectedSourceFromServer.isNotEmpty) return _selectedSourceFromServer;
+    if (_selectedSourceLabel.isNotEmpty) return _selectedSourceLabel;
+    return '已选订阅源';
+  }
+
   String _channelDisplayName(String slug) {
+    if (slug.startsWith('@')) {
+      return slug == _poolChannel ? _activeFeedDisplayLabel : '个人订阅源';
+    }
     for (final c in _poolChannels) {
       if (c.channel == slug) return c.name;
     }
@@ -1770,12 +2024,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   String _stateDisplayName(String state) => switch (state) {
-        'new' => '待审',
+        'new' || 'review' => '待挑选',
+        'recent' => '新收录',
         'upgrade_available' => '可洗版',
         'wanted' => '想看',
+        'deferred' => '稍后决定',
         'fulfilled' => '已入库',
-        'tombstone' => '墓碑',
-        _ => state.isEmpty ? '待审' : state,
+        'needs_review' => '冲突待核对',
+        'tombstone' => '已跳过',
+        'history' => '历史',
+        _ => state.isEmpty ? '待挑选' : state,
       };
 
   Future<void> _copyMagnetLinks(String ck, List<String> local) async {
@@ -1815,7 +2073,49 @@ class _DiscoverPageState extends State<DiscoverPage> {
   @override
   Widget build(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top;
-    const tabs = ['搜索', '桥段墙', '视觉频道', '反差盲盒', '分类墙', '订阅池&雷达'];
+    const tabs = ['搜索', '桥段墙', '视觉频道', '反差盲盒', '分类墙', '新收录与挑选'];
+
+    if (widget.standaloneSelection) {
+      return Scaffold(
+        backgroundColor: AveraTokens.bgRoot,
+        body: DynamicAmbientBackdrop(
+          intensity: 0.72,
+          child: Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(14, top + 4, 14, 8),
+                child: Row(
+                  children: [
+                    GlassIconButton(
+                      icon: Icons.arrow_back_ios_new_rounded,
+                      size: 40,
+                      iconSize: 17,
+                      radius: 20,
+                      onTap: () => Navigator.of(context).maybePop(),
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: GlassBox(
+                          height: 44,
+                          radius: 22,
+                          padH: 14,
+                          child: PageTitle(text: '新收录与挑选', fs: 18),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const TransferTrayButton(),
+                  ],
+                ),
+              ),
+              Expanded(child: _buildPoolAndRadar()),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -1854,7 +2154,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
                             padH: 12,
                             padV: 7,
                             onTap: () {
-                              setState(() => _seg = i);
+                              if (_seg == 5 && i != 5) {
+                                _lastSwipeAutoItemId = null;
+                                _stopReviewPoll();
+                              }
+                              setState(() {
+                                _seg = i;
+                                if (i == 5 && _poolState.isEmpty) _poolState = 'review';
+                              });
                               _loadCurrentSegment();
                             },
                           ),
@@ -2369,6 +2676,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
   Widget _buildPoolAndRadar() {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
+    if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: AveraEmptyState(
+          icon: Icons.lock_outline_rounded,
+          title: '登录后查看新收录与挑选',
+          subtitle: '作品计数、预览图、来源与个人挑选状态仅对登录账号本人可见。',
+        ),
+      );
+    }
     final channels = _poolChannels.isNotEmpty
         ? _poolChannels
         : const [
@@ -2378,7 +2695,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
             PoolChannelInfo(channel: 'quality_upgrade', name: '洗版推荐'),
             PoolChannelInfo(channel: 'manual_mcp', name: '手动/MCP'),
           ];
-    final totalPending = channels.fold<int>(0, (sum, c) => sum + c.pendingCount);
+    final reviewPendingCount = _poolCounts.present
+        ? _poolCounts.review
+        : (_poolSummary.available ? _poolSummary.review : 0);
     PoolChannelInfo? activeBucket;
     for (final c in channels) {
       if (c.channel == _poolChannel) {
@@ -2386,18 +2705,97 @@ class _DiscoverPageState extends State<DiscoverPage> {
         break;
       }
     }
+    int stateBadge(String key) {
+      if (_poolCounts.present) return _poolCounts.countForState(key);
+      if (_poolSummary.available) {
+        return switch (key) {
+          'review' => _poolSummary.review,
+          'recent' => _poolSummary.recent,
+          'wanted' => _poolSummary.wanted,
+          'history' => _poolSummary.history,
+          _ => 0,
+        };
+      }
+      return 0;
+    }
+
+    final isFeedFilter = _poolChannel.isNotEmpty && activeBucket == null;
     const states = [
-      ('', '全部状态'),
-      ('new', '待审'),
-      ('upgrade_available', '可洗版'),
+      ('review', '待挑选'),
+      ('recent', '新收录'),
       ('wanted', '想看'),
+      ('deferred', '稍后决定'),
       ('fulfilled', '已入库'),
+      ('history', '历史'),
     ];
+    final emptyTitle = switch (_poolState) {
+      'recent' => '暂无新收录条目',
+      'wanted' => '暂无想看条目',
+      'deferred' => '暂无稍后决定的条目',
+      'fulfilled' => '暂无已入库条目',
+      'needs_review' => '暂无冲突待核对记录',
+      'history' => '暂无历史记录',
+      _ => '暂无待挑选条目',
+    };
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
       children: [
-        // Horizontal dynamic subscription pool bucket tabs
+        // State tabs (new converged selection states)
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final s in states)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: GlassCapsule(
+                    label: () {
+                      final n = stateBadge(s.$1);
+                      return n > 0 ? '${s.$2} ($n)' : s.$2;
+                    }(),
+                    active: _poolState == s.$1 || (_poolState.isEmpty && s.$1 == 'review'),
+                    fontSize: 11.5,
+                    padH: 10,
+                    padV: 6,
+                    onTap: () {
+                      _lastSwipeAutoItemId = null;
+                      _stopReviewPoll();
+                      setState(() {
+                        _poolState = s.$1;
+                        _poolOffset = 0;
+                        _selectedPoolIds.clear();
+                      });
+                      _loadPoolAndRadar();
+                    },
+                  ),
+                ),
+              if (_poolState == 'needs_review')
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: GlassCapsule(
+                    label: '冲突待核对',
+                    active: true,
+                    fontSize: 11.5,
+                    padH: 10,
+                    padV: 6,
+                    onTap: () {
+                      _lastSwipeAutoItemId = null;
+                      _stopReviewPoll();
+                      setState(() {
+                        _poolState = 'review';
+                        _poolOffset = 0;
+                        _selectedPoolIds.clear();
+                      });
+                      _loadPoolAndRadar();
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        // Source filters
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
@@ -2405,13 +2803,21 @@ class _DiscoverPageState extends State<DiscoverPage> {
               Padding(
                 padding: const EdgeInsets.only(right: 6),
                 child: GlassCapsule(
-                  label: totalPending > 0 ? '全部来源 ($totalPending)' : '全部来源',
+                  label: reviewPendingCount > 0 ? '全部来源 ($reviewPendingCount)' : '全部来源',
                   active: _poolChannel.isEmpty,
-                  fontSize: 11.5,
-                  padH: 10,
-                  padV: 6,
+                  fontSize: 11,
+                  padH: 9,
+                  padV: 5,
                   onTap: () {
-                    setState(() { _poolChannel = ''; _poolOffset = 0; _selectedPoolIds.clear(); });
+                    _lastSwipeAutoItemId = null;
+                    _stopReviewPoll();
+                    setState(() {
+                      _poolChannel = '';
+                      _selectedSourceLabel = '';
+                      _selectedSourceFromServer = '';
+                      _poolOffset = 0;
+                      _selectedPoolIds.clear();
+                    });
                     _loadPoolAndRadar();
                   },
                 ),
@@ -2425,11 +2831,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
                       label: '${ch.name}${ch.pendingCount > 0 ? " (${ch.pendingCount})" : ""}',
                       icon: ch.isAutoPush ? Icons.bolt_rounded : null,
                       active: _poolChannel == ch.channel,
-                      fontSize: 11.5,
-                      padH: 10,
-                      padV: 6,
+                      fontSize: 11,
+                      padH: 9,
+                      padV: 5,
                       onTap: () {
-                        setState(() { _poolChannel = ch.channel; _poolOffset = 0; _selectedPoolIds.clear(); });
+                        _lastSwipeAutoItemId = null;
+                        _stopReviewPoll();
+                        setState(() {
+                          _poolChannel = ch.channel;
+                          _selectedSourceLabel = '';
+                          _selectedSourceFromServer = '';
+                          _poolOffset = 0;
+                          _selectedPoolIds.clear();
+                        });
                         _loadPoolAndRadar();
                       },
                     ),
@@ -2439,29 +2853,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
           ),
         ),
         const SizedBox(height: 8),
-        // State filters + mode actions (swipe / batch / tombstones / admin bucket strategy)
+        // View & management actions (swipe / batch / tombstones / source management)
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
             children: [
-              for (final s in states)
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: GlassCapsule(
-                    label: s.$2,
-                    active: _poolState == s.$1,
-                    fontSize: 11,
-                    padH: 9,
-                    padV: 5,
-                    onTap: () {
-                      setState(() { _poolState = s.$1; _poolOffset = 0; _selectedPoolIds.clear(); });
-                      _loadPoolAndRadar();
-                    },
-                  ),
-                ),
-              const SizedBox(width: 4),
               GlassCapsule(
-                label: _swipeMode ? '卡片墙' : '滑卡审片',
+                label: _swipeMode ? '卡片列表' : '滑卡挑选',
                 active: _swipeMode,
                 fontSize: 11,
                 padH: 9,
@@ -2471,12 +2869,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   if (_swipeMode) {
                     _batchMode = false;
                     _selectedPoolIds.clear();
+                    _lastSwipeAutoItemId = null;
+                  } else {
+                    _lastSwipeAutoItemId = null;
+                    _stopReviewPoll();
                   }
                 }),
               ),
               const SizedBox(width: 6),
               GlassCapsule(
-                label: _batchMode ? '退出多选' : '批量审片',
+                label: _batchMode ? '退出多选' : '批量挑选',
                 active: _batchMode,
                 fontSize: 11,
                 padH: 9,
@@ -2484,25 +2886,99 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 onTap: () => setState(() {
                   _batchMode = !_batchMode;
                   _swipeMode = false;
+                  _lastSwipeAutoItemId = null;
+                  _stopReviewPoll();
                   if (!_batchMode) _selectedPoolIds.clear();
                 }),
               ),
               const SizedBox(width: 6),
               GlassCapsule(
-                label: '墓碑台账',
+                label: '已跳过记录',
                 icon: Icons.block_rounded,
                 fontSize: 11,
                 padH: 9,
                 padV: 5,
                 onTap: _openTombstonesSheet,
               ),
+              const SizedBox(width: 6),
+              GlassCapsule(
+                label: '关注查缺',
+                icon: Icons.collections_bookmark_outlined,
+                fontSize: 11,
+                padH: 9,
+                padV: 5,
+                onTap: _openRadarShelf,
+              ),
+              const SizedBox(width: 6),
+              GlassCapsule(
+                label: '追更来源',
+                icon: Icons.tune_rounded,
+                fontSize: 11,
+                padH: 9,
+                padV: 5,
+                onTap: _openSourcesSheet,
+              ),
             ],
           ),
         ),
+        // Active real-feed filter bar (never exposes raw feed key or strategy controls)
+        if (isFeedFilter) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: pal.card,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: pal.ink.withValues(alpha: 0.35), width: 0.75),
+            ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '当前订阅源：$_activeFeedDisplayLabel',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+                GlassCapsule(
+                  label: '清除筛选',
+                  icon: Icons.close_rounded,
+                  fontSize: 11,
+                  padH: 9,
+                  padV: 5,
+                  onTap: () {
+                    _lastSwipeAutoItemId = null;
+                    _stopReviewPoll();
+                    setState(() {
+                      _poolChannel = '';
+                      _selectedSourceLabel = '';
+                      _selectedSourceFromServer = '';
+                      _poolOffset = 0;
+                      _selectedPoolIds.clear();
+                    });
+                    _loadPoolAndRadar();
+                  },
+                ),
+              ],
+            ),
+          ),
+        ]
         // Active bucket status bar + admin strategy trigger
-        if (activeBucket?.readOnly == true)
-          const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text(
-            '历史批量导入。没有足够的记录确定来源，条目和选择都保留。', style: TextStyle(color: AveraTokens.textDim)))
+        else if (activeBucket?.readOnly == true)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              '历史批量导入。没有足够的记录确定来源，条目和选择都保留。',
+              style: TextStyle(color: AveraTokens.textDim),
+            ),
+          )
         else if (activeBucket != null) ...[
           const SizedBox(height: 10),
           Container(
@@ -2525,11 +3001,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${activeBucket.name} · ${activeBucket.isAutoPush ? "自动加入想看" : "人工审核模式"}',
-                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+                        '${activeBucket.name} · ${activeBucket.isAutoPush ? "自动加入想看" : "人工挑选模式"}',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: AveraTokens.textPrimary,
+                        ),
                       ),
                       Text(
-                        '待审 ${activeBucket.pendingCount} · 想看 ${activeBucket.wantedCount}${activeBucket.enabled ? "" : " · 已停用"}',
+                        '待挑选 ${activeBucket.pendingCount} · 想看 ${activeBucket.wantedCount}${activeBucket.enabled ? "" : " · 已停用"}',
                         style: const TextStyle(
                           fontSize: 11,
                           color: AveraTokens.textFaint,
@@ -2562,39 +3042,65 @@ class _DiscoverPageState extends State<DiscoverPage> {
               borderRadius: BorderRadius.circular(14),
               border: Border.all(color: pal.ink.withValues(alpha: 0.4)),
             ),
-            child: Row(
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 GestureDetector(
                   onTap: () {
+                    final selectableIds = _poolItems
+                        .map(_parseSelectionCard)
+                        .where((d) => d.id > 0 && !d.isHistoricalLocked)
+                        .map((d) => d.id)
+                        .toList();
                     setState(() {
-                      if (_selectedPoolIds.length == _poolItems.length) {
+                      if (selectableIds.isNotEmpty &&
+                          selectableIds.every(_selectedPoolIds.contains)) {
                         _selectedPoolIds.clear();
                       } else {
                         _selectedPoolIds
                           ..clear()
-                          ..addAll(_poolItems.map((e) => (e['id'] as num?)?.toInt() ?? 0).where((id) => id > 0));
+                          ..addAll(selectableIds);
                       }
                     });
                   },
-                  child: Text(
-                    _selectedPoolIds.length == _poolItems.length ? '取消全选' : '全选 (${_poolItems.length})',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: pal.ink),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: Builder(
+                      builder: (_) {
+                        final selectableCount = _poolItems
+                            .map(_parseSelectionCard)
+                            .where((d) => d.id > 0 && !d.isHistoricalLocked)
+                            .length;
+                        final allPicked = selectableCount > 0 && _selectedPoolIds.length == selectableCount;
+                        return Text(
+                          allPicked ? '取消全选' : '全选 ($selectableCount)',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: pal.ink),
+                        );
+                      },
+                    ),
                   ),
                 ),
-                const Spacer(),
                 GlassCapsule(
                   label: '批量想看 (${_selectedPoolIds.length})',
                   active: _selectedPoolIds.isNotEmpty,
                   fontSize: 11,
-                  padH: 10,
+                  padH: 9,
                   padV: 5,
                   onTap: () => _batchDecidePool('want'),
                 ),
-                const SizedBox(width: 6),
                 GlassCapsule(
-                  label: '批量墓碑',
+                  label: '批量稍后',
                   fontSize: 11,
-                  padH: 10,
+                  padH: 9,
+                  padV: 5,
+                  onTap: () => _batchDecidePool('defer'),
+                ),
+                GlassCapsule(
+                  label: '批量跳过',
+                  fontSize: 11,
+                  padH: 9,
                   padV: 5,
                   onTap: () => _batchDecidePool('tombstone'),
                 ),
@@ -2609,7 +3115,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
         ],
         CandidateLists(onOpenDownloads: _openDownloadCenter),
         SectionHead(
-          title: activeBucket == null ? '全部分来源订阅池' : '${activeBucket.name} · 候选条目',
+          title: activeBucket != null
+              ? '${activeBucket.name} · ${_stateDisplayName(_poolState)}'
+              : (isFeedFilter
+                  ? '$_activeFeedDisplayLabel · ${_stateDisplayName(_poolState)}'
+                  : '${_stateDisplayName(_poolState)} · 全部来源'),
           count: '$_poolTotal 条',
         ),
         TextField(
@@ -2617,29 +3127,48 @@ class _DiscoverPageState extends State<DiscoverPage> {
           maxLength: 96,
           textInputAction: TextInputAction.search,
           onSubmitted: (_) => _queryPool(),
-          decoration: InputDecoration(hintText: '搜番号或片名', counterText: '',
+          decoration: InputDecoration(
+            hintText: '搜番号、片名或演员',
+            counterText: '',
             prefixIcon: IconButton(icon: const Icon(Icons.search), tooltip: '搜索', onPressed: () => _queryPool()),
-            suffixIcon: _poolQuery.isEmpty ? null : IconButton(icon: const Icon(Icons.close), tooltip: '清空',
-               onPressed: () { _poolSearch.clear(); _queryPool(); })),
+            suffixIcon: _poolQuery.isEmpty
+                ? null
+                : IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: '清空',
+                    onPressed: () {
+                      _poolSearch.clear();
+                      _queryPool();
+                    },
+                  ),
+          ),
         ),
         if (_poolTotal > 36 || _poolOffset > 0)
-          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-            TextButton(onPressed: _poolOffset > 0 ? () => _queryPool(offset: _poolOffset - 36) : null, child: const Text('上一页')),
-            Text('第 ${_poolOffset ~/ 36 + 1} 页'),
-            TextButton(onPressed: _poolOffset + 36 < _poolTotal ? () => _queryPool(offset: _poolOffset + 36) : null,
-                child: const Text('下一页')),
-          ]),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              TextButton(
+                onPressed: _poolOffset > 0 ? () => _queryPool(offset: _poolOffset - 36) : null,
+                child: const Text('上一页'),
+              ),
+              Text('第 ${_poolOffset ~/ 36 + 1} 页'),
+              TextButton(
+                onPressed: _poolOffset + 36 < _poolTotal ? () => _queryPool(offset: _poolOffset + 36) : null,
+                child: const Text('下一页'),
+              ),
+            ],
+          ),
         const SizedBox(height: 8),
         if (_poolItems.isEmpty)
-          const AveraEmptyState(
+          AveraEmptyState(
             icon: Icons.inbox_outlined,
-            title: '当前分池暂无候选条目',
-            subtitle: '可通过油猴伴侣一键导入、演员追更雷达、RSS 源或 MCP 推送候选，与正式库存严格分离。',
+            title: emptyTitle,
+            subtitle: '可信订阅命中会先收录作品档案，再在此处查看资料并决定想看、稍后决定或跳过。',
           )
         else if (_swipeMode)
-          _buildSwipeTriageDeck(pal)
+          _buildSelectionSwipeDeck(pal)
         else
-          for (final item in _poolItems) _buildPoolItemCard(pal, item),
+          for (final item in _poolItems) _buildSelectionItemCard(pal, item),
       ],
     );
   }
@@ -2659,9 +3188,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const RadarShelfPage()),
-    );
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => const RadarShelfPage()))
+        .then((_) {
+      if (mounted && _seg == 5) {
+        _loadPoolAndRadar();
+      }
+    });
   }
 
   void _openDownloadCenter() {
@@ -2752,7 +3285,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
                 child: TextButton(
                   onPressed: () => Navigator.pop(sheet),
-                  child: const Text('账号已切换，返回订阅池'),
+                  child: const Text('账号已切换，返回列表'),
                 ),
               );
             }
@@ -2768,7 +3301,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    '仅保存所选链接到「已存链接」，尚未下载，也不会改动当前条目的订阅池状态。',
+                    '仅保存所选链接到「已存链接」，尚未下载，也不会改动当前条目的挑选状态。',
                     style: TextStyle(fontSize: 12.5, color: AveraTokens.textDim, height: 1.4),
                   ),
                   const SizedBox(height: 10),
@@ -2887,15 +3420,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     padV: 4,
                     onTap: _openDownloadCenter,
                   ),
-                if (canOpenShelf)
-                  GlassCapsule(
-                    label: '订阅资料',
-                    icon: Icons.collections_bookmark_outlined,
-                    fontSize: 11,
-                    padH: 9,
-                    padV: 4,
-                    onTap: _openRadarShelf,
-                  ),
                 if (_radarUnavailable)
                   GlassCapsule(label: '刷新', fontSize: 11, padH: 9, padV: 4, onTap: _loadPoolAndRadar)
                 else if (canFold)
@@ -2980,252 +3504,5 @@ class _DiscoverPageState extends State<DiscoverPage> {
           ),
       ],
     ]);
-  }
-
-  Widget _buildPoolItemCard(AveraPalette pal, Map<String, dynamic> item) {
-    final app = AveraAppScope.of(context);
-    final id = (item['id'] as num?)?.toInt() ?? 0;
-    final ck = '${item['canonical_key'] ?? ''}';
-    final title = '${item['title'] ?? ''}';
-    final state = '${item['state'] ?? item['decision'] ?? 'new'}';
-    final sourceChannel = '${item['source_channel'] ?? item['channel'] ?? ''}';
-    final note = '${item['ingest_note'] ?? ''}';
-    final selected = _selectedPoolIds.contains(id);
-    final target = item['wait_target'] as Map?;
-    final delivery = item['delivery'] as Map?;
-    final linkEntries = _candidateLinkEntries(item);
-    final links = linkEntries.map((e) => e.uri).toList(growable: false);
-    final canSaveLink = app.isLoggedIn &&
-        app.api.hasAuth &&
-        app.canDownload &&
-        app.role.trim().toLowerCase() != 'demo' &&
-        _downloadChoices?.linkShelf == true &&
-        linkEntries.isNotEmpty;
-    final canUseDownloadChoice = _hasDownloadChoiceForLinks(linkEntries);
-    final canRetryChoices = _downloadChoices == null && _downloadChoicesFailed;
-    final canHandoff = state != 'deferred' && state != 'fulfilled' &&
-        linkEntries.isNotEmpty &&
-        (_poolTools.isNotEmpty || canUseDownloadChoice || canRetryChoices) &&
-        (delivery == null || delivery['state'] == 'failed');
-    final origin = '${item['source_label'] ?? ''}'.trim();
-
-    return GestureDetector(
-      onTap: _batchMode && id > 0
-          ? () {
-              setState(() {
-                if (selected) {
-                  _selectedPoolIds.remove(id);
-                } else {
-                  _selectedPoolIds.add(id);
-                }
-              });
-            }
-          : null,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: selected ? pal.accent.withValues(alpha: 0.14) : pal.card,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: selected ? pal.ink.withValues(alpha: 0.65) : AveraTokens.stroke,
-            width: selected ? 1.1 : 0.75,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      if (_batchMode) ...[
-                        Icon(
-                          selected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
-                          size: 18,
-                          color: selected ? pal.ink : AveraTokens.textFaint,
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                      Text(
-                        ck,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.bold,
-                          color: pal.ink,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Flexible(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: pal.cardHi,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            '${_stateDisplayName(state)} · ${origin.isEmpty ? _channelDisplayName(sourceChannel) : origin}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 10, color: AveraTokens.textDim),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () => _copyMagnetLinks(ck, links),
-                  child: Text(
-                    '复制磁力/ED2K',
-                    style: TextStyle(fontSize: 11, color: pal.ink),
-                  ),
-                ),
-              ],
-            ),
-            if (title.isNotEmpty) ...[
-              const SizedBox(height: 5),
-              Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: AveraTokens.textPrimary),
-              ),
-            ],
-            if (note.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                note,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
-              ),
-            ],
-            if (delivery != null)
-              Text('${delivery["message"] ?? ""}', style: const TextStyle(color: AveraTokens.textDim, fontSize: 12)),
-            if (!_batchMode && (state != 'fulfilled' || canSaveLink)) ...[
-              const SizedBox(height: 8),
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                if (canSaveLink)
-                  GlassCapsule(
-                    label: '保存链接到下载中心',
-                    active: true,
-                    fontSize: 11,
-                    padH: 10,
-                    padV: 5,
-                    onTap: () => _savePoolLink(id, ck, title, linkEntries),
-                  ),
-                if (state != 'fulfilled')
-                  GlassCapsule(label: _targetLabel(target, item['target_met'] == true), active: target != null,
-                    fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
-                if (state != 'fulfilled' && delivery?['can_retry'] == true)
-                  GlassCapsule(label: '重试交付', onTap: () => _deliver(id, linkEntries, retry: true)),
-                if (state != 'fulfilled' &&
-                    canHandoff &&
-                    (delivery?['can_retry'] != true || canUseDownloadChoice || canRetryChoices))
-                  GlassCapsule(
-                    label: '下载',
-                    onTap: () => _deliver(id, linkEntries),
-                  ),
-              ]),
-            ],
-            if (!_batchMode) ...[
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  GlassCapsule(
-                    label: '想看 / 想要',
-                    active: state == 'wanted',
-                    fontSize: 11,
-                    padH: 10,
-                    padV: 5,
-                    onTap: () => _decidePoolItem(id, 'want'),
-                  ),
-                  const SizedBox(width: 8),
-                  GlassCapsule(
-                    label: '墓碑永不出现',
-                    fontSize: 11,
-                    padH: 10,
-                    padV: 5,
-                    onTap: () => _decidePoolItem(id, 'tombstone'),
-                  ),
-                ],
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSwipeTriageDeck(AveraPalette pal) {
-    final top = _poolItems.first;
-    final id = (top['id'] as num).toInt();
-    final ck = '${top['canonical_key'] ?? ''}';
-    return Dismissible(
-      key: ValueKey('swipe-$id'),
-      onDismissed: (dir) {
-        _decidePoolItem(id, dir == DismissDirection.startToEnd ? 'want' : 'tombstone');
-      },
-      background: Container(
-        alignment: Alignment.centerLeft,
-        padding: const EdgeInsets.only(left: 24),
-        decoration: BoxDecoration(
-          color: const Color(0x334ADE80),
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: const Text('右滑 · 想看', style: TextStyle(color: Color(0xFF4ADE80), fontWeight: FontWeight.bold)),
-      ),
-      secondaryBackground: Container(
-        alignment: Alignment.centerRight,
-        padding: const EdgeInsets.only(right: 24),
-        decoration: BoxDecoration(
-          color: const Color(0x33FF5A5A),
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: const Text('左滑 · 墓碑', style: TextStyle(color: AveraTokens.danger, fontWeight: FontWeight.bold)),
-      ),
-      child: Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          color: pal.card,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: AveraTokens.strokeHi),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(ck, style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: pal.ink)),
-            const SizedBox(height: 8),
-            Text(
-              '${top['ingest_note'] ?? '左滑进永久墓碑，右滑加入想看清单'}',
-              style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary, height: 1.5),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: GlassCapsule(
-                    label: '✕ 永久跳过',
-                    onTap: () => _decidePoolItem(id, 'tombstone'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: GlassPrimaryButton(
-                    label: '♥ 想看',
-                    height: 38,
-                    onTap: () => _decidePoolItem(id, 'want'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }

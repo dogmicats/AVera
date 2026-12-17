@@ -60,10 +60,20 @@ def attach_origins(conn, cards: list[dict]) -> None:
         secondary = sorted(filter(None, map(_site, [*_mapping(urls), provider])))
         sites = [origin["title_source"], *credits, *origin["sites"], *secondary]
         origin["sites"] = list(dict.fromkeys(site for site in sites if site))
+    if conn.execute("SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='work_provenance'").fetchone():
+        for iid, source, fields in conn.execute(
+            "SELECT item_id,origin,credits_json FROM work_provenance "
+            "WHERE item_id IN (SELECT value FROM json_each(?))", (json.dumps(list(wanted)),),
+        ):
+            origin = wanted[iid].setdefault("metadata_origin", {"via": "", "title_source": "", "sites": []})
+            origin["subscription"] = source
+            if not origin["via"] and not origin["sites"]:
+                origin["via"] = source
+                origin["title_source"] = _mapping(fields).get("title", "")
     for card in wanted.values():
         origin = card.get("metadata_origin")
         if not origin:
             continue
         main = origin["title_source"] or next(iter(origin["sites"]), "")
         via = origin["via"]
-        origin["label"] = f"旧 Amane · {main}" if via and main else via or main or "来源未记录"
+        origin["label"] = f"旧 Amane · {main}" if via == "旧 Amane 迁入" and main else via or main or "来源未记录"

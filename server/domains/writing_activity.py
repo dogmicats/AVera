@@ -130,6 +130,9 @@ class WritingActivity:
         job = self.find(ctx, user, ticket, item_id)
         reader = ctx.subtitles
         if job["state"] == "writing":
+            live = reader.story_jobs.poll(ticket, key, user.user_id)
+            if live.get("pending"):
+                return live
             return dict(ok=True, pending=True, job_id=ticket, style=job["style"], written=job["written"],
                         total=job["total"], pages=[])
         previous = False

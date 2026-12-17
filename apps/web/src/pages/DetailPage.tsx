@@ -4,8 +4,9 @@ import { PersonalTags } from '@/components/PersonalTags';
 import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
 import { MetadataRemoval } from '@/components/media/MetadataRemoval';
 import { describeOrigin, removeCatalogMetadata, restoreCatalogMetadata } from '@/api/catalogMetadata';
-import { MemoryImage } from '@/components/MemoryImage';
+import { MemoryImage, ReviewArtwork } from '@/components/MemoryImage';
 import { detailLength, formatFileBytes } from '@/components/FileFacts';
+import { WorkIntent } from '@/components/WorkIntent';
 import { FileEvidence } from '@/components/FileEvidence';
 import React, { useEffect, useRef, useState } from 'react';
 import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
@@ -554,7 +555,7 @@ export const DetailPage: React.FC = () => {
   }, [moreMenuOpen]);
 
   const { data: detail, isLoading, isFetching: detailFetching } = useQuery({
-    queryKey: ['item', metaId],
+    queryKey: ['item', metaId, localCopiesUserScope],
     queryFn: () => fetchItemDetail(metaId),
     enabled: metaId > 0,
   });
@@ -660,8 +661,8 @@ export const DetailPage: React.FC = () => {
   }, [localCopies?.jobs, streams, detail?.files, metaId, qc]);
 
   const canonicalKey = detail?.canonical_key || detail?.number || '';
-  const fanartUrl = transport.resolveMediaUrl(detail?.fanart || detail?.poster);
-  const posterUrl = transport.resolveMediaUrl(detail?.poster || detail?.fanart);
+  const fanartUrl = detail?.fanart || detail?.poster || '';
+  const posterUrl = detail?.poster || detail?.fanart || '';
   const coverHint = normalizeCoverHint(detail?.cover_hint);
   const refreshCover = () => {
     for (const key of ['item', 'item-v1', 'browse', 'v1-creators-wall', 'v1-creator-detail', 'home']) {
@@ -1613,10 +1614,11 @@ export const DetailPage: React.FC = () => {
       <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex flex-col justify-between shadow-2xl">
         <div className="absolute inset-0 rounded-3xl overflow-hidden pointer-events-none">
           {fanartUrl && !fanartBroken ? (
-            <img
-              src={fanartUrl}
+            <ReviewArtwork
+              url={fanartUrl}
               alt=""
-              onError={() => setFanartBroken(true)}
+              loading="eager"
+              onUnavailable={() => setFanartBroken(true)}
               className="w-full h-full object-cover object-[50%_18%]"
             />
           ) : (
@@ -1650,7 +1652,7 @@ export const DetailPage: React.FC = () => {
         <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
           <div className="hidden md:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
             {posterUrl && !posterBroken ? (
-              <img src={posterUrl} alt={detail.number} onError={() => setPosterBroken(true)} className="w-full h-full object-cover" />
+              <ReviewArtwork url={posterUrl} alt={detail.number} loading="eager" onUnavailable={() => setPosterBroken(true)} className="w-full h-full object-cover" />
             ) : coverHint ? (
               <div className="relative w-full h-full"><LibraryCoverHint hint={coverHint} safeOverlay={false} /></div>
             ) : (
@@ -1709,6 +1711,13 @@ export const DetailPage: React.FC = () => {
             <h1 className="break-words text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
               {detail.display_title || detail.title}
             </h1>
+            <WorkIntent itemId={detail.id} onOpenVersion={(sourceId) => {
+              const next = new URLSearchParams(params);
+              next.set('tab', 'files');
+              next.set('via', 'wish');
+              next.set('arrival', String(sourceId));
+              setParams(next);
+            }} />
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <PrimaryCta
@@ -2694,7 +2703,7 @@ export const DetailPage: React.FC = () => {
                   onClick={() => openLightbox(stillLightboxList, idx)}
                   className="relative group break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
                 >
-                  <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
+                  <ReviewArtwork url={url} alt={`剧照 ${idx + 1}`} className="w-full block" />
                   <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
                     <button
                       type="button"
@@ -2948,7 +2957,7 @@ export const DetailPage: React.FC = () => {
                 >
                   {arrivalId > 0 && arrivalId === copySourceId ? (
                     <span className="text-xs font-semibold text-[var(--ink)]">
-                      {params.get('via') === 'review' ? '正在核对的文件' : fromTransfer
+                      {params.get('via') === 'wish' ? '符合想看条件的版本' : params.get('via') === 'review' ? '正在核对的文件' : fromTransfer
                         ? (sourceMeta.isPart ? `本次下载的分段（${sourceMeta.displayTitle}）` : '下载中心选中的版本')
                         : sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
                     </span>

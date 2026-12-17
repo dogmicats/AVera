@@ -532,7 +532,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
           _loading = false;
           _loadingMore = false;
           _status = _ShelfViewStatus.unauthorized;
-          _errorMessage = '登录状态已过期，请重新登录后再查看订阅资料。';
+          _errorMessage = '登录状态已过期，请重新登录后再查看关注查缺。';
           _refreshError = '';
           _loadMoreError = '';
         });
@@ -549,7 +549,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
           _loading = false;
           _loadingMore = false;
           _status = _ShelfViewStatus.forbidden;
-          _errorMessage = '当前账号暂无查看订阅资料的权限。';
+          _errorMessage = '当前账号暂无查看关注查缺的权限。';
           _refreshError = '';
           _loadMoreError = '';
         });
@@ -558,7 +558,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
       _handleLoadFailure(
         reset: reset,
         preserveExistingOnError: preserveExistingOnError,
-        message: '订阅资料暂时加载失败，请稍后重试。',
+        message: '关注查缺暂时加载失败，请稍后重试。',
       );
     } catch (_) {
       if (!_isSameRequestContext(seq, reqScope, reqSection, reqQuery)) return;
@@ -741,11 +741,11 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
         child: Column(
           children: [
             NavHeader(
-              title: '订阅资料',
+              title: '关注查缺',
               subtitle:
                   !blocked && _status == _ShelfViewStatus.ready
                       ? '${_sectionLabel(_section)} · $_total 部'
-                      : '追更订阅作品浏览',
+                      : '按关注条件查缺浏览',
               trailing:
                   blocked
                       ? null
@@ -909,7 +909,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
         padding: EdgeInsets.only(bottom: AveraTokens.bottomSafe),
         child: AveraEmptyState(
           icon: Icons.lock_outline_rounded,
-          title: '当前不可查看订阅资料',
+          title: '当前不可查看关注查缺',
           subtitle: '请使用正式账号登录后查看，演示模式下不展示私密订阅内容。',
         ),
       );
@@ -933,7 +933,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
         padding: const EdgeInsets.only(bottom: AveraTokens.bottomSafe),
         child: AveraEmptyState(
           icon: Icons.no_accounts_outlined,
-          title: '无权查看订阅资料',
+          title: '无权查看关注查缺',
           subtitle: _errorMessage,
         ),
       );
@@ -948,7 +948,7 @@ class _RadarShelfPageState extends State<RadarShelfPage> {
         padding: const EdgeInsets.only(bottom: AveraTokens.bottomSafe),
         child: AveraEmptyState(
           icon: Icons.cloud_off_rounded,
-          title: '订阅资料加载失败',
+          title: '关注查缺加载失败',
           subtitle: _errorMessage,
           actionLabel: '稍后重试',
           onAction: () => _loadList(reset: true),
@@ -1586,7 +1586,7 @@ class _RadarShelfDetailPageState extends State<_RadarShelfDetailPage> {
             ),
             content: SingleChildScrollView(
               child: Text(
-                '将按番号 ${current.number} 向已配置的资料站查询封面与作品详情，仅更新该条订阅资料，不会创建片库条目、写入本地文件或修改订阅。',
+                '将按番号 ${current.number} 向已配置的资料站查询封面与作品详情，仅更新该条关注查缺资料，不会创建片库条目、写入本地文件或修改关注。',
                 style: const TextStyle(
                   fontSize: 13,
                   color: AveraTokens.textDim,
@@ -1810,7 +1810,7 @@ class _RadarShelfDetailPageState extends State<_RadarShelfDetailPage> {
         padding: EdgeInsets.only(bottom: AveraTokens.bottomSafe),
         child: AveraEmptyState(
           icon: Icons.lock_outline_rounded,
-          title: '当前不可查看订阅资料',
+          title: '当前不可查看关注查缺',
           subtitle: '请使用正式账号登录后查看，演示模式下不展示私密订阅内容。',
         ),
       );
@@ -1835,7 +1835,7 @@ class _RadarShelfDetailPageState extends State<_RadarShelfDetailPage> {
         child: AveraEmptyState(
           icon: Icons.no_accounts_outlined,
           title: '无权查看该作品资料',
-          subtitle: '当前账号暂无访问订阅资料的权限。',
+          subtitle: '当前账号暂无访问关注查缺的权限。',
           actionLabel: '返回列表',
           onAction: () => Navigator.of(context).maybePop(),
         ),
@@ -1848,7 +1848,7 @@ class _RadarShelfDetailPageState extends State<_RadarShelfDetailPage> {
         padding: EdgeInsets.only(bottom: AveraTokens.bottomSafe),
         child: AveraEmptyState(
           icon: Icons.info_outline_rounded,
-          title: '这部作品已不在订阅资料中',
+          title: '这部作品已不在关注查缺中',
           actionLabel: '返回列表',
           onAction: () => Navigator.of(context).maybePop(),
         ),

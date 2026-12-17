@@ -2095,6 +2095,103 @@ CREATE TABLE IF NOT EXISTS download_target_changes (
 """
 
 
+USER_SCHEMA_V34 = """
+-- A subscription may create a personal work, never a row visible to all accounts.
+-- Older source/queue rows are read in place. No bulk promotion on upgrade.
+CREATE TABLE IF NOT EXISTS personal_works (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    credits_json TEXT NOT NULL DEFAULT '{}',
+    first_origin TEXT NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0,
+    reused INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id,canonical_key)
+);
+CREATE INDEX IF NOT EXISTS idx_personal_works_recent ON personal_works(user_id,historical,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS personal_cast (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    UNIQUE(user_id,name)
+);
+CREATE TABLE IF NOT EXISTS work_origins (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    resources_json TEXT NOT NULL DEFAULT '[]',
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    PRIMARY KEY(user_id,canonical_key,channel,origin)
+);
+CREATE TABLE IF NOT EXISTS work_decisions (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    item_id INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    previous_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,canonical_key)
+);
+-- Only validated arrival-time evidence. This is never a send permission or a task.
+CREATE TABLE IF NOT EXISTS work_prior_choices (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('queued','verify','ignored','uncertain')),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,canonical_key,reference)
+);
+CREATE TABLE IF NOT EXISTS work_review_cache (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    checked_at INTEGER NOT NULL,
+    next_check INTEGER NOT NULL,
+    PRIMARY KEY(user_id,canonical_key)
+);
+CREATE INDEX IF NOT EXISTS idx_review_age ON work_review_cache(user_id,checked_at);
+CREATE TABLE IF NOT EXISTS work_review_options (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    source_revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work_unresolved (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reference TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    title TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,reference)
+);
+CREATE INDEX IF NOT EXISTS idx_pool_user_work ON subscription_pool_items(user_id, canonical_key, decision);
+"""
+
+USER_SCHEMA_V35 = """
+-- Supplemental evidence only. Keep old unresolved rows until the owner confirms an identity.
+CREATE TABLE IF NOT EXISTS work_issue_details (
+    user_id INTEGER NOT NULL,
+    reference TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    suggested TEXT NOT NULL,
+    resolved_key TEXT NOT NULL DEFAULT '',
+    resolved_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id,reference),
+    FOREIGN KEY (user_id,reference) REFERENCES work_unresolved(user_id,reference) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_issue_time ON work_unresolved(user_id,seen_at DESC,reference);
+CREATE INDEX IF NOT EXISTS idx_origin_label ON work_origins(user_id,channel,origin,canonical_key);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2129,4 +2226,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (31, "Reversible personal review of a specific source and revision", USER_SCHEMA_V31),
     (32, "Bind approved download routes and refusals to an individual task", USER_SCHEMA_V32),
     (33, "Record explicit destination changes for provably unsent tasks", USER_SCHEMA_V33),
+    (34, "Scoped subscription works, origins and independent personal decisions", USER_SCHEMA_V34),
+    (35, "Trace unresolved source identities without importing ambiguous metadata", USER_SCHEMA_V35),
 ]

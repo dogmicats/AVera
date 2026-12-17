@@ -143,6 +143,9 @@ def chosen_resource(conn, user_id: int, key: str, meta: dict, *, uri: str = "", 
     digest = prior or hashlib.sha256(uri.encode()).hexdigest()
     def known_links():
         yield from (meta.get("links") or [])
+        for row in conn.execute("SELECT resources_json FROM work_origins WHERE user_id=? AND canonical_key=?",
+                                (user_id, key)):
+            yield from json.loads(row["resources_json"])
         for row in conn.execute("SELECT uri FROM sniff_scoped WHERE user_id=? AND canonical_key=?", (user_id, key)):
             yield row["uri"]
     for candidate in known_links():

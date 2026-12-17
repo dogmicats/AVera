@@ -132,7 +132,7 @@ def build_m35_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id)
 
     @router.get("/facets/{kind}")
     def v1_list_facets(
@@ -321,7 +321,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/actors/lookup")
     def v1_actor_lookup(name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.lookup_actor(name)
+        return ctx.discovery.lookup_actor(name, user_id=_user.user_id)
 
     @router.get("/actors/{actor_id}")
     def v1_actor_detail(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -346,11 +346,11 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/actors/{actor_id}/series")
     def v1_actor_series(actor_id: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_series(actor_id, limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.get_actor_series(actor_id, user_id=_user.user_id, limit=limit, sign_fn=_sign_fn(ctx))
 
     @router.get("/actors/{actor_id}/co-actors")
     def v1_actor_co(actor_id: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_co_actors(actor_id, limit=limit, offset=offset, search=search, gender=gender)
+        return ctx.discovery.get_actor_co_actors(actor_id, user_id=_user.user_id, limit=limit, offset=offset, search=search, gender=gender)
 
     @router.get("/actors/{actor_id}/gallery")
     def v1_actor_gallery(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -405,7 +405,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/catalog/items/{canonical_key}/cast")
     def v1_item_cast(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_item_cast(canonical_key)
+        return ctx.discovery.get_item_cast(canonical_key, user_id=_user.user_id)
 
     @router.get("/collections")
     def v1_list_collections(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

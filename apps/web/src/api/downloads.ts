@@ -26,6 +26,7 @@ export interface DownloadTask {
   can_choose_folder?: boolean;
   can_retarget?: boolean;
   retarget_reason?: string;
+  can_pair_arrival?: boolean;
   match_state?: "indexed" | "mapping";
   match_library?: string;
   matched_item_id?: number;
@@ -178,6 +179,25 @@ export const setDestination = (provider: string, key: string, folder: Destinatio
 export const chooseTaskFolder = (task: DownloadTask, folder: Destination) =>
   send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id) + '/folder', {
     revision: task.revision, folder_id: folder.id, confirm: true,
+  });
+export interface ArrivalLibraryOption {
+  id: number;
+  name: string;
+  suggested: boolean;
+}
+export interface ArrivalLibraryPlan {
+  revision: string;
+  folder: string;
+  libraries: ArrivalLibraryOption[];
+  count: number;
+}
+export const readTaskArrival = (taskId: string) =>
+  transport.request<ArrivalLibraryPlan>(base + '/tasks/' + encodeURIComponent(taskId) + '/arrival');
+export const pairTaskArrival = (taskId: string, revision: string, libraryId: number) =>
+  send<{ ok: boolean }>('/tasks/' + encodeURIComponent(taskId) + '/arrival', {
+    revision,
+    library_id: libraryId,
+    confirm: true,
   });
 export const chooseBatchDestination = (
   id: string,

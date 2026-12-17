@@ -133,6 +133,18 @@ class DatabaseManager:
             yield conn
 
     @contextmanager
+    def catalog_for_user(self, user_id: int) -> Iterator[sqlite3.Connection]:
+        """Opt-in read model. Writers, playback and background scans keep the shared catalog."""
+        from server.db.personal_catalog import install
+        conn = sqlite3.connect(self.catalog_path.resolve().as_uri() + "?mode=ro",
+                               uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        _configure_connection(conn)
+        with self._track_writes(conn):
+            install(conn, self.user_path, user_id)
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+
+    @contextmanager
     def user_db(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.user_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn)

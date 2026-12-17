@@ -81,7 +81,9 @@ def test_metadata_only_radar_check_and_offline_recovery(api):
         assert status() == "owned" and radar()
         assert client.post("/api/v1/pool/import-batch", json=entry).json()["skipped_owned"] == 1
     with ctx.db.catalog_db() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM catalog_comments WHERE canonical_key=?", (ck,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM catalog_comments WHERE canonical_key=?", (ck,)).fetchone()[0] == 0
+    comments = ctx.media_exp.list_catalog_comments(ck, user_id=1)
+    assert [r["body"] for r in comments] == ["这部想看"]
 
 
 def test_selected_upgrade_requires_one_matching_source_and_no_duplicate_dispatch(api):

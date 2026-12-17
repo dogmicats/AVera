@@ -518,7 +518,7 @@ def test_subscription_pool_tombstone_fulfill_and_sniffer(tmp_path: Path) -> None
         rest = client.post("/api/v1/pool/tombstones/ABW-101/restore", headers=hdrs).json()
         assert rest["restored"] is True
 
-        # Auto-fulfillment inherits ingest_note into catalog_comments
+        # Auto-fulfillment surfaces the note only in its owner's comments.
         with app.state.ctx.db.catalog_db() as cconn:
             now = utc_now_iso()
             cconn.execute(
@@ -541,7 +541,9 @@ def test_subscription_pool_tombstone_fulfill_and_sniffer(tmp_path: Path) -> None
         assert app.state.ctx.pool.reconcile_fulfilled() == 0
         with app.state.ctx.db.catalog_db() as cconn:
             cmt = cconn.execute("SELECT body FROM catalog_comments WHERE canonical_key='MIDV-202'").fetchone()
-            assert cmt and "开头10分钟封神" in cmt["body"]
+            assert cmt is None
+        personal = app.state.ctx.media_exp.list_catalog_comments("MIDV-202", user_id=1)
+        assert any("开头10分钟封神" in r["body"] for r in personal)
 
         # Magnet/ED2K light sniffer: rejects <50MB spam & filename mismatch, accepts valid MIDV-202 & renders Wanted RSS
         sn = client.post(

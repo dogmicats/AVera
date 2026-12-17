@@ -65,10 +65,11 @@ class _Task {
     this.canChooseFolder,
     this.canRetarget,
     this.retargetReason,
+    this.canPairArrival,
   );
   final String id, title, provider, state, reason, matchState, matchLibrary, checkHint, number, retargetReason;
   final int? matchedSourceId;
-  final bool paused, frozen, canChooseFolder, canRetarget;
+  final bool paused, frozen, canChooseFolder, canRetarget, canPairArrival;
   final double? progress;
   final int revision;
   final List<String> actions;
@@ -110,6 +111,7 @@ class _Task {
       m['can_choose_folder'] == true,
       m['can_retarget'] == true,
       _safeCenterText('${m['retarget_reason'] ?? ''}'),
+      m['can_pair_arrival'] == true,
     );
   }
 }
@@ -136,7 +138,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
       _editionDelayed = false,
       _retargetEnabled = false,
       _selectMode = false,
-      _retargetSheetOpen = false;
+      _retargetSheetOpen = false,
+      _appResumed = true;
   String _editionNotice = '';
   List<_Task> _items = const [];
   List<DownloadProviderInfo> _providers = const [];
@@ -159,15 +162,24 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed && (_selectMode || _selectedRetargetIds.isNotEmpty)) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (!resumed) {
       if (mounted) {
         setState(() {
+          _appResumed = false;
           _selectMode = false;
           _selectedRetargetIds.clear();
         });
       } else {
+        _appResumed = false;
         _selectMode = false;
         _selectedRetargetIds.clear();
+      }
+    } else if (!_appResumed) {
+      if (mounted) {
+        setState(() => _appResumed = true);
+      } else {
+        _appResumed = true;
       }
     }
   }
@@ -1223,6 +1235,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
       );
 
   Widget _card(AveraPalette pal, _Task task) {
+    final app = AveraAppScope.of(context);
     final busy = _busy.contains(task.id), progress = _progressOf(task);
     final intent = task.intent;
     final intentPurpose = intent == null ? '' : _safeCenterText(intent.purpose);
@@ -1262,6 +1275,17 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
             task.matchState.isNotEmpty);
     final canPickFolder = task.canChooseFolder && task.provider.isNotEmpty;
     final canRetarget = _retargetEnabled && _canDownload && task.isRetargetable;
+    final canPairArrival = !_selectMode &&
+        task.canPairArrival &&
+        task.matchState != 'indexed' &&
+        _appResumed &&
+        TickerMode.of(context) &&
+        app.isLoggedIn &&
+        app.api.hasAuth &&
+        app.isAdmin &&
+        app.role.trim().toLowerCase() != 'demo' &&
+        _sessionKey != null;
+    final secondaryCheckOnly = task.state == 'downloaded' && task.matchState == 'indexed';
     final selectedForRetarget = _selectMode && canRetarget && _selectedRetargetIds.contains(task.id);
     return Container(
       width: double.infinity, padding: const EdgeInsets.all(12),
@@ -1444,6 +1468,17 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
         ],
         if (task.state == 'completed' && task.matchedSourceId != null)
           ArrivalFileButton(task.number, task.matchedSourceId, '查看文件 / 存到本地'),
+        if (canPairArrival)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: TaskArrivalPairBox(
+              key: ValueKey('pair-${task.id}'),
+              taskId: task.id,
+              sessionKey: _sessionKey!,
+              disabled: busy || _loading,
+              onPaired: () => _load(silent: true),
+            ),
+          ),
         if (!_selectMode && (task.actions.isNotEmpty || canPickFolder || canRetarget)) ...[
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 6, children: [
@@ -1472,19 +1507,29 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
                 label: const Text('只为这笔选文件夹'),
               ),
             for (final a in task.actions)
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  backgroundColor: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.08) : pal.cardHi,
-                  foregroundColor: a == 'cancel' ? AveraTokens.danger : AveraTokens.textPrimary,
-                  side: BorderSide(
-                    color: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.4) : AveraTokens.strokeHi,
-                    width: 0.75,
+              if (secondaryCheckOnly && a == 'check')
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: AveraTokens.textDim,
                   ),
+                  onPressed: busy ? null : () => _act(task, a),
+                  child: Text(_actions[a]!),
+                )
+              else
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.08) : pal.cardHi,
+                    foregroundColor: a == 'cancel' ? AveraTokens.danger : AveraTokens.textPrimary,
+                    side: BorderSide(
+                      color: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.4) : AveraTokens.strokeHi,
+                      width: 0.75,
+                    ),
+                  ),
+                  onPressed: busy ? null : () => _act(task, a),
+                  child: Text(_actions[a]!),
                 ),
-                onPressed: busy ? null : () => _act(task, a),
-                child: Text(_actions[a]!),
-              ),
           ]),
         ],
       ]),

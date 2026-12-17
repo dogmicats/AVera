@@ -2110,7 +2110,10 @@ class SearchAndCurateService:
                     label = "欧美/创作者" if cand.get("is_western") else LABELS[kind]
                     channel = "western_radar" if cand.get("is_western") else "actor_radar"
                     pending.setdefault(channel, []).append({
+                        **{k: cand[k] for k in ("actors", "studio", "series", "original_title", "release_date",
+                                                       "tags", "runtime_sec", "plot", "stills") if cand.get(k)},
                         "number": ck, "title": str(cand.get("title") or ck),
+                        "creator_result": kind == "creator",
                         "ingest_note": f"{label}追更：{actor}" + (f" · 搜词：{sq}" if sq else ""),
                         "state": "wanted" if res["state"] == "wanted" else "pending",
                         "poster_url": cand.get("cover_url") or cand.get("cover") or "",
@@ -2122,7 +2125,9 @@ class SearchAndCurateService:
                     if not self._still_followed(conn, sub_rule, user_id):
                         continue
                 for channel, entries in pending.items():
-                    pr = pool_service.ingest_items(entries, source_channel=channel, user_id=user_id)
+                    pr = pool_service.ingest_items(entries, source_channel=channel, user_id=user_id,
+                                                   subscribed=True, historical=full,
+                                                   origin_label=f"{label}追更 · {actor}")
                     enqueued += int(pr.get("inserted_new") or 0)
             self._record_radar_poll(sub_rule, user_id, len(found), error, enqueued - added_before, sources)
 

@@ -18,6 +18,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
+import 'discover_page.dart';
 import 'my_dramas.dart';
 import 'source_review.dart';
 
@@ -88,19 +89,34 @@ class _LibraryPageState extends State<LibraryPage> {
   bool _userTagUnavailable = false;
   String _error = '';
   int _loadSeq = 0;
+  int _poolSummarySeq = 0;
+  int _poolSummaryReview = 0;
+  int _poolSummaryRecent = 0;
+  int _poolSummaryWanted = 0;
+  int _poolSummaryIssues = 0;
   String _loadedScopeKey = '';
 
   bool get _isUserTagMode => (widget.userTagId ?? 0) > 0;
 
   String _scopeKey(AveraAppState app) =>
-      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+      '${app.isLoggedIn ? 1 : 0}|${app.api.hasAuth ? 1 : 0}|${app.displayName}|${app.api.sessionKey}|${app.role}';
+
+  bool _canUseSelectionHub(AveraAppState app) =>
+      !_isUserTagMode &&
+      app.isLoggedIn &&
+      app.api.hasAuth &&
+      app.role.trim().toLowerCase() != 'demo';
 
   @override
   void initState() {
     super.initState();
     _libraryKey = widget.initialLibraryKey ?? '';
     _scrollCtrl.addListener(_onScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load(reset: true));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _load(reset: true);
+      _loadPoolSummary();
+    });
   }
 
   @override
@@ -117,6 +133,8 @@ class _LibraryPageState extends State<LibraryPage> {
       _stock = '';
       _fileFilter = const FileFilterState();
       _loadSeq++;
+      _poolSummarySeq++;
+      _poolSummaryReview = _poolSummaryRecent = _poolSummaryWanted = _poolSummaryIssues = 0;
       _gachaStills = const [];
       _items = const [];
       _total = 0;
@@ -135,7 +153,9 @@ class _LibraryPageState extends State<LibraryPage> {
         _loading = app.isLoggedIn;
         if (app.isLoggedIn) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _load(reset: true);
+            if (!mounted) return;
+            _load(reset: true);
+            _loadPoolSummary();
           });
         }
       }
@@ -163,9 +183,73 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   void dispose() {
     _loadSeq++;
+    _poolSummarySeq++;
     _searchDebounce?.cancel();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadPoolSummary() async {
+    if (!mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!_canUseSelectionHub(app)) {
+      if (_poolSummaryReview != 0 ||
+          _poolSummaryRecent != 0 ||
+          _poolSummaryWanted != 0 ||
+          _poolSummaryIssues != 0) {
+        setState(() {
+          _poolSummaryReview = _poolSummaryRecent = _poolSummaryWanted = _poolSummaryIssues = 0;
+        });
+      }
+      return;
+    }
+    final seq = ++_poolSummarySeq;
+    final scope = _scopeKey(app);
+    try {
+      final res = await app.api.getJson('/api/v1/pool/summary');
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (seq != _poolSummarySeq || scope != _scopeKey(curApp) || !_canUseSelectionHub(curApp)) {
+        return;
+      }
+      int readInt(String key) => res[key] is num ? (res[key] as num).toInt() : 0;
+      setState(() {
+        _poolSummaryReview = readInt('review');
+        _poolSummaryRecent = readInt('recent');
+        _poolSummaryWanted = readInt('wanted');
+        _poolSummaryIssues = readInt('issues');
+      });
+    } catch (_) {}
+  }
+
+  void _openSelectionView({String initialState = 'review'}) {
+    final app = AveraAppScope.of(context);
+    if (!_canUseSelectionHub(app)) return;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => DiscoverPage(
+              initialTab: 5,
+              initialPoolState: initialState,
+              standaloneSelection: true,
+            ),
+          ),
+        )
+        .then((_) {
+      if (mounted) _loadPoolSummary();
+    });
+  }
+
+  void _openSourceManager() {
+    final app = AveraAppScope.of(context);
+    if (!_canUseSelectionHub(app)) return;
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => const DiscoverPage(
+          initialTab: 5, standaloneSelection: true, focusSources: true,
+        )))
+        .then((_) {
+      if (mounted) _loadPoolSummary();
+    });
   }
 
   void _onScroll() {
@@ -704,6 +788,7 @@ class _LibraryPageState extends State<LibraryPage> {
   void _openQuickHubSheet() {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
+    final canSelection = _canUseSelectionHub(app);
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -724,6 +809,60 @@ class _LibraryPageState extends State<LibraryPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (canSelection) ...[
+                  Row(
+                    children: [
+                      const Text(
+                        '新收录与挑选',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+                      ),
+                      if (_poolSummaryIssues > 0) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          '$_poolSummaryIssues 项来源待留意',
+                          style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      VelvetChip(
+                        label: _poolSummaryReview > 0 ? '待挑选 ($_poolSummaryReview)' : '待挑选',
+                        active: _poolSummaryReview > 0,
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _openSelectionView(initialState: 'review');
+                        },
+                      ),
+                      VelvetChip(
+                        label: _poolSummaryRecent > 0 ? '新收录 ($_poolSummaryRecent)' : '新收录',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _openSelectionView(initialState: 'recent');
+                        },
+                      ),
+                      VelvetChip(
+                        label: _poolSummaryWanted > 0 ? '想看 ($_poolSummaryWanted)' : '想看',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _openSelectionView(initialState: 'wanted');
+                        },
+                      ),
+                      VelvetChip(
+                        label: '来源管理',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _openSourceManager();
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                ],
                 const Text(
                   '片库工具箱',
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
@@ -934,6 +1073,18 @@ class _LibraryPageState extends State<LibraryPage> {
       },
     );
 
+    final canSelection = _canUseSelectionHub(app);
+    final selectionPill = GlassCapsule(
+      label: '待挑选',
+      active: _poolSummaryReview > 0,
+      badgeCount: _poolSummaryReview,
+      fontSize: 13,
+      padH: 8,
+      padV: 7,
+      radius: 16,
+      onTap: () => _openSelectionView(initialState: 'review'),
+    );
+
     final content = DynamicAmbientBackdrop(
       child: Stack(
         children: [
@@ -1028,14 +1179,21 @@ class _LibraryPageState extends State<LibraryPage> {
                             ),
                           ),
                           const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              sortPill,
-                              const SizedBox(width: 6),
-                              filterPill,
-                              const SizedBox(width: 6),
-                              gachaPill,
-                            ],
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                sortPill,
+                                const SizedBox(width: 6),
+                                filterPill,
+                                const SizedBox(width: 6),
+                                gachaPill,
+                                if (canSelection) ...[
+                                  const SizedBox(width: 6),
+                                  selectionPill,
+                                ],
+                              ],
+                            ),
                           ),
                         ],
                       )
@@ -1055,6 +1213,10 @@ class _LibraryPageState extends State<LibraryPage> {
                           filterPill,
                           const SizedBox(width: 5),
                           gachaPill,
+                          if (canSelection) ...[
+                            const SizedBox(width: 5),
+                            selectionPill,
+                          ],
                           const SizedBox(width: 5),
                           const TransferTrayButton(),
                         ],
@@ -1223,7 +1385,10 @@ class _LibraryPageState extends State<LibraryPage> {
       color: pal.accent,
       backgroundColor: pal.card,
       edgeOffset: topPad,
-      onRefresh: () => _load(reset: true),
+      onRefresh: () async {
+        _loadPoolSummary();
+        await _load(reset: true);
+      },
       child: GridView.builder(
         controller: _scrollCtrl,
         physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
@@ -1291,7 +1456,10 @@ class _LibraryPageState extends State<LibraryPage> {
       color: pal.accent,
       backgroundColor: pal.card,
       edgeOffset: topPad,
-      onRefresh: () => _load(reset: true),
+      onRefresh: () async {
+        _loadPoolSummary();
+        await _load(reset: true);
+      },
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
         padding: EdgeInsets.fromLTRB(

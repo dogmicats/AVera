@@ -1,7 +1,7 @@
 """Multi-Source Subscription Pool, Permanent Tombstone Ledger & Swipe Triage Deck (DESIGN_CARETAKER_ECOSYSTEM.md §2).
 
 Invariants:
-  - Strictly physically separated from `catalog_items` (NEVER pollutes library counts, stats, or Shorts).
+  - Raw discoveries stay separate. Verified subscriptions create one scoped library work per owner.
   - Multi-number auto-splitting: 1 post mentioning 8 numbers splits into 8 clean candidates with context notes.
   - Real-time 4-state reconciliation against live inventory: new | upgrade_available | owned_sufficient | tombstoned.
   - Auto-fulfillment: when a single visible source meets the requested edition, transitions to `fulfilled` and inherits `ingest_note`.
@@ -15,7 +15,7 @@ from typing import Any
 
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.ingest import pool_sources
+from server.ingest import pool_sources, work_cards, work_index, work_records as works
 from server.ingest.inventory import Edition, OwnedEdition, inventory_scope, library_aliases, remote_key, source_condition
 from server.ingest.source_clues import add_clue, chosen_resource, clue_label, dedup_links, delivery_info, public_notes, send_to_tool
 from server.media.cloud_guard import get_cloud_mount_scope
@@ -114,7 +114,6 @@ _COMPILATION_RE = re.compile(
     r"(合集|总集|総集|精选|精選|ベスト|\bBEST\b|\bBOX\b|4時間|8時間|12時間|4小时|8小时|完全版|大全集|オムニバス|総集編)",
     re.I,
 )
-_LINK_HINT_RE = re.compile(r"(magnet:\?xt=urn:btih:|ed2k://\|file\|)", re.I)
 
 DEFAULT_AUTO_PUSH_FILTERS: dict[str, Any] = {
     "blocked_keywords": [],
@@ -128,11 +127,11 @@ def normalize_channel_slug(raw: str) -> str:
     s = (raw or "").strip().lower()
     if s in POOL_CHANNELS:
         return s
-    if _CUSTOM_CHANNEL_RE.match(s):
-        return s
-    # A localized RSS name is a display label, not an arbitrary slug or a hand entry.
+    # A feed title is private per owner. Even ASCII names must not become global custom channels.
     if s.startswith("rss:"):
         return pool_sources.RSS
+    if _CUSTOM_CHANNEL_RE.match(s):
+        return s
     return "manual_mcp"
 
 
@@ -185,6 +184,7 @@ class SubscriptionPoolService:
         self.db = db
         self.event_emitter = event_emitter
         self.sniffer = sniffer
+        self.reviews = None
         self._seed_builtin_channels()
 
     def interrupt_deliveries(self) -> None:
@@ -281,20 +281,20 @@ class SubscriptionPoolService:
                     (slug, slug, json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False), utc_now_iso()),
                 )
             rows = uconn.execute("SELECT * FROM pool_channels ORDER BY channel ASC").fetchall()
-            counts_by_ch: dict[str, dict[str, int]] = {}
-            for r in uconn.execute(
-                "SELECT channel, decision, COUNT(*) AS n FROM subscription_pool_items WHERE user_id = ? GROUP BY channel, decision",
-                (user_id,),
-            ).fetchall():
-                counts_by_ch.setdefault(str(r["channel"]), {})[str(r["decision"])] = int(r["n"])
-
-            older = pool_sources.archive(uconn, user_id)
-            older.adjust(counts_by_ch, uconn, user_id)
+        # Account and source projection can invoke a local, read-only adapter.
+        # Release the seed transaction before entering its installation lock.
+        with self.db.user_db() as uconn:
+            uconn.execute("BEGIN")
+            view = work_cards.index(self, uconn, user_id)
+            counts_by_ch = view.per_channel
+            older = view.archive
         order_idx = {ch: i for i, ch in enumerate(POOL_CHANNELS)}
         channels = []
         for r in rows:
             slug = str(r["channel"])
             c_map = counts_by_ch.get(slug, {})
+            if slug.startswith("rss:") and not c_map:
+                continue
             channels.append({
                 "channel": slug,
                 "name": str(r["name"] or slug),
@@ -318,7 +318,7 @@ class SubscriptionPoolService:
                 "wanted_count": c_map.get("wanted", 0), "updated_at": "",
             })
         channels.sort(key=lambda x: (0 if x["is_builtin"] else 1, order_idx.get(x["channel"], 999), x["channel"]))
-        return {"ok": True, "channels": channels, "total": len(channels)}
+        return {"ok": True, "channels": channels, "total": len(channels), "counts": view.summary()}
 
     def update_channel_config(self, channel: str, patch: dict[str, Any]) -> dict[str, Any]:
         raw = (channel or "").strip().lower()
@@ -381,12 +381,14 @@ class SubscriptionPoolService:
                         aliases[row["canonical_key"]] = matches
             for row in conn.execute(
                 "SELECT ci.canonical_key, ci.title, ci.number, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online,"
-                "cs.item_id,cs.id AS source_id,cs.provider,cs.library_key,cs.file_path,cs.is_strm,cs.video_width,"
+                "cs.item_id,cs.id AS source_id,cs.provider,cs.library_key,cs.file_path,cs.is_strm,cs.video_width,cs.created_at,"
                 "cs.video_height,l.provider AS library_kind,CASE WHEN json_valid(cs.media_info_json) THEN "
                 "json_extract(cs.media_info_json,'$.zh_subtitle') END AS zh_subtitle "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 "LEFT JOIN libraries l ON l.library_key=cs.library_key "
-                f"WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) AND {visible}",
+                f"WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) AND {visible} "
+                "AND NOT EXISTS(SELECT 1 FROM group_members gm JOIN smart_groups gr ON gr.id=gm.group_id "
+                "WHERE gm.item_id=ci.id AND gr.visibility_mode='private')",
                 (json.dumps(sorted(keys.union(aliases))), *scope),
             ):
                 key = row["canonical_key"]
@@ -397,7 +399,10 @@ class SubscriptionPoolService:
                 for ck in ({key} | aliases.get(key, set())) & keys:
                     entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False,
                                                   "title": row["title"], "number": row["number"]})
+                    if row["created_at"] and (not entry.get("available_at") or row["created_at"] < entry["available_at"]):
+                        entry["available_at"] = row["created_at"]
                     entry["editions"].append(evidence)
+                    entry.setdefault("marks", set()).update(t for t in tags if isinstance(t, str))
                     entry["is_online"] |= evidence.online
                     if score > entry["score"]:
                         entry.update(score=score, label=label)
@@ -432,6 +437,7 @@ class SubscriptionPoolService:
         if not row or row["decision"] in ("tombstoned", "deferred"):
             raise ValueError("这条内容当前不可设置等待条件，请刷新后重试。")
         ck = row["canonical_key"]
+        prior = self.reviews.ctx.plugins.review_history(user_id, [ck]) if self.reviews else {}
         meta = json.loads(row["meta_json"] or "{}")
         if target:
             meta["wait_target"] = target
@@ -441,6 +447,8 @@ class SubscriptionPoolService:
         evidence = self._availability(owned, meta)
         now = utc_now_iso()
         with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            work_index.guard_history(conn, user_id, ck, prior)
             changed = conn.execute(
                 "UPDATE subscription_pool_items SET decision='wanted',meta_json=?,updated_at=? "
                 "WHERE id=? AND user_id=? AND decision=? AND meta_json=? "
@@ -449,6 +457,7 @@ class SubscriptionPoolService:
             ).rowcount
             if not changed:
                 raise ValueError("这条内容已经变化，请刷新后重试。")
+            work_index.record(conn, user_id, ck, item_id, "wanted", now)
             conn.execute("DELETE FROM personal_updates WHERE user_id=? AND pool_item_id=?", (user_id, item_id))
             if row["channel"] in _RADAR_CHANNELS:
                 conn.execute("UPDATE radar_items SET state='wanted',updated_at=? WHERE user_id=? AND canonical_key=? "
@@ -489,6 +498,10 @@ class SubscriptionPoolService:
         user_id: int = 1,
         clue_origin: str = "",
         from_plugin: bool = False,
+        subscribed: bool | None = None,
+        historical: bool = False,
+        origin_label: str = "",
+        index_links: bool = False,
     ) -> dict[str, Any]:
         """Ingest one or many candidates with multi-number splitting, per-channel filters, tombstone & auto_push."""
         channel = normalize_channel_slug(source_channel)
@@ -520,15 +533,20 @@ class SubscriptionPoolService:
         max_per_run = max(1, int(filters.get("max_per_run") or 10))
         require_links = bool(filters.get("require_links", False))
 
-        def entry_numbers(entry: dict[str, Any]) -> list[str]:
-            raw_num = str(entry.get("number") or entry.get("canonical_key") or "").strip()
-            if raw_num:
-                key = remote_key(raw_num) or normalize_number(raw_num)
-                return [key] if key else []
-            return extract_all_numbers(f"{entry.get('title') or ''} {entry.get('body') or ''}")
-
-        candidates = [(entry, entry_numbers(entry)) for entry in entries]
-        inv = self._inventory_snapshot(user_id, {ck for _, numbers in candidates for ck in numbers})
+        if subscribed is None:
+            subscribed = channel == pool_sources.RSS or channel in _RADAR_CHANNELS
+        origin = works.text(origin_label, 80) or works.label(channel, source_channel)
+        candidates = [(entry, *works.split_entry(entry)) for entry in entries if isinstance(entry, dict)]
+        personal_added = 0
+        unresolved = 0
+        keys = {ck for _, numbers, _ in candidates for ck in numbers}
+        # Read external history before taking the writer lock; no callbacks during the transaction.
+        prior = self.reviews.ctx.plugins.review_history(user_id, keys) if self.reviews else {}
+        inv = self._inventory_snapshot(user_id, keys)
+        with self.db.catalog_db() as catalog:
+            existing = {r[0] for r in catalog.execute(
+                "SELECT canonical_key FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
+                (works.dumps(sorted(keys)),))}
         inserted = 0
         upgrades = 0
         auto_pushed = 0
@@ -549,7 +567,15 @@ class SubscriptionPoolService:
             sniffed_cks = {r[0] for r in uconn.execute(
                 "SELECT DISTINCT canonical_key FROM sniff_scoped WHERE user_id=?", (user_id,)
             )} if require_links else set()
-            for entry, numbers in candidates:
+            account = works.account(uconn, user_id)
+            can_archive = works.can_archive(account)
+            explicitly_chosen = {row[0] for row in uconn.execute(
+                "SELECT canonical_key FROM subscription_pool_items WHERE user_id=? AND "
+                "decision IN ('wanted','deferred','tombstoned','fulfilled') UNION "
+                "SELECT canonical_key FROM work_decisions WHERE user_id=?", (user_id, user_id),
+            )}
+            protected = work_index.prior_stages(uconn, user_id, keys, prior)
+            for entry, numbers, mixed in candidates:
                 title = str(entry.get("title") or "").strip()
                 body = str(entry.get("body") or "").strip()
                 note_txt = str(entry.get("ingest_note") or "").strip() or body
@@ -560,14 +586,27 @@ class SubscriptionPoolService:
                     skipped_filtered += 1
                     continue
 
-                inc_tags = list(entry.get("version_tags") or [])
-                inc_size = int(entry.get("file_size") or 0)
-                entry_links = [str(x).strip() for x in (entry.get("links") or []) if str(x).strip()]
-                has_inline_links = bool(entry_links) or bool(_LINK_HINT_RE.search(combined_txt))
+                if mixed or (subscribed and not all(works.valid_key(k) for k in numbers)):
+                    if not account or works.issue(uconn, user_id, channel, entry, "identity", now, origin=origin):
+                        unresolved += 1
+                if mixed:
+                    # Split reliable IDs, never attach a post-wide plot, link or cover to each work.
+                    shared_note = works.text(entry.get("ingest_note"), 360) if len(numbers) > 1 else ""
+                    note_txt = "同帖备注（未指明具体作品） · " + shared_note if shared_note else ""
+                    entry = {}
+                    title = combined_txt = ""
+                inc_tags = [v for v in entry.get("version_tags", []) or [] if isinstance(v, str)][:32]
+                try:
+                    inc_size = max(0, int(entry.get("file_size") or 0))
+                except (TypeError, ValueError, OverflowError):
+                    inc_size = 0
+                candidates_links = entry.get("links")
+                entry_links = works.checked_links(candidates_links, numbers[0]) if len(numbers) == 1 else []
+                has_inline_links = bool(entry_links)
                 is_compilation = bool(_COMPILATION_RE.search(combined_txt))
                 meta_extra = {
                     "poster_url": str(entry.get("poster_url") or ""),
-                    "score": float(entry.get("score") or 0),
+                    "score": works.rating(entry.get("score")),
                     "version_tags": inc_tags,
                     "file_size": inc_size,
                     "links": entry_links,
@@ -586,11 +625,38 @@ class SubscriptionPoolService:
                     if clue_origin == "drama":
                         meta_extra["drama_clue"] = True
                 for ck in numbers:
+                    verified = works.valid_key(ck)
+                    info = works.normalized_fields(entry, ck) if verified else {}
+                    if verified:
+                        meta_extra.update({k: v for k, v in info.items() if k not in ("title", "cover")})
+                        meta_extra["poster_url"] = info.get("cover", "")
+                    trusted = entry_links
+                    if subscribed and not verified and not remote_key(ck):
+                        continue
+                    explicit = not from_plugin and channel in (pool_sources.MANUAL, "userscript_import") and (
+                        entry.get("state") == "wanted")
+                    if (subscribed or explicit) and account and not can_archive:
+                        if works.issue(uconn, user_id, channel, entry, "permission", now, origin=origin):
+                            unresolved += 1
+                    if verified and account:
+                        if ck in protected and ck not in explicitly_chosen:
+                            work_index.remember_history(uconn, user_id, ck, prior.get(ck, ()), now)
+                        works.note_origin(uconn, user_id, ck, channel, origin, note_txt,
+                                          entry.get("reason") or entry.get("match_reason"), trusted, now)
+                        if (subscribed or explicit) and can_archive and ck not in tombstones:
+                            personal_added += works.remember(uconn, user_id, ck, info, origin, now,
+                                                             historical=historical, reused=ck in existing)
                     inv_state, cmp_info = self._classify_vs_inventory(ck, inc_tags, inc_size, inv, tombstones)
                     if inv_state == "tombstoned":
                         skipped_tombstone += 1
                         results.append({"canonical_key": ck, "status": "tombstoned"})
                         continue
+                    # Store only links with a single verified identity, under the same transaction.
+                    # A rejected page must leave neither orphans nor a detached, dispatchable resource.
+                    if index_links and trusted and self.sniffer is not None:
+                        self.sniffer.ingest_links_for_item(
+                            ck, trusted, source_plugin=source_channel, user_id=user_id, connection=uconn,
+                        )
                     receipt = add_clue(uconn, user_id, ck, clue_origin, entry_links, note_txt[:400], now,
                                        can_add=entry.get("state") == "wanted" and inv_state != "owned_sufficient")
                     if receipt and inv_state != "owned_sufficient":
@@ -618,7 +684,7 @@ class SubscriptionPoolService:
                         previous = uconn.execute(find, (user_id, ck, storage)).fetchone()
                     # A periodic refresh is not another user decision. Keep the chosen
                     # edition, even when a subsequent post omits the version tags.
-                    if previous and previous["decision"] in ("wanted", "deferred", "tombstoned"):
+                    if previous and previous["decision"] in ("wanted", "deferred", "tombstoned", "cancelled"):
                         skipped_filtered += 1
                         results.append({"canonical_key": ck, "status": previous["decision"]})
                         continue
@@ -629,8 +695,11 @@ class SubscriptionPoolService:
                             results.append({"canonical_key": ck, "status": "fulfilled"})
                             continue
                     pool_state = "upgrade_available" if inv_state == "upgrade_available" else str(entry.get("state") or "new")
-                    if pool_state in ("fulfilled", "owned_sufficient"):
-                        pool_state = "new"  # A feed cannot certify local delivery.
+                    if ck in protected and ck not in explicitly_chosen:
+                        pool_state = "new"
+                    if pool_state not in ("pending", "new", "upgrade_available") and not (
+                            pool_state == "wanted" and (explicit or channel in _RADAR_CHANNELS and not from_plugin)):
+                        pool_state = "new"  # A feed cannot make a choice or certify local delivery.
                     if pool_state == "upgrade_available":
                         upgrades += 1
                     elif previous is None:
@@ -639,7 +708,8 @@ class SubscriptionPoolService:
                     # Per-channel auto_push evaluation with safety filters
                     auto_push_reason = ""
                     promoted_auto = False
-                    if not is_legacy and dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available"):
+                    if (not is_legacy and not mixed and not historical and ck not in explicitly_chosen and ck not in protected
+                            and dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available")):
                         if skip_compilations and is_compilation:
                             auto_push_reason = "filtered_compilation"
                         elif require_links and not (has_inline_links or ck in sniffed_cks):
@@ -660,6 +730,13 @@ class SubscriptionPoolService:
                             })
 
                     payload = {**meta_extra, "title": title or ck, "compare": cmp_info}
+                    # Preserve the owner's original web lead from a followed creator.
+                    # It cannot be dispatched, indexed as a file, or exposed by card listing.
+                    hints = []
+                    if (channel in _RADAR_CHANNELS and origin_label and entry.get("creator_result") is True
+                            and ck.startswith("CR-") and not mixed and isinstance(candidates_links, list)):
+                        hints = works.creator_pages(candidates_links)
+                        payload["links"] = dedup_links([*entry_links, *hints])[:96]
                     payload.pop("wait_target", None)  # An incoming feed cannot choose a personal target.
                     if previous:
                         old = json.loads(previous["meta_json"] or "{}")
@@ -670,8 +747,7 @@ class SubscriptionPoolService:
                         if not title:
                             payload["title"] = old.get("title") or ck
                         payload["poster_url"] = payload["poster_url"] or old.get("poster_url", "")
-                        if not entry_links:
-                            payload["links"] = old.get("links", [])
+                        payload["links"] = dedup_links([*old.get("links", []), *entry_links, *hints])[:96]
                         if channel in ("western_radar", "actor_radar"):
                             note_txt = previous["ingest_note"] or note_txt
                         payload = {**old, **payload}
@@ -719,6 +795,8 @@ class SubscriptionPoolService:
             "source_channel": channel,
             "dispatch_mode": dispatch_mode,
             "inserted_new": inserted,
+            "personal_added": personal_added,
+            "unresolved": unresolved,
             "upgrade_available": upgrades,
             "auto_pushed": auto_pushed,
             "auto_pushed_keys": [e["canonical_key"] for e in auto_pushed_events],
@@ -739,75 +817,25 @@ class SubscriptionPoolService:
         search: str = "",
     ) -> dict[str, Any]:
         self.reconcile_fulfilled(user_id=user_id)
-        where = ["user_id = ?"]
-        params: list[Any] = [user_id]
-        needle = search.strip()[:96]
-        if needle:
-            where.append("(instr(lower(canonical_key),lower(?))>0 OR instr(lower(CASE WHEN json_valid(meta_json)"
-                         " THEN json_extract(meta_json,'$.title') END),lower(?))>0)")
-            params.extend([needle, needle])
-        if state == "new":
-            # Radar and imported legacy candidates use pending for the same review tab.
-            where.append("decision IN ('new','pending')")
-        elif state:
-            where.append("decision = ?")
-            params.append(state)
-        else:
-            where.append("decision NOT IN ('tombstoned', 'owned_sufficient')")
+        return work_cards.listing(self, user_id, source_channel, state, limit, max(0, offset), search)
 
-        with self.db.user_db() as uconn:
-            older = pool_sources.archive(uconn, user_id)
-            if source_channel:
-                condition, extra = older.condition(source_channel)
-                where.append(condition)
-                params.extend(extra)
-            clause = " AND ".join(where)
-            total = uconn.execute(f"SELECT count(*) FROM subscription_pool_items WHERE {clause}", params).fetchone()[0]
-            offset = max(0, offset)
-            rows = uconn.execute(
-                f"SELECT * FROM subscription_pool_items WHERE {clause} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            ).fetchall()
-            deliveries = {r["item_id"]: r["state"] for r in uconn.execute(
-                "SELECT item_id,state FROM pool_deliveries WHERE user_id=? AND "
-                "item_id IN (SELECT value FROM json_each(?))", (user_id, json.dumps([r["id"] for r in rows])),
-            )}
-            counts = {
-                r["decision"]: int(r["n"])
-                for r in uconn.execute(
-                    "SELECT decision, COUNT(*) AS n FROM subscription_pool_items WHERE user_id = ? GROUP BY decision",
-                    (user_id,),
-                ).fetchall()
-            }
-        inv = self._inventory_snapshot(user_id, {r["canonical_key"] for r in rows})
-        items = []
-        for r in rows:
-            d = dict(r)
-            try:
-                payload = json.loads(d.pop("meta_json", "{}") or "{}")
-            except (ValueError, TypeError):
-                payload = None
-            meta = payload if isinstance(payload, dict) else {}
-            d["source_channel"], d["source_label"] = older.source(d, meta)
-            d["state"] = d.get("decision", "new")
-            d["title"] = str(meta.get("title") or d["canonical_key"])
-            d["payload"] = meta
-            d["origins"] = meta.get("origins", [])
-            d["clue_notes"] = public_notes(meta, d.get("ingest_note") or "")
-            d["delivery"] = delivery_info(deliveries.get(d["id"]), d["state"])
-            current = inv.get(d["canonical_key"])
-            d.update(self._availability(current, meta))
-            if meta.get("compare"):
-                if current:
-                    meta["compare"].update(current_label=current["label"], current_score=current["score"])
-                else:
-                    meta["compare"] = {}
-            items.append(d)
-        return {
-            "ok": True, "items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total,
-            "counts_by_state": counts, "counts": counts,
-            "legacy_sources": {"matched": len(older.rss), "unconfirmed": len(older.uncertain)},
-        }
+    def summary(self, uid: int):
+        self.reconcile_fulfilled(user_id=uid)
+        with self.db.user_db() as c:
+            c.execute("BEGIN")
+            counts = work_cards.index(self, c, uid).summary()
+        from server.ingest.inventory import owned_condition
+        allowed = inventory_scope(self.db, uid)
+        check, args = owned_condition(allowed)
+        hidden = self.reviews.ctx.smart_groups.get_hidden_item_ids(user_id=uid) if self.reviews else set()
+        with self.db.catalog_for_user(uid) as cat:
+            total, owned = cat.execute(
+                f"SELECT count(*),coalesce(sum({check}),0) FROM catalog_items ci "
+                "WHERE ci.id NOT IN (SELECT value FROM json_each(?))", (*args, json.dumps(list(hidden))),
+            ).fetchone()
+        counts.update(catalog_total=total if allowed is None else owned, owned=owned,
+                      metadata_only=total-owned if allowed is None else 0)
+        return counts
 
     @staticmethod
     def _normalize_decision(decision: str) -> str:
@@ -821,44 +849,124 @@ class SubscriptionPoolService:
         *,
         reason: str = "user_skipped",
         user_id: int = 1,
+        revision: str = "",
+        library: tuple[int, str] | None = None,
+        target: dict | None = None,
     ) -> dict[str, Any]:
         """Swipe Triage decision: Y ('want') | N ('tombstone') | S ('defer')."""
         decision = self._normalize_decision(decision)
-        if decision not in ("want", "tombstone", "defer"):
-            raise ValueError("decision 仅支持 want / tombstone / defer")
+        if decision not in ("want", "tombstone", "defer", "cancel", "undo", "revert"):
+            raise ValueError("请选择想看、跳过、稍后决定或撤销。")
+        prior = {}
+        if self.reviews:
+            with self.db.user_db() as reader:
+                probe = reader.execute("SELECT canonical_key FROM subscription_pool_items WHERE user_id=? AND id=?",
+                                       (user_id, item_id)).fetchone()
+            if probe or library:
+                prior = self.reviews.ctx.plugins.review_history(user_id, [probe[0] if probe else library[1]])
         now = utc_now_iso()
         with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
+            created = not item_id and bool(library)
+            if created:
+                iid, ck = library
+                if decision != "want" or revision != work_index.unopened_revision(user_id, iid, ck):
+                    raise ValueError("请重新打开作品并确认想看。")
+                if uconn.execute("SELECT 1 FROM subscription_pool_items WHERE user_id=? AND canonical_key=?",
+                                 (user_id, ck)).fetchone():
+                    raise ValueError("已经有新的记录，请刷新后核对。")
+                work_index.guard_history(uconn, user_id, ck, prior)
+                item_id = uconn.execute(
+                    "INSERT INTO subscription_pool_items(user_id,canonical_key,channel,decision,created_at,updated_at) "
+                    "VALUES(?,?,'manual_mcp','pending',?,?)", (user_id, ck, now, now),
+                ).lastrowid
+                revision = ""
             row = uconn.execute(
                 "SELECT * FROM subscription_pool_items WHERE id = ? AND user_id = ?",
                 (item_id, user_id),
             ).fetchone()
-            if not row:
-                raise FileNotFoundError(f"订阅池条目 #{item_id} 不存在")
+            if not row or (library and library[1] != row["canonical_key"]):
+                raise FileNotFoundError("没有找到这部作品，请回到片库刷新。")
             ck = row["canonical_key"]
-            if decision == "want":
-                if row["channel"] in _RADAR_CHANNELS:
+            work_index.guard_history(uconn, user_id, ck, prior)
+            if revision and revision != work_index.current_revision(uconn, user_id, ck):
+                raise ValueError("这部作品的状态已改变，请刷新后查看最新选择。")
+            if decision == "revert":
+                work_index.revert(uconn, user_id, ck, item_id, revision, now)
+                return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision,
+                        "revision": work_index.current_revision(uconn, user_id, ck)}
+            previous = work_index.before_choice(uconn, user_id, ck)
+            if row["decision"] == "tombstoned" or uconn.execute(
+                "SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?", (user_id, ck),
+            ).fetchone():
+                raise ValueError("已跳过这部作品。如需重选，请先在历史中恢复。")
+            next_state = {"want": "wanted", "defer": "deferred", "tombstone": "tombstoned",
+                          "cancel": "cancelled", "undo": "new"}[decision]
+            if decision in ("cancel", "undo"):
+                if not revision:
+                    raise ValueError("请先刷新作品以核对操作范围。")
+                if decision == "cancel" and not uconn.execute(
+                    "SELECT 1 FROM subscription_pool_items WHERE user_id=? AND canonical_key=? AND decision='wanted'",
+                    (user_id, ck),
+                ).fetchone():
+                    raise ValueError("这项选择来自其他记录，请先在原来的任务中核对。")
+                uconn.execute("UPDATE subscription_pool_items SET decision=?,updated_at=? WHERE user_id=? "
+                              "AND canonical_key=? AND decision NOT IN ('fulfilled','owned_sufficient')",
+                              (next_state, now, user_id, ck))
+                uconn.execute("UPDATE radar_items SET state='new',updated_at=? WHERE user_id=? "
+                              "AND canonical_key=? AND state='wanted'", (now, user_id, ck))
+                uconn.execute("DELETE FROM personal_updates WHERE user_id=? AND canonical_key=?", (user_id, ck))
+            elif decision == "want":
+                if not library and works.valid_key(ck) and works.can_archive(works.account(uconn, user_id)):
+                    meta = work_cards.loads(row["meta_json"])
+                    with self.db.catalog_db() as cat:
+                        exists = cat.execute("SELECT 1 FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()
+                    works.remember(uconn, user_id, ck, works.normalized_fields(meta, ck),
+                                   works.label(row["channel"]), now, reused=bool(exists))
+                if row["channel"] in _RADAR_CHANNELS or uconn.execute(
+                    "SELECT 1 FROM radar_items WHERE user_id=? AND canonical_key=?", (user_id, ck),
+                ).fetchone():
                     uconn.execute(
                         "UPDATE radar_items SET state='wanted',updated_at=? WHERE user_id=? AND canonical_key=? "
                         "AND state NOT IN ('ignored','folded_compilation')", (now, user_id, ck),
                     )
+                updated = work_cards.loads(row["meta_json"])
+                if target is not None:
+                    if any(target.values()):
+                        updated["wait_target"] = target
+                    else:
+                        updated.pop("wait_target", None)
+                # One active target wins across sources, while other source records and jobs stay intact.
                 uconn.execute(
-                    "UPDATE subscription_pool_items SET decision='wanted', updated_at=? WHERE id=?",
-                    (now, item_id),
+                    "UPDATE subscription_pool_items SET decision='cancelled',updated_at=? "
+                    "WHERE user_id=? AND canonical_key=? AND id!=? AND decision='wanted'",
+                    (now, user_id, ck, item_id),
+                )
+                uconn.execute(
+                    "UPDATE subscription_pool_items SET decision='wanted', meta_json=?, updated_at=? WHERE id=?",
+                    (works.dumps(updated), now, item_id),
                 )
             elif decision == "defer":
                 uconn.execute("DELETE FROM personal_updates WHERE user_id=? AND canonical_key=?", (user_id, ck))
                 uconn.execute(
-                    "UPDATE subscription_pool_items SET decision='deferred', updated_at=? WHERE id=?",
-                    (now, item_id),
+                    "UPDATE subscription_pool_items SET decision='deferred', updated_at=? WHERE user_id=? AND "
+                    "canonical_key=? AND decision IN ('pending','new','wanted','upgrade_available','cancelled')",
+                    (now, user_id, ck),
                 )
             else:
+                uconn.execute("UPDATE radar_items SET state='ignored',updated_at=? WHERE user_id=? AND canonical_key=? "
+                              "AND state!='folded_compilation'", (now, user_id, ck))
                 apply_radar_choice(uconn, user_id, ck, "ignored", now)
                 uconn.execute(
                     "INSERT INTO tombstone_ledger(user_id, canonical_key, reason, source, created_at) VALUES(?,?,?,?,?) "
                     "ON CONFLICT(user_id, canonical_key) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at",
                     (user_id, ck, reason, row["channel"], now),
                 )
-        return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision}
+            can_revert = not created and target is None
+            work_index.record(uconn, user_id, ck, item_id, next_state, now, previous=previous if can_revert else None)
+            latest = work_index.current_revision(uconn, user_id, ck)
+        return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision, "revision": latest,
+                "can_revert": can_revert}
 
     def batch_decide(
         self,
@@ -870,6 +978,7 @@ class SubscriptionPoolService:
         selected_uri: str = "",
         user_id: int = 1,
         action_runner: Any | None = None,
+        revisions: dict[int, str] | None = None,
     ) -> dict[str, Any]:
         """Batch multi-select triage decision with per-item downstream action push receipts (DESIGN_CARETAKER_ECOSYSTEM.md §2.2)."""
         decision = self._normalize_decision(decision)
@@ -895,6 +1004,7 @@ class SubscriptionPoolService:
         if selected_uri and (len(uniq_ids) != 1 or not act_spec or decision != "want"):
             raise ValueError("请每次为一部作品选择一个接收工具。")
 
+        seen = set()
         for iid in uniq_ids:
             try:
                 with self.db.user_db() as uconn:
@@ -911,7 +1021,13 @@ class SubscriptionPoolService:
                     receipts.append({"item_id": iid, "ok": False, "error": f"订阅池条目 #{iid} 不存在"})
                     continue
 
-                res = self.decide(iid, decision, reason=reason, user_id=user_id)
+                if row["canonical_key"] in seen:
+                    continue
+                seen.add(row["canonical_key"])
+                if revisions and iid not in revisions:
+                    raise ValueError("这部作品的选择已经变化，请刷新。")
+                res = self.decide(iid, decision, reason=reason, user_id=user_id,
+                                  revision=(revisions or {}).get(iid, ""))
                 ck = str(res["canonical_key"])
                 meta = json.loads(row["meta_json"] or "{}")
                 rec: dict[str, Any] = {
@@ -922,20 +1038,7 @@ class SubscriptionPoolService:
                     "ok": True,
                 }
                 if decision == "want":
-                    if callable(self.event_emitter) and row["decision"] != "wanted":
-                        try:
-                            self.event_emitter(
-                                "on_wanted",
-                                {
-                                    "canonical_key": ck,
-                                    "channel": str(row["channel"]),
-                                    "batch": True,
-                                    "ingest_note": str(row["ingest_note"] or ""),
-                                    "links": list(meta.get("links") or []),
-                                },
-                            )
-                        except Exception:
-                            pass
+                    # The user did not grant plugins a second dispatch via an interest event.
                     if act_spec and callable(action_runner):
                         outcome = send_to_tool(self.db, user_id, iid, action_runner, action=act_spec,
                                                selected_uri=selected_uri)
@@ -953,9 +1056,10 @@ class SubscriptionPoolService:
         return {
             "ok": True,
             "decision": decision,
-            "requested": len(uniq_ids),
+            "requested": len(receipts),
             "succeeded": succeeded,
             "failed": failed,
+            "failed_ids": [r["item_id"] for r in receipts if not r["ok"]],
             "trigger_action": act_spec,
             "delivery_failed": sum((r.get("delivery") or {}).get("state") == "failed" for r in receipts),
             "delivery_unknown": sum((r.get("delivery") or {}).get("state") in ("unknown", "sending") for r in receipts),
@@ -982,6 +1086,10 @@ class SubscriptionPoolService:
                 "UPDATE subscription_pool_items SET decision='new', updated_at=? WHERE canonical_key=? AND user_id=? AND decision='tombstoned'",
                 (utc_now_iso(), ck, user_id),
             )
+            chosen = uconn.execute("SELECT id FROM subscription_pool_items WHERE user_id=? AND canonical_key=? "
+                                   "ORDER BY updated_at DESC,id DESC LIMIT 1", (user_id, ck)).fetchone()
+            if chosen:
+                work_index.record(uconn, user_id, ck, chosen[0], "new", utc_now_iso())
         return {"ok": True, "canonical_key": ck, "restored": True}
 
     def reconcile_fulfilled(self, *, user_id: int = 1, canonical_key: str = "") -> int:
@@ -1001,7 +1109,6 @@ class SubscriptionPoolService:
             return 0
         now = utc_now_iso()
         promoted = 0
-        notes_to_inherit: list[tuple[str, str]] = []
 
         with self.db.user_db() as uconn:
             rows = uconn.execute(
@@ -1031,20 +1138,6 @@ class SubscriptionPoolService:
                         "INSERT OR REPLACE INTO personal_updates(user_id,canonical_key,kind,pool_item_id,observed_at) "
                         "VALUES(?,?,'ready',?,?)", (user_id, ck, r["id"], now),
                     )
-                if str(r["ingest_note"] or "").strip():
-                    notes_to_inherit.append((ck, str(r["ingest_note"]).strip()))
-
-        if notes_to_inherit:
-            with self.db.catalog_db() as cconn:
-                for ck, note in notes_to_inherit:
-                    exists = cconn.execute(
-                        "SELECT 1 FROM catalog_comments WHERE canonical_key=? AND source='subscription_pool' AND body=?",
-                        (ck, note),
-                    ).fetchone()
-                    if not exists:
-                        cconn.execute(
-                            "INSERT INTO catalog_comments(canonical_key, source, body, created_at, updated_at) "
-                            "VALUES(?, 'subscription_pool', ?, ?, ?)",
-                            (ck, note, now, now),
-                        )
+        # The owner already has this note. Joining it at read time avoids copying
+        # private subscription information into another account's catalogue.
         return promoted

@@ -38,7 +38,7 @@ REASONS = {
     "folder_changed": "原保存目录已变更，请先核对原任务",
     "unsupported_protocol": "所选网盘不支持此链接类型，请核对接收服务。",
     "already_owned": "片库已有对应片源，未重复提交",
-    "unmapped": "云端下载完成。可在服务设置里关联对应的网盘库，核对入库。",
+    "unmapped": "云端下载完成。选择对应片库后，同一文件夹会自动核对。",
     "check_library": "云端下载完成。等待对应网盘库识别文件与版本。",
     "match_changed": "绑定的网盘库已有变化，请先核对原位置。",
     "intent_changed": "原作品或目录已变化，请先核对，不会自动改投",

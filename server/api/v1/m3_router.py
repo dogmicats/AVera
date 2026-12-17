@@ -129,10 +129,25 @@ class PoolImportPayload(BaseModel):
     source_channel: str = "manual_mcp"
     blocked_keywords: list[str] = Field(default_factory=list)
     items: list[dict[str, Any]] = Field(default_factory=list)
+    historical: bool = False
+
+
+class IntakeConfirmation(BaseModel, extra="forbid", strict=True):
+    ref: str = Field(pattern="^[a-f0-9]{64}$")
+    revision: str = Field(pattern="^[a-f0-9]{64}$")
+    number: str = Field(min_length=1, max_length=64)
+    confirm: bool
+
+
+class PoolReviewRequest(BaseModel, extra="forbid", strict=True):
+    action: Literal["enable", "disable", "refresh", "visible"]
+    ids: list[int] = Field(default_factory=list, max_length=20)
+    confirm: bool = False
 
 
 class PoolDecisionPayload(BaseModel):
-    decision: str  # want | tombstone | defer
+    revision: str = Field(default="", max_length=64)
+    decision: str  # want | tombstone | defer | cancel | undo
     reason: str = "user_skipped"
 
 
@@ -146,6 +161,12 @@ class PoolTargetPayload(BaseModel, extra="forbid"):
     target: WaitTarget | None
 
 
+class LibraryChoice(BaseModel, extra="forbid"):
+    decision: Literal["want", "cancel", "defer", "tombstone", "revert"]
+    revision: str = Field(min_length=64, max_length=64)
+    target: WaitTarget | None = None
+
+
 class PoolChannelUpdatePayload(BaseModel):
     channel: str = ""
     name: str | None = None
@@ -156,6 +177,7 @@ class PoolChannelUpdatePayload(BaseModel):
 
 
 class PoolBatchDecidePayload(BaseModel):
+    revisions: dict[int, str] = Field(default_factory=dict, max_length=200)
     item_ids: list[int] = Field(default_factory=list)
     decision: str  # want | tombstone | defer
     reason: str = "user_batch"
@@ -1314,8 +1336,114 @@ def build_m3_router() -> APIRouter:
                           "single_link": pid == "download_bridge"})
         return {"items": items}
 
+    @router.get("/pool/library/{item_id}")
+    def library_choice_view(item_id: int, response: Response, principal: AuthPrincipal = Depends(require_user),
+                            ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_cards import library_status
+        if principal.auth_mode not in ("cookie", "bearer") or not 0 < item_id < 2**63:
+            raise HTTPException(404, "未找到这部作品。")
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return library_status(ctx, principal.user_id, item_id)
+        except LookupError as exc:
+            raise HTTPException(404, "未找到这部作品。") from exc
+
+    @router.post("/pool/library/{item_id}/choice")
+    def library_choice(item_id: int, payload: LibraryChoice, response: Response,
+                       principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        card = library_choice_view(item_id, response, principal, ctx)
+        if card["work"]["revision"] != payload.revision:
+            raise HTTPException(409, "这部作品的选择已更新，请刷新后再决定。")
+        if payload.target is not None and payload.decision != "want":
+            raise HTTPException(400, "只有想看可以指定目标版本。")
+        try:
+            return ctx.pool.decide(card["id"] or 0, payload.decision, revision=payload.revision,
+                                   user_id=principal.user_id, library=(card["work"]["item_id"], card["canonical_key"]),
+                                   target=payload.target.model_dump() if payload.target is not None else None)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+
+    @router.get("/pool/summary")
+    def work_summary(response: Response, principal: AuthPrincipal = Depends(require_user),
+                     ctx: AppContext = Depends(get_ctx)):
+        response.headers["Cache-Control"] = "private, no-store"
+        return ctx.pool.summary(principal.user_id)
+
+    @router.get("/pool/intake")
+    def work_intake(response: Response, offset: int = Query(0, ge=0, le=2147483647),
+                    limit: int = Query(20, ge=1, le=80), principal: AuthPrincipal = Depends(require_user),
+                    ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_intake import describe
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号查看来源。")
+        response.headers["Cache-Control"] = "private, no-store"
+        return describe(ctx, principal.user_id, offset, limit)
+
+    @router.post("/pool/intake/confirm")
+    def confirm_work(payload: IntakeConfirmation, response: Response,
+                     principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_intake import confirm
+        if principal.auth_mode not in ("cookie", "bearer") or payload.confirm is not True:
+            raise HTTPException(403, "请本人确认作品编号后再收录。")
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return confirm(ctx, principal.user_id, payload.ref, payload.revision, payload.number)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @router.post("/pool/review")
+    def work_review(payload: PoolReviewRequest, principal: AuthPrincipal = Depends(require_admin),
+                    ctx: AppContext = Depends(get_ctx)):
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号确认资料来源。")
+        try:
+            return ctx.pool.reviews.configure(principal.user_id, payload.action, payload.ids, payload.confirm)
+        except ValueError as error:
+            raise HTTPException(409, detail=str(error)) from error
+
+    @router.get("/pool/art/{item_id}/{token}")
+    def work_art(item_id: int, token: str, inline: bool = False, principal: AuthPrincipal = Depends(require_user),
+                 ctx: AppContext = Depends(get_ctx)):
+        if principal.auth_mode not in ("cookie", "bearer") or len(token) != 32:
+            raise HTTPException(404, "图片暂时不可用。")
+        hit = ctx.pool.reviews.artwork(principal.user_id, item_id, token)
+        if not hit:
+            raise HTTPException(404, "图片暂时不可用。")
+        headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        if inline:
+            import base64
+            from pathlib import Path
+            from fastapi.responses import JSONResponse
+            if hit[1] not in ("image/webp", "image/png", "image/jpeg"):
+                raise HTTPException(404, "图片格式不适合预览。")
+            try:
+                with Path(hit[0]).open("rb") as f:
+                    data = f.read(8 * 1024 * 1024 + 1)
+            except OSError as exc:
+                raise HTTPException(404, "图片暂时不可用。") from exc
+            if len(data) > 8 * 1024 * 1024:
+                raise HTTPException(413, "图片太大，暂时无法显示。")
+            url = f"data:{hit[1]};base64," + base64.b64encode(data).decode("ascii")
+            return JSONResponse({"url": url}, headers=headers)
+        return FileResponse(hit[0], media_type=hit[1], headers=headers)
+
+    @router.post("/pool/items/{item_id}/resources")
+    def work_resources(item_id: int, response: Response, principal: AuthPrincipal = Depends(require_user),
+                       ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_cards import listing
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录本人的账号查看资源。")
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return listing(ctx.pool, principal.user_id, "", "", 1, 0, "", reveal=item_id)
+        except LookupError as error:
+            raise HTTPException(404, "这条记录已变化，请刷新后重试。") from error
+
     @router.get("/pool/items")
     def pool_list(
+        response: Response,
         source_channel: str = "",
         state: str = "",
         limit: int = Query(default=80, ge=1, le=200),
@@ -1324,6 +1452,7 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
         return ctx.pool.list_pool(
             source_channel=source_channel, state=state, limit=limit, offset=offset, search=search, user_id=principal.user_id
         )
@@ -1334,16 +1463,13 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        # Pre-sniff any magnet/ed2k links carried by incoming items so channel `require_links` filter sees them!
-        for it in payload.items:
-            links = it.get("links") or []
-            ck = str(it.get("number") or it.get("canonical_key") or "")
-            if ck and links:
-                ctx.sniffer.ingest_links_for_item(ck, links, source_plugin=payload.source_channel, user_id=principal.user_id)
         return ctx.pool.ingest_items(
             payload.items,
-            source_channel=payload.source_channel,
+            source_channel=("userscript_import" if principal.auth_mode == "scoped_token"
+                            and principal.scope == "userscript" else payload.source_channel),
             blocked_keywords=payload.blocked_keywords,
+            historical=payload.historical,
+            index_links=True,
             user_id=principal.user_id,
         )
 
@@ -1414,6 +1540,7 @@ def build_m3_router() -> APIRouter:
                 reason=payload.reason,
                 trigger_action=act_spec,
                 selected_uri=payload.selected_uri,
+                revisions=payload.revisions,
                 user_id=principal.user_id,
                 action_runner=_delivery_runner(ctx, principal) if act_spec else None,
             )
@@ -1437,9 +1564,9 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            res = ctx.pool.decide(item_id, payload.decision, reason=payload.reason, user_id=principal.user_id)
-            if payload.decision == "want":
-                ctx.plugins.emit_event("on_wanted", {"canonical_key": res["canonical_key"]})
+            res = ctx.pool.decide(item_id, payload.decision, reason=payload.reason, user_id=principal.user_id,
+                                  revision=payload.revision)
+            # An ordinary choice conveys interest only. Only an explicit handoff may call a receiver.
             return res
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

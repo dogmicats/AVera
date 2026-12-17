@@ -19,6 +19,7 @@ void main() {
     'first',
     'arrivals',
     'pending',
+    'pair',
     'read',
     'empty',
     'offline',
@@ -35,11 +36,25 @@ void main() {
       var rev = 1;
       var paused = false;
       var removed = false, saved = false;
-      final modern = const ['first', 'arrivals', 'pending'].contains(mode);
+      final modern = const ['first', 'arrivals', 'pending', 'pair'].contains(mode);
       http.Response reply(Map<String, dynamic> body) => http.Response(
           jsonEncode(body), 200, headers: {'content-type': 'application/json; charset=utf-8'});
       final c = MockClient((req) async {
         final uri = req.url;
+        if (mode == 'pair' && uri.path == '$path/tasks/demo/arrival') {
+          if (req.method == 'GET') {
+            return reply({
+              'folder': '短片', 'count': 1, 'revision': 'a' * 32,
+              'libraries': [
+                {'id': 7, 'name': '示例网盘', 'suggested': true},
+              ],
+            });
+          }
+          expect(req.method, 'POST');
+          expect(jsonDecode(req.body), {'revision': 'a' * 32, 'confirm': true, 'library_id': 7});
+          actions.add('paired');
+          return reply({'ok': true});
+        }
         if (modern && uri.path == '$path/completed') {
           return reply({'items': [
             {'number': 'ARC-284', 'title': '蓝色列车', 'cloud': [
@@ -94,7 +109,9 @@ void main() {
                 {
                   'task_id': 'demo',
                   'title': '南方车站',
-                  'state': mode == 'pending' ? 'downloaded' : mode == 'read' ? 'running' : 'waiting_destination',
+                  'state': mode == 'pending' || mode == 'pair' ? 'downloaded' : mode == 'read' ? 'running' : 'waiting_destination',
+                  if (mode == 'pair') 'can_pair_arrival': actions.isEmpty,
+                  if (mode == 'pair') 'match_state': actions.isEmpty ? 'mapping' : 'indexed',
                   if (mode == 'pending') 'match_state': 'indexed',
                   if (mode == 'pending') 'reason': '等待网盘片库识别文件',
                   'paused': paused,
@@ -166,6 +183,16 @@ void main() {
       await open();
       if (modern) {
         expect(find.text('保存到本地'), findsOneWidget);
+        if (mode == 'pair') {
+          await tap(find.text('选择关联片库'));
+          await tap(find.text('示例网盘'));
+          expect(actions, isEmpty);
+          await tap(find.text('确认关联'));
+          expect(actions, ['paired']);
+          expect(find.text('选择关联片库'), findsNothing);
+          expect(tester.takeException(), isNull);
+          return;
+        }
         if (mode == 'first') {
           await tap(find.text('先收集链接'));
           expect(find.text('粘贴保存链接'), findsOneWidget);

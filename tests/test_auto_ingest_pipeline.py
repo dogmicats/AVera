@@ -345,11 +345,13 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
             ).fetchall()
             assert any(r["reason_code"] == "NON_STANDARD_FILENAME" for r in triage_rows)
 
-            # Subscription pool ingest_note inherited into catalog_comments!
+            # The note is visible in the owner's comments without a shared copy.
             inherited = cconn.execute(
                 "SELECT body FROM catalog_comments WHERE canonical_key = 'PRED-777' AND source = 'subscription_pool'"
             ).fetchone()
-            assert inherited is not None and "雨夜氛围感极佳" in str(inherited["body"])
+            assert inherited is None
+        personal = ctx.media_exp.list_catalog_comments("PRED-777", user_id=1)
+        assert any("雨夜氛围感极佳" in note["body"] for note in personal)
 
         # Pool wish reconciled to fulfilled
         with ctx.db.user_db() as uconn:

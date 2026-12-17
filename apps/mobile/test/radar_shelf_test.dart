@@ -144,13 +144,13 @@ void main() {
       expect(writes, isEmpty);
 
       expect(requests, isEmpty);
-      await tap(find.text('订阅资料'));
+      await tap(find.text('关注查缺'));
       expect(requests.single.queryParameters['section'], 'missing');
       expect(writes, isEmpty);
       if (mode == 'empty') {
         expect(find.text('暂无待入库作品'), findsOneWidget);
       } else if (mode == 'denied') {
-        expect(find.text('无权查看订阅资料'), findsOneWidget);
+        expect(find.text('无权查看关注查缺'), findsOneWidget);
         expect(find.text('桥上的人'), findsNothing);
       } else if (mode == 'more') {
         await tap(find.textContaining('加载更多'));
@@ -167,7 +167,7 @@ void main() {
         if (mode == 'gone') {
           expect(requests.map((r) => r.path), [path, '$path/SAIL-245', path]);
           expect(find.text('补全资料'), findsNothing);
-          expect(find.text('这部作品已不在订阅资料中'), findsOneWidget);
+          expect(find.text('这部作品已不在关注查缺中'), findsOneWidget);
           await tap(find.text('返回列表'));
           expect(find.text('桥上的人'), findsNothing);
           expect(find.text('暂无待入库作品'), findsOneWidget);

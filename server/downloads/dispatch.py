@@ -85,11 +85,57 @@ class Dispatch:
                 self._worker = None
 
     def _run(self):
+        # A library mapping can be corrected while a transfer is in flight
+        # or while this service is down. Reconcile receipts without dispatch.
+        try:
+            self.reconcile_indexed()
+        except Exception as exc:
+            log.warning("Arrival check deferred (%s)", type(exc).__name__)
         while not self._stop.wait(15):
             try:
                 self.tick()
             except Exception as exc:
                 log.warning("Download check deferred (%s)", type(exc).__name__)
+
+    def reconcile_indexed(self, *, limit=32):
+        """Use only durable completion receipts and current explicit mappings.
+
+        This pass never calls step(), a provider, or an ingest job. Remaining
+        tasks continue on the normal polling cadence.
+        """
+        if not (self.enabled or self.upgrades_only) or self._stop.is_set():
+            return 0
+        with self.db.user_db() as c:
+            rows = c.execute(
+                "SELECT t.user_id,t.provider,t.task_id FROM download_tasks t "
+                "JOIN download_inboxes b ON b.user_id=t.user_id AND b.provider=t.provider "
+                "AND b.account_ref=t.account_ref AND b.folder_id=t.folder_id "
+                "WHERE t.state='downloaded' AND t.migration_hold=0 AND t.paused=0 "
+                "AND t.request_id<>'' AND t.remote_id<>'' ORDER BY t.checked_at,t.id LIMIT ?",
+                (min(64, max(1, limit)),),
+            ).fetchall()
+        completed = 0
+        for uid, provider, task_id in rows:
+            if self._stop.is_set():
+                break
+            try:
+                with self.center.access.guard(uid, provider):
+                    entry = self.center.plugins.download_providers().get(provider)
+                    with self.db.user_db() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        q.check_user(c, uid)
+                        task = q.get_task(c, uid, task_id)
+                        if task["provider"] != provider or not self._can_send(task, c):
+                            continue
+                        if self.upgrades_only:
+                            if not c.execute("SELECT 1 FROM users WHERE id=? AND role='admin'", (uid,)).fetchone():
+                                continue
+                            if not task["target_mark"] and self.center.selections.check(c, task, submitted=True):
+                                continue
+                        completed += int(inboxes.confirm_indexed(self.center, c, task, entry))
+            except (ValueError, PermissionError, sqlite3.Error):
+                continue
+        return completed
 
     def tick(self, limit=8):
         if not (self.enabled or self.upgrades_only) or self._stop.is_set():
@@ -271,12 +317,11 @@ class Dispatch:
                         if issue == "selection_wait":
                             return _delay(c, task, 90, issue=issue)
                         return _delay(c, task, 0, state="failed", issue=issue)
-                if query and task["state"] in ("downloaded", "needs_review") and task["folder_id"]:
-                    linked, issue = inboxes.match(self.center, c, task)
+                if task["state"] == "downloaded":
+                    linked, issue = inboxes.match(self.center, c, task, entry)
                     if linked:
                         return _delay(c, task, 0, item_id=linked, state="completed", progress=100, issue="")
-                    if task["state"] == "downloaded":
-                        return _delay(c, task, 300, issue=issue)
+                    return _delay(c, task, 300, issue=issue)
                 if upgrade and not query:
                     seen = self.center.upgrades.edition(uid, task["canonical_key"], task["target_mark"],
                                                         task["original_item_id"])
@@ -299,7 +344,7 @@ class Dispatch:
                         iid = intent.item_id
                 if iid and not query:
                     return _delay(c, task, 0, state="needs_review", issue="already_owned")
-                if query and (not task["remote_id"] or task["state"] == "downloaded"):
+                if query and not task["remote_id"]:
                     return _delay(c, task, 300)
                 bound = account(c, uid, provider)
                 if not q.matches(c, uid, provider, entry):
@@ -363,7 +408,7 @@ class Dispatch:
                 delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
                          "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
                 if changes.get("state") == "downloaded":
-                    linked, issue = inboxes.match(self.center, c, current)
+                    linked, issue = inboxes.match(self.center, c, {**current, **changes}, entry, fresh=True)
                     if linked:
                         changes.update(item_id=linked, state="completed", issue="")
                     else:

@@ -203,6 +203,8 @@ class AppContext:
         self.caretaker.creator_visuals = self.creator_visuals
         self.quality.plugin_manager = self.plugins
         self.pool.event_emitter = self.plugins.emit_event
+        from server.domains.work_review import WorkReview
+        self.pool.reviews = WorkReview(self)
         self.caretaker.event_emitter = self.plugins.emit_event
         self.plugins.reload_all()
         self.local_copies = LocalCopyService(self)
@@ -397,6 +399,8 @@ class AppContext:
         raw = (raw_ref or "").strip()
         if not raw:
             return ""
+        if raw.startswith("/api/v1/pool/art/"):
+            return raw  # Authentication is checked on each picture, never by shareable media signature.
         if "sig=" in raw and "exp=" in raw and raw.startswith("/"):
             return raw
         if raw.startswith(("/api/v1/", "/api/user/", "/img")):
