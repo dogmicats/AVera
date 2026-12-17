@@ -245,7 +245,20 @@ class _PosterCardState extends State<PosterCard> {
     String displayTitle,
   ) {
     final f = item.fileFact;
-    if (!widget.showFileFact || f == null || f.missing) return '';
+    if (!widget.showFileFact) return '';
+    if (widget.sortKey == 'length') {
+      final measured = f?.displaySeconds;
+      if (measured != null && measured > 0 && f != null) {
+        final label = f.missing || !f.online
+            ? '离线记录'
+            : (f.displayParts > 1 ? '分段合计' : '实测');
+        return '$label ${clock(measured)}';
+      }
+      return item.catalogLengthSec > 0
+          ? '资料标注 ${clock(item.catalogLengthSec)}'
+          : '时长未知';
+    }
+    if (f == null || f.missing) return '';
     final b = f.displayBytes;
     final s = f.displaySeconds;
     final p = f.displayParts;

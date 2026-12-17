@@ -7,7 +7,7 @@ import { fetchPlugins, runPluginAction } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule } from '@/components/ui/GlassKit';
 import { transport, TransportError } from '@/adapters/transport';
-import { transfersChanged } from '@/api/downloads';
+import { listDownloads, transfersChanged, type EditionRoute } from '@/api/downloads';
 import { CandidateReview } from './CandidateReview';
 import { HostedPage } from './HostedPage';
 
@@ -25,6 +25,7 @@ export type ReviewRegistration = {
     run: (action: string, payload: Body) => Promise<Body>;
     onClose: () => void;
     onOpenDownloads?: () => void;
+    editionRoutes?: EditionRoute[];
   }>;
 };
 
@@ -53,10 +54,12 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
   const [mode, setMode] = useState<Mode | null>(null);
   const [open, setOpen] = useState(false);
   const active = useRef(false);
+  const [editionRoutes, setEditionRoutes] = useState<EditionRoute[]>([]);
   const dirty = useRef(false);
   const client = useQueryClient();
   const close = useCallback(() => {
     setOpen(false);
+    setEditionRoutes([]);
     if (!dirty.current || !session()) return;
     dirty.current = false;
     void client.invalidateQueries({ queryKey: ['v1-pool-items'] });
@@ -102,6 +105,24 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
     return () => { active.current = false; latest++; document.removeEventListener('visibilitychange', visible); };
   }, [item, uid, session, request, capabilities?.plugins, close]);
 
+  useEffect(() => {
+    if (!open || mode !== 'selection' || !item.forwardWanted || !session()) return;
+    let serial = 0;
+    const refresh = () => {
+      const current = ++serial;
+      setEditionRoutes([]);
+      if (document.hidden || !session()) return;
+      void listDownloads('active', 0, 1).then(data => {
+        if (current === serial && active.current && session() && data.can_download) {
+          setEditionRoutes((data.edition_routes ?? []).filter(r => Boolean(r.target_mark)));
+        }
+      }).catch(() => { /* Missing previews must not block reviewing the list. */ });
+    };
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => { serial++; document.removeEventListener('visibilitychange', refresh); };
+  }, [open, mode, item.forwardWanted, session]);
+
   const run = useCallback(async (action: string, payload: Body) => {
     if (writable.has(action)) {
       if (item.selectionOnly ? mode !== 'selection' : mode !== 'live') {
@@ -130,7 +151,7 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
       <Layers className="size-3.5" /> {item.label}{mode === 'shadow' ? ' · 只读' : ''}
     </GlassCapsule>
     {open && <HostedPage label={item.label} onClose={close}>
-      <Page run={run} onClose={close} onOpenDownloads={item.selectionOnly && !item.forwardWanted ? undefined : () => {
+      <Page run={run} onClose={close} editionRoutes={item.forwardWanted ? editionRoutes : undefined} onOpenDownloads={item.selectionOnly && !item.forwardWanted ? undefined : () => {
         if (active.current && session()) { close(); navigate('/downloads'); }
       }} />
     </HostedPage>}

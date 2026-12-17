@@ -1,5 +1,5 @@
 import React from 'react';
-import type { MediaItem } from '@/types/amane';
+import type { MediaFile, MediaItem, MediaSourceItem } from '@/types/amane';
 
 export interface FileFactsInfo {
   bytes: number | null;
@@ -17,6 +17,7 @@ export interface FileFactsInfo {
 
 export interface MediaFileFactsFields {
   file_fact?: FileFactsInfo | null;
+  catalog_length_sec?: number;
   first_source_at?: string | null;
   latest_source_at?: string | null;
   metadata_updated_at?: string | null;
@@ -53,6 +54,37 @@ export function formatFileDuration(seconds: number | null | undefined): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+export function detailLength(
+  sources: (MediaSourceItem | MediaFile)[], selectedId: number | null,
+  metadataSeconds?: number, reportedCount?: number,
+): string {
+  const fallback = isPosNum(metadataSeconds) ? '资料标注 ' + formatFileDuration(metadataSeconds) : '';
+  if (!sources.length) return fallback;
+  const complete = reportedCount == null || reportedCount === sources.length;
+  const offline = (s: MediaSourceItem | MediaFile) =>
+    s.is_online === 0 || s.is_online === false || s.file_fact?.online === false || s.file_fact?.missing;
+  const measured = (s: MediaSourceItem | MediaFile) => {
+    const f = s.file_fact;
+    if (!f || (f.source_id && f.source_id !== s.id) || f.evidence === 'reference') return false;
+    const strm = f.format === 'STRM' || ('is_strm' in s && s.is_strm);
+    return isPosNum(f.seconds) && (!strm || f.measured === true);
+  };
+  const first = sources[0];
+  const total = first.file_fact?.group_seconds;
+  // The server has already verified edition identity, numbering and format.
+  // Never add separate rows or silently include an unseen version here.
+  if (complete && sources.length > 1 && isPosNum(total) && sources.every(s =>
+    measured(s) && s.file_fact?.group_parts === sources.length && s.file_fact.group_seconds === total)) {
+    return (sources.some(offline) ? '离线记录 ' : '分段合计 ') + formatFileDuration(total);
+  }
+  const target = complete && sources.length === 1 ? first : sources.find(s => s.id === selectedId);
+  if (!target) return fallback || '按版本看时长';
+  if (target.file_fact?.evidence === 'reference') return '原片时长未知';
+  if (!measured(target)) return target.part_number ? '按文件看时长' : fallback;
+  const label = offline(target) ? '离线记录' : target.part_number ? '本段时长' : '文件时长';
+  return label + ' ' + formatFileDuration(target.file_fact?.seconds);
+}
+
 function formatShortDate(iso?: string | null): string {
   const raw = (iso || '').trim();
   if (!raw) return '未知';
@@ -83,7 +115,7 @@ function getSortDateMeta(item: MediaWithFileFacts, sort?: string) {
 
 export function hasFileFactsDisplay(item: MediaItem, sort?: string): boolean {
   const carrier = item as MediaWithFileFacts;
-  return Boolean(carrier.file_fact || getSortDateMeta(carrier, sort));
+  return Boolean(carrier.file_fact || sort === 'length' || getSortDateMeta(carrier, sort));
 }
 
 export interface FileFactsProps {
@@ -96,17 +128,20 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
   const carrier = item as MediaWithFileFacts;
   const fact = carrier.file_fact ?? null;
   const sortDate = getSortDateMeta(carrier, sort);
-  if (!fact && !sortDate) return null;
+  const catalogTime = sort === 'length' && !isPosNum(fact?.seconds) && isPosNum(carrier.catalog_length_sec)
+    ? '资料标注 ' + formatFileDuration(carrier.catalog_length_sec) : '';
+  if (!fact && !sortDate && sort !== 'length') return null;
 
   const sizeKnown = fact ? isPosNum(fact.bytes) : false;
   const durationKnown = fact ? isPosNum(fact.seconds) : false;
   const sizeText = fact ? formatFileBytes(fact.bytes) : '';
-  const durationText = fact ? formatFileDuration(fact.seconds) : '';
+  const durationText = catalogTime || formatFileDuration(fact?.seconds);
   const multiPart = Boolean(fact && fact.parts > 1);
   const offlineReading = Boolean(fact && fact.online === false);
   const dateText = sortDate ? formatShortDate(sortDate.raw) : '';
 
   const tooltipParts: string[] = [];
+  if (catalogTime) tooltipParts.push('暂无文件实测片长，排序参考影片资料');
   if (fact?.label) tooltipParts.push(`版本：${fact.label}`);
   if (fact) {
     tooltipParts.push(`大小：${sizeText}`);
@@ -134,7 +169,7 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
             {sizeText}
           </span>
           <span aria-hidden="true">·</span>
-          <span className={sort === 'file_duration' && durationKnown ? 'text-[var(--ink)] font-medium' : durationKnown ? 'text-[var(--text-dim)]' : 'text-[var(--text-faint)]'}>
+          <span className={(sort === 'file_duration' || sort === 'length') && durationKnown ? 'text-[var(--ink)] font-medium' : durationKnown ? 'text-[var(--text-dim)]' : 'text-[var(--text-faint)]'}>
             {durationText}
           </span>
           {(compact ? fact.form : fact.label) ? (
@@ -142,7 +177,7 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
               {compact ? fact.form : fact.label}
             </span>
           ) : null}
-          {multiPart ? (
+          {multiPart && !catalogTime ? (
             <span className="px-1 rounded bg-[var(--soft)] text-[9.5px] text-[var(--text-dim)]">
               {fact.parts}段合计
             </span>
@@ -152,6 +187,7 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
           ) : null}
         </>
       ) : null}
+      {!fact && sort === 'length' && <span>{durationText}</span>}
       {sortDate ? (
         <span className={dateText === '未知' ? 'text-[var(--text-faint)]' : 'text-[var(--ink)]'}>
           {sortDate.shortLabel} {dateText}

@@ -1,19 +1,39 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { FolderOpen, RotateCcw } from 'lucide-react';
 import {
   previewDownloads,
   saveLink,
   selectDownload,
   transfersChanged,
+  type Destination,
   type DownloadChoices,
   type SelectionPreview,
 } from '@/api/downloads';
 import { type PoolItem, type ReceivingTool, batchDecidePoolItems } from '@/api/averaV1';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+import { TaskFolderPicker } from './downloads/TaskFolderPicker';
 import { TransferIntent } from './downloads/TransferIntent';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 
 type Candidate = NonNullable<PoolItem['links']>[number];
+
+function serviceStateBadge(state?: string): { label: string; danger: boolean } | null {
+  switch ((state || '').trim().toLowerCase()) {
+    case 'waiting_quota':
+      return { label: '等待额度', danger: false };
+    case 'waiting_space':
+      return { label: '等待空间', danger: false };
+    case 'waiting_login':
+      return { label: '等待连接', danger: false };
+    case 'waiting_destination':
+      return { label: '未选文件夹', danger: false };
+    case 'unavailable':
+      return { label: '服务暂不可用', danger: true };
+    default:
+      return null;
+  }
+}
 
 export function describeResource(link: Candidate) {
   const ed = /^ed2k:/i.test(link.uri);
@@ -29,14 +49,20 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
   item: PoolItem; links: Candidate[]; tools: ReceivingTool[]; busy: boolean;
   onChange: (sending: boolean) => void; refresh: () => Promise<unknown>;
 }) {
-  const { pushToast, captureSession, bossMode } = useApp();
+  const { authUser, transportCfg, pushToast, captureSession, bossMode } = useApp();
   const navigate = useNavigate();
+  const sessionKey = useMemo(() => {
+    const accountKey = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
+    return `${accountKey}|${transportCfg.serverBase}`;
+  }, [authUser, transportCfg]);
   const [open, setOpen] = useState(false);
   const [more, setMore] = useState(false);
   const [external, setExternal] = useState('');
   const [spec, setSpec] = useState('');
   const [link, setLink] = useState('');
   const [folderKey, setFolderKey] = useState('');
+  const [onceFolder, setOnceFolder] = useState<Destination | null>(null);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [preview, setPreview] = useState<SelectionPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -45,6 +71,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
   const [manualCopy, setManualCopy] = useState<string | null>(null);
   const sending = useRef(false);
   const previewSeq = useRef(0);
+  const prevSessionRef = useRef(sessionKey);
   const form = useRef<HTMLDivElement>(null);
   const reviewed = useRef('');
   const [changed, setChanged] = useState(false);
@@ -57,11 +84,27 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
     if (top < 76 || bottom > window.innerHeight - 94) {
       pane.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-  }, [open, more, external, link, choices, loading, changed, preview, manualCopy]);
+  }, [open, more, external, link, choices, loading, changed, preview, manualCopy, onceFolder]);
+
+  useEffect(() => {
+    if (prevSessionRef.current !== sessionKey) {
+      prevSessionRef.current = sessionKey;
+      previewSeq.current += 1;
+      setFolderPickerOpen(false);
+      setOnceFolder(null);
+      setFolderKey('');
+      setPreview(null);
+      setManualCopy(null);
+      setOpen(false);
+    }
+  }, [sessionKey]);
 
   useEffect(() => {
     if (bossMode) {
       previewSeq.current += 1;
+      setFolderPickerOpen(false);
+      setOnceFolder(null);
+      setFolderKey('');
       setPreview(null);
       setManualCopy(null);
       setOpen(false);
@@ -72,19 +115,39 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
     const onVisibility = () => {
       if (document.hidden) {
         previewSeq.current += 1;
+        setFolderPickerOpen(false);
+        setPreviewLoading(false);
         setManualCopy(null);
       }
     };
+    const onPageHide = () => {
+      previewSeq.current += 1;
+      setFolderPickerOpen(false);
+      setPreviewLoading(false);
+      setManualCopy(null);
+    };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+    };
   }, []);
 
   const destinations = tools.map(tool => ({ ...tool, spec: `${tool.plugin_id}:${tool.id}` }));
   const protocol = (uri: string) => /^ed2k:/i.test(uri) ? 'ed2k' : 'magnet';
   const preferred = (uri: string) => uri && !choices?.restricted ? choices?.routes[protocol(uri)] : undefined;
+  const soleServiceId = !choices?.restricted && choices?.services.length === 1 ? choices.services[0].id : '';
+  const defaultSpecFor = (uri: string) => {
+    if (preferred(uri)) return 'preferred';
+    if (uri && soleServiceId) return 'service/' + soleServiceId;
+    return '';
+  };
   const resetPreview = () => {
     previewSeq.current += 1;
     setFolderKey('');
+    setOnceFolder(null);
+    setFolderPickerOpen(false);
     setPreview(null);
     setPreviewLoading(false);
     setPreviewError('');
@@ -96,7 +159,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
     setExternal('');
     setManualCopy(null);
     resetPreview();
-    setSpec(preferred(uri) ? 'preferred' : '');
+    setSpec(defaultSpecFor(uri));
   };
   const route = preferred(link);
   const assigned = choices?.services.find(s => s.id === route);
@@ -104,6 +167,10 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
   const destination = more ? destinations.find(d => d.spec === external) : undefined;
   const service = external ? undefined : choices?.restricted ? (rule?.available ? rule.provider : undefined)
     : spec === 'preferred' ? route : choices?.services.find(s => 'service/' + s.id === spec)?.id;
+  const activeServiceName =
+    choices?.services.find(s => s.id === service)?.name ||
+    (choices?.restricted && rule && rule.provider === service ? rule.name : '') ||
+    '';
   const n = links.findIndex(v => v.uri === link);
   const policy = choices && !failed ? JSON.stringify([choices.restricted, choices.dispatch_enabled,
     choices.selection, choices.routes, choices.services]) : '';
@@ -121,11 +188,15 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       setMore(false);
       setExternal('');
       resetPreview();
-    } else if (!reviewed.current && !external && !spec && route) {
-      setSpec('preferred');
+    } else if (!reviewed.current && !external && !spec) {
+      if (route) {
+        setSpec('preferred');
+      } else if (link && soleServiceId) {
+        setSpec('service/' + soleServiceId);
+      }
     }
     reviewed.current = policy;
-  }, [open, policy, loading, external, spec, route]);
+  }, [open, policy, loading, external, spec, route, link, soleServiceId]);
 
   const needsPreview = Boolean(choices?.intent_preview && !external && service);
   const selectionRevision = rule ? choices?.selection?.revision : undefined;
@@ -152,7 +223,11 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
           provider: service,
           use_route: usePreferredRoute,
           selection_revision: selectionRevision,
-          ...(folderKey ? { folder_key: folderKey } : {}),
+          ...(onceFolder
+            ? { once_folder_id: onceFolder.id }
+            : folderKey
+              ? { folder_key: folderKey }
+              : {}),
         }]);
         if (!current() || seq !== previewSeq.current || document.hidden) return;
         const first = Array.isArray(res.items) ? res.items[0] : undefined;
@@ -170,11 +245,13 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
     })();
   }, [
     open, needsPreview, service, n, link, item.id, usePreferredRoute,
-    selectionRevision, folderKey, changed, loading, failed, bossMode,
+    selectionRevision, folderKey, onceFolder, changed, loading, failed, bossMode,
     previewNonce, captureSession,
   ]);
 
-  const previewReady = !needsPreview || Boolean(preview && !previewLoading && !previewError && preview.can_confirm);
+  const previewReady = !needsPreview || Boolean(
+    preview && !previewLoading && !previewError && preview.can_confirm && !folderPickerOpen,
+  );
   const available = !changed && n >= 0 && Boolean(destination || (service && !loading && !failed && previewReady));
   const disabled = busy || savingShelf || !available;
   const queueOnly = !choices?.dispatch_enabled && !rule;
@@ -240,7 +317,8 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
           usePreferredRoute,
           selectionRevision,
           needsPreview ? preview?.revision : undefined,
-          needsPreview ? (folderKey || preview?.folder_key || '') : undefined,
+          needsPreview && !onceFolder ? (folderKey || preview?.folder_key || '') : undefined,
+          needsPreview && onceFolder ? onceFolder.id : undefined,
         );
         if (!current()) return;
         transfersChanged();
@@ -294,7 +372,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       {external ? null : failed ? (
         <button type="button" onClick={retry} className="text-[var(--ink)]">暂时无法获取下载服务，点此重试</button>
       ) : !choices ? <p role="status">正在查看可用服务…</p> : choices.restricted ? (
-        n >= 0 && (rule ? <p className="text-[var(--text-primary)] break-words">
+        n >= 0 && (rule ? needsPreview ? null : <p className="text-[var(--text-primary)] break-words">
           {rule.name} · {rule.label}{rule.folder && ` → ${rule.folder}`}{!rule.available && ' · 暂不可用，请检查原服务。'}
         </p> : <p>此链接暂未开放手动下载，{linkShelfEnabled ? '可先保存链接或复制。' : '可先加入想看或复制链接。'}</p>)
       ) : (choices.services.length || route) ? (
@@ -309,7 +387,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
 
       {/* Intent preview & temporary destination override */}
       {needsPreview && n >= 0 && !changed && (
-        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-2.5 space-y-1.5">
+        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-2.5 space-y-2">
           {previewLoading ? (
             <p role="status" className="text-[var(--text-dim)]">正在核对去向与目录…</p>
           ) : previewError ? (
@@ -319,25 +397,104 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
             </div>
           ) : preview ? (
             <>
+              {(() => {
+                const badge = serviceStateBadge(preview.service_state);
+                if (!badge && !onceFolder) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {badge && (
+                      <span
+                        className="rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                        style={
+                          badge.danger
+                            ? {
+                                color: 'var(--danger)',
+                                borderColor: 'color-mix(in srgb, var(--danger) 42%, transparent)',
+                                backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
+                              }
+                            : {
+                                color: 'var(--gold)',
+                                borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                              }
+                        }
+                      >
+                        {badge.label}
+                      </span>
+                    )}
+                    {onceFolder && (
+                      <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]">
+                        仅本次指定
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
               <TransferIntent value={preview} />
               {preview.note && <p className="text-[11px] text-[var(--gold)] break-words">{preview.note}</p>}
-              {preview.destinations.some(d => d.key !== preview.folder_key) && (
-                <label className="block pt-0.5 text-[11px] text-[var(--text-dim)]">
-                  本次保存目录
-                  <select
-                    aria-label="本次保存目录"
-                    disabled={busy || savingShelf || previewLoading}
-                    value={folderKey || preview.folder_key}
-                    onChange={e => setFolderKey(e.target.value)}
-                    className="mt-1 block w-full min-w-0 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] p-1.5 text-xs text-[var(--text-primary)]"
-                  >
-                    {preview.destinations.map(d => (
-                      <option key={d.key} value={d.key}>
-                        {d.label || d.key}{d.name ? `（${d.name}）` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+
+              {(preview.destinations.length > 0 || preview.can_choose_folder) && (
+                <div className="space-y-1.5 pt-0.5">
+                  {preview.destinations.length > 0 && (
+                    <label className="block text-[11px] text-[var(--text-dim)]">
+                      本次保存目录
+                      <select
+                        aria-label="本次保存目录"
+                        disabled={busy || savingShelf || previewLoading}
+                        value={onceFolder ? '' : (folderKey || preview.folder_key || '')}
+                        onChange={(e) => {
+                          setOnceFolder(null);
+                          setFolderKey(e.target.value);
+                        }}
+                        className="mt-1 block w-full min-w-0 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] p-1.5 text-xs text-[var(--text-primary)]"
+                      >
+                        {(onceFolder || !(folderKey || preview.folder_key)) && (
+                          <option value="">
+                            {onceFolder ? '已指定本次位置' : '请选择保存位置'}
+                          </option>
+                        )}
+                        {preview.destinations.map((d) => (
+                          <option key={d.key} value={d.key}>
+                            {d.label || d.key}{d.name ? `（${d.name}）` : '（未选文件夹）'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {preview.can_choose_folder && service && (
+                      <button
+                        type="button"
+                        disabled={busy || savingShelf || previewLoading}
+                        onClick={() => setFolderPickerOpen(true)}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium text-[var(--gold)] disabled:opacity-45"
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                          backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                        }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{onceFolder ? '换文件夹' : '只为这次选文件夹'}</span>
+                      </button>
+                    )}
+
+                    {(onceFolder || folderKey) && (
+                      <button
+                        type="button"
+                        disabled={busy || savingShelf || previewLoading}
+                        onClick={() => {
+                          setOnceFolder(null);
+                          setFolderKey('');
+                        }}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>恢复默认</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </>
           ) : null}
@@ -345,7 +502,9 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       )}
 
       {!external && service && <p className="text-[var(--text-dim)] leading-relaxed">
-        {item.state === 'wanted' ? '' : '同时加入想看。'}{queueOnly ? '当前只排队。' : '一分钟内可撤回。未连接或未选目录会原地等待。'}
+        {item.state === 'wanted' ? '' : '仅点「想看」不会下载。确认下载也会加入想看。'}
+        {!preview?.note && (queueOnly ? '当前仅排队。' : '一分钟内可撤回。')}
+        {!preview?.note && !queueOnly ? '未连接或未选目录会原地等待。' : ''}
       </p>}
 
       {manualCopy !== null && (
@@ -403,7 +562,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
           <>
             {(service || destination || (!choices?.restricted && !!choices?.services.length)) &&
               <PrimaryCta size="sm" disabled={disabled} onClick={() => void send()}>
-                {sending.current && !savingShelf ? '正在确认…' : destination ? '确认交给工具' : queueOnly ? '加入下载中心（仅排队）' : '加入下载中心'}
+                {sending.current && !savingShelf ? '正在确认…' : destination ? '确认交给工具' : queueOnly ? '加入下载中心（仅排队）' : !preview?.folder && preview ? '先排队' : '确认下载'}
               </PrimaryCta>}
             {linkShelfEnabled && n >= 0 && (
               <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => void handleSaveToShelf()}>
@@ -417,8 +576,26 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
             )}
           </>
         )}
-        <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => { setOpen(false); setManualCopy(null); }}>取消</GlassCapsule>
+        <GlassCapsule size="sm" disabled={busy || savingShelf} onClick={() => { setOpen(false); setManualCopy(null); resetPreview(); }}>取消</GlassCapsule>
       </div>
     </div>}
+
+    {open && service && preview?.can_choose_folder && (
+      <TaskFolderPicker
+        open={folderPickerOpen && !bossMode}
+        providerId={service}
+        providerName={preview.service || activeServiceName}
+        title="只为这次选文件夹"
+        subtitle="仅用于本次提交，不会改动默认保存目录。"
+        confirmLabel="用于本次预览"
+        busy={busy || savingShelf || previewLoading}
+        onSelect={(folder) => {
+          setFolderKey('');
+          setOnceFolder(folder);
+          setFolderPickerOpen(false);
+        }}
+        onClose={() => setFolderPickerOpen(false)}
+      />
+    )}
   </>;
 }

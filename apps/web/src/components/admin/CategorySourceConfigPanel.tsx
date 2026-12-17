@@ -27,7 +27,15 @@ import {
   type MountEntryV1,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
-import { classifyCreateReceipt, resolveLocalAddPolicy, SourceLocation, type StorageLocationMode } from './SourceLocation';
+import {
+  classifyCreateReceipt,
+  CloudWaitingGuide,
+  getCloudWaitingGuideScope,
+  hasSeenCloudWaitingGuide,
+  resolveLocalAddPolicy,
+  SourceLocation,
+  type StorageLocationMode,
+} from './SourceLocation';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import {
   getServerPathCopy,
@@ -130,10 +138,13 @@ export const CategorySourceConfigPanel: React.FC<{
   onOpenMigration?: () => void;
 }> = ({ libs, refetchLibs, onOpenMigration }) => {
   const appState = useApp();
-  const { pushToast } = appState;
+  const { pushToast, captureSession, bossMode } = appState;
   const { authUser, transportCfg } = appState;
   const accountKey = JSON.stringify([transportCfg.mode, transportCfg.serverBase, authUser?.id ?? authUser?.user_id, authUser?.username]);
+  const guideScopeId = useMemo(() => getCloudWaitingGuideScope(authUser, transportCfg), [authUser, transportCfg]);
   const prevAccountKeyRef = useRef(accountKey);
+  const bossModeRef = useRef(Boolean(bossMode));
+  bossModeRef.current = Boolean(bossMode);
   const serverEnv = useServerEnvironment();
   const pathCopy = getServerPathCopy(serverEnv);
   const queryClient = useQueryClient();
@@ -150,6 +161,7 @@ export const CategorySourceConfigPanel: React.FC<{
   const [manualPathError, setManualPathError] = useState('');
   const [addLocationMode, setAddLocationMode] = useState<StorageLocationMode>('auto');
   const [addingPath, setAddingPath] = useState('');
+  const [cloudGuide, setCloudGuide] = useState<{ ownerId: string; catId: string } | null>(null);
   const addingLockRef = useRef(false);
 
   // Secondary folder config card state
@@ -187,8 +199,13 @@ export const CategorySourceConfigPanel: React.FC<{
     if (prevAccountKeyRef.current === accountKey) return;
     prevAccountKeyRef.current = accountKey;
     setPickerCatId(null);
+    setCloudGuide(null);
     resetPickerAddState();
   }, [accountKey]);
+
+  useEffect(() => {
+    if (bossMode) setCloudGuide(null);
+  }, [bossMode]);
 
   const categories = useMemo<CategorySlot[]>(() => {
     const extras: CategorySlot[] = contentTypes
@@ -295,6 +312,8 @@ export const CategorySourceConfigPanel: React.FC<{
     }
     addingLockRef.current = true;
     setAddingPath(cleanPath);
+    const isSameSession = captureSession();
+    const startGuideScope = guideScopeId;
     try {
       const key = makeLibraryKey(cat.id, cleanPath, existingKeys);
       const name = (entry.name || folderBaseName(cleanPath)).trim();
@@ -312,16 +331,19 @@ export const CategorySourceConfigPanel: React.FC<{
           ...(policy.is_cloud_mount === true ? { auto_scan_interval_sec: 0 } : {}),
         },
       });
-      if (prevAccountKeyRef.current !== accountKey) return;
+      if (!isSameSession() || prevAccountKeyRef.current !== accountKey) return;
       setManualPath('');
       setAddLocationMode('auto');
       await refetchLibs();
       void queryClient.invalidateQueries({ queryKey: ['browse'] });
-      if (prevAccountKeyRef.current !== accountKey) return;
+      if (!isSameSession() || prevAccountKeyRef.current !== accountKey) return;
       const outcome = classifyCreateReceipt(created, policy.is_cloud_mount);
       if (outcome === 'discovering') {
         pushToast(`已添加「${name}」到${cat.title}，正在后台发现本地影片，可直接进入片库查看`, 'accent');
       } else if (outcome === 'cloud_waiting') {
+        if (!bossModeRef.current && startGuideScope && !hasSeenCloudWaitingGuide(startGuideScope)) {
+          setCloudGuide({ ownerId: startGuideScope, catId: cat.id });
+        }
         pushToast(
           `已按网盘映射添加「${name}」到${cat.title}，暂未扫描。点开文件夹可修改位置或立即扫描`,
           'info',
@@ -495,6 +517,13 @@ export const CategorySourceConfigPanel: React.FC<{
                   {pickerOpen ? '收起' : '+ 添加文件夹'}
                 </GlassCapsule>
               </div>
+
+              {cloudGuide && cloudGuide.catId === cat.id && cloudGuide.ownerId === guideScopeId && !bossMode ? (
+                <CloudWaitingGuide
+                  scopeId={cloudGuide.ownerId}
+                  onDismiss={() => setCloudGuide(null)}
+                />
+              ) : null}
 
               {/* 服务端目录浏览下拉选择器 */}
               {pickerOpen ? (

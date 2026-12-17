@@ -11,7 +11,7 @@ import json
 import secrets
 
 from server.db.connection import utc_now_iso
-from server.downloads import queue as q
+from server.downloads import order_routes, queue as q
 from server.downloads.providers import Unavailable, account, destination
 from server.downloads.upgrades import _admin, _operator
 from server.ingest.source_clues import chosen_resource
@@ -29,7 +29,8 @@ def protocol(uri):
 def _revision(c, row):
     """Bind an open confirmation form to the current account and folder choices."""
     digest = hashlib.sha256(row["grant_id"].encode())
-    for route in json.loads(row["routes_json"]).values():
+    digest.update(row["routes_json"].encode())
+    for route in order_routes.choices(json.loads(row["routes_json"])):
         uid, pid = row["user_id"], route["provider"]
         ref = account(c, uid, pid).get("account_ref") or ""
         folder = destination(c, uid, pid, ref, route["destination_key"]) if ref else ""
@@ -50,7 +51,7 @@ class Selections:
             _admin(c, user_id)
             rules = self.center.upgrades._routes(routes) if enabled else "{}"
             if enabled:
-                for route in json.loads(rules).values():
+                for route in order_routes.choices(json.loads(rules)):
                     pid = route["provider"]
                     if route["destination_key"] in self.center.upgrades.destinations(c, user_id, pid):
                         raise ValueError("手动下载需单独选择保存位置。")
@@ -106,9 +107,12 @@ class Selections:
         return dict(revision=_revision(c, row), routes=routes)
 
     def destinations(self, c, uid, provider):
-        options = self.options(c, uid)
-        return {r["key"]: r["label"] for r in (options or {}).get("routes", {}).values()
-                if r["provider"] == provider and r["available"]}
+        row = self._grant(c, uid)
+        if not row or not self.center.dispatch.upgrades_only:
+            return {}
+        return {r["destination_key"]:r["label"] for r in order_routes.choices(json.loads(row["routes_json"]))
+                if r["provider"] == provider and self.center.upgrades._matches(r)
+                and q.matches(c, uid, provider, self.center.plugins._download_providers.get(provider))}
 
     def prepare(self, c, uid, provider, link, revision):
         _operator()
@@ -144,11 +148,13 @@ class Selections:
                 or task["target_mark"] or task["upgrade_grant"] or task["migration_hold"]
                 or task["source_ref"] != f"pool:{proof['pool_item_id']}"):
             return "selection_permission"
-        if (any(task[k] != proof[k] for k in ("provider", "destination_key", "canonical_key"))
+        if (any(task[k] != proof[k] for k in ("destination_key", "canonical_key"))
                 or hashlib.sha256(task["uri"].encode()).hexdigest() != proof["link_digest"]):
             return "selection_changed"
         try:
-            route = json.loads(grant["routes_json"]).get(protocol(task["uri"]))
+            route = order_routes.pinned_route(c, task, grant["grant_id"],
+                                              json.loads(grant["routes_json"]).get(protocol(task["uri"])),
+                                              confirmed_provider=proof["provider"])
             if task["resource_id"] != q.resource_key(task["uri"]):
                 return "selection_changed"
             if (not route or task["provider"] != route["provider"] or task["provider_plugin"] != route["plugin_id"]
@@ -168,6 +174,6 @@ class Selections:
                 return "selection_changed"
             chosen_resource(c, uid, task["canonical_key"], json.loads(pool["meta_json"] or "{}"),
                             prior=proof["link_digest"])
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, PermissionError):
             return "selection_changed"
         return ""

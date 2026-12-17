@@ -4,10 +4,12 @@ import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
+import 'batch_destination.dart';
 import 'download_arrivals.dart';
 import 'download_connect.dart';
 import 'download_services.dart';
 import 'local_copies.dart';
+import 'one_order_folder.dart';
 import 'stored_links.dart';
 
 final _kCenterRawUriRe = RegExp(r'(https?|magnet|ed2k):', caseSensitive: false);
@@ -45,6 +47,7 @@ class _Task {
   const _Task(
     this.id,
     this.title,
+    this.provider,
     this.state,
     this.reason,
     this.matchState,
@@ -58,10 +61,11 @@ class _Task {
     this.intent,
     this.number,
     this.matchedSourceId,
+    this.canChooseFolder,
   );
-  final String id, title, state, reason, matchState, matchLibrary, checkHint, number;
+  final String id, title, provider, state, reason, matchState, matchLibrary, checkHint, number;
   final int? matchedSourceId;
-  final bool paused, frozen;
+  final bool paused, frozen, canChooseFolder;
   final double? progress;
   final int revision;
   final List<String> actions;
@@ -72,6 +76,7 @@ class _Task {
     return _Task(
       (m['task_id'] ?? '').toString(),
       t.isEmpty ? (m['canonical_key'] ?? '未命名任务').toString() : t,
+      '${m['provider'] ?? ''}'.trim(),
       (m['state'] ?? '').toString(),
       _safeCenterText('${m['reason'] ?? ''}'),
       '${m['match_state'] ?? ''}'.trim().toLowerCase(),
@@ -85,6 +90,7 @@ class _Task {
       intent,
       _safeCenterText('${m['canonical_key'] ?? ''}'),
       m['matched_item_id'] is int && m['matched_source_id'] is int ? m['matched_source_id'] as int : null,
+      m['can_choose_folder'] == true,
     );
   }
 }
@@ -106,10 +112,12 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       _hasSelection = false,
       _linkShelf = false,
       _intentPreview = false,
-      _completedView = false;
+      _completedView = false,
+      _editionDelayed = false;
   String _editionNotice = '';
   List<_Task> _items = const [];
   List<DownloadProviderInfo> _providers = const [];
+  List<BatchChoiceInfo> _batchChoices = const [];
   List<DownloadInstallableReceiver> _installable = const [];
   String? _enablingReceiverId;
   Map<String, int> _counts = const {};
@@ -126,8 +134,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final key = '${app.api.sessionKey}|${app.currentUser.id}|${app.username}|${app.role}|${app.canDownload}|$authed';
     if (key == _sessionKey) return;
     _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0; _savedCount = 0;
-    _dispatchEnabled = true; _restricted = false; _hasSelection = false; _linkShelf = false; _intentPreview = false; _completedView = false;
-    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {};
+    _dispatchEnabled = true; _restricted = false; _hasSelection = false; _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false;
+    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {};
     _routes = const {}; _selection = null; _busy.clear();
     _err = authed ? null : _Err.unauth; _loading = authed;
     if (authed) _load(fromLifecycle: true);
@@ -140,9 +148,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (!app.isLoggedIn || !app.api.hasAuth) {
       if (!fromLifecycle && mounted) {
         setState(() {
-          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
-          _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = ''; _loading = false; _err = _Err.unauth;
+          _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _editionNotice = ''; _loading = false; _err = _Err.unauth;
         });
       }
       return;
@@ -154,8 +162,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final rawItems = data['items'];
       if (rawItems is! List) {
         setState(() {
-          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _routes = const {}; _selection = null;
-          _savedCount = 0; _linkShelf = false; _intentPreview = false; _completedView = false; _loading = false; _err = _Err.unsupported;
+          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _routes = const {}; _selection = null;
+          _savedCount = 0; _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _loading = false; _err = _Err.unsupported;
         });
         return;
       }
@@ -177,6 +185,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final restricted = data['restricted'] == true;
       final selection = restricted ? DownloadSelectionPolicy.fromJson(data['selection']) : null;
       final providers = parseDownloadProviders(data['providers']);
+      final batchChoices = parseBatchChoices(data['batch_choices']);
       final installable = parseInstallableReceivers(data['installable']);
       final linkShelf = data['link_shelf'] == true;
       final intentPreview = data['intent_preview'] == true;
@@ -184,7 +193,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final rawSaved = data['saved_count'];
       final savedCount = rawSaved is num && rawSaved > 0 ? rawSaved.toInt() : 0;
       setState(() {
-        _items = parsed; _providers = providers; _installable = installable; _counts = counts; _routes = routes; _total = total;
+        _items = parsed; _providers = providers; _batchChoices = batchChoices; _installable = installable; _counts = counts; _routes = routes; _total = total;
         _dispatchEnabled = data['dispatch_enabled'] is bool ? data['dispatch_enabled'] as bool : true;
         _restricted = restricted;
         _selection = selection;
@@ -194,8 +203,10 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
         _completedView = completedView;
         _savedCount = savedCount;
         final upgrades = data['edition_dispatch'];
+        final delayed = upgrades is List && upgrades.whereType<Map>().any((e) => e['delayed'] == true);
+        _editionDelayed = delayed;
         _editionNotice = upgrades is List && upgrades.isNotEmpty
-            ? (upgrades.whereType<Map>().any((e) => e['delayed'] == true)
+            ? (delayed
                 ? '版本来源暂时无法核实，已暂停送出，恢复后会自动核对。'
                 : '只接收已授权的版本更新，普通任务不派发。')
             : '';
@@ -207,9 +218,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final err = _classify(e);
       setState(() {
         if (err == _Err.unauth || err == _Err.forbidden) {
-          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _batchChoices = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
-          _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = '';
+          _linkShelf = false; _intentPreview = false; _completedView = false; _editionDelayed = false; _editionNotice = '';
         }
         _loading = false; _err = err;
       });
@@ -262,6 +273,65 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       if (!mounted || session != _sessionKey) return;
       final k = _classify(e);
       _toast(k == _Err.unauth ? '登录状态已失效，请重新登录' : k == _Err.offline ? '网络暂不可用，正在刷新核实' : '操作未确认，正在刷新核实');
+      await _load(silent: true);
+    } finally {
+      if (mounted && session == _sessionKey) setState(() => _busy.remove(task.id));
+    }
+  }
+
+  String _providerNameOf(String providerId) {
+    final clean = providerId.trim();
+    if (clean.isEmpty) return '';
+    for (final p in _providers) {
+      if (p.id == clean) return p.displayName;
+    }
+    return clean;
+  }
+
+  Future<void> _chooseTaskFolder(_Task task) async {
+    final session = _sessionKey;
+    if (!task.canChooseFolder || task.provider.isEmpty || session == null || _busy.contains(task.id)) {
+      return;
+    }
+    final serviceName = _safeCenterText(task.intent?.service ?? '').isNotEmpty
+        ? _safeCenterText(task.intent!.service)
+        : _providerNameOf(task.provider);
+    final picked = await showOneOrderFolderPickerSheet(
+      context,
+      providerId: task.provider,
+      providerName: serviceName,
+      title: '只为这笔选文件夹',
+      subtitle: task.title,
+      confirmButtonLabel: '下一步确认',
+      requireSecondConfirm: true,
+      secondConfirmTitle: '确认更改这一笔的文件夹',
+      secondConfirmNote: '仅修改这一笔任务的保存文件夹，不会改动默认目录或直接提交；已暂停状态与服务授权、额度限制均保持不变。',
+    );
+    if (picked == null || !mounted || session != _sessionKey || _busy.contains(task.id)) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || !app.api.hasAuth) {
+      _toast('请先登录服务器');
+      return;
+    }
+    setState(() => _busy.add(task.id));
+    try {
+      await app.api.chooseDownloadTaskFolder(
+        taskId: task.id,
+        revision: task.revision,
+        folderId: picked.id,
+      );
+      if (!mounted || session != _sessionKey) return;
+      _toast('已更新这一笔任务的保存文件夹');
+      await _load(silent: true);
+    } catch (e) {
+      if (!mounted || session != _sessionKey) return;
+      final conflict = e is ApiException && e.statusCode == 409;
+      final k = _classify(e);
+      _toast(conflict
+          ? '任务状态已变化，正在刷新核实'
+          : (k == _Err.unauth
+              ? '登录状态已失效，请重新登录'
+              : (k == _Err.offline ? '网络暂不可用，正在刷新核实' : '未确认修改结果，正在刷新核实')));
       await _load(silent: true);
     } finally {
       if (mounted && session == _sessionKey) setState(() => _busy.remove(task.id));
@@ -459,21 +529,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
 
   String _bannerText() {
     if (!_canDownload) return '当前账号仅可查看队列状态';
-    if (_restricted) {
-      if (_hasSelection) {
-        return _editionNotice.isNotEmpty
-            ? '普通派发已关闭，仅支持版本更新或订阅池逐条确认。'
-            : (_providers.isNotEmpty
-                ? '普通派发已关闭，可在订阅池逐条确认并在下方管理服务。'
-                : '普通派发已关闭，仅支持在订阅池按规则逐条确认。');
-      }
-      return _editionNotice.isNotEmpty
-          ? _editionNotice
-          : (_providers.isNotEmpty
-              ? '普通派发已关闭，可在下方管理下载服务与目录。'
-              : '普通派发已关闭，当前仅可查看与管理队列。');
-    }
-    return _editionNotice.isNotEmpty ? _editionNotice : '自动派发已关闭，新任务仅排队。';
+    if (_editionDelayed) return _editionNotice;
+    if (_restricted) return '普通派发已关闭，当前仅可查看与管理队列。';
+    return '自动派发已关闭，新任务仅排队。';
   }
 
   @override
@@ -484,7 +542,12 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final compactLocalAction = screenW < 340 || textScale >= 1.25 || (screenW / textScale.clamp(1.0, 2.5)) < 320;
     final hideTabs = _err == _Err.unauth || _err == _Err.forbidden || _err == _Err.unsupported;
-    final showBanner = _err == null && ((!_canDownload && _items.isNotEmpty) || (_canDownload && (_restricted || !_dispatchEnabled || _editionNotice.isNotEmpty)));
+    final showBanner = _err == null &&
+        ((!_canDownload && _items.isNotEmpty) ||
+            (_canDownload &&
+                (_editionDelayed ||
+                    (!_restricted && !_dispatchEnabled) ||
+                    (_restricted && _providers.isEmpty && _batchChoices.isEmpty && !_hasSelection))));
     final localTheme = Theme.of(context).copyWith(
       scaffoldBackgroundColor: AveraTokens.bgRoot,
       dividerColor: AveraTokens.stroke,
@@ -559,6 +622,13 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
           ),
           if (_err == null && _canDownload && _providers.isNotEmpty) _servicesEntry(pal),
           if (_err == null && _canDownload && _providers.isEmpty && _items.isNotEmpty) _noServiceEntry(pal, app),
+          if (_err == null && _canDownload && _batchChoices.isNotEmpty && _sessionKey != null)
+            BatchDestinationSection(
+              choices: _batchChoices,
+              sessionKey: _sessionKey!,
+              disabled: _loading,
+              onChanged: () => _load(silent: true),
+            ),
           if (_loading && _items.isNotEmpty)
             LinearProgressIndicator(minHeight: 2, backgroundColor: pal.cardHi, valueColor: AlwaysStoppedAnimation<Color>(pal.accent)),
           Expanded(child: RefreshIndicator(color: pal.accent, onRefresh: () => _load(silent: true), child: _body(pal, app))),
@@ -660,13 +730,29 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   }
 
   Widget _servicesEntry(AveraPalette pal) {
-    final attention = _providers.where((p) => p.needsAttention).length;
-    final needLogin = _providers.any((p) => p.isWaitingLogin);
-    final needDest = _providers.any((p) => p.isWaitingDestination);
-    final badge = attention > 0 ? '待处理 $attention' : '${_providers.length} 项就绪';
-    final subtitle = needLogin
-        ? '查看服务状态、完成授权或选目录'
-        : (needDest ? '选择保存目录后，等候任务可继续' : '查看服务状态、授权与保存目录');
+    final readyCount = _providers.where((p) => !p.needsAttention).length;
+    final usedIds = <String>{
+      ..._routes.values.where((v) => v.isNotEmpty),
+      if (_selection != null)
+        for (final r in _selection!.routes.values)
+          if (r.provider.isNotEmpty) r.provider,
+      for (final t in _items)
+        if (t.provider.isNotEmpty && t.state.startsWith('waiting_')) t.provider,
+      for (final b in _batchChoices)
+        if (b.selected.isNotEmpty) b.selected,
+    };
+    final activeAttention = _providers
+        .where((p) => p.needsAttention && (readyCount == 0 || usedIds.contains(p.id)))
+        .toList(growable: false);
+    final attention = activeAttention.length;
+    final needLogin = activeAttention.any((p) => p.isWaitingLogin);
+    final needDest = activeAttention.any((p) => p.isWaitingDestination);
+    final badge = attention > 0
+        ? '待处理 $attention'
+        : (readyCount == _providers.length ? '$readyCount 项就绪' : '已就绪 $readyCount / ${_providers.length}');
+    final subtitle = attention > 0
+        ? (needLogin ? '已用服务待授权或登录' : (needDest ? '选择保存目录后，等候任务可继续' : '查看服务状态与保存目录'))
+        : '管理已连接服务与保存目录';
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: InkWell(
@@ -848,26 +934,30 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     final intentPurpose = intent == null ? '' : _safeCenterText(intent.purpose);
     final intentDecision = intent == null ? '' : _safeCenterText(intent.decision);
     final intentService = intent == null ? '' : _safeCenterText(intent.service);
+    final resolvedService = intentService.isNotEmpty ? intentService : _providerNameOf(task.provider);
     final intentFolder = intent == null ? '' : _safeCenterText(intent.folder);
     final intentDestLabel = intent == null ? '' : _safeCenterText(intent.destinationLabel);
+    final intentExplanation = intent == null ? '' : _safeCenterText(intent.explanation);
+    final intentFallback = intent == null ? '' : _safeCenterText(intent.fallback);
     final intentSource = intent == null ? '' : _safeCenterText(intent.source);
     final intentRule = intent == null ? '' : _safeCenterText(intent.rule);
     final intentMarks = intent == null
         ? const <String>[]
         : intent.marks.map(_safeCenterText).where((s) => s.isNotEmpty).toList(growable: false);
-    final folderText = intentFolder.isNotEmpty
-        ? (intentDestLabel.isNotEmpty && intentDestLabel != intentFolder
-            ? '$intentDestLabel · $intentFolder'
-            : intentFolder)
-        : intentDestLabel;
+    final hasDestinationSummary = resolvedService.isNotEmpty || intent != null;
+    final missingFolder = intentFolder.isEmpty && intentDestLabel.isEmpty;
+    final destinationLine = formatServiceFolderLine(
+      service: resolvedService,
+      folder: intentFolder,
+      destinationLabel: intentDestLabel,
+    );
     final effectiveLibrary = task.matchLibrary;
-    final intentMeta = <String>[
-      if (intentService.isNotEmpty) intentService,
-      if (folderText.isNotEmpty) folderText,
+    final secondaryMeta = <String>[
+      if (intentSource.isNotEmpty) '来源：$intentSource',
+      if (intentDecision.isNotEmpty) '决定：$intentDecision',
+      if (intentPurpose.isNotEmpty && intentPurpose != intentDecision) '用途：$intentPurpose',
       if (effectiveLibrary.isNotEmpty) '片库：$effectiveLibrary',
-      if (intentSource.isNotEmpty) intentSource,
-      if (intentDecision.isNotEmpty && intentDecision != intentPurpose) intentDecision,
-      if (intentRule.isNotEmpty) intentRule,
+      if (intentRule.isNotEmpty) '规则：$intentRule',
     ].join(' · ');
     final showReason = task.reason.isNotEmpty &&
         !task.frozen &&
@@ -876,6 +966,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             task.state == 'needs_review' ||
             task.state == 'failed' ||
             task.matchState.isNotEmpty);
+    final canPickFolder = task.canChooseFolder && task.provider.isNotEmpty;
     return Container(
       width: double.infinity, padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -894,19 +985,32 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             _pill('等片库识别文件', pal.soft, pal.ink, border: pal.ink.withValues(alpha: 0.3)),
           if (task.paused) _pill('已暂停', pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
           if (task.frozen) _pill('已冻结', AveraTokens.gold.withValues(alpha: 0.14), AveraTokens.gold, border: AveraTokens.gold.withValues(alpha: 0.34)),
-          if (intentPurpose.isNotEmpty)
-            _pill(intentPurpose, pal.cardHi, pal.ink, border: AveraTokens.stroke),
-          for (final mark in intentMarks)
-            _pill(mark, pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
         ]),
-        if (intentMeta.isNotEmpty)
+        if (hasDestinationSummary)
           Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              intentMeta,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: AveraTokens.textDim, fontSize: 12),
+            padding: const EdgeInsets.only(top: 7),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.folder_outlined,
+                  size: 15,
+                  color: missingFolder ? AveraTokens.gold : pal.ink,
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    destinationLine,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: missingFolder ? AveraTokens.gold : AveraTokens.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         if (showReason)
@@ -919,6 +1023,26 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
               style: const TextStyle(color: AveraTokens.textDim, fontSize: 12),
             ),
           ),
+        if (intentExplanation.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              intentExplanation,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.textDim, fontSize: 12, height: 1.35),
+            ),
+          ),
+        if (intentFallback.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              intentFallback,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.gold, fontSize: 12, height: 1.35),
+            ),
+          ),
         if (task.checkHint.isNotEmpty && task.checkHint != task.reason)
           Padding(
             padding: const EdgeInsets.only(top: 4),
@@ -929,6 +1053,27 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
               style: const TextStyle(color: AveraTokens.textFaint, fontSize: 11.5),
             ),
           ),
+        if (secondaryMeta.isNotEmpty || intentMarks.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          if (secondaryMeta.isNotEmpty)
+            Text(
+              secondaryMeta,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AveraTokens.textFaint, fontSize: 11.5),
+            ),
+          if (intentMarks.isNotEmpty) ...[
+            if (secondaryMeta.isNotEmpty) const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final mark in intentMarks)
+                  _pill(mark, pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
+              ],
+            ),
+          ],
+        ],
         if (progress != null) ...[
           const SizedBox(height: 10),
           Row(children: [
@@ -949,23 +1094,36 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
         ],
         if (task.state == 'completed' && task.matchedSourceId != null)
           ArrivalFileButton(task.number, task.matchedSourceId, '查看文件 / 存到本地'),
-        if (task.actions.isNotEmpty) ...[
+        if (task.actions.isNotEmpty || canPickFolder) ...[
           const SizedBox(height: 10),
-          Wrap(spacing: 8, runSpacing: 6, children: task.actions.map((a) {
-            final cancel = a == 'cancel';
-            return OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                backgroundColor: cancel ? AveraTokens.danger.withValues(alpha: 0.08) : pal.cardHi,
-                foregroundColor: cancel ? AveraTokens.danger : AveraTokens.textPrimary,
-                side: BorderSide(
-                  color: cancel ? AveraTokens.danger.withValues(alpha: 0.4) : AveraTokens.strokeHi,
-                  width: 0.75,
+          Wrap(spacing: 8, runSpacing: 6, children: [
+            if (canPickFolder)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: pal.soft,
+                  foregroundColor: pal.ink,
+                  side: BorderSide(color: pal.ink.withValues(alpha: 0.4), width: 0.75),
                 ),
+                onPressed: busy ? null : () => _chooseTaskFolder(task),
+                icon: const Icon(Icons.folder_open_outlined, size: 15),
+                label: const Text('只为这笔选文件夹'),
               ),
-              onPressed: busy ? null : () => _act(task, a), child: Text(_actions[a]!),
-            );
-          }).toList(growable: false)),
+            for (final a in task.actions)
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.08) : pal.cardHi,
+                  foregroundColor: a == 'cancel' ? AveraTokens.danger : AveraTokens.textPrimary,
+                  side: BorderSide(
+                    color: a == 'cancel' ? AveraTokens.danger.withValues(alpha: 0.4) : AveraTokens.strokeHi,
+                    width: 0.75,
+                  ),
+                ),
+                onPressed: busy ? null : () => _act(task, a),
+                child: Text(_actions[a]!),
+              ),
+          ]),
         ],
       ]),
     );

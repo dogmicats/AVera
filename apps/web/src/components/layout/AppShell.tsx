@@ -156,6 +156,8 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   };
   useEffect(() => {
     setWritingMenuOpen(false);
+    setAccountMenuOpen(false);
+    setPaletteMenuOpen(false);
   }, [writingSessionKey, bossMode, isImmersiveRoute, location.key]);
   const isDesktop = isTauriRuntime();
   const brandLogoSrc = isDesktop ? './app-icon.png' : './logo.png';
@@ -484,13 +486,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div className="p-2.5 border-t border-[var(--stroke)]/70 space-y-1 shrink-0">
             {connected && authUser ? (
               <NavLink
-                to={authUser.role === 'admin' ? '/admin' : '/mine?tab=settings'}
-                title={authUser.role === 'admin' ? '管理与设置' : '偏好设置'}
+                to={authUser.role === 'admin' ? '/admin' : '/preferences'}
+                title={authUser.role === 'admin' ? '管理与设置' : '个人偏好'}
                 className={({ isActive }) => {
                   const active =
                     authUser.role === 'admin'
                       ? isActive || location.pathname === '/admin'
-                      : location.pathname === '/mine' && location.search.includes('settings');
+                      : isActive || location.pathname === '/preferences';
                   return [
                     'flex items-center gap-3 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all',
                     railCollapsed ? 'justify-center px-0' : '',
@@ -502,7 +504,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               >
                 <Settings className="w-[17px] h-[17px] shrink-0" />
                 {!railCollapsed ? (
-                  <span className="truncate">{authUser.role === 'admin' ? '管理与设置' : '偏好设置'}</span>
+                  <span className="truncate">{authUser.role === 'admin' ? '管理与设置' : '个人偏好'}</span>
                 ) : null}
               </NavLink>
             ) : null}
@@ -697,16 +699,22 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                         <Settings className="w-3.5 h-3.5 text-[var(--ink)]" /> 管理与设置
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAccountMenuOpen(false);
-                        navigate('/mine?tab=appearance');
-                      }}
-                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 卡片标题与偏好
-                    </button>
+                    {connected && authUser ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          navigate(
+                            authUser.role === 'admin'
+                              ? '/admin?tab=preferences&sub=layout'
+                              : '/preferences?sub=layout',
+                          );
+                        }}
+                        className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[var(--text-primary)] hover:bg-white/[0.08] cursor-pointer text-left"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 个人偏好
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => {

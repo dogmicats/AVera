@@ -1,12 +1,12 @@
 """Account-local destination preferences, independent of permission to send."""
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 
 from server.db.connection import utc_now_iso
 from server.downloads import queue as q
+from server.downloads.queue import digest
 from server.downloads.providers import BOUND, Unavailable, account
 from server.downloads.upgrades import _operator
 from server.providers.base import MARK_ORDER
@@ -17,10 +17,6 @@ DECISIONS = {"selected": "本人确认", "authorized": "已授权自动接收"}
 PURPOSES = {"first": "首次入库", "edition": "补版本", "upgrade": "洗版"}
 MARKS = (*MARK_ORDER, "1080P", "720P", "HDR", "60FPS")
 OPTIONS = {"source": SOURCES, "decision": DECISIONS, "purpose": PURPOSES}
-
-
-def digest(*parts):
-    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
 def source_code(label):

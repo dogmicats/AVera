@@ -1,7 +1,7 @@
 import { MyMemories, useMemoryAccess, useReplayMoment } from '@/components/PersonalMemory';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useState } from 'react';
-import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
   BarChart3,
@@ -17,7 +17,7 @@ import {
   Play,
   Plus,
   Search,
-  Settings,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Trophy,
@@ -61,7 +61,7 @@ import {
   revokeCastToken,
 } from '@/api/averaV1';
 import type { MediaItem, StatsOverview } from '@/types/amane';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
 import { AppearancePrefsPanel } from '@/components/settings/AppearancePrefsPanel';
@@ -77,7 +77,6 @@ const pillars = [
   ['footprint', '足迹', History],
   ['stats', '统计', BarChart3],
   ['tier', '天梯榜', Trophy],
-  ['settings', '设置', Settings],
 ] as const;
 
 const favoriteTabs = [
@@ -96,10 +95,16 @@ const settingsTabs = [['layout', '外观'], ['account', '账号'], ['cast', '投
 type Pillar = typeof pillars[number][0];
 type FavoriteTab = typeof favoriteTabs[number][0];
 type AssetTab = typeof assetTabs[number][0];
+export type PreferenceSub = typeof settingsTabs[number][0];
 type Options<K extends string> = readonly (readonly [K, string])[];
 
 function selected<K extends string>(options: Options<K>, value: string | null): K {
   return (options.find(([key]) => key === value) ?? options[0])[0];
+}
+
+export function normalizePreferenceSub(value: string | null | undefined): PreferenceSub {
+  if (value === 'appearance') return 'layout';
+  return selected(settingsTabs, value ?? null);
 }
 
 // 旧链接把二级入口放在 tab 中。直接从地址解析，前进、后退和刷新共用同一份状态。
@@ -119,7 +124,6 @@ function readMineRoute(params: URLSearchParams) {
   }
   if (tab === 'taste') return { tab: 'stats', sub: 'taste' } as const;
   if (tab === 'stats') return { tab, sub: selected(statsTabs, sub) } as const;
-  if (tab === 'appearance' || tab === 'settings') return { tab: 'settings', sub: selected(settingsTabs, sub) } as const;
   if (tab === 'collections') return { tab } as const;
   return { tab: 'favorites', sub: selected(favoriteTabs, sub) } as const;
 }
@@ -273,10 +277,88 @@ function MyRatings({ onOpenMemories }: { onOpenMemories: () => void }) {
   );
 }
 
-export const MinePage: React.FC = () => {
+export const PersonalPreferences: React.FC<{
+  active: PreferenceSub;
+  onChange: (sub: PreferenceSub) => void;
+}> = ({ active, onChange }) => {
+  const { authUser, connected, bossMode, transportCfg } = useApp();
+  if (!connected || !authUser || bossMode) return null;
+  const sessionKey = `${getAccountSessionKey(authUser, transportCfg)}|${transportCfg.serverBase}`;
+
+  return (
+    <div className="space-y-5">
+      <SubPills label="个人偏好" options={settingsTabs} active={active} onChange={onChange} />
+      {active === 'layout' && <AppearancePrefsPanel key={`layout:${sessionKey}`} />}
+      {active === 'account' && <AccountSelfServicePanel key={`account:${sessionKey}`} />}
+      {active === 'cast' && <CastLinks key={`cast:${sessionKey}`} sessionKey={sessionKey} />}
+      {active === 'about' && <AboutVersion key={`about:${sessionKey}`} sessionKey={sessionKey} />}
+    </div>
+  );
+};
+
+export const PreferencesPage: React.FC = () => {
   const [params, setParams] = useSearchParams();
-  const { authUser } = useApp();
+  const navigate = useNavigate();
+  const { authUser, connected, bossMode, capabilities } = useApp();
+
+  if (!connected || !authUser || bossMode) return null;
+
+  const sub = normalizePreferenceSub(params.get('sub'));
+  const isAdmin = authUser.role === 'admin' && (!capabilities || capabilities.role === 'admin');
+
+  const handleSubChange = (next: PreferenceSub) => {
+    const updated = new URLSearchParams(params);
+    updated.set('sub', next);
+    if (updated.toString() !== params.toString()) setParams(updated);
+  };
+
+  return (
+    <div className="min-w-0 max-w-6xl mx-auto space-y-5">
+      <AmbientBackdrop />
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-bold text-white tracking-tight">个人偏好</h1>
+          <p className="text-xs text-[var(--text-faint)] mt-0.5">
+            外观布局、账号安全、投屏口令与版本信息
+          </p>
+        </div>
+        {isAdmin ? (
+          <GlassCapsule size="sm" onClick={() => navigate('/admin')}>
+            管理与设置
+          </GlassCapsule>
+        ) : null}
+      </header>
+      <PersonalPreferences active={sub} onChange={handleSubChange} />
+    </div>
+  );
+};
+
+export const MinePage: React.FC = () => {
+  const [params] = useSearchParams();
+  const { authUser, connected, capabilities } = useApp();
+  const rawTab = params.get('tab');
+
+  if (rawTab === 'settings' || rawTab === 'appearance') {
+    if (!connected || !authUser) return null;
+    const isAdmin = authUser.role === 'admin' && (!capabilities || capabilities.role === 'admin');
+    const sub = rawTab === 'appearance' && !params.get('sub')
+      ? 'layout'
+      : normalizePreferenceSub(params.get('sub'));
+    const target = isAdmin ? `/admin?tab=preferences&sub=${sub}` : `/preferences?sub=${sub}`;
+    return <Navigate to={target} replace />;
+  }
+
+  return <MineContent />;
+};
+
+const MineContent: React.FC = () => {
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { authUser, connected, capabilities } = useApp();
   const name = authUser?.display_name || authUser?.username || '我的空间';
+  const isAdmin = Boolean(
+    connected && authUser?.role === 'admin' && (!capabilities || capabilities.role === 'admin'),
+  );
   const route = readMineRoute(params);
   const pillarBar = React.useRef<HTMLDivElement>(null);
   React.useLayoutEffect(() => {
@@ -316,7 +398,7 @@ export const MinePage: React.FC = () => {
   return (
     <div className="min-w-0 space-y-5">
       <AmbientBackdrop />
-      <header className="glass-card p-4 sm:p-5 relative flex flex-col sm:flex-row sm:items-center gap-4">
+      <header className="glass-card p-4 sm:p-5 relative flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center gap-3.5 min-w-0">
           <span
             aria-hidden="true"
@@ -341,6 +423,16 @@ export const MinePage: React.FC = () => {
             </div>
           </div>
         </div>
+        {connected && authUser ? (
+          <div className="flex items-center shrink-0 self-start sm:self-center">
+            <GlassCapsule
+              size="sm"
+              onClick={() => navigate(isAdmin ? '/admin?tab=preferences' : '/preferences')}
+            >
+              <SlidersHorizontal className="size-3.5 text-[var(--ink)]" /> 个人偏好
+            </GlassCapsule>
+          </div>
+        ) : null}
       </header>
 
       <nav aria-label="我的空间" className="glass-bar edge-light-subtle edge-light rounded-2xl w-fit max-w-full">
@@ -398,15 +490,6 @@ export const MinePage: React.FC = () => {
         </>
       )}
       {route.tab === 'tier' && <TierListView />}
-      {route.tab === 'settings' && (
-        <>
-          <SubPills label="设置" options={settingsTabs} active={route.sub} onChange={(sub) => go('settings', sub)} />
-          {route.sub === 'layout' && <AppearancePrefsPanel />}
-          {route.sub === 'account' && <AccountSelfServicePanel />}
-          {route.sub === 'cast' && <CastLinks />}
-          {route.sub === 'about' && <AboutVersion />}
-        </>
-      )}
     </div>
   );
 };
@@ -1595,12 +1678,12 @@ function Taste() {
   );
 }
 
-function CastLinks() {
-  const { pushToast } = useApp();
+function CastLinks({ sessionKey }: { sessionKey: string }) {
+  const { pushToast, authUser, connected, bossMode } = useApp();
   const cast = useQuery({
-    queryKey: ['v1-cast-tokens'],
+    queryKey: ['v1-cast-tokens', sessionKey],
     queryFn: fetchCastTokens,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && Boolean(connected && authUser && !bossMode),
   });
 
   return (
@@ -1636,13 +1719,14 @@ function CastLinks() {
   );
 }
 
-function AboutVersion() {
+function AboutVersion({ sessionKey }: { sessionKey: string }) {
+  const { authUser, connected, bossMode } = useApp();
   const serverEnv = useServerEnvironment();
   const pathCopy = getServerPathCopy(serverEnv);
   const update = useQuery({
-    queryKey: ['v1-update-manifest'],
+    queryKey: ['v1-update-manifest', sessionKey],
     queryFn: fetchUpdateManifest,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && Boolean(connected && authUser && !bossMode),
   });
   const server = update.data?.server as Record<string, unknown> | undefined;
   const client = update.data?.client as Record<string, unknown> | undefined;

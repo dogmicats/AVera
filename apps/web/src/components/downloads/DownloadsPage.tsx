@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Clock,
   Download,
+  FolderOpen,
   HardDrive,
   Info,
   Link2,
@@ -26,8 +27,10 @@ import {
   X,
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
-import { changeDownload, enableDownloadReceiver, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
+import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
 import type {
+  BatchChoice,
+  Destination,
   DownloadAction,
   DownloadList,
   DownloadProvider,
@@ -37,9 +40,11 @@ import type {
   InstallableReceiver,
 } from '@/api/downloads';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { BatchDestination } from './BatchDestination';
 import { RoutePreferences } from './RoutePreferences';
 import { ProviderAccess } from './ProviderAccess';
 import { CompletedTransfers } from './CompletedTransfers';
+import { TaskFolderPicker } from './TaskFolderPicker';
 import { TransferIntent } from './TransferIntent';
 import { StoredLinks } from './StoredLinks';
 
@@ -125,7 +130,7 @@ function getStateMeta(state: DownloadState): {
     case 'waiting_login':
       return { label: '待登录', actionHint: '展开服务设置，按提示完成授权', tone: 'gold' };
     case 'waiting_destination':
-      return { label: '待选目录', actionHint: '请展开服务设置点选保存文件夹', tone: 'gold' };
+      return { label: '待选目录', actionHint: '可为这一笔选文件夹，也可以在服务设置里指定默认位置', tone: 'gold' };
     case 'waiting_quota':
       return { label: '等待配额', tone: 'gold' };
     case 'waiting_space':
@@ -249,31 +254,88 @@ function formatUpdatedAt(raw: string): string {
   return `${parsed.getMonth() + 1}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
 }
 
-function summarizeProviders(providers: DownloadProvider[]): {
+function summarizeProviders(data: DownloadList): {
   label: string;
   tone: 'gold' | 'danger' | 'neutral';
+  needsSetup: boolean;
 } {
+  const providers = data.providers;
+  const inUseIds = new Set<string>();
+  const activeTaskStates = new Set<DownloadState>([
+    'queued',
+    'waiting_login',
+    'waiting_destination',
+    'waiting_quota',
+    'waiting_space',
+    'sending',
+    'submitted',
+    'running',
+  ]);
+  for (const t of data.items) {
+    if (activeTaskStates.has(t.state) && t.provider.trim()) {
+      inUseIds.add(t.provider.trim());
+    }
+  }
+  for (const pid of Object.values(data.routes ?? {})) {
+    if (pid?.trim()) inUseIds.add(pid.trim());
+  }
+  for (const rule of Object.values(data.selection?.routes ?? {})) {
+    if (rule?.provider?.trim()) inUseIds.add(rule.provider.trim());
+  }
+  for (const r of data.edition_routes ?? []) {
+    if (r.provider?.trim()) inUseIds.add(r.provider.trim());
+  }
+  for (const c of data.batch_choices ?? []) {
+    if (c.selected?.trim()) inUseIds.add(c.selected.trim());
+  }
+
+  let readyCount = 0;
+  for (const p of providers) {
+    const st = p.state.trim().toLowerCase();
+    const defaultDests = p.destinations.filter((d) => !d.custom);
+    const hasMissingDest =
+      defaultDests.length === 0 || defaultDests.some((d) => !d.name.trim());
+    if (st === 'ready' && !hasMissingDest) {
+      readyCount += 1;
+    }
+  }
+
+  // Only flag setup/unavailable globally for providers that are actually in use,
+  // or when no provider at all is ready yet.
+  const scope = readyCount === 0 ? providers : providers.filter((p) => inUseIds.has(p.id));
+
   let hasUnavailable = false;
   let hasWaitingLogin = false;
   let hasMissingDest = false;
   let hasResourceWait = false;
 
-  for (const p of providers) {
+  for (const p of scope) {
     const st = p.state.trim().toLowerCase();
+    const defaultDests = p.destinations.filter((d) => !d.custom);
     if (st === 'unavailable') hasUnavailable = true;
     else if (st === 'waiting_login') hasWaitingLogin = true;
     else if (st === 'waiting_quota' || st === 'waiting_space') hasResourceWait = true;
 
-    if (st !== 'unavailable' && p.destinations.some((d) => !d.name.trim())) {
+    if (
+      st !== 'unavailable' &&
+      (defaultDests.length === 0 || defaultDests.some((d) => !d.name.trim()))
+    ) {
       hasMissingDest = true;
     }
   }
 
-  if (hasWaitingLogin) return { label: '需要连接服务账号', tone: 'gold' };
-  if (hasMissingDest) return { label: '需处理：请选定目录', tone: 'gold' };
-  if (hasUnavailable) return { label: '原工具暂不可用（勿改投）', tone: 'danger' };
-  if (hasResourceWait) return { label: '配额或空间待恢复', tone: 'gold' };
-  return { label: `${providers.length} 项服务已就绪`, tone: 'neutral' };
+  if (hasWaitingLogin) return { label: '需要连接服务账号', tone: 'gold', needsSetup: true };
+  if (hasMissingDest) return { label: '需选定保存目录', tone: 'gold', needsSetup: true };
+  if (hasUnavailable) return { label: '原工具暂不可用', tone: 'danger', needsSetup: false };
+  if (hasResourceWait) return { label: '配额或空间待恢复', tone: 'gold', needsSetup: false };
+  return {
+    label:
+      readyCount === providers.length
+        ? `${readyCount} 项服务已就绪`
+        : `已就绪 ${readyCount} 项`,
+    tone: 'neutral',
+    needsSetup: false,
+  };
 }
 
 type Section = 'cloud' | 'links' | 'local' | 'finished';
@@ -399,6 +461,8 @@ function CloudDownloads({
     action: DownloadAction;
   } | null>(null);
   const [cancelTarget, setCancelTarget] = useState<DownloadTask | null>(null);
+  const [folderTask, setFolderTask] = useState<DownloadTask | null>(null);
+  const [batchEditing, setBatchEditing] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
 
@@ -426,11 +490,13 @@ function CloudDownloads({
   useEffect(() => {
     if (isBossMode || !authUser) {
       setCancelTarget(null);
+      setFolderTask(null);
       setSettingsOpen(false);
     }
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
       setCancelTarget(null);
+      setFolderTask(null);
       setSettingsOpen(false);
     }
   }, [isBossMode, authUser, sessionKey]);
@@ -439,10 +505,19 @@ function CloudDownloads({
     const onVisibility = () => {
       if (document.hidden) {
         setCancelTarget(null);
+        setFolderTask(null);
       }
     };
+    const onPageHide = () => {
+      setCancelTarget(null);
+      setFolderTask(null);
+    };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+    };
   }, []);
 
   useEffect(() => {
@@ -521,7 +596,7 @@ function CloudDownloads({
   // Refresh the host's queue, never a provider or a login ticket. Leave
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
-    if (!authUser || !data || loading || isBossMode || cancelTarget || busyAction ||
+    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || batchEditing || busyAction ||
         settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
@@ -547,7 +622,7 @@ function CloudDownloads({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
-      settingsOpen, fetchList]);
+      folderTask, batchEditing, settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -727,6 +802,51 @@ function CloudDownloads({
     [executeTaskAction],
   );
 
+  const handleChooseTaskFolder = useCallback(
+    async (folder: Destination): Promise<boolean> => {
+      if (!authUser || !folderTask || actionLockRef.current || isBossMode) return false;
+      const target = folderTask;
+      const isSameSession = captureSession();
+
+      listSeqRef.current += 1;
+      actionLockRef.current = true;
+      let succeeded = false;
+      try {
+        const updated = await chooseTaskFolder(target, folder);
+        if (!mountedRef.current || !isSameSession()) return false;
+        transfersChanged();
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            items: prev.items.map((item) =>
+              item.task_id === updated.task_id ? updated : item,
+            ),
+          };
+        });
+        setFolderTask(null);
+        pushToast('已为该任务选定文件夹', 'accent');
+        succeeded = true;
+      } catch {
+        if (mountedRef.current && isSameSession()) {
+          pushToast('设置文件夹未完成，请刷新列表后重试', 'danger');
+        }
+        return false;
+      } finally {
+        actionLockRef.current = false;
+      }
+
+      if (succeeded && mountedRef.current && isSameSession()) {
+        await fetchList(tabRef.current, offsetRef.current, {
+          allowRewind: true,
+          showToastOnError: false,
+        });
+      }
+      return succeeded;
+    },
+    [authUser, folderTask, isBossMode, captureSession, pushToast, fetchList],
+  );
+
   const providerMap = useMemo(() => {
     const map = new Map<string, DownloadProvider>();
     if (data?.providers) {
@@ -737,8 +857,20 @@ function CloudDownloads({
     return map;
   }, [data]);
 
+  const handleBatchChoiceUpdated = useCallback((updated: BatchChoice) => {
+    setData((prev) => {
+      if (!prev || !Array.isArray(prev.batch_choices)) return prev;
+      return {
+        ...prev,
+        batch_choices: prev.batch_choices.map((item) =>
+          item.id === updated.id ? updated : item,
+        ),
+      };
+    });
+  }, []);
+
   const providerSummary = useMemo(
-    () => (data && data.providers.length > 0 ? summarizeProviders(data.providers) : null),
+    () => (data && data.providers.length > 0 ? summarizeProviders(data) : null),
     [data],
   );
 
@@ -786,7 +918,9 @@ function CloudDownloads({
     data &&
       data.can_download &&
       !isLinksView &&
-      !isBossMode && linkShelfEnabled && data.counts.all === 0 && (data.saved_count ?? 0) === 0,
+      !isBossMode && linkShelfEnabled && data.counts.all === 0 && (data.saved_count ?? 0) === 0 &&
+      !data.batch_choices?.length && !data.providers.some(p =>
+        ['ready', 'waiting_quota', 'waiting_space'].includes(p.state) && p.destinations.some(d => d.name)),
   );
 
   return (
@@ -919,44 +1053,31 @@ function CloudDownloads({
 
             {/* Concise status notices */}
             {!isLinksView && !showOnboarding && (!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {!data.dispatch_enabled && (
                   <div
                     role="note"
-                    className="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs"
-                    style={{
-                      borderColor: 'color-mix(in srgb, var(--gold) 38%, transparent)',
-                      backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                    }}
+                    className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
                   >
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
-                    <span className="text-[var(--text-primary)]">
-                      {data.selection || data.edition_dispatch?.length ? (
-                        <>
-                          <strong className="font-medium text-[var(--ink)]">
-                            {data.selection ? '仅接收本人逐条确认的任务' : '只接收已授权的版本更新'}
-                            {data.edition_dispatch?.length ? (data.selection ? '和授权的 ' : ' · ') + data.edition_dispatch.map(e => e.target_mark).join('、') + (data.selection ? ' 版本更新' : '') : ''}
-                          </strong>
-                          <span className="block mt-1">
-                            {data.selection && '手动选择后有一分钟可撤回。'}
-                            {!!data.edition_dispatch?.length && (data.edition_dispatch.some(e => e.delayed)
-                              ? '版本来源暂时无法核实，已暂停送出。恢复后会自动核对。'
-                              : '版本更新每 5 分钟核验一次，首次同步可能需要两轮。原片保留。')}
-                            其他任务不会自动发送。
-                            {data.providers.some(p => p.state === 'unavailable')
-                              ? ' 原服务暂不可用，请检查对应插件。'
-                              : data.providers.some(p => p.state === 'waiting_login' ||
-                                !p.destinations.length || p.destinations.some(d => !d.name)) && (
-                                <button type="button" className="ml-1 underline underline-offset-2"
-                                  onClick={handleOpenSettingsPanel}>连接账号并选定目录</button>
-                              )}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <strong className="font-medium text-[var(--ink)]">自动发送已关闭。</strong>
-                          新选择会留在这里，可调整顺序、暂停或取消。
-                        </>
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
+                    <span className="min-w-0 leading-relaxed">
+                      {data.edition_dispatch?.some((e) => e.delayed)
+                        ? '版本来源暂无法核实，已暂停送出，恢复后自动核对；其余任务不自动发送。'
+                        : data.selection && data.edition_dispatch?.length
+                          ? '仅发送本人确认任务与已授权版本更新，手动确认 1 分钟内可撤回，原片保留。'
+                          : data.selection
+                            ? '仅发送本人逐条确认的任务（1 分钟内可撤回），其余不自动发送。'
+                            : data.edition_dispatch?.length
+                              ? '仅核验已授权版本更新（保留原片），其余任务不自动发送。'
+                              : '自动发送未开启，新选择仅在队列中保留。'}
+                      {providerSummary?.needsSetup && (
+                        <button
+                          type="button"
+                          className="ml-1.5 font-medium text-[var(--gold)] underline underline-offset-2"
+                          onClick={handleOpenSettingsPanel}
+                        >
+                          连接账号并选定目录
+                        </button>
                       )}
                     </span>
                   </div>
@@ -965,13 +1086,10 @@ function CloudDownloads({
                 {hasMigrationHold && (
                   <div
                     role="note"
-                    className="flex items-start gap-2.5 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2.5 text-xs text-[var(--text-dim)]"
+                    className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
                   >
-                    <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
-                    <span>
-                      <strong className="font-medium text-[var(--ink)]">交接冻结：</strong>
-                      旧版迁入任务不会自动提交，且不可在此解冻。
-                    </span>
+                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
+                    <span>交接冻结：旧版迁入任务不会自动提交，且不可在此解冻。</span>
                   </div>
                 )}
 
@@ -983,7 +1101,7 @@ function CloudDownloads({
                       backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
                     }}
                   >
-                    <Shield className="h-4 w-4 shrink-0" />
+                    <Shield className="h-3.5 w-3.5 shrink-0" />
                     <span>隐私遮罩已开启，标题、编号、来源及服务账号已隐藏。</span>
                   </div>
                 )}
@@ -1091,11 +1209,12 @@ function CloudDownloads({
                       {data.restricted || data.edition_dispatch?.length ? (
                         <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[var(--text-dim)]">
                           {Object.entries(data.selection?.routes ?? {}).map(([kind, rule]) => rule && (
-                            <span key={kind}>手动 · {kind === 'magnet' ? '磁力' : 'ED2K'} → {rule.name} · {rule.label}</span>
+                            <span key={kind}>手选{kind === 'magnet' ? '磁力' : ' ED2K'} → {rule.name} · {rule.available ? '默认保存到' + (rule.folder || '待选文件夹') : '服务暂不可用'}</span>
                           ))}
                           {data.edition_routes?.map((r, i) => (
                             <span key={i}>
-                              {r.protocol === 'magnet' ? '磁力' : 'ED2K'} → {data.providers.find(p => p.id === r.provider)?.name ?? r.provider} · {r.label}
+                              {r.target_mark ? r.target_mark + ' 洗版' : r.label} · {r.protocol === 'magnet' ? '磁力' : 'ED2K'} → {r.name || data.providers.find(p => p.id === r.provider)?.name || '原服务暂不可用'}
+                              {r.exact && r.folder ? ' → ' + r.folder : r.name ? ' · 按所选版本核对位置' : ''}
                             </span>
                           ))}
                         </div>
@@ -1232,6 +1351,21 @@ function CloudDownloads({
                 </div>
               )}
             </section>
+
+            {/* Batch destination selector for authorized edition-update sources */}
+            {!isLinksView &&
+              !showOnboarding &&
+              !isBossMode &&
+              Array.isArray(data.batch_choices) &&
+              data.batch_choices.length > 0 && (
+                <BatchDestination
+                  choices={data.batch_choices}
+                  disabled={busyAction !== null || enablingId !== null}
+                  onUpdated={handleBatchChoiceUpdated}
+                  onRefresh={handleSilentRefresh}
+                  onOpenChange={setBatchEditing}
+                />
+              )}
 
             {/* Stored links view OR Cloud download queue */}
             {showOnboarding ? null : isLinksView ? (
@@ -1508,39 +1642,46 @@ function CloudDownloads({
                           </div>
                         )}
 
+                        {/* Prominent target service -> folder & concise explanation */}
+                        {task.intent && !isBossMode ? (
+                          <TransferIntent value={task.intent} booked />
+                        ) : !task.intent && !isBossMode ? (
+                          <div className="flex flex-wrap items-baseline gap-1 text-xs font-medium text-[var(--ink)] break-words">
+                            <span>{providerLabel}</span>
+                            {task.destination_key && (
+                              <>
+                                <span aria-hidden="true" className="text-[var(--text-dim)]">→</span>
+                                <span className={destInfo?.name ? 'text-[var(--ink)]' : 'text-[var(--gold)]'}>
+                                  {destInfo
+                                    ? destInfo.name || '未选文件夹'
+                                    : task.destination_key === 'default'
+                                      ? '默认保存目录'
+                                      : '原任务目录'}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        ) : null}
+
                         {/* Compact metadata */}
-                        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--text-dim)]">
-                          {!task.intent && <span>工具：{providerLabel}</span>}
+                        {(matchLibraryText || (!task.intent && uniqueSources.length > 0) || updatedLabel) && (
+                          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--text-dim)]">
+                            {matchLibraryText && (
+                              <span>关联片库：{matchLibraryText}</span>
+                            )}
 
-                          {!task.intent && task.destination_key && (
-                            <span>
-                              目录：
-                              {isBossMode
-                                ? '已隐藏'
-                                : destInfo
-                                  ? `${destInfo.label || destInfo.key}${destInfo.name ? `（${destInfo.name}）` : '（未选）'}`
-                                  : task.destination_key === 'default' ? '默认保存目录' : '原任务目录'}
-                            </span>
-                          )}
+                            {!task.intent && uniqueSources.length > 0 && (
+                              <span>来源：{isBossMode ? '已隐藏' : uniqueSources.join('、')}</span>
+                            )}
 
-                          {matchLibraryText && (
-                            <span>关联片库：{matchLibraryText}</span>
-                          )}
-
-                          {!task.intent && uniqueSources.length > 0 && (
-                            <span>来源：{isBossMode ? '已隐藏' : uniqueSources.join('、')}</span>
-                          )}
-
-                          {updatedLabel && (
-                            <span className="inline-flex items-center gap-1">
-                              <Clock className="h-3 w-3" />
-                              <span>{updatedLabel}</span>
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Structured intent destination details */}
-                        {task.intent && !isBossMode && <TransferIntent value={task.intent} booked />}
+                            {updatedLabel && (
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="h-3 w-3" />
+                                <span>{updatedLabel}</span>
+                              </span>
+                            )}
+                          </div>
+                        )}
 
                         {/* Actionable hint / reason only when needed */}
                         {(reasonText ||
@@ -1630,8 +1771,26 @@ function CloudDownloads({
                         )}
 
                         {/* Backend-allowed actions only */}
-                        {(allowedActions.length > 0 || canOpenMatchedFile) && (
+                        {(allowedActions.length > 0 ||
+                          canOpenMatchedFile ||
+                          (Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()))) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
+                            {Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()) && (
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                onClick={() => setFolderTask(task)}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                style={{
+                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
+                                }}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                <span>选文件夹</span>
+                              </button>
+                            )}
                             {canOpenMatchedFile && (
                               <Link
                                 to={`/item/${task.matched_item_id}?tab=files&via=downloads&arrival=${task.matched_source_id}`}
@@ -1741,6 +1900,28 @@ function CloudDownloads({
           </>
         )}
       </div>
+
+      {/* Per-task one-time folder picker */}
+      {folderTask && !isBossMode && (
+        <TaskFolderPicker
+          open
+          providerId={folderTask.provider}
+          providerName={formatTaskProviderLabel(folderTask.provider, providerMap.get(folderTask.provider))}
+          title="只为这笔任务选文件夹"
+          subtitle={(() => {
+            const info = dedupeTitleAndKey(folderTask.title, folderTask.canonical_key);
+            return info.displayCode
+              ? `${info.displayCode} · ${info.displayTitle}`
+              : info.displayTitle;
+          })()}
+          requireConfirm
+          confirmLabel="下一步"
+          confirmNotice="仅安排这一笔任务，不会修改默认保存目录；确认后仍受额度、空间与暂停等原条件限制。"
+          busy={busyAction !== null}
+          onSelect={handleChooseTaskFolder}
+          onClose={() => setFolderTask(null)}
+        />
+      )}
 
       {/* Two-step cancel confirmation dialog */}
       {cancelTarget && !isBossMode && (

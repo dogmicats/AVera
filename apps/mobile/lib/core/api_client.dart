@@ -197,6 +197,9 @@ class DownloadIntentInfo {
     this.destinationLabel = '',
     this.rule = '',
     this.service = '',
+    this.protocol = '',
+    this.explanation = '',
+    this.fallback = '',
   });
 
   final String source;
@@ -208,6 +211,9 @@ class DownloadIntentInfo {
   final String destinationLabel;
   final String rule;
   final String service;
+  final String protocol;
+  final String explanation;
+  final String fallback;
 
   bool get isEmpty =>
       source.isEmpty &&
@@ -218,7 +224,10 @@ class DownloadIntentInfo {
       folder.isEmpty &&
       destinationLabel.isEmpty &&
       rule.isEmpty &&
-      service.isEmpty;
+      service.isEmpty &&
+      protocol.isEmpty &&
+      explanation.isEmpty &&
+      fallback.isEmpty;
 
   static DownloadIntentInfo? fromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -239,6 +248,9 @@ class DownloadIntentInfo {
       destinationLabel: '${raw['destination_label'] ?? ''}'.trim(),
       rule: '${raw['rule'] ?? ''}'.trim(),
       service: '${raw['service'] ?? ''}'.trim(),
+      protocol: '${raw['protocol'] ?? ''}'.trim().toLowerCase(),
+      explanation: '${raw['explanation'] ?? ''}'.trim(),
+      fallback: '${raw['fallback'] ?? ''}'.trim(),
     );
     return info.isEmpty ? null : info;
   }
@@ -331,6 +343,7 @@ class SelectionDraft {
     this.useRoute = false,
     this.selectionRevision,
     this.folderKey,
+    this.onceFolderId,
   });
 
   final int? itemId;
@@ -340,20 +353,29 @@ class SelectionDraft {
   final bool useRoute;
   final String? selectionRevision;
   final String? folderKey;
+  final String? onceFolderId;
 
-  SelectionDraft copyWith({String? folderKey}) => SelectionDraft(
+  SelectionDraft copyWith({
+    String? folderKey,
+    String? onceFolderId,
+    bool clearFolderKey = false,
+    bool clearOnceFolderId = false,
+  }) =>
+      SelectionDraft(
         itemId: itemId,
         selectedUri: selectedUri,
         linkId: linkId,
         provider: provider,
         useRoute: useRoute,
         selectionRevision: selectionRevision,
-        folderKey: folderKey ?? this.folderKey,
+        folderKey: clearFolderKey ? null : (folderKey ?? this.folderKey),
+        onceFolderId: clearOnceFolderId ? null : (onceFolderId ?? this.onceFolderId),
       );
 
   Map<String, dynamic> toJson() {
     final selRev = selectionRevision?.trim() ?? '';
-    final fk = folderKey?.trim() ?? '';
+    final onceId = onceFolderId?.trim() ?? '';
+    final fk = onceId.isEmpty ? (folderKey?.trim() ?? '') : '';
     return <String, dynamic>{
       if (itemId != null) 'item_id': itemId,
       if (selectedUri != null && selectedUri!.isNotEmpty) 'selected_uri': selectedUri,
@@ -361,7 +383,7 @@ class SelectionDraft {
       'provider': provider,
       'use_route': useRoute,
       if (selRev.isNotEmpty) 'selection_revision': selRev,
-      if (fk.isNotEmpty) 'folder_key': fk,
+      if (onceId.isNotEmpty) 'once_folder_id': onceId else if (fk.isNotEmpty) 'folder_key': fk,
     };
   }
 }
@@ -406,6 +428,9 @@ class SelectionPreviewItem {
     required this.folderKey,
     required this.existing,
     required this.destinations,
+    this.canChooseFolder = false,
+    this.serviceState = '',
+    this.autoSubmit,
   });
 
   final DownloadIntentInfo intent;
@@ -418,6 +443,9 @@ class SelectionPreviewItem {
   final String folderKey;
   final bool existing;
   final List<PreviewDestinationChoice> destinations;
+  final bool canChooseFolder;
+  final String serviceState;
+  final bool? autoSubmit;
 
   static SelectionPreviewItem? fromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -439,6 +467,9 @@ class SelectionPreviewItem {
       folderKey: '${raw['folder_key'] ?? ''}'.trim(),
       existing: raw['existing'] == true,
       destinations: List<PreviewDestinationChoice>.unmodifiable(dests),
+      canChooseFolder: raw['can_choose_folder'] == true,
+      serviceState: '${raw['service_state'] ?? ''}'.trim().toLowerCase(),
+      autoSubmit: raw['auto_submit'] is bool ? raw['auto_submit'] as bool : null,
     );
   }
 }
@@ -495,6 +526,129 @@ class SelectionPreviewResponse {
       groups: List<SelectionPreviewGroup>.unmodifiable(groups),
     );
   }
+}
+
+class BatchChoiceOption {
+  const BatchChoiceOption({
+    required this.provider,
+    required this.name,
+    required this.folder,
+    required this.state,
+    required this.available,
+    required this.reason,
+  });
+
+  final String provider;
+  final String name;
+  final String folder;
+  final String state;
+  final bool available;
+  final String reason;
+
+  static BatchChoiceOption? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final provider = '${raw['provider'] ?? ''}'.trim();
+    if (provider.isEmpty) return null;
+    final name = '${raw['name'] ?? ''}'.trim();
+    return BatchChoiceOption(
+      provider: provider,
+      name: name.isNotEmpty ? name : provider,
+      folder: '${raw['folder'] ?? ''}'.trim(),
+      state: '${raw['state'] ?? ''}'.trim().toLowerCase(),
+      available: raw['available'] == true,
+      reason: '${raw['reason'] ?? ''}'.trim(),
+    );
+  }
+}
+
+class BatchChoiceLast {
+  const BatchChoiceLast({required this.name, required this.count});
+
+  final String name;
+  final int count;
+
+  static BatchChoiceLast? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final name = '${raw['name'] ?? ''}'.trim();
+    final count = raw['count'] is num ? (raw['count'] as num).toInt() : 0;
+    if (name.isEmpty || count <= 0) return null;
+    return BatchChoiceLast(name: name, count: count);
+  }
+}
+
+class BatchChoiceInfo {
+  const BatchChoiceInfo({
+    required this.id,
+    required this.label,
+    required this.targetMark,
+    required this.revision,
+    required this.defaultText,
+    required this.selected,
+    required this.duration,
+    required this.blocked,
+    required this.options,
+    this.last,
+  });
+
+  final String id;
+  final String label;
+  final String targetMark;
+  final String revision;
+  final String defaultText;
+  final String selected;
+  final String duration; // 'next' | 'always'
+  final bool blocked;
+  final List<BatchChoiceOption> options;
+  final BatchChoiceLast? last;
+
+  BatchChoiceOption? optionByProvider(String providerId) {
+    final clean = providerId.trim();
+    if (clean.isEmpty) return null;
+    for (final opt in options) {
+      if (opt.provider == clean) return opt;
+    }
+    return null;
+  }
+
+  static BatchChoiceInfo? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = '${raw['id'] ?? ''}'.trim();
+    final revision = '${raw['revision'] ?? ''}'.trim();
+    if (id.isEmpty || revision.isEmpty) return null;
+    final opts = <BatchChoiceOption>[];
+    final seen = <String>{};
+    if (raw['options'] is List) {
+      for (final e in raw['options'] as List) {
+        final parsed = BatchChoiceOption.fromJson(e);
+        if (parsed != null && seen.add(parsed.provider)) opts.add(parsed);
+      }
+    }
+    final dur = '${raw['duration'] ?? ''}'.trim().toLowerCase();
+    final label = '${raw['label'] ?? ''}'.trim();
+    return BatchChoiceInfo(
+      id: id,
+      label: label.isNotEmpty ? label : id,
+      targetMark: '${raw['target_mark'] ?? ''}'.trim(),
+      revision: revision,
+      defaultText: '${raw['default_text'] ?? ''}'.trim(),
+      selected: '${raw['selected'] ?? ''}'.trim(),
+      duration: dur == 'always' ? 'always' : 'next',
+      blocked: raw['blocked'] == true,
+      options: List<BatchChoiceOption>.unmodifiable(opts),
+      last: BatchChoiceLast.fromJson(raw['last']),
+    );
+  }
+}
+
+List<BatchChoiceInfo> parseBatchChoices(Object? raw) {
+  if (raw is! List) return const [];
+  final out = <BatchChoiceInfo>[];
+  final seen = <String>{};
+  for (final e in raw) {
+    final parsed = BatchChoiceInfo.fromJson(e);
+    if (parsed != null && seen.add(parsed.id)) out.add(parsed);
+  }
+  return List<BatchChoiceInfo>.unmodifiable(out);
 }
 
 class DownloadSelectionResult {
@@ -1492,14 +1646,80 @@ class AveraApiClient {
     SelectionDraft draft,
     String planRevision,
   ) async {
+    final onceId = draft.onceFolderId?.trim() ?? '';
     final res = await postJson(
       '/api/v1/downloads/selections',
       body: {
         ...draft.toJson(),
         'plan_revision': planRevision.trim(),
+        if (onceId.isEmpty && (draft.folderKey?.trim().isEmpty ?? true)) 'folder_key': '',
       },
     );
     return DownloadSelectionResult.fromJson(res);
+  }
+
+  Future<DownloadSelectionResult> selectDownloadWithOnceFolder({
+    required int itemId,
+    required String selectedUri,
+    required String provider,
+    required bool useRoute,
+    String? selectionRevision,
+    required String planRevision,
+    required String onceFolderId,
+  }) async {
+    final rev = selectionRevision?.trim() ?? '';
+    final res = await postJson(
+      '/api/v1/downloads/selections',
+      body: {
+        'item_id': itemId,
+        'selected_uri': selectedUri,
+        'provider': provider,
+        'use_route': useRoute,
+        if (rev.isNotEmpty) 'selection_revision': rev,
+        'plan_revision': planRevision.trim(),
+        'once_folder_id': onceFolderId.trim(),
+      },
+    );
+    return DownloadSelectionResult.fromJson(res);
+  }
+
+  Future<Map<String, dynamic>> chooseDownloadTaskFolder({
+    required String taskId,
+    required int revision,
+    required String folderId,
+  }) async {
+    return postJson(
+      '/api/v1/downloads/tasks/${Uri.encodeComponent(taskId)}/folder',
+      body: {
+        'revision': revision,
+        'folder_id': folderId.trim(),
+        'confirm': true,
+      },
+    );
+  }
+
+  Future<BatchChoiceInfo?> setDownloadBatchChoice({
+    required String id,
+    required String revision,
+    required String provider,
+    required String duration,
+  }) async {
+    final cleanProvider = provider.trim();
+    final cleanDuration =
+        cleanProvider.isEmpty ? 'next' : (duration == 'always' ? 'always' : 'next');
+    final res = await postJson(
+      '/api/v1/downloads/batch-choice',
+      body: <String, dynamic>{
+        'id': id.trim(),
+        'revision': revision.trim(),
+        'provider': cleanProvider,
+        'duration': cleanDuration,
+        'confirm': true,
+      },
+    );
+    return BatchChoiceInfo.fromJson(res) ??
+        BatchChoiceInfo.fromJson(res['item']) ??
+        BatchChoiceInfo.fromJson(res['choice']);
   }
 
   /// Dedicated current-session request for connecting an account-auth download

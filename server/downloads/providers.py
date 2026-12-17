@@ -187,10 +187,11 @@ class InteractiveServices:
             names = {k: v for k, v in names.items() if k in targets}
         descriptions = {}
         if scoped:
+            from server.downloads.order_routes import choices
             manual = self.upgrades.center.selections.destinations(c, uid, provider)
             editions = {}
             for row in self.upgrades._for_user(c, uid):
-                for route in json.loads(row["routes_json"]).values():
+                for route in choices(json.loads(row["routes_json"])):
                     if route["provider"] == provider and self.upgrades._matches(route):
                         editions.setdefault(route["destination_key"], set()).add(row["target_mark"])
             for key in manual.keys() | editions.keys():

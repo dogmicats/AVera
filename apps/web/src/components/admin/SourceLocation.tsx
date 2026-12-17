@@ -1,4 +1,9 @@
-import { useId } from 'react';
+import { useEffect, useId } from 'react';
+import { Link } from 'react-router-dom';
+import { Cloud, HardDrive, X } from 'lucide-react';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import type { AuthUser } from '@/types/amane';
+import type { TransportConfig } from '@/adapters/transport';
 
 export type StorageLocationMode = 'auto' | 'local' | 'cloud';
 
@@ -28,6 +33,145 @@ export function classifyCreateReceipt(
   const remote = created?.is_cloud_mount ?? requestedCloud;
   if (remote === true || remote === 1) return 'cloud_waiting';
   return created?.initial_scan_started === true ? 'discovering' : 'added_idle';
+}
+
+const CLOUD_GUIDE_STORAGE_PREFIX = 'avera.ui.hint.cw.v1.';
+const seenCloudGuideInMemory = new Set<string>();
+
+function hashChunk(input: string, seed: number): string {
+  let h = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export function getCloudWaitingGuideScope(
+  authUser: AuthUser | null | undefined,
+  transportCfg: TransportConfig,
+): string {
+  if (!authUser) return '';
+  const raw = `cw-v1|${transportCfg.mode}|${getAccountSessionKey(authUser, transportCfg)}|${transportCfg.serverBase}`;
+  return `${hashChunk(raw, 0x811c9dc5)}${hashChunk(raw, 0x9e3779b1)}${hashChunk(raw, 0x243f6a88)}`;
+}
+
+export function hasSeenCloudWaitingGuide(opaqueScope: string): boolean {
+  if (!opaqueScope) return true;
+  if (seenCloudGuideInMemory.has(opaqueScope)) return true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem(CLOUD_GUIDE_STORAGE_PREFIX + opaqueScope) === '1') {
+      seenCloudGuideInMemory.add(opaqueScope);
+      return true;
+    }
+  } catch {
+    // Ignore restricted storage; in-memory deduplication still applies.
+  }
+  return false;
+}
+
+function markCloudWaitingGuideSeen(opaqueScope: string): void {
+  if (!opaqueScope) return;
+  seenCloudGuideInMemory.add(opaqueScope);
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(CLOUD_GUIDE_STORAGE_PREFIX + opaqueScope, '1');
+    }
+  } catch {
+    // Ignore restricted storage; in-memory set already recorded this session.
+  }
+}
+
+export function CloudWaitingGuide({
+  scopeId,
+  onDismiss,
+  onGoSources,
+  showSourcesEntry = false,
+}: {
+  scopeId: string;
+  onDismiss: () => void;
+  onGoSources?: () => void;
+  showSourcesEntry?: boolean;
+}) {
+  const { authUser, transportCfg, bossMode } = useApp();
+  const isAdmin = authUser?.role === 'admin';
+  const currentScope = getCloudWaitingGuideScope(authUser, transportCfg);
+  const visible = Boolean(scopeId) && scopeId === currentScope && !bossMode;
+
+  useEffect(() => {
+    if (!visible) return;
+    markCloudWaitingGuideSeen(scopeId);
+  }, [visible, scopeId]);
+
+  if (!visible) return null;
+
+  return (
+    <div
+      role="status"
+      aria-label="网盘目录首次指引"
+      className="rounded-xl border border-[var(--stroke-hi)] bg-[var(--soft)] p-3 text-xs space-y-2"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-semibold text-[var(--ink)] min-w-0">
+          <Cloud className="w-3.5 h-3.5 shrink-0 text-[var(--gold)]" />
+          <span className="break-words">网盘目录已添加，暂未自动扫描</span>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭首次指引"
+          onClick={onDismiss}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--card)] text-[var(--text-dim)] hover:text-white cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <div className="space-y-1 text-[11px] leading-relaxed text-[var(--text-dim)] break-words">
+        <p>需要入库时，请到「片源」展开该目录并手动点击「立即扫描」，入库后即可直接播放。已有网盘影片无需另接云下载工具。</p>
+        <p>需要本地副本时，在影片详情的「文件」中存到运行 AVera 的电脑或 NAS，可在下载中心的「保存到本地」查看进度。</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        {showSourcesEntry && isAdmin ? (
+          onGoSources ? (
+            <button
+              type="button"
+              onClick={onGoSources}
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+            >
+              <span>前往片源</span>
+            </button>
+          ) : (
+            <Link
+              to="/admin?tab=sources"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)]"
+            >
+              <span>前往片源</span>
+            </Link>
+          )
+        ) : null}
+        {isAdmin ? (
+          <Link
+            to="/downloads?tab=local"
+            className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-[11px] font-medium text-[var(--gold)]"
+          >
+            <HardDrive className="w-3.5 h-3.5 shrink-0" />
+            <span>下载中心 · 保存到本地</span>
+          </Link>
+        ) : null}
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="inline-flex min-h-[32px] items-center rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+        >
+          知道了
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function SourceLocation({ mode, onChange, disabled }: {

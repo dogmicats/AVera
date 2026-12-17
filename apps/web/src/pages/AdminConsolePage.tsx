@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -25,6 +25,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Subtitles,
   Trash2,
@@ -88,8 +89,9 @@ import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel'
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import { WarmupPanel } from '@/components/admin/WarmupPanel';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
+import { normalizePreferenceSub, PersonalPreferences } from '@/pages/MinePage';
 
-type AdminTab = 'overview' | 'sources' | 'copies' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system';
+type AdminTab = 'overview' | 'sources' | 'copies' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system' | 'preferences';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -115,6 +117,11 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   system: 'system',
   users: 'system',
   backup: 'system',
+  preferences: 'preferences',
+  prefs: 'preferences',
+  personal: 'preferences',
+  appearance: 'preferences',
+  settings: 'preferences',
 };
 
 const WORKBENCH_GROUPS: Array<{
@@ -154,6 +161,10 @@ const WORKBENCH_GROUPS: Array<{
   {
     group: '系统',
     tabs: [{ key: 'system', label: '成员与系统', icon: ShieldCheck }],
+  },
+  {
+    group: '个人',
+    tabs: [{ key: 'preferences', label: '个人偏好', icon: SlidersHorizontal }],
   },
 ];
 
@@ -196,8 +207,10 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'system-proxy', title: '全局网络代理与外网连接', desc: '配置 HTTP / SOCKS5 代理地址与局域网/公网访问设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口'], action: { kind: 'tab', tab: 'system' } },
   { id: 'system-backup', title: '数据备份、恢复与存储占用', desc: '手动/自动备份个人数据库、导出恢复包与查看缓存体积', section: '系统 · 备份与存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', 'backup', 'storage'], action: { kind: 'tab', tab: 'system' } },
   { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '快捷工具 · 连接', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
-  { id: 'personal-appearance', title: '个人外观、卡片标题模板与主题色', desc: '自定义海报下方展示字段、切换宝石色系与个人偏好', section: '个人设置 · 我的', keywords: ['外观', '主题', '颜色', '卡片', '标题', '模板', '个人设置', 'theme', 'card'], action: { kind: 'route', to: '/mine?tab=appearance' } },
-  { id: 'personal-cast', title: '投屏临时口令与关于版本', desc: '管理投屏直链口令、检查服务端与客户端版本', section: '个人设置 · 我的', keywords: ['投屏', '口令', '版本', '更新', 'cast', 'version'], action: { kind: 'route', to: '/mine?tab=settings' } },
+  { id: 'personal-appearance', title: '个人偏好 · 外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人偏好 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'preferences', sub: 'layout' } },
+  { id: 'personal-account', title: '个人偏好 · 账号安全与在线设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人偏好 · 账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'preferences', sub: 'account' } },
+  { id: 'personal-cast', title: '个人偏好 · 投屏临时口令', desc: '查看或停用已签发的投屏直链临时口令', section: '个人偏好 · 投屏', keywords: ['个人偏好', '偏好', '投屏', '口令', '直链', 'cast', 'token'], action: { kind: 'tab', tab: 'preferences', sub: 'cast' } },
+  { id: 'personal-about', title: '个人偏好 · 关于与版本信息', desc: '检查服务端与客户端版本及更新说明', section: '个人偏好 · 关于', keywords: ['个人偏好', '偏好', '关于', '版本', '更新', '升级', 'about', 'version', 'update'], action: { kind: 'tab', tab: 'preferences', sub: 'about' } },
 ];
 
 function fuzzySettingScore(entry: SettingSearchEntry, rawQuery: string): number {
@@ -242,7 +255,7 @@ function fuzzySettingScore(entry: SettingSearchEntry, rawQuery: string): number 
 export const AdminConsolePage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { capabilities, openConnectModal } = useApp();
+  const { authUser, connected, capabilities, openConnectModal } = useApp();
 
   const tab = TAB_ALIASES[searchParams.get('tab') ?? ''] ?? 'overview';
   const [migrationDrawerOpen, setMigrationDrawerOpen] = useState(false);
@@ -250,6 +263,14 @@ export const AdminConsolePage: React.FC = () => {
   const [settingSearchOpen, setSettingSearchOpen] = useState(false);
   const [settingActiveIdx, setSettingActiveIdx] = useState(0);
   const settingSearchRef = useRef<HTMLDivElement | null>(null);
+  const workbenchNavRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    const nav = workbenchNavRef.current;
+    const activeEl = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!nav || !activeEl || nav.scrollWidth <= nav.clientWidth) return;
+    nav.scrollLeft = activeEl.offsetLeft - (nav.clientWidth - activeEl.offsetWidth) / 2;
+  }, [tab]);
 
   const switchTab = (next: AdminTab, sub?: string) => {
     setSearchParams(sub ? { tab: next, sub } : { tab: next });
@@ -295,14 +316,19 @@ export const AdminConsolePage: React.FC = () => {
     }
   };
 
-  if (capabilities && capabilities.role !== 'admin') {
+  if (!connected || !authUser) return null;
+
+  if (authUser.role !== 'admin' || (capabilities && capabilities.role !== 'admin')) {
     return (
       <div className="glass-card p-10 text-center space-y-3 my-8">
         <div className="text-lg font-bold text-white">管理工作台仅限管理员访问</div>
         <p className="text-xs text-[var(--text-dim)]">
           当前账号为普通观影权限；如需接入片库、洗版清理或配置扩展，请切换管理员账号。
         </p>
-        <div className="pt-2">
+        <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+          <GlassCapsule size="sm" onClick={() => navigate('/preferences')}>
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" /> 前往个人偏好
+          </GlassCapsule>
           <PrimaryCta size="sm" onClick={openConnectModal}>切换管理员账号</PrimaryCta>
         </div>
       </div>
@@ -318,7 +344,7 @@ export const AdminConsolePage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">管理与设置</h1>
           <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            默认后台静默自治 · 只在需要你拍板时出现待办 · 可直接模糊搜索任意设置项
+            {tab === 'preferences' ? '外观、账号、投屏和版本信息' : '搜索设置，或选择下方分区'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
@@ -396,6 +422,11 @@ export const AdminConsolePage: React.FC = () => {
               </div>
             ) : null}
           </div>
+          {tab !== 'preferences' ? (
+            <GlassCapsule size="sm" onClick={() => switchTab('preferences')}>
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" /> 个人偏好
+            </GlassCapsule>
+          ) : null}
           <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(true)}>
             <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--ink)]" /> 数据搬家
           </GlassCapsule>
@@ -408,8 +439,8 @@ export const AdminConsolePage: React.FC = () => {
         </div>
       </div>
 
-      {/* 分组清晰的导航条（窄屏横向滑轨不折成畸形椭圆，宽屏按 5 个工作域直观分隔） */}
-      <nav aria-label="管理工作台分区" className="rounded-2xl glass-bar edge-light-subtle border border-[var(--stroke)] p-1.5 overflow-x-auto no-scrollbar">
+      {/* 分组清晰的导航条（窄屏横向滑轨不折成畸形椭圆，宽屏按工作域直观分隔） */}
+      <nav ref={workbenchNavRef} aria-label="管理工作台分区" className="rounded-2xl glass-bar edge-light-subtle border border-[var(--stroke)] p-1.5 overflow-x-auto no-scrollbar">
         <div className="flex items-center gap-1 min-w-max">
           {WORKBENCH_GROUPS.map((g, gi) => (
             <React.Fragment key={g.group}>
@@ -419,6 +450,7 @@ export const AdminConsolePage: React.FC = () => {
                   key={key}
                   size="sm"
                   active={tab === key}
+                  aria-current={tab === key ? 'page' : undefined}
                   onClick={() => switchTab(key)}
                   className="shrink-0 whitespace-nowrap"
                 >
@@ -457,6 +489,12 @@ export const AdminConsolePage: React.FC = () => {
       {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
       {tab === 'plugins' ? <PluginsAndMcpPanel /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
+      {tab === 'preferences' ? (
+        <PersonalPreferences
+          active={normalizePreferenceSub(searchParams.get('sub'))}
+          onChange={(sub) => switchTab('preferences', sub)}
+        />
+      ) : null}
 
       {/* 无痛数据搬家向导弹窗（外层固定玻璃光边，内层独立滚动，杜绝滚动时边框横切内容） */}
       {migrationDrawerOpen ? (

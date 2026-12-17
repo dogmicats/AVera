@@ -59,6 +59,10 @@ _SOURCE_NAMES = {"companion": "浏览器伴侣", "creator": "创作者", "drama"
 _ED = re.compile(r"ed2k://\|file\|[^|\r\n]{1,2048}\|([0-9]{1,20})\|([0-9a-f]{32})\|(?:[^|\s]{1,2048}\|)*/?", re.I)
 
 
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+
+
 def safe_text(raw, limit=100):
     if not isinstance(raw, str) or re.search(
         r"(?i)(?:[a-z]+://|magnet:|[\\/]|bearer\s+|(?:user_?id|password|cookie|token|secret|auth|key|sign)\s*[:=])", raw

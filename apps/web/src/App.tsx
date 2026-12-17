@@ -15,7 +15,7 @@ import { DiscoverPage } from '@/pages/DiscoverPage';
 import { RadarPage } from '@/pages/RadarPage';
 import { RadarShelf } from '@/components/RadarShelf';
 import { ShortsPage } from '@/pages/ShortsPage';
-import { MinePage } from '@/pages/MinePage';
+import { MinePage, PreferencesPage } from '@/pages/MinePage';
 import { DetailPage } from '@/pages/DetailPage';
 import { PlayerPage } from '@/pages/PlayerPage';
 import { StoryModePage } from '@/pages/StoryModePage';
@@ -30,6 +30,12 @@ function DownloadsRoute() {
   const owner = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
   return <DownloadsPage key={JSON.stringify([owner, transportCfg.serverBase])}
     onBack={() => window.history.state?.idx > 0 ? navigate(-1) : navigate('/radar', { replace: true })} />;
+}
+
+function PreferencesRoute() {
+  const { authUser, transportCfg } = useApp();
+  const owner = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
+  return <PreferencesPage key={JSON.stringify([owner, transportCfg.serverBase])} />;
 }
 
 const queryClient = new QueryClient({
@@ -63,6 +69,7 @@ export const App: React.FC = () => (
               <Route path="/radar/shelf" element={<RadarShelf />} />
               <Route path="/shorts" element={<ShortsPage />} />
               <Route path="/mine" element={<MinePage />} />
+              <Route path="/preferences" element={<PreferencesRoute />} />
               <Route path="/item/:id" element={<DetailPage />} />
               <Route path="/play/:id" element={<PlayerPage />} />
               <Route path="/story/:id" element={<StoryModePage />} />

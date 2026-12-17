@@ -124,13 +124,14 @@ export const AppearancePrefsPanel: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* 1. 卡片展示标题模板 */}
-      <section className="glass-card p-6 space-y-5">
+      <section className="glass-card p-4 sm:p-6 space-y-5">
         <SectionHeader
           title="卡片展示标题"
           subtitle="自定义列表卡片标题元素与顺序"
           action={
             <GlassCapsule
               size="sm"
+              className="whitespace-nowrap shrink-0"
               onClick={() => {
                 void updateCloudPrefs({ card_title_fields: DEFAULT_CARD_TITLE_FIELDS });
                 pushToast('已恢复默认模板：番号 + 翻译标题 + 演员', 'accent');
@@ -142,15 +143,16 @@ export const AppearancePrefsPanel: React.FC = () => {
         />
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* 左侧：启用元素拖拽排序 + 可选元素池 */}
+          {/* 左侧：启用元素排序 + 可选元素池 */}
           <div className="lg:col-span-8 space-y-4">
             <div className="space-y-2">
               <div className="text-xs font-semibold text-[var(--ink)]">
-                已启用元素顺序（支持鼠标拖拽排序或点击上下箭头）
+                已启用元素顺序
               </div>
               <div className="space-y-1.5">
                 {cardTitleFields.map((fk, idx) => {
                   const meta = CARD_TITLE_FIELD_META.find((m) => m.key === fk);
+                  const label = meta?.label || fk;
                   return (
                     <div
                       key={fk}
@@ -158,34 +160,42 @@ export const AppearancePrefsPanel: React.FC = () => {
                       onDragStart={() => setDragField(fk)}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={() => handleDropOn(fk)}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-white/[0.05] border border-[var(--stroke-hi)] hover:border-[var(--ink)] transition-colors cursor-grab"
+                      className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 sm:flex sm:items-center sm:justify-between sm:gap-3 px-3 sm:px-3.5 py-2.5 rounded-xl bg-white/[0.05] border border-[var(--stroke-hi)] hover:border-[var(--ink)] transition-colors sm:cursor-grab"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <GripVertical className="w-4 h-4 text-[var(--text-faint)] shrink-0" />
+                      <div className="col-start-1 row-start-1 flex items-center gap-2 sm:gap-2.5 min-w-0 sm:shrink-0">
+                        <GripVertical aria-hidden="true" className="hidden sm:block w-4 h-4 text-[var(--text-faint)] shrink-0" />
                         <span className="w-5 h-5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold flex items-center justify-center shrink-0">
                           {idx + 1}
                         </span>
-                        <span className="text-xs font-semibold text-white">{meta?.label || fk}</span>
-                        <span className="text-[11px] text-[var(--text-faint)] truncate">例：{meta?.sample}</span>
+                        <span className="text-xs font-semibold text-white whitespace-nowrap shrink-0">
+                          {label}
+                        </span>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="col-span-2 row-start-2 pl-7 text-[11px] text-[var(--text-faint)] truncate sm:pl-0 sm:flex-1 sm:min-w-0">
+                        例：{meta?.sample}
+                      </div>
+                      <div className="col-start-2 row-start-1 flex items-center gap-1 shrink-0">
                         <button
                           type="button"
+                          aria-label={`上移${label}`}
+                          title="上移"
                           disabled={idx === 0}
                           onClick={() => moveField(fk, -1)}
-                          className="p-1 rounded hover:bg-white/10 text-[var(--text-dim)] disabled:opacity-30 cursor-pointer"
+                          className="p-1.5 sm:p-1 rounded hover:bg-white/10 text-[var(--text-dim)] disabled:opacity-30 cursor-pointer"
                         >
                           <ArrowUp className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"
+                          aria-label={`下移${label}`}
+                          title="下移"
                           disabled={idx === cardTitleFields.length - 1}
                           onClick={() => moveField(fk, 1)}
-                          className="p-1 rounded hover:bg-white/10 text-[var(--text-dim)] disabled:opacity-30 cursor-pointer"
+                          className="p-1.5 sm:p-1 rounded hover:bg-white/10 text-[var(--text-dim)] disabled:opacity-30 cursor-pointer"
                         >
                           <ArrowDown className="w-3.5 h-3.5" />
                         </button>
-                        <GlassCapsule size="sm" onClick={() => toggleField(fk)}>
+                        <GlassCapsule size="sm" className="whitespace-nowrap" onClick={() => toggleField(fk)}>
                           移除
                         </GlassCapsule>
                       </div>
@@ -201,7 +211,7 @@ export const AppearancePrefsPanel: React.FC = () => {
                 {CARD_TITLE_FIELD_META.map((m) => {
                   const active = cardTitleFields.includes(m.key);
                   return (
-                    <GlassCapsule key={m.key} size="sm" active={active} onClick={() => toggleField(m.key)}>
+                    <GlassCapsule key={m.key} size="sm" active={active} className="whitespace-nowrap" onClick={() => toggleField(m.key)}>
                       {active ? '✓ ' : '+ '}
                       {m.label}
                     </GlassCapsule>

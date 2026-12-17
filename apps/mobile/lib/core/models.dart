@@ -360,6 +360,7 @@ class MediaItem {
     this.matchedChapterTitle = '',
     this.matchedChapterMs = 0,
     this.fileFact,
+    this.catalogLengthSec = 0,
     this.firstSourceAt = '',
     this.latestSourceAt = '',
     this.metadataUpdatedAt = '',
@@ -397,6 +398,7 @@ class MediaItem {
   final String matchedChapterTitle;
   final int matchedChapterMs;
   final FileFact? fileFact;
+  final int catalogLengthSec;
   final String firstSourceAt;
   final String latestSourceAt;
   final String metadataUpdatedAt;
@@ -498,6 +500,7 @@ class MediaItem {
       matchedChapterTitle: '${mch?['title'] ?? ''}',
       matchedChapterMs: (mch?['jump_ms'] as num?)?.toInt() ?? 0,
       fileFact: FileFact.fromJson(json['file_fact']),
+      catalogLengthSec: _parseFiniteNum(json['catalog_length_sec'])?.toInt() ?? 0,
       firstSourceAt: _optTrimmedString(json['first_source_at']),
       latestSourceAt: _optTrimmedString(json['latest_source_at']),
       metadataUpdatedAt: _optTrimmedString(json['metadata_updated_at']),

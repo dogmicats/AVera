@@ -107,6 +107,39 @@ String runtimeText(int runtimeSec) {
   return m > 0 ? '$h 小时 $m 分' : '$h 小时';
 }
 
+/// Only display a total already verified by the server for this whole cut.
+String formatDetailDuration({
+  required List<MediaSource> sources,
+  int? reportedSourceCount,
+  String selectedFileKey = '',
+  int metadataSeconds = 0,
+}) {
+  final fallback = metadataSeconds > 0 ? '资料标注 ${clock(metadataSeconds)}' : '';
+  if (sources.isEmpty) return fallback;
+  final complete = reportedSourceCount == null || reportedSourceCount == sources.length;
+  bool offline(MediaSource s) => !s.isOnline || s.fileFact?.online == false || s.fileFact?.missing == true;
+  bool measured(MediaSource s) {
+    final f = s.fileFact;
+    return f != null && (f.sourceId == 0 || s.matchesSourceId(f.sourceId)) &&
+        f.evidence != 'reference' && (f.seconds ?? 0) > 0 &&
+        (f.format != 'STRM' || f.measured);
+  }
+  final total = sources.first.fileFact?.groupSeconds;
+  if (complete && sources.length > 1 && total != null && total > 0 &&
+      sources.every((s) => measured(s) && s.fileFact?.groupParts == sources.length &&
+          s.fileFact?.groupSeconds == total)) {
+    return '${sources.any(offline) ? '离线记录' : '分段合计'} ${clock(total)}';
+  }
+  final selected = normalizeMediaFileKey(selectedFileKey);
+  final src = complete && sources.length == 1 ? sources.first :
+      sources.where((s) => selected.isNotEmpty && normalizeMediaFileKey(s.fileKey) == selected).firstOrNull;
+  if (src == null) return fallback.isEmpty ? '按版本看时长' : fallback;
+  if (src.fileFact?.evidence == 'reference') return '原片时长未知';
+  if (!measured(src)) return src.isPart ? '按文件看时长' : fallback;
+  final label = offline(src) ? '离线记录' : (src.isPart ? '本段时长' : '文件时长');
+  return '$label ${clock(src.fileFact!.seconds!)}';
+}
+
 String sizeText(int bytes) {
   if (bytes <= 0) return '';
   double value = bytes.toDouble();

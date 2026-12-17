@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -33,7 +33,15 @@ import {
   type MigrationResult,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
-import { classifyCreateReceipt, resolveLocalAddPolicy, SourceLocation, type StorageLocationMode } from './SourceLocation';
+import {
+  classifyCreateReceipt,
+  CloudWaitingGuide,
+  getCloudWaitingGuideScope,
+  hasSeenCloudWaitingGuide,
+  resolveLocalAddPolicy,
+  SourceLocation,
+  type StorageLocationMode,
+} from './SourceLocation';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import {
@@ -170,10 +178,13 @@ type MigrationPersona =
 export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ onGoLibrary }) => {
   const qc = useQueryClient();
   const appState = useApp();
-  const { capabilities, pushToast } = appState;
+  const { capabilities, pushToast, captureSession, bossMode } = appState;
   const { authUser, transportCfg } = appState;
   const accountKey = JSON.stringify([transportCfg.mode, transportCfg.serverBase, authUser?.id ?? authUser?.user_id, authUser?.username]);
+  const guideScopeId = useMemo(() => getCloudWaitingGuideScope(authUser, transportCfg), [authUser, transportCfg]);
   const prevAccountKeyRef = useRef(accountKey);
+  const bossModeRef = useRef(Boolean(bossMode));
+  bossModeRef.current = Boolean(bossMode);
   const serverEnv = getServerEnvironment(capabilities);
   const [persona, setPersona] = useState<MigrationPersona>('amane_harmony');
 
@@ -218,6 +229,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   const [nfoBrowseOpen, setNfoBrowseOpen] = useState(false);
   const [nfoPathError, setNfoPathError] = useState('');
   const [nfoBusy, setNfoBusy] = useState(false);
+  const [cloudGuideOwner, setCloudGuideOwner] = useState<string | null>(null);
   const nfoSubmitLockRef = useRef(false);
 
   const resetNfoChoiceState = () => {
@@ -240,8 +252,13 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     setNfoProvider('local');
     setNfoName('');
     setNfoPath('');
+    setCloudGuideOwner(null);
     resetNfoChoiceState();
   }, [accountKey]);
+
+  useEffect(() => {
+    if (bossMode) setCloudGuideOwner(null);
+  }, [bossMode]);
 
   // --- Jvedio .sqlite 上传预检导入 ---
   const jvInputRef = useRef<HTMLInputElement | null>(null);
@@ -402,6 +419,8 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     const attachWord = serverEnv === 'docker' ? '只读挂载' : '只读接入';
     nfoSubmitLockRef.current = true;
     setNfoBusy(true);
+    const isSameSession = captureSession();
+    const startGuideScope = guideScopeId;
     try {
       const cleanName = nfoName.trim() || cleanPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '本地片库';
       const libKey = `nfo_${Date.now().toString(36)}`;
@@ -420,7 +439,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
         ...policy,
         ...(isStrmLocalSsd ? { config: { local_placeholders: true } } : {}),
       });
-      if (prevAccountKeyRef.current !== accountKey) return;
+      if (!isSameSession() || prevAccountKeyRef.current !== accountKey) return;
       setNfoName('');
       setNfoPath('');
       resetNfoChoiceState();
@@ -450,6 +469,9 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           'accent',
         );
       } else if (outcome === 'cloud_waiting') {
+        if (!bossModeRef.current && startGuideScope && !hasSeenCloudWaitingGuide(startGuideScope)) {
+          setCloudGuideOwner(startGuideScope);
+        }
         pushToast(
           `已按网盘映射${attachWord}「${cleanName}」，暂未扫描。到「片源」点开文件夹可修改位置或立即扫描`,
           'info',
@@ -1105,6 +1127,14 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               再去叠加同步 Emby 观影记忆 →
             </GlassCapsule>
           </div>
+          {cloudGuideOwner && cloudGuideOwner === guideScopeId && !bossMode ? (
+            <CloudWaitingGuide
+              scopeId={cloudGuideOwner}
+              showSourcesEntry
+              onGoSources={onGoLibrary}
+              onDismiss={() => setCloudGuideOwner(null)}
+            />
+          ) : null}
         </div>
       ) : null}
 

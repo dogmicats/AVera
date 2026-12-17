@@ -153,3 +153,31 @@ def test_idle_measurements_prefer_visible_and_exclude_remote(api,tmp_path,monkey
     assert probes==["visible.mp4"]
     found=browse(client,file_duration_known="yes")
     assert len(found)==1 and found[0]["file_fact"]["seconds"]==4 and found[0]["file_fact"]["codec"]=="h264"
+
+
+def test_length_prefers_one_matching_file_then_labels_metadata_and_keeps_unknown_last(api):
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home")
+        ids = [upsert_catalog_item(c, canonical_key=f"TIME-{i}", title=str(i), runtime_sec=d,
+                                   content_type="cn_selfie") for i, d in enumerate((7260, 79, 0, 54, 0, 99))]
+        media(c, ids[0], "/fixtures/01.mp4", 700, 29)
+        media(c, ids[1], "/fixtures/02.strm", 90, 87, is_strm=True, stream_ref="https://example.invalid/02")
+        media(c, ids[2], "/fixtures/03.mp4", 200, 0)
+        media(c, ids[4], "/fixtures/05.mp4", 210, 37, is_online=False)
+        media(c, ids[5], "/fixtures/06.mp4", 220, 0)
+        media(c, ids[5], "/fixtures/06-C.mp4", 300, 65)
+    for direction, indexes in (("asc", [0,4,3,5,1,2]), ("desc", [1,5,3,4,0,2])):
+        rows = [r for off in (0,2,4) for r in browse(client, sort="length",order=direction,limit=2,offset=off)]
+        assert [r["id"] for r in rows] == [ids[i] for i in indexes]
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[ids[0]]["file_fact"]["seconds"] == 29
+        assert "catalog_length_sec" not in by_id[ids[0]]
+        assert by_id[ids[1]]["file_fact"]["seconds"] is None
+        assert by_id[ids[1]]["catalog_length_sec"] == 79
+        assert by_id[ids[3]]["catalog_length_sec"] == 54
+        assert not by_id[ids[4]]["file_fact"]["online"]
+    assert [i["id"] for i in browse(client, sort="length", file_max_seconds=60)] == [ids[4],ids[0]]
+    assert [i["id"] for i in browse(client, sort="length", file_duration_known="yes")] == [ids[5],ids[4],ids[0]]
+    assert browse(client, sort="runtime")[0]["id"] == ids[0]
+    assert browse(client, sort="file_duration")[0]["id"] == ids[5]

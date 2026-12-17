@@ -57,6 +57,7 @@ CORE_SORTS: dict[str, tuple[str, str]] = {
     "score": ("_best_score", "desc"),
     "title": ("m.title COLLATE NOCASE", "asc"),
     "runtime": ("m.runtime_sec", "desc"),
+    "length": ("display_length", "desc"),
     "cast_age": ("_cast_age", "asc"),
     "random": ("RANDOM()", "desc"),
     "versions": ("_versions", "desc"),
@@ -1285,7 +1286,8 @@ class UnifiedQueryBuilder:
                         continue
 
                 selected = file_facts.choose(
-                    sinfo, facts_limits, sort_key, marks=req_marks_filter, sub=sub_raw, stock=stock,
+                    sinfo, facts_limits, "file_duration" if sort_key == "length" else sort_key,
+                    marks=req_marks_filter, sub=sub_raw, stock=stock,
                     online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed,
                 )
                 if facts_limits and not selected:
@@ -1347,6 +1349,11 @@ class UnifiedQueryBuilder:
                     return float(entry["score"])
                 if sort_key == "title":
                     return str(r["title"] or "").lower()
+                if sort_key == "length":
+                    # Only the sort may fall back. A measurement range has
+                    # already been checked on a single matching edition.
+                    seconds = (entry["fact"] or {}).get("seconds") or max(0, int(r["runtime_sec"] or 0))
+                    return (bool(seconds) == rev, seconds)
                 if sort_key == "runtime":
                     return int(r["runtime_sec"] or 0)
                 if sort_key in ("versions", "file_count"):
@@ -1571,6 +1578,8 @@ class UnifiedQueryBuilder:
                     "cast_total": e["cast_total"],
                 }
             card.update(e["dates"], file_fact=e["fact"])
+            if sort_key == "length" and not (e["fact"] or {}).get("seconds"):
+                card["catalog_length_sec"] = max(0, int(r["runtime_sec"] or 0))
             card["source_count"] = sinfo["count"]
             card["is_online"] = bool(sinfo["online"])
             card["has_metadata"] = bool(r.get("has_metadata") or r.get("plot") or r.get("studio") or r.get("release_date"))

@@ -2251,6 +2251,13 @@ class _DetailPageState extends State<DetailPage> {
     final resumeSec = playPlan?.resumeSec ?? 0.0;
     final directSourceTitle = playPlan?.directSource?.displaySourceTitle ?? '';
     final sourceSummary = d != null ? _sourceMetadataSummary(d) : '';
+    final headerDuration = formatDetailDuration(
+      sources: d?.sources ?? const [],
+      reportedSourceCount: d?.reportedSourceCount,
+      selectedFileKey: _defaultFileKey.isNotEmpty ? _defaultFileKey :
+          (showResume ? playPlan?.directSource?.fileKey ?? '' : ''),
+      metadataSeconds: item?.runtimeSec ?? 0,
+    );
     final showStoryEntry = _canShowStoryEntry(d);
     final showTrailers = app.capabilities.trailersEnabled &&
         (d?.trailers.isNotEmpty ?? false);
@@ -2539,7 +2546,7 @@ class _DetailPageState extends State<DetailPage> {
                                           Text(
                                             [
                                               if ((item?.releaseDate ?? '').isNotEmpty) dateText(item!.releaseDate),
-                                              if ((item?.runtimeSec ?? 0) > 0) runtimeText(item!.runtimeSec),
+                                              if (headerDuration.isNotEmpty) headerDuration,
                                               if ((item?.studio ?? '').isNotEmpty) item!.studio,
                                               if (sourceSummary.isNotEmpty) sourceSummary,
                                             ].join(' · '),

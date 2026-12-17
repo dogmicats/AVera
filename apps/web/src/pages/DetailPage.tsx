@@ -5,7 +5,7 @@ import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/Library
 import { MetadataRemoval } from '@/components/media/MetadataRemoval';
 import { describeOrigin, removeCatalogMetadata, restoreCatalogMetadata } from '@/api/catalogMetadata';
 import { MemoryImage } from '@/components/MemoryImage';
-import { formatFileBytes } from '@/components/FileFacts';
+import { detailLength, formatFileBytes } from '@/components/FileFacts';
 import { FileEvidence } from '@/components/FileEvidence';
 import React, { useEffect, useRef, useState } from 'react';
 import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
@@ -906,6 +906,13 @@ export const DetailPage: React.FC = () => {
       )
     : null;
 
+  const durationRows = new Map<number, MediaFile | MediaSourceItem>(detailSourceById);
+  for (const [id, file] of detailFileById) {
+    if (file.file_fact || !durationRows.has(id)) durationRows.set(id, file);
+  }
+  const heroDuration = detailLength([...durationRows.values()], parseMemorySourceId(
+    savedStreamKey || (canResume && resumeKeyMatched && !resumeUnconfirmed ? resumeKey : ''),
+  ), detail.runtime, detail.source_count);
   const heroResumeLabel = (() => {
     if (resumeUnconfirmed) return hasSegmentedParts ? '待选分段' : '待选版本';
     const resolvedResume = resumeKey
@@ -1686,9 +1693,9 @@ export const DetailPage: React.FC = () => {
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已手动编辑</span>
               ) : null}
               {detail.release ? <span className="text-xs text-[var(--text-dim)] tabular-nums">{detail.release}</span> : null}
-              {detail.runtime ? (
+              {heroDuration ? (
                 <span className="text-xs text-[var(--text-dim)] tabular-nums">
-                  {detail.runtime > 600 ? Math.round(detail.runtime / 60) + ' 分钟' : formatTime(detail.runtime)}
+                  {heroDuration}
                 </span>
               ) : null}
               {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}

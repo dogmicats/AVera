@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-from server.downloads import editions, inboxes, queue as q
+from server.downloads import editions, inboxes, order_routes, queue as q
 from server.downloads.providers import BOUND, Unavailable, account, call, task_destination
 from server.ingest.inventory import inventory_scope, source_condition
 
@@ -352,6 +352,10 @@ class Dispatch:
                 if (current["request_id"] != task["request_id"] or current["state"] != task["state"]
                         or current["migration_hold"]):
                     return current
+                if not query and response.get("state") == "not_accepted" and current["revision"] == task["revision"]:
+                    next_task = order_routes.handle_rejection(self.center, c, current, response)
+                    if next_task:
+                        return next_task
                 delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
                          "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
                 if changes.get("state") == "downloaded":

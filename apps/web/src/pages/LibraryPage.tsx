@@ -68,8 +68,7 @@ const SORT_OPTIONS = [
   { key: 'metadata_updated', label: '资料更新' },
   { key: 'release', label: '发行日期' },
   { key: 'file_size', label: '文件大小' },
-  { key: 'file_duration', label: '实测时长' },
-  { key: 'runtime', label: '资料片长' },
+  { key: 'length', label: '片长' },
   { key: 'score', label: '作品评分' },
   { key: 'myrating', label: '我的评分' },
   { key: 'number', label: '番号' },
@@ -257,6 +256,7 @@ export const LibraryPage: React.FC = () => {
   const [sort, setSortState] = useState(() => {
     try {
       const s = localStorage.getItem('avera_lib_sort');
+      if (s === 'file_duration' || s === 'runtime') return 'length';
       if (s && SORT_OPTIONS.some((o) => o.key === s)) return s;
     } catch {
       // ignore
@@ -1487,7 +1487,10 @@ export const LibraryPage: React.FC = () => {
             <label className="inline-flex items-center max-w-full rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] pl-3 pr-2 text-xs text-[var(--text-dim)]">
               <span className="shrink-0">排序：</span>
               <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="排序"
+                title="片长优先用文件实测时长，缺失时参考资料。仅看已测量的文件请用更多筛选。"
                 className="min-w-0 max-w-[14rem] py-2 cursor-pointer text-[var(--text-primary)] bg-[var(--bg-raised)]">
+                {sort === 'runtime' && <option hidden value="runtime">资料标注（旧分组）</option>}
+                {sort === 'file_duration' && <option hidden value="file_duration">仅按实测（旧分组）</option>}
                 {SORT_OPTIONS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
               </select>
             </label>

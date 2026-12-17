@@ -10,11 +10,18 @@ from dataclasses import dataclass
 from typing import Callable
 
 from server.db.connection import utc_now_iso
-from server.downloads import _actor, _assistant, _reviewing, queue as q
+from server.downloads import _actor, _assistant, _reviewing, batches, order_routes, queue as q
 from server.ingest.inventory import inventory_scope, source_condition
 from server.providers.base import MARK_ORDER, source_edition_marks
 
 _refresh = contextvars.ContextVar("edition_refresh", default=None)
+_verification = contextvars.ContextVar("edition_verification", default=None)
+
+
+def confirmed(registration, payload):
+    proof = _verification.get()
+    return bool(proof and proof[0] is registration and proof[1] == q.digest(payload)
+                and not _assistant.get() and not _reviewing.get())
 
 
 @dataclass(frozen=True)
@@ -24,6 +31,7 @@ class Target:
     revision: str
     verify: Callable
     refresh: Callable | None
+    batch_routes: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,7 +69,7 @@ class Upgrades:
         engine = self.center.dispatch
         return (engine.enabled or engine.upgrades_only) and not engine._stop.is_set()
 
-    def _routes(self, routes):
+    def _routes(self, routes, *, secondary=False):
         """Freeze exact protocol, service implementation and logical destination together."""
         if routes is None and not self.center.dispatch.upgrades_only:
             return "{}"
@@ -81,9 +89,16 @@ class Upgrades:
                 raise ValueError("原接收服务未就绪，请核对接收服务和目录。")
             checked[kind] = dict(provider=name, plugin_id=plugin, revision=entry["revision"],
                                  destination_key=folder, label=label)
+            if "backup" in src:
+                if secondary or not self.center.dispatch.upgrades_only:
+                    raise ValueError("仅支持一个明确授权的备用接收器。")
+                fallback = json.loads(self._routes({kind: src["backup"]}, secondary=True))[kind]
+                if fallback["provider"] == name or fallback["destination_key"] != folder:
+                    raise ValueError("备用接收器需要独立服务及相同的用途。")
+                checked[kind]["backup"] = fallback
         return json.dumps(checked, sort_keys=True)
 
-    def _check_route(self, c, uid, grant, payload):
+    def _check_route(self, c, uid, grant, payload, *, existing=False, preview=False):
         row = c.execute("SELECT routes_json FROM download_upgrade_permissions WHERE user_id=? AND grant_id=?",
                         (uid, grant)).fetchone()
         routes = json.loads(row[0]) if row else {}
@@ -92,10 +107,15 @@ class Upgrades:
         ident = q.resource_identity(payload.get("uri", ""))
         kind = "magnet" if ident.startswith("bt:") else "ed2k" if ident.startswith("ed:") else None
         route = routes.get(kind)
-        if (not route or route["provider"] != payload["provider"]
+        if existing:
+            route = order_routes.pinned_route(c, payload, grant, route)
+        elif route and _refresh.get():
+            route = batches.override(self.center, c, uid, grant, _refresh.get()[2]) or route
+        if (not route or (not preview and route["provider"] != payload["provider"])
                 or route["destination_key"] != payload["destination_key"]
                 or not self._matches(route)):
             raise PermissionError("资源、目录或接收服务与授权不符。")
+        return route
 
     def _matches(self, route):
         entry = self.plugins._download_providers.get(route["provider"])
@@ -115,17 +135,50 @@ class Upgrades:
 
     def providers(self, c, uid):
         return {r["provider"] for row in self._for_user(c, uid)
-                for r in json.loads(row["routes_json"]).values()}
+                for r in order_routes.choices(json.loads(row["routes_json"]))}
 
     def destinations(self, c, uid, provider):
         return {r["destination_key"]: r["label"] for row in self._for_user(c, uid)
-                for r in json.loads(row["routes_json"]).values()
+                for r in order_routes.choices(json.loads(row["routes_json"]))
                 if r["provider"] == provider and self._matches(r)}
 
     def routes(self, c, uid):
-        return [dict(protocol=kind, provider=r["provider"], label=r["label"])
-                for row in self._for_user(c, uid)
-                for kind, r in json.loads(row["routes_json"]).items()]
+        from server.downloads.providers import account
+        result = []
+        for row in self._for_user(c, uid):
+            mark = row["target_mark"]
+            facts = dict(marks=[mark], source="plugin", decision="selected", purpose="upgrade")
+            try:
+                selected = batches.override(self.center, c, uid, row["grant_id"])
+            except PermissionError:
+                # A missing personal destination is not permission to show the default instead.
+                continue
+            for kind, route in json.loads(row["routes_json"]).items():
+                route = selected or route
+                pid = route["provider"]
+                item = dict(protocol=kind, provider=pid, label=route["label"], target_mark=mark, name=pid,
+                            folder="", state="unavailable", fallback="", exact=False)
+                result.append(item)
+                if not self._matches(route):
+                    continue
+                entry = self.plugins._download_providers[pid]
+                if not q.matches(c, uid, pid, entry):
+                    continue
+                place = self.center.directories.choose(c, uid, pid, entry, facts, route["destination_key"],
+                                                       override=route["destination_key"] if selected else "")
+                prefs = self.center.directories.snapshot(c, uid, pid, entry)
+                exact = not place["needs_review"]
+                for rule in ([] if selected else prefs["rules"]):
+                    if any(rule.get(key) and rule[key] != facts[key] for key in ("source","decision","purpose")):
+                        continue
+                    if set(rule["marks"]) <= {mark}:
+                        break
+                    exact = False
+                item.update(name=place["service"], state=account(c, uid, pid).get("state","waiting_login"),
+                            folder=place["folder"] if exact else "", exact=exact,
+                            fallback=order_routes.backup_label(order_routes.backup_for(self.center, c, uid, route, facts))
+                            if exact else "")
+        return result
 
     def status(self, c, uid):
         if not self.center.dispatch.upgrades_only or c.execute(
@@ -232,7 +285,7 @@ class Upgrades:
                     raise PermissionError("请明确绑定接收规则。")
             if not entry.refresh:
                 raise ValueError("此插件不提供版本更新检查。")
-            token = _refresh.set((key, grant))
+            token = _refresh.set((key, grant, secrets.token_hex(16)))
             try:
                 result = entry.refresh()
             finally:
@@ -268,9 +321,29 @@ class Upgrades:
     def _proof(target, payload):
         fields = ("user_id", "canonical_key", "source_ref", "resource_id", "target_mark", "provider", "destination_key")
         try:
-            return target.verify({k: payload[k] for k in fields}) is True
+            verified = {k: payload[k] for k in fields}
+            token = _verification.set((target, q.digest(verified)))
+            try:
+                return target.verify(verified) is True
+            finally:
+                _verification.reset(token)
         except Exception:
             return False
+
+    def resolve(self, c, payload, *, mark, plugin_id, registration):
+        """Only the registered source inside its own refresh may preview the owner's choice."""
+        q.require_write(c)
+        uid = payload.get("user_id")
+        key = key_for(uid, plugin_id, mark)
+        context = _refresh.get()
+        if (_assistant.get() or _reviewing.get() or _actor.get() or not self.enabled or not context
+                or context[0] != key or not self.center.dispatch.upgrades_only):
+            raise PermissionError
+        target, grant = self._authorized(c, key, context[1])
+        if target is not registration or not target.batch_routes:
+            raise PermissionError
+        route = self._check_route(c, uid, grant, payload, preview=True)
+        return {k: route[k] for k in ("provider", "destination_key")}
 
     def enqueue(self, c, payload, *, mark, plugin_id, registration):
         q.require_write(c)
@@ -294,21 +367,24 @@ class Upgrades:
         rk = q.resource_key(payload.get("uri") or "")
         if provider in ("bridge", "pending") or (payload.get("resource_id") not in (None, rk)):
             raise ValueError("请选择有效资源和明确的接收服务。")
-        self._check_route(c, uid, grant, payload)
+        route = self._check_route(c, uid, grant, payload)
         seen = self.edition(uid, ck, mark)
         if not seen or seen.present:
             raise ValueError("原作品不唯一、不可见或已收录该版本。")
         if not self._proof(target, dict(payload, resource_id=rk, target_mark=mark)):
             raise ValueError("目标版本缺少已核实的资源。")
         entry = self.plugins._download_providers.get(provider, {})
-        return self.center.planning.upgrade(c, dict(payload), mark, seen.item_id, entry, plugin_id, grant)
+        result = self.center.planning.upgrade(c, dict(payload), mark, seen.item_id, entry, plugin_id, grant, route)
+        if result["created"] and route and route.get("batch"):
+            batches.record(c, uid, grant, context[2], q.safe_text(entry.get("name"), 48))
+        return result
 
     def check(self, c, task):
         """Run after the task revision check and before reserving an external request."""
         key = key_for(task["user_id"], task["origin"], task["target_mark"])
         try:
             entry, grant = self._authorized(c, key, task["upgrade_grant"])
-            self._check_route(c, task["user_id"], grant, task)
+            self._check_route(c, task["user_id"], grant, task, existing=True)
             if self.center.dispatch.upgrades_only:
                 last, error = c.execute("SELECT last_success,refresh_error FROM download_upgrade_permissions "
                                         "WHERE grant_id=?", (grant,)).fetchone()

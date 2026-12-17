@@ -8,7 +8,7 @@ import json
 import time
 
 from server.db.connection import utc_now_iso
-from server.downloads import editions, queue as q
+from server.downloads import editions, order_routes, queue as q
 from server.downloads.directories import DECISIONS, PURPOSES, digest, source_code
 from server.downloads.links import Resource, pool_resource, filename, file_marks
 from server.downloads.providers import BOUND, DEFAULT_DIRECTORY, Unavailable, account, destination
@@ -28,6 +28,8 @@ class Choice:
     result: dict
     exception: bool
     source_ref: str
+    approval: dict | None
+    backup: dict | None
 
 
 def explain(purpose, marks, rule, protocol_name, *, automatic=False):
@@ -40,6 +42,7 @@ def explain(purpose, marks, rule, protocol_name, *, automatic=False):
     else:
         reason = "保留原片，另存" + (version or "所选版本")
     where = ("只对这一笔生效" if rule == "仅本次指定" else
+             "按本批指定的网盘保存" if rule == "本人指定本批去向" else
              "按文件夹偏好保存" if rule.startswith("目录规则") else
              "使用默认文件夹" if rule == "对应的默认目录" else "")
     return "。".join(v for v in (f"{kind} · {reason}" if kind else reason, where) if v) + "。"
@@ -59,8 +62,9 @@ def display(c, uid, tasks):
         "SELECT i.*,CASE WHEN lower(t.uri) LIKE 'ed2k:%' THEN 'ed2k' "
         "WHEN lower(t.uri) LIKE 'magnet:%' THEN 'magnet' ELSE '' END AS protocol,"
         "t.folder_id='' AND t.request_id='' AND t.remote_id='' AND t.state='waiting_destination' "
-        "AND t.issue='' AND t.migration_hold=0 AND i.folder_name='' AS vacant "
+        "AND t.issue='' AND t.migration_hold=0 AND i.folder_name='' AS vacant, r.backup_json, r.rejected_digest "
         "FROM download_intents i JOIN download_tasks t ON t.user_id=i.user_id AND t.task_id=i.task_id "
+        "LEFT JOIN download_order_routes r ON r.user_id=i.user_id AND r.task_id=i.task_id "
         "WHERE i.user_id=? AND i.task_id IN (SELECT value FROM json_each(?))",
         (uid, json.dumps(list(index))),
     ):
@@ -69,6 +73,10 @@ def display(c, uid, tasks):
         intent.update(protocol=row["protocol"], explanation=explain(
             row["purpose"], intent["marks"], row["rule"], row["protocol"],
             automatic=row["decision"] == DECISIONS["authorized"]))
+        if row["rejected_digest"]:
+            intent["fallback"] = "首选服务发送前已明确拒收，现由备用服务接收。"
+        elif row["backup_json"] and task["state"] in q.WAIT and row["backup_json"] != "{}":
+            intent["fallback"] = order_routes.backup_note(json.loads(row["backup_json"]))
         if row["vacant"] and row["decision"] == DECISIONS["selected"]:
             task["can_choose_folder"] = True
 
@@ -103,6 +111,7 @@ class Planning:
         if restricted != bool(revision):
             raise PermissionError
         proof = ""
+        route = None
         slot = DEFAULT_DIRECTORY
         entry = entries.get(pid)
         if restricted:
@@ -124,7 +133,7 @@ class Planning:
         if entry.get("authorization") == "account":
             from server.downloads.upgrades import _admin
             _admin(c, uid)
-        return proof, slot, entry
+        return proof, slot, entry, route
 
     def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="",
              use_route=False, selection_revision="", folder_key="", once_folder_id="", session=None):
@@ -138,7 +147,7 @@ class Planning:
                 raise ValueError
             res = pool_resource(c, uid, item_id, selected_uri, sending=True)
         self.center.links.check(uid, res)
-        proof, slot, entry = self._service(c, uid, provider, res, use_route, selection_revision, entries)
+        proof, slot, entry, approval = self._service(c, uid, provider, res, use_route, selection_revision, entries)
         seen = editions.inspect(self.center, uid, res.key, res.marks)
         # An explicit upgrade target is evidence of purpose only for an owned
         # work. It never grants the right to use a background upgrade route.
@@ -157,6 +166,8 @@ class Planning:
                          revision=digest(route["revision"], token), needs_review=False)
         rk = q.resource_key(res.uri)
         ref = f"pool:{res.item_id}" if res.item_id else "saved:" + link_id
+        backup = order_routes.backup_for(self.center, c, uid, approval, facts) if (
+            proof and not once_folder_id and not folder_key and route["folder"]) else None
         status = ""
         if not res.key:
             status = "无法确认所属作品。可先复制到其他工具，或从影片、订阅池选择带作品编号的链接。"
@@ -193,6 +204,8 @@ class Planning:
         result["explanation"] = explain(result["purpose"], result["marks"], result["rule"], result["protocol"])
         if not result["folder"]:
             result["explanation"] = result["explanation"].removesuffix("使用默认文件夹。")
+        if backup and not status:
+            result["fallback"] = order_routes.backup_note(backup)
         if status:
             result["note"] = status
         elif not (self.center.dispatch.enabled or proof):
@@ -211,9 +224,9 @@ class Planning:
         # original choice unless the user actually requested another location.
         result["revision"] = digest(uid, res.key, res.item_id, link_id, res.catalog_id, ref,
                                     hashlib.sha256(res.uri.encode()).hexdigest(), proof, slot, use_route,
-                                    selection_revision, seen.item_id, result)
+                                    selection_revision, seen.item_id, result, backup)
         return Choice(res, provider, entry["plugin_id"], slot, proof, seen.item_id, result,
-                      bool(link_id or folder_key or once_folder_id or seen.item_id or route["rule"] != "对应的默认目录"), ref)
+                      bool(link_id or folder_key or once_folder_id or seen.item_id or backup or route["rule"] != "对应的默认目录"), ref, approval, backup)
 
     def preview(self, uid, picks, *, session=None):
         output = []
@@ -279,6 +292,7 @@ class Planning:
                     ref = account(c, uid, choice.provider)["account_ref"]
                     result = dict(result, folder_key=q.once_key(uid, choice.provider, ref, one))
                 record(c, uid, tid, result, choice.original, one)
+                order_routes.stamp(c, q.get_task(c, uid, tid), choice.proof, choice.approval, choice.backup)
                 if res.item_id:
                     row = c.execute("SELECT channel FROM subscription_pool_items WHERE id=? AND user_id=?",
                                     (res.item_id, uid)).fetchone()
@@ -336,7 +350,7 @@ class Planning:
                 display(c, uid, [out])
                 return out
 
-    def upgrade(self, c, data, mark, original, entry, origin, grant):
+    def upgrade(self, c, data, mark, original, entry, origin, grant, approval=None):
         """The verified issuer fixes service and scope. A folder rule cannot alter these."""
         uid, pid = data["user_id"], data["provider"]
         mode = data.get("decision_mode", "authorized")
@@ -347,7 +361,11 @@ class Planning:
             raise ValueError("文件版本与已核对的来源冲突。")
         marks.add(mark)
         facts = dict(source="plugin", decision=mode, purpose="upgrade", marks=sorted(marks))
-        route = self.center.directories.choose(c, uid, pid, entry, facts, data["destination_key"], allow_missing=True)
+        batch = approval and approval.get("batch")
+        route = self.center.directories.choose(c, uid, pid, entry, facts, data["destination_key"],
+                                               override=data["destination_key"] if batch else "", allow_missing=True)
+        if batch:
+            route["rule"] = "本人指定本批去向"
         if route["needs_review"]:
             raise ValueError("请先核对接收目录。")
         result = q.enqueue(c, data, origin=origin, provider_plugin=entry.get("plugin_id", ""),
@@ -356,5 +374,8 @@ class Planning:
             tid = result["task_id"]
             record(c, uid, tid, dict(source="插件清单", decision=DECISIONS[mode], purpose="洗版",
                                    marks=sorted(marks), library="已有其他版本，原片保留", **route), original)
-            result.update(q.present(q.get_task(c, uid, tid), internal=True))
+            task = q.get_task(c, uid, tid)
+            backup = order_routes.backup_for(self.center, c, uid, approval, facts) if route["folder"] else None
+            order_routes.stamp(c, task, grant, approval, backup)
+            result.update(q.present(task, internal=True))
         return result

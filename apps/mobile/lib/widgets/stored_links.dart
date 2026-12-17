@@ -8,6 +8,7 @@ import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
+import 'one_order_folder.dart';
 
 const int _kLinksPageSize = 30;
 const int _kMaxSelectLinks = 50;
@@ -72,6 +73,25 @@ Widget _linkPill(String text, Color bg, Color fg, {Color? border}) => Container(
       ),
     );
 
+String _previewStatusLine(SelectionPreviewItem item, String folder) {
+  switch (item.serviceState) {
+    case 'waiting_login':
+      return '等待服务登录完成后才能提交';
+    case 'waiting_destination':
+      return '尚未选定保存文件夹，确认后会在原单等候';
+    case 'waiting_quota':
+      return '当前等待服务配额恢复';
+    case 'waiting_space':
+      return '当前等待目标可用空间';
+    case 'unavailable':
+      return '当前服务暂不可用';
+  }
+  if (folder.isEmpty) return '尚未选定保存文件夹，确认后会在原单等候';
+  if (item.autoSubmit == true) return '确认后留出一分钟撤回，随后按规则自动提交';
+  if (item.autoSubmit == false) return '确认后先加入队列等候，不会立即自动提交';
+  return '';
+}
+
 Widget _intentFactsView(
   AveraPalette pal,
   SelectionPreviewItem item, {
@@ -83,33 +103,28 @@ Widget _intentFactsView(
   final service = _safeText(intent.service, fallback: _safeText(item.provider));
   final folder = _safeText(intent.folder);
   final destLabel = _safeText(intent.destinationLabel);
+  final explanation = _safeText(intent.explanation);
+  final fallback = _safeText(intent.fallback);
   final library = _safeText(intent.library);
   final source = _safeText(intent.source);
   final decision = _safeText(intent.decision);
   final purpose = _safeText(intent.purpose);
   final rule = _safeText(intent.rule);
   final note = _safeText(item.note);
-  final folderDisplay = folder.isNotEmpty
-      ? (destLabel.isNotEmpty && destLabel != folder ? '$destLabel · $folder' : folder)
-      : destLabel;
-
-  Widget kv(String k, String v) => Padding(
-        padding: const EdgeInsets.only(top: 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('$k：', style: const TextStyle(fontSize: 12, color: AveraTokens.textFaint)),
-            Expanded(
-              child: Text(
-                v,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12, color: AveraTokens.textPrimary),
-              ),
-            ),
-          ],
-        ),
-      );
+  final routeLine = formatServiceFolderLine(
+    service: service,
+    folder: folder,
+    destinationLabel: destLabel,
+  );
+  final missingFolder = folder.isEmpty && destLabel.isEmpty;
+  final statusLine = _previewStatusLine(item, folder.isNotEmpty ? folder : destLabel);
+  final secondaryMeta = <String>[
+    if (source.isNotEmpty) '来源：$source',
+    if (decision.isNotEmpty) '决定：$decision',
+    if (purpose.isNotEmpty && purpose != decision) '用途：$purpose',
+    if (library.isNotEmpty) '片库：$library',
+    if (rule.isNotEmpty) '规则：$rule',
+  ].join(' · ');
 
   return Container(
     width: double.infinity,
@@ -123,40 +138,87 @@ Widget _intentFactsView(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (showHeader) ...[
-          Text(
-            title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+                ),
+              ),
+              if (item.existing) ...[
+                const SizedBox(width: 6),
+                _linkPill('已有记录', AveraTokens.gold.withValues(alpha: 0.14), AveraTokens.gold,
+                    border: AveraTokens.gold.withValues(alpha: 0.34)),
+              ],
+            ],
           ),
           const SizedBox(height: 6),
         ],
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (number.isNotEmpty && number != title)
-              _linkPill(number, pal.cardHi, pal.ink, border: AveraTokens.stroke),
-            if (item.existing)
-              _linkPill('已有记录', AveraTokens.gold.withValues(alpha: 0.14), AveraTokens.gold,
-                  border: AveraTokens.gold.withValues(alpha: 0.34)),
-            if (decision.isNotEmpty)
-              _linkPill(decision, pal.soft, pal.ink, border: pal.ink.withValues(alpha: 0.28)),
-            if (purpose.isNotEmpty && purpose != decision)
-              _linkPill(purpose, pal.cardHi, AveraTokens.textPrimary, border: AveraTokens.stroke),
-            for (final m in intent.marks)
-              if (_safeText(m).isNotEmpty)
-                _linkPill(_safeText(m), pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
+            Icon(
+              Icons.folder_outlined,
+              size: 16,
+              color: missingFolder ? AveraTokens.gold : pal.ink,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                routeLine,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: missingFolder ? AveraTokens.gold : AveraTokens.textPrimary,
+                ),
+              ),
+            ),
           ],
         ),
-        if (service.isNotEmpty) kv('服务', service),
-        if (folderDisplay.isNotEmpty) kv('目录', folderDisplay),
-        if (library.isNotEmpty) kv('片库', library),
-        if (source.isNotEmpty) kv('来源', source),
-        if (rule.isNotEmpty) kv('规则', rule),
+        if (statusLine.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              statusLine,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: (item.serviceState.startsWith('waiting_') || missingFolder)
+                    ? AveraTokens.gold
+                    : pal.ink,
+              ),
+            ),
+          ),
+        if (explanation.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              explanation,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.35),
+            ),
+          ),
+        if (fallback.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              fallback,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: AveraTokens.gold, height: 1.35),
+            ),
+          ),
         if (note.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.only(top: 6),
+            padding: const EdgeInsets.only(top: 5),
             child: Text(
               note,
               maxLines: 3,
@@ -167,6 +229,35 @@ Widget _intentFactsView(
               ),
             ),
           ),
+        if (secondaryMeta.isNotEmpty ||
+            (number.isNotEmpty && number != title) ||
+            intent.marks.any((m) => _safeText(m).isNotEmpty)) ...[
+          const SizedBox(height: 8),
+          const Divider(height: 1, color: AveraTokens.stroke),
+          const SizedBox(height: 6),
+          if (secondaryMeta.isNotEmpty)
+            Text(
+              secondaryMeta,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint, height: 1.35),
+            ),
+          if ((number.isNotEmpty && number != title) ||
+              intent.marks.any((m) => _safeText(m).isNotEmpty)) ...[
+            if (secondaryMeta.isNotEmpty) const SizedBox(height: 5),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                if (number.isNotEmpty && number != title)
+                  _linkPill(number, pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
+                for (final m in intent.marks)
+                  if (_safeText(m).isNotEmpty)
+                    _linkPill(_safeText(m), pal.cardHi, AveraTokens.textDim, border: AveraTokens.stroke),
+              ],
+            ),
+          ],
+        ],
       ],
     ),
   );
@@ -180,8 +271,26 @@ Future<({String planRevision, String folderKey})?> showSingleDownloadPreviewShee
   String confirmLabel = '确认加入下载中心',
   String footerHint = '确认后将加入下载队列并留出一分钟撤回；若未连账号或未设目录将在原单等候。',
 }) async {
+  final res = await showSingleDownloadPreviewWithOnceFolderSheet(
+    context,
+    initialDraft: initialDraft,
+    confirmLabel: confirmLabel,
+    footerHint: footerHint,
+  );
+  if (res == null) return null;
+  return (planRevision: res.planRevision, folderKey: res.folderKey);
+}
+
+/// Companion single-item preview sheet supporting one-order folder choice (`once_folder_id`).
+Future<({String planRevision, String folderKey, String onceFolderId})?>
+    showSingleDownloadPreviewWithOnceFolderSheet(
+  BuildContext context, {
+  required SelectionDraft initialDraft,
+  String confirmLabel = '确认加入下载中心',
+  String footerHint = '确认后将加入下载队列并留出一分钟撤回；若未连账号或未设目录将在原单等候。',
+}) async {
   final pal = _linksPaletteOf(context);
-  return showModalBottomSheet<({String planRevision, String folderKey})>(
+  return showModalBottomSheet<({String planRevision, String folderKey, String onceFolderId})>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -219,6 +328,7 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
   String? _error;
   late SelectionDraft _draft;
   SelectionPreviewItem? _preview;
+  String _onceFolderLabel = '';
 
   @override
   void initState() {
@@ -267,7 +377,12 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
     super.dispose();
   }
 
-  Future<void> _fetchPreview({String? folderKey}) async {
+  Future<void> _fetchPreview({
+    String? folderKey,
+    String? onceFolderId,
+    String? onceFolderLabel,
+    bool clearOverride = false,
+  }) async {
     if (!mounted) return;
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn || !app.api.hasAuth) {
@@ -276,9 +391,23 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
     }
     final captured = _sessionKey;
     final seq = ++_seq;
-    final nextDraft = folderKey != null ? _draft.copyWith(folderKey: folderKey) : _draft;
+    final SelectionDraft nextDraft;
+    var nextOnceLabel = _onceFolderLabel;
+    if (onceFolderId != null && onceFolderId.isNotEmpty) {
+      nextDraft = _draft.copyWith(clearFolderKey: true, onceFolderId: onceFolderId);
+      nextOnceLabel = onceFolderLabel ?? '';
+    } else if (clearOverride) {
+      nextDraft = _draft.copyWith(clearFolderKey: true, clearOnceFolderId: true);
+      nextOnceLabel = '';
+    } else if (folderKey != null) {
+      nextDraft = _draft.copyWith(folderKey: folderKey, clearOnceFolderId: true);
+      nextOnceLabel = '';
+    } else {
+      nextDraft = _draft;
+    }
     setState(() {
       _draft = nextDraft;
+      _onceFolderLabel = nextOnceLabel;
       _loading = true;
       _error = null;
       _preview = null;
@@ -294,9 +423,15 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
         });
         return;
       }
+      final usingOnce = (nextDraft.onceFolderId ?? '').trim().isNotEmpty;
       setState(() {
         _preview = item;
-        _draft = nextDraft.copyWith(folderKey: item.folderKey.isNotEmpty ? item.folderKey : nextDraft.folderKey);
+        _draft = usingOnce
+            ? nextDraft
+            : nextDraft.copyWith(
+                folderKey: item.folderKey.isNotEmpty ? item.folderKey : nextDraft.folderKey,
+                clearOnceFolderId: true,
+              );
         _loading = false;
       });
     } catch (_) {
@@ -308,11 +443,31 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
     }
   }
 
+  Future<void> _pickOnceFolder(SelectionPreviewItem preview) async {
+    final providerId = preview.provider.isNotEmpty ? preview.provider : _draft.provider;
+    if (_loading || !preview.canChooseFolder || providerId.isEmpty) return;
+    final captured = _sessionKey;
+    final serviceName = _safeText(preview.intent.service, fallback: providerId);
+    final picked = await showOneOrderFolderPickerSheet(
+      context,
+      providerId: providerId,
+      providerName: serviceName,
+      title: '只为这次选文件夹',
+      subtitle: '仅对当前这一笔生效，不修改任何默认目录。',
+      confirmButtonLabel: '使用此文件夹',
+    );
+    if (picked == null || !mounted || _linksSessionKeyOf(AveraAppScope.of(context)) != captured) {
+      return;
+    }
+    unawaited(_fetchPreview(onceFolderId: picked.id, onceFolderLabel: picked.path));
+  }
+
   @override
   Widget build(BuildContext context) {
     final pal = _linksPaletteOf(context);
     final preview = _preview;
-    final activeFolderKey = _draft.folderKey ?? preview?.folderKey ?? '';
+    final onceFolderId = (_draft.onceFolderId ?? '').trim();
+    final activeFolderKey = onceFolderId.isEmpty ? (_draft.folderKey ?? preview?.folderKey ?? '') : '';
     final canConfirm = !_loading &&
         _error == null &&
         preview != null &&
@@ -400,10 +555,51 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
                         )
                       else if (preview != null) ...[
                         _intentFactsView(pal, preview),
+                        if (preview.canChooseFolder &&
+                            (preview.provider.isNotEmpty || _draft.provider.isNotEmpty)) ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  backgroundColor: pal.cardHi,
+                                  foregroundColor: AveraTokens.textPrimary,
+                                  side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+                                ),
+                                onPressed: _loading ? null : () => _pickOnceFolder(preview),
+                                icon: const Icon(Icons.folder_open_outlined, size: 15),
+                                label: Text(onceFolderId.isNotEmpty ? '重选本次文件夹' : '只为这次选文件夹'),
+                              ),
+                              if (onceFolderId.isNotEmpty)
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    foregroundColor: AveraTokens.textDim,
+                                  ),
+                                  onPressed: _loading ? null : () => _fetchPreview(clearOverride: true),
+                                  child: const Text('恢复默认'),
+                                ),
+                            ],
+                          ),
+                          if (onceFolderId.isNotEmpty && _onceFolderLabel.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                '仅本次使用 $_onceFolderLabel（不修改默认目录）',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11.5, color: pal.ink),
+                              ),
+                            ),
+                        ],
                         if (preview.destinations.length > 1) ...[
                           const SizedBox(height: 12),
                           const Text(
-                            '临时切换目录（切换后需重新预览）',
+                            '已设目录预设（切换后重新预览）',
                             style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
                           ),
                           const SizedBox(height: 6),
@@ -415,23 +611,27 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
                                 ChoiceChip(
                                   showCheckmark: false,
                                   label: Text(d.displayText, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  selected: activeFolderKey == d.key,
+                                  selected: onceFolderId.isEmpty && activeFolderKey == d.key,
                                   backgroundColor: pal.card,
                                   selectedColor: pal.soft,
                                   side: BorderSide(
-                                    color: activeFolderKey == d.key
+                                    color: (onceFolderId.isEmpty && activeFolderKey == d.key)
                                         ? pal.ink.withValues(alpha: 0.42)
                                         : AveraTokens.stroke,
                                     width: 0.75,
                                   ),
                                   labelStyle: TextStyle(
-                                    color: activeFolderKey == d.key ? pal.ink : AveraTokens.textPrimary,
+                                    color: (onceFolderId.isEmpty && activeFolderKey == d.key)
+                                        ? pal.ink
+                                        : AveraTokens.textPrimary,
                                     fontSize: 12,
                                   ),
                                   onSelected: _loading
                                       ? null
                                       : (picked) {
-                                          if (!picked || activeFolderKey == d.key) return;
+                                          if (!picked || (onceFolderId.isEmpty && activeFolderKey == d.key)) {
+                                            return;
+                                          }
                                           unawaited(_fetchPreview(folderKey: d.key));
                                         },
                                 ),
@@ -473,7 +673,8 @@ class _SinglePreviewSheetState extends State<_SinglePreviewSheet> with WidgetsBi
                     onPressed: canConfirm
                         ? () => Navigator.of(context).pop((
                               planRevision: preview.revision,
-                              folderKey: activeFolderKey,
+                              folderKey: onceFolderId.isEmpty ? activeFolderKey : '',
+                              onceFolderId: onceFolderId,
                             ))
                         : null,
                     child: Text(widget.confirmLabel),
@@ -515,7 +716,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
   final Set<String> _selectedIds = <String>{};
   DownloadChoices? _choices;
   final TextEditingController _searchCtrl = TextEditingController();
-  final Set<BuildContext?> _openOverlays = <BuildContext?>{};
+  final _openOverlays = <Object, BuildContext>{};
 
   @override
   void initState() {
@@ -581,7 +782,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
   }
 
   void _dismissOverlays() {
-    final copy = List<BuildContext?>.from(_openOverlays);
+    final copy = _openOverlays.values.toList();
     _openOverlays.clear();
     for (final ctx in copy.reversed) {
       _removeRouteSafe(ctx);
@@ -747,12 +948,11 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
 
   Future<void> _showManualCopyFallback(String text, int count) async {
     final pal = _linksPaletteOf(context);
-    BuildContext? dialogCtx;
+    final dialogKey = Object();
     await showDialog<void>(
       context: context,
       builder: (ctx) {
-        dialogCtx = ctx;
-        _openOverlays.add(ctx);
+        _openOverlays[dialogKey] = ctx;
         return AlertDialog(
           backgroundColor: pal.bgRaised,
           shape: RoundedRectangleBorder(
@@ -794,19 +994,18 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
         );
       },
     );
-    _openOverlays.remove(dialogCtx);
+    _openOverlays.remove(dialogKey);
   }
 
   Future<void> _removeLinks(List<String> ids) async {
     if (_busy || ids.isEmpty || !_sameSession(_sessionKey)) return;
     final pal = _linksPaletteOf(context);
     final captured = _sessionKey;
-    BuildContext? dialogCtx;
+    final dialogKey = Object();
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) {
-        dialogCtx = ctx;
-        _openOverlays.add(ctx);
+        _openOverlays[dialogKey] = ctx;
         return AlertDialog(
           backgroundColor: pal.bgRaised,
           shape: RoundedRectangleBorder(
@@ -836,7 +1035,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
         );
       },
     );
-    _openOverlays.remove(dialogCtx);
+    _openOverlays.remove(dialogKey);
     if (!mounted || ok != true || !_sameSession(captured)) return;
 
     final op = ++_opSeq;
@@ -866,13 +1065,12 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
     var uri = '', title = '';
     String? inlineErr;
     var saving = false;
-    BuildContext? dialogCtx;
+    final dialogKey = Object();
 
     final saved = await showDialog<bool>(
       context: context,
       builder: (ctx) {
-        dialogCtx = ctx;
-        _openOverlays.add(ctx);
+        _openOverlays[dialogKey] = ctx;
         return StatefulBuilder(
           builder: (ctx, setModal) => AlertDialog(
             backgroundColor: pal.bgRaised,
@@ -984,7 +1182,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
         );
       },
     );
-    _openOverlays.remove(dialogCtx);
+    _openOverlays.remove(dialogKey);
     uri = title = '';
     if (saved == true && mounted && _sameSession(captured)) {
       _toast('链接已保存，尚未下载');
@@ -1022,16 +1220,20 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
     final captured = _sessionKey;
     final isRestricted = choices.restricted;
 
-    // Select service/route mode for unrestricted environment.
-    var spec = 'preferred';
+    // Pre-select ONLY protocol route or a single legal service; never guess among multiple services.
+    var spec = '';
     if (!isRestricted) {
       final anyRoute = targets.any((t) => choices.routeForProtocol(t.protocol) != null);
-      if (!anyRoute && choices.services.isNotEmpty) {
+      if (anyRoute) {
+        spec = 'preferred';
+      } else if (choices.services.length == 1) {
         spec = 'service/${choices.services.first.id}';
       }
     }
 
-    List<SelectionDraft> buildDrafts({String? folderKey}) {
+    List<SelectionDraft> buildDrafts({String? folderKey, String? onceFolderId}) {
+      final cleanOnce = onceFolderId?.trim() ?? '';
+      final cleanFk = cleanOnce.isEmpty ? folderKey : null;
       final drafts = <SelectionDraft>[];
       for (final item in targets) {
         if (isRestricted) {
@@ -1043,7 +1245,8 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
               provider: rule.provider,
               useRoute: false,
               selectionRevision: sel.revision,
-              folderKey: folderKey,
+              folderKey: cleanFk,
+              onceFolderId: cleanOnce.isNotEmpty ? cleanOnce : null,
             ));
           }
         } else if (spec == 'preferred') {
@@ -1053,7 +1256,8 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
               linkId: item.id,
               provider: route,
               useRoute: true,
-              folderKey: folderKey,
+              folderKey: cleanFk,
+              onceFolderId: cleanOnce.isNotEmpty ? cleanOnce : null,
             ));
           }
         } else if (spec.startsWith('service/')) {
@@ -1064,7 +1268,8 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
               linkId: item.id,
               provider: svc.id,
               useRoute: false,
-              folderKey: folderKey,
+              folderKey: cleanFk,
+              onceFolderId: cleanOnce.isNotEmpty ? cleanOnce : null,
             ));
           }
         }
@@ -1077,9 +1282,11 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
     String? previewErr;
     SelectionPreviewResponse? response;
     String activeFolderKey = '';
+    String activeOnceFolderId = '';
+    String activeOnceFolderLabel = '';
     int previewSeq = 0;
     StateSetter? sheetChange;
-    BuildContext? sheetCtxRef;
+    final sheetKey = Object();
     var closed = false;
 
     void setSheet(VoidCallback fn) {
@@ -1087,22 +1294,52 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
       sheetChange != null ? sheetChange!(fn) : fn();
     }
 
-    Future<void> runPreview({String? nextFolderKey}) async {
+    Future<void> runPreview({
+      String? nextFolderKey,
+      String? nextOnceFolderId,
+      String? nextOnceLabel,
+      bool clearOverrides = false,
+    }) async {
       final seq = ++previewSeq;
-      final fk = nextFolderKey ?? activeFolderKey;
-      final drafts = buildDrafts(folderKey: single ? fk : null);
+      var fk = activeFolderKey;
+      var onceId = activeOnceFolderId;
+      var onceLabel = activeOnceFolderLabel;
+      if (nextOnceFolderId != null && nextOnceFolderId.isNotEmpty) {
+        fk = '';
+        onceId = nextOnceFolderId;
+        onceLabel = nextOnceLabel ?? '';
+      } else if (clearOverrides) {
+        fk = '';
+        onceId = '';
+        onceLabel = '';
+      } else if (nextFolderKey != null) {
+        fk = nextFolderKey;
+        onceId = '';
+        onceLabel = '';
+      }
+      final drafts = buildDrafts(
+        folderKey: (single && onceId.isEmpty) ? fk : null,
+        onceFolderId: (single && onceId.isNotEmpty) ? onceId : null,
+      );
       if (drafts.isEmpty) {
         setSheet(() {
+          activeFolderKey = fk;
+          activeOnceFolderId = onceId;
+          activeOnceFolderLabel = onceLabel;
           loading = false;
           response = null;
           previewErr = isRestricted
               ? '当前所选链接协议暂无可用授权规则，无法预览。'
-              : '当前所选链接协议暂无可用服务或偏好，请切换接收服务。';
+              : (spec.isEmpty && choices.services.length > 1
+                  ? '请先在上方选择一个下载服务以预览去向。'
+                  : '当前所选链接协议暂无可用服务或偏好，请切换接收服务。');
         });
         return;
       }
       setSheet(() {
         activeFolderKey = fk;
+        activeOnceFolderId = onceId;
+        activeOnceFolderLabel = onceLabel;
         loading = true;
         previewErr = null;
         response = null;
@@ -1114,7 +1351,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
         final first = res.items.isNotEmpty ? res.items.first : null;
         setSheet(() {
           response = res;
-          if (single && first != null && first.folderKey.isNotEmpty) {
+          if (single && onceId.isEmpty && first != null && first.folderKey.isNotEmpty) {
             activeFolderKey = first.folderKey;
           }
           loading = false;
@@ -1139,8 +1376,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
       builder: (sheetCtx) {
-        sheetCtxRef = sheetCtx;
-        _openOverlays.add(sheetCtx);
+        _openOverlays[sheetKey] = sheetCtx;
         final maxH = MediaQuery.sizeOf(sheetCtx).height * 0.86;
         return StatefulBuilder(
           builder: (sheetCtx, change) {
@@ -1159,7 +1395,10 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
             Future<void> submitSingle() async {
               final targetItem = singleItem;
               if (!canConfirmSingle || targetItem == null) return;
-              final drafts = buildDrafts(folderKey: activeFolderKey);
+              final drafts = buildDrafts(
+                folderKey: activeOnceFolderId.isEmpty ? activeFolderKey : null,
+                onceFolderId: activeOnceFolderId.isNotEmpty ? activeOnceFolderId : null,
+              );
               if (drafts.length != 1 || !_sameSession(captured)) return;
               final draft = drafts.first;
               final planRev = targetItem.revision;
@@ -1185,7 +1424,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                 if (e is ApiException &&
                     (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 409 || e.statusCode == 422)) {
                   _toast('规则或目录已变化，正在重新预览');
-                  unawaited(runPreview(nextFolderKey: activeFolderKey));
+                  unawaited(runPreview());
                 } else {
                   _toast('未确认提交结果，请先在下载中心核对，避免重复提交');
                 }
@@ -1247,8 +1486,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                     : (_) {
                                         if (spec == 'preferred') return;
                                         spec = 'preferred';
-                                        activeFolderKey = '';
-                                        unawaited(runPreview(nextFolderKey: ''));
+                                        unawaited(runPreview(clearOverrides: true));
                                       },
                               ),
                             for (final s in choices.services)
@@ -1272,8 +1510,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                         final nextSpec = 'service/${s.id}';
                                         if (spec == nextSpec) return;
                                         spec = nextSpec;
-                                        activeFolderKey = '';
-                                        unawaited(runPreview(nextFolderKey: ''));
+                                        unawaited(runPreview(clearOverrides: true));
                                       },
                               ),
                           ],
@@ -1348,10 +1585,79 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                   ],
                                 ] else if (singleItem != null) ...[
                                   _intentFactsView(pal, singleItem),
+                                  if (singleItem.canChooseFolder && singleItem.provider.isNotEmpty) ...[
+                                    const SizedBox(height: 10),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                      children: [
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            visualDensity: VisualDensity.compact,
+                                            backgroundColor: pal.cardHi,
+                                            foregroundColor: AveraTokens.textPrimary,
+                                            side: const BorderSide(color: AveraTokens.strokeHi, width: 0.75),
+                                          ),
+                                          onPressed: (loading || confirming)
+                                              ? null
+                                              : () async {
+                                                  final svcName = _safeText(
+                                                    singleItem.intent.service,
+                                                    fallback: singleItem.provider,
+                                                  );
+                                                  final picked = await showOneOrderFolderPickerSheet(
+                                                    sheetCtx,
+                                                    providerId: singleItem.provider,
+                                                    providerName: svcName,
+                                                    title: '只为这次选文件夹',
+                                                    subtitle: '仅对当前这一笔生效，不修改任何默认目录。',
+                                                    confirmButtonLabel: '使用此文件夹',
+                                                  );
+                                                  if (picked == null ||
+                                                      !mounted ||
+                                                      closed ||
+                                                      !_sameSession(captured)) {
+                                                    return;
+                                                  }
+                                                  unawaited(runPreview(
+                                                    nextOnceFolderId: picked.id,
+                                                    nextOnceLabel: picked.path,
+                                                  ));
+                                                },
+                                          icon: const Icon(Icons.folder_open_outlined, size: 15),
+                                          label: Text(
+                                            activeOnceFolderId.isNotEmpty ? '重选本次文件夹' : '只为这次选文件夹',
+                                          ),
+                                        ),
+                                        if (activeOnceFolderId.isNotEmpty)
+                                          TextButton(
+                                            style: TextButton.styleFrom(
+                                              visualDensity: VisualDensity.compact,
+                                              foregroundColor: AveraTokens.textDim,
+                                            ),
+                                            onPressed: (loading || confirming)
+                                                ? null
+                                                : () => runPreview(clearOverrides: true),
+                                            child: const Text('恢复默认'),
+                                          ),
+                                      ],
+                                    ),
+                                    if (activeOnceFolderId.isNotEmpty && activeOnceFolderLabel.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 4),
+                                        child: Text(
+                                          '仅本次使用 $activeOnceFolderLabel（不修改默认目录）',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 11.5, color: pal.ink),
+                                        ),
+                                      ),
+                                  ],
                                   if (singleItem.destinations.length > 1) ...[
                                     const SizedBox(height: 12),
                                     const Text(
-                                      '临时调整目录（切换后重新预览生效）',
+                                      '已设目录预设（切换后重新预览）',
                                       style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
                                     ),
                                     const SizedBox(height: 6),
@@ -1363,23 +1669,28 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                           ChoiceChip(
                                             showCheckmark: false,
                                             label: Text(d.displayText, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                            selected: activeFolderKey == d.key,
+                                            selected: activeOnceFolderId.isEmpty && activeFolderKey == d.key,
                                             backgroundColor: pal.card,
                                             selectedColor: pal.soft,
                                             side: BorderSide(
-                                              color: activeFolderKey == d.key
+                                              color: (activeOnceFolderId.isEmpty && activeFolderKey == d.key)
                                                   ? pal.ink.withValues(alpha: 0.42)
                                                   : AveraTokens.stroke,
                                               width: 0.75,
                                             ),
                                             labelStyle: TextStyle(
-                                              color: activeFolderKey == d.key ? pal.ink : AveraTokens.textPrimary,
+                                              color: (activeOnceFolderId.isEmpty && activeFolderKey == d.key)
+                                                  ? pal.ink
+                                                  : AveraTokens.textPrimary,
                                               fontSize: 12,
                                             ),
                                             onSelected: (loading || confirming)
                                                 ? null
                                                 : (picked) {
-                                                    if (!picked || activeFolderKey == d.key) return;
+                                                    if (!picked ||
+                                                        (activeOnceFolderId.isEmpty && activeFolderKey == d.key)) {
+                                                      return;
+                                                    }
                                                     unawaited(runPreview(nextFolderKey: d.key));
                                                   },
                                           ),
@@ -1438,7 +1749,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
     closed = true;
     sheetChange = null;
     previewSeq++;
-    _openOverlays.remove(sheetCtxRef);
+    _openOverlays.remove(sheetKey);
   }
 
   void _runSearch() {

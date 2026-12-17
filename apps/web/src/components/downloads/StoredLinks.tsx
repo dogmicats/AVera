@@ -6,10 +6,12 @@ import {
   Clock,
   Copy,
   Eye,
+  FolderOpen,
   Link2,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -26,6 +28,7 @@ import {
   transfersChanged,
 } from '@/api/downloads';
 import type {
+  Destination,
   DownloadProvider,
   Routing,
   SelectionDraft,
@@ -33,6 +36,7 @@ import type {
   SelectionPreview,
   StoredLink,
 } from '@/api/downloads';
+import { TaskFolderPicker } from './TaskFolderPicker';
 import { TransferIntent } from './TransferIntent';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 
@@ -63,11 +67,29 @@ interface PreviewPanelState {
   links: StoredLink[];
   serviceChoice: string; // '' | 'preferred' | providerId
   folderKey: string;
+  onceFolder: Destination | null;
   loading: boolean;
   error: string;
   items: SelectionPreview[];
   groups: PreviewGroup[];
   drafts: SelectionDraft[];
+}
+
+function previewServiceBadge(state?: string): { label: string; danger: boolean } | null {
+  switch ((state || '').trim().toLowerCase()) {
+    case 'waiting_quota':
+      return { label: '等待额度', danger: false };
+    case 'waiting_space':
+      return { label: '等待空间', danger: false };
+    case 'waiting_login':
+      return { label: '等待连接', danger: false };
+    case 'waiting_destination':
+      return { label: '未选文件夹', danger: false };
+    case 'unavailable':
+      return { label: '服务暂不可用', danger: true };
+    default:
+      return null;
+  }
 }
 
 function formatTime(raw: string): string {
@@ -132,6 +154,7 @@ export function StoredLinks({
   const [manualCopyText, setManualCopyText] = useState<string | null>(null);
   const [confirmRemoveIds, setConfirmRemoveIds] = useState<string[] | null>(null);
   const [preview, setPreview] = useState<PreviewPanelState | null>(null);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
@@ -154,6 +177,7 @@ export function StoredLinks({
     setPasteError('');
     setSelectedIds([]);
     setConfirmRemoveIds(null);
+    setFolderPickerOpen(false);
     setPreview(null);
     if (clearList) {
       setItems([]);
@@ -367,8 +391,21 @@ export function StoredLinks({
   };
 
   const buildDrafts = useCallback(
-    (links: StoredLink[], serviceChoice: string, folderKey: string): { drafts: SelectionDraft[]; error: string } => {
+    (
+      links: StoredLink[],
+      serviceChoice: string,
+      folderKey: string,
+      onceFolder: Destination | null,
+    ): { drafts: SelectionDraft[]; error: string } => {
       const drafts: SelectionDraft[] = [];
+      const singleOverride =
+        links.length === 1
+          ? onceFolder
+            ? { once_folder_id: onceFolder.id }
+            : folderKey
+              ? { folder_key: folderKey }
+              : {}
+          : {};
       for (const link of links) {
         if (restricted) {
           const rule = selection?.routes[link.protocol];
@@ -379,7 +416,7 @@ export function StoredLinks({
             link_id: link.id,
             provider: rule.provider,
             selection_revision: selection?.revision,
-            ...(folderKey ? { folder_key: folderKey } : {}),
+            ...singleOverride,
           });
           continue;
         }
@@ -395,14 +432,14 @@ export function StoredLinks({
             link_id: link.id,
             provider: pref,
             use_route: true,
-            ...(folderKey ? { folder_key: folderKey } : {}),
+            ...singleOverride,
           });
         } else {
           drafts.push({
             link_id: link.id,
             provider: serviceChoice,
             use_route: false,
-            ...(folderKey ? { folder_key: folderKey } : {}),
+            ...singleOverride,
           });
         }
       }
@@ -412,9 +449,18 @@ export function StoredLinks({
   );
 
   const runPreview = useCallback(
-    async (mode: 'single' | 'multi', links: StoredLink[], serviceChoice: string, folderKey: string) => {
+    async (
+      mode: 'single' | 'multi',
+      links: StoredLink[],
+      serviceChoice: string,
+      folderKey: string,
+      onceFolder: Destination | null = null,
+    ) => {
       if (!authUser || bossRef.current || document.hidden) return;
-      const { drafts, error } = buildDrafts(links, serviceChoice, folderKey);
+      const effectiveOnce = mode === 'single' ? onceFolder : null;
+      const effectiveFolderKey = mode === 'single' && !effectiveOnce ? folderKey : '';
+      setFolderPickerOpen(false);
+      const { drafts, error } = buildDrafts(links, serviceChoice, effectiveFolderKey, effectiveOnce);
       const seq = ++previewSeqRef.current;
 
       if (error || drafts.length === 0) {
@@ -422,7 +468,8 @@ export function StoredLinks({
           mode,
           links,
           serviceChoice,
-          folderKey,
+          folderKey: effectiveFolderKey,
+          onceFolder: effectiveOnce,
           loading: false,
           error,
           items: [],
@@ -437,7 +484,8 @@ export function StoredLinks({
         mode,
         links,
         serviceChoice,
-        folderKey,
+        folderKey: effectiveFolderKey,
+        onceFolder: effectiveOnce,
         loading: true,
         error: '',
         items: [],
@@ -452,21 +500,25 @@ export function StoredLinks({
         }
         const previewItems = Array.isArray(res.items) ? res.items : [];
         const groups = Array.isArray(res.groups) ? res.groups : [];
-        const resolvedFolderKey =
-          mode === 'single' && previewItems[0] ? previewItems[0].folder_key : folderKey;
+        const resolvedDrafts =
+          mode === 'single'
+            ? effectiveOnce
+              ? [{ ...drafts[0], once_folder_id: effectiveOnce.id }]
+              : previewItems[0]?.folder_key
+                ? [{ ...drafts[0], folder_key: previewItems[0].folder_key }]
+                : drafts
+            : drafts;
         setPreview({
           mode,
           links,
           serviceChoice,
-          folderKey: resolvedFolderKey,
+          folderKey: effectiveFolderKey,
+          onceFolder: effectiveOnce,
           loading: false,
           error: '',
           items: previewItems,
           groups,
-          drafts:
-            mode === 'single' && resolvedFolderKey
-              ? [{ ...drafts[0], folder_key: resolvedFolderKey }]
-              : drafts,
+          drafts: resolvedDrafts,
         });
       } catch {
         if (!mountedRef.current || !isSameSession() || seq !== previewSeqRef.current) return;
@@ -474,7 +526,8 @@ export function StoredLinks({
           mode,
           links,
           serviceChoice,
-          folderKey,
+          folderKey: effectiveFolderKey,
+          onceFolder: effectiveOnce,
           loading: false,
           error: '生成去向预览失败，请检查服务连接后重试。',
           items: [],
@@ -489,12 +542,19 @@ export function StoredLinks({
   const openPreviewForLinks = (mode: 'single' | 'multi', links: StoredLink[]) => {
     if (isBossMode || links.length === 0) return;
     setManualCopyText(null);
-    // Never guess a service: only pre-fill user's explicit route preference when every selected link has one.
+    setFolderPickerOpen(false);
+    // Pre-select user's route preference or the sole legal service (never auto-submit).
     const allHavePreferred =
       !restricted && links.every((l) => Boolean((routes[l.protocol] ?? '').trim()));
-    const initialChoice = restricted ? 'policy' : allHavePreferred ? 'preferred' : '';
+    const initialChoice = restricted
+      ? 'policy'
+      : allHavePreferred
+        ? 'preferred'
+        : usableProviders.length === 1
+          ? usableProviders[0].id
+          : '';
     if (restricted || initialChoice) {
-      void runPreview(mode, links, initialChoice, '');
+      void runPreview(mode, links, initialChoice, '', null);
     } else {
       previewSeqRef.current += 1;
       setPreview({
@@ -502,6 +562,7 @@ export function StoredLinks({
         links,
         serviceChoice: '',
         folderKey: '',
+        onceFolder: null,
         loading: false,
         error: '',
         items: [],
@@ -552,7 +613,7 @@ export function StoredLinks({
   if (isBossMode) {
     return (
       <section className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-5 text-xs text-[var(--gold)]">
-        隐私遮罩已开启，已存链接与临时预览数据已清除。
+        隐私遮罩已开启，已隐藏收藏的链接并关闭预览。
       </section>
     );
   }
@@ -563,11 +624,13 @@ export function StoredLinks({
   const anyUsableProvider = usableProviders.length > 0;
   const singlePreview = preview?.mode === 'single' ? preview.items[0] : undefined;
   const singleLink = preview?.mode === 'single' ? preview.links[0] : undefined;
+  const singleProviderId = preview?.mode === 'single' ? preview.drafts[0]?.provider || '' : '';
   const canConfirmSingle = Boolean(
     preview &&
       preview.mode === 'single' &&
       !preview.loading &&
       !preview.error &&
+      !folderPickerOpen &&
       singlePreview?.can_confirm &&
       singleLink &&
       !singleLink.submitted &&
@@ -835,6 +898,7 @@ export function StoredLinks({
               aria-label="关闭预览"
               onClick={() => {
                 previewSeqRef.current += 1;
+                setFolderPickerOpen(false);
                 setPreview(null);
               }}
               className="rounded p-1 text-[var(--text-dim)]"
@@ -853,7 +917,7 @@ export function StoredLinks({
                 id="stored-link-service"
                 disabled={preview.loading || busyOp !== null}
                 value={preview.serviceChoice}
-                onChange={(e) => void runPreview(preview.mode, preview.links, e.target.value, '')}
+                onChange={(e) => void runPreview(preview.mode, preview.links, e.target.value, '', null)}
                 className="min-h-[34px] flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
               >
                 <option value="">请选择接收服务</option>
@@ -907,6 +971,35 @@ export function StoredLinks({
                     className="rounded-lg border border-[var(--stroke)] bg-[var(--card)] p-2.5 space-y-1.5"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {(() => {
+                        const badge = previewServiceBadge(item.service_state);
+                        if (!badge) return null;
+                        return (
+                          <span
+                            className="rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                            style={
+                              badge.danger
+                                ? {
+                                    color: 'var(--danger)',
+                                    borderColor: 'color-mix(in srgb, var(--danger) 42%, transparent)',
+                                    backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
+                                  }
+                                : {
+                                    color: 'var(--gold)',
+                                    borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                                  }
+                            }
+                          >
+                            {badge.label}
+                          </span>
+                        );
+                      })()}
+                      {preview.mode === 'single' && preview.onceFolder && (
+                        <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]">
+                          仅本次指定
+                        </span>
+                      )}
                       {code && (
                         <span className="rounded border border-[var(--stroke)] bg-[var(--soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gold)]">
                           {code}
@@ -933,28 +1026,83 @@ export function StoredLinks({
                       <p className="text-[11px] text-[var(--gold)] break-words">{item.note}</p>
                     )}
 
-                    {/* Single-item temporary destination override (changing folder_key triggers re-preview) */}
-                    {preview.mode === 'single' && item.destinations.some(d => d.key !== item.folder_key) && (
-                      <div className="flex flex-col gap-1.5 pt-1 sm:flex-row sm:items-center">
-                        <label htmlFor="stored-link-folder" className="shrink-0 text-[11px] text-[var(--text-dim)]">
-                          本次目录
-                        </label>
-                        <select
-                          id="stored-link-folder"
-                          disabled={preview.loading || busyOp !== null}
-                          value={preview.folderKey || item.folder_key}
-                          onChange={(e) =>
-                            void runPreview('single', preview.links, preview.serviceChoice, e.target.value)
-                          }
-                          className="min-h-[32px] flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-xs text-[var(--text-primary)]"
-                        >
-                          {item.destinations.map((d) => (
-                            <option key={d.key} value={d.key}>
-                              {d.label || d.key}
-                              {d.name ? `（${d.name}）` : ''}
-                            </option>
-                          ))}
-                        </select>
+                    {/* Single-item destination choice (bound destinations + one-time folder picker) */}
+                    {preview.mode === 'single' && (item.destinations.length > 0 || item.can_choose_folder) && (
+                      <div className="space-y-1.5 pt-1">
+                        {item.destinations.length > 0 && (
+                          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                            <label htmlFor="stored-link-folder" className="shrink-0 text-[11px] text-[var(--text-dim)]">
+                              本次目录
+                            </label>
+                            <select
+                              id="stored-link-folder"
+                              disabled={preview.loading || busyOp !== null}
+                              value={preview.onceFolder ? '' : (preview.folderKey || item.folder_key || '')}
+                              onChange={(e) =>
+                                void runPreview(
+                                  'single',
+                                  preview.links,
+                                  preview.serviceChoice,
+                                  e.target.value,
+                                  null,
+                                )
+                              }
+                              className="min-h-[32px] flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                            >
+                              {(preview.onceFolder || !(preview.folderKey || item.folder_key)) && (
+                                <option value="">
+                                  {preview.onceFolder
+                                    ? '已指定本次位置'
+                                    : '请选择保存位置'}
+                                </option>
+                              )}
+                              {item.destinations.map((d) => (
+                                <option key={d.key} value={d.key}>
+                                  {d.label || d.key}
+                                  {d.name ? `（${d.name}）` : '（未选文件夹）'}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {item.can_choose_folder && singleProviderId && (
+                            <button
+                              type="button"
+                              disabled={preview.loading || busyOp !== null}
+                              onClick={() => setFolderPickerOpen(true)}
+                              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium text-[var(--gold)] disabled:opacity-45"
+                              style={{
+                                borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                              }}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              <span>{preview.onceFolder ? '换文件夹' : '只为这次选文件夹'}</span>
+                            </button>
+                          )}
+
+                          {(preview.onceFolder || preview.folderKey) && (
+                            <button
+                              type="button"
+                              disabled={preview.loading || busyOp !== null}
+                              onClick={() =>
+                                void runPreview(
+                                  'single',
+                                  preview.links,
+                                  preview.serviceChoice,
+                                  '',
+                                  null,
+                                )
+                              }
+                              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>恢复默认</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -967,10 +1115,10 @@ export function StoredLinks({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--stroke)]">
             <span className="text-[11px] text-[var(--text-dim)]">
               {preview.mode === 'multi'
-                ? '多选预览仅核对去向，请对单条逐一确认发送。'
+                ? '多选预览仅核对去向，请对单条逐一确认加入。'
                 : !dispatchEnabled && !restricted
-                  ? '确认后先排队，开启发送后才会下载。'
-                  : '确认后仅发送当前这一条。'}
+                  ? '确认后仅排队，开启发送后才会下载。'
+                  : '仅加入当前这一条，一分钟内可撤回。'}
             </span>
             {preview.mode === 'single' && (
               <button
@@ -984,7 +1132,13 @@ export function StoredLinks({
                 ) : (
                   <Send className="h-3.5 w-3.5" />
                 )}
-                <span>{busyOp === 'confirm' ? '确认中' : '确认发送'}</span>
+                <span>
+                  {busyOp === 'confirm'
+                    ? '确认中'
+                    : !dispatchEnabled && !restricted
+                      ? '加入下载中心（仅排队）'
+                      : '加入下载中心'}
+                </span>
               </button>
             )}
           </div>
@@ -1233,6 +1387,23 @@ export function StoredLinks({
             </div>
           </dialog>
         </div>
+      )}
+      {/* One-time folder picker for single-item preview */}
+      {preview?.mode === 'single' && singlePreview?.can_choose_folder && singleProviderId && (
+        <TaskFolderPicker
+          open={folderPickerOpen && !isBossMode}
+          providerId={singleProviderId}
+          providerName={singlePreview.service || ''}
+          title="只为这次选文件夹"
+          subtitle="仅用于本次提交，不会改动默认保存目录。"
+          confirmLabel="用于本次预览"
+          busy={preview.loading || busyOp !== null}
+          onSelect={(folder) => {
+            setFolderPickerOpen(false);
+            void runPreview('single', preview.links, preview.serviceChoice, '', folder);
+          }}
+          onClose={() => setFolderPickerOpen(false)}
+        />
       )}
     </section>
   );

@@ -2051,6 +2051,36 @@ CREATE TABLE IF NOT EXISTS personal_source_checks (
 """
 
 
+USER_SCHEMA_V32 = """
+-- Snapshot per-order authority. A later default change has no right to
+-- redirect an older reservation. No credentials or resource URIs here.
+CREATE TABLE IF NOT EXISTS download_order_routes (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    grant_id TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    primary_json TEXT NOT NULL,
+    backup_json TEXT NOT NULL,
+    rejected_digest TEXT NOT NULL DEFAULT '',
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_routes_grant ON download_order_routes(user_id, grant_id);
+-- Only the local operator can grant the choice. A preference never authorizes work.
+CREATE TABLE IF NOT EXISTS download_batch_choices (
+    grant_id TEXT PRIMARY KEY REFERENCES download_upgrade_permissions(grant_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    allowed_json TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    duration TEXT NOT NULL DEFAULT 'next',
+    binding TEXT NOT NULL DEFAULT '',
+    nonce TEXT NOT NULL,
+    last_run TEXT NOT NULL DEFAULT '',
+    last_name TEXT NOT NULL DEFAULT '',
+    last_count INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2083,4 +2113,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (29, "Personal writing progress and receipts, never replay paid requests", USER_SCHEMA_V29),
     (30, "Per-user local series arrivals, independent of discovery feeds", USER_SCHEMA_V30),
     (31, "Reversible personal review of a specific source and revision", USER_SCHEMA_V31),
+    (32, "Bind approved download routes and refusals to an individual task", USER_SCHEMA_V32),
 ]

@@ -213,7 +213,7 @@ class PluginManager:
 
         declared_upgrades = {}
 
-        def register_upgrade_target(mark, verify, *, owner, refresh=None):
+        def register_upgrade_target(mark, verify, *, owner, refresh=None, batch_routes=False):
             from server.downloads.upgrades import Target, key_for
             from server.ingest.copy_files import stamp
 
@@ -222,9 +222,25 @@ class PluginManager:
                 raise ValueError("版本更新需要已安装的插件和核对方法。")
             if key in self._upgrade_targets:
                 raise ValueError("同一账号不可重复登记该目标版本。")
+            if type(batch_routes) is not bool or (batch_routes and refresh is None):
+                raise ValueError("批次选择需要已授权的刷新入口。")
             rev = stamp(key, version, config, code_digest)
-            declared_upgrades[key] = self._upgrade_targets[key] = Target(owner, mark, rev, verify, refresh)
+            declared_upgrades[key] = self._upgrade_targets[key] = Target(owner, mark, rev, verify, refresh, batch_routes)
             labels.add("transfer")
+
+        def upgrade_route(conn, payload, *, target_mark):
+            if self._upgrade_center is None:
+                raise PermissionError
+            key = (payload.get("user_id"), plugin_id, target_mark)
+            return self._upgrade_center.resolve(conn, payload, plugin_id=plugin_id, mark=target_mark,
+                                                registration=declared_upgrades.get(key))
+
+        def confirm_upgrade_route(payload):
+            from server.downloads.upgrades import confirmed
+            if type(payload) is not dict:
+                return False
+            key = (payload.get("user_id"), plugin_id, payload.get("target_mark"))
+            return confirmed(declared_upgrades.get(key), payload)
 
         def enqueue_upgrade(conn, payload, *, target_mark):
             if self._upgrade_center is None:
@@ -543,6 +559,8 @@ class PluginManager:
             register_download_provider=register_download_provider,
             register_upgrade_target=register_upgrade_target,
             enqueue_upgrade=enqueue_upgrade,
+            upgrade_route=upgrade_route,
+            confirm_upgrade_route=confirm_upgrade_route,
             **plugin_methods(plugin_id, lookup=lambda name: self._download_providers.get(name, {})),
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
@@ -909,7 +927,9 @@ class PluginManager:
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
             register_download_provider=lambda provider_id, handler, *, authorization="qr": None,
-            register_upgrade_target=lambda mark, verify, *, owner, refresh=None: None,
+            register_upgrade_target=lambda mark, verify, *, owner, refresh=None, batch_routes=False: None,
+            upgrade_route=host_proto.upgrade_route,
+            confirm_upgrade_route=host_proto.confirm_upgrade_route,
             enqueue_upgrade=host_proto.enqueue_upgrade,
             **plugin_methods(pid),
             register_creator_trend_provider=lambda fn: None,

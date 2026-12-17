@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/material.dart';
 
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
@@ -80,9 +81,12 @@ class DownloadDestinationInfo {
     required this.name,
     this.description = '',
     this.custom = false,
+    this.waitingCount = 0,
+    this.waitingRevision = '',
   });
-  final String key, label, name, description;
+  final String key, label, name, description, waitingRevision;
   final bool custom;
+  final int waitingCount;
   bool get hasBound => name.isNotEmpty;
   String get displayLabel => label.isNotEmpty ? label : key;
 
@@ -96,6 +100,8 @@ class DownloadDestinationInfo {
       name: '${raw['name'] ?? ''}'.trim(),
       description: '${raw['description'] ?? ''}'.trim(),
       custom: raw['custom'] == true,
+      waitingCount: _optNonNegInt(raw['waiting_count']) ?? 0,
+      waitingRevision: '${raw['waiting_revision'] ?? ''}'.trim(),
     );
   }
 }
@@ -868,6 +874,8 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     }
 
     final captured = _sessionKey;
+    final openWaitingCount = dest.waitingCount;
+    final openWaitingRevision = dest.waitingRevision.trim();
     final stack = <_RemoteFolder>[];
     var items = <_RemoteFolder>[];
     _RemoteFolder? selected;
@@ -957,9 +965,11 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                   const SizedBox(height: 6),
                   Text('目录：$pathText', style: const TextStyle(color: AveraTokens.textPrimary)),
                   const SizedBox(height: 12),
-                  const Text(
-                    '确认后，等待这个目录且符合条件的任务可能开始下载。',
-                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                  Text(
+                    openWaitingCount > 0
+                        ? '确认后将作为以后同类的默认目录，并同时应用于当前 $openWaitingCount 笔已确认但待目录的任务（已暂停或受授权额度限制的任务仍按规则等候）。'
+                        : '确认后将作为以后同类的默认目录；等待这个目录且符合条件的任务可能开始下载。',
+                    style: const TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
                   ),
                 ],
               ),
@@ -996,7 +1006,11 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
         final app = AveraAppScope.of(context);
         final res = await app.api.postJson(
           '${_providerPath(provider.id)}/destination',
-          body: <String, dynamic>{'key': dest.key, 'folder_id': target.id},
+          body: <String, dynamic>{
+            'key': dest.key,
+            'folder_id': target.id,
+            if (openWaitingRevision.isNotEmpty) 'waiting_revision': openWaitingRevision,
+          },
         );
         if (!mounted || sheetClosed || seq != _folderSeq) return;
         if (!_sameSession(captured) || !_appResumed) {
@@ -1011,11 +1025,14 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
         _applyProviderUpdate(updated);
         if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
         _toast('保存目录已更新');
-      } catch (_) {
+      } catch (e) {
         if (!mounted || sheetClosed || seq != _folderSeq || !_sameSession(captured)) return;
+        final conflict = e is ApiException && e.statusCode == 409;
         updateSheet(() {
           saving = false;
-          error = '未确认保存结果。请关闭后刷新原服务，先核对目录。';
+          error = conflict
+              ? '等候该目录的任务已变化，请关闭后刷新服务列表再试。'
+              : '未确认保存结果。请关闭后刷新原服务，先核对目录。';
         });
       } finally {
         if (actSeq == _actionSeq) _setBusy(null);
@@ -1702,11 +1719,22 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
             children: [
               Text(dest.displayLabel, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
               if (dest.custom) _tonePill(pal, '自定义', _Tone.neutral),
+              if (!dest.custom && dest.waitingCount > 0)
+                _tonePill(pal, '待目录 ${dest.waitingCount} 笔', _Tone.gold),
             ],
           ),
           if (dest.description.isNotEmpty) ...[
             const SizedBox(height: 3),
             Text(dest.description, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+          ],
+          if (!dest.custom && dest.waitingCount > 0) ...[
+            const SizedBox(height: 3),
+            Text(
+              '设置默认目录将影响以后同类及当前 ${dest.waitingCount} 笔已确认但待目录任务。',
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11.5, color: AveraTokens.gold),
+            ),
           ],
           const SizedBox(height: 4),
           Row(

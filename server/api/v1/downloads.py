@@ -92,6 +92,14 @@ class OrderFolder(_Payload):
     confirm: bool
 
 
+class BatchChoice(_Payload):
+    id: str = Field(pattern="^[0-9a-f]{32}$")
+    revision: str = Field(pattern="^[0-9a-f]{32}$")
+    provider: str = Field(max_length=100)
+    duration: Literal["next", "always"]
+    confirm: bool
+
+
 class RoutePreference(_Payload):
     protocol: Literal["magnet", "ed2k"]
     provider: str = Field(max_length=49)
@@ -167,6 +175,11 @@ def build_downloads_router():
                        offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
                        me=Depends(_session), ctx=Depends(get_ctx)):
         return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset)
+
+    @router.post("/batch-choice")
+    def choose_for_batch(payload: BatchChoice, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.batches import change
+        return change(ctx.downloads, me.user_id, **payload.model_dump())
 
     @router.get("/activity")
     def activity(details: bool = False, me=Depends(_session), ctx=Depends(get_ctx)):

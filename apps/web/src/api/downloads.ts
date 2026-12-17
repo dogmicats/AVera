@@ -87,6 +87,31 @@ export interface DownloadChoices {
   routes: Routing;
   dispatch_enabled: boolean;
 }
+export type EditionRoute = {
+  protocol: DownloadProtocol; provider: string; label: string; target_mark: string;
+  name: string; folder: string; state: string; fallback: string; exact: boolean;
+};
+export type BatchChoiceDuration = 'next' | 'always';
+export interface BatchChoiceOption {
+  provider: string;
+  name: string;
+  folder: string;
+  state: string;
+  available: boolean;
+  reason: string;
+}
+export interface BatchChoice {
+  id: string;
+  label: string;
+  target_mark: string;
+  revision: string;
+  default_text: string;
+  selected: string;
+  duration: BatchChoiceDuration;
+  blocked: boolean;
+  options: BatchChoiceOption[];
+  last?: { name: string; count: number };
+}
 export interface DownloadList {
   completed_view?: boolean;
   link_shelf?: boolean;
@@ -103,7 +128,8 @@ export interface DownloadList {
   dispatch_enabled: boolean;
   edition_check_in?: number | null;
   edition_dispatch?: { target_mark: string; delayed: boolean }[];
-  edition_routes?: { protocol: DownloadProtocol; provider: string; label: string }[];
+  edition_routes?: EditionRoute[];
+  batch_choices?: BatchChoice[];
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
@@ -149,6 +175,19 @@ export const setDestination = (provider: string, key: string, folder: Destinatio
 export const chooseTaskFolder = (task: DownloadTask, folder: Destination) =>
   send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id) + '/folder', {
     revision: task.revision, folder_id: folder.id, confirm: true,
+  });
+export const chooseBatchDestination = (
+  id: string,
+  revision: string,
+  provider: string,
+  duration: BatchChoiceDuration,
+) =>
+  send<BatchChoice>('/batch-choice', {
+    id,
+    revision,
+    provider,
+    duration,
+    confirm: true,
   });
 
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');

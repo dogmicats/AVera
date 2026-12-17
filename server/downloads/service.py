@@ -30,6 +30,20 @@ class DownloadCenter:
         """Local operator only. No HTTP, MCP or plugin registration."""
         return self.selections.permission(user_id=user_id, enabled=enabled, routes=routes)
 
+    def future_route_revision(self, *, user_id):
+        from server.downloads.order_routes import maintenance_revision
+        with self.plugins._installation_lock, self.db.user_db() as c:
+            c.execute("BEGIN")
+            return maintenance_revision(self, c, user_id)
+
+    def change_future_routes(self, *, user_id, expected, selections, editions, priorities=None, batch_providers=None):
+        """Local operator only, for existing scoped grants. No implied replay or dispatch."""
+        from server.downloads.order_routes import change_future
+        with self.plugins._installation_lock, self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            return change_future(self, c, user_id=user_id, expected=expected, selections=selections,
+                                 editions=editions, priorities=priorities, batch_providers=batch_providers)
+
     def set_upgrade_permission(self, *, user_id, plugin_id, target_mark, enabled, routes=None):
         """Local operator only. Not registered as a plugin action, remote API or assistant tool."""
         return self.upgrades.permission(user_id=user_id, plugin_id=plugin_id, target_mark=target_mark,
@@ -107,12 +121,14 @@ class DownloadCenter:
                         item.pop("can_choose_folder", None)
                     if state == "unavailable" or (state == "waiting_login" and item["state"] != "waiting_login"):
                         item["reason"] = q.REASONS[state]
+            from server.downloads import batches
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
                         restricted=self.dispatch.upgrades_only, selection=selection,
                         edition_dispatch=editions, edition_check_in=next_check,
+                        batch_choices=batches.listing(self, c, uid) if can else [],
                         edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
     def change(self, uid, task_id, action, revision):

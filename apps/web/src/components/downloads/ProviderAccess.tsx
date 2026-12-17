@@ -66,12 +66,23 @@ interface FolderDialogState {
   destKey: string;
   destLabel: string;
   currentBoundName: string;
+  waitingCount: number;
+  waitingRevision?: string;
   stack: Destination[];
   items: Destination[];
   selectedFolder: Destination | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
+}
+
+function isConflictError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    (err as { status?: unknown }).status === 409
+  );
 }
 
 type BusyAction =
@@ -830,6 +841,12 @@ export function ProviderAccess({
     (provider: DownloadProvider, dest: DownloadProvider['destinations'][number]) => {
       if (disabled || isBossMode || actionLockRef.current || dest.custom) return;
       if (provider.state.trim().toLowerCase() === 'unavailable') return;
+      const waitingCount =
+        typeof dest.waiting_count === 'number' &&
+        Number.isFinite(dest.waiting_count) &&
+        dest.waiting_count > 0
+          ? Math.floor(dest.waiting_count)
+          : 0;
       folderSeqRef.current += 1;
       setFolderDialog({
         providerId: provider.id,
@@ -837,6 +854,8 @@ export function ProviderAccess({
         destKey: dest.key,
         destLabel: dest.label || '保存目录',
         currentBoundName: dest.name,
+        waitingCount,
+        waitingRevision: dest.waiting_revision,
         stack: [],
         items: [],
         selectedFolder: null,
@@ -873,14 +892,14 @@ export function ProviderAccess({
 
     const isSameSession = captureSession();
     const seq = ++folderSeqRef.current;
-    const { providerId, destKey } = folderDialog;
+    const { providerId, destKey, waitingRevision } = folderDialog;
 
     actionLockRef.current = true;
     setBusyAction({ kind: 'destination', providerId, destKey });
     setFolderDialog((prev) => (prev ? { ...prev, saving: true, error: null } : prev));
 
     try {
-      const updated = await setDestination(providerId, destKey, targetFolder);
+      const updated = await setDestination(providerId, destKey, targetFolder, waitingRevision);
       if (!mountedRef.current || seq !== folderSeqRef.current) return;
       if (!isSameSession() || bossModeRef.current || document.hidden) {
         clearTransientState(true);
@@ -888,13 +907,16 @@ export function ProviderAccess({
       }
       onProviderUpdated(updated);
       setFolderDialog(null);
-      pushToast('保存目录已更新', 'accent');
-    } catch {
+      pushToast('默认保存目录已更新', 'accent');
+    } catch (err) {
       if (!mountedRef.current || seq !== folderSeqRef.current || !isSameSession()) return;
+      const errMsg = isConflictError(err)
+        ? '等待该目录的任务已变化，请关闭后刷新列表再重新选择。'
+        : '保存默认目录失败，请关闭后刷新列表再重新选择。';
       setFolderDialog((prev) =>
-        prev ? { ...prev, saving: false, error: '保存目标目录失败，请稍后重试。' } : prev,
+        prev ? { ...prev, saving: false, error: errMsg } : prev,
       );
-      pushToast('保存目标目录失败', 'danger');
+      pushToast(errMsg, 'danger');
     } finally {
       actionLockRef.current = false;
       if (mountedRef.current) {
@@ -1252,8 +1274,17 @@ export function ProviderAccess({
                 <>
                   {defaultDestinations.length > 0 && (
                     <div className="space-y-2 border-t border-[var(--stroke)] pt-2.5">
+                      <p className="text-[11px] text-[var(--text-dim)]">
+                        以下设置以后的默认保存位置；只想安排某一笔任务，请在任务卡上单独选择。
+                      </p>
                       {defaultDestinations.map((dest) => {
                         const hasBound = Boolean(dest.name?.trim());
+                        const waitingCount =
+                          typeof dest.waiting_count === 'number' &&
+                          Number.isFinite(dest.waiting_count) &&
+                          dest.waiting_count > 0
+                            ? Math.floor(dest.waiting_count)
+                            : 0;
                         const isSavingThis =
                           busyAction?.kind === 'destination' &&
                           busyAction.providerId === provider.id &&
@@ -1290,6 +1321,11 @@ export function ProviderAccess({
                                           : '未选目录'}
                                 </span>
                               </div>
+                              {waitingCount > 0 && !isBossMode && (
+                                <p className="text-[11px] text-[var(--gold)] break-words">
+                                  还有 {waitingCount} 笔已确认的任务在等这个目录
+                                </p>
+                              )}
                             </div>
 
                             {!stateMeta.unavailable && (
@@ -1567,19 +1603,37 @@ export function ProviderAccess({
               )}
             </div>
 
-            <div className="border-t border-[var(--stroke)] bg-[var(--soft)] px-4 py-3">
-              <div className="mb-2.5 text-xs text-[var(--text-dim)] truncate">
-                {folderDialog.selectedFolder ? (
-                  <span>
-                    已点选：
-                    <strong className="font-medium text-[var(--ink)]">
-                      {folderDialog.selectedFolder.name}
-                    </strong>
-                  </span>
-                ) : (
-                  <span>请明确点选一个具体文件夹（不会自动默认根目录）</span>
-                )}
+            <div className="border-t border-[var(--stroke)] bg-[var(--soft)] px-4 py-3 space-y-2.5">
+              <div className="space-y-1 text-xs text-[var(--text-dim)]">
+                <div className="truncate">
+                  {folderDialog.selectedFolder ? (
+                    <span>
+                      已点选：
+                      <strong className="font-medium text-[var(--ink)]">
+                        {folderDialog.selectedFolder.name}
+                      </strong>
+                    </span>
+                  ) : (
+                    <span>请明确点选一个具体文件夹（不会自动默认根目录）</span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[var(--text-dim)]">
+                  确认后将更新此位置以后的默认保存目录。
+                </p>
               </div>
+
+              {folderDialog.waitingCount > 0 && (
+                <div
+                  className="rounded-lg border px-3 py-2 text-xs leading-relaxed break-words"
+                  style={{
+                    color: 'var(--gold)',
+                    borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                  }}
+                >
+                  还有 {folderDialog.waitingCount} 笔已确认的任务在等这个目录，设置后会一并按原条件继续。只想安排一笔，请在任务卡上选。
+                </div>
+              )}
 
               <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                 <button
@@ -1593,13 +1647,16 @@ export function ProviderAccess({
                 <button
                   type="button"
                   disabled={
-                    !folderDialog.selectedFolder || folderDialog.loading || folderDialog.saving
+                    !folderDialog.selectedFolder ||
+                    Boolean(folderDialog.error) ||
+                    folderDialog.loading ||
+                    folderDialog.saving
                   }
                   onClick={() => void handleConfirmDestination()}
                   className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[var(--gold)] px-4 py-2 text-xs font-semibold text-[var(--bg-root)] transition-opacity disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {folderDialog.saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  <span>{folderDialog.saving ? '保存中...' : '确认绑定'}</span>
+                  <span>{folderDialog.saving ? '保存中...' : '确认默认目录'}</span>
                 </button>
               </div>
             </div>

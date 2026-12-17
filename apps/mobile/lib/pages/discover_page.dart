@@ -801,7 +801,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
       final rule = choices.selectionRuleForUri(uri);
       return (rule != null && rule.available) ? 'selection' : null;
     }
-    return choices.routeForUri(uri) != null ? 'preferred' : null;
+    if (choices.routeForUri(uri) != null) return 'preferred';
+    if (choices.services.length == 1) return 'service/${choices.services.first.id}';
+    return null;
   }
 
   String _resourceName(String link, {String label = '', String sizeText = ''}) {
@@ -1270,9 +1272,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
     String? planRevision;
     String? folderKey;
+    String? onceFolderId;
     if (!mounted || !sameOwner()) return;
     if (!retry && resolved.provider != null && choices?.intentPreview == true) {
-      final previewRes = await showSingleDownloadPreviewSheet(
+      final previewRes = await showSingleDownloadPreviewWithOnceFolderSheet(
         context,
         initialDraft: SelectionDraft(
           itemId: id,
@@ -1290,7 +1293,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
       );
       if (previewRes == null || !sameOwner() || _poolSaving) return;
       planRevision = previewRes.planRevision;
-      folderKey = previewRes.folderKey;
+      folderKey = previewRes.onceFolderId.isEmpty ? previewRes.folderKey : null;
+      onceFolderId = previewRes.onceFolderId.isNotEmpty ? previewRes.onceFolderId : null;
     }
 
     if (!mounted || !sameOwner()) return;
@@ -1303,15 +1307,25 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
     try {
       if (!retry && resolved.provider != null) {
-        final result = await activeApp.api.selectDownload(
-          itemId: id,
-          selectedUri: uri!,
-          provider: resolved.provider!,
-          useRoute: resolved.useRoute,
-          selectionRevision: resolved.selectionRevision,
-          planRevision: planRevision,
-          folderKey: folderKey,
-        );
+        final result = (onceFolderId != null && onceFolderId.isNotEmpty && planRevision != null && planRevision.isNotEmpty)
+            ? await activeApp.api.selectDownloadWithOnceFolder(
+                itemId: id,
+                selectedUri: uri!,
+                provider: resolved.provider!,
+                useRoute: resolved.useRoute,
+                selectionRevision: resolved.selectionRevision,
+                planRevision: planRevision,
+                onceFolderId: onceFolderId,
+              )
+            : await activeApp.api.selectDownload(
+                itemId: id,
+                selectedUri: uri!,
+                provider: resolved.provider!,
+                useRoute: resolved.useRoute,
+                selectionRevision: resolved.selectionRevision,
+                planRevision: planRevision,
+                folderKey: folderKey,
+              );
         if (!sameOwner()) return;
         final safeTitle = result.taskTitle.isNotEmpty && !_rawSchemeRe.hasMatch(result.taskTitle)
             ? '「${result.taskTitle}」'
