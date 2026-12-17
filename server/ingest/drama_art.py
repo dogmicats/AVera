@@ -100,23 +100,46 @@ class DramaArt:
         with self._lock:
             return bool(self._jobs or self._waiting)
 
+    def note(self, keys, cause):
+        """A hint only, never a link or a saved change to the directory."""
+        with self._lock:
+            for key in keys:
+                if key not in self._jobs and key not in self._waiting:
+                    self._issues[key] = cause
+            while len(self._issues) > _COUNT:
+                self._issues.pop(next(iter(self._issues)))
+
+    def state(self, key):
+        if self.path(key):
+            return "ready", "", False
+        with self._lock:
+            if key in self._jobs or key in self._waiting:
+                return "pending", "正在补封面。", False
+            cause = self._issues.get(key)
+        if cause == "network":
+            return "network", "图片服务器未连通，分集仍可查看。", True
+        if cause == "unsupported":
+            return "unavailable", "来源未提供可显示的图片，等待下次更新。", False
+        if cause == "absent":
+            return "unavailable", "这一页没有可用图片，先用剧名封面。", False
+        if cause == "moved":
+            return "unavailable", "这部剧已离开原来的目录页，保留追更记录。", False
+        if cause == "invalid":
+            return "missing", "来源没有返回可显示的图片。", True
+        return "missing", "暂用剧名封面。", True
+
     def coverage(self, keys):
         """A broken poster is not evidence of a disabled episode source."""
-        missing = [key for key in keys if not self.path(key)]
-        with self._lock:
-            pending = any(k in self._jobs or k in self._waiting for k in missing)
-            reasons = {self._issues.get(k) for k in missing}
+        missing = [info for key in keys if (info := self.state(key))[0] != "ready"]
+        pending = any(k == "pending" for k, _, _ in missing)
         message = ""
         if missing and not pending:
-            if "network" in reasons:
-                message = "部分图片服务器未连通，剧目和分集仍可查看。"
-            elif "invalid" in reasons:
-                message = "来源没有返回可显示的图片，已改用剧名封面。"
-            else:
-                message = "部分剧目暂用剧名封面。"
-        return dict(cover_pending=pending, cover_missing=len(missing), cover_issue=message)
+            messages = list(dict.fromkeys(t for _, t, _ in missing))
+            message = " ".join(messages[:2])
+        return dict(cover_pending=pending, cover_missing=len(missing), cover_issue=message,
+                    cover_retryable=sum(1 for _, _, can in missing if can))
 
-    def queue(self, source, board, covers):
+    def queue(self, source, board, covers, *, alternates=None):
         if not board or not covers:
             return
         origins = (board.origin, *board.rule.get("cover_origins", ()))
@@ -135,12 +158,20 @@ class DramaArt:
                         continue
                 except (OSError, ValueError):
                     continue
+                alternate = None
+                try:
+                    alt = urlsplit((alternates or {}).get(key, ""))
+                    if (alt != link and alt.scheme == "https" and "https://" + alt.netloc in origins
+                            and not alt.fragment and re.search(r"\.(?:jpe?g|png|webp)$", alt.path, re.I)):
+                        alternate = alt
+                except (TypeError, ValueError):
+                    pass
                 self._waiting.pop(key, None)
-                self._submit(key, source, board.origin, link, path, first=True)
+                self._submit(key, source, board.origin, link, path, first=True, alternate=alternate)
 
-    def _submit(self, key, source, origin, link, path, *, first):
+    def _submit(self, key, source, origin, link, path, *, first, alternate=None):
         token = object()
-        future = self._workers.submit(self._load, key, token, source, origin, link, path, first)
+        future = self._workers.submit(self._load, key, token, source, origin, link, path, first, alternate)
         self._jobs[key] = (token, source, future)
 
     def _wake(self, timer):
@@ -163,7 +194,7 @@ class DramaArt:
             timer.daemon = True
             timer.start()
 
-    def _load(self, key, token, source, origin, link, path, first):
+    def _load(self, key, token, source, origin, link, path, first, alternate):
         def current():
             return self._jobs.get(key, (None,))[0] is token
 
@@ -178,12 +209,13 @@ class DramaArt:
                     reason, retry = "network", until
                     return
             try:
-                code, _, data = public_fetch(
+                code, headers, data = public_fetch(
                     self.router, link.geturl(), limit=_LIMIT, timeout=11, follow_redirects=False,
                     headers={"User-Agent": "AVera/0.3", "Accept": "image/webp,image/jpeg,image/png",
                              "Referer": origin + "/"},
                 )
             except (ValueError, PermissionError):
+                alternate = None
                 return
             except Exception:
                 # Hold the unanswered batch in memory only. One later attempt
@@ -196,10 +228,19 @@ class DramaArt:
                         reason = "network"
                 return
             if code != 200:
+                if code not in (404, 410, 502, 503, 504):
+                    alternate = None
                 if code in (502, 503, 504):
                     reason = "network"
                 return
-            image = _decode(data)
+            try:
+                image = _decode(data)
+            except (ValueError, OSError, Image.DecompressionBombError):
+                mime = next((str(v).split(";")[0].lower() for k, v in (headers or {}).items()
+                             if k.lower() == "content-type"), "")
+                if mime in ("application/octet-stream", "binary/octet-stream"):
+                    reason = "unsupported"
+                return
             with self._lock:
                 if not current() or self._file(key) != path:
                     return
@@ -220,7 +261,11 @@ class DramaArt:
                 if current():
                     del self._jobs[key]
                     self._issues.pop(key, None)
-                    if retry and first:
+                    if (reason and alternate and not self._closed
+                            and (reason != "network" or alternate.netloc != link.netloc)):
+                        # At most two fetches, never an unrestricted second loop.
+                        self._submit(key, source, origin, alternate, path, first=False)
+                    elif retry and first:
                         self._waiting[key] = (source, origin, link, path, retry)
                         self._arm()
                     elif reason:

@@ -85,6 +85,7 @@ class PoolPick(_Payload):
     selected_uri: str = Field(min_length=1, max_length=8192)
     provider: str = Field(min_length=1, max_length=49)
     use_route: bool = False
+    selection_revision: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
 
 
 def build_downloads_router():
@@ -96,6 +97,11 @@ def build_downloads_router():
                        me=Depends(_session), ctx=Depends(get_ctx)):
         return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset)
 
+    @router.get("/activity")
+    def activity(details: bool = False, me=Depends(_session), ctx=Depends(get_ctx)):
+        from server.downloads.activity import snapshot
+        return snapshot(ctx, me.user_id, details=details)
+
     @router.get("/choices")
     def download_choices(me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.choices(me.user_id)
@@ -106,7 +112,8 @@ def build_downloads_router():
 
     @router.post("/selections")
     def select_download(data: PoolPick, me=Depends(_writer), ctx=Depends(get_ctx)):
-        return ctx.downloads.from_pool(me.user_id, data.item_id, data.selected_uri, data.provider, use_route=data.use_route)
+        return ctx.downloads.from_pool(me.user_id, data.item_id, data.selected_uri, data.provider,
+                                       use_route=data.use_route, selection_revision=data.selection_revision)
 
     @router.post("/tasks/{task_id}")
     def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):

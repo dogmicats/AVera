@@ -131,7 +131,8 @@ void main() {
       }
 
       await open();
-      expect(find.text('本地保存'), findsOneWidget);
+      expect(find.byTooltip('本地保存'), findsOneWidget);
+      expect(find.text('下载中心'), findsOneWidget);
       expect(reads, ['active']);
       if (mode == 'empty' ||
           mode == 'blocked' ||
@@ -140,7 +141,7 @@ void main() {
         expect(
           find.text(
             {
-              'empty': '暂无进行中任务',
+              'empty': '暂无队列任务',
               'blocked': '暂无查看权限',
               'obsolete': '当前服务端暂不支持',
               'offline': '暂未连接到服务器',
@@ -186,7 +187,7 @@ void main() {
     });
   }
 
-  for (final scenario in ['choice', 'unbound', 'switch', 'race', 'offline']) {
+  for (final scenario in ['choice', 'unbound', 'switch', 'race', 'offline', 'personal', 'disabled']) {
     testWidgets('confirmed resource → own service · $scenario', (tester) async {
       const first =
           'magnet:?xt=urn:btih:1234567890123456789012345678901234567890&dn=river.mp4';
@@ -208,6 +209,27 @@ void main() {
             ],
             'dispatch_enabled': false,
           };
+          if (scenario == 'personal' || scenario == 'disabled') {
+            reply = {
+              'routes': <String, String>{},
+              'services': [],
+              'restricted': true,
+              'dispatch_enabled': false,
+              'selection': {
+                'revision': '0123456789abcdef0123456789abcdef',
+                'routes': {
+                  'magnet': {
+                    'provider': 'east', 'name': '东岸', 'label': '手动下载',
+                    'folder': '卷宗', 'available': scenario == 'personal',
+                  },
+                  'ed2k': {
+                    'provider': 'west', 'name': '西桥', 'label': '手动下载',
+                    'folder': '待看', 'available': true,
+                  },
+                }
+              },
+            };
+          }
           if (scenario == 'offline') status = 404;
         } else if (uri.path == '/api/v1/pool/tools') {
           reply = {
@@ -306,13 +328,43 @@ void main() {
       await open();
 
       expect(reads, 1);
-      await tap(find.text('交给下载工具'));
+      await tap(find.text('下载'));
+      expect(find.text('原有接收工具'), findsNothing);
       expect(find.textContaining('urn:btih:'), findsNothing);
       expect(find.textContaining('ed2k://'), findsNothing);
       await tap(find.textContaining('river.mp4'));
       if (scenario == 'offline') {
+        expect(find.text('原有接收工具'), findsNothing);
+        await tap(find.text('更多方式'));
         expect(find.text('原有接收工具'), findsOneWidget);
+        expect(writes, isEmpty);
         expect(find.textContaining('我的偏好'), findsNothing);
+        return;
+      }
+      if (scenario == 'disabled') {
+        expect(find.text('原有接收工具'), findsNothing);
+        expect(writes, isEmpty);
+        await tap(find.text('更多方式'));
+        expect(find.text('原有接收工具'), findsOneWidget);
+        expect(writes, isEmpty);
+        return;
+      }
+      if (scenario == 'personal') {
+        expect(find.textContaining('卷宗'), findsOneWidget);
+        await tap(find.text('更多方式'));
+        await tap(find.text('原有接收工具'));
+        expect(find.text('确认交给工具'), findsOneWidget);
+        await tap(find.textContaining('coast.mp4'));
+        expect(find.text('确认交给工具'), findsNothing);
+        expect(find.textContaining('待看'), findsOneWidget);
+        await tap(find.text('加入下载中心').last);
+        expect(writes.single, {
+          'item_id': 7,
+          'selected_uri': second,
+          'provider': 'west',
+          'use_route': false,
+          'selection_revision': '0123456789abcdef0123456789abcdef',
+        });
         return;
       }
       if (scenario == 'unbound') {

@@ -104,10 +104,14 @@ class Dispatch:
                 "ORDER BY t.priority DESC,t.legacy_order IS NULL,t.legacy_order,t.id) AS seq "
                 "FROM download_tasks t JOIN users u ON u.id=t.user_id WHERE u.is_disabled=0 "
                 "AND (u.role='admin' OR u.can_download=1) AND t.migration_hold=0 AND t.paused=0 AND t.not_before<=? "
-                "AND (?=0 OR (t.target_mark<>'' AND t.upgrade_grant<>'' AND u.role='admin')) "
+                "AND (?=1 OR NOT EXISTS (SELECT 1 FROM download_confirmations x WHERE x.task_id=t.task_id)) "
+                "AND (?=0 OR (u.role='admin' AND ((t.target_mark<>'' AND t.upgrade_grant<>'') "
+                "OR (t.origin='pool' AND t.target_mark='' AND EXISTS (SELECT 1 FROM download_confirmations x "
+                "JOIN download_selection_permissions g ON g.user_id=x.user_id AND g.grant_id=x.grant_id "
+                "WHERE x.task_id=t.task_id AND x.user_id=t.user_id))))) "
                 "AND t.state IN (" + ",".join("?" for _ in STATUSES) + ")) "
                 "SELECT user_id,task_id FROM due WHERE seq=1 ORDER BY not_before,id LIMIT ?",
-                (int(time.time()), int(self.upgrades_only), *STATUSES, min(25, max(1, limit))),
+                (int(time.time()), int(self.upgrades_only), int(self.upgrades_only), *STATUSES, min(25, max(1, limit))),
             ).fetchall()
         attempts = 0
         for uid, task_id in due:
@@ -120,11 +124,33 @@ class Dispatch:
                 continue
         return attempts
 
-    def _can_send(self, task):
+    def _can_send(self, task, c=None):
         if self._stop.is_set():
             return False
         if self.upgrades_only:
-            return bool(task["target_mark"] and task["upgrade_grant"] and not task["migration_hold"])
+            if task["migration_hold"]:
+                return False
+            if task["target_mark"]:
+                return bool(task["upgrade_grant"])
+            if task["origin"] != "pool":
+                return False
+            if c is None:
+                with self.db.user_db() as conn:
+                    return self._can_send(task, conn)
+            return bool(c.execute(
+                "SELECT 1 FROM download_confirmations x JOIN download_selection_permissions g "
+                "ON g.user_id=x.user_id AND g.grant_id=x.grant_id JOIN users u ON u.id=x.user_id "
+                "WHERE u.role='admin' AND u.is_disabled=0 AND x.task_id=? AND x.user_id=?",
+                (task["task_id"], task["user_id"]),
+            ).fetchone())
+        if self.enabled and task["origin"] == "pool":
+            # A change of deployment mode must not turn a restricted approval
+            # into an unrestricted one. Do this for direct step() as well.
+            if c is None:
+                with self.db.user_db() as conn:
+                    return self._can_send(task, conn)
+            return not c.execute("SELECT 1 FROM download_confirmations WHERE task_id=?",
+                                 (task["task_id"],)).fetchone()
         return self.enabled
 
     def _in_library(self, task):
@@ -156,7 +182,21 @@ class Dispatch:
             if (current["revision"] != task["revision"] or current["state"] != "sending"
                     or current["request_id"] != task["request_id"] or current["migration_hold"]):
                 return current
-            if self._can_send(current):
+            if not current["target_mark"]:
+                issue = self.center.selections.check(c, current) if self._can_send(current, c) else "selection_permission"
+                if issue == "selection_wait":
+                    return _delay(c, current, 90, state="queued", issue=issue)
+                if issue:
+                    return _delay(c, current, 0, state="failed", issue=issue)
+                ref = current["account_ref"]
+                provider = current["provider"]
+                if (account(c, uid, provider).get("account_ref") != ref or not ref
+                        or destination(c, uid, provider, ref, current["destination_key"]) != current["folder_id"]):
+                    return _delay(c, current, 300, state="waiting_destination", issue="folder_changed")
+                if self._in_library(current):
+                    return _delay(c, current, 0, state="needs_review", issue="already_owned")
+                return None
+            if self._can_send(current, c):
                 issue = self.center.upgrades.check(c, current)
             else:
                 issue = "upgrade_wait"
@@ -194,6 +234,11 @@ class Dispatch:
             iid = None if upgrade else self._in_library(task)
             query = task["state"] in TRACKED or task["state"] == "needs_review"
             entry = self.center.plugins.download_providers().get(provider)
+            scoped_selection = self.upgrades_only and not upgrade and task["origin"] == "pool"
+            if scoped_selection and not query:
+                with self.db.user_db() as c:
+                    if self.center.selections.check(c, task):
+                        entry = None
             if entry and not query and not iid and task["state"] in ("waiting_quota", "waiting_space"):
                 with self.db.user_db() as c:
                     bound = account(c, uid, provider)
@@ -211,6 +256,14 @@ class Dispatch:
                     raise ValueError("任务已变化，请刷新后再核对。")
                 if not manual and fresh["not_before"] > time.time():
                     return fresh
+                if scoped_selection:
+                    issue = self.center.selections.check(c, task, submitted=query)
+                    if issue:
+                        if query:
+                            return _delay(c, task, 300, issue="query_later")
+                        if issue == "selection_wait":
+                            return _delay(c, task, 90, issue=issue)
+                        return _delay(c, task, 0, state="failed", issue=issue)
                 if upgrade:
                     seen = self.center.upgrades.edition(uid, task["canonical_key"], task["target_mark"],
                                                         task["original_item_id"])
@@ -248,7 +301,7 @@ class Dispatch:
                         return _delay(c, task, 0, state="waiting_resource", issue="")
                     if bound["state"] != "ready":
                         return _delay(c, task, 300, state=bound["state"], issue="")
-                    if not self._can_send(task):
+                    if not self._can_send(task, c):
                         return task
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
                                     request_id=task["request_id"] or secrets.token_hex(16), issue="")
@@ -261,7 +314,7 @@ class Dispatch:
                 payload.update(uri=task["uri"], destination=task["folder_id"], destination_key=task["destination_key"])
             try:
                 access._unchanged(provider, entry)
-                if upgrade and not query:
+                if (upgrade or scoped_selection) and not query:
                     stopped = self._validate_reservation(task)
                     if stopped is not None:
                         return stopped

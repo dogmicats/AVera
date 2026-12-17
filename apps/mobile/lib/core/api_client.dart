@@ -21,16 +21,92 @@ class DownloadServiceChoice {
   final String name;
 }
 
+class DownloadSelectionRule {
+  const DownloadSelectionRule({
+    this.folder = '',
+    required this.provider,
+    required this.name,
+    required this.key,
+    required this.label,
+    required this.available,
+  });
+
+  final String provider;
+  final String name;
+  final String key;
+  final String label;
+  final bool available;
+  final String folder;
+
+  static DownloadSelectionRule? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final provider = '${raw['provider'] ?? ''}'.trim();
+    if (provider.isEmpty) return null;
+    final name = '${raw['name'] ?? ''}'.trim();
+    return DownloadSelectionRule(
+      folder: '${raw['folder'] ?? ''}'.trim(),
+      provider: provider,
+      name: name.isEmpty ? provider : name,
+      key: '${raw['key'] ?? ''}'.trim(),
+      label: '${raw['label'] ?? ''}'.trim(),
+      available: raw['available'] == true,
+    );
+  }
+}
+
+class DownloadSelectionPolicy {
+  const DownloadSelectionPolicy({
+    required this.revision,
+    required this.routes,
+  });
+
+  static final RegExp _revisionRe = RegExp(r'^[0-9a-f]{32}$');
+
+  final String revision;
+  final Map<String, DownloadSelectionRule> routes;
+
+  bool get hasAvailableRule => routes.values.any((r) => r.available);
+
+  DownloadSelectionRule? ruleForUri(String uri) {
+    final lower = uri.trim().toLowerCase();
+    if (lower.startsWith('ed2k:')) return routes['ed2k'];
+    if (lower.startsWith('magnet:')) return routes['magnet'];
+    return null;
+  }
+
+  static DownloadSelectionPolicy? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final revision = '${raw['revision'] ?? ''}'.trim();
+    if (!_revisionRe.hasMatch(revision)) return null;
+    final rawRoutes = raw['routes'];
+    if (rawRoutes is! Map) return null;
+    final parsedRoutes = <String, DownloadSelectionRule>{};
+    for (final key in const ['magnet', 'ed2k']) {
+      final rule = DownloadSelectionRule.fromJson(rawRoutes[key]);
+      if (rule != null) parsedRoutes[key] = rule;
+    }
+    if (parsedRoutes.isEmpty) return null;
+    return DownloadSelectionPolicy(
+      revision: revision,
+      routes: Map<String, DownloadSelectionRule>.unmodifiable(parsedRoutes),
+    );
+  }
+}
+
 class DownloadChoices {
   const DownloadChoices({
     this.routes = const {},
     this.services = const [],
     this.dispatchEnabled = false,
+    this.restricted = false,
+    this.selection,
   });
 
   final Map<String, String> routes;
   final List<DownloadServiceChoice> services;
   final bool dispatchEnabled;
+  final bool restricted;
+  final DownloadSelectionPolicy? selection;
 
   bool get hasServices => services.isNotEmpty;
 
@@ -39,6 +115,11 @@ class DownloadChoices {
     if (lower.startsWith('ed2k:')) return routes['ed2k'];
     if (lower.startsWith('magnet:')) return routes['magnet'];
     return null;
+  }
+
+  DownloadSelectionRule? selectionRuleForUri(String uri) {
+    if (!restricted) return null;
+    return selection?.ruleForUri(uri);
   }
 
   DownloadServiceChoice? serviceById(String? id) {
@@ -75,10 +156,13 @@ class DownloadChoices {
         );
       }
     }
+    final restricted = json['restricted'] == true;
     return DownloadChoices(
       routes: Map<String, String>.unmodifiable(parsedRoutes),
       services: List<DownloadServiceChoice>.unmodifiable(parsedServices),
       dispatchEnabled: json['dispatch_enabled'] == true,
+      restricted: restricted,
+      selection: restricted ? DownloadSelectionPolicy.fromJson(json['selection']) : null,
     );
   }
 }
@@ -894,7 +978,9 @@ class AveraApiClient {
     required String selectedUri,
     required String provider,
     required bool useRoute,
+    String? selectionRevision,
   }) async {
+    final rev = selectionRevision?.trim() ?? '';
     final res = await postJson(
       '/api/v1/downloads/selections',
       body: {
@@ -902,6 +988,7 @@ class AveraApiClient {
         'selected_uri': selectedUri,
         'provider': provider,
         'use_route': useRoute,
+        if (rev.isNotEmpty) 'selection_revision': rev,
       },
     );
     return DownloadSelectionResult.fromJson(res);

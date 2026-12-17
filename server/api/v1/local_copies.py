@@ -102,9 +102,10 @@ def build_local_copies_router():
             _failure(exc)
 
     @router.post("/{job_id}/pause")
-    def pause(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+    def pause(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+              generation: int | None = Query(None, ge=0, le=2**53 - 1)):
         try:
-            return ctx.local_copies.pause(user.user_id, job_id)
+            return ctx.local_copies.pause(user.user_id, job_id, generation=generation)
         except CopyIssue as exc:
             _failure(exc)
 
@@ -116,9 +117,10 @@ def build_local_copies_router():
             _failure(exc)
 
     @router.post("/{job_id}/retry")
-    def retry(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+    def retry(job_id: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+              generation: int | None = Query(None, ge=0, le=2**53 - 1)):
         try:
-            return ctx.local_copies.retry(user.user_id, job_id)
+            return ctx.local_copies.retry(user.user_id, job_id, generation=generation)
         except CopyIssue as exc:
             _failure(exc)
 

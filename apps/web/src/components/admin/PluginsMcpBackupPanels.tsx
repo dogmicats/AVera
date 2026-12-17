@@ -93,11 +93,12 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const [installBusyId, setInstallBusyId] = useState('');
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
   const [removedOpen, setRemovedOpen] = useState(false);
+  const [legacyScriptOpen, setLegacyScriptOpen] = useState(false);
   const omitKey = <T,>(r: Record<string, T>, k: string) => { if (!(k in r)) return r; const n = { ...r }; delete n[k]; return n; };
   const save = async (p: PluginDescriptor, enable: boolean, config: Record<string, unknown>) => {
     if (changing || installBusyId) return;
     if (enable && p.id === 'download_bridge' && !Object.values(config).some(v => typeof v === 'string' && v.trim())) {
-      setConfigError('请先填写一个自己的接收脚本地址。只复制链接时不用启用。');
+      setConfigError('请先填写一个自己的接收脚本地址。常规下载请使用下载中心，只复制链接时不用启用。');
       return;
     }
     setConfigError(''); setChanging(p.id);
@@ -142,6 +143,8 @@ export const PluginsAndMcpPanel: React.FC = () => {
     scopeRef.current = scope;
     purposeReqSeqRef.current += 1;
     setDrafts({});
+    setConfigError('');
+    setLegacyScriptOpen(false);
     setFilters({ query: '', purpose: '', status: 'all', source: 'all' });
     setExpandedPluginId('');
     setPickedNums({});
@@ -157,6 +160,8 @@ export const PluginsAndMcpPanel: React.FC = () => {
     setInstallBusyId('');
     setInstallErrors({});
     setRemovedOpen(false);
+    setLegacyScriptOpen(false);
+    setConfigError('');
     return () => { installReqSeqRef.current += 1; };
   }, [scope, current]);
 
@@ -215,6 +220,14 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const downloadBridgePlugin = useMemo(
     () => plugins.find((p) => p.id === 'download_bridge'),
     [plugins],
+  );
+  const downloadBridgeDraft = drafts.download_bridge;
+  const hasDownloadBridgeDraft = Boolean(
+    downloadBridgePlugin &&
+      downloadBridgeDraft &&
+      Object.keys(downloadBridgeDraft).some(
+        (k) => (downloadBridgeDraft[k] ?? '') !== ((downloadBridgePlugin.config ?? {})[k] ?? ''),
+      ),
   );
   const extensionPlugins = useMemo(
     () => plugins.filter((p) => p.id !== 'download_bridge'),
@@ -421,11 +434,90 @@ export const PluginsAndMcpPanel: React.FC = () => {
     }
   };
 
+  const renderDownloadLegacyContainer = (renderContent: () => React.ReactNode) => {
+    if (!download) return <>{renderContent()}</>;
+    const bridgeHasError = Boolean(downloadBridgePlugin && isPluginError(downloadBridgePlugin));
+    return (
+      <div className="max-w-3xl rounded-2xl border border-[var(--stroke)] bg-white/[0.02]">
+        <button
+          type="button"
+          aria-expanded={legacyScriptOpen}
+          aria-controls="legacy-download-bridge-panel"
+          onClick={() => {
+            const next = !legacyScriptOpen;
+            setLegacyScriptOpen(next);
+            if (!next && confirmUninstallId === 'download_bridge') {
+              setConfirmUninstallId('');
+            }
+            if (next && !downloadBridgePlugin && visibleRemovedPlugins.length > 0) {
+              setRemovedOpen(true);
+            }
+          }}
+          className={`w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--hover)] transition-colors ${
+            legacyScriptOpen ? 'rounded-t-2xl' : 'rounded-2xl'
+          }`}
+        >
+          <div className="min-w-0 flex-1 basis-48">
+            <span className="block text-xs font-medium text-[var(--text-primary)]">更多方式 · 自建接收脚本</span>
+            <span className="block mt-0.5 text-[11px] text-[var(--text-faint)]">
+              仅在手动指定脚本时发送。
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {hasDownloadBridgeDraft ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] border border-[var(--accent)] bg-[var(--soft)] text-[var(--ink)]">
+                有未保存修改
+              </span>
+            ) : null}
+            {bridgeHasError ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] border border-[var(--danger)] text-[var(--danger)]">
+                加载异常
+              </span>
+            ) : downloadBridgePlugin?.enabled ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)]">
+                已启用
+              </span>
+            ) : !downloadBridgePlugin && visibleRemovedPlugins.length > 0 ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] border border-[var(--stroke)] text-[var(--text-dim)]">
+                已卸载
+              </span>
+            ) : null}
+            <span className="text-[11px] text-[var(--text-faint)]">{legacyScriptOpen ? '收起' : '展开'}</span>
+          </div>
+        </button>
+        {legacyScriptOpen ? (
+          <div id="legacy-download-bridge-panel" className="border-t border-[var(--stroke)] p-3 sm:p-4 space-y-3">
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+              由运行 AVera 的设备访问。只填自己的脚本地址，不填网盘官网、账号或 Cookie。
+            </p>
+            <details className="text-[var(--text-dim)] text-xs rounded-xl bg-[var(--soft)] p-3">
+              <summary className="cursor-pointer text-[var(--ink)]">给接收脚本的接口说明</summary>
+              <p className="mt-3">AVera 向所选地址发送一次 JSON POST。脚本按 request_id 去重，收到重复请求也要确认原任务状态。</p>
+              <pre className="whitespace-pre-wrap break-all my-3">{JSON.stringify({ schema: 'avera.download.v1', target: '115', canonical_key: 'DEMO-001', request_id: '同一条任务的稳定标识', uri: '选中的一条磁力或 ED2K 链接' }, null, 2)}</pre>
+              <p>target 可为 115、pikpak 或 other。已接收请返回 HTTP 200 与 <code>{'{"accepted":true}'}</code>，明确拒绝请返回 <code>{'{"accepted":false}'}</code>。结果不明时请先到工具核对，系统不会自动重发。</p>
+            </details>
+            {configError && <p role="alert" className="text-xs text-[var(--danger)]">{configError}</p>}
+            {!pluginsRes && !pluginError ? (
+              <p className="text-xs text-[var(--text-dim)]">正在读取接收脚本状态…</p>
+            ) : pluginsRes && !downloadBridgePlugin ? (
+              <p className="text-xs text-[var(--text-dim)]">
+                {visibleRemovedPlugins.length > 0
+                  ? '接收脚本插件已卸载，可在下方恢复；源文件和原配置已保留。'
+                  : '当前未检测到接收脚本插件，仍可直接使用上方下载中心或前往订阅池复制链接。'}
+              </p>
+            ) : null}
+            {renderContent()}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <nav aria-label="插件与连接" className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         {[['extensions', '插件管理', '功能与来源'], ['sites', '站点规则', '检查与修复'],
-          ['downloads', '下载工具', '115 · PikPak · 脚本'], ['mcp', '连接 AI（MCP）', '外部访问与授权']].map(([id, title, desc]) =>
+          ['downloads', '下载服务', '下载中心 · 账号与目录'], ['mcp', '连接 AI（MCP）', '外部访问与授权']].map(([id, title, desc]) =>
           <button type="button" key={id} aria-pressed={current === id} onClick={() => {
             setConfigError('');
             setParams({ tab: 'plugins', sub: id });
@@ -437,7 +529,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
       {current === 'sites' ? <SiteRulesPanel/> : access ? <ExternalAccess key={scope + '-' + tab} script={tab === 'userscript'}/>
         : <div className="glass-card p-4 sm:p-6 space-y-4">
         <SectionHeader
-          title={download ? '下载工具' : '插件与扩展'}
+          title={download ? '下载服务' : '插件与扩展'}
           badge={
             download
               ? undefined
@@ -445,7 +537,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                 ? `${filteredExtensionPlugins.length} / ${extensionPlugins.length} 款`
                 : `${extensionPlugins.length} 款`
           }
-          subtitle={download ? '手动复制链接无需设置。' : '管理已安装的功能与内容来源。'}
+          subtitle={download ? '接收方式由你选择。' : '管理已安装的功能与内容来源。'}
           action={
             <div className="flex flex-wrap items-center gap-1.5">
               {!download && extensionPlugins.length > 0 && isSmallCollection ? (
@@ -491,20 +583,42 @@ export const PluginsAndMcpPanel: React.FC = () => {
           />
         ) : null}
         {showDownloadHint ? <DownloadToolsHint onOpenDownloads={openDownloadsTab} /> : null}
-        {download && <div className="text-sm leading-relaxed space-y-3 max-w-3xl">
-          <Link to="/downloads" className="inline-flex gap-2 items-center text-[var(--gold)] underline underline-offset-4">
-            <Download className="size-4" /> 打开下载中心，查看任务和我的接收服务
-          </Link>
-          <p>请填入你自己的接收脚本地址，由运行 AVera 的设备访问。脚本负责登录网盘、离线下载或转存。这里只接收地址，不填网盘官网、账号或 Cookie。</p>
-          <details className="text-[var(--text-dim)] text-xs rounded-xl bg-[var(--soft)] p-3">
-            <summary className="cursor-pointer text-[var(--ink)]">给接收脚本的接口说明</summary>
-            <p className="mt-3">AVera 向所选地址发送一次 JSON POST。脚本按 request_id 去重，收到重复请求也要确认原任务状态。</p>
-            <pre className="whitespace-pre-wrap break-all my-3">{JSON.stringify({ schema: 'avera.download.v1', target: '115', canonical_key: 'DEMO-001', request_id: '同一条任务的稳定标识', uri: '选中的一条磁力或 ED2K 链接' }, null, 2)}</pre>
-            <p>target 可为 115、pikpak 或 other。已接收请返回 HTTP 200 与 <code>{'{"accepted":true}'}</code>，明确拒绝请返回 <code>{'{"accepted":false}'}</code>。结果不明时请先到工具核对，系统不会自动重发。</p>
-          </details>
-          {configError && <p role="alert" className="text-[var(--danger)]">{configError}</p>}
-          {pluginsRes && !downloadBridgePlugin && <p>没有找到接收插件，仍可到订阅池复制链接。</p>}
-        </div>}
+        {download && (
+          <div className="max-w-3xl rounded-2xl border border-[var(--stroke)] bg-white/[0.03] p-4 sm:p-5 space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Download aria-hidden="true" className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                <h3 className="text-sm font-semibold text-white">下载中心</h3>
+              </div>
+              <p className="text-xs sm:text-sm text-[var(--text-dim)] leading-relaxed">
+                选择接收服务和保存目录。下载进度、待核实的回执和本地副本都能在下载中心查看。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                to="/downloads"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--accent)] bg-[var(--soft)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--hover)] transition-colors"
+              >
+                <Download aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
+                下载中心
+              </Link>
+              <Link
+                to="/downloads?settings=1"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-raised)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--hover)] transition-colors"
+              >
+                连接账号与目录
+              </Link>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)] text-xs">
+              <span className="text-[var(--text-faint)]">只需手动复制磁力或 ED2K 链接时，无需任何设置。</span>
+              <Link to="/radar?mode=pool" className="inline-flex items-center text-[var(--ink)] hover:underline shrink-0">
+                前往订阅池选择链接 ›
+              </Link>
+            </div>
+          </div>
+        )}
+        {renderDownloadLegacyContainer(() => (
+          <>
         {!download && extensionPlugins.length > 0 && visiblePlugins.length === 0 ? (
           <PluginEmptyState onClear={clearFilters} />
         ) : visiblePlugins.length > 0 ? (
@@ -843,7 +957,6 @@ export const PluginsAndMcpPanel: React.FC = () => {
           })}
         </div>
         ) : null}
-        {download && <Link to="/radar?mode=pool" className="text-sm inline-flex text-[var(--ink)]">前往订阅池选择链接 ›</Link>}
         {visibleRemovedPlugins.length > 0 ? (
           <div className={`pt-2 border-t border-[var(--stroke)] ${download ? 'max-w-3xl' : ''}`}>
             <button type="button" aria-expanded={removedOpen} onClick={() => setRemovedOpen((prev) => !prev)}
@@ -879,6 +992,8 @@ export const PluginsAndMcpPanel: React.FC = () => {
             ) : null}
           </div>
         ) : null}
+          </>
+        ))}
       </div>}
     </div>
   );

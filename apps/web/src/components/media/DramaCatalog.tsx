@@ -29,6 +29,9 @@ export interface Series {
   notice?: string;
   same_title?: string[];
   poster_url?: string;
+  cover_state?: 'ready' | 'pending' | 'network' | 'unavailable' | 'missing';
+  cover_retryable?: boolean;
+  cover_hint?: string;
   library?: DramaInventory;
 }
 
@@ -44,11 +47,14 @@ interface Props {
   sourceDegraded?: boolean;
   boardWarning?: string;
   boardBannerVisible?: boolean;
+  boardCoverBusy?: boolean;
+  coverRetrying?: boolean;
   cardRef?: (node: HTMLElement | null) => void;
   onExpand: () => void;
   onFollow: () => void;
   onCheck: () => void;
   onSeen: () => void;
+  onRetryCover?: () => void;
   onSelectAlternative?: (key: string) => void;
 }
 
@@ -73,6 +79,19 @@ function when(stamp: string) {
   }) : '';
 }
 
+function posterKind(raw?: string): 'none' | 'asset' | 'thumb' {
+  if (typeof raw !== 'string') return 'none';
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//')) return 'none';
+  if (/[\u0000-\u001f\u007f\s<>'"\\]/.test(trimmed)) return 'none';
+  const [beforeHash] = trimmed.split('#', 1);
+  const [pathname, search = ''] = beforeHash.split('?', 2);
+  if (!/^\/api\/v1\/media\/(?:asset|thumb\/[1-9]\d*)$/.test(pathname)) return 'none';
+  const query = new URLSearchParams(search);
+  if (!query.get('sig') || !query.get('exp')) return 'none';
+  return pathname.startsWith('/api/v1/media/thumb/') ? 'thumb' : 'asset';
+}
+
 export function SeriesRow({
   item,
   expanded,
@@ -85,11 +104,14 @@ export function SeriesRow({
   sourceDegraded = false,
   boardWarning = '',
   boardBannerVisible = true,
+  boardCoverBusy = false,
+  coverRetrying = false,
   cardRef,
   onExpand,
   onFollow,
   onCheck,
   onSeen,
+  onRetryCover,
   onSelectAlternative,
 }: Props) {
   const [showAllLegacy, setShowAllLegacy] = useState(false);
@@ -152,6 +174,34 @@ export function SeriesRow({
 
   const matches = alternatives.filter((other) => Boolean(other) && other.key !== item.key && other.source !== item.source);
   const writeDisabled = busy || pending;
+  const posterType = posterKind(item.poster_url);
+  const missingCover = posterType === 'none' && item.cover_state !== 'ready';
+  const coverPending = item.cover_state === 'pending' || coverRetrying;
+  const coverHint = safeNotice(item.cover_hint);
+  const canShowCoverRetry = Boolean(
+    expanded &&
+      missingCover &&
+      canFetch &&
+      !item.disabled &&
+      onRetryCover &&
+      (item.cover_retryable === true || coverRetrying),
+  );
+  const coverRetryDisabled = writeDisabled || coverPending || boardCoverBusy;
+  const coverNoteText = !missingCover
+    ? ''
+    : coverHint ||
+      (coverPending
+        ? '正在重新获取封面'
+        : item.cover_state === 'network'
+          ? '封面获取超时，暂以剧名显示'
+          : item.cover_state === 'unavailable'
+            ? '来源封面暂不可解码，可待来源刷新'
+            : item.cover_state === 'missing'
+              ? '来源暂未提供封面，可待来源刷新'
+              : canShowCoverRetry
+                ? '暂缺封面'
+                : '');
+  const showExpandedCoverInfo = Boolean(expanded && missingCover && (coverNoteText || canShowCoverRetry));
   const btn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] whitespace-nowrap inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
   const subBtn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors';
 
@@ -407,6 +457,29 @@ export function SeriesRow({
             )}
           </div>
 
+          {showExpandedCoverInfo && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)] min-w-0">
+              <span className="inline-flex items-center gap-1.5 min-w-0 break-words leading-snug">
+                {coverPending && !canShowCoverRetry && (
+                  <RefreshCw className="w-3 h-3 shrink-0 animate-spin text-[var(--ink)]" />
+                )}
+                <span>{coverNoteText}</span>
+              </span>
+              {canShowCoverRetry && (
+                <button
+                  type="button"
+                  disabled={coverRetryDisabled}
+                  onClick={onRetryCover}
+                  aria-label={`补《${title}》封面`}
+                  className={`${subBtn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/80 shrink-0`}
+                >
+                  <RefreshCw className={`w-3 h-3 ${coverPending ? 'animate-spin' : ''}`} />
+                  {coverPending ? '补图中…' : '补封面'}
+                </button>
+              )}
+            </div>
+          )}
+
           {item.disabled && (
             <p className="text-[11px] text-[var(--text-dim)] leading-snug">
               该来源已停用，已有记录与本地剧集仍可查看。
@@ -534,6 +607,7 @@ interface Directory {
     issue?: string;
     notice?: string;
     cover_missing?: number;
+    cover_retryable?: number;
     cover_issue?: string;
     cover_pending?: boolean;
   }[];
@@ -573,6 +647,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const [repairSite, setRepairSite] = useState('');
   const [explained, setExplained] = useState('');
   const [coverDetailsOpen, setCoverDetailsOpen] = useState(false);
+  const [retryingCoverKey, setRetryingCoverKey] = useState('');
   const qc = useQueryClient();
   const inflight = useRef<AbortController | null>(null);
   const writing = useRef(false);
@@ -643,6 +718,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
       setRepairSite('');
       setExplained('');
       setCoverDetailsOpen(false);
+      setRetryingCoverKey('');
     }
     // A direct link, restored page or ordinary login must not activate a server-wide setting.
     void request(admin && browse ? '/visit' : '');
@@ -665,7 +741,10 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     }
     // Only read the local server while a worker is busy or a member waits for a first check.
     const waiting = data.active && data.pending > 0;
-    const coversPending = Boolean(data.covers_pending) || data.boards.some((b) => Boolean(b.cover_pending));
+    const coversPending =
+      Boolean(data.covers_pending) ||
+      data.boards.some((b) => Boolean(b.cover_pending)) ||
+      data.items.some((it) => it.cover_state === 'pending');
     if (!data.checking && !coversPending && !waiting) return;
     const id = window.setTimeout(() => void request(), data.checking ? 1200 : coversPending ? 3000 : 10000);
     return () => window.clearTimeout(id);
@@ -714,6 +793,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     setTerm('');
     setExplained('');
     setCoverDetailsOpen(false);
+    setRetryingCoverKey('');
     setRepairSite('');
     setExpanded('');
     setSettings(false);
@@ -736,6 +816,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     boards.map(b => [b.source, safeNotice(b.warning) || safeNotice(b.issue)]),
   );
   const byKey = new Map(data?.items.map(it => [it.key, it]));
+  const boardBySource = new Map((data?.boards ?? []).map((b) => [b.source, b]));
   const checking = boards.some(b => b.checking);
   const coverBoards = boards
     .map((b) => {
@@ -743,11 +824,15 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
         typeof b.cover_missing === 'number' && Number.isFinite(b.cover_missing) && b.cover_missing > 0
           ? Math.floor(b.cover_missing)
           : 0;
+      const retryable =
+        typeof b.cover_retryable === 'number' && Number.isFinite(b.cover_retryable)
+          ? Math.max(0, Math.floor(b.cover_retryable))
+          : null;
       const issue = safeNotice(b.cover_issue);
       const pending = Boolean(b.cover_pending);
-      return { board: b, missing, issue, pending };
+      return { board: b, missing, retryable, issue, pending };
     })
-    .filter(({ missing, issue, pending }) => missing > 0 || Boolean(issue) || pending);
+    .filter(({ missing, retryable, issue, pending }) => missing > 0 || (retryable !== null && retryable > 0) || Boolean(issue) || pending);
   const showCoverSummary = (tab !== 'following' || settings) && coverBoards.length > 0;
   const coverMissingTotal = coverBoards.reduce((sum, entry) => sum + entry.missing, 0);
   const coverPendingCount = coverBoards.filter((entry) => entry.pending).length;
@@ -755,7 +840,13 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const canRepairAnyCover = Boolean(
     manage &&
       enabled &&
-      coverBoards.some((entry) => !entry.board.retry && !entry.board.checking && !entry.pending),
+      coverBoards.some(
+        (entry) =>
+          !entry.board.retry &&
+          !entry.board.checking &&
+          !entry.pending &&
+          (entry.retryable === null || entry.retryable > 0),
+      ),
   );
   const singleCoverSourceName =
     coverBoards.length === 1
@@ -784,6 +875,23 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
       setCoverDetailsOpen(false);
     }
   }, [coverBoards.length, coverDetailsOpen]);
+
+  async function retryItemCover(target: Series) {
+    if (!manage || !enabled || target.disabled || target.cover_retryable !== true) return;
+    if (posterKind(target.poster_url) !== 'none' || target.cover_state === 'ready') return;
+    const board = boardBySource.get(target.source);
+    if (busy || target.checking || target.cover_state === 'pending' || board?.checking || board?.cover_pending) return;
+    setRetryingCoverKey(target.key);
+    try {
+      await request('/retry', {
+        source: target.source,
+        covers_only: true,
+        cover_key: target.key,
+      });
+    } finally {
+      setRetryingCoverKey((prev) => (prev === target.key ? '' : prev));
+    }
+  }
 
   function selectAlternative(targetKey: string) {
     const target = byKey.get(targetKey);
@@ -907,9 +1015,11 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                 </button>
                 {coverDetailsOpen && (
                   <div className="rounded-xl border border-[var(--stroke)] bg-white/[0.02] px-3 py-2 space-y-1.5 text-[11px]">
-                    {coverBoards.map(({ board, missing, issue, pending }) => {
+                    {coverBoards.map(({ board, missing, retryable, issue, pending }) => {
                       const bName = safeText(board.name) || safeText(board.source);
-                      const canRepairCover = Boolean(manage && enabled && !board.retry);
+                      const canRepairCover = Boolean(
+                        manage && enabled && !board.retry && (retryable === null || retryable > 0),
+                      );
                       return (
                         <div key={board.source} className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                           <div className="min-w-0 flex-1 break-words leading-snug">
@@ -917,7 +1027,12 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                             {pending ? (
                               <span> · 补图中…{missing > 0 ? `（暂缺 ${missing} 张）` : ''}</span>
                             ) : missing > 0 ? (
-                              <span> · 暂缺 {missing} 张封面</span>
+                              <span>
+                                {' '}· 暂缺 {missing} 张封面
+                                {retryable !== null && retryable > 0 && retryable < missing
+                                  ? `（可补 ${retryable} 张）`
+                                  : ''}
+                              </span>
                             ) : null}
                             {issue && <span> · {issue}</span>}
                           </div>
@@ -945,28 +1060,34 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
           {manage && data.supports_site_rules && (settings || repairSite) &&
             <SiteRulesPanel compact focus={repairSite && 'drama.' + repairSite} onChanged={() => void request()} />}
           {visible.length > 0 ? <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 grid-flow-dense items-stretch gap-3">
-            {visible.map(it => <SeriesRow key={it.key} item={it} expanded={expanded === it.key} busy={busy}
-              pending={it.checking} canFetch={!!manage && enabled} active={enabled}
-              sessionScope={scope}
-              sourceDegraded={degradedSources.has(it.source)}
-              boardWarning={boardWarningBySource.get(it.source) || ''}
-              boardBannerVisible={tab !== 'following' || settings}
-              cardRef={(node) => {
-                if (node) cardNodesRef.current.set(it.key, node);
-                else cardNodesRef.current.delete(it.key);
-              }}
-              alternatives={expanded === it.key && Array.isArray(it.same_title) ? it.same_title.map(k => byKey.get(k)).filter((x): x is Series => !!x) : []}
-              onExpand={() => {
-                const opening = expanded !== it.key;
-                scrollIntentRef.current = { key: it.key, mode: opening ? 'expand' : 'collapse' };
-                setExpanded(opening ? it.key : '');
-                if (opening && !it.reference && manage && enabled && !it.disabled && !it.checking) void request('/episodes', { key: it.key });
-              }}
-              onFollow={() => void request('/follow', { key: it.key, enabled: !it.following })}
-              onCheck={() => void (data.supports_repair ? request('/repair', { key: it.key }) : request('/episodes', { key: it.key, refresh: true }))}
-              onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
-              onSelectAlternative={selectAlternative}
-            />)}
+            {visible.map(it => {
+              const itemBoard = boardBySource.get(it.source);
+              return <SeriesRow key={it.key} item={it} expanded={expanded === it.key} busy={busy}
+                pending={it.checking} canFetch={!!manage && enabled} active={enabled}
+                sessionScope={scope}
+                sourceDegraded={degradedSources.has(it.source)}
+                boardWarning={boardWarningBySource.get(it.source) || ''}
+                boardBannerVisible={tab !== 'following' || settings}
+                boardCoverBusy={Boolean(itemBoard?.checking || itemBoard?.cover_pending)}
+                coverRetrying={retryingCoverKey === it.key}
+                cardRef={(node) => {
+                  if (node) cardNodesRef.current.set(it.key, node);
+                  else cardNodesRef.current.delete(it.key);
+                }}
+                alternatives={expanded === it.key && Array.isArray(it.same_title) ? it.same_title.map(k => byKey.get(k)).filter((x): x is Series => !!x) : []}
+                onExpand={() => {
+                  const opening = expanded !== it.key;
+                  scrollIntentRef.current = { key: it.key, mode: opening ? 'expand' : 'collapse' };
+                  setExpanded(opening ? it.key : '');
+                  if (opening && !it.reference && manage && enabled && !it.disabled && !it.checking) void request('/episodes', { key: it.key });
+                }}
+                onFollow={() => void request('/follow', { key: it.key, enabled: !it.following })}
+                onCheck={() => void (data.supports_repair ? request('/repair', { key: it.key }) : request('/episodes', { key: it.key, refresh: true }))}
+                onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
+                onRetryCover={() => void retryItemCover(it)}
+                onSelectAlternative={selectAlternative}
+              />;
+            })}
           </div> : <div className="py-8 text-center text-sm text-[var(--text-dim)]">
             {q ? '当前列表没有匹配的短剧' : tab === 'following' ? <>还没追剧。<button type="button" className={action} onClick={() => show('list')}>去挑一部</button></>
               : data.checking ? '正在读取公开目录，找到的剧会陆续出现…' : enabled ? '暂时没有可显示的剧目，稍后可再查。' : null}

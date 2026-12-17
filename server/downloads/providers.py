@@ -111,7 +111,7 @@ class InteractiveServices:
             if not q.matches(c, uid, provider, entry):
                 raise Unavailable
             if self.upgrades and self.upgrades.center.dispatch.upgrades_only:
-                if not self.upgrades.destinations(c, uid, provider):
+                if not self._destinations(c, uid, provider):
                     raise Unavailable
             bound = account(c, uid, provider)
         return entry, bound
@@ -121,10 +121,14 @@ class InteractiveServices:
         if not current or entry["handler"] is not current["handler"]:
             raise Unavailable
 
+    def _destinations(self, c, uid, provider):
+        return {**self.upgrades.destinations(c, uid, provider),
+                **self.upgrades.center.selections.destinations(c, uid, provider)}
+
     def describe(self, c, uid, provider, entry, *, private=False):
         bound = account(c, uid, provider)
         scoped = self.upgrades and self.upgrades.center.dispatch.upgrades_only
-        targets = self.upgrades.destinations(c, uid, provider) if scoped else {}
+        targets = self._destinations(c, uid, provider) if scoped else {}
         enabled = q.matches(c, uid, provider, entry) and (not scoped or bool(targets))
         label = q.safe_text(entry.get("name"), 48) if enabled else ""
         out = {"id": provider, "name": label or provider, "destinations": [],
@@ -202,7 +206,7 @@ class InteractiveServices:
                 "updated_at=? WHERE user_id=? AND provider=?",
                 (state, safe, *(counter(result.get(k)) for k in LIMITS), utc_now_iso(), uid, provider),
             )
-            q.ready_after_change(c, uid, provider)
+            q.ready_after_change(c, uid, provider, restricted=bool(self.upgrades and self.upgrades.center.dispatch.upgrades_only))
             return self.describe(c, uid, provider, entry, private=True)
 
     def status(self, uid, provider, *, interactive=True):
@@ -304,5 +308,5 @@ class InteractiveServices:
                     "folder_id=excluded.folder_id,name=excluded.name",
                     (uid, provider, folder[0], key, folder_id, folder[1]),
                 )
-                q.ready_after_change(c, uid, provider, key)
+                q.ready_after_change(c, uid, provider, key, restricted=bool(self.upgrades and self.upgrades.center.dispatch.upgrades_only))
                 return self.describe(c, uid, provider, entry, private=True)

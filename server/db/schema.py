@@ -1863,6 +1863,30 @@ CREATE TABLE IF NOT EXISTS personal_hidden_metadata (
 """
 
 
+USER_SCHEMA_V27 = """
+-- Only explicit, post-grant pool selections may enter the restricted dispatcher.
+-- Neither old queue rows nor a provider registration constitute a confirmation.
+CREATE TABLE IF NOT EXISTS download_selection_permissions (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    grant_id TEXT NOT NULL UNIQUE,
+    routes_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS download_confirmations (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    grant_id TEXT NOT NULL,
+    pool_item_id INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    link_digest TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    destination_key TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_download_confirmations_owner ON download_confirmations(user_id,grant_id);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1890,4 +1914,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (24, "Last twenty assistant changes to personal saves and ratings", USER_SCHEMA_V24),
     (25, "Owner grants and exact editions for requested upgrades", USER_SCHEMA_V25),
     (26, "Personal list of hidden metadata without an owned source", USER_SCHEMA_V26),
+    (27, "Separate per-task confirmations from automatic download grants", USER_SCHEMA_V27),
 ]

@@ -281,6 +281,39 @@ class LocalCopyService:
             "next_titles": [row[0] or f"作品 #{row[1]}" for row in titles],
         }
 
+    def visible_jobs(self, conn, user_id, item_id=0, q=""):
+        """The same ownership and on-disk proof for the manager and the small activity view."""
+        scope = "user_id=?" + (" AND item_id=?" if item_id else "")
+        scope_args = [user_id, item_id] if item_id else [user_id]
+        needle = "" if item_id else q.strip().lower()
+        checks = conn.execute(
+            "SELECT item_id,local_source_id FROM local_copy_jobs WHERE " + scope
+            + ("" if needle else " AND state='ready'"), scope_args,
+        ).fetchall()
+        confirmed = {}
+        hits = []
+        if checks:
+            with self.db.catalog_db() as cat:
+                confirmed = dict(cat.execute(
+                    "SELECT s.id,s.item_id FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
+                    "WHERE s.id IN (SELECT value FROM json_each(?)) AND s.is_online=1 AND s.file_size=p.bytes",
+                    (json.dumps([r[1] for r in checks if r[1]]),),
+                ))
+                if needle:
+                    hits = [r[0] for r in cat.execute(
+                        "SELECT id FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) "
+                        "AND (instr(lower(number),?) OR instr(lower(title),?))",
+                        (json.dumps(sorted({r[0] for r in checks})), needle, needle),
+                    )]
+        present = [sid for iid, sid in checks if sid and confirmed.get(sid) == iid]
+        sql = (
+            "WITH visible AS (SELECT rowid AS seq,*,CASE WHEN state='ready' AND "
+            "(local_source_id IS NULL OR local_source_id NOT IN (SELECT value FROM json_each(?))) "
+            "THEN 'missing' ELSE state END AS observed FROM local_copy_jobs WHERE " + scope
+        )
+        args = [json.dumps(present), *scope_args]
+        return sql, args, hits
+
     def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None, bucket="recent", offset=0, q="") -> dict:
         libs = self._libraries()
         targets = self._targets(libs) if admin else {}
@@ -317,35 +350,8 @@ class LocalCopyService:
                 # Reconcile local availability *before* counts and pagination. Keep a single
                 # read snapshot, and only fetch full manifests for this user's current page.
                 conn.execute("BEGIN")
-                scope = "user_id=?" + (" AND item_id=?" if item_id else "")
-                scope_args = [user_id, item_id] if item_id else [user_id]
+                sql, args, hits = self.visible_jobs(conn, user_id, item_id, q)
                 needle = "" if item_id else q.strip().lower()
-                checks = conn.execute(
-                    "SELECT item_id,local_source_id FROM local_copy_jobs WHERE " + scope
-                    + ("" if needle else " AND state='ready'"), scope_args,
-                ).fetchall()
-                confirmed = {}
-                hits = []
-                if checks:
-                    with self.db.catalog_db() as cat:
-                        confirmed = dict(cat.execute(
-                            "SELECT s.id,s.item_id FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
-                            "WHERE s.id IN (SELECT value FROM json_each(?)) AND s.is_online=1 AND s.file_size=p.bytes",
-                            (json.dumps([r[1] for r in checks if r[1]]),),
-                        ))
-                        if needle:
-                            hits = [r[0] for r in cat.execute(
-                                "SELECT id FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) "
-                                "AND (instr(lower(number),?) OR instr(lower(title),?))",
-                                (json.dumps(sorted({r[0] for r in checks})), needle, needle),
-                            )]
-                present = [sid for iid, sid in checks if sid and confirmed.get(sid) == iid]
-                sql = (
-                    "WITH visible AS (SELECT rowid AS seq,*,CASE WHEN state='ready' AND "
-                    "(local_source_id IS NULL OR local_source_id NOT IN (SELECT value FROM json_each(?))) "
-                    "THEN 'missing' ELSE state END AS observed FROM local_copy_jobs WHERE " + scope
-                )
-                args = [json.dumps(present), *scope_args]
                 if not item_id:
                     visible = sql + ") "
                     totals = dict(conn.execute(visible + "SELECT observed,count(*) FROM visible GROUP BY observed", args))
@@ -595,7 +601,7 @@ class LocalCopyService:
             return "planned"
         raise CopyIssue("busy")
 
-    def pause(self, owner: int, job_id: str) -> dict:
+    def pause(self, owner: int, job_id: str, *, generation=None) -> dict:
         """A running writer owns the checkpoint and acknowledges at a block boundary."""
         self._authorise(owner)
         with self._lock, self.db.user_db() as conn:
@@ -604,6 +610,8 @@ class LocalCopyService:
             if not row:
                 raise CopyIssue("permission")
             job = dict(row)
+            if generation is not None and job["generation"] != generation:
+                raise CopyIssue("changed")
             if job["state"] in ("queued", "planned"):
                 conn.execute("UPDATE local_copy_jobs SET state='paused',failure='paused',updated_at=?,"
                              "generation=generation+1 WHERE job_id=?", (utc_now_iso(), job_id))
@@ -643,12 +651,14 @@ class LocalCopyService:
             conn.execute("DELETE FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner))
         return {"ok": True}
 
-    def retry(self, owner: int, job_id: str) -> dict:
+    def retry(self, owner: int, job_id: str, *, generation=None) -> dict:
         with self.db.user_db() as conn:
             row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner)).fetchone()
         if not row:
             raise CopyIssue("permission")
         job = dict(row)
+        if generation is not None and job["generation"] != generation:
+            raise CopyIssue("changed")
         if job["state"] in ACTIVE:
             return self._public(job)
         if job["identity"] == job["job_id"]:

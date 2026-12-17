@@ -277,3 +277,81 @@ def test_repair_directly_from_an_already_healthy_listing_preserves_navigation(ap
         assert tuple(conn.execute("SELECT * FROM drama_boards WHERE source='ai'").fetchone()) == before
     c.post(base + "/setting", json={"enabled": False})
     assert c.post(base + "/retry", json={"source": "ai", "covers_only": True}).status_code == 409
+
+
+def test_same_image_responsive_fallback_not_other_art(tmp_path, monkeypatch):
+    page = catalog.parse_board("ai", (
+        '<h1>AI成人短剧</h1><a class="card" href="/duanju/1-rain/">'
+        '<h3>春日</h3><div class="meta">成人短剧</div>'
+        f'<img data-src="{URL}" src="/backup.webp"><img src="/actor.jpg"></a>'
+    ).encode())
+    key = page[0]["key"]
+    backup = BOARD.origin + "/backup.webp"
+    assert page.covers == {key: URL} and page.alternates == {key: backup}
+    assert "backup.webp" not in json.dumps(page)
+    calls = []
+    def fetch(router, url, **kw):
+        calls.append(url)
+        assert not kw["follow_redirects"]
+        if url == URL:
+            return 404, {}, b""
+        return 200, {}, _image()
+    cache = art.DramaArt(tmp_path, None)
+    monkeypatch.setattr(art, "public_fetch", fetch)
+    try:
+        cache.queue("ai", BOARD, page.covers, alternates=page.alternates)
+        _wait(cache)
+        assert calls == [URL, backup] and cache.path(key)
+        fake = "e" * 24
+        cache.queue("ai", BOARD, {fake: URL}, alternates={fake: "https://invalid.example/elsewhere.png"})
+        _wait(cache)
+        assert calls == [URL, backup, URL] and not cache.path(fake)
+    finally:
+        cache.close()
+
+
+def test_unreadable_binary_and_missing_addresses_do_not_invite_a_pointless_retry(api, monkeypatch):
+    c, ctx = api
+    base = "/api/v1/short-dramas/catalog"
+    raw = ('<h1>AI成人短剧</h1>' + ''.join(
+        f'<a class="card" href="/duanju/{n}-rain/"><h3>春日{n}</h3>'
+        f'<div class="meta">成人短剧</div>{img}</a>'
+        for n, img in enumerate(['<img src="/badge.jpg">', '', '<img src="/river.jpg">'], 1)
+    )).encode()
+    calls, seen = [], []
+    def get(router, source):
+        if source != "ai":
+            raise catalog.Unavailable("当前来源不可用。")
+        seen.append(source)
+        return catalog.parse_board(source, raw)
+    def fetch(router, url, **kw):
+        calls.append(url)
+        if url.endswith("badge.jpg"):
+            return 200, {"Content-Type": "binary/octet-stream"}, b"opaque"
+        return (404, {}, b"") if len(seen) == 1 else (200, {}, _image())
+    def settled():
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            data = c.get(base).json()
+            if not data["checking"] and not data["covers_pending"]:
+                return data["items"], next(k for k in data["boards"] if k["source"] == "ai")
+            time.sleep(.03)
+        pytest.fail("cover progress stuck")
+    monkeypatch.setattr(catalog, "fetch_board", get)
+    monkeypatch.setattr(art, "public_fetch", fetch)
+    assert c.post(base + "/visit").is_success
+    items, state = settled()
+    assert state["cover_missing"] == 3 and state["cover_retryable"] == 1
+    assert sorted(i["cover_state"] for i in items) == ["missing", "unavailable", "unavailable"]
+    desire, = [i for i in items if i["cover_retryable"]]
+    assert desire["title"] == "春日3"
+    req = dict(source="ai", covers_only=True, cover_key=desire["key"])
+    assert c.post(base + "/retry", json=dict(req, cover_key="0" * 24)).status_code == 409
+    assert c.post(base + "/retry", json=dict(req, covers_only=False)).status_code == 409
+    assert c.post(base + "/retry", json=req).is_success
+    items, state = settled()
+    assert calls.count(BOARD.origin + "/badge.jpg") == 1
+    assert calls.count(BOARD.origin + "/river.jpg") == 2
+    assert state["cover_missing"] == 2 and state["cover_retryable"] == 0
+    assert next(i for i in items if i["key"] == desire["key"])["poster_url"]
+    assert len(seen) == 2

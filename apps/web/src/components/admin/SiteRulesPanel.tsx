@@ -17,6 +17,9 @@ const when = (value: string) => value && new Date(value).toLocaleString('zh-CN',
 const confirmLabel: Partial<Record<RuleAction, string>> = {
   unpin: '更换维护者', pause: '停用', resume: '恢复使用', reset: '恢复内置', rollback: '撤回更新', 'clear-address': '恢复原地址',
 };
+const MAX_APPROVED_COVERS = 4;
+const isHttpsOrigin = (value: unknown): value is string =>
+  typeof value === 'string' && /^https:\/\/[^\s<>'"\\]+$/i.test(value.trim());
 
 type Props = { compact?: boolean; focus?: string; onChanged?: () => void };
 type Call = (input: RuleRequest) => Promise<void>;
@@ -105,21 +108,73 @@ function Offer({ item, send, busy, notice }: {
   </article>;
 }
 
-function SiteRow({ item, expanded, toggle, busy, send, trial, notice, onEdit }: {
-  notice?: ReactNode; onEdit: () => void;
-  item: SiteRule; expanded: boolean; toggle: () => void; busy: boolean; send: Call; trial: RuleState['trial'];
+function SiteRow({ item, expanded, toggle, busy, send, trial, coverTrial, notice, onEdit, onCancelCoverTrial }: {
+  notice?: ReactNode; onEdit: () => void; onCancelCoverTrial: () => void;
+  item: SiteRule; expanded: boolean; toggle: () => void; busy: boolean; send: Call;
+  trial: RuleState['trial']; coverTrial: RuleState['cover_trial'];
 }) {
   const [question, setQuestion] = useState<RuleAction>();
   const [editing, setEditing] = useState(false);
   const [origin, setOrigin] = useState('');
+  const [selectedCovers, setSelectedCovers] = useState<string[]>([]);
+  const [removingCover, setRemovingCover] = useState('');
   const input = origin.trim().toLowerCase().replace(/\/+$/, '');
   const host = input && !input.includes('://') ? 'https://' + input : input;
   const matched = trial?.id === item.id && trial?.base === item.base && trial?.origin === host;
+  const rawApprovedCovers = Array.isArray(item.approved_covers) ? item.approved_covers : null;
+  const supportsCovers = rawApprovedCovers !== null;
+  const approvedCovers = rawApprovedCovers
+    ? Array.from(new Set(rawApprovedCovers.filter(isHttpsOrigin).map(v => v.trim())))
+    : [];
+  const approvedCoversKey = approvedCovers.join('\n');
+  const approvedSet = new Set(approvedCovers);
+  const coverTrialMatched = Boolean(
+    supportsCovers &&
+      expanded &&
+      !item.paused &&
+      item.version > 0 &&
+      coverTrial &&
+      coverTrial.id === item.id &&
+      coverTrial.base === item.base &&
+      Boolean(coverTrial.receipt) &&
+      Array.isArray(coverTrial.candidates),
+  );
+  const coverCandidates = coverTrialMatched && coverTrial
+    ? coverTrial.candidates
+        .filter(
+          (c): c is { origin: string; count: number } =>
+            Boolean(c) &&
+            isHttpsOrigin(c.origin) &&
+            typeof c.count === 'number' &&
+            Number.isFinite(c.count) &&
+            c.count >= 0,
+        )
+        .map(c => ({ origin: c.origin.trim(), count: Math.floor(c.count) }))
+        .filter((c, index, arr) => !approvedSet.has(c.origin) && arr.findIndex(x => x.origin === c.origin) === index)
+    : [];
+  const remainingCoverSlots = Math.max(0, MAX_APPROVED_COVERS - approvedCovers.length);
+
+  useEffect(() => {
+    setSelectedCovers([]);
+  }, [coverTrial?.receipt, coverTrial?.id, coverTrial?.base, approvedCoversKey, expanded]);
+
+  useEffect(() => {
+    setRemovingCover('');
+  }, [approvedCoversKey, expanded]);
+
   const actions = useActionView<HTMLDivElement>(expanded ?
-    (question || (editing ? matched ? 'confirm' : 'editing' : item.base)) : '');
+    (question || (editing ? matched ? 'confirm' : 'editing' : removingCover ? 'remove-cover' : coverTrialMatched && coverTrial ? 'cover:' + coverTrial.receipt : item.base)) : '');
   const change = (action: RuleAction) => {
     setEditing(false);
+    setRemovingCover('');
     setQuestion(action);
+  };
+  const toggleCoverCandidate = (candidateOrigin: string) => {
+    setSelectedCovers(prev => {
+      if (prev.includes(candidateOrigin)) return prev.filter(v => v !== candidateOrigin);
+      if (prev.length >= remainingCoverSlots) return prev;
+      return [...prev, candidateOrigin];
+    });
   };
   const restore = !item.previous_version ? '撤回添加' :
     item.previous_version > item.version ? `重新使用 v${item.previous_version}` : `退回 v${item.previous_version}`;
@@ -146,7 +201,15 @@ function SiteRow({ item, expanded, toggle, busy, send, trial, notice, onEdit }: 
       {item.custom_origin && <p className="break-all">规则原地址 · {compactHost(item.declared_origin)}</p>}
       <div className="flex flex-wrap gap-2">
         {item.version > 0 && !item.paused && <button type="button" disabled={busy} className={btn}
-          onClick={() => { setQuestion(undefined); setEditing(!editing); }}>更换域名</button>}
+          onClick={() => { setQuestion(undefined); setRemovingCover(''); setEditing(!editing); }}>更换域名</button>}
+        {supportsCovers && item.version > 0 && !item.paused && <button type="button" disabled={busy} className={btn}
+          onClick={() => {
+            setQuestion(undefined);
+            setEditing(false);
+            setRemovingCover('');
+            setSelectedCovers([]);
+            void send({ kind: 'covers', data: { site: item.id, base: item.base, action: 'scan' } });
+          }}>检查封面来源</button>}
         {item.custom_origin && <button type="button" disabled={busy} className={btn} onClick={() => change('clear-address')}>恢复原地址</button>}
         {item.can_rollback && <button type="button" disabled={busy} className={btn} onClick={() => change('rollback')}>
           <Undo2 size={14}/> {restore}</button>}
@@ -189,6 +252,144 @@ function SiteRow({ item, expanded, toggle, busy, send, trial, notice, onEdit }: 
               onClick={() => void send({ kind: 'address', data: { site: item.id, base: item.base, origin: host, receipt: trial.receipt } })}>确认换址</button>
             <button type="button" className={btn} onClick={() => setEditing(false)}>取消</button></div></>}
       </form>}
+      {supportsCovers && (approvedCovers.length > 0 || coverTrialMatched) && (
+        <div className="space-y-2 border-t border-[var(--stroke)] pt-2.5 min-w-0">
+          {approvedCovers.length > 0 && (
+            <div className="space-y-1.5 min-w-0">
+              <p className="text-[var(--text-dim)]">
+                已允许封面域名（{approvedCovers.length}/{MAX_APPROVED_COVERS}）
+              </p>
+              {approvedCovers.map(coverOrigin => (
+                <div key={coverOrigin} className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <code className="min-w-0 flex-1 break-all text-[var(--text-primary)]">{coverOrigin}</code>
+                    {removingCover === coverOrigin ? (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={accept}
+                          onClick={() =>
+                            void send({
+                              kind: 'covers',
+                              data: { site: item.id, base: item.base, action: 'remove', origins: [coverOrigin] },
+                            })
+                          }
+                        >
+                          确认撤销
+                        </button>
+                        <button type="button" disabled={busy} className={btn} onClick={() => setRemovingCover('')}>
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className={btn}
+                        onClick={() => {
+                          setQuestion(undefined);
+                          setEditing(false);
+                          setRemovingCover(coverOrigin);
+                        }}
+                      >
+                        撤销
+                      </button>
+                    )}
+                  </div>
+                  {removingCover === coverOrigin && (
+                    <p className="text-[var(--text-dim)]">撤销后不再向该域名拉取封面，其他站点不受影响。</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {coverTrialMatched && coverTrial && (
+            <div className="space-y-2 min-w-0">
+              {coverCandidates.length > 0 ? (
+                <>
+                  <p className="text-[var(--text-dim)]">
+                    试读通过后仅对该站生效；更换域名或规则更新后会清除。每站最多允许 {MAX_APPROVED_COVERS} 个域名
+                    {remainingCoverSlots < MAX_APPROVED_COVERS ? `（当前还可新增 ${remainingCoverSlots} 个）` : ''}。
+                  </p>
+                  <div className="space-y-1.5 min-w-0">
+                    {coverCandidates.map(candidate => {
+                      const checked = selectedCovers.includes(candidate.origin);
+                      const disabled = busy || (!checked && selectedCovers.length >= remainingCoverSlots);
+                      return (
+                        <label
+                          key={candidate.origin}
+                          className={`flex min-h-9 items-start gap-2 rounded-xl border border-[var(--stroke)] px-2.5 py-1.5 min-w-0 ${
+                            disabled ? 'opacity-60' : 'cursor-pointer hover:bg-[var(--soft)]/40'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            className="mt-1 shrink-0"
+                            checked={checked}
+                            disabled={disabled}
+                            onChange={() => toggleCoverCandidate(candidate.origin)}
+                          />
+                          <span className="min-w-0 flex-1 space-y-0.5">
+                            <code className="block break-all text-[var(--text-primary)]">{candidate.origin}</code>
+                            <span className="block text-[var(--text-dim)] tabular-nums">涉及 {candidate.count} 张</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {remainingCoverSlots === 0 ? (
+                    <p className={gold}>当前已达每站 {MAX_APPROVED_COVERS} 个封面域名上限，请先撤销已有域名后再新增。</p>
+                  ) : (
+                    <p className={gold}>
+                      点击「试读并允许」将访问选中的图片域名并附带来源首页，不会发送片库和登录资料。
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className={accept}
+                      disabled={busy || selectedCovers.length === 0 || remainingCoverSlots === 0}
+                      onClick={() =>
+                        void send({
+                          kind: 'covers',
+                          data: {
+                            site: item.id,
+                            base: item.base,
+                            action: 'allow',
+                            origins: selectedCovers,
+                            receipt: coverTrial.receipt,
+                          },
+                        })
+                      }
+                    >
+                      试读并允许
+                    </button>
+                    <button
+                      type="button"
+                      className={btn}
+                      disabled={busy}
+                      onClick={() => {
+                        setSelectedCovers([]);
+                        onCancelCoverTrial();
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  {!notice && <p className="text-[var(--text-dim)]">当前目录未发现新的外部封面域名。</p>}
+                  <button type="button" className={btn} disabled={busy} onClick={onCancelCoverTrial}>
+                    收起
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {notice}
     </div>}
   </article>;
@@ -272,13 +473,28 @@ function Manager({ compact, focus, onChanged }: Props) {
     const ac = new AbortController();
     inflight.current = ac;
     const candidate = input.kind === 'decide' && !!input.data.digest;
-    setAt(input.kind === 'address' || input.kind === 'decide'
+    setAt(input.kind === 'address' || input.kind === 'decide' || input.kind === 'covers'
       ? (candidate ? 'offer:' : 'row:') + input.data.site : '');
     if (input.kind === 'address') {
-      setState(prev => prev && ({ ...prev, trial: undefined, message: '' }));
+      setState(prev => prev && ({ ...prev, trial: undefined, cover_trial: undefined, message: '' }));
+    } else if (input.kind === 'decide') {
+      setState(prev => prev && ({ ...prev, cover_trial: undefined }));
+    } else if (input.kind === 'covers') {
+      setState(prev => prev && ({
+        ...prev,
+        cover_trial: input.data.action === 'allow' ? prev.cover_trial : undefined,
+        message: '',
+      }));
     }
     const testing = input.kind === 'address' || (input.kind === 'decide' && ['apply', 'test'].includes(input.data.action));
-    setBusy(input.kind === 'check' ? '正在检查更新…' : testing ? '正在核对公开页面…' : '正在读取站点…');
+    const coverBusy = input.kind === 'covers'
+      ? input.data.action === 'scan'
+        ? '正在检查目录封面来源…'
+        : input.data.action === 'allow'
+          ? '正在试读选中的封面域名…'
+          : '正在撤销封面来源…'
+      : '';
+    setBusy(input.kind === 'check' ? '正在检查更新…' : coverBusy || (testing ? '正在核对公开页面…' : '正在读取站点…'));
     setError('');
     try {
       const data = await siteRequest(input, ac.signal);
@@ -293,6 +509,12 @@ function Manager({ compact, focus, onChanged }: Props) {
         setAt('row:' + input.data.site);
         setExpanded(input.data.site);
         after.current?.();
+      } else if (input.kind === 'covers') {
+        setAt('row:' + input.data.site);
+        setExpanded(input.data.site);
+        if (input.data.action !== 'scan') {
+          after.current?.();
+        }
       }
     } catch (err) {
       if (ac.signal.aborted) return;
@@ -320,7 +542,8 @@ function Manager({ compact, focus, onChanged }: Props) {
   const candidates = state?.pending.filter(scope) || [];
   const rows = state?.items.filter(scope) || [];
   const query = filter.trim().toLowerCase();
-  const adjusted = (r: SiteRule) => r.paused || r.custom_origin || r.installed || r.can_rollback || r.can_unpin;
+  const adjusted = (r: SiteRule) => r.paused || r.custom_origin || r.installed || r.can_rollback || r.can_unpin ||
+    (Array.isArray(r.approved_covers) && r.approved_covers.length > 0);
   const updated = new Set(rows.filter(adjusted).map(row => row.id));
   const matches = (r: SiteRule | RuleOffer) => (kind === '全部' ||
     (kind === '已调整' ? updated.has(r.id) : r.uses.some(u => u.includes(kind)))) &&
@@ -376,9 +599,10 @@ function Manager({ compact, focus, onChanged }: Props) {
       </>}
       <div className={`${line} divide-y divide-[var(--stroke)]`}>
         {filtered.map(row => <SiteRow key={row.id + row.base} item={row} busy={working} send={send}
-          expanded={expanded === row.id} trial={state.trial}
+          expanded={expanded === row.id} trial={state.trial} coverTrial={state.cover_trial}
           notice={at === 'row:' + row.id ? notice : null}
           onEdit={() => { if (error && at === 'row:' + row.id) setError(''); }}
+          onCancelCoverTrial={() => setState(prev => prev && ({ ...prev, cover_trial: undefined }))}
           toggle={() => setExpanded(expanded === row.id ? '' : row.id)}/>)}
         {!filtered.length && <div className="p-3 text-[var(--text-dim)]">{kind === '已调整' && !query ? '当前都在使用内置规则。' : '没有符合条件的站点。'}</div>}
       </div>

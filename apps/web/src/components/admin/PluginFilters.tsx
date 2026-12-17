@@ -489,14 +489,14 @@ export const DownloadToolsHint: React.FC<{
     className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
   >
     <span className="text-[var(--text-dim)] min-w-0">
-      在「下载工具」中配置 115、PikPak 和接收脚本。
+      在下载中心管理任务与目录。自建脚本收在「下载服务」的更多方式里。
     </span>
     <button
       type="button"
       onClick={onOpenDownloads}
       className="inline-flex items-center gap-1 font-medium text-[var(--ink)] hover:underline cursor-pointer shrink-0"
     >
-      前往下载工具
+      前往下载服务
       <ArrowRight className="w-3.5 h-3.5" />
     </button>
   </div>

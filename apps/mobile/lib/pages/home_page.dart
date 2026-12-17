@@ -14,6 +14,7 @@ import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/transfer_tray.dart';
 import 'advanced_filter_page.dart';
 import 'arrivals_page.dart';
 import 'creators_page.dart';
@@ -889,6 +890,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final top = MediaQuery.paddingOf(context).top;
+    final headerScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+    final compactHeader = MediaQuery.sizeOf(context).width / headerScale < 360;
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final heroActive = !_loading &&
         !(_error.isNotEmpty && _heroItems.isEmpty && _dailyFilms.isEmpty) &&
@@ -1026,14 +1029,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           // Floating Glass Top Header OVER Hero Banner (1:1 HomeTab.ets:1036-1077)
           Positioned(
             top: top + 8,
-            left: AveraTokens.pagePad,
-            right: AveraTokens.pagePad,
+            left: compactHeader ? 10 : AveraTokens.pagePad,
+            right: compactHeader ? 10 : AveraTokens.pagePad,
             height: 46,
             child: Row(
               children: [
                 GlassBox(
                   radius: 23,
-                  padH: 14,
+                  padH: compactHeader ? 10 : 14,
                   padV: 9,
                   height: 46,
                   child: Row(
@@ -1049,13 +1052,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               Icon(Icons.play_circle_filled_rounded, color: pal.accent, size: 20),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      const PageTitle(text: 'AVera', fs: 20),
+                      SizedBox(width: compactHeader ? 6 : 8),
+                      PageTitle(text: 'AVera', fs: compactHeader ? 18 : 20),
                     ],
                   ),
                 ),
-                const Expanded(
-                  child: Align(alignment: Alignment.center, child: TonightLauncher()),
+                Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: compactHeader ? 4 : 6),
+                    child: const Align(alignment: Alignment.center, child: TonightLauncher()),
+                  ),
                 ),
                 // Unified 42x42 radius 21 search sphere (1:1 HomeTab.ets:1059)
                 GlassIconButton(
@@ -1065,6 +1071,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   radius: 21,
                   onTap: widget.onOpenSearch,
                 ),
+                SizedBox(width: compactHeader ? 6 : 8),
+                const TransferTrayButton(),
               ],
             ),
           ),

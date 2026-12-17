@@ -13,6 +13,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/radar_shelf.dart';
 import '../widgets/download_center.dart';
 import '../widgets/stills_wall.dart';
+import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
 import 'library_page.dart';
 
@@ -84,6 +85,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _poolSaving = false;
   DownloadChoices? _downloadChoices;
   bool _downloadChoicesAttempted = false;
+  bool _downloadChoicesLoading = false;
+  bool _downloadChoicesFailed = false;
+  Future<DownloadChoices?>? _downloadChoicesFuture;
   int _downloadChoicesSeq = 0;
   List<Map<String, dynamic>> _poolTools = const [];
   String _poolState = '';
@@ -120,6 +124,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
       _downloadChoicesSeq++;
       _downloadChoices = null;
       _downloadChoicesAttempted = false;
+      _downloadChoicesLoading = false;
+      _downloadChoicesFailed = false;
+      _downloadChoicesFuture = null;
       _poolSearch.clear();
       _poolOffset = _poolTotal = 0;
       _poolQuery = _poolChannel = _poolState = '';
@@ -541,25 +548,67 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (_radarFollows.length <= 3) _radarLimit = 3;
   }
 
-  Future<void> _loadDownloadChoicesOnce(AveraAppState app) async {
-    if (_downloadChoicesAttempted || !app.isLoggedIn || !app.api.hasAuth) return;
+  Future<DownloadChoices?> _loadDownloadChoices(
+    AveraAppState app, {
+    bool force = false,
+    bool clearOnFail = false,
+  }) {
+    if (!app.isLoggedIn || !app.api.hasAuth) return Future<DownloadChoices?>.value(null);
+    if (!force && _downloadChoicesAttempted) {
+      return _downloadChoicesFuture ?? Future<DownloadChoices?>.value(_downloadChoices);
+    }
     _downloadChoicesAttempted = true;
     final seq = ++_downloadChoicesSeq;
     final owner = _scopeKey(app);
-    try {
-      final choices = await app.api.getDownloadChoices();
-      if (!mounted) return;
-      final curApp = AveraAppScope.of(context);
-      if (seq != _downloadChoicesSeq ||
-          owner != _scopeKey(curApp) ||
-          !curApp.isLoggedIn ||
-          !curApp.api.hasAuth) {
-        return;
-      }
-      setState(() => _downloadChoices = choices);
-    } catch (_) {
-      // 失败保留旧操作与旧工具，不阻断订阅池加载
+    if (mounted) {
+      setState(() {
+        _downloadChoicesLoading = true;
+        _downloadChoicesFailed = false;
+      });
+    } else {
+      _downloadChoicesLoading = true;
+      _downloadChoicesFailed = false;
     }
+    final future = () async {
+      try {
+        final choices = await app.api.getDownloadChoices();
+        if (!mounted) return null;
+        final curApp = AveraAppScope.of(context);
+        if (seq != _downloadChoicesSeq ||
+            owner != _scopeKey(curApp) ||
+            !curApp.isLoggedIn ||
+            !curApp.api.hasAuth) {
+          return null;
+        }
+        setState(() {
+          _downloadChoices = choices;
+          _downloadChoicesLoading = false;
+          _downloadChoicesFailed = false;
+        });
+        return choices;
+      } catch (_) {
+        if (!mounted) return null;
+        final curApp = AveraAppScope.of(context);
+        if (seq != _downloadChoicesSeq ||
+            owner != _scopeKey(curApp) ||
+            !curApp.isLoggedIn ||
+            !curApp.api.hasAuth) {
+          return null;
+        }
+        setState(() {
+          if (clearOnFail) _downloadChoices = null;
+          _downloadChoicesLoading = false;
+          _downloadChoicesFailed = _downloadChoices == null;
+        });
+        return _downloadChoices;
+      } finally {
+        if (seq == _downloadChoicesSeq) {
+          _downloadChoicesFuture = null;
+        }
+      }
+    }();
+    _downloadChoicesFuture = future;
+    return future;
   }
 
   Future<void> _loadPoolAndRadar() async {
@@ -570,7 +619,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
       if (mounted) setState(() { _radarFollows = const []; _radarLoaded = _radarUnavailable = false; _radarLimit = 3; });
       return;
     }
-    _loadDownloadChoicesOnce(app);
+    _loadDownloadChoices(app);
     final radarFuture = _fetchRadarFollows(app);
     try {
       final results = await Future.wait([
@@ -735,8 +784,22 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _hasDownloadChoiceForLinks(List<({String uri, String label, String sizeText})> entries) {
     final choices = _downloadChoices;
     if (choices == null || entries.isEmpty) return false;
+    if (choices.restricted) {
+      final selection = choices.selection;
+      if (selection == null) return false;
+      return entries.any((e) => selection.ruleForUri(e.uri) != null);
+    }
     if (choices.hasServices) return true;
     return entries.any((e) => choices.routeForUri(e.uri) != null);
+  }
+
+  String? _defaultDownloadSpec(DownloadChoices? choices, String uri) {
+    if (choices == null) return null;
+    if (choices.restricted) {
+      final rule = choices.selectionRuleForUri(uri);
+      return (rule != null && rule.available) ? 'selection' : null;
+    }
+    return choices.routeForUri(uri) != null ? 'preferred' : null;
   }
 
   String _resourceName(String link, {String label = '', String sizeText = ''}) {
@@ -774,34 +837,92 @@ class _DiscoverPageState extends State<DiscoverPage> {
     bool sameOwner() {
       if (!mounted) return false;
       final cur = AveraAppScope.of(context);
-      return cur.isLoggedIn && owner == _scopeKey(cur);
+      return cur.isLoggedIn && cur.api.hasAuth && owner == _scopeKey(cur);
     }
 
     String? uri;
     String? spec;
+    var showMoreWays = false;
+    var sheetClosed = false;
     final tools = _poolTools;
-    final choices = _downloadChoices;
-    final hasAnyRoute = choices != null && choices.routes.isNotEmpty;
+    var choices = _downloadChoices;
+    var choicesLoading = _downloadChoicesLoading;
+    var choicesFailed = _downloadChoicesFailed;
+    StateSetter? activeSheetChange;
+    final initialInFlight = !retry ? _downloadChoicesFuture : null;
+    if (initialInFlight != null) {
+      initialInFlight.whenComplete(() {
+        if (sheetClosed || !sameOwner()) return;
+        void sync() {
+          choices = _downloadChoices;
+          choicesLoading = _downloadChoicesLoading;
+          choicesFailed = _downloadChoicesFailed;
+          if (uri != null && (spec == null || !spec!.startsWith('tool:'))) {
+            spec = _defaultDownloadSpec(choices, uri!);
+          }
+        }
+        if (activeSheetChange != null) {
+          activeSheetChange!(sync);
+        } else {
+          sync();
+        }
+      });
+    }
 
-    ({String? provider, bool useRoute, String? legacyTool}) resolveSelection() {
-      final route = uri == null ? null : choices?.routeForUri(uri!);
-      if (spec == 'preferred' && route != null) {
-        return (provider: route, useRoute: true, legacyTool: null);
+    ({String? provider, bool useRoute, String? selectionRevision, String? legacyTool}) resolveSelection() {
+      if (uri == null) {
+        return (provider: null, useRoute: false, selectionRevision: null, legacyTool: null);
       }
-      if (spec != null && spec!.startsWith('service/')) {
-        final sid = spec!.substring('service/'.length);
-        final match = choices?.serviceById(sid);
-        if (match != null) {
-          return (provider: match.id, useRoute: false, legacyTool: null);
+      if (choices != null && choices!.restricted) {
+        final selection = choices!.selection;
+        final rule = selection?.ruleForUri(uri!);
+        if (spec == 'selection' && selection != null && rule != null && rule.available) {
+          return (
+            provider: rule.provider,
+            useRoute: false,
+            selectionRevision: selection.revision,
+            legacyTool: null,
+          );
+        }
+      } else if (choices != null) {
+        final route = choices!.routeForUri(uri!);
+        if (spec == 'preferred' && route != null) {
+          return (provider: route, useRoute: true, selectionRevision: null, legacyTool: null);
+        }
+        if (spec != null && spec!.startsWith('service/')) {
+          final sid = spec!.substring('service/'.length);
+          final match = choices!.serviceById(sid);
+          if (match != null) {
+            return (provider: match.id, useRoute: false, selectionRevision: null, legacyTool: null);
+          }
         }
       }
-      if (spec != null && spec!.startsWith('tool:')) {
+      if (showMoreWays && spec != null && spec!.startsWith('tool:')) {
         final tid = spec!.substring('tool:'.length);
         if (tools.any((t) => '${t["plugin_id"]}:${t["id"]}' == tid)) {
-          return (provider: null, useRoute: false, legacyTool: tid);
+          return (provider: null, useRoute: false, selectionRevision: null, legacyTool: tid);
         }
       }
-      return (provider: null, useRoute: false, legacyTool: null);
+      return (provider: null, useRoute: false, selectionRevision: null, legacyTool: null);
+    }
+
+    Future<void> reloadChoices(StateSetter change) async {
+      if (choicesLoading || !sameOwner()) return;
+      change(() {
+        choicesLoading = true;
+        choicesFailed = false;
+      });
+      final curApp = AveraAppScope.of(context);
+      final next = await _loadDownloadChoices(curApp, force: true, clearOnFail: true);
+      if (sheetClosed || !sameOwner()) return;
+      change(() {
+        choices = next;
+        choicesLoading = false;
+        choicesFailed = next == null;
+        if (spec == null || !spec!.startsWith('tool:')) {
+          spec = uri == null ? null : _defaultDownloadSpec(choices, uri!);
+        }
+      });
     }
 
     final confirmed = await showModalBottomSheet<bool>(
@@ -809,52 +930,123 @@ class _DiscoverPageState extends State<DiscoverPage> {
       useSafeArea: true,
       isScrollControlled: true,
       builder: (sheet) => StatefulBuilder(builder: (sheet, change) {
-        if (!mounted || owner != _scopeKey(AveraAppScope.of(sheet))) {
-          return TextButton(
-            onPressed: () => Navigator.pop(sheet, false),
-            child: const Text('账号已切换，返回订阅池'),
+        activeSheetChange = change;
+        final sheetApp = AveraAppScope.of(sheet);
+        if (!mounted ||
+            !sheetApp.isLoggedIn ||
+            !sheetApp.api.hasAuth ||
+            owner != _scopeKey(sheetApp)) {
+          return Padding(
+            padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
+            child: TextButton(
+              onPressed: () => Navigator.pop(sheet, false),
+              child: const Text('账号已切换，返回订阅池'),
+            ),
           );
         }
-        final route = uri == null ? null : choices?.routeForUri(uri!);
-        final assigned = choices?.serviceById(route);
+        final isRestricted = choices?.restricted == true;
+        final selection = isRestricted ? choices?.selection : null;
+        final selectionRule = (isRestricted && uri != null) ? selection?.ruleForUri(uri!) : null;
+        final route = (!isRestricted && uri != null) ? choices?.routeForUri(uri!) : null;
+        final assigned = (!isRestricted && route != null) ? choices?.serviceById(route) : null;
+        final hasAnyRoute = choices != null && !isRestricted && choices!.routes.isNotEmpty;
+        final services = (!isRestricted
+                ? (choices?.services ?? const <DownloadServiceChoice>[])
+                : const <DownloadServiceChoice>[])
+            .where((s) => s.id != route)
+            .toList(growable: false);
         final resolved = resolveSelection();
         final isService = resolved.provider != null;
+        final isSelection = resolved.selectionRevision != null;
+        final isLegacy = resolved.legacyTool != null;
         final dispatchEnabled = choices?.dispatchEnabled == true;
-        final canConfirm = retry || (uri != null && (resolved.provider != null || resolved.legacyTool != null));
+        final canConfirm = retry || (uri != null && (isService || isLegacy));
 
         void selectLink(String nextUri) {
           change(() {
             if (uri == nextUri) return;
             uri = nextUri;
-            // A selection belongs to one resource only.
-            spec = choices?.routeForUri(nextUri) != null ? 'preferred' : null;
+            showMoreWays = false;
+            // A selection belongs to one resource only; switching links abandons legacy tool selection.
+            spec = _defaultDownloadSpec(choices, nextUri);
           });
         }
 
-        final services = (choices?.services ?? const <DownloadServiceChoice>[])
-            .where((s) => s.id != route)
-            .toList(growable: false);
+        void toggleMoreWays() {
+          change(() {
+            showMoreWays = !showMoreWays;
+            if (!showMoreWays && spec != null && spec!.startsWith('tool:')) {
+              spec = uri == null ? null : _defaultDownloadSpec(choices, uri!);
+            }
+          });
+        }
 
-        final hintText = isService
-            ? (dispatchEnabled
-                ? (resolved.useRoute && assigned == null
-                    ? '同时加入想看。所选偏好服务暂未就绪，确认后将保留偏好等待恢复。'
-                    : '同时加入想看。确认后留出一分钟撤回，准备好后只交给所选服务。')
-                : '同时加入想看。自动派发未启用，确认后仅排队，暂不自动发送。')
-            : '工具接收后会继续等待文件入库。';
+        final preferredLabel = assigned?.name ?? '$route（等服务恢复）';
+        final noNormalReceiverForUri =
+            uri != null && choices != null && !isRestricted && route == null && services.isEmpty;
+
+        final sheetTitle = retry
+            ? '重试交付'
+            : (isLegacy
+                ? '交给接收工具'
+                : (isRestricted && selection == null ? '下载' : '加入下载中心'));
+
+        final String hintText;
+        if (retry) {
+          hintText = '工具接收后会继续等待文件入库。';
+        } else if (isLegacy) {
+          hintText = '已选择旧接收工具，工具接收后会继续等待文件入库。';
+        } else if (isSelection) {
+          hintText = '同时加入想看。确认后留出一分钟撤回；若未连账号或未设置保存目录，将在原单等候，不会自动改投。';
+        } else if (isService) {
+          hintText = dispatchEnabled
+              ? (resolved.useRoute && assigned == null
+                  ? '同时加入想看。所选偏好服务暂未就绪，确认后将保留偏好等待恢复。'
+                  : '同时加入想看。确认后留出一分钟撤回，准备好后只交给所选服务。')
+              : '同时加入想看。自动派发未启用，确认后仅排队，暂不自动发送。';
+        } else if (choicesLoading && choices == null) {
+          hintText = '正在获取下载选项，请稍候。';
+        } else if (choicesFailed && choices == null) {
+          hintText = '暂时无法获取下载选项，请重试加载后再确认。';
+        } else if (isRestricted) {
+          if (selection == null) {
+            hintText = '普通下载尚未开启，已授权的版本更新仍可在卡片设置。';
+          } else if (uri == null) {
+            hintText = '先选择一条链接，即可核对本人已授权的下载规则。';
+          } else if (selectionRule == null) {
+            hintText = '该链接协议暂无本人已授权规则，无法提交，不会自动改投。';
+          } else if (!selectionRule.available) {
+            hintText = '该链接对应规则当前不可用，无法提交，不会自动改投。';
+          } else {
+            hintText = '请选择本人已授权规则后确认加入下载中心。';
+          }
+        } else {
+          if (uri == null) {
+            hintText = '先选择一条链接，再选择下载中心接收方式。';
+          } else if (noNormalReceiverForUri) {
+            hintText = '该链接协议暂无可用的下载中心服务或已存偏好。';
+          } else {
+            hintText = '请选择下载中心接收方式后确认。';
+          }
+        }
 
         final confirmLabel = retry
             ? '确认重试'
-            : (isService ? (dispatchEnabled ? '加入下载中心' : '加入下载中心（仅排队）') : '确认交给工具');
-
-        final preferredLabel = assigned?.name ?? '$route（等服务恢复）';
-        final noReceiverForUri = uri != null && route == null && services.isEmpty && tools.isEmpty;
+            : (isLegacy
+                ? '确认交给工具'
+                : (isSelection
+                    ? '加入下载中心'
+                    : (isRestricted && selection == null
+                        ? '普通下载已关闭'
+                        : (choices != null && !isRestricted && !dispatchEnabled
+                            ? '加入下载中心（仅排队）'
+                            : '加入下载中心'))));
 
         return SingleChildScrollView(
           // Modal sheets leave the lower edge to the child on three-key navigation.
           padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + MediaQuery.viewPaddingOf(sheet).bottom),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(retry ? '重试交付' : '交给下载工具', style: Theme.of(sheet).textTheme.titleLarge),
+            Text(sheetTitle, style: Theme.of(sheet).textTheme.titleLarge),
             const SizedBox(height: 12),
             if (retry)
               const Text('把上次选择的链接重新发给原接收工具。')
@@ -872,56 +1064,189 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   onTap: () => selectLink(entry.uri),
                 ),
               const SizedBox(height: 8),
-              const Text('接收工具'),
-              if (uri == null && hasAnyRoute)
+              if (choicesLoading && choices == null)
                 const Padding(
-                  padding: EdgeInsets.only(top: 4),
-                  child: Text(
-                    '先选择一条链接，即可按协议使用我的偏好。',
-                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 8),
+                      Text(
+                        '正在获取下载选项…',
+                        style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                      ),
+                    ],
+                  ),
+                )
+              else if (choices == null)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text(
+                      '暂时无法获取下载中心选项',
+                      style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                    ),
+                    TextButton(
+                      onPressed: choicesLoading ? null : () => reloadChoices(change),
+                      child: const Text('重试加载'),
+                    ),
+                  ],
+                )
+              else if (isRestricted) ...[
+                if (selection != null) ...[
+                  const Text('下载中心（本人已授权规则）'),
+                  if (uri == null)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        '先选择一条链接，查看对应服务与用途。',
+                        style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                      ),
+                    )
+                  else if (selectionRule == null)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Text(
+                        '该链接协议暂无可用规则，禁止提交。',
+                        style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                      ),
+                    )
+                  else if (!selectionRule.available)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '${selectionRule.name}${selectionRule.label.isNotEmpty ? ' · ${selectionRule.label}' : ''}（当前不可用，禁止提交）',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                      ),
+                    )
+                  else ...[
+                    const SizedBox(height: 6),
+                    Wrap(spacing: 8, runSpacing: 6, children: [
+                      ChoiceChip(
+                        label: Text(
+                          '下载中心 · ${selectionRule.name}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selected: spec == 'selection',
+                        onSelected: (_) => change(() => spec = 'selection'),
+                      ),
+                    ]),
+                    if (selectionRule.label.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          selectionRule.folder.isEmpty
+                              ? '${selectionRule.label} · 在下载中心选择保存目录'
+                              : '${selectionRule.label} → ${selectionRule.folder}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                        ),
+                      ),
+                  ],
+                ],
+              ] else ...[
+                const Text('下载中心'),
+                if (uri == null && hasAnyRoute)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 4),
+                    child: Text(
+                      '先选择一条链接，即可按协议使用我的偏好。',
+                      style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                    ),
+                  ),
+                if (noNormalReceiverForUri)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 4),
+                    child: Text(
+                      '该链接协议暂无可用服务或已存偏好，请改选其他链接。',
+                      style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                    ),
+                  ),
+                const SizedBox(height: 6),
+                Wrap(spacing: 8, runSpacing: 6, children: [
+                  if (route != null)
+                    ChoiceChip(
+                      label: Text(
+                        '我的偏好 · $preferredLabel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      selected: spec == 'preferred',
+                      onSelected: (_) => change(() => spec = 'preferred'),
+                    ),
+                  for (final s in services)
+                    ChoiceChip(
+                      label: Text(
+                        '下载中心 · ${s.name}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      selected: spec == 'service/${s.id}',
+                      onSelected: (_) => change(() => spec = 'service/${s.id}'),
+                    ),
+                ]),
+              ],
+              if (tools.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                InkWell(
+                  onTap: toggleMoreWays,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          '更多方式',
+                          style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          showMoreWays ? Icons.expand_less : Icons.expand_more,
+                          size: 16,
+                          color: AveraTokens.textDim,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              if (noReceiverForUri)
-                const Padding(
-                  padding: EdgeInsets.only(top: 4),
-                  child: Text(
-                    '该链接协议暂无可用服务或已存偏好，请改选其他链接。',
-                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
-                  ),
-                ),
-              const SizedBox(height: 6),
-              Wrap(spacing: 8, runSpacing: 6, children: [
-                if (route != null)
-                  ChoiceChip(
-                    label: Text(
-                      '我的偏好 · $preferredLabel',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                if (showMoreWays) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      uri == null ? '选定链接后可手动选择接收工具' : '选择接收工具',
+                      style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
                     ),
-                    selected: spec == 'preferred',
-                    onSelected: (_) => change(() => spec = 'preferred'),
                   ),
-                for (final s in services)
-                  ChoiceChip(
-                    label: Text(
-                      '下载中心 · ${s.name}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    selected: spec == 'service/${s.id}',
-                    onSelected: (_) => change(() => spec = 'service/${s.id}'),
-                  ),
-                for (final t in tools)
-                  ChoiceChip(
-                    label: Text(
-                      '${t["label"]}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    selected: spec == 'tool:${t["plugin_id"]}:${t["id"]}',
-                    onSelected: (_) => change(() => spec = 'tool:${t["plugin_id"]}:${t["id"]}'),
-                  ),
-              ]),
+                  Wrap(spacing: 8, runSpacing: 6, children: [
+                    for (final t in tools)
+                      ChoiceChip(
+                        label: Text(
+                          '${t["label"]}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selected: uri != null && spec == 'tool:${t["plugin_id"]}:${t["id"]}',
+                        onSelected: uri == null
+                            ? null
+                            : (picked) => change(
+                                  () => spec = picked ? 'tool:${t["plugin_id"]}:${t["id"]}' : null,
+                                ),
+                      ),
+                  ]),
+                ],
+              ],
             ],
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 14),
@@ -935,6 +1260,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
         );
       }),
     );
+    sheetClosed = true;
+    activeSheetChange = null;
     if (confirmed != true || !sameOwner() || _poolSaving) return;
     final resolved = resolveSelection();
     if (!retry && (uri == null || (resolved.provider == null && resolved.legacyTool == null))) return;
@@ -952,6 +1279,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
           selectedUri: uri!,
           provider: resolved.provider!,
           useRoute: resolved.useRoute,
+          selectionRevision: resolved.selectionRevision,
         );
         if (!sameOwner()) return;
         final safeTitle = result.taskTitle.isNotEmpty && !_rawSchemeRe.hasMatch(result.taskTitle)
@@ -961,7 +1289,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
           _poolNote('$safeTitle下载中心已有记录，保留原选择和排位，未重复提交', action: centerAction());
         } else if (result.taskState == 'needs_review') {
           _poolNote('$safeTitle发现原交付记录，已留待核实，不会重发', action: centerAction());
-        } else if (choices?.dispatchEnabled != true) {
+        } else if (result.taskState == 'waiting_login' || result.taskState == 'waiting_destination') {
+          _poolNote('$safeTitle已加入下载中心，未连账号或未设目录将在原单等候', action: centerAction());
+        } else if (resolved.selectionRevision == null && choices?.dispatchEnabled != true) {
           _poolNote('$safeTitle已加入下载中心（仅排队），可在下载中心查看或撤回', action: centerAction());
         } else {
           _poolNote('$safeTitle已加入下载中心，可在下载中心查看或撤回', action: centerAction());
@@ -980,10 +1310,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
       if (sameOwner() && !retry && response['succeeded'] != 1) {
         _poolNote('未能提交，请刷新后重新选择');
       }
-    } catch (_) {
+    } catch (e) {
       if (sameOwner()) {
         if (!retry && resolved.provider != null) {
-          _poolNote('未确认加入结果，请先在下载中心核对原任务，避免重复提交', action: centerAction());
+          if (e is ApiException &&
+              (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 409 || e.statusCode == 422)) {
+            if (!mounted) return;
+            await _loadDownloadChoices(AveraAppScope.of(context), force: true, clearOnFail: true);
+            if (sameOwner()) {
+              _poolNote('下载规则或状态已更新，请核对后重新选择', action: centerAction());
+            }
+          } else {
+            _poolNote('未确认加入结果，请先在下载中心核对原任务，避免重复提交', action: centerAction());
+          }
         } else {
           _poolNote('未收到回执，请先在工具里核对，避免重复提交');
         }
@@ -1243,7 +1582,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: GlassCapsule(
-                        label: '自动推送下载',
+                        label: '自动加入想看',
                         icon: Icons.bolt_rounded,
                         active: mode == 'auto_push',
                         fontSize: 12,
@@ -1253,6 +1592,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   ],
                 ),
                 if (mode == 'auto_push') ...[
+                  const SizedBox(height: 8),
+                  const Text('符合规则的新条目会自动加入想看，并通知已启用的插件。下载中心仍按你的授权处理。',
+                      style: TextStyle(fontSize: 12, color: AveraTokens.textDim)),
                   const SizedBox(height: 12),
                   Material(
                     color: pal.cardHi,
@@ -1274,7 +1616,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                         SwitchListTile(
                           dense: true,
                           activeThumbColor: pal.accent,
-                          title: const Text('必须命中磁力/ED2K 才推送', style: TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
+                          title: const Text('只加入有磁力或 ED2K 链接的作品', style: TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
                           value: reqLinks,
                           onChanged: (v) => setSheetState(() => reqLinks = v),
                         ),
@@ -1290,7 +1632,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                           keyboardType: TextInputType.number,
                           style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
                           decoration: InputDecoration(
-                            labelText: '单次推送上限',
+                            labelText: '单次自动加入上限',
                             labelStyle: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
                             filled: true,
                             fillColor: AveraTokens.bgRoot,
@@ -1441,11 +1783,17 @@ class _DiscoverPageState extends State<DiscoverPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const GlassBox(
-                    height: 46,
-                    radius: 23,
-                    padH: 15,
-                    child: PageTitle(text: '发现', fs: 20),
+                  const Row(
+                    children: [
+                      GlassBox(
+                        height: 46,
+                        radius: 23,
+                        padH: 15,
+                        child: PageTitle(text: '发现', fs: 20),
+                      ),
+                      Spacer(),
+                      TransferTrayButton(),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   SingleChildScrollView(
@@ -2132,7 +2480,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${activeBucket.name} · ${activeBucket.isAutoPush ? "自动推送模式" : "人工审核模式"}',
+                        '${activeBucket.name} · ${activeBucket.isAutoPush ? "自动加入想看" : "人工审核模式"}',
                         style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
                       ),
                       Text(
@@ -2454,9 +2802,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final linkEntries = _candidateLinkEntries(item);
     final links = linkEntries.map((e) => e.uri).toList(growable: false);
     final canUseDownloadChoice = _hasDownloadChoiceForLinks(linkEntries);
+    final canRetryChoices = _downloadChoices == null && _downloadChoicesFailed;
     final canHandoff = state != 'deferred' && state != 'fulfilled' &&
         linkEntries.isNotEmpty &&
-        (_poolTools.isNotEmpty || canUseDownloadChoice) &&
+        (_poolTools.isNotEmpty || canUseDownloadChoice || canRetryChoices) &&
         (delivery == null || delivery['state'] == 'failed');
     final origin = '${item['source_label'] ?? ''}'.trim();
 
@@ -2564,8 +2913,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   fontSize: 11, padH: 10, padV: 5, onTap: () => _waitForEdition(id, target)),
                 if (delivery?['can_retry'] == true)
                   GlassCapsule(label: '重试交付', onTap: () => _deliver(id, linkEntries, retry: true)),
-                if (canHandoff && (delivery?['can_retry'] != true || canUseDownloadChoice))
-                  GlassCapsule(label: '交给下载工具', onTap: () => _deliver(id, linkEntries)),
+                if (canHandoff && (delivery?['can_retry'] != true || canUseDownloadChoice || canRetryChoices))
+                  GlassCapsule(
+                    label: '下载',
+                    onTap: () => _deliver(id, linkEntries),
+                  ),
               ]),
             ],
             if (!_batchMode) ...[

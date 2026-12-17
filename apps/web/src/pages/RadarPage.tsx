@@ -1211,6 +1211,7 @@ export const RadarPage: React.FC = () => {
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchActionSpec, setBatchActionSpec] = useState('');
+  const [moreBatchTools, setMoreBatchTools] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
   const [targetOpenId, setTargetOpenId] = useState<number | null>(null);
   const [targetDraft, setTargetDraft] = useState<WaitTarget>(() => normalizeWaitTarget());
@@ -1281,7 +1282,7 @@ export const RadarPage: React.FC = () => {
       ? (poolRes.counts.new ?? 0) + (poolRes.counts.upgrade_available ?? 0)
       : poolRes?.total;
   const tools = useQuery({
-    queryKey: ['pool-tools', authUser?.role], queryFn: listReceivingTools,
+    queryKey: ['pool-tools', authKey, transportCfg.serverBase, authUser?.role], queryFn: listReceivingTools,
     enabled: !transport.isDemoMode() && mode === 'pool', staleTime: 0, refetchOnMount: 'always',
   });
   const choices = useQuery({
@@ -1316,10 +1317,20 @@ export const RadarPage: React.FC = () => {
   const poolItems: ReviewItem[] = poolRes?.items ?? [];
   const selectedOnPage = poolItems.filter(it => selectedIds.includes(it.id)).map(it => it.id);
   const batchActive = batchMode || selectedIds.length > 0;
+  const selectedBatchTool = moreBatchTools && poolPluginActions.find(
+    a => `${a.plugin_id}:${a.id}` === batchActionSpec,
+  );
+  // Never reuse a prior external selection for a changed set of titles.
+  const batchKey = selectedOnPage.join(',');
+  useEffect(() => {
+    setBatchActionSpec('');
+    setMoreBatchTools(false);
+  }, [batchKey]);
   const exitBatch = () => {
     setBatchMode(false);
     setSelectedIds([]);
     setBatchActionSpec('');
+    setMoreBatchTools(false);
   };
   const changePoolView = (view: PoolView) => {
     if (poolView === view) return;
@@ -1362,7 +1373,7 @@ export const RadarPage: React.FC = () => {
       const result = await batchDecidePoolItems({
         item_ids: selectedOnPage,
         decision,
-        trigger_action: decision === 'want' && batchActionSpec ? batchActionSpec : undefined,
+        trigger_action: decision === 'want' && selectedBatchTool ? batchActionSpec : undefined,
       });
       const failed = Number(result.failed || 0);
       const deliveryFailed = Number(result.delivery_failed || 0);
@@ -1371,7 +1382,7 @@ export const RadarPage: React.FC = () => {
       const toolIssue = [deliveryFailed > 0 ? `${deliveryFailed} 部交付失败` : '', deliveryUnknown > 0 ? `${deliveryUnknown} 部结果不明` : ''].filter(Boolean).join('、');
       if (failed) pushToast(toolIssue ? `有 ${failed} 部未能${action}；其余仅想看已保留（${toolIssue}）` : `有 ${failed} 部未能${action}，请刷新后重试`, 'danger');
       else if (toolIssue) pushToast(`仅想看已保留：${toolIssue}，未确认交付完成`, deliveryFailed > 0 ? 'danger' : 'info');
-      else if (decision === 'want' && batchActionSpec) pushToast(`已将 ${selectedOnPage.length} 部加入想看并交给工具，待文件出现`, 'accent');
+      else if (decision === 'want' && selectedBatchTool) pushToast(`已将 ${selectedOnPage.length} 部加入想看并交给工具，待文件出现`, 'accent');
       else pushToast(`已将 ${selectedOnPage.length} 部作品${action}`, 'accent');
       exitBatch();
       await refreshPoolAndRadar();
@@ -2121,8 +2132,11 @@ export const RadarPage: React.FC = () => {
                 <span className="inline-flex shrink-0 items-center gap-1 text-[var(--ink)]"><ClipboardCopy className="size-3" />复制</span>
               </button>
             ))}
-            {!swipe && <PoolHandoff key={JSON.stringify([authKey, it.id])}
-              choices={choices.isError || choices.isFetching ? undefined : choices.data} item={it} links={resources} tools={destinations} busy={busy}
+            {!swipe && !transport.isDemoMode() && (isAdmin || authUser?.can_download !== false) && <PoolHandoff
+              key={JSON.stringify([authKey, transportCfg.serverBase, it.id])}
+              choices={choices.isError ? undefined : choices.data} loading={choices.isFetching}
+              failed={choices.isError} retry={() => void choices.refetch()}
+              item={it} links={resources} tools={destinations} busy={busy}
               onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
 
@@ -2284,7 +2298,7 @@ export const RadarPage: React.FC = () => {
               <GlassCapsule size="sm" type="submit" disabled={busy}><Search className="size-4"/>查找</GlassCapsule>
             </form>
             {isAdmin && !transport.isDemoMode() && <GlassCapsule size="sm"
-              onClick={() => navigate('/admin?tab=plugins&sub=downloads')}>下载工具{destinations.length ? ` · ${destinations.length}` : '设置'}</GlassCapsule>}
+              onClick={() => navigate('/downloads?settings=1')}>接收账号与目录</GlassCapsule>}
           </div>
           <div className="space-y-1">
             <div data-testid="pool-channels-bar" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] pb-2">
@@ -2293,7 +2307,7 @@ export const RadarPage: React.FC = () => {
                 {poolChannels.map(ch => (
                   <GlassCapsule key={ch.channel} size="sm" active={channel === ch.channel} aria-pressed={channel === ch.channel}
                     onClick={() => selectChannel(ch.channel)} className={ch.enabled ? 'shrink-0' : 'shrink-0 opacity-60'}>
-                    {ch.dispatch_mode === 'auto_push' && <Zap className="size-3 text-[var(--gold)]" aria-label="自动推送" />}
+                    {ch.dispatch_mode === 'auto_push' && <Zap className="size-3 text-[var(--gold)]" aria-label="自动加入想看" />}
                     <span className="max-w-36 truncate">{channelLabel(ch.channel, ch.name)}</span>
                     {ch.pending_count != null && <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">
                       {ch.pending_count}
@@ -2377,7 +2391,8 @@ export const RadarPage: React.FC = () => {
             </div>
             {pager}
           </div>}
-          {tools.isError && <button type="button" className="text-xs text-[var(--ink)]" onClick={() => void tools.refetch()}>暂时读不到接收工具，仍可复制。点此重试。</button>}
+          {tools.isError && <details className="text-xs text-[var(--text-dim)]"><summary className="cursor-pointer">更多方式</summary>
+            <button type="button" className="mt-2 text-[var(--ink)]" onClick={() => void tools.refetch()}>接收脚本暂不可用，点此重试。</button></details>}
           {/* 管理员新建子池表单 */}
           {createPoolOpen && isAdmin ? (
             <form
@@ -2435,7 +2450,7 @@ export const RadarPage: React.FC = () => {
                   className={inputClass}
                 >
                   <option value="manual_review" className="bg-[var(--card)]">人工审片（先看卡再决定）</option>
-                  <option value="auto_push" className="bg-[var(--card)]">自动推送（符合规则时直接推送）</option>
+                  <option value="auto_push" className="bg-[var(--card)]">按规则加入想看（通知已启用的插件）</option>
                 </select>
                 <label className="flex items-center gap-2 whitespace-nowrap text-[var(--text-dim)]">
                   检查间隔
@@ -2472,7 +2487,7 @@ export const RadarPage: React.FC = () => {
                         {chObj.enabled ? '启用中' : '已暂停'}
                       </span>
                       <span>·</span>
-                      <span>{isAuto ? '自动推送' : '人工审片'}</span>
+                      <span>{isAuto ? '自动加入想看' : '人工审片'}</span>
                       {chObj.poll_interval_minutes ? (
                         <span className="text-[11px] text-[var(--text-dim)]">· 每 {chObj.poll_interval_minutes} 分钟检查一次</span>
                       ) : null}
@@ -2488,7 +2503,7 @@ export const RadarPage: React.FC = () => {
                             setSavingPolicy(true);
                             try {
                               await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
-                              pushToast(isAuto ? '已切回人工审片' : '已开启自动推送', 'accent');
+                              pushToast(isAuto ? '已切回人工审片' : '已开启按规则加入想看', 'accent');
                               await refetchChannels();
                             } catch (err) {
                               pushToast(`切换失败，${radarError(err)}`, 'danger');
@@ -2497,7 +2512,7 @@ export const RadarPage: React.FC = () => {
                             }
                           }}
                         >
-                          <Zap className="w-3 h-3" /> {isAuto ? '切回人工审片' : '开启自动推送'}
+                          <Zap className="w-3 h-3" /> {isAuto ? '切回人工审片' : '开启自动想看'}
                         </GlassCapsule>
                       </div>
                     ) : null}
@@ -2505,6 +2520,7 @@ export const RadarPage: React.FC = () => {
 
                   {isAdmin ? (
                     <div className="px-4 py-3.5 border-t border-[var(--stroke)] bg-[var(--bg-root)]/65 space-y-3">
+                      <p className="text-xs text-[var(--text-dim)]">符合规则的新条目可自动加入想看，并通知已启用的插件。下载中心仍按你的授权处理。</p>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
                           <label className="block text-[11px] text-[var(--text-dim)] mb-1">屏蔽关键词（逗号分隔）</label>
@@ -2516,7 +2532,7 @@ export const RadarPage: React.FC = () => {
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">单次自动推送上限</label>
+                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">单次自动加入上限</label>
                           <input
                             type="number"
                             min={1}
@@ -2619,16 +2635,23 @@ export const RadarPage: React.FC = () => {
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {poolPluginActions.length > 0 && (
-                  <select value={batchActionSpec} aria-label="加入想看后的操作" disabled={busy}
-                    onChange={e => setBatchActionSpec(e.target.value)} className={`max-w-52 ${inputClass}`}>
-                    <option value="">仅加入想看</option>
-                    {poolPluginActions.map(a => (
-                      <option key={`${a.plugin_id}:${a.id}`} value={`${a.plugin_id}:${a.id}`}>加入想看并{a.label}</option>
-                    ))}
-                  </select>
+                  <>
+                    <button type="button" aria-expanded={moreBatchTools} disabled={busy || !selectedOnPage.length}
+                      className="text-xs text-[var(--text-dim)] hover:text-[var(--ink)] disabled:opacity-50"
+                      onClick={() => { setBatchActionSpec(''); setMoreBatchTools(v => !v); }}>
+                      {moreBatchTools ? '收起更多方式' : '更多方式'}
+                    </button>
+                    {moreBatchTools && <select value={selectedBatchTool ? batchActionSpec : ''} aria-label="加入想看后的操作" disabled={busy}
+                      onChange={e => setBatchActionSpec(e.target.value)} className={`max-w-52 ${inputClass}`}>
+                      <option value="">仅加入想看</option>
+                      {poolPluginActions.map(a => (
+                        <option key={`${a.plugin_id}:${a.id}`} value={`${a.plugin_id}:${a.id}`}>加入想看并{a.label}</option>
+                      ))}
+                    </select>}
+                  </>
                 )}
                 <PrimaryCta size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('want')}>
-                  批量想看
+                  {selectedBatchTool ? `加入想看并交给工具（${selectedOnPage.length} 部）` : '批量想看'}
                 </PrimaryCta>
                 <GlassCapsule
                   size="sm"

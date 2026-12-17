@@ -206,3 +206,90 @@ def test_unreadable_page_cache_cannot_block_offline_rollback(scenario, signer):
     assert not w["calls"] and state(restored, "drama.recent")["version"] == 1
     series, = settled(c)["items"]
     assert series["key"] == before["key"] and series["following"] and series["new_numbers"] == [4]
+
+
+def test_new_poster_hosts_are_opt_in_reversible_and_scoped_to_reviewed_board(api, monkeypatch):
+    from server.ingest import drama_art as art
+    from server.plugins.site_rules import SiteRules
+    from test_drama_art import _image
+    from test_site_api import BASE
+    c, ctx = api
+    site, origin = "drama.ai", "https://cover.example"
+    root = catalog.BOARDS["ai"].origin
+    html = (
+        '<h1>AI成人短剧</h1><a class="card" href="/duanju/1-rain/">'
+        '<h3>春日</h3><div class="meta">成人短剧</div>'
+        '<img data-src="https://cover.example/spring.jpg"></a>'
+        '<img src="https://not-a-card.example/a.jpg">'
+        '<a class="card" href="/duanju/2-rain/"><h3>小路</h3><div class="meta">成人短剧</div>'
+        '<img src="https://third.example/a.jpg?hidden=x">'
+        '<img src="http://local.invalid/a.jpg"></a>'
+    ).encode()
+    directories, photos = [], []
+    def board(router, url):
+        assert url == root + catalog.BOARDS["ai"].path
+        directories.append(url)
+        return html
+    status = 200
+    def photo(router, url, **kw):
+        assert url == origin + "/spring.jpg"
+        assert kw["follow_redirects"] is False and kw["headers"]["Referer"] == root + "/"
+        assert not set(map(str.lower, kw["headers"])) - {"accept", "referer", "user-agent"}
+        photos.append(url)
+        return status, {}, _image()
+    monkeypatch.setattr(catalog, "_fetch", board)
+    monkeypatch.setattr(art, "public_fetch", photo)
+    endpoint = BASE + "/covers"
+    def version():
+        return next(x for x in ctx.site_rules.read()["items"] if x["id"] == site)
+    def saved():
+        with ctx.db.user_db() as conn:
+            return [tuple(r) for r in conn.execute("SELECT * FROM drama_boards")]
+    before = saved()
+    body = dict(site=site, base=version()["base"])
+    assert c.post(endpoint, headers=viewer(c), json=dict(body, action="scan")).status_code == 403
+    post(c, "covers", 409, action="allow", origins=[origin], **body)
+    assert not directories
+    scan = post(c, "covers", action="scan", **body)
+    trial = scan["cover_trial"]
+    assert trial["candidates"] == [{"origin": origin, "count": 1}] and not photos
+    assert "/spring.jpg" not in str(scan) and "hidden=x" not in str(scan)
+    request = dict(**body, action="allow", receipt=trial["receipt"])
+    for forbidden in ("https://another.example", "http://cover.example", "https://127.0.0.1",
+                      "https://cover.example/a", "https://cover.example:999", "https://me@cover.example"):
+        post(c, "covers", 409, origins=[forbidden], **request)
+    assert not photos
+    status = 302
+    post(c, "covers", 409, origins=[origin], **request)
+    assert not version()["approved_covers"]
+    status = 200
+    post(c, "covers", origins=[origin], **request)
+    assert len(photos) == 2 and version()["approved_covers"] == [origin]
+    assert not version()["installed"] and not version()["can_rollback"]
+    post(c, "covers", 409, origins=[origin], **request)
+    assert saved() == before and len(photos) == 2
+    with catalog.using(SiteRules(ctx.db, ctx.proxy_router).snapshot.overrides):
+        assert list(catalog.parse_board("ai", html).covers.values()) == [origin + "/spring.jpg"]
+        assert origin not in catalog.boards()["recent"].rule["cover_origins"]
+    assert not catalog.parse_board("ai", html).covers
+    post(c, "decide", action="pause", site=site, base=version()["base"])
+    post(c, "covers", 409, action="scan", site=site, base=version()["base"])
+    post(c, "covers", action="remove", site=site, base=version()["base"], origins=[origin])
+    assert version()["approved_covers"] == [] and version()["paused"]
+    assert len(photos) == 2
+    post(c, "decide", action="resume", site=site, base=version()["base"])
+    with catalog.using(SiteRules(ctx.db, ctx.proxy_router).snapshot.overrides):
+        assert not catalog.parse_board("ai", html).covers
+
+
+def test_image_host_permission_invalid_after_origin_or_rule_change():
+    from server.plugins import site_covers
+    from server.plugins.site_updates import digest
+    s = "drama.ai"
+    entry = {"active": None, "extra_images": ["https://poster.example"]}
+    entry["image_version"] = digest(site_covers._definition(s, entry))
+    site_covers.validate(s, entry)
+    assert entry["extra_images"]
+    entry["address"] = "https://next.example"
+    site_covers.validate(s, entry)
+    assert "extra_images" not in entry and "image_version" not in entry

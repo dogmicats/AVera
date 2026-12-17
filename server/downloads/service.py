@@ -7,6 +7,7 @@ from server.db.connection import utc_now_iso
 from server.downloads import queue as q
 from server.downloads.dispatch import Dispatch
 from server.downloads.upgrades import Upgrades
+from server.downloads.selections import Selections
 from server.downloads.providers import DEFAULT_DIRECTORY, PROTOCOLS, InteractiveServices, Unavailable
 from server.ingest.pool import _RADAR_CHANNELS
 from server.ingest.source_clues import chosen_resource
@@ -19,9 +20,14 @@ class DownloadCenter:
             raise ValueError("请明确选择普通派送或仅按授权版本派送。")
         self.dispatch = Dispatch(self, enabled=dispatch, upgrades_only=upgrade_dispatch)
         self.upgrades = Upgrades(self)
+        self.selections = Selections(self)
         self.access = InteractiveServices(db, plugins, upgrades=self.upgrades)
         if hasattr(plugins, "_upgrade_center"):
             plugins._upgrade_center = self.upgrades
+
+    def set_selection_permission(self, *, user_id, enabled, routes=None):
+        """Local operator only. No HTTP, MCP or plugin registration."""
+        return self.selections.permission(user_id=user_id, enabled=enabled, routes=routes)
 
     def set_upgrade_permission(self, *, user_id, plugin_id, target_mark, enabled, routes=None):
         """Local operator only. Not registered as a plugin action, remote API or assistant tool."""
@@ -49,7 +55,10 @@ class DownloadCenter:
                 "SELECT count(*) FROM download_tasks WHERE user_id=? AND state IN ('needs_review','failed')",
                 (uid,),
             ).fetchone()[0]
-            return {"routes": routes, "dispatch_enabled": self.dispatch.enabled, "attention": attention, "services": [
+            scoped = self.dispatch.upgrades_only
+            return {"routes": {} if scoped else routes, "dispatch_enabled": self.dispatch.enabled,
+                    "restricted": scoped, "selection": self.selections.options(c, uid),
+                    "attention": attention, "services": [
                 {"id": pid, "name": q.safe_text(entry["name"], 48) or pid} for pid, entry in entries.items()
                 if q.matches(c, uid, pid, entry)
             ]}
@@ -65,6 +74,7 @@ class DownloadCenter:
             except PermissionError:
                 can = False
             providers, routes = [], {}
+            selection = self.selections.options(c, uid) if can else None
             if can:
                 routes = dict(c.execute("SELECT protocol,provider FROM download_routes WHERE user_id=?", (uid,)))
                 names = (entries.keys() | set(routes.values()) | {r[0] for r in c.execute(
@@ -73,6 +83,9 @@ class DownloadCenter:
                 )}) - {"pending", "bridge"}
                 if self.dispatch.upgrades_only:
                     names = self.upgrades.providers(c, uid)
+                    routes = {}
+                    if selection:
+                        names.update(r["provider"] for r in selection["routes"].values())
                 providers = [self.access.describe(c, uid, pid, entries.get(pid), private=True) for pid in sorted(names)]
             available = {p["id"]: p["state"] for p in providers}
             for item in data["items"]:
@@ -80,10 +93,11 @@ class DownloadCenter:
                     item["actions"] = []
                 elif item["state"] in q.WAIT and item["state"] != "waiting_resource" and not item["migration_hold"]:
                     state = available.get(item["provider"])
-                    if state in ("unavailable", "waiting_login"):
+                    if state == "unavailable" or (state == "waiting_login" and item["state"] != "waiting_login"):
                         item["reason"] = q.REASONS[state]
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
+                        restricted=self.dispatch.upgrades_only, selection=selection,
                         edition_dispatch=editions, edition_check_in=next_check,
                         edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
@@ -121,10 +135,11 @@ class DownloadCenter:
                 )
         return {"protocol": protocol, "provider": provider}
 
-    def from_pool(self, uid, item_id, link, provider, *, use_route):
+    def from_pool(self, uid, item_id, link, provider, *, use_route, selection_revision=""):
         """Confirm one exact resource in the current user's pool. Never accept an arbitrary URL."""
-        if self.dispatch.upgrades_only:
-            raise PermissionError("普通下载仍然关闭，请保留原选择。")
+        restricted = self.dispatch.upgrades_only
+        if restricted != bool(selection_revision):
+            raise PermissionError("请回到订阅池重新确认下载方式。")
         entries = self.plugins.download_providers()
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -140,7 +155,12 @@ class DownloadCenter:
             meta = json.loads(row["meta_json"] or "{}")
             ck = row["canonical_key"]
             selected, _ = chosen_resource(c, uid, ck, meta, uri=link)
-            if use_route:
+            scope, rule = "", {}
+            if restricted:
+                if use_route:
+                    raise PermissionError("此项下载只允许本人确认的服务。")
+                scope, rule = self.selections.prepare(c, uid, provider, selected, selection_revision)
+            elif use_route:
                 protocol = "magnet" if selected.lower().startswith("magnet:") else "ed2k"
                 saved = c.execute("SELECT provider,plugin_id FROM download_routes WHERE user_id=? AND protocol=?",
                                   (uid, protocol)).fetchone()
@@ -152,8 +172,15 @@ class DownloadCenter:
                 raise Unavailable
             result = q.enqueue(c, dict(
                 user_id=uid, canonical_key=ck, title=meta.get("title"), source="pool", source_ref=f"pool:{item_id}",
-                uri=selected, provider=provider, destination_key=DEFAULT_DIRECTORY,
-            ), origin="pool", provider_plugin=saved[1] if use_route else entries[provider]["plugin_id"])
+                uri=selected, provider=provider, destination_key=rule.get("destination_key", DEFAULT_DIRECTORY),
+                destination_label=rule.get("label", ""),
+            ), origin="pool", confirm_new=restricted, provider_plugin=rule["plugin_id"] if restricted else (
+                saved[1] if use_route else entries[provider]["plugin_id"]))
+            if restricted:
+                task = q.get_task(c, uid, result["task_id"])
+                if not result["created"]:
+                    return {"task": q.present(task), "created": False}
+                self.selections.confirm(c, task, item_id, selected, scope)
             now = utc_now_iso()
             if row["channel"] in _RADAR_CHANNELS:
                 c.execute(

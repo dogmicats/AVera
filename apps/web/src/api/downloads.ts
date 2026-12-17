@@ -38,13 +38,21 @@ export interface DownloadProvider {
 }
 export type DownloadProtocol = 'magnet' | 'ed2k';
 export type Routing = Partial<Record<DownloadProtocol, string>>;
+export interface SelectionPolicy {
+  revision: string;
+  routes: Partial<Record<DownloadProtocol, { provider: string; name: string; key: string; label: string; folder?: string; available: boolean }>>;
+}
 export interface DownloadChoices {
+  restricted?: boolean;
+  selection?: SelectionPolicy | null;
   attention?: number;
   services: { id: string; name: string }[];
   routes: Routing;
   dispatch_enabled: boolean;
 }
 export interface DownloadList {
+  restricted?: boolean;
+  selection?: SelectionPolicy | null;
   routes: Routing;
   items: DownloadTask[];
   counts: Record<DownloadTab, number>;
@@ -86,7 +94,64 @@ export const setDestination = (provider: string, key: string, folder: Destinatio
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');
 export const chooseRoute = (protocol: DownloadProtocol, provider: string, previous: string) =>
   send<{ protocol: DownloadProtocol; provider: string }>('/routes', { protocol, provider, previous });
-export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean) =>
+export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string) =>
   send<{ created: boolean; task: DownloadTask }>('/selections', {
     item_id: itemId, selected_uri: selectedUri, provider, use_route: useRoute,
+    ...(selectionRevision ? { selection_revision: selectionRevision } : {}),
   });
+
+export type TransferAction = Exclude<DownloadAction, 'cancel'> | 'retry';
+export interface TransferRow {
+  id: string;
+  kind: 'cloud' | 'local';
+  title: string;
+  status: string;
+  detail: string;
+  progress: number | null;
+  bytes_done: number;
+  bytes_total: number;
+  rate_bps: number | null;
+  actions: TransferAction[];
+  revision: number;
+  needs_setup: boolean;
+  bucket: 'active' | 'attention' | 'done';
+  problem: boolean;
+}
+export interface TransferSnapshot {
+  user_id: number;
+  active: number;
+  attention: number;
+  can_local: boolean;
+  setup: boolean;
+  items: TransferRow[];
+}
+export const transferActivity = (details: boolean) =>
+  transport.request<TransferSnapshot>(base + '/activity' + (details ? '?details=true' : ''), { timeoutMs: 10000 });
+
+export async function controlTransfer(row: TransferRow, action: TransferAction) {
+  if (!row.actions.includes(action)) throw new Error('请刷新原任务。');
+  if (row.kind === 'cloud' && action !== 'retry') {
+    const result = await send<DownloadTask>('/tasks/' + encodeURIComponent(row.id), { action, revision: row.revision });
+    if (action === 'check') {
+      if (result.state === 'completed') return '已确认入库';
+      if (result.state === 'needs_review') return '结果仍未确定，请在接收端核对。未重新发送。';
+      return '已核对原任务，未重新发送。';
+    }
+    return result.paused ? '已暂停排队' : '已更新排队状态';
+  }
+  if (row.kind === 'local' && ['pause', 'resume', 'retry'].includes(action)) {
+    const op = action === 'pause' ? 'pause' : 'retry';
+    const path = '/api/v1/local-copies/' + encodeURIComponent(row.id) + '/' + op + '?generation=' + row.revision;
+    const result = await transport.request<{ state: string; pausing?: boolean }>(path, { method: 'POST', body: '{}' });
+    if (result.pausing) return '正在暂停，等待当前一小段写完';
+    if (result.state === 'paused') return '本地保存已暂停';
+    if (result.state === 'ready') return '本地副本已就绪';
+    if (op === 'pause') return '已进入核验阶段，不能再暂停';
+    return '已继续原任务';
+  }
+  throw new Error('该操作暂不可用。');
+}
+
+// No identifiers or titles cross components. Every listener reloads its current account.
+export const TRANSFERS_CHANGED = 'avera:transfers-changed';
+export const transfersChanged = () => window.dispatchEvent(new Event(TRANSFERS_CHANGED));

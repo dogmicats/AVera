@@ -36,6 +36,7 @@ import { useNavigationWarmup } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { setMyRating, toggleFavorite } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
+import { TransferEntry } from '@/components/downloads/TransferEntry';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
 import { TonightDock, TonightEntry, TonightProvider, useTonight } from '@/components/Tonight';
 
@@ -172,10 +173,11 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       if (document.body.dataset.recordingShortcut === '1') return;
 
       // The active review surface owns its shortcuts. The privacy key stays global.
-      const reviewOpen = document.querySelector('dialog[data-review-page][open]');
+      const reviewOpen = document.querySelector('dialog[data-review-page][open],dialog[data-transfer-panel][open]');
       const privacyKey = eventMatchesShortcut(e, sc.bossKey) ||
         ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b');
-      if (reviewOpen && !privacyKey) return;
+      const choosingDownload = e.target instanceof Element && e.target.closest('[data-download-form]');
+      if ((reviewOpen || choosingDownload) && !privacyKey && !bossMode) return;
       // Ctrl/Cmd + F remains the default. Don't steal a custom binding on K.
       if (
         eventMatchesShortcut(e, sc.search) ||
@@ -503,7 +505,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 void desktopBridge.startDragging();
               }
             }}
-            className="sticky top-0 z-40 px-2.5 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 sm:gap-3 bg-gradient-to-b from-[var(--bg-root)]/92 via-[var(--bg-root)]/65 to-transparent backdrop-blur-md tauri-drag-region"
+            className="sticky top-0 z-40 px-2.5 max-[360px]:px-1 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 max-[360px]:gap-1 sm:gap-3 bg-gradient-to-b from-[var(--bg-root)]/92 via-[var(--bg-root)]/65 to-transparent backdrop-blur-md tauri-drag-region"
           >
             {/* 左侧：全局后退/前进历史导航 + 三维智能搜索入口 */}
             <div className="tauri-no-drag flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-[82px] max-w-2xl">
@@ -560,8 +562,14 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             </div>
 
             {/* 右侧快捷控制区 */}
-            <div className="tauri-no-drag flex items-center gap-1 sm:gap-2 shrink-0 relative">
+            <div className="tauri-no-drag flex items-center gap-1 max-[360px]:gap-0.5 sm:gap-2 shrink-0 relative">
               <TonightEntry />
+              {connected && authUser && !bossMode && !transport.isDemoMode() && (
+                <TransferEntry
+                  key={JSON.stringify([getAccountSessionKey(authUser, transportCfg), transportCfg.serverBase, authUser.role, authUser.can_download])}
+                  onShow={() => { tonight.closeDrawer(); setPaletteMenuOpen(false); setAccountMenuOpen(false); }}
+                />
+              )}
               {/* 成员头像与账号菜单（移动端同样可达，收纳我的/切号/快捷键/退出登录） */}
               <div ref={accountMenuRef} className="relative">
                 <button
@@ -713,7 +721,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   <Palette className="w-4 h-4" />
                 </GlassIconButton>
                 {paletteMenuOpen ? (
-                  <div className="absolute right-0 mt-2 w-72 p-3.5 rounded-2xl glass-bar edge-light z-50 space-y-3 shadow-2xl">
+                  <div className="absolute -right-9 sm:right-0 mt-2 w-72 max-w-[calc(100vw-16px)] p-3.5 rounded-2xl glass-bar edge-light z-50 space-y-3 shadow-2xl">
                       <div>
                         <div className="text-xs font-semibold text-[var(--text-primary)] mb-2 px-1">
                           暗夜液态玻璃 · 8 套宝石色系

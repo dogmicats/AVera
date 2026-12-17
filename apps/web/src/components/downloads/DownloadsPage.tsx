@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -24,7 +24,8 @@ import {
   Shield,
   X,
 } from 'lucide-react';
-import { changeDownload, listDownloads } from '@/api/downloads';
+import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
+import { changeDownload, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
 import type {
   DownloadAction,
   DownloadList,
@@ -40,7 +41,7 @@ import { ProviderAccess } from './ProviderAccess';
 const PAGE_SIZE = 30;
 
 const TABS: { key: DownloadTab; label: string }[] = [
-  { key: 'active', label: '进行中' },
+  { key: 'active', label: '队列' },
   { key: 'review', label: '待核实' },
   { key: 'completed', label: '已完成' },
   { key: 'all', label: '全部' },
@@ -270,7 +271,41 @@ function summarizeProviders(providers: DownloadProvider[]): {
   return { label: `${providers.length} 项服务已就绪`, tone: 'neutral' };
 }
 
+function TransferSections({ local = false }: { local?: boolean }) {
+  const chip = (active: boolean) => 'flex items-center justify-center gap-1.5 min-h-9 px-3 text-sm rounded-xl transition-colors ' +
+    (active ? 'bg-[var(--soft)] text-[var(--ink)] font-medium' : 'text-[var(--text-dim)] hover:bg-[var(--hover)]');
+  return <nav aria-label="下载位置" className="grid grid-cols-2 gap-1 rounded-2xl border border-[var(--stroke)] p-1">
+    <Link replace to="/downloads" aria-current={!local ? 'page' : undefined} className={chip(!local)}>
+      <Download className="size-4" /> 云端接收
+    </Link>
+    <Link replace to="/downloads?tab=local" aria-current={local ? 'page' : undefined} className={chip(local)}>
+      <HardDrive className="size-4" /> 网盘存到本地
+    </Link>
+  </nav>;
+}
+
 export function DownloadsPage({ onBack }: { onBack: () => void }) {
+  const { authUser, bossMode } = useApp();
+  const navigate = useNavigate();
+  const { search } = useLocation();
+  if (authUser?.role === 'admin' && new URLSearchParams(search).get('tab') === 'local') {
+    if (bossMode) return null;
+    return <div className="mx-auto w-full max-w-5xl space-y-4 py-4 sm:py-6">
+      <header className="flex flex-wrap gap-3 items-center justify-between">
+        <div className="inline-flex gap-3 items-center">
+          <button type="button" className="inline-flex min-h-9 items-center gap-1 px-3 rounded-xl bg-[var(--soft)] text-sm"
+            onClick={onBack}><ArrowLeft className="size-4" />返回</button>
+          <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
+        </div>
+        <TransferSections local />
+      </header>
+      <LocalCopyManager onGoSources={() => navigate('/admin?tab=sources')} />
+    </div>;
+  }
+  return <CloudDownloads onBack={onBack} />;
+}
+
+function CloudDownloads({ onBack }: { onBack: () => void }) {
   const { authUser, transportCfg, captureSession, bossMode, pushToast } = useApp();
   const isBossMode = Boolean(bossMode);
   const isAdmin = authUser?.role === 'admin';
@@ -281,7 +316,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     return `${accountKey}|${serverAddr}`;
   }, [authUser, transportCfg]);
 
-  const query = useLocation().search;
+  const { search: query, key: routeKey } = useLocation();
   const initial = new URLSearchParams(query).get('tab') === 'review' ? 'review' : 'active';
   const [tab, setTab] = useState<DownloadTab>(initial);
   const [loadedTab, setLoadedTab] = useState<DownloadTab>(initial);
@@ -296,6 +331,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   } | null>(null);
   const [cancelTarget, setCancelTarget] = useState<DownloadTask | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const shownSettings = useRef<string>('');
 
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
@@ -414,10 +450,10 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
     if (!authUser || !data || loading || isBossMode || cancelTarget || busyAction ||
-        settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length)) return;
+        settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
-      (data.dispatch_enabled || !!t.target_mark));
+      (data.dispatch_enabled || !!t.target_mark || !!data.selection));
     const due = data.edition_check_in;
     if (!active && typeof due !== 'number') return;
     const delay = loadError ? 60 : active ? 15 : Math.min(300, Math.max(0, due ?? 300)) + 18;
@@ -449,6 +485,16 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     });
   }, [authUser, fetchList]);
 
+  useEffect(() => {
+    const reload = () => {
+      if (!document.hidden && !isBossMode && !cancelTarget && !actionLockRef.current) {
+        void fetchList(tabRef.current, offsetRef.current, { silent: true });
+      }
+    };
+    window.addEventListener(TRANSFERS_CHANGED, reload);
+    return () => window.removeEventListener(TRANSFERS_CHANGED, reload);
+  }, [fetchList, cancelTarget, isBossMode]);
+
   const handleSelectTab = useCallback(
     (nextTab: DownloadTab) => {
       if (actionLockRef.current) return;
@@ -477,13 +523,23 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     });
     // Credentials and folder bindings can also advance multiple tasks and
     // invalidate their revisions. Fetch the latest tab, not the one at login.
-    handleManualRefresh();
-  }, [handleManualRefresh]);
+    transfersChanged();
+  }, []);
 
   const handleOpenSettingsPanel = useCallback(() => {
     setSettingsOpen(true);
     settingsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, []);
+
+  useEffect(() => {
+    if (!data?.can_download || isBossMode || shownSettings.current === routeKey ||
+        new URLSearchParams(query).get('settings') !== '1') return;
+    shownSettings.current = routeKey;
+    setSettingsOpen(true);
+    const frame = window.requestAnimationFrame(() =>
+      settingsSectionRef.current?.scrollIntoView({ block: 'start' }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [routeKey, query, data?.can_download, isBossMode]);
 
   const executeTaskAction = useCallback(
     async (task: DownloadTask, action: DownloadAction) => {
@@ -498,6 +554,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
       try {
         const updated = await changeDownload(task, action);
         if (!mountedRef.current || !isSameSession()) return;
+        transfersChanged();
 
         setData((prev) => {
           if (!prev) return prev;
@@ -616,28 +673,12 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
             </button>
 
             <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
-            <span className="inline-flex items-center rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-dim)]">
-              云端接收
-            </span>
+
           </div>
 
           {(isAdmin || canDownload) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isAdmin && (
-                <Link
-                  to="/admin?tab=copies"
-                  title="管理从网盘存到服务器本地盘的任务（与云端接收分开）"
-                  className="inline-flex min-h-[38px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] sm:flex-initial sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                  style={{
-                    borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                  }}
-                >
-                  <HardDrive className="h-4 w-4 shrink-0" />
-                  <span>网盘存到本地</span>
-                </Link>
-              )}
-
+              {isAdmin && <TransferSections />}
               {canDownload && (
                 <button
                   type="button"
@@ -751,15 +792,18 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                   >
                     <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
                     <span className="text-[var(--text-primary)]">
-                      {data.edition_dispatch?.length ? (
+                      {data.selection || data.edition_dispatch?.length ? (
                         <>
                           <strong className="font-medium text-[var(--ink)]">
-                            只接收已授权的版本更新 · {data.edition_dispatch.map(e => e.target_mark).join('、')}
+                            {data.selection ? '仅接收本人逐条确认的任务' : '只接收已授权的版本更新'}
+                            {data.edition_dispatch?.length ? (data.selection ? '和授权的 ' : ' · ') + data.edition_dispatch.map(e => e.target_mark).join('、') + (data.selection ? ' 版本更新' : '') : ''}
                           </strong>
                           <span className="block mt-1">
-                            {data.edition_dispatch.some(e => e.delayed)
-                              ? '来源暂时无法核实，已暂停送出。请检查来源插件，恢复后会自动核对。'
-                              : '每 5 分钟核验一次，首次同步可能需要两轮。原片保留，普通任务不派发。'}
+                            {data.selection && '手动选择后有一分钟可撤回。'}
+                            {!!data.edition_dispatch?.length && (data.edition_dispatch.some(e => e.delayed)
+                              ? '版本来源暂时无法核实，已暂停送出。恢复后会自动核对。'
+                              : '版本更新每 5 分钟核验一次，首次同步可能需要两轮。原片保留。')}
+                            其他任务不会自动发送。
                             {data.providers.some(p => p.state === 'unavailable')
                               ? ' 原服务暂不可用，请检查对应插件。'
                               : data.providers.some(p => p.state === 'waiting_login' ||
@@ -810,6 +854,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
             {/* Collapsible management & provider settings (collapsed by default) */}
             <section
               ref={settingsSectionRef}
+              style={{ scrollMarginTop: '5rem' }}
               aria-label="服务连接与管理设置"
               className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] overflow-hidden"
             >
@@ -833,7 +878,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                         backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
                       }}
                     >
-                      未接入下载工具
+                      未连接接收服务
                     </span>
                   ) : (
                     providerSummary && (
@@ -881,8 +926,11 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                 <div className="border-t border-[var(--stroke)] p-4 space-y-3">
                   {data.providers.length > 0 ? (
                     <>
-                      {data.edition_dispatch?.length ? (
+                      {data.restricted || data.edition_dispatch?.length ? (
                         <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[var(--text-dim)]">
+                          {Object.entries(data.selection?.routes ?? {}).map(([kind, rule]) => rule && (
+                            <span key={kind}>手动 · {kind === 'magnet' ? '磁力' : 'ED2K'} → {rule.name} · {rule.label}</span>
+                          ))}
                           {data.edition_routes?.map((r, i) => (
                             <span key={i}>
                               {r.protocol === 'magnet' ? '磁力' : 'ED2K'} → {data.providers.find(p => p.id === r.provider)?.name ?? r.provider} · {r.label}
@@ -910,7 +958,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                   ) : (
                     <div className="flex flex-col gap-3 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
                       <p className="text-xs text-[var(--text-dim)]">
-                        当前尚未配置可用的下载工具。
+                        当前没有可用的云端接收服务。
                         {!isAdmin && '请联系管理员在后台完成配置。'}
                       </p>
                       {isAdmin && (
@@ -1182,7 +1230,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
                                 ? '已隐藏'
                                 : destInfo
                                   ? `${destInfo.label || destInfo.key}${destInfo.name ? `（${destInfo.name}）` : '（未选）'}`
-                                  : task.destination_key}
+                                  : task.destination_key === 'default' ? '默认保存目录' : '原任务目录'}
                             </span>
                           )}
 

@@ -1221,3 +1221,31 @@ Neon 独立建议补标签、相似片、组合筛选、改动记录、撤销与
 - 内外入口、本人片库、补选、原只读历史与授权范围核对通过。正式环境无新回执。普通队列关闭，以后不得通过通用开关代替这次受限接收。演练数据独立清理，恢复脚本对有后续决定的数据库拒绝直接覆盖。
 - 上批漏查挂载子目录，影响可用性。切换前实测绑定目标及其稳定性，脚本保留在本机运维目录。搜索词典随两种镜像和本机成品重新验证。新增的两个应用操作仅限本人，权限清单覆盖 834 个请求方法，助手工具数量保持 52。
 - 52 项助手工具、队列范围与接收器职责收口于本轮。更换服务需重新确认授权和目录。没有启用通用自动接单，没有放行测试专用取回或改动播放内核。
+
+### 05R11-A · 2026-12-17 08:07:28 · 顶部看进度，下载优先于旧脚本
+- 本人从首页点顶部图标查看云端接收、存到本地的真实进度并做常用操作，再进完整中心。收起旧脚本为显式次选，不能随故障自动改投。接续 d3df5b2，先核旧 self 详情、入库与离线管理以及现有 S68–S90。S01–04 与 T06、T08 沿用专项。第二批按残留证据另记。
+- 高额 Neon 通过 downloads-main 干净副本负责 apps/web/src/components/downloads/TransferPanel.tsx、后续受控候选，Codex 整合 apps/web/src/{App.tsx,api/downloads.ts,components/layout/AppShell.tsx,components/downloads/TransferEntry.tsx,components/downloads/DownloadsPage.tsx,components/PoolHandoff.tsx,pages/RadarPage.tsx,components/admin/PluginsMcpBackupPanels.tsx,components/admin/PluginFilters.tsx,pages/AdminConsolePage.tsx,components/admin/LocalCopyManager.tsx}。
+- 主线负责 server/{api/v1/downloads.py,downloads/activity.py,downloads/service.py,downloads/queue.py,ingest/local_copies.py}、tools/mcp_permissions.json、tests/{test_download_activity.py,test_download_center.py,test_mcp_surface.py}，精简状态不连网盘、不按账号推断授权。涉及全局顶栏、返回、登录隔离、旧接收与派发界面，保留旧记录与执行范围，普通派发仍关闭，旧入口保留。移动端和新增范围接续登记。冻结鸿蒙、视觉小说及播放内核，不动并行修改。验收、交付、恢复按既有独立边界。
+
+### 05R11-B · 2026-12-17 08:09:43 · 本人逐条确认
+- 使用者允许本人以后逐条确认新任务，保留普通自动派发关闭与旧队列。仅接已授权的本人账号与明确来源，目录由本人选择。旧插件、历史条目、助手、旧客户端不能借用这份授权。授权撤回、接收服务换版、目录变化、来源撤回或回执不明均须查证，禁止猜测重发。变更前的所有记录不补签。
+- Codex 增补 server/{db/schema.py,downloads/dispatch.py,downloads/selections.py,downloads/providers.py,downloads/upgrades.py}、tests/test_download_selection.py；沿用 A 的接口、旧入口整合与测试范围。新增仅本机操作员可配置的权限表和单条确认依据，独立旧库前后对账。Neon 接续 mobile-download，在独立脱敏环境出 apps/mobile/lib/{widgets/transfer_tray.dart,widgets/download_center.dart,pages/discover_page.dart} 候选，整合前先核实网页受控路径。无真实投递测试，不修改旧私有插件。
+手动单条只允许现有订阅池受选资源，账号和目录按用户选择。顶部快捷暂停与重试要拒绝跨次操作，主线补 server/api/v1/local_copies.py 的可选代次检测，旧路径不强制升级。移动端新组件依此契约隔离制作。
+05R11-C · 08:23 · 同一高额会话续作 apps/mobile/lib/core/api_client.dart、apps/mobile/lib/pages/discover_page.dart 与 widgets/download_center.dart 的单条下载、次级脚本和受限状态；主线核验接入点 pages/app_shell.dart 与 widgets/glass_kit.dart，优先现有公共顶栏。Neon 独立复核要求反测隐私键、过期操作、仅脚本、超六条与窄屏。主线确认初版快捷键阻断问题，改由顶栏区分全局隐私键。
+05R11-C 补 · 五个常规页无共用固定顶栏，实际小范围接入 apps/mobile/lib/pages/{home_page,library_page,actors_page,discover_page,profile_page}.dart，沿用现有 ExperienceFocusBoundary，离开标签页不发重复查询。沉浸页不加浮层。测试位于 apps/mobile/test/transfer_tray_test.dart。
+
+05R11-C 回验 · 08:41 · Android 下载入口、账号切换与转后台回归补 apps/mobile/test/download_center_test.dart。网页订阅批量动作同样按「更多方式」展开，收起不记忆脚本。Neon 对相邻短剧来源与已缓存内容入口另作独立脱敏复核。
+
+05R11-D · 下载中心补齐真实使用，仍不做设备代登录、不改账号目录、不发实单。Neon 单一高额度延续 mobile-download 在独立副本准备 apps/mobile/lib/widgets/{download_services,download_center}.dart，主线负责校验、apps/mobile/test/download_services_test.dart 和真实入口验收。现有登录仅被动刷新，必须点击单一动作才远端请求；不可翻看旧登录或写入客户端凭据。网页顶栏极窄屏同步处理 apps/web/src/components/Tonight.tsx，不改变打开/清单行为；跟进 packages/api-schema/openapi-v1.json 受影响契约。复核采纳明确自动加入想看和收起脚本建议，保留已有批量手选能力，未采纳删除。
+
+05R11-E · 08:56 · 清单 S56 当前实况触发。NAS 现有公开目录 97 部有图 49，分集源之一用 200 返回不可读数据，另一站图片入口漂移。Neon 独立只改 apps/web/src/components/media/DramaCatalog.tsx，Codex 后端 server/ingest/{drama_art,drama_catalog,drama_tracker,drama_library}.py、server/api/v1/short_dramas.py，核验 tests/test_drama_art.py 和已注册契约。只用现有合规图源、相同卡片的备用地址与本地已有图，不跨源猜图、不访问影片；可重试的只试所选单卡，已确认无普通图的保留剧名封面。
+
+05R11-E 补 · 用户只同意给该实例一个来源加两个图源。现签名重写会替换维护者并影响以后更新，改用可撤回、绑定原站版本的本机批准。Codex server/plugins/{site_rules,site_covers}.py、server/api/v1/site_rules.py、tests/test_site_drama.py 与接口清单。管理页候选交 Neon apps/web/src/{api/siteRules.ts,components/admin/SiteRulesPanel.tsx}。只允许管理员主动检查且来自该源已识别的缺图卡，普通用户、MCP、任意地址、新版本和已暂停来源均不能隐式授权。公版内置和插件签名不改。
+
+05R11-F · 09:04 · 本人明确确认专项核准版本随本批进 8780。codex/novel-craft @ 6e1a7e8a587461980c44e359d6463d6708155206 相对 d3df5b2 完整十文件原样合入，复用专项验证，整合前后逐文件核对。无额外生成、模型调用、文风微调或书架操作。另按新截图，apps/web/{dev,index}.html 统一使用纯品牌标签，验证直达 / 刷新和路由。鸿蒙冻结不变。
+
+05R11-F 补 · 09:28 · 用户明确要求再合入 Neon 在上版基础上完成的视觉小说修订并优先交付到 NAS。主线核实实际差异仅 server/ai/{chapter_voice,novel,subtitles}.py，保留上次已并的其余内容。只接原修订，不替用户试写。入包锁定 73c2dfa 所对应的六个写作相关源文件。
+
+05R11-G · 09:52 · 进入下一批隔离候选。将本人可补封面的同一入口延伸至共享移动端。只读网页验收路径和接口，Neon 仅编辑 apps/mobile/lib/pages/drama_catalog.dart，Codex 复核并补 apps/mobile/test/drama_catalog_test.dart。范围限已授权的来源与单卡补图，保留旧版与受限账号的原有入口，不能修改站点权限或增加网络源。旧安装包和已交付服务保留。鸿蒙继续停工。
+
+05R11 回验汇总 · 09:54 · 高额 Neon 的 downloads-main、mobile-download、drama-covers 在各自隔离副本交付。按本轮范围吸收界面，主线保留逐条绑定、页签往返、隐私遮挡和拒绝过期请求。手机大字号窄屏把「本地保存」缩为可读标签图标。没有采纳按翻译文案推断传输状态的建议，只有实际收到的进度和速率决定进度条。移动系统测试环境与桌面隔离配置均已回收。服务端旧版、升级和回退均先在无外网、无媒体挂载、无调度的副本中核对。主线复核浏览器内外入口与本人顶栏流程。额外图源按站保留，遇到不可读内容或握手失败不放宽校验。真实新版书稿的版本标记已经出现，仅对账数量，不读取正文或另行请求。本人已有下载任务在切换完成后状态发生过变化，勿拿旧副本覆盖当前数据。鸿蒙未改。下一步为 05R11-G 的移动补图，暂不触及其他批次。

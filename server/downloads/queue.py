@@ -38,6 +38,9 @@ REASONS = {
     "already_owned": "片库已有可用片源，未重复提交",
     "query_later": "已收到回执，等原服务恢复后再核对",
     "access": "下载权限已暂停，保留原选择",
+    "selection_permission": "本次手动下载的授权已变化，请核对原选择，未转交其他服务",
+    "selection_changed": "原选择或资源已变化，请回到订阅池核对，未提交",
+    "selection_wait": "正在等本人选定的服务恢复，不会改投",
     "upgrade_permission": "版本更新授权已失效，未提交。核对来源后可取消此任务",
     "upgrade_changed": "原作品或目标版本有变化，未提交。请核对片源",
     "upgrade_owned": "已收录目标版本，无需再次下载",
@@ -166,11 +169,17 @@ def actions(row):
     return []
 
 
+def reason(row):
+    if not row["issue"] and row["state"] == "waiting_login" and not row["account_ref"]:
+        return "请连接下载账号，选择保存目录"
+    return REASONS.get(row["issue"], REASONS.get(row["state"], ""))
+
+
 def present(row, *, internal=False):
     out = {k: row[k] for k in ("task_id", "provider", "canonical_key", "title", "state", "destination_key",
                                "priority", "progress", "legacy_order", "revision", "created_at", "updated_at")}
     out.update(paused=bool(row["paused"]), migration_hold=bool(row["migration_hold"]),
-               actions=actions(row), reason=REASONS.get(row["issue"], REASONS[row["state"]]), sources=json.loads(row["sources_json"]))
+               actions=actions(row), reason=reason(row), sources=json.loads(row["sources_json"]))
     if row["target_mark"]:
         out["target_mark"] = row["target_mark"]
     if internal:
@@ -193,22 +202,45 @@ def prerequisite(c, uid, provider, key):
     return row[0] if row[0] in ("waiting_space", "waiting_quota") else "queued"
 
 
-def ready_after_change(c, uid, provider, key=None):
+def ready_after_change(c, uid, provider, key=None, *, restricted=False):
     # A settings change never reassigns an accepted task or unlocks a migration.
     rows = c.execute("SELECT * FROM download_tasks WHERE user_id=? AND provider=? AND migration_hold=0 "
                      "AND state IN ('queued','waiting_login','waiting_destination','waiting_quota','waiting_space') "
                      "AND (? IS NULL OR destination_key=?)", (uid, provider, key, key)).fetchall()
     states = {}
+    scoped_manual = restricted and c.execute(
+        "SELECT 1 FROM download_selection_permissions WHERE user_id=?", (uid,),
+    ).fetchone() is not None
     for r in rows:
+        if scoped_manual and not r["target_mark"]:
+            if not c.execute(
+                "SELECT 1 FROM download_confirmations x JOIN download_selection_permissions g "
+                "ON g.user_id=x.user_id AND g.grant_id=x.grant_id WHERE x.user_id=? AND x.task_id=?",
+                (uid, r["task_id"]),
+            ).fetchone():
+                continue
         target = r["destination_key"]
         if target not in states:
             states[target] = prerequisite(c, uid, provider, target)
         state = states[target]
-        if r["issue"] == "folder_changed":
+        binding = {}
+        if scoped_manual and not r["target_mark"] and key is not None:
+            dest = c.execute(
+                "SELECT account_ref,folder_id FROM download_destinations WHERE user_id=? AND provider=? "
+                "AND destination_key=?", (uid, provider, key),
+            ).fetchone()
+            if dest:
+                if ((r["account_ref"] and r["account_ref"] != dest[0]) or
+                        (r["folder_id"] and r["folder_id"] != dest[1])):
+                    update(c, dict(r), "settings", state="waiting_destination", issue="folder_changed")
+                    continue
+                if not r["folder_id"]:
+                    binding = dict(account_ref=dest[0], folder_id=dest[1])
+        elif r["issue"] == "folder_changed":
             continue
-        if r["state"] != state or r["issue"]:
+        if r["state"] != state or r["issue"] or binding:
             # Never shorten the user's original undo window.
-            update(c, dict(r), "settings", state=state, issue="")
+            update(c, dict(r), "settings", state=state, issue="", **binding)
 
 
 def old_receipt(c, uid, wk, rk):
@@ -264,7 +296,7 @@ def matches(c, uid, provider, entry):
     return bool(entry and not (pinned(c, uid, provider) - {entry["plugin_id"]}))
 
 
-def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None):
+def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None, confirm_new=False):
     require_write(c)
     uid = payload["user_id"]
     check_user(c, uid)
@@ -343,6 +375,9 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
             raise ValueError("旧队列顺序或决定有变化，请先核对。")
         if rk and task["resource_id"] and task["resource_id"] != rk:
             raise ValueError("此作品已有另一份资源，未更换原选择。")
+        if confirm_new:
+            # A scoped confirmation may never complete, relabel or re-authorize an old reservation.
+            return dict(present(task, internal=True), created=False, resource_added=False)
         changed = {}
         if rk and not task["resource_id"]:
             if not (ref and same and task["state"] == "waiting_resource" and

@@ -10,6 +10,7 @@ import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/local_copies.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/transfer_tray.dart';
 import 'account_workbench_page.dart';
 import 'collections_tier_stats_pages.dart';
 import 'connection_page.dart';
@@ -496,22 +497,30 @@ class _ProfilePageState extends State<ProfilePage> {
             ],
           ),
         ),
-        Positioned(
-          top: top + 4,
-          right: AveraTokens.pagePad,
-          height: 46,
-          child: const Center(child: TonightLauncher()),
-        ),
-        // Floating `我的` GlassBox header
+        // Floating `我的` GlassBox header + TonightLauncher + TransferTrayButton
         Positioned(
           top: top + 4,
           left: AveraTokens.pagePad,
+          right: AveraTokens.pagePad,
           height: 46,
-          child: const GlassBox(
-            height: 46,
-            radius: 23,
-            padH: 15,
-            child: PageTitle(text: '我的', fs: 20),
+          child: const Row(
+            children: [
+              GlassBox(
+                height: 46,
+                radius: 23,
+                padH: 15,
+                child: PageTitle(text: '我的', fs: 20),
+              ),
+              SizedBox(width: 8),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: TonightLauncher(),
+                ),
+              ),
+              SizedBox(width: 8),
+              TransferTrayButton(),
+            ],
           ),
         ),
       ],

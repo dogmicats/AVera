@@ -11,7 +11,7 @@ from types import MappingProxyType
 from urllib.parse import urlsplit
 
 from server.db.connection import utc_now_iso
-from server.plugins import site_updates as packages
+from server.plugins import site_covers, site_updates as packages
 from server.plugins.site_adapters import (
     DEFAULTS, EMPTY, SITE_ID, SiteError, SiteSnapshot, bounded, builtin, expect, origin_allowed,
 )
@@ -72,7 +72,8 @@ def _entry(site, state):
     spec = active["plugin"] if active else DEFAULTS.get(site)
     prev = state.get("previous")
     prior = prev["plugin"] if prev else DEFAULTS.get(site)
-    return dict(id=site, name=(spec or prior or {}).get("name", state.get("name", site)), uses=_scope(site, spec or prior),
+    return dict(**site_covers.description(site, state),
+                id=site, name=(spec or prior or {}).get("name", state.get("name", site)), uses=_scope(site, spec or prior),
                 origin=state.get("address") or (spec or {}).get("origin", ""), version=_version(active, site),
                 declared_origin=(spec or {}).get("origin", ""), custom_origin=bool(state.get("address")),
                 bundled=site in DEFAULTS, builtin_origin=DEFAULTS.get(site, {}).get("origin", ""),
@@ -179,6 +180,7 @@ class SiteRules:
         self._pending = {}
         self._offers = {}
         self._trials = {}
+        self._cover_trials = {}
         self._next_check = 0.0
         self._issues = []
         self._checked_at = ""
@@ -211,6 +213,7 @@ class SiteRules:
                 if site not in DEFAULTS:
                     expect(bounded(item.get("name"), 48))
                 _stored_version(site, item, "active", "address")
+                site_covers.validate(site, item)
                 # A broken backup must not take a verified live revision offline.
                 if "previous" in item:
                     try:
@@ -242,19 +245,22 @@ class SiteRules:
                 overrides[site] = dict(data, origin=entry["address"])
             elif entry["active"]:
                 overrides[site] = entry["active"]["plugin"]
+            if not entry.get("paused") and entry.get("extra_images"):
+                overrides[site] = site_covers.effective(site, entry)
         self.snapshot = SiteSnapshot(MappingProxyType(overrides), self.snapshot.generation + 1)
 
-    def _commit(self, fresh, site=None, page=None):
+    def _commit(self, fresh, site=None, page=None, *, images_only=False):
         with self.db.user_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("INSERT INTO app_settings(key,value_json,updated_at,is_secret) VALUES(?,?,?,1) "
                          "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
                          "updated_at=excluded.updated_at,is_secret=1",
                          (_SETTING, packages.canonical(fresh).decode(), utc_now_iso()))
-            if site and site.startswith("drama."):
+            if site and site.startswith("drama.") and not images_only:
                 self._catalogue(conn, site, self._state["sites"].get(site, {}), fresh["sites"][site], page)
         self._state = fresh
         if site:
+            self._cover_trials = {k: v for k, v in self._cover_trials.items() if k[1] != site}
             self._publish()
             if self.on_change:
                 self.on_change(site)
@@ -464,11 +470,15 @@ class SiteRules:
     def _save(self, site, entry, page=None):
         state = copy.deepcopy(self._state)
         entry.update(changed_at=utc_now_iso(), base=secrets.token_hex(12))
+        site_covers.validate(site, entry)
         state["sites"][site] = entry
         expect(len(set(state["sites"]) - set(DEFAULTS)) <= MAX_ADDITIONS, "已达到可添加站点的上限。")
         self._commit(state, site, page)
         self._pending.pop(site, None)
         self._trials.pop(site, None)
+
+    def covers(self, uid, site, base, action, origins, receipt):
+        return site_covers.manage(self, uid, site, base, action, origins, receipt)
 
     def address(self, site, base, origin, receipt=""):
         """Repair a known address without giving an address edit the authority of a signed rule."""

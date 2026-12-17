@@ -585,6 +585,7 @@
     "tools": [],
     "reason": "连接或切换账号、确认目录和链接会改变实际交付，必须由本人在下载中心处理。",
     "methods": [
+      "GET /api/v1/downloads/activity",
       "GET /api/v1/downloads/choices",
       "POST /api/v1/downloads/providers/{provider}/destination",
       "POST /api/v1/downloads/providers/{provider}/folders",
@@ -1061,6 +1062,7 @@
       "POST /api/v1/short-dramas/sniff",
       "POST /api/v1/site-rules/address",
       "POST /api/v1/site-rules/check",
+      "POST /api/v1/site-rules/covers",
       "POST /api/v1/site-rules/decide",
       "POST /api/v1/site-rules/subscription",
       "POST /api/v1/subtitles/auto",

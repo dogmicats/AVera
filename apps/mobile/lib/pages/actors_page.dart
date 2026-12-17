@@ -15,6 +15,7 @@ import '../widgets/list_sheets.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/still_motion.dart';
 import '../widgets/stills_wall.dart';
+import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
 import 'image_viewer_page.dart';
 
@@ -152,6 +153,13 @@ class _ActorsPageState extends State<ActorsPage> {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final top = MediaQuery.paddingOf(context).top;
+    final screenW = MediaQuery.sizeOf(context).width;
+    final headerScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+    final effectiveHeaderW = screenW / headerScale;
+    final narrowHeader = effectiveHeaderW < 360;
+    final tightHeader = effectiveHeaderW < 390;
+    final headerPad = narrowHeader ? 10.0 : (tightHeader ? 12.0 : AveraTokens.pagePad);
+    final headerGap = narrowHeader ? 4.0 : (tightHeader ? 5.0 : 6.0);
     final filterCount = (_gender.isNotEmpty ? 1 : 0) + (_onlyFav ? 1 : 0);
     final sortLabel = _actorSorts
         .firstWhere((e) => e.key == _sort, orElse: () => _actorSorts.first)
@@ -301,26 +309,26 @@ class _ActorsPageState extends State<ActorsPage> {
             ),
 
             // Single-row floating 46px Glass Header (1:1 ActorsTab.ets:516-582):
-            // `演员` GlassBox + morphing 42x42 GlassSearchBar + independent `排序` / `筛选` pills
+            // `演员` GlassBox + morphing GlassSearchBar + independent `排序` / `筛选` pills + TransferTrayButton
             Positioned(
               top: top + 4,
-              left: AveraTokens.pagePad,
-              right: AveraTokens.pagePad,
+              left: headerPad,
+              right: headerPad,
               height: 46,
               child: Row(
                 children: [
-                  const GlassBox(
+                  GlassBox(
                     height: 46,
                     radius: 23,
-                    padH: 14,
-                    child: PageTitle(text: '演员', fs: 20),
+                    padH: narrowHeader ? 9 : (tightHeader ? 12 : 14),
+                    child: PageTitle(text: '演员', fs: narrowHeader ? 17 : (tightHeader ? 19 : 20)),
                   ),
-                  const SizedBox(width: 6),
+                  SizedBox(width: headerGap),
                   Expanded(
                     child: GlassSearchBar(
                       placeholder: '搜索演员',
-                      boxH: 42,
-                      radius: 21,
+                      boxH: narrowHeader ? 40 : 42,
+                      radius: narrowHeader ? 20 : 21,
                       iconSize: 18,
                       onCommit: (kw) {
                         if (kw == _search) return;
@@ -329,14 +337,14 @@ class _ActorsPageState extends State<ActorsPage> {
                       },
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  SizedBox(width: headerGap),
                   GlassCapsule(
                     label: sortLabel,
                     fontSize: 12,
-                    padH: 9,
+                    padH: narrowHeader ? 6 : (tightHeader ? 8 : 9),
                     padV: 8,
                     radius: 12,
-                    maxWidth: 84,
+                    maxWidth: narrowHeader ? 52 : (tightHeader ? 74 : 84),
                     onTap: () => showAveraSortSheet(
                       context,
                       options: _actorSorts,
@@ -351,15 +359,18 @@ class _ActorsPageState extends State<ActorsPage> {
                       },
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  SizedBox(width: headerGap),
                   GlassCapsule(
                     label: '筛选',
                     active: filterCount > 0,
                     badgeCount: filterCount,
                     fontSize: 12,
-                    padH: 9,
+                    padH: narrowHeader ? 6 : (tightHeader ? 8 : 9),
                     padV: 8,
                     radius: 12,
+                    maxWidth: narrowHeader
+                        ? (filterCount > 0 ? 58 : 44)
+                        : (tightHeader ? (filterCount > 0 ? 64 : 50) : null),
                     onTap: () => showAveraFilterSheet(
                       context,
                       title: '演员筛选',
@@ -408,6 +419,8 @@ class _ActorsPageState extends State<ActorsPage> {
                       ),
                     ),
                   ),
+                  SizedBox(width: headerGap),
+                  const TransferTrayButton(),
                 ],
               ),
             ),

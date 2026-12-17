@@ -32,6 +32,12 @@ class SiteVersion(BaseModel):
     base: str = Field(pattern=r"^(builtin|[0-9a-f]{24})$")
 
 
+class Covers(SiteVersion):
+    action: Literal["scan", "allow", "remove"]
+    origins: list[str] = Field(default_factory=list, max_length=4)
+    receipt: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
+
+
 class Address(SiteVersion):
     origin: str = Field(min_length=1, max_length=280)
     receipt: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
@@ -70,6 +76,14 @@ def build_site_router():
     @router.post("/subscription")
     def subscription(body: Subscription, ctx: AppContext = Depends(get_ctx)):
         return run(ctx, ctx.site_rules.subscription, body.id, body.follow, body.fingerprint)
+
+    @router.post("/covers")
+    def covers(body: Covers, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(require_admin)):
+        try:
+            message, trial = ctx.site_rules.covers(user.user_id, **body.model_dump())
+        except SiteError as exc:
+            raise HTTPException(409, str(exc), headers={"Cache-Control": "no-store"}) from exc
+        return dict(ctx.site_rules.read(), message=message, cover_trial=trial)
 
     @router.post("/address")
     def address(body: Address, ctx: AppContext = Depends(get_ctx)):

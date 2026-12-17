@@ -228,6 +228,7 @@ def test_catalog_tags_distinct_private_labels_and_real_watch_time(api):
 def test_public_http_inventory_has_no_unreviewed_methods(api):
     from tools.check_mcp_surface import verify
     table = verify(api.client.app)
+    assert table["GET /api/v1/downloads/activity"]["access"] == "owner"
     assert table["POST /api/v1/downloads/providers/{provider}/login"]["access"] == "owner"
     assert table["PUT /api/v1/mcp/settings"]["access"] == "blocked"
     assert table["GET /api/v1/media/play/{source_id}"]["access"] == "blocked"

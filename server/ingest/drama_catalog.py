@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 from html.parser import HTMLParser
 
 from server.ai.vision import public_fetch
-from server.plugins.site_adapters import DEFAULTS, public_path
+from server.plugins.site_adapters import DEFAULTS, origin_allowed, public_path
 
 
 @dataclass(frozen=True)
@@ -209,10 +209,11 @@ def _image_candidates(image):
             yield candidate
 
 
-def _cover(board, card):
+def _cover_options(board, card, unlisted=None):
     # Only images in this exact card are candidates. An expiring query stays in memory.
     allowed = (board.origin, *board.rule.get("cover_origins", ()))
     for image in card.find("img"):
+        options = []
         for raw in _image_candidates(image):
             if not raw or len(raw) > 2048 or re.search(r"[\\\s\x00-\x1f\x7f]", raw):
                 continue
@@ -220,11 +221,25 @@ def _cover(board, card):
                 url = urlsplit(urljoin(board.origin + board.path, raw))
             except ValueError:
                 continue
-            if (url.scheme == "https" and "https://" + url.netloc in allowed
-                    and not url.fragment and re.search(r"\.(?:jpe?g|png|webp)$", url.path, re.I)
+            origin = "https://" + url.netloc
+            if (url.scheme == "https" and not url.fragment and re.search(r"\.(?:jpe?g|png|webp)$", url.path, re.I)
                     and not re.search(r"(?:^|/)(?:logo|icon|placeholder|loading|default|no[-_]?image)\.", url.path, re.I)):
-                return url.geturl()
-    return ""
+                if origin not in allowed:
+                    # Suggestions are for a separate, explicit administrator check.
+                    # An embedded URL by itself never authorizes network access.
+                    if (unlisted is not None and not url.query and origin_allowed(origin)
+                            and public_path(url.path) and len(unlisted) < 4):
+                        unlisted.setdefault(origin, url.geturl())
+                    continue
+                if url.geturl() not in options:
+                    options.append(url.geturl())
+                if len(options) == 2:
+                    break
+        # A lazy poster and its own responsive image can substitute for
+        # each other. Never take a badge, actor or a neighbouring card.
+        if options:
+            return tuple(options)
+    return ()
 
 
 def _cards(doc, source):
@@ -275,9 +290,10 @@ def _cards(doc, source):
 
 class DirectoryPage(list):
     """Only a verified next-page link may extend the fixed public directory."""
-    def __init__(self, records, next_page, covers=None):
+    def __init__(self, records, next_page, covers=None, alternates=None):
         super().__init__(records)
         self.next_page = next_page
+        self.alternates = alternates or {}
         self.covers = covers or {}  # list serialization deliberately excludes temporary URLs
 
 
@@ -288,11 +304,11 @@ def _older_path(source, page):
     return template.format(page=page)
 
 
-def parse_board(source, data, *, page=1):
+def parse_board(source, data, *, page=1, suggestions=None):
     board = boards()[source]
     items = {}
     doc = _page(data)
-    covers = {}
+    covers, alternates = {}, {}
     for name, path, progress, rank, card in _cards(doc, source):
         title = _name(name)
         if not title or len(title) > 96 or _UNSUITABLE.search(title):
@@ -310,8 +326,16 @@ def parse_board(source, data, *, page=1):
             continue
         items.setdefault(key, dict(key=key, source=source, title=title, path=path, reported=count,
                                    rank=rank, complete=bool(re.search(r"已完结|全\s*\d+\s*集|全集", progress))))
-        if key not in covers and (image := _cover(board, card)):
-            covers[key] = image
+        if key not in covers:
+            unlisted = {} if suggestions is not None else None
+            if images := _cover_options(board, card, unlisted):
+                covers[key] = images[0]
+                if len(images) > 1:
+                    alternates[key] = images[1]
+            elif unlisted:
+                for origin, url in unlisted.items():
+                    if origin in suggestions or len(suggestions) < 12:
+                        suggestions.setdefault(origin, {})[key] = url
         if len(items) == MAX_PER_BOARD:
             break
     if not items:
@@ -321,7 +345,7 @@ def parse_board(source, data, *, page=1):
         expected = _older_path(source, page + 1)
         if any(_href(board, el) == expected and "下一页" in el.text() for el in doc.find("a")):
             next_page = page + 1
-    return DirectoryPage((remember(item) for item in items.values()), next_page, covers)
+    return DirectoryPage((remember(item) for item in items.values()), next_page, covers, alternates)
 
 
 def fetch_older(router, source, page):

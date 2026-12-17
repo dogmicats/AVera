@@ -5,6 +5,7 @@ type Origin = { id: string; name: string; version: number; origin: string; uses:
 export interface SiteRule extends Origin {
   can_unpin: boolean; bundled: boolean; builtin_origin: string; installed: boolean; paused: boolean; changed_at: string; can_rollback: boolean;
   previous_origin: string; previous_version: number; declared_origin: string; custom_origin: boolean;
+  approved_covers?: string[];
 }
 export interface RuleOffer extends Origin {
   digest: string; known: boolean; from_version: number; from_origin: string; changes: string[];
@@ -15,12 +16,14 @@ export interface RuleState {
   items: SiteRule[]; pending: RuleOffer[]; feeds: RuleChannel[]; offers: RuleChannel[];
   checked_at: string; checking: boolean; issues: string[]; message: string;
   trial?: { id: string; base: string; origin: string; message: string; receipt: string };
+  cover_trial?: { id: string; base: string; receipt: string; candidates: { origin: string; count: number }[] };
 }
 export type RuleAction = 'test' | 'dismiss' | 'apply' | 'pause' | 'resume' | 'reset' | 'unpin' | 'rollback' | 'clear-address';
 export type RuleRequest =
   | { kind: 'decide'; data: { action: RuleAction; site: string; base: string; fingerprint?: string; digest?: string } }
   | { kind: 'subscription'; data: { id: string; fingerprint: string; follow: boolean } }
   | { kind: 'address'; data: { site: string; base: string; origin: string; receipt?: string } }
+  | { kind: 'covers'; data: { site: string; base: string; action: 'scan' | 'allow' | 'remove'; origins?: string[]; receipt?: string } }
   | { kind: 'check'; data: { address?: string; content?: string } }
   | { kind: 'read' };
 

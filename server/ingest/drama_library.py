@@ -206,4 +206,6 @@ def enrich(ctx, user, response):
         cover = art.path(item["key"]) if art and "source" in item else ""
         item["poster_url"] = (ctx.public_image_url(cover) if cover else
                               ctx.sign_media_urls(image)["thumb_md"] if image else "")
+        if "cover_state" in item and item["poster_url"]:
+            item.update(cover_state="ready", cover_hint="", cover_retryable=False)
     return response
