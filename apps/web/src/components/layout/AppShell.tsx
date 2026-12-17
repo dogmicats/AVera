@@ -39,6 +39,12 @@ import { GlassIconButton } from '@/components/ui/GlassKit';
 import { TransferEntry } from '@/components/downloads/TransferEntry';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
 import { TonightDock, TonightEntry, TonightProvider, useTonight } from '@/components/Tonight';
+import {
+  useWritingActivity,
+  WritingActivityPanel,
+  WritingActivityStrip,
+  WritingActivityTrigger,
+} from '@/components/WritingActivity';
 
 const NAV_GROUPS: Array<{
   label: string;
@@ -122,11 +128,35 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const paletteMenuRef = useRef<HTMLDivElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const [writingMenuOpen, setWritingMenuOpen] = useState(false);
   const [pinnedTop, setPinnedTop] = useState(false);
   const [histState, setHistState] = useState<{ idx: number; maxIdx: number }>(() => {
     const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
     return { idx, maxIdx: idx };
   });
+  const isImmersiveRoute =
+    location.pathname.startsWith('/play/') || location.pathname.startsWith('/story/');
+  const canShowWriting = Boolean(
+    connected && authUser && !bossMode && !transport.isDemoMode() && transportCfg.mode !== 'demo',
+  );
+  const writingSessionKey = canShowWriting && authUser
+    ? JSON.stringify([getAccountSessionKey(authUser, transportCfg), transportCfg.serverBase])
+    : '';
+  const writingActivity = useWritingActivity({ enabled: canShowWriting && !isImmersiveRoute });
+  const toggleWritingMenu = () => {
+    setWritingMenuOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        tonight.closeDrawer();
+        setPaletteMenuOpen(false);
+        setAccountMenuOpen(false);
+      }
+      return next;
+    });
+  };
+  useEffect(() => {
+    setWritingMenuOpen(false);
+  }, [writingSessionKey, bossMode, isImmersiveRoute, location.key]);
   const isDesktop = isTauriRuntime();
   const brandLogoSrc = isDesktop ? './app-icon.png' : './logo.png';
   const sc = prefs.shortcuts || DEFAULT_SHORTCUTS;
@@ -186,6 +216,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       ) {
         e.preventDefault();
         tonight.closeDrawer();
+        setWritingMenuOpen(false);
         setSearchOpen((v) => !v);
         return;
       }
@@ -193,6 +224,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       if (privacyKey) {
         e.preventDefault();
         tonight.closeDrawer();
+        setWritingMenuOpen(false);
         toggleBossMode();
         return;
       }
@@ -208,10 +240,11 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         return;
       }
 
-      if (e.key === 'Escape' && (paletteMenuOpen || accountMenuOpen)) {
+      if (e.key === 'Escape' && (paletteMenuOpen || accountMenuOpen || writingMenuOpen)) {
         e.preventDefault();
         setPaletteMenuOpen(false);
         setAccountMenuOpen(false);
+        setWritingMenuOpen(false);
         return;
       }
 
@@ -312,7 +345,9 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     navigate,
     openQuickLook,
     openTagModal,
+    accountMenuOpen,
     paletteMenuOpen,
+    writingMenuOpen,
     pushToast,
     qc,
     quickLookItem,
@@ -326,9 +361,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     tonight.closeDrawer,
     tonight.drawerOpen,
   ]);
-
-  const isImmersiveRoute =
-    location.pathname.startsWith('/play/') || location.pathname.startsWith('/story/');
 
   return (
     <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)] flex">
@@ -546,6 +578,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 type="button"
                 onClick={() => {
                   tonight.closeDrawer();
+                  setWritingMenuOpen(false);
                   setSearchOpen(true);
                 }}
                 title="搜索影片、演员、番号" aria-label="全局搜索"
@@ -567,7 +600,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               {connected && authUser && !bossMode && !transport.isDemoMode() && (
                 <TransferEntry
                   key={JSON.stringify([getAccountSessionKey(authUser, transportCfg), transportCfg.serverBase, authUser.role, authUser.can_download])}
-                  onShow={() => { tonight.closeDrawer(); setPaletteMenuOpen(false); setAccountMenuOpen(false); }}
+                  onShow={() => { tonight.closeDrawer(); setPaletteMenuOpen(false); setAccountMenuOpen(false); setWritingMenuOpen(false); }}
+                />
+              )}
+              {canShowWriting && (
+                <WritingActivityTrigger
+                  key={writingSessionKey}
+                  activity={writingActivity}
+                  open={writingMenuOpen}
+                  onToggle={toggleWritingMenu}
                 />
               )}
               {/* 成员头像与账号菜单（移动端同样可达，收纳我的/切号/快捷键/退出登录） */}
@@ -577,6 +618,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   onClick={() => {
                     tonight.closeDrawer();
                     setPaletteMenuOpen(false);
+                    setWritingMenuOpen(false);
                     setAccountMenuOpen((v) => !v);
                   }}
                   title="账号与连接菜单"
@@ -715,6 +757,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   title="切换 8 套暗夜宝石主题与视觉偏好"
                   onClick={() => {
                     setAccountMenuOpen(false);
+                    setWritingMenuOpen(false);
                     setPaletteMenuOpen((v) => !v);
                   }}
                 >
@@ -839,6 +882,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </header>
         ) : null}
 
+        {!isImmersiveRoute && canShowWriting ? (
+          <WritingActivityStrip
+            key={writingSessionKey}
+            activity={writingActivity}
+            open={writingMenuOpen}
+            onToggle={toggleWritingMenu}
+          />
+        ) : null}
+
         {/* 页面内容 */}
         <main className={isImmersiveRoute ? 'flex-1' : 'flex-1 px-4 md:px-7 pb-24 md:pb-12'}>
           {connected && authUser ? children : null}
@@ -869,6 +921,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
       {/* 今晚候选浮条与并排比对抽屉 */}
       <TonightDock />
+
+      {/* 写作记录悬浮面板（仅登录、非遮挡、非演示且展开时挂载） */}
+      {!isImmersiveRoute && canShowWriting && writingMenuOpen ? (
+        <WritingActivityPanel
+          key={writingSessionKey}
+          activity={writingActivity}
+          onClose={() => setWritingMenuOpen(false)}
+        />
+      ) : null}
 
       {/* 全局浮层：老板键 / QuickLook / Ctrl+K 三维搜索 / 快捷清单 / 连接配置 / 快捷键指南 / Toast */}
       <GlobalOverlays />

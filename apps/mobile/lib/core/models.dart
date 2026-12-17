@@ -243,6 +243,86 @@ class MetadataOrigin {
   }
 }
 
+class FileFact {
+  const FileFact({
+    this.sourceId = 0,
+    this.label = '',
+    this.online = true,
+    this.library = '',
+    this.bytes,
+    this.seconds,
+    this.parts = 0,
+    this.resolution = '',
+    this.measured = false,
+    this.evidence = '',
+    this.format = '',
+    this.codec = '',
+    this.addedAt = '',
+    this.missing = false,
+    this.groupParts,
+    this.groupBytes,
+    this.groupSeconds,
+  });
+
+  final int sourceId;
+  final String label;
+  final bool online;
+  final String library;
+  final int? bytes;
+  final int? seconds;
+  final int parts;
+  final String resolution;
+  final bool measured;
+  final String evidence;
+  final String format;
+  final String codec;
+  final String addedAt;
+  final bool missing;
+  final int? groupParts;
+  final int? groupBytes;
+  final int? groupSeconds;
+
+  int? get displayBytes => (groupBytes != null && groupBytes! > 0)
+      ? groupBytes
+      : ((bytes != null && bytes! > 0) ? bytes : null);
+
+  int? get displaySeconds => (groupSeconds != null && groupSeconds! > 0)
+      ? groupSeconds
+      : ((seconds != null && seconds! > 0) ? seconds : null);
+
+  int get displayParts =>
+      (groupParts != null && groupParts! > 0) ? groupParts! : parts;
+
+  static int? _optNonNeg(dynamic raw) {
+    final n = _parseFiniteNum(raw);
+    if (n == null || n < 0) return null;
+    return n.toInt();
+  }
+
+  static FileFact? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    return FileFact(
+      sourceId: _optNonNeg(raw['source_id']) ?? 0,
+      label: _optTrimmedString(raw['label']),
+      online: raw['online'] != false && raw['online'] != 0,
+      library: _optTrimmedString(raw['library']),
+      bytes: _optNonNeg(raw['bytes']),
+      seconds: _optNonNeg(raw['seconds']),
+      parts: _optNonNeg(raw['parts']) ?? 0,
+      resolution: _optTrimmedString(raw['resolution']),
+      measured: raw['measured'] == true || raw['measured'] == 1,
+      evidence: _optTrimmedString(raw['evidence']),
+      format: _optTrimmedString(raw['format']),
+      codec: _optTrimmedString(raw['codec']),
+      addedAt: _optTrimmedString(raw['added_at']),
+      missing: raw['missing'] == true || raw['missing'] == 1,
+      groupParts: _optNonNeg(raw['group_parts']),
+      groupBytes: _optNonNeg(raw['group_bytes']),
+      groupSeconds: _optNonNeg(raw['group_seconds']),
+    );
+  }
+}
+
 class MediaItem {
   const MediaItem({
     required this.id,
@@ -276,6 +356,10 @@ class MediaItem {
     this.urls = const MediaUrls(),
     this.matchedChapterTitle = '',
     this.matchedChapterMs = 0,
+    this.fileFact,
+    this.firstSourceAt = '',
+    this.latestSourceAt = '',
+    this.metadataUpdatedAt = '',
   });
 
   final int id;
@@ -309,6 +393,10 @@ class MediaItem {
   final MediaUrls urls;
   final String matchedChapterTitle;
   final int matchedChapterMs;
+  final FileFact? fileFact;
+  final String firstSourceAt;
+  final String latestSourceAt;
+  final String metadataUpdatedAt;
 
   String get effectiveTitle {
     final dt = displayTitle.trim();
@@ -406,6 +494,10 @@ class MediaItem {
       urls: urls,
       matchedChapterTitle: '${mch?['title'] ?? ''}',
       matchedChapterMs: (mch?['jump_ms'] as num?)?.toInt() ?? 0,
+      fileFact: FileFact.fromJson(json['file_fact']),
+      firstSourceAt: _optTrimmedString(json['first_source_at']),
+      latestSourceAt: _optTrimmedString(json['latest_source_at']),
+      metadataUpdatedAt: _optTrimmedString(json['metadata_updated_at']),
     );
   }
 }
@@ -429,6 +521,7 @@ class MediaSource {
     this.partNumber,
     this.partGroup,
     this.partCount,
+    this.fileFact,
   });
 
   final int id;
@@ -448,6 +541,7 @@ class MediaSource {
   final int? partNumber;
   final int? partGroup;
   final int? partCount;
+  final FileFact? fileFact;
 
   bool get isPart => partNumber != null;
 
@@ -499,6 +593,7 @@ class MediaSource {
       partNumber: _optPositiveInt(json['part_number']),
       partGroup: _optPositiveInt(json['part_group']),
       partCount: _optPositiveInt(json['part_count']),
+      fileFact: FileFact.fromJson(json['file_fact']),
     );
   }
 }

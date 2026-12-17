@@ -30,9 +30,10 @@ class _Job:
 
 
 class StoryJobs:
-    """Never persist the queue. On restart a reader can reopen the last committed edition."""
+    """Only a bounded receipt may persist. Never replay paid work on restart."""
 
     def __init__(self) -> None:
+        self.receipts = None
         self._lock = threading.Lock()
         self._jobs: dict[str, _Job] = {}
 
@@ -64,11 +65,15 @@ class StoryJobs:
             if len(running) >= 4:
                 return {"ok": False, "detail": "正在写其他小说。请稍后再试，本次尚未开始。"}
             new_job = _Job(key, style, owner)
+            if self.receipts is not None and not self.receipts.begin(new_job):
+                return {"ok": False, "detail": "暂时无法保存写作进度，本次未调用模型。请检查服务存储空间。"}
             self._jobs[new_job.ticket] = new_job
             try:
                 threading.Thread(target=self._run, args=(new_job, write), name="story-writer", daemon=True).start()
             except RuntimeError:
                 del self._jobs[new_job.ticket]
+                if self.receipts is not None:
+                    self.receipts.finish(new_job, {})
                 return {"ok": False, "detail": "暂时无法开始写作。可以先读已保存的版本。"}
             return new_job.status()
 
@@ -76,15 +81,21 @@ class StoryJobs:
         def progress(done: int, total: int) -> None:
             with self._lock:
                 job.done, job.total = done, total
+            if self.receipts is not None:
+                self.receipts.progress(job)
 
+        saved = {}
         try:
             result = write(progress)
+            saved = result
             if result.get("novelized"):
                 # Return the current edition, never a stale private snapshot after a swap.
                 result = {"ok": True, "reopen": result["style"], "cached": result.get("cached", False),
                           "warning": result.get("warning"), "rewrite_failed": result.get("rewrite_failed", False)}
         except Exception:
             result = {"ok": False, "detail": "写作被中断。请重新打开已保存的版本，没有自动重试。"}
+        if self.receipts is not None:
+            self.receipts.finish(job, saved)
         with self._lock:
             job.finished = time.monotonic()
             job.result = result

@@ -113,7 +113,8 @@ def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> d
         details.append(date)
     if tags:
         details += tags[:2]
-    seconds = int(card.get("runtime_sec") or 0)
+    fact = card.get("file_fact")
+    seconds = int((fact.get("seconds") if fact else card.get("runtime_sec")) or 0)
     if seconds > 0 and not details:
         details.append(f"{seconds // 60} 分钟" if seconds >= 60 else f"{seconds} 秒")
     if cloud and (weight := _size_text(size)):

@@ -297,6 +297,7 @@ Future<void> showAveraFilterSheet(
   String title = '筛选条件',
   String confirmLabel = '完成',
   required VoidCallback onReset,
+  bool Function()? onConfirm,
   required WidgetBuilder contentBuilder,
 }) {
   return showModalBottomSheet<void>(
@@ -306,7 +307,10 @@ Future<void> showAveraFilterSheet(
     builder: (ctx) {
       final pal = AveraThemeScope.paletteOf(ctx);
       final maxH = MediaQuery.sizeOf(ctx).height * 0.82;
-      return Container(
+      final bottomInset = MediaQuery.viewInsetsOf(ctx).bottom;
+      return Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: Container(
         constraints: BoxConstraints(maxHeight: maxH),
         decoration: BoxDecoration(
           color: pal.bgRaised,
@@ -354,13 +358,17 @@ Future<void> showAveraFilterSheet(
                   child: GlassPrimaryButton(
                     label: confirmLabel,
                     height: 42,
-                    onTap: () => Navigator.of(ctx).pop(),
+                    onTap: () {
+                      if (onConfirm != null && !onConfirm()) return;
+                      Navigator.of(ctx).pop();
+                    },
                   ),
                 ),
               ),
             ],
           ),
         ),
+      ),
       );
     },
   );

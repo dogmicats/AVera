@@ -1070,12 +1070,64 @@ class AveraApiClient {
       if (ticket is! String || ticket.isEmpty) {
         throw const FormatException('未取得写作进度');
       }
-      onProgress?.call(response['written'] as int? ?? 0, response['total'] as int? ?? 0);
+      onProgress?.call(
+        response['written'] is num ? (response['written'] as num).toInt() : 0,
+        response['total'] is num ? (response['total'] as num).toInt() : 0,
+      );
       await Future<void>.delayed(const Duration(milliseconds: 2400));
       if (stillReading != null && !stillReading()) return {};
       response = await getJson(path, query: {'read_only': '1', 'wait_for': ticket, 'voices': '1'});
     }
     return response;
+  }
+
+  Future<Map<String, dynamic>> resumeUserStory(
+    int itemId, {
+    required String ticket,
+    void Function(int written, int total)? onProgress,
+    bool Function()? stillReading,
+  }) async {
+    final cleanTicket = ticket.trim();
+    if (itemId <= 0 || cleanTicket.isEmpty) {
+      throw const FormatException('缺少写作记录标识');
+    }
+    final path = '/api/user/story/$itemId';
+    final query = <String, String>{
+      'voices': '1',
+      'resume_job': cleanTicket,
+      'read_only': '1',
+    };
+    var response = await getJson(
+      path,
+      query: query,
+      timeout: const Duration(seconds: 45),
+    );
+    while (response['pending'] == true) {
+      final written =
+          response['written'] is num ? (response['written'] as num).toInt() : 0;
+      final total =
+          response['total'] is num ? (response['total'] as num).toInt() : 0;
+      onProgress?.call(written, total);
+      await Future<void>.delayed(const Duration(milliseconds: 2400));
+      if (stillReading != null && !stillReading()) return {};
+      response = await getJson(
+        path,
+        query: query,
+        timeout: const Duration(seconds: 45),
+      );
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> getUserWriting() => getJson('/api/user/writing');
+
+  Future<void> markWritingSeen(String ticket) async {
+    final clean = ticket.trim();
+    if (clean.isEmpty) return;
+    await postJson(
+      '/api/user/writing/${Uri.encodeComponent(clean)}/seen',
+      body: const <String, dynamic>{},
+    );
   }
 
   Future<Map<String, dynamic>> selectChapterVoice(
@@ -1087,16 +1139,22 @@ class AveraApiClient {
     required String pov,
     required bool write,
     required bool Function() stillReading,
+    void Function()? onPending,
   }) async {
     final path = '/api/user/story/$itemId/voice';
     var response = await postJson(path, body: {
       'style': style, 'revision': revision, 'voice_revision': voiceRevision,
       'position': position, 'pov': pov, if (write) 'write': true,
     });
+    var notifiedPending = false;
     while (response['pending'] == true) {
       final ticket = response['job_id'];
       if (ticket is! String || ticket.isEmpty) {
         throw const FormatException('未取得写作进度');
+      }
+      if (!notifiedPending) {
+        notifiedPending = true;
+        onPending?.call();
       }
       await Future<void>.delayed(const Duration(milliseconds: 1200));
       if (!stillReading()) return {};

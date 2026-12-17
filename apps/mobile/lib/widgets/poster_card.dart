@@ -74,6 +74,8 @@ class PosterCard extends StatefulWidget {
     this.showMyStars = false,
     this.allowTonight = true,
     this.showAvailability = true,
+    this.showFileFact = false,
+    this.sortKey = '',
     this.onTap,
   });
 
@@ -84,6 +86,8 @@ class PosterCard extends StatefulWidget {
   final bool allowTonight;
   // In the comparison sheet the full source state is already shown next to the cover.
   final bool showAvailability;
+  final bool showFileFact;
+  final String sortKey;
   final VoidCallback? onTap;
 
   @override
@@ -232,6 +236,61 @@ class _PosterCardState extends State<PosterCard> {
     );
   }
 
+  String _formatFileFactLine(
+    MediaItem item,
+    bool simpleCaption,
+    CoverHint? hint,
+    String displayTitle,
+  ) {
+    final f = item.fileFact;
+    if (!widget.showFileFact || f == null || f.missing) return '';
+    final b = f.displayBytes;
+    final s = f.displaySeconds;
+    final p = f.displayParts;
+    final dur = s == null ? '' : (s >= 60 ? '${(s / 60).round()}分' : '<1分');
+    final parts = <String>[];
+    if (b == null && s == null) {
+      parts.add('大小/时长未知');
+    } else {
+      parts.add(b != null ? sizeText(b) : '大小未知');
+      parts.add(s != null ? dur : '时长未知');
+    }
+    if (p > 1) {
+      parts.add('$p段合');
+    } else if (f.label.isNotEmpty &&
+        f.label != item.number &&
+        !displayTitle.contains(f.label)) {
+      parts.add(f.label);
+    }
+    if (!f.online && item.isOnline) {
+      parts.add('离线');
+    }
+    if (simpleCaption && hint != null && hint.detail.isNotEmpty) {
+      parts.removeWhere((seg) => hint.detail.contains(seg));
+    }
+    return parts.join(' · ');
+  }
+
+  String _formatDateLine(MediaItem item, bool simpleCaption, CoverHint? hint) {
+    if (!widget.showDate) return '';
+    if (widget.sortKey == 'first_source' && item.firstSourceAt.length >= 4) {
+      return '首次文件 ${dateText(item.firstSourceAt)}';
+    }
+    if (widget.sortKey == 'latest_source' && item.latestSourceAt.length >= 4) {
+      return '新增片源 ${dateText(item.latestSourceAt)}';
+    }
+    if (widget.sortKey == 'metadata_updated' &&
+        item.metadataUpdatedAt.length >= 4) {
+      return '资料更新 ${dateText(item.metadataUpdatedAt)}';
+    }
+    if (item.releaseDate.length >= 4 &&
+        (!simpleCaption ||
+            !(hint?.detail.contains(dateText(item.releaseDate)) ?? false))) {
+      return dateText(item.releaseDate);
+    }
+    return '';
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
@@ -314,6 +373,8 @@ class _PosterCardState extends State<PosterCard> {
             : '';
     final ratio = item.history.progressRatio;
     final sc = scoreText(item.score);
+    final factLine = _formatFileFactLine(item, simpleCaption, hint, displayTitle);
+    final dateLine = _formatDateLine(item, simpleCaption, hint);
 
     final posterBox = Container(
       decoration: BoxDecoration(
@@ -558,14 +619,27 @@ class _PosterCardState extends State<PosterCard> {
               ),
             ),
           ],
-          if (widget.showDate &&
-              item.releaseDate.length >= 4 &&
-              (!simpleCaption ||
-                  !hint.detail.contains(dateText(item.releaseDate)))) ...[
+          if (factLine.isNotEmpty) ...[
             const SizedBox(height: 2),
             Text(
-              dateText(item.releaseDate),
+              factLine,
               maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 9.5,
+                color: (item.fileFact?.online ?? true)
+                    ? AveraTokens.textDim
+                    : AveraTokens.textFaint,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          if (dateLine.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              dateLine,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 9.5,
                 color: AveraTokens.textFaint,

@@ -1277,6 +1277,48 @@ CREATE TABLE IF NOT EXISTS retired_catalog_ids (id INTEGER PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS idx_scrape_raw_cache_key ON scrape_raw_cache(canonical_key);
 """
 
+CATALOG_SCHEMA_V10 = """
+-- A library sweep can touch updated_at without changing any visible data.
+-- Leave unrecorded history unknown. A renamed file retains its identity.
+CREATE TABLE IF NOT EXISTS catalog_metadata_changes (
+    item_id INTEGER PRIMARY KEY REFERENCES catalog_items(id) ON DELETE CASCADE,
+    changed_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS catalog_metadata_changed AFTER UPDATE ON catalog_items
+WHEN OLD.title IS NOT NEW.title OR OLD.original_title IS NOT NEW.original_title
+ OR OLD.plot IS NOT NEW.plot OR OLD.actors_json IS NOT NEW.actors_json OR OLD.tags_json IS NOT NEW.tags_json
+ OR OLD.studio IS NOT NEW.studio OR OLD.series IS NOT NEW.series OR OLD.publisher IS NOT NEW.publisher
+ OR OLD.director IS NOT NEW.director OR OLD.release_date IS NOT NEW.release_date
+ OR OLD.runtime_sec IS NOT NEW.runtime_sec OR OLD.poster_path IS NOT NEW.poster_path
+ OR OLD.fanart_path IS NOT NEW.fanart_path OR OLD.extrafanart_json IS NOT NEW.extrafanart_json
+BEGIN
+    INSERT INTO catalog_metadata_changes(item_id,changed_at) VALUES(NEW.id, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    ON CONFLICT(item_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TABLE IF NOT EXISTS source_observations (
+    source_id INTEGER PRIMARY KEY REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+    codec TEXT NOT NULL DEFAULT '', measured_at TEXT NOT NULL DEFAULT '',
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    replaced_at TEXT NOT NULL DEFAULT '',
+    missing_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TRIGGER IF NOT EXISTS catalog_source_replaced AFTER UPDATE OF file_size,oshash ON catalog_sources
+WHEN (OLD.file_size>0 AND NEW.file_size>0 AND OLD.file_size!=NEW.file_size)
+ OR (OLD.oshash!='' AND NEW.oshash!='' AND OLD.oshash!=NEW.oshash)
+BEGIN
+    INSERT OR REPLACE INTO source_observations(source_id,replaced_at)
+    VALUES(NEW.id,strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END;
+CREATE TRIGGER IF NOT EXISTS catalog_source_recovered AFTER UPDATE OF is_online ON catalog_sources
+WHEN NEW.is_online=1 AND OLD.is_online=0
+BEGIN
+    UPDATE source_observations SET missing_at='' WHERE source_id=NEW.id AND missing_at!='';
+END;
+"""
+
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1288,6 +1330,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (7, "Apply saved release years to existing rule-based group members", ""),
     (8, "Retired catalog IDs and indexed metadata provenance", CATALOG_SCHEMA_V8),
     (9, "Recover missing LTX marks from registered source names", ""),
+    (10, "Per-file measurements and independent catalog activity dates", CATALOG_SCHEMA_V10),
 ]
 
 USER_SCHEMA_V7 = """
@@ -1951,6 +1994,26 @@ CREATE TABLE IF NOT EXISTS download_matches (
 """
 
 
+USER_SCHEMA_V29 = """
+-- Reading receipts only. There is no request, prompt, book text or replayable queue.
+CREATE TABLE IF NOT EXISTS reading_jobs (
+    ticket TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    style TEXT NOT NULL,
+    chapter INTEGER NOT NULL DEFAULT 0,
+    revision TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL CHECK(state IN ('writing','ready','failed','interrupted')),
+    written INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS reading_jobs_owner ON reading_jobs(user_id, updated_at DESC);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1980,4 +2043,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (26, "Personal list of hidden metadata without an owned source", USER_SCHEMA_V26),
     (27, "Separate per-task confirmations from automatic download grants", USER_SCHEMA_V27),
     (28, "Personal saved links, explicit destination rules and immutable transfer decisions", USER_SCHEMA_V28),
+    (29, "Personal writing progress and receipts, never replay paid requests", USER_SCHEMA_V29),
 ]

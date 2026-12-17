@@ -689,16 +689,20 @@ def build_compat_router() -> APIRouter:
                 ph = ",".join("?" for _ in bare)
                 with ctx.db.catalog_db() as conn:
                     for source in conn.execute(
-                        f"SELECT s.item_id, s.rel_path, s.file_size, s.duration_sec, l.name "
+                        f"SELECT s.id,s.item_id, s.rel_path, s.file_size, s.duration_sec, l.name "
                         "FROM catalog_sources s JOIN libraries l ON l.library_key=s.library_key "
                         f"WHERE s.item_id IN ({ph}) AND s.provider='local' AND s.is_online=1 "
                         "AND s.is_strm=0 AND s.rel_path!='' ORDER BY s.id", tuple(bare),
                     ):
+                        fact = bare[source["item_id"]].get("file_fact")
+                        if fact and fact["source_id"] != source["id"]:
+                            continue
                         parts = source["rel_path"].split("/")
                         bare[source["item_id"]].setdefault("local_hint", {
                             "filename": parts[-1],
                             "folder": parts[-2] if len(parts) > 1 else source["name"].replace(chr(92), "/").split("/")[-1],
-                            "size": source["file_size"], "seconds": source["duration_sec"],
+                            "size": (fact["bytes"] or 0) if fact else source["file_size"],
+                            "seconds": (fact["seconds"] or 0) if fact else source["duration_sec"],
                         })
                         card = bare[source["item_id"]]
                         hint = card.get("cover_hint")
@@ -745,12 +749,14 @@ def build_compat_router() -> APIRouter:
             srcs = [
                 s
                 for s in cconn.execute(
-                    "SELECT id, library_key, file_path, file_size, duration_sec, version_tags_json, has_external_sub, is_online, "
+                    "SELECT cs.*, "
                     f"{owned} AS owned FROM catalog_sources cs WHERE item_id = ? ORDER BY id ASC",
                     (row["id"],),
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
+            from server.domains.file_facts import details as file_details
+            facts = file_details(cconn, int(row["id"]), srcs, allowed_libs)
             paths = [s["file_path"] for s in srcs if s["file_path"]]
             triage_reason = ""
             if paths:
@@ -792,8 +798,9 @@ def build_compat_router() -> APIRouter:
                 "id": int(s["id"]),
                 **parts.get(s["id"], {}),
                 "path": s["file_path"] if principal.role == "admin" else source_filename(s["file_path"]),
-                "size": int(s["file_size"]),
-                "duration": int(s["duration_sec"]),
+                "file_fact": facts[s["id"]],
+                "size": facts[s["id"]]["bytes"] or 0,
+                "duration": facts[s["id"]]["seconds"] or 0,
                 "is_online": bool(s["is_online"]),
                 "has_external_subtitle": bool(s["has_external_sub"]),
             }

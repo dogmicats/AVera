@@ -99,7 +99,7 @@ def _viewer_source(source: dict[str, Any]) -> dict[str, Any]:
         "id", "item_id", "library_key", "library_name", "provider", "is_online", "is_strm",
         "is_cloud_mount", "file_size", "disc_part", "version_tags", "play_direct", "play_remux",
     )}
-    for field in ("part_group", "part_number", "part_count", "source_title"):
+    for field in ("part_group", "part_number", "part_count", "source_title", "file_fact"):
         if field in source:
             safe[field] = source[field]
     safe["filename"] = source_filename(source["file_path"])
@@ -1829,8 +1829,14 @@ def build_v1_router() -> APIRouter:
                 ).fetchall()
             ]
 
+            from server.domains.file_facts import details as file_details
+            facts = file_details(cconn, int(r["id"]), srcs, allowed_libs)
         parts = part_fields(srcs)
         for s in srcs:
+            s["file_fact"] = facts[s["id"]]
+            if s["is_strm"]:
+                s["file_size"] = s["file_fact"]["bytes"] or 0
+                s["duration_sec"] = s["file_fact"]["seconds"] or 0
             s.update(parts.get(s["id"], {}))
             lcfg = json.loads(s.pop("library_config_json", "{}") or "{}")
             s["is_cloud_mount"] = configured_cloud_mount(

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -104,6 +104,15 @@ function povBadge(pov?: string): { text: string; cls: string } | null {
 
 export const StoryModePage: React.FC = () => {
   const { id } = useParams();
+  const [params] = useSearchParams();
+  const ticket = params.has('writing') ? (params.get('writing') || 'invalid') : '';
+  const { authUser } = useApp();
+  return <StoryReader key={JSON.stringify([id, ticket, getArtworkAccountScope(authUser)])} ticket={ticket} />;
+};
+
+const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
+  const [resumeJob, setResumeJob] = useState(ticket);
+  const { id } = useParams();
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const { openLightbox, pushToast, authUser } = useApp();
@@ -161,7 +170,7 @@ export const StoryModePage: React.FC = () => {
     : rawCachedStyles.includes(style)
       ? style
       : (rawCachedStyles[0] || style);
-  const canFetchStory = metaId > 0 && capReady && (canGenerateStory || hasCachedForRead);
+  const canFetchStory = metaId > 0 && capReady && (Boolean(resumeJob) || canGenerateStory || hasCachedForRead);
 
   const scope = ['story', account, metaId] as const;
   const isFirstPerson = effectiveStyle === 'diary_female' || effectiveStyle === 'diary_male';
@@ -178,11 +187,11 @@ export const StoryModePage: React.FC = () => {
     }
   }, [canGenerateStory, capReady, rawCachedStyles, style]);
 
-  const storyKey = [...scope, effectiveStyle, autoPreferCached, previous];
+  const storyKey = resumeJob ? [...scope, 'receipt', resumeJob] : [...scope, effectiveStyle, autoPreferCached, previous];
   const { data: story, isLoading, isError, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
     queryFn: ({ signal }) => fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached, {
-      previous, readOnly: !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
+      resumeJob, previous: resumeJob ? false : previous, readOnly: Boolean(resumeJob) || !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
       signal, onProgress,
     }).finally(() => setProgress('')),
     enabled: canFetchStory,
@@ -190,6 +199,30 @@ export const StoryModePage: React.FC = () => {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  useEffect(() => {
+    if (progress) void queryClient.invalidateQueries({ queryKey: ['writing-recent'] });
+  }, [progress, queryClient]);
+
+  const acknowledged = useRef('');
+  useEffect(() => {
+    const job = story?.job_id;
+    if (!job || acknowledged.current === job) return;
+    if (resumeJob && story.style) {
+      setStyle(story.style);
+      setPrevious(Boolean(story.previous));
+      setAutoPreferCached(false);
+    }
+    const viewed = () => {
+      if (document.hidden || acknowledged.current === job) return;
+      acknowledged.current = job;
+      void transport.request(`/api/user/writing/${encodeURIComponent(job)}/seen`, {
+        method: 'POST', body: '{}', cache: 'no-store',
+      }).then(() => queryClient.invalidateQueries({queryKey:['writing-recent']})).catch(() => {});
+    };
+    viewed();
+    document.addEventListener('visibilitychange', viewed);
+    return () => document.removeEventListener('visibilitychange', viewed);
+  }, [story, resumeJob, queryClient]);
   const isBookMode = story?.reading === 'book' || effectiveStyle === 'ultimate';
   useEffect(() => {
     if (autoPreferCached && story?.style && STORY_STYLE_OPTIONS.some((o) => o.id === story.style) && story.style !== style) {
@@ -201,6 +234,7 @@ export const StoryModePage: React.FC = () => {
   const swap = useMutation({
     mutationFn: () => swapStoryDrafts(metaId, story!),
     onSuccess: () => {
+      setResumeJob('');
       setPrevious(false);
       setConfirmSwap(false);
       queryClient.removeQueries({ queryKey: scope, type: 'inactive' });
@@ -224,6 +258,7 @@ export const StoryModePage: React.FC = () => {
         return;
       }
       if (metaId !== args.id || effectiveStyle !== args.style) return;
+      setResumeJob('');
       setAutoPreferCached(false);
       queryClient.removeQueries({ queryKey: scope, type: 'inactive' });
       queryClient.setQueryData([...scope, args.style, false, false], data);
@@ -292,6 +327,18 @@ export const StoryModePage: React.FC = () => {
     const filtered = allPages.filter((p) => p.kind === 'plot');
     return filtered.length > 0 ? filtered : allPages;
   }, [allPages, plotOnly]);
+
+  const jumpedReceipt = useRef('');
+  useEffect(() => {
+    const position = story?.resume_chapter ?? 0;
+    if (!resumeJob || !position || position > pages.length || jumpedReceipt.current === resumeJob) return;
+    const frame = requestAnimationFrame(() => {
+      jumpedReceipt.current = resumeJob;
+      setCurIdx(position - 1);
+      document.getElementById(`story-ch-${position - 1}`)?.scrollIntoView({ block: 'start' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pages.length, story?.resume_chapter, resumeJob]);
 
   // 逐章连续阅读时，跟随当前可见正文。
   useEffect(() => {
@@ -380,6 +427,7 @@ export const StoryModePage: React.FC = () => {
     if (next !== effectiveStyle) {
       queryClient.removeQueries({ queryKey: [...scope, next], type: 'inactive' });
     }
+    setResumeJob('');
     setPrevious(false);
     setPlotOnly(false);
     setAutoPreferCached(false);
@@ -692,6 +740,7 @@ export const StoryModePage: React.FC = () => {
             {(story?.previous_revision || previous) && (
               <GlassCapsule size="sm" disabled={isFetching} active={previous} onClick={() => {
                 setAutoPreferCached(false);
+                setResumeJob('');
                 setPrevious((value) => !value);
                 setPlotOnly(false);
               }}>
@@ -753,7 +802,7 @@ export const StoryModePage: React.FC = () => {
 
       {regenerate.isPending && (
         <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5 text-sm text-[var(--text-dim)]">
-          {progress || '正在写新稿…'} 可以先读当前稿，也可以稍后回来。
+          {progress ? `${progress} 可离开，稍后从「写作记录」回来。` : '正在提交写作请求…'}
         </div>
       )}
 
@@ -842,7 +891,7 @@ export const StoryModePage: React.FC = () => {
           <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
             <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
             <span>
-              {progress ? `${progress} 可以稍后回来。` : !canGenerateStory
+              {progress ? `${progress} 可关闭页面，稍后从「写作记录」找回。` : !canGenerateStory
                 ? '正在加载已缓存的视觉小说…'
                 : cachedStyles.includes(effectiveStyle)
                   ? '正在打开已保存的小说…'

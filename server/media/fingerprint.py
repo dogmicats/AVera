@@ -97,7 +97,7 @@ def classify_orientation(width: int, height: int) -> str:
     return "square"
 
 
-def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | None = None) -> dict[str, Any]:
+def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | None = None, file_only: bool = False) -> dict[str, Any]:
     """Lightweight local `ffprobe` read of duration, resolution, fps, bitrate, codec, orientation, and embedded title.
 
     Gracefully returns `{}` when `ffprobe` is missing or the file is not a valid media container.
@@ -117,6 +117,7 @@ def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | N
                 "quiet",
                 "-print_format",
                 "json",
+                *(["-protocol_whitelist", "file", "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,flv,asf,rm"] if file_only else []),
                 "-show_format",
                 "-show_streams",
                 "-select_streams",

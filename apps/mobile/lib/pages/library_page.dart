@@ -11,6 +11,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/file_filter.dart';
 import '../widgets/list_sheets.dart';
 import '../widgets/hidden_metadata.dart';
 import '../widgets/poster_card.dart';
@@ -72,6 +73,7 @@ class _LibraryPageState extends State<LibraryPage> {
   String _fYear = '';
   String _fMood = '';
   String _fAge = '';
+  FileFilterState _fileFilter = const FileFilterState();
 
   List<MediaItem> _items = const [];
   List<Map<String, dynamic>> _gachaStills = const [];
@@ -111,6 +113,7 @@ class _LibraryPageState extends State<LibraryPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _stock = '';
+      _fileFilter = const FileFilterState();
       _loadSeq++;
       _gachaStills = const [];
       _items = const [];
@@ -195,13 +198,14 @@ class _LibraryPageState extends State<LibraryPage> {
     ]) {
       if (v.isNotEmpty) n++;
     }
+    if (_stock != 'missing') n += _fileFilter.activeCount;
     return n;
   }
 
   bool get _sortCustom => _sort != 'recent' || _order != 'desc';
 
   String _sortLabel() {
-    for (final o in kSortOptions) {
+    for (final o in kLibrarySortOptions) {
       if (o.key == _sort) return o.label;
     }
     return '排序';
@@ -293,6 +297,7 @@ class _LibraryPageState extends State<LibraryPage> {
         if (_fYear.isNotEmpty) 'year': _fYear,
         if (_fMood.isNotEmpty) 'mood': _fMood,
         if (_fAge.isNotEmpty) 'age': _fAge,
+        if (_stock != 'missing') ..._fileFilter.toQueryParams(),
       };
       final page = await app.api.listCatalogItems(params);
       if (!mounted) return;
@@ -471,7 +476,7 @@ class _LibraryPageState extends State<LibraryPage> {
   void _openSortSheet() {
     showAveraSortSheet(
       context,
-      options: kSortOptions,
+      options: kLibrarySortOptions,
       current: _sort,
       order: _order,
       onChanged: (k, o) {
@@ -487,6 +492,7 @@ class _LibraryPageState extends State<LibraryPage> {
   void _openFilterSheet() {
     final app = AveraAppScope.of(context);
     final scope = _scopeKey(app);
+    final fileFilterKey = GlobalKey<FileFilterSectionState>();
     Future<int>? hiddenCount;
     Future<int> countHidden() async {
       try {
@@ -504,10 +510,14 @@ class _LibraryPageState extends State<LibraryPage> {
       onReset: () {
         setState(() {
           _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+          _fileFilter = const FileFilterState();
         });
         Navigator.of(context).pop();
         _load(reset: true);
       },
+      onConfirm: () => _stock == 'missing'
+          ? true
+          : (fileFilterKey.currentState?.applyIfPending() ?? true),
       contentBuilder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -526,6 +536,7 @@ class _LibraryPageState extends State<LibraryPage> {
                     _stock = value;
                     if (value == 'missing') {
                       _libraryKey = _fSub = _fMosaic = _fMulti = '';
+                      _fileFilter = const FileFilterState();
                       if (_fState == 'online' || _fState == 'offline') _fState = '';
                     }
                   });
@@ -596,6 +607,15 @@ class _LibraryPageState extends State<LibraryPage> {
                 onPick: (k) {
                   setModal(() => _fMulti = k);
                   setState(() {});
+                  _load(reset: true);
+                },
+              ),
+              const SizedBox(height: 14),
+              FileFilterSection(
+                key: fileFilterKey,
+                initial: _fileFilter,
+                onApply: (next) {
+                  setState(() => _fileFilter = next);
                   _load(reset: true);
                 },
               ),
@@ -1143,6 +1163,7 @@ class _LibraryPageState extends State<LibraryPage> {
           if (_filterCount > 0) {
             setState(() {
               _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+              _fileFilter = const FileFilterState();
             });
           }
           _load(reset: true);
@@ -1168,7 +1189,9 @@ class _LibraryPageState extends State<LibraryPage> {
           crossAxisCount: cols,
           mainAxisSpacing: 14,
           crossAxisSpacing: 10,
-          childAspectRatio: cols == 2 ? 0.55 : (cols == 3 ? 0.50 : 0.46),
+          childAspectRatio: _items.any((e) => e.fileFact != null && !e.fileFact!.missing)
+              ? (cols == 2 ? 0.52 : (cols == 3 ? 0.46 : 0.42))
+              : (cols == 2 ? 0.55 : (cols == 3 ? 0.50 : 0.46)),
         ),
         itemCount: _items.length + (_loadingMore ? 1 : 0),
         itemBuilder: (_, idx) {
@@ -1179,6 +1202,8 @@ class _LibraryPageState extends State<LibraryPage> {
           return PosterCard(
             item: item,
             showDate: true,
+            showFileFact: true,
+            sortKey: _sort,
             onTap: () => Navigator.of(context)
                 .push(
                   MaterialPageRoute(

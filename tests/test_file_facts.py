@@ -1,0 +1,155 @@
+"""Synthetic inventory only. Browsing must not touch mounted videos or stream URLs."""
+import json
+from pathlib import Path
+
+import pytest
+
+from server.db.connection import utc_now_iso
+from server.ingest.local_copies import _revision
+from server.ingest import file_measurements
+from server.providers.base import upsert_catalog_item, upsert_catalog_source
+from test_subscription_inventory import api
+
+
+def library(c, key, root="/fixtures", cloud=False):
+    now = utc_now_iso()
+    c.execute("INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at) "
+              "VALUES(?,?,'local',?,?,?,?)",
+              (key, key, str(root), json.dumps(dict(is_cloud_mount=cloud)), now, now))
+
+
+def media(c, mid, name, size, seconds, *, lib="home", **kwargs):
+    return upsert_catalog_source(c, item_id=mid, provider="local", library_key=lib,
+                                 file_path=name, file_size=size, duration_sec=seconds, **kwargs)
+
+
+def browse(client, **opts):
+    res = client.get("/api/user/browse", params=opts)
+    assert res.status_code == 200, res.text[:150]
+    return res.json()["items"]
+
+
+def test_query_measures_same_visible_file_no_mixed_editions_stable_pages(api):
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home")
+        library(c, "external", "/cloud", True)
+        ids = [upsert_catalog_item(c, canonical_key=f"QX-{i}", title=str(i), runtime_sec=999,
+                                   content_type="cn_selfie") for i in range(101, 108)]
+        one = media(c, ids[0], "/fixtures/QX-101.mp4", 1000, 10)
+        alt = media(c, ids[0], "/cloud/QX-101-C.mp4", 40, 300, lib="external", version_tags=["中字"])
+        b = media(c, ids[1], "/fixtures/QX-102-CD2.mp4", 60, 21)
+        a = media(c, ids[1], "/fixtures/QX-102-CD1.mp4", 80, 30)
+        media(c, ids[2], "/fixtures/QX-103.mp4", 140, 40, is_online=False)
+        media(c, ids[3], "/fixtures/QX-104.strm", 333, 777, is_strm=True, stream_ref="https://example.invalid/v")
+        media(c, ids[4], "/fixtures/QX-105.mp4", 3000, 999, media_info={"metadata_source":"nfo"})
+        media(c, ids[5], "/fixtures/QX-106-CD2.mp4", 123, 31)
+        media(c, ids[5], "/fixtures/QX-106-CD4.mp4", 800, 34)
+    assert browse(client, file_min_bytes="500", file_min_seconds="250") == []
+    assert browse(client, file_min_bytes="500", sub="yes") == []
+    assert browse(client, file_max_bytes=50, stock="local") == []
+    assert browse(client, file_min_seconds=400) == []
+    assert [o["id"] for o in browse(client, file_size_known="no")] == [ids[3]]
+    assert {o["id"] for o in browse(client, file_duration_known="no")} == {ids[3], ids[4]}
+    assert browse(client, file_min_bytes=140, file_max_bytes=140, file_min_seconds=50)[0]["id"] == ids[1]
+    assert not browse(client, file_max_bytes=39)
+    assert client.get("/api/user/browse?file_max_bytes=-1").status_code == 400
+    assert client.get("/api/user/browse?file_min_seconds=50&file_max_seconds=10").status_code == 400
+    assert client.get("/api/user/browse?file_min_seconds=50&file_duration_known=no").status_code == 400
+    for col in ["file_duration","file_size"]:
+        for order in ("asc","desc"):
+            params = dict(sort=col, order=order)
+            listed = browse(client, **params)
+            paged = sum((browse(client, **params, offset=i, limit=2) for i in range(0,len(ids),2)), [])
+            assert [i["id"] for i in paged] == [i["id"] for i in listed]
+            assert len(set(i["id"] for i in listed)) == len(ids)
+            assert {i["id"] for i in listed[-2:]} <= {ids[3],ids[4],ids[6]}
+            facts = {o["id"]: o["file_fact"] for o in listed}
+            assert facts[ids[0]]["source_id"] == (alt if col=="file_duration" else one)
+            assert facts[ids[1]]["source_id"] == a and facts[ids[1]]["seconds"] == 51
+            assert facts[ids[1]]["bytes"] == 140 and facts[ids[1]]["parts"] == 2
+            assert facts[ids[2]]["online"] is False
+            assert facts[ids[3]]["seconds"] is None and facts[ids[3]]["bytes"] is None
+            assert facts[ids[5]]["parts"] == 1
+            assert facts[ids[6]] is None
+    details = client.get(f"/api/user/item/{ids[1]}").json()
+    assert [(f["id"], f["file_fact"]["bytes"], f["file_fact"]["group_seconds"]) for f in details["files"]] == [
+        (a,80,51),(b,60,51)]
+    private = ctx.query_builder.query_items(dict(file_min_seconds=250), user_id=1, allowed_library_keys={"home"})
+    assert not private["total"]
+
+
+def test_dates_dont_promote_rescan_reconnect_rename_or_metadata_to_new_source(api):
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c,"home")
+        mid = upsert_catalog_item(c,canonical_key="QX-201",title="Demo",release_date="1993-01-01")
+        c.execute("UPDATE catalog_items SET created_at='2020-02-01' WHERE id=?", (mid,))
+        sid = media(c,mid,"/fixtures/QX-201.mp4",1000,10)
+        c.execute("UPDATE catalog_sources SET created_at='2024-02-01' WHERE id=?", (sid,))
+        c.execute("UPDATE catalog_sources SET is_online=0 WHERE id=?", (sid,))
+        c.execute("UPDATE catalog_sources SET file_path='renamed.mp4',is_online=1,updated_at=? WHERE id=?", (utc_now_iso(),sid))
+        c.execute("UPDATE catalog_items SET title=title,updated_at=? WHERE id=?", (utc_now_iso(),mid))
+        upsert_catalog_item(c,canonical_key="QX-202",title="New")
+    assert browse(client, sort="recent")[0]["id"] != mid
+    old = browse(client, sort="first_source")[0]
+    assert old["id"] == mid and old["first_source_at"] == old["latest_source_at"] == "2024-02-01"
+    assert not old["metadata_updated_at"]
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_items SET poster_path='poster.jpg',title='Updated' WHERE id=?", (mid,))
+    changed = browse(client, sort="metadata_updated")[0]
+    assert changed["id"]==mid and changed["metadata_updated_at"] and changed["latest_source_at"]=="2024-02-01"
+    with ctx.db.catalog_db() as c:
+        new = media(c,mid,"QX-201-C.mp4",740,10,version_tags=["中字"])
+        c.execute("UPDATE catalog_sources SET created_at='2025-01-01' WHERE id=?", (new,))
+    result = browse(client,sort="latest_source")[0]
+    assert result["first_source_at"] == "2024-02-01"
+    assert result["latest_source_at"] == "2025-01-01" and result["file_fact"]["source_id"]==new
+    assert result["release"]=="1993-01-01"
+
+
+def test_reference_only_accepts_bound_proof_never_placeholder_bytes(api):
+    client,ctx=api
+    with ctx.db.catalog_db() as c:
+        library(c,"home")
+        library(c,"cloud", "/cloud",True)
+        mid=upsert_catalog_item(c,canonical_key="QX-301",title="Synthetic")
+        link=media(c,mid,"/cloud/t.strm",403,666,lib="cloud",is_strm=True,stream_ref="https://media.invalid/first")
+        sid=media(c,mid,"/fixtures/t.mp4",40002,61,video_width=1280,video_height=720)
+        rev=_revision(dict(c.execute("SELECT * FROM catalog_sources WHERE id=?",(link,)).fetchone()))
+        c.execute("INSERT INTO local_copy_proofs(local_source_id,origin_source_id,origin_revision,same_cut,bytes,"
+                  "mtime_ns,sha256) VALUES(?,?,?,1,40002,1,?)",(sid,link,rev,"a"*64))
+    known=browse(client,stock="strm",file_min_seconds=10)[0]["file_fact"]
+    assert (known["source_id"],known["bytes"],known["seconds"])==(link,40002,61)
+    assert not ctx.query_builder.query_items(dict(stock="strm",file_min_bytes="200"),user_id=1,
+                                            allowed_library_keys={"cloud"})["items"]
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_sources SET stream_ref='https://media.invalid/second' WHERE id=?", (link,))
+    assert not browse(client,stock="strm",file_max_bytes="100000")
+    source=next(s for s in client.get(f"/api/user/item/{mid}").json()["files"] if s["id"]==link)
+    assert source["size"] == 0 and source["file_fact"]["evidence"]=="reference"
+
+
+def test_idle_measurements_prefer_visible_and_exclude_remote(api,tmp_path,monkeypatch):
+    client,ctx=api
+    local=tmp_path/"reels"
+    local.mkdir()
+    with ctx.db.catalog_db() as c:
+        library(c,"local",local)
+        library(c,"cloud",tmp_path/"cloud",True)
+        for name in ("first","visible","last","cloud"):
+            mid=upsert_catalog_item(c,canonical_key=name,title=name)
+            dest=local/(name+".mp4")
+            dest.write_bytes(b"x"*120)
+            media(c,mid,str(dest),120,699,lib="cloud" if name=="cloud" else "local",media_info={"metadata_source":"nfo"})
+    probes=[]
+    def measured(path,**kw):
+        probes.append(path.name)
+        return dict(duration_sec=4,width=320,height=200,codec="h264")
+    monkeypatch.setattr(file_measurements,"probe_video_meta",measured)
+    assert not browse(client,file_duration_known="yes") and probes==[]
+    meter=file_measurements.Measurements(ctx.db)
+    assert meter.tick(["cloud","visible"])
+    assert probes==["visible.mp4"]
+    found=browse(client,file_duration_known="yes")
+    assert len(found)==1 and found[0]["file_fact"]["seconds"]==4 and found[0]["file_fact"]["codec"]=="h264"

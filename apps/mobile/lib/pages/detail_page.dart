@@ -875,15 +875,20 @@ class _DetailPageState extends State<DetailPage> {
     final statusLabel = src.isOnline
         ? '在线'
         : (hasOffline ? '已缓存' : '离线');
-    final showUnknownDur = src.isPart || st.isNotEmpty || d.hasPartSources;
+    final fact = src.fileFact;
+    final seconds = fact == null ? src.durationSec : fact.seconds ?? 0;
+    final size = fact == null ? src.fileSize : fact.bytes ?? 0;
+    final showUnknownDur = fact != null || src.isPart || st.isNotEmpty || d.hasPartSources;
     final edition = <String>[
       if (src.libraryName.isNotEmpty &&
           !RegExp(r'[\\/\r\n]').hasMatch(src.libraryName))
         src.libraryName,
-      if (src.durationSec > 0)
-        clock(src.durationSec.toDouble())
+      if (fact != null && fact.format.isNotEmpty) fact.format,
+      if (fact != null && fact.resolution.isNotEmpty) fact.resolution,
+      if (seconds > 0)
+        '文件 ${clock(seconds.toDouble())}'
       else if (showUnknownDur)
-        '时长未知',
+        fact?.evidence == 'reference' ? '原片时长未知' : '时长未读取',
     ].join(' · ');
     final progressLabel = verPos > 5
         ? (playable
@@ -894,7 +899,11 @@ class _DetailPageState extends State<DetailPage> {
     return [
       if (st.isNotEmpty && shortName.isNotEmpty && shortName != st) shortName,
       if (edition.isNotEmpty) edition,
-      '$statusLabel · ${sizeText(src.fileSize)}${tags.isNotEmpty ? ' $tags' : ''}$progressLabel',
+      if (fact != null && !fact.online)
+        fact.missing ? '原位置找不到，显示上次记录' : '离线，显示上次记录',
+      if (fact?.groupParts != null)
+        '同版 ${fact!.groupParts} 段合计 · ${fact.groupBytes == null ? "大小未知" : sizeText(fact.groupBytes!)} · ${fact.groupSeconds == null ? "时长未知" : clock(fact.groupSeconds!.toDouble())}',
+      '$statusLabel · ${size > 0 ? sizeText(size) : "大小未知"}${tags.isNotEmpty ? ' $tags' : ''}$progressLabel',
     ].join('\n');
   }
 
@@ -3326,19 +3335,51 @@ class _DetailPageState extends State<DetailPage> {
   }
 }
 
+/// Opens the existing story reader for a tracked writing job from Profile -> Writing Activity.
+Future<void> openWritingStoryReader(
+  BuildContext context, {
+  required int itemId,
+  required String resumeTicket,
+  String fallbackTitle = '',
+  String fallbackCanonicalKey = '',
+  String style = '',
+  int initialChapter = 0,
+}) async {
+  final ticket = resumeTicket.trim();
+  if (itemId <= 0 || ticket.isEmpty) return;
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (_) => _StoryModeReaderPage(
+        itemId: itemId,
+        fallbackTitle: fallbackTitle,
+        fallbackCanonicalKey: fallbackCanonicalKey,
+        style: style.trim().isNotEmpty ? style.trim() : 'ultimate',
+        resumeTicket: ticket,
+        initialChapter: initialChapter,
+      ),
+    ),
+  );
+}
+
 /// Visual Light-Novel Story Mode Reader (DESIGN_AI_EXPERIENCE.md §2).
 class _StoryModeReaderPage extends StatefulWidget {
   const _StoryModeReaderPage({
     required this.itemId,
     required this.fallbackTitle,
     required this.style,
-    required this.onJumpMs,
+    this.onJumpMs,
+    this.fallbackCanonicalKey = '',
+    this.resumeTicket = '',
+    this.initialChapter = 0,
   });
 
   final int itemId;
   final String fallbackTitle;
   final String style;
-  final ValueChanged<int> onJumpMs;
+  final ValueChanged<int>? onJumpMs;
+  final String fallbackCanonicalKey;
+  final String resumeTicket;
+  final int initialChapter;
 
   @override
   State<_StoryModeReaderPage> createState() => _StoryModeReaderPageState();
@@ -3346,8 +3387,13 @@ class _StoryModeReaderPage extends StatefulWidget {
 
 class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   bool _loading = true;
+  bool _isPendingWriting = false;
+  bool _resumeFailed = false;
+  bool _resumeAccountSwitched = false;
   String _errorTitle = '';
   String _errorSubtitle = '';
+  String _resumeStyle = '';
+  String _resolvedCanonicalKey = '';
   _StoryDocument? _doc;
   bool _canWrite = false;
   bool _canSwap = false;
@@ -3356,6 +3402,10 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   String _currentId = '';
   String _priorId = '';
   List<String> _available = const [];
+  final ScrollController _scrollCtrl = ScrollController();
+  final Set<String> _markedSeenTickets = <String>{};
+  List<GlobalKey> _pageKeys = const [];
+  int? _highlightedPageIdx;
   static const _styleLabels = {
     'ultimate': '交织叙事',
     'light_novel': '轻小说',
@@ -3439,7 +3489,8 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     try {
       final response = await app.api.selectChapterVoice(widget.itemId,
         style: _style, revision: _currentId, voiceRevision: _voiceRevision,
-        position: position, pov: pick, write: needsWriting(pick), stillReading: reading);
+        position: position, pov: pick, write: needsWriting(pick), stillReading: reading,
+        onPending: () => explain('正在写作这一章，可离开，从我的 → 写作记录找回'));
       if (!reading()) return;
       if (response['ok'] != true) {
         final detail = _cleanText(response['detail'] ?? response['error']);
@@ -3642,7 +3693,11 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    _resolvedCanonicalKey = widget.fallbackCanonicalKey.trim();
+    _resumeStyle = widget.style.trim();
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _load(resumeTicket: widget.resumeTicket),
+    );
   }
 
   @override
@@ -3668,9 +3723,20 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       _explicitRevision = '';
       _changingChapter = null;
       _exporting = false;
+      _isPendingWriting = false;
+      _resumeFailed = false;
+      _highlightedPageIdx = null;
+      _pageKeys = const [];
       _doc = null;
       _errorTitle = '';
       _errorSubtitle = '';
+      if (widget.resumeTicket.isNotEmpty) {
+        _resumeAccountSwitched = true;
+        _loading = false;
+        _errorTitle = '账号或会话已切换';
+        _errorSubtitle = '请返回写作记录重新查看当前账号的稿件';
+        return;
+      }
       _loading = app.isLoggedIn;
       if (app.isLoggedIn) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3684,7 +3750,71 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
   void dispose() {
     _loadSeq++;
     _exportSeq++;
+    _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _markTicketSeen(AveraAppState app, String ticket, String expectedScope) {
+    final clean = ticket.trim();
+    if (clean.isEmpty || !_markedSeenTickets.add(clean)) return;
+    if (!app.isLoggedIn || _scopeKey(app) != expectedScope) return;
+    unawaited(app.api.markWritingSeen(clean).catchError((_) {}));
+  }
+
+  int? _resolveResumePageIndex(_StoryDocument doc, int chapter1Based) {
+    if (chapter1Based < 1 || doc.pages.isEmpty) return null;
+    for (int i = 0; i < doc.pages.length; i++) {
+      final p = doc.pages[i];
+      if (p.voice['position'] == chapter1Based || p.idx == chapter1Based) {
+        return i;
+      }
+    }
+    return (chapter1Based - 1).clamp(0, doc.pages.length - 1);
+  }
+
+  void _scrollToChapterIndex(int? idx, int seq) {
+    if (idx == null || idx < 0 || idx >= _pageKeys.length) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || seq != _loadSeq) return;
+      final ctx = _pageKeys[idx].currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 280),
+          alignment: 0.06,
+        );
+      }
+    });
+  }
+
+  void _handleJumpMs(int ms) {
+    final cb = widget.onJumpMs;
+    if (cb != null) {
+      cb(ms);
+      return;
+    }
+    final key = _resolvedCanonicalKey.trim();
+    if (key.isEmpty) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DetailPage(
+          canonicalKey: key,
+          initialStartSec: ms / 1000.0,
+          autoPlayOnEnter: true,
+        ),
+      ),
+    );
+  }
+
+  static String _friendlyFailureText(dynamic raw) {
+    final s = _cleanText(raw);
+    if (s.isEmpty || s.length > 120) return '';
+    if (RegExp(r'(https?://|[\\/]|traceback|exception|stack\s*trace)', caseSensitive: false)
+        .hasMatch(s)) {
+      return '';
+    }
+    if (!RegExp(r'[\u4e00-\u9fff]').hasMatch(s)) return '';
+    return s;
   }
 
   static String _cleanText(dynamic raw) {
@@ -3757,7 +3887,13 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     );
   }
 
-  Future<void> _load({String? style, bool previous = false, bool rewrite = false}) async {
+  Future<void> _load({
+    String? style,
+    bool previous = false,
+    bool rewrite = false,
+    String resumeTicket = '',
+    bool forceReadOnly = false,
+  }) async {
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKey(app);
     _loadedScopeKey = reqScope;
@@ -3765,6 +3901,8 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       _loadSeq++;
       setState(() {
         _loading = false;
+        _isPendingWriting = false;
+        _resumeFailed = false;
         _doc = null;
         _errorTitle = '请先登录后再查看';
         _errorSubtitle = '登录账号后可重新尝试打开故事模式';
@@ -3772,38 +3910,83 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       return;
     }
 
+    final ticket = resumeTicket.trim();
+    final isResume = ticket.isNotEmpty;
     final seq = ++_loadSeq;
     _exportSeq++;
     setState(() {
       _changingChapter = null;
       _exporting = false;
       _loading = true;
+      _isPendingWriting = false;
+      _resumeFailed = false;
+      _highlightedPageIdx = null;
       _progress = '';
       _errorTitle = '';
       _errorSubtitle = '';
     });
 
+    bool stillHere() => mounted && seq == _loadSeq && _loadedScopeKey == reqScope;
+
     try {
-      final caps = await app.api.getExperienceCapabilities(widget.itemId);
-      if (!mounted || _loadedScopeKey != reqScope || seq != _loadSeq) return;
-      final saved = caps['cached_story_styles'];
-      final hasSaved = saved is List && saved.isNotEmpty;
-      final cached = saved is List && saved.contains(style);
-      final res = await app.api.getUserStory(
-        widget.itemId,
-        style: style ?? widget.style,
-        auto: style == null,
-        readOnly: previous || (!rewrite && (caps['story'] != true || cached || (style == null && hasSaved))),
-        previous: previous,
-        regenerate: rewrite,
-        revision: rewrite ? _currentId : '',
-        stillReading: () => mounted && seq == _loadSeq && _loadedScopeKey == reqScope,
-        onProgress: (done, total) {
-          if (!mounted || seq != _loadSeq || _loadedScopeKey != reqScope) return;
-          setState(() => _progress = total == 0 ? '正在准备素材…' :
-            done == 0 ? '正在安排 $total 章的讲述者和情节…' : '已写 $done / $total 章，可以稍后回来');
-        },
-      );
+      Map<String, dynamic> caps = const {};
+      if (isResume) {
+        try {
+          caps = await app.api.getExperienceCapabilities(widget.itemId);
+        } catch (_) {
+          caps = const {};
+        }
+      } else {
+        caps = await app.api.getExperienceCapabilities(widget.itemId);
+      }
+      if (!stillHere()) return;
+
+      final Map<String, dynamic> res;
+      if (isResume) {
+        res = await app.api.resumeUserStory(
+          widget.itemId,
+          ticket: ticket,
+          stillReading: stillHere,
+          onProgress: (done, total) {
+            if (!stillHere()) return;
+            setState(() {
+              _isPendingWriting = true;
+              _progress = total <= 0
+                  ? '正在准备中…'
+                  : (done <= 0
+                      ? '正在安排 $total 章的讲述者和情节…'
+                      : '已写 $done / $total 章');
+            });
+          },
+        );
+      } else {
+        final saved = caps['cached_story_styles'];
+        final hasSaved = saved is List && saved.isNotEmpty;
+        final cached = saved is List && saved.contains(style);
+        res = await app.api.getUserStory(
+          widget.itemId,
+          style: style ?? widget.style,
+          auto: style == null,
+          readOnly: forceReadOnly ||
+              previous ||
+              (!rewrite && (caps['story'] != true || cached || (style == null && hasSaved))),
+          previous: previous,
+          regenerate: rewrite,
+          revision: rewrite ? _currentId : '',
+          stillReading: stillHere,
+          onProgress: (done, total) {
+            if (!stillHere()) return;
+            setState(() {
+              _isPendingWriting = true;
+              _progress = total <= 0
+                  ? '正在准备中…'
+                  : (done <= 0
+                      ? '正在安排 $total 章的讲述者和情节…'
+                      : '已写 $done / $total 章');
+            });
+          },
+        );
+      }
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq ||
@@ -3811,27 +3994,80 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
           !currentApp.isLoggedIn) {
         return;
       }
+      if (res.isEmpty) return;
+
       final doc = _parseStoryResponse(res, widget.fallbackTitle);
-      final message = _cleanText(res['warning'] ?? res['error']);
-      if (message.isNotEmpty) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
-      if (doc == null && _doc != null) {
-        setState(() => _loading = false);
-        return;
+      final warning = _cleanText(res['warning']);
+      final errorMsg = _friendlyFailureText(res['error'] ?? res['detail']);
+      if (doc != null && warning.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(warning)));
+      } else if (!isResume && doc == null) {
+        final message = _cleanText(res['warning'] ?? res['error']);
+        if (message.isNotEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+        }
       }
-      if (doc == null) {
+      if (doc == null && _doc != null && !isResume) {
         setState(() {
-          _doc = null;
           _loading = false;
-          _errorTitle = '暂无可阅读的故事内容';
-          _errorSubtitle = '本片故事尚未准备好，请稍后重试';
+          _isPendingWriting = false;
         });
         return;
       }
+      if (doc == null) {
+        if (isResume) {
+          _markTicketSeen(currentApp, ticket, reqScope);
+          final resStyle = _cleanText(res['style']);
+          final stateStr = _cleanText(res['state']).toLowerCase();
+          final interrupted = stateStr == 'interrupted';
+          setState(() {
+            _doc = null;
+            _canWrite = caps['story'] == true;
+            _resumeFailed = true;
+            if (resStyle.isNotEmpty) _resumeStyle = resStyle;
+            _loading = false;
+            _isPendingWriting = false;
+            _errorTitle = interrupted ? '本次写作已中断' : '本次写作未能完成';
+            _errorSubtitle = errorMsg.isNotEmpty
+                ? errorMsg
+                : (warning.isNotEmpty
+                    ? warning
+                    : '原有已存旧稿不受影响，可直接查看旧稿，不会自动重新写作。');
+          });
+          return;
+        }
+        setState(() {
+          _doc = null;
+          _loading = false;
+          _isPendingWriting = false;
+          _errorTitle = '暂无可阅读的故事内容';
+          _errorSubtitle = forceReadOnly
+              ? '当前风格尚未保存旧稿，如需写作可返回或手动触发'
+              : '本片故事尚未准备好，请稍后重试';
+        });
+        return;
+      }
+
+      final resumeChapterRaw = (res['resume_chapter'] as num?)?.toInt() ?? 0;
+      final targetChapter = isResume
+          ? (resumeChapterRaw > 0 ? resumeChapterRaw : widget.initialChapter)
+          : 0;
+      final targetIdx = targetChapter > 0
+          ? _resolveResumePageIndex(doc, targetChapter)
+          : null;
+      final nextKeys = List<GlobalKey>.generate(doc.pages.length, (_) => GlobalKey());
+      final ck = _cleanText(res['canonical_key']);
+      final nextStyle = _cleanText(res['style']);
+
       setState(() {
         _doc = doc;
+        _pageKeys = nextKeys;
+        _highlightedPageIdx = targetIdx;
+        if (ck.isNotEmpty) _resolvedCanonicalKey = ck;
         _canWrite = caps['story'] == true;
         _previous = res['previous'] == true;
-        _style = _cleanText(res['style']);
+        _style = nextStyle.isNotEmpty ? nextStyle : (style ?? widget.style);
+        if (_style.isNotEmpty) _resumeStyle = _style;
         _currentId = _cleanText(res['active_revision']);
         _voiceRevision = _cleanText(res['voice_revision']);
         _priorId = _cleanText(res['previous_revision']);
@@ -3840,25 +4076,37 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
         final ids = res['available_styles'];
         _available = ids is List ? ids.whereType<String>().toList() : [_style];
         _loading = false;
+        _isPendingWriting = false;
+        _resumeFailed = false;
       });
+      if (isResume) {
+        _markTicketSeen(currentApp, ticket, reqScope);
+        _scrollToChapterIndex(targetIdx, seq);
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
       final isDenied = e.statusCode == 401 || e.statusCode == 403;
       final isUnavailable =
-          e.statusCode == 400 || e.statusCode == 404 || e.statusCode == 503;
+          e.statusCode == 400 || e.statusCode == 404 || e.statusCode == 410 || e.statusCode == 503;
       setState(() {
         _doc = null;
         _loading = false;
+        _isPendingWriting = false;
+        _resumeFailed = isResume && (e.statusCode == 404 || e.statusCode == 410);
         _errorTitle = isDenied
             ? '暂未开放故事阅读'
-            : (isUnavailable ? '故事暂不可用' : '故事加载失败');
+            : (isResume && (e.statusCode == 404 || e.statusCode == 410)
+                ? '这次写作记录已失效或未完成'
+                : (isUnavailable ? '故事暂不可用' : '故事加载失败'));
         _errorSubtitle = isDenied
             ? '当前账号暂无法查看该故事内容'
-            : (isUnavailable
-                ? '本片暂未生成可阅读的故事内容，请稍后重试'
-                : '暂时无法获取故事内容，请稍后重试');
+            : (isResume && (e.statusCode == 404 || e.statusCode == 410)
+                ? '可直接查看已存旧稿，系统不会自动重新写作'
+                : (isUnavailable
+                    ? '本片暂未生成可阅读的故事内容，请稍后重试'
+                    : '暂时无法获取故事内容，请稍后重试'));
       });
     } catch (_) {
       if (!mounted) return;
@@ -3867,6 +4115,7 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
       setState(() {
         _doc = null;
         _loading = false;
+        _isPendingWriting = false;
         _errorTitle = '故事加载失败';
         _errorSubtitle = '网络连接不太稳定，请稍后重试';
       });
@@ -3889,67 +4138,169 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
             Expanded(
               child: _loading
                   ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(color: pal.accent),
-                          const SizedBox(height: 12),
-                          Text(
-                            _progress.isEmpty ? '正在准备故事章节…' : _progress,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              color: AveraTokens.textDim,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(color: pal.accent),
+                            const SizedBox(height: 12),
+                            Text(
+                              _progress.isEmpty ? '正在准备故事章节…' : _progress,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                color: AveraTokens.textPrimary,
+                              ),
                             ),
-                          ),
-                        ],
+                            if (_isPendingWriting) ...[
+                              const SizedBox(height: 8),
+                              const Text(
+                                '可离开，从我的 → 写作记录找回',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: AveraTokens.textDim,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              const Text(
+                                '离开此页仅停止查询，不会中断写作',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: AveraTokens.textFaint,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
                     )
                   : doc == null
-                      ? AveraEmptyState(
-                          icon: Icons.menu_book_outlined,
-                          title: _errorTitle.isNotEmpty
-                              ? _errorTitle
-                              : '暂无可阅读的故事内容',
-                          subtitle: _errorSubtitle.isNotEmpty
-                              ? _errorSubtitle
-                              : '请稍后重试',
-                          actionLabel: '重试',
-                          onAction: _load,
-                        )
-                      : ListView(
+                      ? _buildEmptyOrFailure(pal)
+                      : SingleChildScrollView(
+                          controller: _scrollCtrl,
                           padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
-                          children: [
-                            _storyTools(),
-                      if (_style == 'ultimate')
-                        const Text('每章一个视角，文风随情绪变化', style: TextStyle(color: AveraTokens.textDim)),
-                      const SizedBox(height: 12),
-                      if (doc.epigraph.isNotEmpty) ...[
-                              Container(
-                                padding: const EdgeInsets.all(14),
-                                decoration: BoxDecoration(
-                                  color: pal.card,
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(color: AveraTokens.stroke),
-                                ),
-                                child: Text(
-                                  doc.epigraph,
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    height: 1.6,
-                                    color: AveraTokens.textPrimary,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _storyTools(),
+                              if (_style == 'ultimate')
+                                const Text('每章一个视角，文风随情绪变化', style: TextStyle(color: AveraTokens.textDim)),
+                              const SizedBox(height: 12),
+                              if (doc.epigraph.isNotEmpty) ...[
+                                Container(
+                                  padding: const EdgeInsets.all(14),
+                                  decoration: BoxDecoration(
+                                    color: pal.card,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(color: AveraTokens.stroke),
+                                  ),
+                                  child: Text(
+                                    doc.epigraph,
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      height: 1.6,
+                                      color: AveraTokens.textPrimary,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              const SizedBox(height: 14),
+                                const SizedBox(height: 14),
+                              ],
+                              for (int i = 0; i < doc.pages.length; i++)
+                                _buildPageCard(app, pal, doc.pages[i], i),
                             ],
-                            for (int i = 0; i < doc.pages.length; i++)
-                              _buildPageCard(app, pal, doc.pages[i], i),
-                          ],
+                          ),
                         ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildEmptyOrFailure(AveraPalette pal) {
+    if (_resumeAccountSwitched) {
+      return AveraEmptyState(
+        icon: Icons.switch_account_rounded,
+        title: _errorTitle.isNotEmpty ? _errorTitle : '账号或会话已切换',
+        subtitle: _errorSubtitle.isNotEmpty ? _errorSubtitle : '请返回重新打开写作记录',
+        actionLabel: '返回',
+        onAction: () => Navigator.of(context).maybePop(),
+      );
+    }
+    if (_resumeFailed) {
+      final targetStyle =
+          _resumeStyle.isNotEmpty ? _resumeStyle : widget.style;
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.menu_book_outlined, size: 40, color: AveraTokens.textFaint),
+              const SizedBox(height: 12),
+              Text(
+                _errorTitle.isNotEmpty ? _errorTitle : '本次写作未能完成',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: AveraTokens.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _errorSubtitle.isNotEmpty
+                    ? _errorSubtitle
+                    : '原有已存旧稿不受影响，可直接查看旧稿，不会自动重新写作。',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: AveraTokens.textDim,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  GlassCapsule(
+                    label: '查看已存旧稿',
+                    active: true,
+                    fontSize: 12.5,
+                    padH: 14,
+                    padV: 8,
+                    onTap: () => _load(
+                      style: targetStyle.isNotEmpty ? targetStyle : null,
+                      forceReadOnly: true,
+                    ),
+                  ),
+                  if (_canWrite && targetStyle.isNotEmpty)
+                    GlassCapsule(
+                      label: '重新写作',
+                      fontSize: 12.5,
+                      padH: 14,
+                      padV: 8,
+                      onTap: () => _write(targetStyle, rewrite: true),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return AveraEmptyState(
+      icon: Icons.menu_book_outlined,
+      title: _errorTitle.isNotEmpty ? _errorTitle : '暂无可阅读的故事内容',
+      subtitle: _errorSubtitle.isNotEmpty ? _errorSubtitle : '请稍后重试',
+      actionLabel: widget.resumeTicket.isNotEmpty ? '重新查询' : '重试',
+      onAction: () => _load(resumeTicket: widget.resumeTicket),
     );
   }
 
@@ -3966,13 +4317,20 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
     final pageTitle = page.title.isNotEmpty
         ? page.title
         : '第 ${page.idx ?? (index + 1)} 幕';
+    final isHighlighted = _highlightedPageIdx == index;
+    final cardKey = index < _pageKeys.length ? _pageKeys[index] : null;
+    final canJump = widget.onJumpMs != null || _resolvedCanonicalKey.isNotEmpty;
 
     return Container(
+      key: cardKey,
       margin: const EdgeInsets.only(bottom: 14),
       decoration: BoxDecoration(
         color: pal.card,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AveraTokens.stroke),
+        border: Border.all(
+          color: isHighlighted ? pal.ink.withValues(alpha: 0.55) : AveraTokens.stroke,
+          width: isHighlighted ? 1.2 : 1,
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -3997,14 +4355,16 @@ class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    GlassCapsule(
-                      label: '空降 ${clock(page.startMs / 1000)}',
-                      fontSize: 11,
-                      padH: 9,
-                      padV: 4,
-                      onTap: () => widget.onJumpMs(page.startMs),
-                    ),
+                    if (canJump) ...[
+                      const SizedBox(width: 8),
+                      GlassCapsule(
+                        label: '空降 ${clock(page.startMs / 1000)}',
+                        fontSize: 11,
+                        padH: 9,
+                        padV: 4,
+                        onTap: () => _handleJumpMs(page.startMs),
+                      ),
+                    ],
                   ],
                 ),
                 if (_hasVoice(page))

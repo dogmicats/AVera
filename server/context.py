@@ -180,6 +180,9 @@ class AppContext:
         )
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.pool.sniffer = self.sniffer
+        from server.domains.writing_activity import WritingActivity
+        self.writing_activity = WritingActivity(self.db)
+        self.subtitles.story_jobs.receipts = self.writing_activity
         self.drama_tracker = DramaTracker(self.db, self.proxy_router, assets_dir=settings.assets_dir)
         self.feed_repair = FeedRepair()
         self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)

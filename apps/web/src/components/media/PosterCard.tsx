@@ -9,6 +9,7 @@ import { useApp } from '@/state/appStore';
 import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
 import { DEFAULT_CARD_TITLE_FIELDS, formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
+import { FileFacts, hasFileFactsDisplay } from '@/components/FileFacts';
 import { QuickActions } from './QuickActions';
 import type { MediaItem } from '@/types/amane';
 
@@ -35,6 +36,8 @@ interface PosterCardProps {
   list?: MediaItem[];
   variant?: 'poster' | 'landscape' | 'compact';
   showReason?: boolean;
+  showFileFacts?: boolean;
+  fileFactsSort?: string;
   onQuickFav?: (item: MediaItem) => void;
 }
 
@@ -43,6 +46,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   list,
   variant = 'poster',
   showReason = false,
+  showFileFacts = false,
+  fileFactsSort,
   onQuickFav,
 }) => {
   const navigate = useNavigate();
@@ -202,6 +207,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
       item.local_hint.folder,
     ].filter(Boolean).join(' · ') : '—');
+  const hasFacts = Boolean(showFileFacts && !privacyMasked && hasFileFactsDisplay(item, fileFactsSort));
 
   return (
     <div
@@ -233,12 +239,12 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-xs text-[var(--text-dim)]">
               <span className="max-w-full truncate text-[var(--text-faint)]">{item.local_hint.folder}</span>
               <span className="line-clamp-2 break-all font-semibold text-[var(--text-primary)]">{item.local_hint.filename}</span>
-              <span className="tabular-nums">
+              {(!showFileFacts || !item.file_fact) && <span className="tabular-nums">
                 {[
                   item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
                   item.local_hint.size > 0 ? formatSize(item.local_hint.size) : '',
                 ].filter(Boolean).join(' · ')}
-              </span>
+              </span>}
             </div>
           ) : undefined}
           onLiveError={handleLiveError}
@@ -313,7 +319,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       </div>
 
       {/* 标题与副信息（统一由 /api/v1/user/preferences card_title_fields 模板实时渲染） */}
-      <div className={(belowTitle || belowSub || belowYear || (showReason && item.reason_text)) ? 'mt-2 px-0.5 space-y-0.5' : 'px-0.5'}>
+      <div className={(belowTitle || belowSub || belowYear || hasFacts || (showReason && item.reason_text)) ? 'mt-2 px-0.5 space-y-0.5' : 'px-0.5'}>
         {belowTitle ? (
           <div title={fullTitle} className='text-[13px] font-medium text-[var(--text-primary)] line-clamp-2 leading-snug group-hover:text-[var(--ink)] transition-colors'>
             {belowTitle}
@@ -326,6 +332,9 @@ export const PosterCard: React.FC<PosterCardProps> = ({
               <span className="shrink-0 tabular-nums text-[var(--text-faint)]">{belowYear}</span>
             ) : null}
           </div>
+        ) : null}
+        {showFileFacts && !privacyMasked ? (
+          <FileFacts item={item} sort={fileFactsSort} compact />
         ) : null}
         {showReason && item.reason_text ? (
           <div className="mt-1 pl-2 border-l-2 border-[var(--gold)] text-[11px] text-[var(--gold)]/95 line-clamp-2 leading-snug">

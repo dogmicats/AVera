@@ -34,7 +34,8 @@ import {
 } from 'lucide-react';
 import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
-import { MaterialFilters, StockFilter, describeCriterion, type Criteria } from '@/components/LibraryFilters';
+import { FILE_CRITERIA_KEYS, MaterialFilters, StockFilter, describeCriterion, type Criteria } from '@/components/LibraryFilters';
+import { FileFacts } from '@/components/FileFacts';
 import { browseParams, type BrowseQueryParams, fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
 import {
   createSmartGroupV1,
@@ -61,11 +62,16 @@ import { clearPersonalTagNames, getPersonalTagName } from '@/components/Personal
 import type { LayoutMode, LibraryInfo, MediaItem, SavedView } from '@/types/amane';
 
 const SORT_OPTIONS = [
-  { key: 'recent', label: '最近更新' },
+  { key: 'recent', label: '首次收录' },
+  { key: 'latest_source', label: '新增片源' },
+  { key: 'first_source', label: '首次有文件' },
+  { key: 'metadata_updated', label: '资料更新' },
   { key: 'release', label: '发行日期' },
+  { key: 'file_size', label: '文件大小' },
+  { key: 'file_duration', label: '实测时长' },
+  { key: 'runtime', label: '资料片长' },
   { key: 'score', label: '作品评分' },
   { key: 'myrating', label: '我的评分' },
-  { key: 'runtime', label: '片长' },
   { key: 'number', label: '番号' },
   { key: 'versions', label: '多版本数' },
   { key: 'cast_age', label: '出演年龄' },
@@ -145,7 +151,7 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode } = useApp();
   const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
   const owner = authUser?.user_id ?? authUser?.id ?? 0;
@@ -290,21 +296,27 @@ export const LibraryPage: React.FC = () => {
   const [multiOnly, setMultiOnly] = useState(false);
   const [onlineOnly, setOnlineOnly] = useState(false);
   const [criteria, setCriteria] = useState<Criteria>({});
-  const setCriterion = (key: string, value: string) => {
+  const applyCriteriaPatch = (patch: Criteria) => {
     setCriteria((old) => {
       const next = { ...old };
-      if (value) next[key] = value;
-      else delete next[key];
-      if (key === 'stock' && value === 'missing') delete next.sub;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value) next[key] = value;
+        else delete next[key];
+      }
+      if (patch.stock === 'missing') {
+        delete next.sub;
+        for (const k of FILE_CRITERIA_KEYS) delete next[k];
+      }
       return next;
     });
-    if (key === 'stock' && (value === 'missing' || value === 'offline')) setOnlineOnly(false);
-    if (key === 'stock' && value === 'missing') {
+    if (patch.stock === 'missing' || patch.stock === 'offline') setOnlineOnly(false);
+    if (patch.stock === 'missing') {
       setMultiOnly(false);
       setLibraryIds([]);
       setMarks([]);
     }
   };
+  const setCriterion = (key: string, value: string) => applyCriteriaPatch({ [key]: value });
   const [qmode, setQmode] = useState<'and' | 'or'>('and');
   const [yearFrom, setYearFrom] = useState(() => searchParams.get('yearFrom') || '');
   const [yearTo, setYearTo] = useState(() => searchParams.get('yearTo') || '');
@@ -1045,7 +1057,10 @@ export const LibraryPage: React.FC = () => {
   if (femaleMin) advancedFilters.push({ label: `${femaleMin}+ 女`, remove: () => setFemaleMin(0) });
   if (maleMin) advancedFilters.push({ label: `${maleMin}+ 男`, remove: () => setMaleMin(0) });
   for (const [key, value] of Object.entries(criteria)) {
-    if (key !== 'stock') advancedFilters.push({ label: describeCriterion(key, value), remove: () => setCriterion(key, '') });
+    if (key !== 'stock') {
+      const label = describeCriterion(key, value);
+      if (label) advancedFilters.push({ label, remove: () => setCriterion(key, '') });
+    }
   }
   const advancedActiveCount = advancedFilters.length;
 
@@ -1463,10 +1478,10 @@ export const LibraryPage: React.FC = () => {
           {!customWallActive ? (
           <>
           <div className="flex items-center gap-1">
-            <label className="inline-flex items-center rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] pl-3 pr-2 text-xs text-[var(--text-dim)]">
-              排序：
+            <label className="inline-flex items-center max-w-full rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] pl-3 pr-2 text-xs text-[var(--text-dim)]">
+              <span className="shrink-0">排序：</span>
               <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="排序"
-                className="py-2 cursor-pointer text-[var(--text-primary)] bg-[var(--bg-raised)]">
+                className="min-w-0 max-w-[14rem] py-2 cursor-pointer text-[var(--text-primary)] bg-[var(--bg-raised)]">
                 {SORT_OPTIONS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
               </select>
             </label>
@@ -1485,7 +1500,7 @@ export const LibraryPage: React.FC = () => {
             active={showAdvanced || advancedActiveCount > 0}
             aria-expanded={showAdvanced}
             onClick={() => { setShowFilters(true); setShowAdvanced((v) => !v); }}
-            title="展开更多筛选条件（年份、观看状态、标签叠加、阵容人数、片商系列等）"
+            title="展开更多筛选条件（大小、实测时长、年份、观看状态、标签叠加、阵容人数、片商系列等）"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             <span>更多筛选</span>
@@ -1654,15 +1669,7 @@ export const LibraryPage: React.FC = () => {
                 </GlassCapsule>
               </div>
             </div>
-            {/* 资料与文件维护条件默认折叠，避免把运维术语铺在日常找片顶部 */}
-            <details className="rounded-xl border border-[var(--stroke)]/80 bg-white/[0.02] px-3 py-2">
-              <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-dim)] hover:text-white select-none">
-                资料与文件维护筛选（按需展开：补资料 / 缺封面 / 网盘文件等）
-              </summary>
-              <div className="pt-2.5">
-                <MaterialFilters values={selectedCriteria} change={setCriterion} />
-              </div>
-            </details>
+            <MaterialFilters values={selectedCriteria} change={setCriterion} changeMany={applyCriteriaPatch} />
 
             {/* 第 2 行：发行年份 + 番号前缀 + 作品评分 */}
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1963,6 +1970,8 @@ export const LibraryPage: React.FC = () => {
                   item={item}
                   list={items}
                   variant={idx % 3 === 0 ? 'landscape' : 'poster'}
+                  showFileFacts
+                  fileFactsSort={sort}
                   onQuickFav={handleQuickFav}
                 />
               </div>
@@ -2018,6 +2027,7 @@ export const LibraryPage: React.FC = () => {
                           <div className="text-xs text-[var(--text-dim)] truncate">
                             {(item.actors || []).join(' · ')} {item.studio ? `· ${item.studio}` : ''}
                           </div>
+                          {!bossMode ? <FileFacts item={item} sort={sort} /> : null}
                         </div>
                         <div className="hidden md:flex items-center gap-3 text-xs text-[var(--text-dim)] tabular-nums shrink-0">
                           <span>{item.release || '—'}</span>
@@ -2057,6 +2067,8 @@ export const LibraryPage: React.FC = () => {
                             item={item}
                             list={items}
                             variant={layout === 'justified' ? 'landscape' : 'poster'}
+                            showFileFacts
+                            fileFactsSort={sort}
                             onQuickFav={handleQuickFav}
                           />
                           {item.series_episode_count && item.series_episode_count > 1 ? (

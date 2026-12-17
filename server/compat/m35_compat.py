@@ -515,6 +515,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "error": err_msg,
         }
 
+    @router.get("/writing")
+    def writing_activity(response: Response, principal: AuthPrincipal = Depends(require_user),
+                         ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": ctx.writing_activity.list(ctx, principal)}
+
+    @router.post("/writing/{ticket}/seen")
+    def read_writing_notice(ticket: str, response: Response, principal: AuthPrincipal = Depends(require_user),
+                            ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return ctx.writing_activity.acknowledge(ctx, principal, ticket)
+
     @router.get("/story/{item_id}")
     def compat_get_story(
         item_id: int,
@@ -527,6 +539,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         read_only: bool = False,
         revision: str = "",
         deferred: bool = False,
+        resume_job: str = "",
         wait_for: str = "",
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
@@ -536,7 +549,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         eff_style = style.strip() or "ultimate"
         if (previous or read_only) and regen:
             raise HTTPException(status_code=400, detail="阅读旧稿时不能发起重写。")
-        if wait_for:
+        if resume_job:
+            if regen or previous or wait_for or not read_only:
+                raise HTTPException(400, "从写作记录打开时只能阅读这一稿。")
+            res = ctx.writing_activity.open(ctx, principal, resume_job, cid, ck, alongside)
+        elif wait_for:
             if regen or previous:
                 raise HTTPException(status_code=400, detail="查询写作进度不能同时重写或切换稿件。")
             res = ctx.subtitles.story_jobs.poll(wait_for, ck, principal.user_id)
@@ -548,7 +565,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             res = ctx.subtitles.read_story(
                 ck, style=eff_style, auto_prefer_cached=bool(auto), previous=previous, alongside=alongside
             )
-            if regen or (not res.get("ok") and not (read_only or previous)):
+            if (deferred and not regen and not res.get("ok") and not read_only and not previous
+                    and ctx.writing_activity.needs_confirmation(principal.user_id, ck, eff_style)):
+                res = dict(ok=False, detail="近期写作未留下可用的这一稿。请在写作记录中核对，再次生成会使用模型额度。")
+            elif regen or (not res.get("ok") and not (read_only or previous)):
                 assert_can_use_ai(ctx, principal)
                 res = ctx.subtitles.get_or_generate_story(
                     ck, style=eff_style, regenerate=bool(regen), auto_prefer_cached=bool(auto),
@@ -561,10 +581,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "ok": False,
                 "metadata_id": cid,
                 "canonical_key": ck,
-                "style": style,
+                "style": str(res.get("style") or style),
                 "title": "",
                 "pages": [],
                 "error": str(res.get("detail") or "暂无可用视觉轻小说章节"),
+                **({"state": res["state"]} if resume_job and res.get("state") else {}),
                 "llm_configured": ctx.llm.is_configured("story"),
             }
         if voices and not previous:
@@ -602,6 +623,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "style": str(res.get("style") or style),
             "title": story_title,
             "story_title": story_title,
+            **({"resume_chapter": res["resume_chapter"]} if res.get("resume_chapter") else {}),
             "epigraph": epigraph,
             "word_count": (sum(len("".join(str(p.get("narration") or "").split())) for p in norm_pages)
                            if res.get("voice_revision") else int(res.get("word_count") or 0)),

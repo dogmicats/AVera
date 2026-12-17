@@ -236,7 +236,7 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   sp.set('limit', String(params.limit ?? 48));
   sp.set('offset', String(params.offset ?? 0));
   for (const [key, value] of Object.entries(params.criteria ?? {})) {
-    if (value && /^(stock|has_metadata|has_cover|has_stills|has_plot|has_cast|has_tags|has_episode|has_trailer|orientation|duration_bucket|sub|non_standard)$/.test(key)) sp.set(key, value);
+    if (value && /^(stock|has_metadata|has_cover|has_stills|has_plot|has_cast|has_tags|has_episode|has_trailer|orientation|duration_bucket|sub|non_standard|file_(?:(?:min|max)_(?:bytes|seconds)|(?:size|duration)_known))$/.test(key)) sp.set(key, value);
   }
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
@@ -677,7 +677,7 @@ export async function fetchStoryScript(
   regen = false,
   autoPreferCached = false,
   opts: {
-    previous?: boolean; readOnly?: boolean; revision?: string;
+    previous?: boolean; readOnly?: boolean; revision?: string; resumeJob?: string;
     onProgress?: (written: number, total: number) => void; signal?: AbortSignal;
   } = {},
 ): Promise<StoryScriptResp> {
@@ -689,15 +689,22 @@ export async function fetchStoryScript(
   });
   const read = (query: URLSearchParams) =>
     transport.request<StoryScriptResp>(`/api/user/story/${id}?${query}`, { timeoutMs: 90000, cache: 'no-store' });
+  if (opts.resumeJob) {
+    if (regen || opts.previous) throw new Error('从写作记录只能打开原稿');
+    qs.set('resume_job', opts.resumeJob);
+    qs.set('read_only', '1');
+  }
+  let ticket = opts.resumeJob;
   let response = await read(qs);
   while (response.pending) {
+    ticket = response.job_id;
     if (!response.job_id) throw new Error('未取得写作进度');
     opts.onProgress?.(response.written || 0, response.total || 0);
     await new Promise((resolve) => window.setTimeout(resolve, 2400));
     if (opts.signal?.aborted) throw new DOMException('已离开阅读页', 'AbortError');
-    response = await read(new URLSearchParams({ wait_for: response.job_id, read_only: '1', voices: '1' }));
+    response = await read(opts.resumeJob ? qs : new URLSearchParams({ wait_for: response.job_id, read_only: '1', voices: '1' }));
   }
-  return response;
+  return ticket ? { ...response, job_id: ticket } : response;
 }
 
 type VoiceStatus = { ok: boolean; job_id?: string; pending?: boolean; detail?: string };

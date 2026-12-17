@@ -7,6 +7,10 @@ export interface MediaPalette {
 }
 
 export interface MediaItem {
+  file_fact?: FileMeasurement | null;
+  first_source_at?: string;
+  latest_source_at?: string;
+  metadata_updated_at?: string;
   metadata_origin?: { via: string; title_source: string; sites: string[]; label: string };
   display_title?: string;
   match_reasons?: string[];
@@ -78,7 +82,14 @@ export interface MediaItem {
   };
 }
 
+export interface FileMeasurement {
+  source_id: number; label: string; online: boolean; library: string; bytes: number | null;
+  seconds: number | null; parts: number; resolution?: string; measured?: boolean; evidence?: string;
+  codec?: string; format?: string; added_at?: string; missing?: boolean;
+  group_parts?: number; group_bytes?: number | null; group_seconds?: number | null;
+}
 export interface MediaSourceItem {
+  file_fact?: FileMeasurement;
   id: number;
   library_key: string;
   file_path?: string;
@@ -176,6 +187,7 @@ export interface CloudUserPreferences {
 }
 
 export interface MediaFile {
+  file_fact?: FileMeasurement;
   id: number;
   is_online?: number | boolean;
   path: string;
@@ -500,6 +512,7 @@ export interface StoryPage {
 export type StoryScriptResp = StoryResponse;
 
 export interface StoryResponse {
+  resume_chapter?: number;
   pending?: boolean;
   job_id?: string;
   total?: number;

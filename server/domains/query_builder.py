@@ -29,6 +29,7 @@ from server.media.creator_titles import locked_title, presentation_title
 from server.ingest.inventory import source_condition
 from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
 from server.domains.library_art import cached_stills, cover_hint
+from server.domains import file_facts
 from server.providers.base import accumulate_source_tags, compute_marks, matches_ltx_edition
 
 _SQLITE_IN_BATCH = 500
@@ -49,6 +50,7 @@ def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: 
 
 
 CORE_SORTS: dict[str, tuple[str, str]] = {
+    **{s: (key, "desc") for s, key in file_facts.SORTS.items()},
     "recent": ("m.created_at", "desc"),
     "release": ("m.release_date", "desc"),
     "number": ("m.number", "asc"),
@@ -247,13 +249,15 @@ class UnifiedQueryBuilder:
     def _catalog_ver_token(self) -> tuple[int, ...]:
         return self.db.version(
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+            "source_observations", "catalog_metadata_changes", "local_copy_proofs",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
             "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata",
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
-        version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors")
+        version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs")
         scope = tuple(sorted(allowed)) if allowed is not None else None
         snap = self._snapshots.get_or_create(
             (scope,), self._load_snapshot if allowed is None else lambda: self._load_snapshot(allowed=allowed),
@@ -270,7 +274,7 @@ class UnifiedQueryBuilder:
         arg = (focus,) if focus is not None else ()
         only = " WHERE item_id=?" if arg else ""
         with (nullcontext(connection) if connection is not None else self.db.catalog_db()) as cconn:
-            lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, root_path, config_json FROM libraries")]
+            lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, name, provider, root_path, config_json FROM libraries")]
             lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
             lib_roots = {str(r["library_key"]): str(r.get("root_path") or "") for r in lib_rows}
             virtual_libs: list[tuple[str, dict[str, Any]]] = []
@@ -300,11 +304,14 @@ class UnifiedQueryBuilder:
                         actor_alias_pairs.append((norm_query(als_s).lower(), cname))
 
             src_info: dict[int, dict[str, Any]] = {}
+            measurements = file_facts.Evidence(cconn, focus)
+            names = {v["library_key"]: v["name"] for v in lib_rows}
             # Build flags from authorized catalog references, never by opening media.
             owned, _ = source_condition(None)
             via_virtual = allowed is not None and any(key in allowed for key, _ in virtual_libs)
             for s in cconn.execute(
-                "SELECT item_id, library_key, file_path, rel_path, duration_sec, file_size, is_online, version_tags_json, "
+                "SELECT id,item_id, library_key, file_path, rel_path, duration_sec, file_size, is_online, version_tags_json, "
+                "created_at, disc_part, oshash, stream_ref, video_width, video_height, "
                 f"has_external_sub, media_info_json, provider, is_strm, {owned} AS owned FROM catalog_sources cs" + only,
                 arg,
             ):
@@ -337,6 +344,14 @@ class UnifiedQueryBuilder:
                 if s["is_online"]:
                     slot["online"] = True
                 accumulate_source_tags(slot, s, location=(lk_s, rp_s), kind=kind)
+                if allowed is None or lk_s in allowed:
+                    slot.setdefault("files", []).append(measurements.measure(s, kind, names.get(lk_s, ""), rp_s, allowed))
+
+            for iid, slot in src_info.items():
+                files = slot.pop("files", ())
+                slot["editions"] = file_facts.editions(files)
+                slot["first_source_at"] = min((e["fact"]["first_at"] for e in files if e["fact"]["first_at"]), default="")
+                slot["latest_source_at"] = max((e["fact"]["added_at"] for e in files), default="")
 
             item_actor_ids: dict[int, list[int]] = {}
             for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors" + only, arg):
@@ -398,6 +413,7 @@ class UnifiedQueryBuilder:
                 lib_item_counts[lk] = lib_item_counts.get(lk, 0) + 1
 
         snap = {
+            "metadata_changes": measurements.metadata,
             "lib_id_to_key": lib_id_to_key,
             "lib_item_counts": lib_item_counts,
             "actor_by_id": actor_by_id,
@@ -909,6 +925,10 @@ class UnifiedQueryBuilder:
         mosaic_vals = [m.upper() for m in _parse_str_csv(str(params.get("mosaic") or ""), max_items=6)]
         ctype_vals = [c.upper() for c in _parse_str_csv(str(params.get("ctype") or ""), max_items=10)]
         content_types_filter = content_type_filter(str(params.get("content_types") or params.get("content_type") or ""))
+        try:
+            facts_limits = file_facts.bounds(params)
+        except ValueError as exc:
+            raise BadFilterError(str(exc)) from exc
         req_marks_filter = _parse_str_csv(str(params.get("marks") or ""), max_items=8)
         orientation_filter = str(params.get("orientation") or "").strip().lower()
         duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
@@ -1203,7 +1223,7 @@ class UnifiedQueryBuilder:
                         continue
                 elif sub_raw in ("1", "true", "yes") and not sinfo["has_sub"]:
                     continue
-                elif sub_raw in ("0", "false", "no") and sinfo["has_sub"]:
+                elif sub_raw in ("0", "false", "no") and sinfo["has_sub"] and not facts_limits:
                     continue
                 if multi_raw == "1" and sinfo["count"] < 2:
                     continue
@@ -1242,7 +1262,19 @@ class UnifiedQueryBuilder:
                     if not any(lo_a <= a <= hi_a for a in ages_gender):
                         continue
 
+                selected = file_facts.choose(
+                    sinfo, facts_limits, sort_key, marks=req_marks_filter, sub=sub_raw, stock=stock,
+                    online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed,
+                )
+                if facts_limits and not selected:
+                    continue
+                dates = dict(first_source_at=sinfo.get("first_source_at", ""),
+                             latest_source_at=sinfo.get("latest_source_at", ""),
+                             metadata_updated_at=snap.get("metadata_changes", {}).get(iid, ""))
+                if selected and sort_key in ("first_source", "latest_source"):
+                    dates[file_facts.SORTS[sort_key]] = selected["first_at" if sort_key == "first_source" else "added_at"]
                 matched.append({
+                    "fact": selected, "dates": dates,
                     "match_reasons": reasons,
                     "row": r,
                     "actors": actors,
@@ -1277,6 +1309,10 @@ class UnifiedQueryBuilder:
 
             def _sort_val(entry: dict[str, Any]) -> Any:
                 r = entry["row"]
+                if sort_key in file_facts.SORTS:
+                    metric = file_facts.SORTS[sort_key]
+                    val = entry["dates"].get(metric) if metric.endswith("_at") else (entry["fact"] or {}).get(metric)
+                    return (bool(val) == rev, val or 0)
                 if sort_key in ("recent", "created_at"):
                     return str(r["created_at"] or r["updated_at"] or "")
                 if sort_key == "updated_at":
@@ -1512,6 +1548,7 @@ class UnifiedQueryBuilder:
                     "male_count": e["male_count"],
                     "cast_total": e["cast_total"],
                 }
+            card.update(e["dates"], file_fact=e["fact"])
             card["source_count"] = sinfo["count"]
             card["is_online"] = bool(sinfo["online"])
             card["has_metadata"] = bool(r.get("has_metadata") or r.get("plot") or r.get("studio") or r.get("release_date"))

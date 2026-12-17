@@ -1,0 +1,225 @@
+"""Read measurements for one real edition at a time, without touching storage."""
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+
+from server.db.connection import utc_now_iso
+from server.domains.source_parts import part_fields
+from server.providers.base import compute_marks, source_filename
+
+RANGES = ("file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds")
+PRESENCE = ("file_size_known", "file_duration_known")
+SORTS = {"file_size": "bytes", "file_duration": "seconds", "first_source": "first_source_at",
+         "latest_source": "latest_source_at", "metadata_updated": "metadata_updated_at"}
+
+
+def record(conn, sid, meta, stamp):
+    if not meta.get("duration_sec"):
+        return
+    conn.execute(
+        "INSERT INTO source_observations(source_id,duration_sec,width,height,codec,measured_at,mtime_ns) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET duration_sec=excluded.duration_sec,"
+        "width=excluded.width,height=excluded.height,codec=excluded.codec,measured_at=excluded.measured_at,"
+        "mtime_ns=excluded.mtime_ns WHERE source_observations.mtime_ns!=excluded.mtime_ns "
+        "OR source_observations.duration_sec!=excluded.duration_sec",
+        (sid, int(meta["duration_sec"]), int(meta.get("width") or 0), int(meta.get("height") or 0),
+         _token(meta.get("codec")), utc_now_iso(), stamp),
+    )
+
+
+def _token(s):
+    return s if isinstance(s, str) and re.fullmatch(r"[\w .+-]{1,24}", s) else ""
+
+
+class Evidence:
+    def __init__(self, conn, focus=None):
+        where = " WHERE item_id=?" if focus is not None else ""
+        src = " WHERE source_id IN (SELECT id FROM catalog_sources WHERE item_id=?)" if where else ""
+        args = (focus,) if where else ()
+        self.metadata = dict(conn.execute("SELECT item_id,changed_at FROM catalog_metadata_changes" + where, args))
+        self.observed = {row["source_id"]: row for row in conn.execute("SELECT * FROM source_observations" + src, args)}
+        # A completed, verified same-cut export is evidence of the target of a
+        # reference. Never use the byte length, clock or duration of the stub.
+        self.verified = {}
+        for r in conn.execute(
+            "SELECT p.origin_source_id,p.origin_revision,p.bytes,s.duration_sec,s.video_width,s.video_height,"
+            "s.library_key,s.media_info_json FROM local_copy_proofs p JOIN catalog_sources s ON p.local_source_id=s.id "
+            "WHERE p.same_cut=1 AND p.bytes=s.file_size AND s.is_strm=0" +
+            (" AND s.item_id=?" if where else ""), args,
+        ):
+            self.verified.setdefault(r[0], []).append(r)
+
+    def measure(self, row, kind, library, relative="", allowed=None):
+        sid = row["id"]
+        tags = json.loads(row["version_tags_json"] or "[]")
+        subtitles = bool(row["has_external_sub"]) or bool({"CHS", "CHT", "SUB", "中字"}.intersection(tags))
+        marks = compute_marks(tags, subtitles)
+        info = json.loads(row["media_info_json"] or "{}")
+        obs = self.observed.get(sid)
+        size, seconds = row["file_size"], row["duration_sec"]
+        width, height, codec = row["video_width"], row["video_height"], info.get("codec")
+        reason = "file"
+        if row["is_strm"]:
+            size = seconds = width = height = 0
+            codec, reason = "", "reference"
+            if sid in self.verified:
+                from server.ingest.local_copies import _revision
+                revision = _revision(dict(row))
+                matches = [v for v in self.verified[sid] if v["origin_revision"] == revision
+                           and (allowed is None or v["library_key"] in allowed)]
+                if matches and len({tuple(v[2:6]) for v in matches}) == 1:
+                    size, seconds, width, height = matches[0][2:6]
+                    reason = "verified"
+        elif obs and obs["duration_sec"]:
+            seconds, width, height, codec = (obs[f] for f in ("duration_sec", "width", "height", "codec"))
+            reason = "measured"
+        elif info.get("metadata_source") in ("nfo", "social") or row["provider"] in ("emby", "jellyfin"):
+            # Historically these rows copied item runtime onto every segment.
+            seconds = 0
+        elif obs and obs["replaced_at"]:
+            seconds = width = height = 0
+            codec = ""
+        if not seconds and reason != "reference":
+            reason = "not_read"
+        leaf = source_filename(row["file_path"] or "")
+        ext = _token(leaf.rpartition(".")[2] if "." in leaf else info.get("container")).upper()
+        if row["is_strm"]:
+            ext = "STRM"
+        label = " · ".join(marks) or ("播放引用" if row["is_strm"] else ext or "文件")
+        data = dict(source_id=sid, label=label, bytes=int(size) if size and size > 0 else None,
+                    seconds=int(seconds) if seconds and seconds > 0 else None, measured=bool(seconds),
+                    parts=1, online=bool(row["is_online"]), resolution=f"{width}×{height}" if width and height else "",
+                    library=library if library and not any(c in library for c in "/\\") else "",
+                    format=ext, codec=_token(codec), evidence=reason, first_at=row["created_at"] or "",
+                    added_at=(obs["replaced_at"] if obs else "") or row["created_at"] or "",
+                    missing=bool(obs and obs["missing_at"] and not row["is_online"]))
+        return dict(fact=data, id=sid, library_key=row["library_key"], file_path=row["file_path"], tags=tuple(marks),
+                    kind=kind, rel=relative, provider=row["provider"])
+
+
+def editions(files):
+    """Only total unambiguous, consecutive and technically compatible segments."""
+    if len(files) < 2:
+        return files
+    parts = part_fields(files)
+    groups = defaultdict(list)
+    result = []
+    for row in files:
+        part = parts.get(row["id"], {})
+        f = row["fact"]
+        if not part.get("part_group"):
+            result.append(row)
+            continue
+        f["part_number"] = part["part_number"]
+        f["label"] += " · " + part["source_title"]
+        groups[part["part_group"]].append(row)
+    for group in groups.values():
+        group.sort(key=lambda s: s["fact"]["part_number"])
+        values = [e["fact"] for e in group]
+        if ([f["part_number"] for f in values] != list(range(1, len(values) + 1))
+                or len({(e["provider"], e["kind"], e["tags"], e["fact"]["format"]) for e in group}) != 1
+                or any(len({f[k] for f in values if f[k]}) > 1 for k in ("resolution", "codec"))):
+            result.extend(group)
+            continue
+        combined = dict(values[0])
+        combined.pop("part_number")
+        for name in ("bytes", "seconds"):
+            combined[name] = sum(f[name] for f in values) if all(f[name] for f in values) else None
+        combined.update(parts=len(values), measured=bool(combined["seconds"]),
+                        label=values[0]["label"].rsplit(" · ", 1)[0],
+                        added_at=max(f["added_at"] for f in values),
+                        first_at=min(f["first_at"] for f in values), online=all(f["online"] for f in values),
+                        missing=any(f["missing"] for f in values))
+        for f in values:
+            f["group_bytes"] = combined["bytes"]
+            f["group_seconds"] = combined["seconds"]
+            f["group_parts"] = len(values)
+        result.append({**group[0], "fact": combined})
+    return result
+
+
+def bounds(params):
+    limits = {}
+    for key in RANGES:
+        val = params.get(key)
+        if val in (None, ""):
+            continue
+        if not re.fullmatch(r"[0-9]{1,18}", str(val)) or int(val) <= 0:
+            raise ValueError("大小和实测时长的范围应为正数。")
+        limits[key] = int(val)
+    for dim, known in zip(("bytes", "seconds"), PRESENCE):
+        value = params.get(known)
+        lo, hi = limits.get(f"file_min_{dim}"), limits.get(f"file_max_{dim}")
+        if value:
+            if value not in ("yes", "no") or (value == "no" and (lo or hi)):
+                raise ValueError("未知文件信息不能同时指定数值范围。")
+            limits[known] = value
+        if lo and hi and lo > hi:
+            raise ValueError("文件信息的最小值不能大于最大值。")
+    return limits
+
+
+def choose(info, limits, sort, *, marks=(), sub="", stock="", online=False, libs=(), folders=()):
+    """Pick once. Reverse order reorders works, never silently changes the selected edition."""
+    candidates = info.get("editions", ())
+    if not candidates:
+        return None
+    required = set(libs).intersection(info["base_libs"]) if libs else set()
+    matching = []
+    for src in candidates:
+        f = src["fact"]
+        if required and src["library_key"] not in required:
+            continue
+        if (online or stock == "online") and not f["online"]:
+            continue
+        if stock == "offline" and f["online"]:
+            continue
+        if stock in ("local", "strm") and src["kind"] != stock:
+            continue
+        if stock == "remote" and src["kind"] not in ("remote", "strm"):
+            continue
+        if marks and not all(m in src["tags"] for m in marks):
+            continue
+        if sub in ("yes", "1", "true", "no", "0", "false") and (sub in ("yes", "1", "true")) != ("中字" in src["tags"]):
+            continue
+        if folders and not any((not lib or lib == src["library_key"]) and
+                               (not rel or src["rel"] == rel or src["rel"].startswith(rel + "/"))
+                               for lib, rel in folders):
+            continue
+        if limits:
+            for dim, flag in (("bytes", "file_size_known"), ("seconds", "file_duration_known")):
+                val = f[dim]
+                if flag in limits and (limits[flag] == "yes") != bool(val):
+                    break
+                low, high = limits.get(f"file_min_{dim}"), limits.get(f"file_max_{dim}")
+                if (low and (not val or val < low)) or (high and (not val or val > high)):
+                    break
+            else:
+                matching.append(src)
+        else:
+            matching.append(src)
+    if not matching or (required and not required.issubset(x["library_key"] for x in matching)):
+        return None
+    facts = [x["fact"] for x in matching]
+    if sort == "first_source":
+        return min(facts, key=lambda f: (f["first_at"] or "z", f["source_id"]))
+    def rank(f):
+        primary = f["added_at"] if sort == "latest_source" else 0
+        if sort in ("file_size", "file_duration"):
+            primary = f.get(SORTS[sort]) or 0
+        return primary, f["online"], bool(f["seconds"]), f["added_at"], f["bytes"] or 0, -f["source_id"]
+    return max(facts, key=rank)
+
+
+def details(conn, item_id, rows, allowed=None):
+    """Both reader APIs must report the same figures as the library."""
+    if not rows:
+        return {}
+    evidence = Evidence(conn, item_id)
+    names = dict(conn.execute("SELECT library_key,name FROM libraries"))
+    files = [evidence.measure(s, "strm" if s["is_strm"] else "file",
+                              names.get(s["library_key"], ""), allowed=allowed) for s in rows]
+    editions(files)
+    return {s["id"]: s["fact"] for s in files}

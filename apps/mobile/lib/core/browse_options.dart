@@ -26,6 +26,24 @@ const List<SortOption> kSortOptions = [
   SortOption('random', '随机', 'desc'),
 ];
 
+const List<SortOption> kLibrarySortOptions = [
+  SortOption('recent', '首次收录', 'desc'),
+  SortOption('first_source', '首次有文件', 'desc'),
+  SortOption('latest_source', '新增片源', 'desc'),
+  SortOption('metadata_updated', '资料更新', 'desc'),
+  SortOption('release', '发行日期', 'desc'),
+  SortOption('file_size', '文件大小', 'desc'),
+  SortOption('file_duration', '实测时长', 'desc'),
+  SortOption('score', '评分', 'desc'),
+  SortOption('myrating', '我的评分', 'desc'),
+  SortOption('cast_age', '出演年龄', 'asc'),
+  SortOption('number', '编号', 'asc'),
+  SortOption('title', '标题', 'asc'),
+  SortOption('runtime', '片库时长', 'desc'),
+  SortOption('versions', '版本数', 'desc'),
+  SortOption('random', '随机', 'desc'),
+];
+
 const List<ChipOption> kStateOptions = [
   ChipOption('', '全部'),
   ChipOption('unwatched', '未看过'),
@@ -99,11 +117,17 @@ String sortLabelOf(String key) {
   for (final opt in kSortOptions) {
     if (opt.key == key) return opt.label;
   }
+  for (final opt in kLibrarySortOptions) {
+    if (opt.key == key) return opt.label;
+  }
   return '最近更新';
 }
 
 String sortDefOf(String key) {
   for (final opt in kSortOptions) {
+    if (opt.key == key) return opt.defaultOrder;
+  }
+  for (final opt in kLibrarySortOptions) {
     if (opt.key == key) return opt.defaultOrder;
   }
   return 'desc';

@@ -13,6 +13,8 @@ LIBRARY_PARAMS = frozenset({
     "state", "multi", "online_only", "facet_kind", "facet_name",
     "cast_age_min", "cast_age_max", "cast_age_gender", "female_n", "female_min", "male_n", "male_min",
     "stock", "has_metadata", "sub", "orientation", "duration_bucket", "non_standard",
+    "file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds",
+    "file_size_known", "file_duration_known",
     *DETAIL_FLAGS,
 })
 

@@ -11,6 +11,7 @@ import '../widgets/glass_kit.dart';
 import '../widgets/local_copies.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/transfer_tray.dart';
+import '../widgets/writing_activity.dart';
 import 'account_workbench_page.dart';
 import 'collections_tier_stats_pages.dart';
 import 'connection_page.dart';
@@ -31,6 +32,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Map<String, dynamic> _stats = const {};
   Map<String, dynamic> _digest = const {};
   int _loadSeq = 0;
+  int _writingRefreshToken = 0;
   String _loadedScopeKey = '';
 
   String _scopeKey(AveraAppState app) =>
@@ -98,6 +100,7 @@ class _ProfilePageState extends State<ProfilePage> {
       setState(() {
         _stats = res[0] as Map<String, dynamic>;
         _digest = res[1] as Map<String, dynamic>;
+        _writingRefreshToken++;
       });
     } catch (_) {}
   }
@@ -377,6 +380,8 @@ class _ProfilePageState extends State<ProfilePage> {
                   '搜个人片段、台词、评价或批注',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MyMemoriesPage())),
                 ),
+                if (app.isLoggedIn)
+                  WritingActivityProfileRow(refreshToken: _writingRefreshToken),
                 _row(
                   Icons.star_outline_rounded,
                   '我的评分',

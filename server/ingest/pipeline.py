@@ -107,6 +107,8 @@ class AutoIngestPipeline:
         self.palettes = palettes
         self.subtitles = subtitles
         self.vision = vision
+        from server.ingest.file_measurements import Measurements
+        self.measurements = Measurements(db)
         self.translator = translator
         self.pool = pool
         self.quality = quality
@@ -226,6 +228,15 @@ class AutoIngestPipeline:
                 worked = self.process_next_pending()
                 if worked:
                     self.yield_to_playback()
+                if not self.playback_active():
+                    active, visible = self.browse_priority()
+                    measured = self.measurements.tick(active + visible,
+                        idle=not worked and self.get_config().get("auto_scan_enabled", False))
+                    if measured and not worked:
+                        self._wake.wait(timeout=1.0)
+                        self._wake.clear()
+                        continue
+                if worked:
                     continue
             except Exception:
                 pass

@@ -5,6 +5,8 @@ import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/Library
 import { MetadataRemoval } from '@/components/media/MetadataRemoval';
 import { describeOrigin, removeCatalogMetadata, restoreCatalogMetadata } from '@/api/catalogMetadata';
 import { MemoryImage } from '@/components/MemoryImage';
+import { formatFileBytes } from '@/components/FileFacts';
+import { FileEvidence } from '@/components/FileEvidence';
 import React, { useEffect, useRef, useState } from 'react';
 import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
@@ -869,13 +871,14 @@ export const DetailPage: React.FC = () => {
     const source = detailSourceById.get(sid);
     const file = detailFileById.get(sid);
     const copySrc = copySourceById.get(sid);
+    const fact = file?.file_fact ?? source?.file_fact;
     return {
-      ...entry, source, file, copySrc,
+      ...entry, source, file, copySrc, fact,
       compactLabel: entry.displayTitle,
       kindLabel: sourceKindLabel(copySrc?.kind),
-      definition: st?.definition || file?.definition || source?.resolution || '',
-      size: Number(st?.size || file?.size || source?.file_size || 0),
-      duration: Number(st?.duration || file?.duration || source?.duration_sec || 0),
+      definition: fact?.resolution || st?.definition || file?.definition || source?.resolution || '',
+      size: fact ? fact.bytes ?? 0 : Number(st?.size || file?.size || source?.file_size || 0),
+      duration: fact ? fact.seconds ?? 0 : Number(st?.duration || file?.duration || source?.duration_sec || 0),
     };
   };
 
@@ -2964,18 +2967,23 @@ export const DetailPage: React.FC = () => {
                       ) : null}
                     </div>
                     <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
-                      {st.size > 0 ? formatBytes(st.size) : (copySrc?.kind === 'link' ? '大小未知' : '')}
+                      {formatFileBytes(sourceMeta.size)}
                     </span>
                   </div>
+                  {sourceMeta.fact && <FileEvidence fact={sourceMeta.fact} />}
                   {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
                   {copySrc?.kind === 'local' && copySrc.available ? (
                     <LocalPreview itemId={detail.id} sourceId={copySourceId} />
                   ) : null}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      {copySrc?.definition || st.definition ? <span>{copySrc?.definition || st.definition} ·</span> : null}
-                      <span>{st.library}</span>
-                      {sourceMeta.duration > 0 ? <span className="tabular-nums">· {formatTime(sourceMeta.duration)}</span> : null}
+                      {sourceMeta.definition && <span>{sourceMeta.definition} ·</span>}
+                      <span>{sourceMeta.fact?.library || st.library}</span>
+                      {sourceMeta.fact?.format && <span>· {sourceMeta.fact.format}</span>}
+                      <span className="tabular-nums">· {sourceMeta.duration > 0
+                        ? `文件 ${formatTime(sourceMeta.duration)}`
+                        : sourceMeta.fact?.evidence === 'reference' ? '原片时长未知' : '时长未读取'}</span>
+                      {sourceMeta.fact && !sourceMeta.fact.online && <span>· {sourceMeta.fact.missing ? '原位置找不到' : '离线'}，显示上次记录</span>}
                       {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
                       {verHist?.finished ? <span className="text-[var(--ink)]">· 已看完</span> : null}
                       {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
@@ -3500,8 +3508,8 @@ export const DetailPage: React.FC = () => {
                     sourceMeta.kindLabel,
                     st.library,
                     sourceMeta.duration > 0 ? formatTime(sourceMeta.duration) : '',
-                    st.size > 0
-                      ? formatBytes(st.size)
+                    sourceMeta.size > 0
+                      ? formatFileBytes(sourceMeta.size)
                       : sourceMeta.copySrc?.kind === 'link'
                         ? '大小未知'
                         : '',

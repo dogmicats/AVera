@@ -1230,6 +1230,9 @@ class LocalDirProvider:
                     video_width=video_width,
                     video_height=video_height,
                 )
+                if probed_duration and file_stat is not None:
+                    from server.domains.file_facts import record
+                    record(conn, source_id, pmeta, file_stat.st_mtime_ns)
                 change = favourites.after(conn, prior, item_id, source_id, eff_ck)
                 if is_new_item or is_new_source:
                     ck = eff_ck
