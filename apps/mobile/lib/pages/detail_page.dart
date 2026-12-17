@@ -45,6 +45,7 @@ class DetailPage extends StatefulWidget {
     this.initialFileKey = '',
     this.chooseSceneVersion = false,
     this.focusSourceId = 0,
+    this.fromSourceReview = false,
     this.autoPlayOnEnter = false,
   });
 
@@ -54,6 +55,7 @@ class DetailPage extends StatefulWidget {
   final String initialFileKey;
   final bool chooseSceneVersion;
   final int focusSourceId;
+  final bool fromSourceReview;
   final bool autoPlayOnEnter;
 
   @override
@@ -413,7 +415,9 @@ class _DetailPageState extends State<DetailPage> {
         final found =
             d.sources.any((src) => src.matchesSourceId(widget.focusSourceId));
         _showVersionSheet(
-          notice: found
+          notice: widget.fromSourceReview
+              ? (found ? '已标出要核对的文件。' : '这份文件暂不可用，片库记录仍保留。')
+              : found
               ? (d.hasPartSources ? '这次更新的分段或文件已标出。' : '这次更新的版本已标出。')
               : (d.hasPartSources
                   ? '这次更新的分段或文件暂不可用，可查看其他文件。'
@@ -850,7 +854,7 @@ class _DetailPageState extends State<DetailPage> {
     final base = st.isNotEmpty
         ? st
         : (src.fileName.trim().isNotEmpty ? src.fileName : src.fileKey);
-    return focused ? '本次更新 · $base' : base;
+    return focused ? (widget.fromSourceReview ? '正在核对 · $base' : '本次更新 · $base') : base;
   }
 
   String _sourceSubtitleLines(

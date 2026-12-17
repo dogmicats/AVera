@@ -31012,6 +31012,129 @@
         }
       }
     },
+    "/api/v1/source-review": {
+      "get": {
+        "tags": [
+          "source-review"
+        ],
+        "summary": "Index",
+        "operationId": "index_api_v1_source_review_get",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "pending",
+                "kept",
+                "ignored",
+                "missing",
+                "small"
+              ],
+              "type": "string",
+              "default": "pending",
+              "title": "Group"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 180,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 10000000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/source-review/{source_id}": {
+      "post": {
+        "tags": [
+          "source-review"
+        ],
+        "summary": "Check",
+        "operationId": "check_api_v1_source_review__source_id__post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0,
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileReviewChoice"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/site-rules/covers": {
       "post": {
         "tags": [
@@ -35666,6 +35789,31 @@
           "revision"
         ],
         "title": "LibrarySeenInput"
+      },
+      "FileReviewChoice": {
+        "properties": {
+          "stamp": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Stamp"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "keep",
+              "ignore",
+              "reset"
+            ],
+            "title": "Action"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stamp",
+          "action"
+        ],
+        "title": "FileReviewChoice"
       }
     }
   }

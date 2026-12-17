@@ -2941,7 +2941,7 @@ export const DetailPage: React.FC = () => {
                 >
                   {arrivalId > 0 && arrivalId === copySourceId ? (
                     <span className="text-xs font-semibold text-[var(--ink)]">
-                      {fromTransfer
+                      {params.get('via') === 'review' ? '正在核对的文件' : fromTransfer
                         ? (sourceMeta.isPart ? `本次下载的分段（${sourceMeta.displayTitle}）` : '下载中心选中的版本')
                         : sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
                     </span>

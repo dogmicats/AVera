@@ -1587,6 +1587,9 @@ export const LibraryPage: React.FC = () => {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <StockFilter values={selectedCriteria} change={setCriterion} />
+                {isAdmin && !transport.isDemoMode() && stock !== 'missing' && (
+                  <GlassCapsule size="sm" onClick={() => navigate('/library/source-review')}>片源核对</GlassCapsule>
+                )}
                 {stock === 'missing' && owner > 0 && !transport.isDemoMode() && (
                   <HiddenMetadata key={memoryAccess.scope} total={cfg?.hidden_metadata_count ?? 0}
                     list={listHidden} restore={restoreHidden} />

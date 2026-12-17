@@ -48,6 +48,7 @@ from server.media.fingerprint import compute_oshash, compute_rel_path, probe_vid
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 from server.ingest.edition_alerts import FavouriteChanges
 from server.providers.fs_probe import PathState, probe_path
+from server.providers.local_evidence import LocalScanEvidence
 from server.providers.strm import compatible_reference, read_reference
 from server.scraper.affix_learner import AffixLearner
 
@@ -113,6 +114,11 @@ def is_sidecar_video_file(file_path: Path) -> bool:
 
 def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     """Safely remove bogus sources/items previously scanned from behind-the-scenes / trailers / fanart*.mp4."""
+    # A user who deliberately kept a file must be able to find it after a rescan.
+    with db.user_db() as conn:
+        preserved = {r[0] for r in conn.execute(
+            "SELECT DISTINCT source_id FROM personal_source_checks WHERE choice='kept' AND topic='clip'"
+        )}
     removed_sources = 0
     removed_items = 0
     with db.catalog_db() as conn:
@@ -123,7 +129,7 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
         affected_item_ids: set[int] = set()
         for r in rows:
             fp = str(r["file_path"] or "")
-            if fp and is_sidecar_video_file(Path(fp)):
+            if r["id"] not in preserved and fp and is_sidecar_video_file(Path(fp)):
                 bad_src_ids.append(int(r["id"]))
                 affected_item_ids.add(int(r["item_id"]))
         for sid in bad_src_ids:
@@ -562,6 +568,7 @@ class LocalDirProvider:
 
         # stat() may succeed even when opening a directory is denied. os.walk
         # silently drops such directories unless an error callback is supplied.
+        evidence = LocalScanEvidence(root, not is_cloud_mount and not is_targeted)
         failed_dirs: set[str] = set()
         unchanged: set[str] = set()
         root_failure = False
@@ -596,8 +603,11 @@ class LocalDirProvider:
                     continue
                 norm_dir = canonical_source_path(dp)
                 try:
-                    cur_mtime = int(dp.stat().st_mtime_ns)
+                    observed_dir = dp.stat()
+                    evidence.directory(dp, observed_dir)
+                    cur_mtime = int(observed_dir.st_mtime_ns)
                 except OSError:
+                    incomplete_dirs.add(norm_dir)
                     cur_mtime = 0
                 dir_mtimes[norm_dir] = cur_mtime
                 if prev_dir_mtimes is not None and not is_targeted:
@@ -611,7 +621,8 @@ class LocalDirProvider:
                         seen_paths.update(canonical_source_path(dp / name) for name in files
                                           if Path(name).suffix.lower() in VIDEO_EXTS)
                         files = [fn for fn in files if fn.lower().endswith(".strm")
-                                 or canonical_source_path(dp / fn) in confirmed_copies]
+                                 or canonical_source_path(dp / fn) in confirmed_copies
+                                 or canonical_source_path(dp / fn) in needs_revisit]
                         if not files:
                             continue
                         unchanged.add(norm_dir)
@@ -674,6 +685,12 @@ class LocalDirProvider:
                     "WHERE library_key=? AND is_strm=1 AND provider='strm'", (library_key,),
                 )
             }
+            needs_revisit = {
+                r[0] for r in conn.execute(
+                    "SELECT cs.file_path FROM catalog_sources cs WHERE cs.library_key=? AND cs.is_online=0",
+                    (library_key,),
+                )
+            } if prev_dir_mtimes and not is_cloud_mount else set()
             confirmed_copies = {
                 r["file_path"]: r for r in conn.execute(
                     "SELECT s.id,s.item_id,s.file_path,s.is_online,p.bytes,p.mtime_ns,p.sha256 "
@@ -716,6 +733,7 @@ class LocalDirProvider:
             previous = placeholders.get(norm_path)
             saved = confirmed_copies.get(norm_path)
             if saved:
+                st = None
                 # These copies have a durable, explicit work binding (including unnumbered
                 # clips). Never re-infer it from the exported file name or a sidecar.
                 from server.ingest.copy_files import digest_file, regular
@@ -731,6 +749,9 @@ class LocalDirProvider:
                     with self.db.catalog_db() as conn:
                         conn.execute("UPDATE catalog_sources SET is_online=?,updated_at=? WHERE id=? AND file_path=?",
                                      (int(ok), now, saved["id"], norm_path))
+                if ok and st is not None and evidence.disk:
+                    with self.db.catalog_db() as conn:
+                        evidence.remember(conn, saved["id"], file_path, st)
                 seen_paths.add(norm_path)
                 items_seen.add(saved["item_id"])
                 scanned += 1
@@ -761,6 +782,7 @@ class LocalDirProvider:
             ext = file_path.suffix.lower()
 
             is_strm = ext == ".strm"
+            file_stat = None
             oshash = ""
             video_width = 0
             video_height = 0
@@ -798,8 +820,8 @@ class LocalDirProvider:
                     file_stat = file_path.stat()
                     file_size = file_stat.st_size
                 except OSError:
-                    file_stat = None
-                    file_size = 0
+                    incomplete_dirs.add(canonical_source_path(file_path.parent))
+                    continue
                 if is_domain_companion(file_path, file_size):
                     # The parent number identifies the package, not this clip.
                     # Decide from the existing stat before opening any video.
@@ -940,6 +962,7 @@ class LocalDirProvider:
                              int(has_sub), existing_source["id"], existing_source["item_id"], norm_path),
                         )
                         seen_paths.add(norm_path)
+                        evidence.remember(conn, existing_source["id"], file_path, file_stat)
                         items_seen.add(int(existing_source["item_id"]))
                         scanned += 1
                         continue
@@ -948,10 +971,13 @@ class LocalDirProvider:
                 prev_srcs = []
                 if not existing_source and oshash and not is_cloud_mount and not is_strm:
                     prev_srcs = conn.execute(
-                        "SELECT cs.id, cs.item_id, cs.file_path, cs.library_key, ci.canonical_key, ci.is_non_standard "
+                        "SELECT cs.id,cs.item_id,cs.file_path,cs.file_size,cs.updated_at,cs.library_key,"
+                        "ci.canonical_key,ci.is_non_standard,sl.root_identity,sl.file_identity,"
+                        "EXISTS(SELECT 1 FROM local_copy_proofs WHERE local_source_id=cs.id) AS verified_copy "
                         "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
-                        "WHERE cs.oshash = ? AND cs.provider = ? ORDER BY cs.id ASC",
-                        (oshash, source_provider),
+                        "LEFT JOIN source_locations sl ON sl.source_id=cs.id "
+                        "WHERE cs.oshash=? AND cs.provider=? AND cs.file_size=? ORDER BY cs.id",
+                        (oshash, source_provider, file_size),
                     ).fetchall()
             if prev_srcs:
                 for ps in prev_srcs:
@@ -964,32 +990,39 @@ class LocalDirProvider:
                     if not identity.is_non_standard and ps_ns == 0 and ps_ck != identity.canonical_key:
                         continue
                     if old_fp and canonical_source_path(old_fp) != norm_path:
-                        old_probe = probe_path(old_fp)
-                        if old_probe.state == PathState.MISSING:
-                            # Confirmed move or rename! Heal in-place.
+                        if (not is_path_on_cloud_mount(old_fp, excluded_mounts)
+                                and evidence.can_move(ps, file_path, file_stat, library_key)
+                                and probe_path(old_fp).state == PathState.MISSING):
                             moved_source_id = int(ps["id"])
                             healed_item_id = int(ps["item_id"])
                             healed_ck = str(ps["canonical_key"])
-                            healed_moved_files += 1
                             break
-                        else:
-                            # Byte-identical duplicate copy sitting alongside the original -> bind to same Work!
+                        # Keep separate source rows when a volume is unavailable
+                        # or the evidence only establishes a second copy.
+                        if healed_item_id is None:
                             healed_item_id = int(ps["item_id"])
                             healed_ck = str(ps["canonical_key"])
-                            deduped_oshash_copies += 1
-                            break
 
             if moved_source_id is not None:
                 with self.db.catalog_db() as conn:
-                    conn.execute(
-                        "UPDATE catalog_sources SET library_key = ?, file_path = ?, external_id = ?, "
-                        "rel_path = ?, is_online = 1, file_size = ?, updated_at = ? WHERE id = ?",
-                        (library_key, norm_path, norm_path, rel_path, int(file_size or 0), now, moved_source_id),
+                    moved = conn.execute(
+                        "UPDATE catalog_sources SET file_path=?,external_id=?,rel_path=?,is_online=1,updated_at=? "
+                        "WHERE id=? AND library_key=? AND file_path=? AND updated_at=? AND oshash=? AND item_id=?",
+                        (norm_path, norm_path, rel_path, now, moved_source_id, library_key, ps["file_path"],
+                         ps["updated_at"], oshash, healed_item_id),
                     )
+                    if not moved.rowcount:
+                        incomplete_dirs.add(canonical_source_path(file_path.parent))
+                        continue
+                    evidence.remember(conn, moved_source_id, file_path, file_stat)
+                    healed_moved_files += 1
                 seen_paths.add(norm_path)
                 items_seen.add(healed_item_id)
                 scanned += 1
                 continue
+
+            if healed_item_id is not None:
+                deduped_oshash_copies += 1
 
             # Lightweight local ffprobe ONLY for local non-cloud unscraped non-standard files (gets duration & portrait/landscape!)
             if not is_cloud_mount and not is_strm and identity.is_non_standard and not has_nfo and file_size >= 16_384:
@@ -1230,6 +1263,7 @@ class LocalDirProvider:
                     video_width=video_width,
                     video_height=video_height,
                 )
+                evidence.remember(conn, source_id, file_path, file_stat)
                 if probed_duration and file_stat is not None:
                     from server.domains.file_facts import record
                     record(conn, source_id, pmeta, file_stat.st_mtime_ns)
@@ -1301,12 +1335,15 @@ class LocalDirProvider:
         marked_offline = 0
         mount_protected = 0
         offline_ids = []
-        if not failed_dirs and effective_limit == 0 and not is_targeted and not is_cloud_mount and not truncated:
+        if not failed_dirs and not incomplete_dirs and effective_limit == 0 and not is_targeted and not is_cloud_mount and not truncated:
             with self.db.catalog_db() as conn:
                 existing_rows = conn.execute(
-                    "SELECT id, file_path, updated_at FROM catalog_sources WHERE library_key = ? AND is_online = 1",
+                    "SELECT cs.id,cs.file_path,cs.updated_at,cs.is_online,sl.root_identity,sl.file_identity,sl.folder_identity "
+                    "FROM catalog_sources cs LEFT JOIN source_locations sl ON sl.source_id=cs.id "
+                    "WHERE cs.library_key=? AND (cs.is_online=1 OR sl.source_id IS NOT NULL)",
                     (library_key,),
                 ).fetchall()
+            absent = []
             for r in existing_rows:
                 if stop_event is not None and stop_event.is_set():
                     return interrupted()
@@ -1314,7 +1351,10 @@ class LocalDirProvider:
                         and not is_path_on_cloud_mount(r["file_path"], excluded_mounts)):
                     fp = probe_path(r["file_path"])
                     if fp.state == PathState.MISSING:
-                        offline_ids.append((now, r["id"], r["file_path"], r["updated_at"]))
+                        if r["is_online"]:
+                            offline_ids.append((now, r["id"], r["file_path"], r["updated_at"]))
+                        if r["root_identity"]:
+                            absent.append(r)
                     elif fp.state == PathState.MOUNT_UNAVAILABLE:
                         mount_protected += 1
             for offset in range(0, len(offline_ids), 50):
@@ -1326,6 +1366,25 @@ class LocalDirProvider:
                         "WHERE id = ? AND file_path=? AND updated_at=? AND is_online=1",
                         offline_ids[offset:offset + 50],
                     ).rowcount
+
+            if absent and not mount_protected and evidence.same_volume():
+                evidence.witness(existing_rows, seen_paths)
+                verified = []
+                for r in absent:
+                    if stop_event is not None and stop_event.is_set():
+                        return interrupted()
+                    if evidence.location_missing(r):
+                        verified.append((now, r["id"], r["file_path"], now if r["is_online"] else r["updated_at"]))
+                if verified and evidence.same_volume():
+                    if stop_event is not None and stop_event.is_set():
+                        return interrupted()
+                    with self.db.catalog_db() as conn:
+                        conn.executemany(
+                            "INSERT INTO source_observations(source_id,missing_at) "
+                            "SELECT id,? FROM catalog_sources WHERE id=? AND file_path=? AND updated_at=? AND is_online=0 "
+                            "ON CONFLICT(source_id) DO UPDATE SET missing_at=excluded.missing_at "
+                            "WHERE source_observations.missing_at=''", verified,
+                        )
 
         with self.db.catalog_db() as conn:
             conn.execute(

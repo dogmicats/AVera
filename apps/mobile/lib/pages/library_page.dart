@@ -19,6 +19,7 @@ import '../widgets/stills_wall.dart';
 import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
 import 'my_dramas.dart';
+import 'source_review.dart';
 
 /// Core Page #2: Library Tab (pixel-for-pixel 1:1 from amane-hap LibraryTab.ets + BrowseGrid.ets).
 ///
@@ -742,6 +743,16 @@ class _LibraryPageState extends State<LibraryPage> {
                       Navigator.of(ctx).pop();
                       Navigator.of(context).push(
                         MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                      );
+                    },
+                  ),
+                if (app.isLoggedIn && app.api.hasAuth && app.role.toLowerCase() == 'admin')
+                  VelvetChip(
+                    label: '片源核对',
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(builder: (_) => const MySourceReviewPage()),
                       );
                     },
                   ),

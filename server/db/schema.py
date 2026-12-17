@@ -1319,6 +1319,18 @@ END;
 """
 
 
+CATALOG_SCHEMA_V11 = """
+-- Stable filesystem evidence is collected only during ordinary local scans.
+-- Different or unavailable volumes never supply proof of an individual loss.
+CREATE TABLE IF NOT EXISTS source_locations (
+    source_id INTEGER PRIMARY KEY REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    root_identity TEXT NOT NULL,
+    folder_identity TEXT NOT NULL,
+    file_identity TEXT NOT NULL
+);
+"""
+
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1331,6 +1343,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (8, "Retired catalog IDs and indexed metadata provenance", CATALOG_SCHEMA_V8),
     (9, "Recover missing LTX marks from registered source names", ""),
     (10, "Per-file measurements and independent catalog activity dates", CATALOG_SCHEMA_V10),
+    (11, "Local source identity for conservative missing-file review", CATALOG_SCHEMA_V11),
 ]
 
 USER_SCHEMA_V7 = """
@@ -2025,6 +2038,19 @@ CREATE TABLE IF NOT EXISTS drama_library_follows (
 """
 
 
+USER_SCHEMA_V31 = """
+CREATE TABLE IF NOT EXISTS personal_source_checks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_id INTEGER NOT NULL,
+    topic TEXT NOT NULL CHECK(topic IN ('clip','location')),
+    signature TEXT NOT NULL,
+    choice TEXT NOT NULL CHECK(choice IN ('kept','ignored')),
+    decided_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,source_id,topic)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2056,4 +2082,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (28, "Personal saved links, explicit destination rules and immutable transfer decisions", USER_SCHEMA_V28),
     (29, "Personal writing progress and receipts, never replay paid requests", USER_SCHEMA_V29),
     (30, "Per-user local series arrivals, independent of discovery feeds", USER_SCHEMA_V30),
+    (31, "Reversible personal review of a specific source and revision", USER_SCHEMA_V31),
 ]
