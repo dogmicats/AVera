@@ -2328,12 +2328,16 @@ export const StudioWallView: React.FC<{
   searchQuery: string;
   onSelectStudio: (studio: string) => void;
 }> = ({ contentType, searchQuery, onSelectStudio }) => {
-  const { data, isLoading } = useQuery({
-    queryKey: ['v1-category-studios', contentType, searchQuery.trim()],
-    queryFn: () => fetchCategoryStudiosV1(contentType, searchQuery.trim(), 160),
+  const { authUser } = useApp();
+  const { data, isLoading, isError, refetch, hasNextPage, fetchNextPage, isFetchingNextPage } = useInfiniteQuery({
+    queryKey: ['v1-category-studios', authUser?.id ?? authUser?.user_id, contentType, searchQuery.trim()],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchCategoryStudiosV1(contentType, searchQuery.trim(), 160, pageParam),
+    getNextPageParam: (last, _, offset) => last.items.length && offset + last.items.length < last.total
+      ? offset + last.items.length : undefined,
   });
-  const studios = data?.items ?? [];
-
+  const studios = [...new Map(data?.pages.flatMap(page => page.items.map(st => [st.studio, st] as const))).values()];
+  if (isError && !studios.length) return <GlassCapsule onClick={() => void refetch()}>厂牌读取失败，重试</GlassCapsule>;
   if (isLoading) {
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
@@ -2348,7 +2352,7 @@ export const StudioWallView: React.FC<{
   }
   return (
     <div className="space-y-3">
-      <div className="text-xs text-[var(--text-dim)] tabular-nums">共 {data?.total ?? studios.length} 个厂牌</div>
+      <div className="text-xs text-[var(--text-dim)] tabular-nums">已显示 {studios.length} / {data?.pages[0]?.total ?? studios.length} 个厂牌</div>
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
         {studios.map((st: StudioCardV1) => {
           const cover = st.preview_posters?.[0] || '';
@@ -2381,6 +2385,9 @@ export const StudioWallView: React.FC<{
           );
         })}
       </div>
+      {hasNextPage && <GlassCapsule disabled={isFetchingNextPage} onClick={() => void fetchNextPage()}>
+        {isFetchingNextPage ? '正在读取…' : isError ? '重试加载更多厂牌' : '加载更多厂牌'}
+      </GlassCapsule>}
     </div>
   );
 };

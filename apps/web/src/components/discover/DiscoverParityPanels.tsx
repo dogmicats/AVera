@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -31,6 +31,7 @@ import {
   fetchSeriesByTags,
   fetchTopFacetSuggestions,
   fetchVirtualFacets,
+  fetchTopFacetSuggestionsPage,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { channelLabel, ContentChannels } from '@/components/media/ContentChannels';
@@ -47,27 +48,20 @@ export const PrefixDictPanel: React.FC = () => {
   const navigate = useNavigate();
   const [letter, setLetter] = useState('ALL');
   const [prefixQ, setPrefixQ] = useState('');
-  const { data: browse } = useQuery({
-    queryKey: ['prefix-dict-source'],
-    queryFn: () => fetchBrowse({ limit: 500, offset: 0, sort: 'recent' }),
-  });
-
-  const prefixGroups = useMemo(() => {
-    const counts = new Map<string, { prefix: string; count: number; samplePoster?: string }>();
-    for (const item of browse?.items || []) {
-      const m = (item.number || '').toUpperCase().match(/^([A-Z]{2,8})[-_\s]?\d/);
-      if (!m) continue;
-      const pfx = m[1];
-      const prev = counts.get(pfx);
-      if (prev) {
-        prev.count += 1;
-      } else {
-        counts.set(pfx, { prefix: pfx, count: 1, samplePoster: item.poster || item.fanart });
+  const { authUser } = useApp();
+  const { data: prefixGroups = [], isLoading, isError, refetch } = useQuery({
+    queryKey: ['prefix-dict', authUser?.id ?? authUser?.user_id],
+    queryFn: async ({ signal }) => {
+      const groups = new Map<string, { prefix: string; count: number }>();
+      for (let offset = 0; !signal.aborted;) {
+        const page = await fetchTopFacetSuggestionsPage('prefix', '', 200, offset);
+        for (const item of page.items) groups.set(item.name, { prefix: item.name, count: item.count });
+        offset += page.items.length;
+        if (!page.has_more || !page.items.length) break;
       }
-    }
-    return [...counts.values()].sort((a, b) => b.count - a.count || a.prefix.localeCompare(b.prefix));
-  }, [browse]);
-
+      return [...groups.values()];
+    },
+  });
   const filtered = prefixGroups.filter((g) => {
     if (prefixQ.trim() && !g.prefix.includes(prefixQ.trim().toUpperCase())) return false;
     if (letter === 'ALL') return true;
@@ -85,7 +79,7 @@ export const PrefixDictPanel: React.FC = () => {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (prefixQ.trim()) navigate(`/library?q=${encodeURIComponent(`${prefixQ.trim().toUpperCase()}-`)}`);
+              if (prefixQ.trim()) navigate(`/library?prefix=${encodeURIComponent(prefixQ.trim().toUpperCase())}`);
             }}
             className="flex items-center gap-1.5"
           >
@@ -124,7 +118,7 @@ export const PrefixDictPanel: React.FC = () => {
         ))}
       </div>
 
-      {filtered.length === 0 ? (
+      {isLoading ? '正在读取前缀…' : isError ? <GlassCapsule onClick={() => void refetch()}>读取失败，重试</GlassCapsule> : filtered.length === 0 ? (
         <EmptyGlassState icon={<Hash className="w-6 h-6" />} title="该字母下暂无番号前缀" />
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
@@ -132,7 +126,7 @@ export const PrefixDictPanel: React.FC = () => {
             <button
               key={g.prefix}
               type="button"
-              onClick={() => navigate(`/library?q=${encodeURIComponent(`${g.prefix}-`)}`)}
+              onClick={() => navigate(`/library?prefix=${encodeURIComponent(g.prefix)}&prefix_exact=1`)}
               className="glass-card p-3.5 text-left hover:border-[var(--ink)] cursor-pointer flex items-center justify-between gap-2"
             >
               <span className="text-sm font-bold text-white font-mono">{g.prefix}</span>
@@ -219,7 +213,7 @@ export const SwipeDiscoveryPanel: React.FC = () => {
 
   const { data: mediaRes } = useQuery({
     queryKey: ['swipe-media'],
-    queryFn: () => fetchBrowse({ sort: 'random', limit: 40 }),
+    queryFn: () => fetchBrowse({ sort: 'random', limit: 40, onlineOnly: true }),
     enabled: kind === 'media',
   });
   const { data: actorRes } = useQuery({
@@ -347,9 +341,12 @@ export const SwipeDiscoveryPanel: React.FC = () => {
               <GlassCapsule size="md" onClick={() => setIdx((i) => i + 1)}>
                 <SkipForward className="w-4 h-4" /> 跳过
               </GlassCapsule>
-              <GlassCapsule size="md" onClick={() => navigate(`/play/${curMedia.id}`)}>
+              {curMedia.source_count === 0 || curMedia.is_online === false ?
+                <GlassCapsule size="md" onClick={() => navigate(`/item/${curMedia.id}?tab=files`)}>
+                  {curMedia.source_count === 0 ? '仅有资料 · 查看详情' : '暂时离线 · 查看文件'}
+                </GlassCapsule> : <GlassCapsule size="md" onClick={() => navigate(`/play/${curMedia.id}`)}>
                 <Play className="w-4 h-4 fill-current text-[var(--ink)]" /> 立即播放
-              </GlassCapsule>
+              </GlassCapsule>}
               <GlassCapsule
                 size="md"
                 disabled={!tonight.available}
@@ -405,7 +402,9 @@ export const SwipeDiscoveryPanel: React.FC = () => {
           </div>
         </div>
       ) : (
-        <EmptyGlassState title="暂无可划卡片源" />
+        <EmptyGlassState title={kind === 'media' ? '暂无在线片源' : '暂无演员资料'}
+          desc={kind === 'media' ? '只有资料或暂时离线的作品仍可在片库查看。' : undefined}
+          action={<GlassCapsule onClick={() => navigate(kind === 'media' ? '/library' : '/actors')}>去浏览</GlassCapsule>} />
       )}
     </div>
   );
@@ -415,11 +414,12 @@ export const SwipeDiscoveryPanel: React.FC = () => {
  * 4. 自建虚拟分类管理（继承旧仓 SelfFacetPage）
  * ========================================================================= */
 export const VirtualFacetsPanel: React.FC = () => {
-  const { pushToast } = useApp();
-  const [kind, setKind] = useState<'tag' | 'series' | 'studio'>('tag');
+  const { pushToast, authUser } = useApp();
+  const [saving, setSaving] = useState(false);
+  const [kind, setKind] = useState<'tag' | 'series'>('tag');
   const [name, setName] = useState('');
-  const { data: list = [], refetch } = useQuery({
-    queryKey: ['v1-virtual-facets'],
+  const { data: list = [], refetch, isError, isLoading } = useQuery({
+    queryKey: ['v1-virtual-facets', authUser?.id ?? authUser?.user_id],
     queryFn: fetchVirtualFacets,
     enabled: !transport.isDemoMode(),
   });
@@ -429,7 +429,7 @@ export const VirtualFacetsPanel: React.FC = () => {
       <SectionHeader
         title="自建分类"
         badge={`${list.length} 个`}
-        subtitle="不改动原片文件，按个人偏好自由创建专属标签、系列或厂牌分类"
+        subtitle="可自建标签和系列。厂牌来自影片资料，可在片库按厂牌浏览。"
       />
       <div className="flex flex-wrap gap-2 text-xs">
         <select
@@ -439,28 +439,36 @@ export const VirtualFacetsPanel: React.FC = () => {
         >
           <option value="tag" className="bg-[var(--bg-raised)]">自建标签</option>
           <option value="series" className="bg-[var(--bg-raised)]">自建系列</option>
-          <option value="studio" className="bg-[var(--bg-raised)]">自建厂牌</option>
         </select>
         <input
-          value={name}
+          maxLength={60} disabled={saving} value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="输入自建分类名称…"
           className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
         />
         <PrimaryCta
           size="sm"
-          disabled={!name.trim()}
+          disabled={saving || !name.trim()}
           onClick={async () => {
-            await createVirtualFacet(kind, name.trim());
-            setName('');
-            pushToast('自建虚拟分类已创建', 'accent');
-            await refetch();
+            if (list.some(v => v.kind === kind && v.name === name.trim())) {
+              pushToast('已存在同名分类。', 'info');
+              return;
+            }
+            setSaving(true);
+            try {
+              await createVirtualFacet(kind, name.trim());
+              setName('');
+              pushToast('分类已保存', 'accent');
+              await refetch();
+            } catch {
+              pushToast('保存失败，请检查是否与片库分类重名，或稍后重试。', 'danger');
+            } finally { setSaving(false); }
           }}
         >
           <Plus className="w-3.5 h-3.5" /> 新建分类
         </PrimaryCta>
       </div>
-      {list.length === 0 ? (
+      {isLoading ? '正在读取…' : isError ? <GlassCapsule onClick={() => void refetch()}>分类读取失败，重试</GlassCapsule> : list.length === 0 ? (
         <EmptyGlassState icon={<FolderPlus className="w-6 h-6" />} title="暂未创建自定义虚拟分类" />
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
@@ -475,9 +483,12 @@ export const VirtualFacetsPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={async () => {
-                  await deleteVirtualFacet(String(vf.kind), String(vf.name));
-                  pushToast('已删除该虚拟分类', 'info');
-                  await refetch();
+                  if (!window.confirm(`删除自建分类「${String(vf.name)}」？不会删除影片文件。`)) return;
+                  try {
+                    await deleteVirtualFacet(String(vf.kind), String(vf.name));
+                    pushToast('已删除分类', 'info');
+                    await refetch();
+                  } catch { pushToast('分类未能删除，请刷新后重试。', 'danger'); }
                 }}
                 className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
               >

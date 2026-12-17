@@ -198,6 +198,7 @@ export const LibraryPage: React.FC = () => {
   const seriesCollapse = seriesChannel ? urlView !== 'episodes' : false;
   const setChannelView = (nextView: string, extra?: Record<string, string>) => {
     const next = new URLSearchParams(searchParams);
+    next.delete('episodes_of');
     next.delete('creator');
     next.delete('creator_order');
     next.delete('unassigned');
@@ -575,7 +576,8 @@ export const LibraryPage: React.FC = () => {
 
   // Personal lists, existing saved groups and direct links keep their full
   // scope. Ordinary library browsing separates uncollected records by default.
-  const defaultStock = activeGroupKey || collectionId || facetName || savedView || watchLaterOnly || effectiveQuery
+  const exactPrefix = searchParams.get('prefix_exact') === '1' && !!prefix && prefix === searchParams.get('prefix');
+  const defaultStock = exactPrefix || activeGroupKey || collectionId || facetName || savedView || watchLaterOnly || effectiveQuery
     || (cfg?.content_types?.length && cfg.owned_counts && !Object.values(cfg.owned_counts).some(Boolean)) ? 'all' : 'owned';
   const stock = criteria.stock || defaultStock;
   const selectedCriteria = { ...criteria, stock };
@@ -588,6 +590,8 @@ export const LibraryPage: React.FC = () => {
       q: effectiveQuery,
       contentType,
       seriesCollapse: seriesChannel && seriesCollapse,
+      prefixExact: exactPrefix,
+      episodeGroup: seriesChannel && !seriesCollapse ? searchParams.get('episodes_of') || undefined : undefined,
       groupKey: activeGroupKey,
       qmode,
       sort,
@@ -1499,9 +1503,10 @@ export const LibraryPage: React.FC = () => {
                 <GlassCapsule size="sm" active={seriesCollapse} onClick={() => setChannelView('series')}>
                   按系列折叠
                 </GlassCapsule>
-                <GlassCapsule size="sm" active={!seriesCollapse} onClick={() => setChannelView('episodes')}>
+                <GlassCapsule size="sm" active={!seriesCollapse && !browseQuery.episodeGroup} onClick={() => setChannelView('episodes')}>
                   全部单集
                 </GlassCapsule>
+                {browseQuery.episodeGroup && <GlassCapsule size="sm" active onClick={() => navigate(-1)}>返回系列</GlassCapsule>}
               </div>
             ) : null}
           </div>
@@ -2190,11 +2195,13 @@ export const LibraryPage: React.FC = () => {
                             fileFactsSort={sort}
                             onQuickFav={handleQuickFav}
                           />
-                          {item.series_episode_count && item.series_episode_count > 1 ? (
-                            <span className="pointer-events-none absolute top-2 left-2 z-10 px-2 py-0.5 rounded-full text-[11px] font-bold bg-[var(--accent)] text-[var(--on-accent)] shadow-md tabular-nums">
-                              共 {item.series_episode_count} 集
-                              {item.series_watched_count ? ` · 已看 ${item.series_watched_count}` : ''}
-                            </span>
+                          {item.series_episode_count && item.episode_group_key ? (
+                            <button type="button" onClick={() => setChannelView('episodes', { episodes_of: item.episode_group_key! })}
+                              className="absolute top-2 left-2 max-w-[90%] z-10 px-2 py-1 rounded-xl text-[11px] font-bold bg-[var(--accent)] text-[var(--on-accent)] shadow-md tabular-nums">
+                              已收 {item.series_episode_count} 集
+                              {item.series_numbers?.length ? ` · 第 ${item.series_numbers.join('、')} 集` : ''}
+                              {item.series_gaps?.length ? ` · 缺 ${item.series_gaps.slice(0, 3).join('、')}${item.series_gaps.length > 3 ? '…' : ''}` : ''} ›
+                            </button>
                           ) : null}
                         </div>
                       ))}

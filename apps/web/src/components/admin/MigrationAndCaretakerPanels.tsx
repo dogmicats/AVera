@@ -212,9 +212,9 @@ export const CaretakerPanel: React.FC = () => {
       {incidents.length > 0 ? (
         <div className="glass-card p-6 space-y-4 border-amber-400/35">
           <SectionHeader
-            title="待处理异常与 SLA 看门狗告警"
+            title="有任务需要处理"
             badge={`${incidents.length} 条`}
-            subtitle="遵循可行动异常原则：每条均附人话原因、影响范围、一键解法与脱敏 MCP 交接包"
+            subtitle="每条先说明原因和影响，可按需重试或查看脱敏诊断"
           />
           <div className="space-y-3">
             {incidents.map((inc) => (
@@ -232,22 +232,22 @@ export const CaretakerPanel: React.FC = () => {
                       <Play className="w-3 h-3" /> 立即重试
                     </GlassCapsule>
                     <GlassCapsule size="sm" onClick={() => void openDiagnostics(inc.id, inc.title)}>
-                      <ClipboardCopy className="w-3 h-3" /> 脱敏 MCP 诊断包
+                      <ClipboardCopy className="w-3 h-3" /> 脱敏诊断
                     </GlassCapsule>
                   </div>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
                   <div className="p-2.5 rounded-xl bg-black/30">
-                    <div className="text-[10px] text-[var(--text-faint)]">人话原因</div>
-                    <div className="text-white/90 mt-0.5">{inc.reason || '任务超时或上游不可达'}</div>
+                    <div className="text-[10px] text-[var(--text-faint)]">原因</div>
+                    <div className="text-white/90 mt-0.5">{inc.reason || '原因暂未确认'}</div>
                   </div>
                   <div className="p-2.5 rounded-xl bg-black/30">
                     <div className="text-[10px] text-[var(--text-faint)]">影响范围</div>
-                    <div className="text-white/90 mt-0.5">{inc.impact || '仅影响该后台例行维护，不影响正常观影'}</div>
+                    <div className="text-white/90 mt-0.5">{inc.impact || '暂时无法确认影响范围'}</div>
                   </div>
                   <div className="p-2.5 rounded-xl bg-black/30">
-                    <div className="text-[10px] text-[var(--text-faint)]">推荐解法</div>
-                    <div className="text-[var(--ink)] mt-0.5">{inc.fix_hint || '检查代理通道或点击右侧「立即重试」'}</div>
+                    <div className="text-[10px] text-[var(--text-faint)]">处理建议</div>
+                    <div className="text-[var(--ink)] mt-0.5">{inc.fix_hint || '可尝试「立即重试」，若仍未恢复可查看「脱敏诊断」'}</div>
                   </div>
                 </div>
               </div>

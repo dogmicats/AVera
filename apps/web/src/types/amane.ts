@@ -36,6 +36,10 @@ export interface MediaItem {
   publisher?: string;
   series?: string;
   series_episode_count?: number;
+  series_gaps?: number[];
+  series_numbers?: string[];
+  episode_group_key?: string;
+  compilation_count?: number;
   series_watched_count?: number;
   series_episodes?: unknown[];
   director?: string;

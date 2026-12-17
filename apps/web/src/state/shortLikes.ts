@@ -1,3 +1,4 @@
+import { withdrawShortLike } from '@/api/client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { transport } from '@/adapters/transport';
 import { useApp } from '@/state/appStore';
@@ -11,7 +12,15 @@ const SCOPED_LIKED_SHORTS_PREFIX = 'avera.web.shorts.liked.v3.scope:';
 const PREVIEW_LIKED_SHORTS_KEY = 'avera.web.shorts.liked.v3.preview';
 const LEGACY_MATCH_WINDOW_MS = 2 * 60 * 1000;
 
+type Moment = {meta_id: number; file_key?: string; start: number};
+export function shortKey(it: Moment) {
+  return JSON.stringify([it.meta_id, it.file_key || '', Math.round(it.start * 1000)]);
+}
+
 export interface LikedShortRecord {
+  file_key?: string;
+  canonical_key?: string;
+  feedback_id?: number;
   meta_id: number;
   number: string;
   title: string;
@@ -77,6 +86,9 @@ function normalizeLikedShortRecord(raw: unknown): LikedShortRecord | null {
   const likedAt = typeof r.liked_at === 'string' ? r.liked_at : '';
   return {
     meta_id: metaId,
+    file_key: typeof r.file_key === 'string' && /^f[1-9][0-9]*$/.test(r.file_key) ? r.file_key : undefined,
+    canonical_key: typeof r.canonical_key === 'string' ? r.canonical_key : undefined,
+    feedback_id: typeof r.feedback_id === 'number' ? r.feedback_id : undefined,
     number,
     title,
     ...(poster ? { poster } : {}),
@@ -87,11 +99,11 @@ function normalizeLikedShortRecord(raw: unknown): LikedShortRecord | null {
 }
 
 function dedupeAndCapRecords(records: LikedShortRecord[]): LikedShortRecord[] {
-  const seen = new Set<number>();
+  const seen = new Set<string>();
   const out: LikedShortRecord[] = [];
   for (const rec of records) {
-    if (seen.has(rec.meta_id)) continue;
-    seen.add(rec.meta_id);
+    if (seen.has(shortKey(rec))) continue;
+    seen.add(shortKey(rec));
     out.push(rec);
     if (out.length >= MAX_LIKED_SHORTS) break;
   }
@@ -234,7 +246,7 @@ export interface UseScopedShortLikesOptions {
 
 export function useScopedShortLikes(options: UseScopedShortLikesOptions = {}) {
   const { enableMigration = true } = options;
-  const { authUser, transportCfg } = useApp();
+  const { authUser, transportCfg, pushToast } = useApp();
   const isDemoMode = transportCfg.mode === 'demo' || transport.isDemoMode();
 
   const rawScope = useMemo(
@@ -309,22 +321,40 @@ export function useScopedShortLikes(options: UseScopedShortLikesOptions = {}) {
 
   const likedIdSet = useMemo(() => new Set(records.map((r) => r.meta_id)), [records]);
 
-  const isLiked = useCallback((metaId: number) => likedIdSet.has(metaId), [likedIdSet]);
+  const isLiked = useCallback((item: Moment) => records.some(r => shortKey(r) === shortKey(item)), [records]);
+  const withdraw = useCallback((item: LikedShortRecord) => {
+    if (!item.feedback_id || !item.canonical_key) return;
+    void withdrawShortLike(item.feedback_id, item.canonical_key).catch(() =>
+      pushToast('本机已移出，推荐反馈未能撤回。', 'info'));
+  }, [pushToast]);
+  const linkReceipt = useCallback((item: ShortsItem, stamp: string, feedbackId: number) => {
+    if (!feedbackId || !scope || activeStorageKeyRef.current !== scope.storageKey) return;
+    const saved = recordsRef.current.find(r => shortKey(r) === shortKey(item) && r.liked_at === stamp);
+    if (!saved) {
+      if (item.canonical_key) void withdrawShortLike(feedbackId, item.canonical_key).catch(() =>
+        pushToast('已移出本机记录，推荐反馈未能撤回。', 'info'));
+      return;
+    }
+    const next = recordsRef.current.map(r => r === saved ? {...r, feedback_id:feedbackId} : r);
+    writeScopedShortLikes(scope, next);
+    recordsRef.current = next;
+    setState({storageKey:scope.storageKey, records:next});
+  }, [scope, pushToast]);
 
   const toggleLikeShort = useCallback(
-    (item: ShortsItem, forceLike = false): { liked: boolean; changed: boolean } => {
+    (item: ShortsItem, forceLike = false): { liked: boolean; changed: boolean; stamp?: string } => {
       if (!scope) return { liked: false, changed: false };
       const mid = item.meta_id;
       const base = recordsRef.current;
-      const already = base.some((r) => r.meta_id === mid);
+      const already = base.find(r => shortKey(r) === shortKey(item));
       if (forceLike && already) {
         return { liked: true, changed: false };
       }
-      const removing = already && !forceLike;
-      const filtered = base.filter((r) => r.meta_id !== mid);
+      const removing = Boolean(already && !forceLike);
+      const filtered = base.filter(r => r !== already);
       if (!removing) {
         filtered.unshift({
-          meta_id: mid,
+          meta_id: mid, file_key: item.file_key, canonical_key: item.canonical_key,
           number: item.number,
           title: item.title,
           poster: item.cover || item.thumb || item.poster,
@@ -334,35 +364,40 @@ export function useScopedShortLikes(options: UseScopedShortLikesOptions = {}) {
         });
       }
       const next = dedupeAndCapRecords(filtered);
+      if (!writeScopedShortLikes(scope, next)) {
+        pushToast('保存失败，请检查浏览器存储权限。', 'danger');
+        return { liked: Boolean(already), changed: false };
+      }
+      if (removing && already) withdraw(already);
       bumpScopeMutationVersion(scope.storageKey);
-      writeScopedShortLikes(scope, next);
       recordsRef.current = next;
       setState({ storageKey: scope.storageKey, records: next });
-      return { liked: !removing, changed: true };
+      return { liked: !removing, changed: true, stamp: next[0]?.liked_at };
     },
-    [scope],
+    [scope, pushToast, withdraw],
   );
 
   const removeLikedShort = useCallback(
-    (metaId: number): boolean => {
+    (item: LikedShortRecord): boolean => {
       if (!scope) return false;
       const base = recordsRef.current;
-      const next = base.filter((r) => r.meta_id !== metaId);
+      const next = base.filter(r => shortKey(r) !== shortKey(item));
       if (!writeScopedShortLikes(scope, next)) {
         return false;
       }
       bumpScopeMutationVersion(scope.storageKey);
       recordsRef.current = next;
       setState({ storageKey: scope.storageKey, records: next });
+      withdraw(item);
       return true;
     },
-    [scope],
+    [scope, pushToast, withdraw],
   );
 
   return {
     scope,
     records,
-    likedIdSet,
+    likedIdSet, linkReceipt,
     isLiked,
     toggleLikeShort,
     removeLikedShort,

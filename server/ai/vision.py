@@ -690,7 +690,7 @@ class VisionIntelligenceService:
         self._coverage = TTLCache(30, 8)
         self._wardrobe_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe")
         self.actor_photos = None
-        self._vc_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._vc_summary_cache: tuple[float, int | None, list[dict[str, Any]]] | None = None
         self._auto_backfill_kicked = False
         self._vision_start_lock = threading.Lock()
         self.browse_priority = lambda: ([], [])
@@ -1087,17 +1087,27 @@ class VisionIntelligenceService:
             "placeholders": placeholders,
         }
 
-    def list_visual_channels(self, *, with_previews: bool = True,
+    @staticmethod
+    def _channel_scope(user_id):
+        # Original custom-* inserts omitted user_id, whose SQL default was 1.
+        # They have no ownership proof. Leave the rows intact for later reconciliation.
+        return ("(is_preset=1 OR (user_id=? AND is_preset=0 AND "
+                "(slug GLOB 'personal-*' OR slug GLOB 'legacy-vc-*' OR user_id<>1)))",
+                (user_id,))
+
+    def list_visual_channels(self, *, user_id: int | None = None, with_previews: bool = True,
                              allowed_library_keys: set[str] | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
         cache = self._vc_summary_cache
-        if allowed_library_keys is None and with_previews and cache and cache[0] > now:
-            return cache[1]
+        if allowed_library_keys is None and with_previews and cache and cache[0] > now and cache[1] == user_id:
+            return cache[2]
 
+        scope, owner = self._channel_scope(user_id)
         preset_by_slug = {c["id"]: c for c in PRESET_VISUAL_CHANNELS}
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT id, slug, name, prompt_text AS prompt, is_preset, created_at FROM visual_channels ORDER BY is_preset DESC, id ASC"
+                "SELECT id, slug, name, prompt_text AS prompt, is_preset, created_at FROM visual_channels "
+                f"WHERE {scope} ORDER BY is_preset DESC, id ASC", owner
             ).fetchall()
             attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims'").fetchone()[0])
 
@@ -1165,7 +1175,7 @@ class VisionIntelligenceService:
                 # Fast single-pass C-level substring match (zero per-row regex/json overhead -> <200ms for 55 channels!)
                 specs = []
                 for d in out:
-                    _, kws, tmood, tvtags, tstyles = self._resolve_channel_spec(str(d["id"]))
+                    _, kws, tmood, tvtags, tstyles = self._resolve_channel_spec(str(d["id"]), user_id=user_id)
                     low_kws = tuple(dict.fromkeys(k.strip().lower() for k in kws if k.strip()))
                     specs.append((d, low_kws, tmood, tvtags, tstyles, []))
 
@@ -1208,20 +1218,21 @@ class VisionIntelligenceService:
             except Exception:
                 pass
             if allowed_library_keys is None:
-                self._vc_summary_cache = (now + 300.0, out)
+                self._vc_summary_cache = (now + 300.0, user_id, out)
         return out
 
-    def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382") -> dict[str, Any]:
+    def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382", *, user_id: int) -> dict[str, Any]:
         nm = (name or "").strip()
         pr = (prompt or "").strip()
         if not nm or not pr:
             raise ValueError("请填写视觉频道名称与描述词")
         now = utc_now_iso()
-        slug = "custom-" + hashlib.sha256(f"{nm}|{now}".encode("utf-8")).hexdigest()[:10]
+        import secrets
+        slug = "personal-" + secrets.token_hex(16)
         with self.db.user_db() as uconn:
             cur = uconn.execute(
-                "INSERT INTO visual_channels(slug, name, prompt_text, is_preset, created_at) VALUES(?,?,?,0,?)",
-                (slug, nm, pr, now),
+                "INSERT INTO visual_channels(user_id, slug, name, prompt_text, is_preset, created_at) VALUES(?,?,?,?,0,?)",
+                (user_id, slug, nm, pr, now),
             )
             cid = int(cur.lastrowid)
         self._vc_summary_cache = None
@@ -1238,26 +1249,29 @@ class VisionIntelligenceService:
         prompt_text: str = "",
         color_hint: str = "#D95382",
         seed_still_urls: list[str] | None = None,
+        user_id: int,
     ) -> dict[str, Any]:
         pr = (prompt_text or query_text or "").strip()
-        return self.create_custom_channel(name=name, prompt=pr, color_hint=color_hint)
+        return self.create_custom_channel(name=name, prompt=pr, color_hint=color_hint, user_id=user_id)
 
-    def delete_visual_channel(self, channel_id: int | str) -> dict[str, Any]:
-        cid_s = str(channel_id or "").strip()
+    def delete_visual_channel(self, channel_id: int | str, *, user_id: int) -> dict[str, Any]:
+        ref = str(channel_id or "").strip()
+        field = "id" if ref.isascii() and ref.isdigit() else "slug"
+        scope, owner = self._channel_scope(user_id)
         with self.db.user_db() as uconn:
-            if cid_s.isdigit():
-                row = uconn.execute("SELECT id, is_preset FROM visual_channels WHERE id = ?", (int(cid_s),)).fetchone()
-            else:
-                row = uconn.execute("SELECT id, is_preset FROM visual_channels WHERE slug = ?", (cid_s,)).fetchone()
+            uconn.execute("BEGIN IMMEDIATE")
+            row = uconn.execute(f"SELECT id,is_preset FROM visual_channels WHERE {field}=? AND {scope}",
+                                (ref, *owner)).fetchone()
             if not row:
                 raise FileNotFoundError("视觉频道不存在")
-            if int(row["is_preset"] or 0) == 1:
+            if row["is_preset"]:
                 raise ValueError("内置视觉频道不可删除")
-            uconn.execute("DELETE FROM visual_channels WHERE id = ?", (int(row["id"]),))
+            uconn.execute("DELETE FROM visual_channels WHERE id=? AND user_id=? AND is_preset=0",
+                          (row["id"], user_id))
         self._vc_summary_cache = None
         return {"ok": True, "deleted_id": int(row["id"])}
 
-    def _resolve_channel_spec(self, prompt_or_channel: str) -> tuple[str, list[str], str, set[str], set[str]]:
+    def _resolve_channel_spec(self, prompt_or_channel: str, *, user_id=None, required=False) -> tuple[str, list[str], str, set[str], set[str]]:
         raw_q = (prompt_or_channel or "").strip()
         preset = next(
             (c for c in PRESET_VISUAL_CHANNELS if c["id"] == raw_q or c["name"] == raw_q),
@@ -1265,15 +1279,16 @@ class VisionIntelligenceService:
         )
         ch_name = preset["name"] if preset else raw_q
         if preset is None and raw_q:
+            scope, owner = self._channel_scope(user_id)
+            field = "id=?" if raw_q.isascii() and raw_q.isdigit() else "(slug=? OR name=?)"
+            params = (raw_q,) if field == "id=?" else (raw_q, raw_q)
             with self.db.user_db() as uconn:
-                if raw_q.isdigit():
-                    db_ch = uconn.execute(
-                        "SELECT slug, name, prompt_text FROM visual_channels WHERE id = ?", (int(raw_q),)
-                    ).fetchone()
-                else:
-                    db_ch = uconn.execute(
-                        "SELECT slug, name, prompt_text FROM visual_channels WHERE slug = ? OR name = ?", (raw_q, raw_q)
-                    ).fetchone()
+                db_ch = uconn.execute(
+                    f"SELECT slug,name,prompt_text FROM visual_channels WHERE {field} AND {scope} ORDER BY id LIMIT 1",
+                    (*params, *owner),
+                ).fetchone()
+            if not db_ch and required:
+                raise FileNotFoundError("视觉频道不存在")
             if db_ch:
                 slug = str(db_ch["slug"] or "")
                 ch_name = str(db_ch["name"] or raw_q)
@@ -1295,9 +1310,11 @@ class VisionIntelligenceService:
 
     def query_visual_channel(
         self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
+        user_id: int | None = None, require_channel: bool = False,
     ) -> dict[str, Any]:
         """Visual channel recall: fuses per-still visual style tags/features, ML cosine (when enabled), and film cues."""
-        ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(prompt_or_channel)
+        ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(
+            prompt_or_channel, user_id=user_id, required=require_channel)
         raw_terms = keywords or ([ch_name] if ch_name else [])
 
         model, queries = self.text_embeddings([" ".join(raw_terms)]) if raw_terms else ("", [])

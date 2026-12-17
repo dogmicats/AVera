@@ -147,6 +147,8 @@ export async function fetchHome(fresh = false, pool?: HeroPoolFilter): Promise<H
 export interface BrowseQueryParams {
   contentType?: string;
   seriesCollapse?: boolean;
+  episodeGroup?: string;
+  prefixExact?: boolean;
   groupKey?: string;
   actorIds?: number[];
   limit?: number;
@@ -241,6 +243,8 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
   if (params.contentType) sp.set('content_type', params.contentType);
+  if (params.prefixExact) sp.set('prefix_exact', '1');
+  if (params.episodeGroup) sp.set('episode_group_key', params.episodeGroup);
   if (params.seriesCollapse) sp.set('series_collapse', '1');
   if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
   if (params.sort) sp.set('sort', params.sort);
@@ -1427,7 +1431,7 @@ export async function addCustomPlotTag(
   });
 }
 
-export async function fetchPlotTagMedia(tagId: number): Promise<PlotTagMediaResp> {
+export async function fetchPlotTagMedia(tagId: number, page = 1): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
     return {
@@ -1451,7 +1455,7 @@ export async function fetchPlotTagMedia(tagId: number): Promise<PlotTagMediaResp
       })),
     };
   }
-  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?page=1&page_size=40`);
+  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?page=${page}&page_size=40`);
 }
 
 export async function fetchVisualChannels(): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {
@@ -1862,7 +1866,7 @@ export async function fetchShorts(limit = 24): Promise<ShortsItem[]> {
     play_direct: typeof it.play_direct === 'string' ? it.play_direct : undefined,
     play_remux: typeof it.play_remux === 'string' ? it.play_remux : undefined,
     hardsub: Boolean(it.hardsub),
-    wave_slot: typeof it.wave_slot === 'string' ? it.wave_slot : undefined,
+    wave_slot: String(it.wave_slot ?? 2),
     actor: typeof it.actor === 'string' ? it.actor : undefined,
     actor_img: typeof it.actor_img === 'string' ? it.actor_img : undefined,
     actor_id: typeof it.actor_id === 'number' ? it.actor_id : undefined,
@@ -1876,16 +1880,22 @@ export async function sendShortsFeedback(payload: {
   event: 'skip_fast' | 'complete' | 'like' | 'jump_full';
   watch_ms?: number;
   heat_level?: string;
-}): Promise<void> {
-  if (demo() || !payload.canonical_key) return;
-  try {
-    await transport.request('/api/v1/ai/shorts/feedback', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    // non-fatal telemetry
-  }
+}) {
+  if (demo() || !payload.canonical_key) return 0;
+  const level = Number(payload.heat_level);
+  const { event, ...body } = payload;
+  const result = await transport.request<{ feedback_id?: number }>('/api/v1/shorts/feedback', {
+    method: 'POST',
+    body: JSON.stringify({ ...body, action: event, heat_level: [1, 2, 3, 4].includes(level) ? level : 2 }),
+  });
+  return result.feedback_id || 0;
+}
+
+export async function withdrawShortLike(feedback_id: number, canonical_key: string) {
+  if (demo()) return;
+  await transport.request('/api/v1/shorts/feedback/withdraw', {
+    method: 'POST', body: JSON.stringify({ feedback_id, canonical_key }),
+  });
 }
 
 export async function fetchMinePage(

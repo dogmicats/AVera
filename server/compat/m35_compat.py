@@ -2709,8 +2709,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         )
 
     @router.get("/ai/visual-channels")
-    def compat_ai_vchannels(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.vision.list_visual_channels(allowed_library_keys=resolve_allowed_library_keys(ctx, _u))}
+    def compat_ai_vchannels(response: Response, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_u.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _u))}
 
     @router.get("/ai/contrast-blindbox")
     def compat_ai_blindbox(limit: int = 12, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2983,12 +2984,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         )
 
     @router.get("/visual-channels")
-    def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_visual_channels_list(response: Response, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
         allowed = resolve_allowed_library_keys(ctx, _u)
         st = ctx.vision.vision_reader_status(allowed) if allowed is not None else ctx.vision.vision_status()
         return {
             "ok": True,
-            "items": ctx.vision.list_visual_channels(with_previews=True, allowed_library_keys=allowed),
+            "items": ctx.vision.list_visual_channels(user_id=_u.user_id, with_previews=True, allowed_library_keys=allowed),
             "indexed_movies": int(st.get("indexed_movies") or 0),
             "indexed_attrs": int(st.get("indexed_attrs") or 0),
             "indexed_embeddings": int(st.get("indexed_embeddings") or 0),
@@ -3000,6 +3002,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = await request.json()
         try:
             return ctx.vision.create_visual_channel(
+                user_id=_u.user_id,
                 name=str((body or {}).get("name") or "").strip(),
                 prompt_text=str((body or {}).get("prompt_text") or (body or {}).get("prompt") or "").strip(),
                 query_text=str((body or {}).get("query_text") or (body or {}).get("query") or "").strip(),
@@ -3012,15 +3015,21 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.delete("/visual-channels/{channel_id}")
     def compat_visual_channels_delete(channel_id: str, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         try:
-            return ctx.vision.delete_visual_channel(channel_id)
+            return ctx.vision.delete_visual_channel(channel_id, user_id=_u.user_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/visual-channels/{channel_id}/stills")
-    def compat_visual_channel_stills(channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.vision.query_visual_channel(channel_id, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _u))
+    def compat_visual_channel_stills(response: Response, channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return ctx.vision.query_visual_channel(
+                channel_id, limit=limit, user_id=_u.user_id, require_channel=True,
+                allowed_library_keys=resolve_allowed_library_keys(ctx, _u))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "视觉频道不存在") from exc
 
     @router.post("/stills/similar")
     async def compat_stills_similar(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

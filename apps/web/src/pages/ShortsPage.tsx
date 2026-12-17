@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useApp } from '@/state/appStore';
+import { useLocation, useNavigationType, useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronDown,
   ChevronUp,
@@ -24,14 +25,28 @@ export { LIKED_SHORTS_META_KEY, type LikedShortRecord };
 
 export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
-  const [batchSeed, setBatchSeed] = useState(0);
-  const [index, setIndex] = useState(0);
+  const { isLiked, toggleLikeShort, linkReceipt, scope } = useScopedShortLikes();
+  const { pushToast } = useApp();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const cache = useQueryClient();
+  const key = scope?.storageKey;
+  const [saved] = useState(() => navigationType === 'POP'
+    ? cache.getQueryData<{batch: number; index: number}>(['reel-return', key, location.key]) : undefined);
+  const [batchSeed, setBatchSeed] = useState(saved?.batch ?? 0);
+  const [index, setIndex] = useState(saved?.index ?? 0);
+  const advanced = useRef(false);
+  const warned = useRef(false);
+  const feedbackFailed = useCallback(() => {
+    if (!warned.current) pushToast('推荐反馈未送达，仍可继续浏览。', 'info');
+    warned.current = true;
+  }, [pushToast]);
   const [muted, setMuted] = useState(true);
   const [paused, setPaused] = useState(false);
   const [clipElapsedSec, setClipElapsedSec] = useState(0);
   const [heartBurst, setHeartBurst] = useState(false);
   const [actorImgFailed, setActorImgFailed] = useState<Record<number, boolean>>({});
-  const { isLiked, toggleLikeShort } = useScopedShortLikes();
+
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const enteredAtRef = useRef<number>(Date.now());
@@ -39,12 +54,17 @@ export const ShortsPage: React.FC = () => {
   const clickTimerRef = useRef<number | null>(null);
   const burstTimerRef = useRef<number | null>(null);
 
-  const { data: items = [], isLoading, isFetching } = useQuery({
-    queryKey: ['shorts', batchSeed],
+  const { data: items = [], isLoading, isFetching, isError, refetch } = useQuery({
+    queryKey: ['shorts', key, location.key, batchSeed],
+    staleTime: Infinity,
     queryFn: () => fetchShorts(24),
   });
 
   const current = items[index];
+  React.useLayoutEffect(() => {
+    if (current) cache.setQueryData(['reel-return', key, location.key], { batch: batchSeed, index });
+    else if (items.length && index >= items.length) setIndex(0);
+  }, [current, index, items.length, batchSeed, cache, key, location.key]);
 
   const reportSkipIfFast = useCallback(() => {
     if (!current) return;
@@ -56,12 +76,14 @@ export const ShortsPage: React.FC = () => {
         event: 'skip_fast',
         watch_ms: watchMs,
         heat_level: current.wave_slot || 'mid',
-      });
+      }).catch(feedbackFailed);
     }
-  }, [current]);
+  }, [current, feedbackFailed]);
 
   const goNext = useCallback(
     (fromComplete = false) => {
+      if (!items.length || advanced.current) return;
+      advanced.current = true;
       if (!fromComplete) reportSkipIfFast();
       if (index + 1 < items.length) {
         setIndex((i) => i + 1);
@@ -79,12 +101,14 @@ export const ShortsPage: React.FC = () => {
   }, [reportSkipIfFast]);
 
   useEffect(() => {
+    advanced.current = false;
     enteredAtRef.current = Date.now();
     setClipElapsedSec(0);
     setPaused(false);
-  }, [current?.meta_id, current?.start]);
+  }, [current?.meta_id, current?.file_key, current?.start, batchSeed, index]);
 
   useEffect(() => {
+    if (!current) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'ArrowDown' || e.key === 'j') {
@@ -110,7 +134,7 @@ export const ShortsPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [goNext, goPrev]);
+  }, [goNext, goPrev, current]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -122,7 +146,7 @@ export const ShortsPage: React.FC = () => {
     const onTime = () => {
       const rel = Math.max(0, v.currentTime - current.start);
       setClipElapsedSec(rel);
-      if (current.dur > 0 && v.currentTime >= current.start + current.dur) {
+      if (!advanced.current && current.dur > 0 && v.currentTime >= current.start + current.dur) {
         const ck = current.canonical_key || current.number;
         if (ck) {
           void sendShortsFeedback({
@@ -130,7 +154,7 @@ export const ShortsPage: React.FC = () => {
             event: 'complete',
             watch_ms: Math.round(current.dur * 1000),
             heat_level: current.wave_slot || 'mid',
-          });
+          }).catch(feedbackFailed);
         }
         goNext(true);
       }
@@ -141,11 +165,11 @@ export const ShortsPage: React.FC = () => {
       v.removeEventListener('loadedmetadata', onLoaded);
       v.removeEventListener('timeupdate', onTime);
     };
-  }, [current, goNext]);
+  }, [current, goNext, feedbackFailed]);
 
   const toggleLike = useCallback(
     (item: ShortsItem, forceLike = false) => {
-      const { liked: nowLiked, changed } = toggleLikeShort(item, forceLike);
+      const { liked: nowLiked, changed, stamp } = toggleLikeShort(item, forceLike);
       if (changed && nowLiked) {
         const ck = item.canonical_key || item.number;
         if (ck) {
@@ -154,11 +178,12 @@ export const ShortsPage: React.FC = () => {
             event: 'like',
             watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
             heat_level: item.wave_slot || 'mid',
-          });
+          }).then((id) => { if (stamp) linkReceipt(item, stamp, id); })
+            .catch(() => pushToast('已保存在本机，推荐反馈未送达。', 'info'));
         }
       }
     },
-    [toggleLikeShort],
+    [toggleLikeShort, linkReceipt, pushToast],
   );
 
   const activeCueText = useMemo(() => {
@@ -168,17 +193,48 @@ export const ShortsPage: React.FC = () => {
     return hit ? hit.t : '';
   }, [current, clipElapsedSec]);
 
+  const touchStartYRef = useRef<number | null>(null);
+  const [videoWaiting, setVideoWaiting] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+
+  useEffect(() => {
+    setVideoWaiting(false);
+    setVideoFailed(false);
+  }, [current?.meta_id, current?.start, batchSeed]);
+
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current) window.clearTimeout(clickTimerRef.current);
+      if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
+    };
+  }, []);
+
   if (!isLoading && items.length === 0) {
+    const btnCls = 'inline-flex items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-4 py-2 text-sm text-inherit hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer';
     return (
-      <EmptyGlassState
-        icon={<Flame className="w-6 h-6" />}
-        title="暂时没得刷"
-        desc="服务端正在后台分析本地盘高光片段，稍候再来即可上下切换刷片"
-      />
+      <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-4">
+        <EmptyGlassState
+          icon={<Flame className="w-6 h-6" />}
+          title={isError ? '加载失败' : '暂时没得刷'}
+          desc={isError ? '未能获取刷一刷内容，请重试或前往片库查看' : '当前暂无可刷的高光片段，可先前往片库查看'}
+        />
+        <div className="flex items-center gap-3">
+          {isError && (
+            <button type="button" className={btnCls} disabled={isFetching} onClick={() => { void refetch(); }}>
+              <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
+              <span>{isFetching ? '重试中...' : '重试'}</span>
+            </button>
+          )}
+          <button type="button" className={btnCls} onClick={() => { navigate('/library'); }}>
+            <ExternalLink className="w-4 h-4" />
+            <span>去片库</span>
+          </button>
+        </div>
+      </div>
     );
   }
 
-  const liked = current ? isLiked(current.meta_id) : false;
+  const liked = current ? isLiked(current) : false;
   const posterUrl = transport.resolveMediaUrl(current?.cover || current?.thumb || current?.poster);
   const rawSignedStream = current
     ? current.play_direct || current.play_remux || transport.resolvePlayUrl(current.meta_id, current.file_key)
@@ -212,22 +268,6 @@ export const ShortsPage: React.FC = () => {
       }
     }, 220);
   };
-
-  const touchStartYRef = useRef<number | null>(null);
-  const [videoWaiting, setVideoWaiting] = useState(false);
-  const [videoFailed, setVideoFailed] = useState(false);
-
-  useEffect(() => {
-    setVideoWaiting(false);
-    setVideoFailed(false);
-  }, [current?.meta_id, current?.start, batchSeed]);
-
-  useEffect(() => {
-    return () => {
-      if (clickTimerRef.current) window.clearTimeout(clickTimerRef.current);
-      if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
-    };
-  }, []);
 
   const handleWheel: React.WheelEventHandler<HTMLDivElement> = (e) => {
     const now = Date.now();
@@ -430,10 +470,10 @@ export const ShortsPage: React.FC = () => {
                       event: 'jump_full',
                       watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
                       heat_level: current.wave_slot || 'mid',
-                    });
+                    }).catch(feedbackFailed);
                   }
                   const keyParam = current.file_key ? `&key=${encodeURIComponent(current.file_key)}` : '';
-                  navigate(`/play/${current.meta_id}?t=${Math.floor(current.start + curProgress)}${keyParam}`);
+                  navigate(`/play/${current.meta_id}?t=${(current.start + curProgress).toFixed(3)}${keyParam}`);
                 }}
               >
                 <ExternalLink className="w-3 h-3" /> 接着看正片

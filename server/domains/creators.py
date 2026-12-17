@@ -1474,6 +1474,7 @@ class CreatorHubService:
         content_type: str = "western",
         q: str = "",
         limit: int = 120,
+        offset: int = 0,
         allowed_library_keys: set[str] | None = None,
         sign_fn: Any | None = None,
     ) -> dict[str, Any]:
@@ -1506,7 +1507,8 @@ class CreatorHubService:
             grouped.setdefault(st, []).append(dict(r))
         ordered = sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))
         items = []
-        for st, lst in ordered[: max(1, min(300, int(limit or 120)))]:
+        offset = max(0, int(offset))
+        for st, lst in ordered[offset:offset + max(1, min(300, int(limit or 120)))]:
             posters = []
             for row in lst:
                 if len(posters) >= 3:

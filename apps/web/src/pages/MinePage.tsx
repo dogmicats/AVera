@@ -55,6 +55,8 @@ import {
   fetchMyComments,
   fetchSmartCollectionItems,
   fetchSmartCollections,
+  previewSmartCollection,
+  updateSmartCollection,
   fetchUpdateManifest,
   revokeCastToken,
 } from '@/api/averaV1';
@@ -861,11 +863,43 @@ function isQuickSaveMomentList(mp: { quick_save?: unknown }): boolean {
 function Collections() {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
+  const owner = authUser?.local_scope ?? authUser?.user_id ?? authUser?.id;
   const [creator, setCreator] = useState<Creator | null>(null);
   const [names, setNames] = useState({ folder: '', smart: '', moment: '' });
   const [smartMinRating, setSmartMinRating] = useState(4);
   const [smartMark, setSmartMark] = useState('中字');
+  const [editing, setEditing] = useState<number | null>(null);
+  const [original, setOriginal] = useState<Record<string, unknown>>({});
+  const [actor, setActor] = useState('');
+  const [tag, setTag] = useState('');
+  const [year, setYear] = useState('');
+  const [unwatched, setUnwatched] = useState(false);
+  const [preview, setPreview] = useState<{key: string; text: string}>();
+  const [checking, setChecking] = useState(false);
+  const form = React.useRef<HTMLFormElement>(null);
+  const rules = {
+    ...original, actor: actor.trim(), tag: tag.trim(), min_year: Number(year || 0), unwatched,
+    min_rating: smartMinRating,
+    marks: smartMark === '__existing' ? original.marks : smartMark ? [smartMark] : [],
+  };
+  const fingerprint = JSON.stringify([owner, rules]);
+  const configure = (id: number | null, name = '', existing: Record<string, unknown> = {}) => {
+    setEditing(id);
+    setOriginal(existing);
+    setNames(prev => ({...prev, smart: name}));
+    setActor(String(existing.actor || ''));
+    setTag(String(existing.tag || ''));
+    setYear(String(existing.min_year || ''));
+    setUnwatched(Boolean(existing.unwatched));
+    setSmartMinRating(id === null ? 4 : Number(existing.min_rating || 0));
+    const marks = existing.marks;
+    setSmartMark(id === null ? '中字' : !marks || (Array.isArray(marks) && !marks.length) ? ''
+      : Array.isArray(marks) && marks.length === 1 && ['中字', '无码', '破解', 'LTX'].includes(marks[0]) ? marks[0] : '__existing');
+    setPreview(undefined);
+    setCreator('smart');
+    window.requestAnimationFrame(() => form.current?.scrollIntoView({ block: 'center' }));
+  };
   const [saving, setSaving] = useState(false);
   const [renamingFolderId, setRenamingFolderId] = useState<number | null>(null);
   const [renamingFolderName, setRenamingFolderName] = useState('');
@@ -884,12 +918,12 @@ function Collections() {
 
   const folders = useQuery({ queryKey: ['collections'], queryFn: fetchCollections });
   const smart = useQuery({
-    queryKey: ['v1-smart-cols'],
+    queryKey: ['v1-smart-cols', owner],
     queryFn: fetchSmartCollections,
     enabled: !transport.isDemoMode(),
   });
   const smartItems = useQuery({
-    queryKey: ['v1-smart-col-items', openSmartId],
+    queryKey: ['v1-smart-col-items', openSmartId, owner],
     queryFn: () => fetchSmartCollectionItems(openSmartId!),
     enabled: openSmartId != null && !transport.isDemoMode(),
   });
@@ -931,10 +965,12 @@ function Collections() {
         await createCollection(name);
         await folders.refetch();
       } else if (creator === 'smart') {
-        await createSmartCollection(name, '规则动态刷新', {
-          min_rating: smartMinRating,
-          marks: smartMark ? [smartMark] : [],
-        });
+        if (editing !== null) {
+          await updateSmartCollection(editing, { name, rules });
+          void qc.invalidateQueries({queryKey: ['v1-smart-col-items', editing, owner]});
+        } else {
+          await createSmartCollection(name, '规则动态刷新', rules);
+        }
         await smart.refetch();
       } else {
         await createMomentPlaylist(name, '高光片段连播');
@@ -942,7 +978,7 @@ function Collections() {
       }
       setNames((prev) => ({ ...prev, [creator]: '' }));
       setCreator(null);
-      pushToast(`已创建「${name}」`, 'accent');
+      pushToast(`${creator === 'smart' && editing !== null ? '已更新' : '已创建'}「${name}」`, 'accent');
     } catch {
       pushToast('创建失败，请检查名称和连接后重试', 'danger');
     } finally {
@@ -969,14 +1005,14 @@ function Collections() {
             active={creator === key}
             aria-expanded={creator === key}
             disabled={saving}
-            onClick={() => setCreator(creator === key ? null : key)}
+            onClick={() => creator === key ? setCreator(null) : key === 'smart' ? configure(null) : setCreator(key)}
           >
             <Plus className={`size-4 transition-transform ${creator === key ? 'rotate-45' : ''}`} /> {label}
           </GlassCapsule>
         ))}
       </div>
       {creator && (
-        <form onSubmit={create} className="glass-card p-4 flex flex-wrap items-center gap-2 text-sm">
+        <form ref={form} onSubmit={create} className="glass-card p-4 flex flex-wrap items-center gap-2 text-sm">
           <input
             key={creator}
             autoFocus
@@ -997,6 +1033,7 @@ function Collections() {
                 className={fieldClass}
               >
                 <option value={0}>不限星级</option>
+                {![0,4,5].includes(smartMinRating) && <option value={smartMinRating}>★{smartMinRating}+</option>}
                 <option value={4}>★4+</option>
                 <option value={5}>★5</option>
               </select>
@@ -1007,16 +1044,35 @@ function Collections() {
                 onChange={(e) => setSmartMark(e.target.value)}
                 className={fieldClass}
               >
+                {smartMark === '__existing' && <option value="__existing">保留原标记 · {String(original.marks)}</option>}
                 <option value="">不限标记</option>
                 <option value="中字">中字</option>
                 <option value="无码">无码</option>
                 <option value="破解">破解</option>
                 <option value="LTX">LTX</option>
               </select>
+              <details key={editing ?? 'new'} open={editing !== null} className="basis-full">
+                <summary className="cursor-pointer text-[var(--ink)]">更多条件 · 同时满足</summary>
+                <fieldset disabled={saving} className="mt-2 flex flex-wrap items-center gap-2">
+                  <input className={fieldClass} value={actor} onChange={e => setActor(e.target.value)} aria-label="演员全名" placeholder="演员全名" />
+                  <input className={fieldClass} value={tag} onChange={e => setTag(e.target.value)} aria-label="标签全名" placeholder="标签全名" />
+                  <input className={fieldClass} value={year} onChange={e => setYear(e.target.value)} aria-label="最早发行年份" placeholder="最早发行年份" type="number" min={1} max={9999} />
+                  <label className="flex items-center gap-2"><input type="checkbox" checked={unwatched} onChange={e => setUnwatched(e.target.checked)} />未看过</label>
+                </fieldset>
+              </details>
+              <button type="button" className="text-[var(--ink)]" disabled={checking || saving} onClick={async () => {
+                setChecking(true);
+                try {
+                  const result = await previewSmartCollection(rules);
+                  setPreview({key: fingerprint, text: `匹配 ${result.total} 部 · ${result.items.map(it => it.number || it.title).join('、') || '可放宽条件'}`});
+                } catch { setPreview({key: fingerprint, text: '无法预览，请检查条件后重试。'}); }
+                finally { setChecking(false); }
+              }}>{checking ? '正在核对…' : '预览匹配'}</button>
+              {preview?.key === fingerprint && <span className="break-all text-xs" role="status">{preview.text}</span>}
             </>
           )}
           <PrimaryCta size="sm" type="submit" disabled={saving || !names[creator].trim()}>
-            {saving ? '创建中…' : '创建'}
+            {saving ? '保存中…' : creator === 'smart' && editing !== null ? '保存修改' : '创建'}
           </PrimaryCta>
         </form>
       )}
@@ -1128,6 +1184,8 @@ function Collections() {
                       {String(sc.matched_count ?? sc.match_count ?? sc.count ?? 0)} 部
                     </span>
                   </button>
+                  <button type="button" className="shrink-0 text-xs text-[var(--ink)]" disabled={saving || !sc.rules}
+                    onClick={() => configure(sid, String(sc.name), sc.rules as Record<string, unknown>)}>编辑条件</button>
                   <button
                     type="button"
                     title="删除智能片单"
@@ -1477,8 +1535,8 @@ function Assets({ active }: { active: AssetTab }) {
     enabled: active === 'comments' && !transport.isDemoMode(),
   });
 
-  const unlike = (id: number) => {
-    if (!removeLikedShort(id)) {
+  const unlike = (item: typeof likedShorts[number]) => {
+    if (!removeLikedShort(item)) {
       pushToast('移出失败，请检查浏览器存储权限', 'danger');
     }
   };
@@ -1537,10 +1595,10 @@ function Assets({ active }: { active: AssetTab }) {
       {active === 'shorts' && (likedShorts.length ? (
         <div className={cardGrid}>
           {likedShorts.map((ls) => (
-            <div key={`${ls.meta_id}-${ls.start}`} className="glass-card p-3 flex items-center gap-3 text-xs">
+            <div key={`${ls.meta_id}-${ls.file_key}-${ls.start}`} className="glass-card p-3 flex items-center gap-3 text-xs">
               <button
                 type="button"
-                onClick={() => navigate(`/play/${ls.meta_id}?t=${Math.floor(ls.start)}`)}
+                onClick={() => navigate(ls.file_key ? `/play/${ls.meta_id}?t=${ls.start}&key=${encodeURIComponent(ls.file_key)}` : `/item/${ls.meta_id}`)}
                 className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
               >
                 <span className="grid place-items-center w-20 aspect-video rounded-xl overflow-hidden bg-[var(--soft)] shrink-0">
@@ -1551,12 +1609,12 @@ function Assets({ active }: { active: AssetTab }) {
                 <span className="min-w-0 space-y-1">
                   <span className="block truncate font-bold text-[var(--ink)]">{ls.number}</span>
                   <span className="block truncate">{ls.title}</span>
-                  <span className="block tabular-nums text-[var(--text-dim)]">从 {formatTime(ls.start)} 播放</span>
+                  <span className="block tabular-nums text-[var(--text-dim)]">{ls.file_key ? `从 ${formatTime(ls.start)} 播放` : `原版本未记录 · 选择片源 · ${formatTime(ls.start)}`}</span>
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => unlike(ls.meta_id)}
+                onClick={() => unlike(ls)}
                 className="p-1 text-[var(--text-dim)] hover:text-[var(--danger)] cursor-pointer"
               >
                 移出

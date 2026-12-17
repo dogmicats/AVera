@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useLocation, useNavigationType } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BadgeCheck,
@@ -505,7 +505,19 @@ function isPermissionError(err: unknown): boolean {
   return err instanceof TransportError && (err.status === 401 || err.status === 403);
 }
 
+type WorkState = {
+  workQ: string; workSort: string; workMark: string;
+  workCoActor: { id: number; name: string } | null; top: number;
+};
 export const ActorDetailPage: React.FC = () => {
+  const { id } = useParams();
+  const { authUser } = useApp();
+  const location = useLocation();
+  const entry = location.state?.underlayKey ?? location.key;
+  return <ActorDetail key={JSON.stringify([authUser?.local_scope ?? authUser?.id ?? authUser?.user_id, id, entry])} entry={entry} />;
+};
+
+const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const { id } = useParams();
   const actorId = Number(id || 0);
   const navigate = useNavigate();
@@ -515,10 +527,13 @@ export const ActorDetailPage: React.FC = () => {
   const portraitScopeKey = `${authScopeKey}:${actorId}`;
   const [outfit, setOutfit] = useState('');
   const [aliasesExpanded, setAliasesExpanded] = useState(false);
-  const [workQ, setWorkQ] = useState('');
-  const [workSort, setWorkSort] = useState('release');
-  const [workMark, setWorkMark] = useState('');
-  const [workCoActor, setWorkCoActor] = useState<{ id: number; name: string } | null>(null);
+  const nav = useNavigationType();
+  const returnKey = useMemo(() => ['performer-work-return', portraitScopeKey, entry], [portraitScopeKey, entry]);
+  const [saved] = useState(() => nav === 'POP' && authUser ? qc.getQueryData<WorkState>(returnKey) : undefined);
+  const [workQ, setWorkQ] = useState(saved?.workQ ?? '');
+  const [workSort, setWorkSort] = useState(saved?.workSort ?? 'release');
+  const [workMark, setWorkMark] = useState(saved?.workMark ?? '');
+  const [workCoActor, setWorkCoActor] = useState<{ id: number; name: string } | null>(saved?.workCoActor ?? null);
   const [liveMotion, setLiveMotion] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('avera.livePortrait.enabled') !== '0';
@@ -553,9 +568,6 @@ export const ActorDetailPage: React.FC = () => {
   React.useEffect(() => {
     setOutfit('');
     setAliasesExpanded(false);
-    setWorkQ('');
-    setWorkMark('');
-    setWorkCoActor(null);
     setBrokenAvatarKey(null);
     setBrokenLiveKey(null);
     setLoadedLiveToken(null);
@@ -749,7 +761,7 @@ export const ActorDetailPage: React.FC = () => {
     hasNextPage: hasMoreWorks,
     isFetchingNextPage: loadingMoreWorks,
   } = useInfiniteQuery({
-    queryKey: ['actor-media', actorId, workQ, workSort, workMark, workCoActor?.id],
+    queryKey: ['actor-media', actorId, authScopeKey, workQ, workSort, workMark, workCoActor?.id],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
       fetchActorMediaPage(actorId, {
@@ -771,6 +783,21 @@ export const ActorDetailPage: React.FC = () => {
   const hasWorksResponse = Boolean(mediaPages && mediaPages.pages.length > 0);
   const worksTotal = hasWorksResponse ? (mediaPages?.pages?.[0]?.total ?? media.length) : null;
   const worksLoadingInitial = actorId > 0 && !hasWorksResponse && (worksPending || worksFetching);
+  const restored = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (!hasWorksResponse || !actor || restored.current) return;
+    restored.current = true;
+    if (saved?.top) window.scrollTo(0, saved.top);
+  }, [hasWorksResponse, actor, saved]);
+  React.useLayoutEffect(() => {
+    if (!authUser) return;
+    const save = () => qc.setQueryData<WorkState>(returnKey, {
+      workQ, workSort, workMark, workCoActor, top: window.scrollY,
+    });
+    save();
+    window.addEventListener('scroll', save, { passive: true });
+    return () => window.removeEventListener('scroll', save);
+  }, [workQ, workSort, workMark, workCoActor, returnKey, qc, authUser]);
   const hasActiveWorkFilter = Boolean(workQ.trim() || workMark || workCoActor);
 
   const { data: actorSeries = [] } = useQuery({

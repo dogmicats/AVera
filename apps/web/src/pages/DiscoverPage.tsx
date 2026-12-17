@@ -1,7 +1,8 @@
+import { useReplayMoment } from '@/components/PersonalMemory';
 import { useChapterJump } from '@/components/PersonalMemory';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigationType, useNavigate, useSearchParams } from 'react-router-dom';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -39,7 +40,7 @@ import {
   fetchBrowse,
   fetchHighlightPicks,
   fetchPlotTagMedia,
-  fetchPlotTags,
+  fetchPlotTagsPage,
   fetchSimilarStills,
   fetchStillsGacha,
   fetchVisualChannels,
@@ -154,7 +155,32 @@ export const DiscoverPage: React.FC = () => {
   const chapter2Ref = useRef<HTMLElement | null>(null);
   const chapter3Ref = useRef<HTMLElement | null>(null);
 
-  const [similarModal, setSimilarModal] = useState<{ source: StillItem; items: StillItem[]; loading: boolean; failed?: boolean } | null>(null);
+  type Match = { source: StillItem; items: StillItem[]; loading: boolean; failed?: boolean; top?: number };
+  const loc = useLocation();
+  const nav = useNavigationType();
+  const session = authUser?.local_scope ?? authUser?.id ?? authUser?.user_id;
+  const entry = loc.state?.underlayKey ?? loc.key;
+  const similarKey = ['similar-results', session, entry];
+  const [history] = useState(() => nav === 'POP' && session && view === 'gallery'
+    ? qc.getQueryData<Match[]>(similarKey) : undefined);
+  const trail = useRef<Match[]>(history?.slice(0, -1) ?? []);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const [similarModal, setSimilarModal] = useState<Match | null>(history?.at(-1) ?? null);
+  React.useLayoutEffect(() => {
+    if (resultsRef.current) resultsRef.current.scrollTop = similarModal?.top ?? 0;
+  }, [similarModal]);
+  const dismissMatches = () => {
+    trail.current = [];
+    setSimilarModal(null);
+    qc.removeQueries({queryKey: similarKey, exact: true});
+  };
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [plotQ, setPlotQ] = useState(searchParams.get('plotq') || '');
+  const [plotSearch, setPlotSearch] = useState(plotQ);
+  useEffect(() => {
+    const t = window.setTimeout(() => setPlotSearch(plotQ.trim()), 250);
+    return () => window.clearTimeout(t);
+  }, [plotQ]);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
   const [chName, setChName] = useState('');
   const [chPrompt, setChPrompt] = useState('');
@@ -179,7 +205,7 @@ export const DiscoverPage: React.FC = () => {
   // --- 数据源：大厅与子视图共享缓存 ---
   const { data: randomBrowse } = useQuery({
     queryKey: ['discover-random-pool'],
-    queryFn: () => fetchBrowse({ sort: 'random', limit: 36 }),
+    queryFn: () => fetchBrowse({ sort: 'random', limit: 36, onlineOnly: true }),
     enabled: view === 'hub',
   });
 
@@ -190,37 +216,64 @@ export const DiscoverPage: React.FC = () => {
   });
 
   const { data: channelsRes } = useQuery({
-    queryKey: ['visual-channels'],
+    queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id],
     queryFn: fetchVisualChannels,
     enabled: view === 'hub' || view === 'gallery',
   });
 
   const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
-    queryKey: ['visual-channel-stills', activeChannelId],
+    queryKey: ['visual-channel-stills', authUser?.id ?? authUser?.user_id, activeChannelId],
     queryFn: () => fetchVisualChannelStills(activeChannelId),
     enabled: view === 'gallery' && activeChannelId > 0,
   });
 
-  const { data: plotTags = [] } = useQuery({
-    queryKey: ['plot-tags'],
-    queryFn: () => fetchPlotTags(''),
+  const viewer = authUser?.id ?? authUser?.user_id;
+  const tagsQuery = useInfiniteQuery({
+    queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : ''],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchPlotTagsPage(view === 'plot' ? plotSearch : '', { offset: pageParam, limit: 120 }),
+    getNextPageParam: p => p.has_more && p.items.length ? p.offset + p.items.length : undefined,
     enabled: view === 'hub' || view === 'plot',
   });
-
-  const { data: plotTagDetail } = useQuery({
-    queryKey: ['plot-tag-media', activePlotTagId],
-    queryFn: () => fetchPlotTagMedia(activePlotTagId),
+  const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
+  const filmsQuery = useInfiniteQuery({
+    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) => fetchPlotTagMedia(activePlotTagId, pageParam),
+    getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
     enabled: view === 'plot' && activePlotTagId > 0,
   });
+  const plotReturn = useRef('');
+  React.useLayoutEffect(() => {
+    if (view !== 'plot' || !session) return;
+    const queryKey = ['plot-return', session, entry, activePlotTagId];
+    if (plotReturn.current !== entry && nav === 'POP') {
+      const cached = qc.getQueryData<{ top: number; q: string }>(queryKey);
+      if (cached && cached.q !== plotQ) { setPlotQ(cached.q); setPlotSearch(cached.q.trim()); return; }
+      if (activePlotTagId ? !filmsQuery.data : !tagsQuery.data) return;
+      if (cached) window.scrollTo(0, cached.top);
+    }
+    plotReturn.current = entry;
+    const save = () => qc.setQueryData(queryKey, {top: window.scrollY, q: plotQ});
+    save();
+    window.addEventListener('scroll', save, { passive: true });
+    return () => window.removeEventListener('scroll', save);
+  }, [viewer, session, entry, view, nav, qc, activePlotTagId, tagsQuery.data, filmsQuery.data, plotQ]);
+  const plotTagDetail = useMemo(() => filmsQuery.data && ({
+    ...filmsQuery.data.pages[0],
+    items: filmsQuery.data.pages.flatMap(p => p.items),
+    scenes: filmsQuery.data.pages.flatMap(p => p.scenes ?? []),
+  }), [filmsQuery.data]);
 
-  const { data: clipPicks = [] } = useQuery({
-    queryKey: ['highlight-picks'],
+  const replay = useReplayMoment(view);
+  const { data: clipPicks = [], isLoading: picksLoading, isError: picksError, refetch: reloadPicks } = useQuery({
+    queryKey: ['highlight-picks', authUser?.id ?? authUser?.user_id],
     queryFn: fetchHighlightPicks,
     enabled: view === 'hub' || view === 'clips',
   });
 
   const { data: virtualFacets = [] } = useQuery({
-    queryKey: ['v1-virtual-facets'],
+    queryKey: ['v1-virtual-facets', authUser?.id ?? authUser?.user_id],
     queryFn: fetchVirtualFacets,
     enabled: view === 'hub' && !transport.isDemoMode(),
   });
@@ -296,7 +349,11 @@ export const DiscoverPage: React.FC = () => {
     return [...map.values()].sort((a, b) => b.count - a.count).slice(0, 4);
   }, [catalogPool]);
 
-  const visualChannels = channelsRes?.items ?? [];
+  const channels = channelsRes?.items ?? [];
+  const hasContent = (ch: typeof channels[number]) => !ch.is_builtin || !!ch.count || !!ch.cover || !!ch.covers?.length;
+  const populated = channels.filter(hasContent);
+  const templateCount = channels.length - populated.length;
+  const visualChannels = view === 'gallery' && showTemplates ? channels : populated;
   const plotModelMissing = expCapLoaded && !expCap.plot_split && plotTags.length === 0;
   const plotPortalSources = useMemo(
     () => plotTags.slice(0, 4).flatMap((t) => collectPlotTagArt(t)),
@@ -699,11 +756,7 @@ export const DiscoverPage: React.FC = () => {
                   <div className="flex flex-wrap items-center gap-1.5">
                     {(visualChannels.length > 0
                       ? visualChannels.slice(0, 3).map((ch) => ({ id: ch.id, name: ch.name }))
-                      : [
-                          { id: 0, name: '黑丝与高跟' },
-                          { id: 0, name: '制服校园' },
-                          { id: 0, name: '自定义频道' },
-                        ]
+                      : [{ id: 0, name: '新建频道' }]
                     ).map((item, idx) => (
                       <span
                         key={`${item.name}-${idx}`}
@@ -744,7 +797,7 @@ export const DiscoverPage: React.FC = () => {
                   >
                     <Sparkles className="w-3 h-3 shrink-0" />
                     {plotTags.length > 0
-                      ? `${plotTags.length} 个剧情桥段`
+                      ? `${tagsQuery.data?.pages[0]?.total ?? plotTags.length} 个剧情桥段`
                       : plotModelMissing
                         ? 'AI 拆解 · 未配置'
                         : '剧情章节 · 轻小说'}
@@ -1220,8 +1273,13 @@ export const DiscoverPage: React.FC = () => {
           </div>
 
           {/* Sub 1: AI 剧情桥段 */}
+          {view === 'plot' && !activePlotTagId && <input aria-label="搜索桥段" value={plotQ}
+            onChange={e => setPlotQ(e.target.value)} placeholder="搜索全部桥段"
+            className="w-full rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-4 py-2" />}
           {view === 'plot' ? (
-            activePlotTagId > 0 && plotTagDetail ? (
+            activePlotTagId && !plotTagDetail ? (
+              filmsQuery.isError ? <GlassCapsule onClick={() => void filmsQuery.refetch()}>影片读取失败，重试</GlassCapsule> : '正在读取影片…'
+            ) : activePlotTagId > 0 && plotTagDetail ? (
               <div className="space-y-6">
                 <div className="flex items-center gap-3">
                   <GlassCapsule size="sm" onClick={() => setActivePlotTagId(0)}>
@@ -1276,9 +1334,14 @@ export const DiscoverPage: React.FC = () => {
                       <PosterCard key={m.id} item={m} list={plotTagDetail.items} />
                     ))}
                   </div>
+                  {filmsQuery.hasNextPage && <GlassCapsule disabled={filmsQuery.isFetchingNextPage} onClick={() => void filmsQuery.fetchNextPage()}>
+                    {filmsQuery.isError ? '加载失败，重试' : '加载更多影片'} · {plotTagDetail.items.length}/{plotTagDetail.total}
+                  </GlassCapsule>}
                 </section>
               </div>
-            ) : plotTags.length === 0 ? (
+            ) : tagsQuery.isLoading ? '正在读取桥段…' : tagsQuery.isError && !plotTags.length ?
+              <GlassCapsule onClick={() => void tagsQuery.refetch()}>读取失败，重试</GlassCapsule> : plotSearch && !plotTags.length ?
+              <GlassCapsule onClick={() => setPlotQ('')}>没有找到相关桥段，清空搜索</GlassCapsule> : plotTags.length === 0 ? (
               <EmptyGlassState
                 icon={<Sparkles className="w-6 h-6" />}
                 title={plotModelMissing ? '尚未配置 AI 剧情拆解模型' : '还没有生成剧情桥段'}
@@ -1295,7 +1358,7 @@ export const DiscoverPage: React.FC = () => {
                       <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
                         前往配置 AI 模型
                       </PrimaryCta>
-                    ) : undefined
+                    ) : <GlassCapsule onClick={() => navigate('/library')}>去片库浏览</GlassCapsule>
                   ) : (
                     <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
                       查看已拆解影片
@@ -1336,6 +1399,9 @@ export const DiscoverPage: React.FC = () => {
                     </div>
                   </div>
                 ))}
+                {tagsQuery.hasNextPage && <GlassCapsule disabled={tagsQuery.isFetchingNextPage} onClick={() => void tagsQuery.fetchNextPage()}>
+                  {tagsQuery.isError ? '加载失败，重试' : '加载更多桥段'} · {plotTags.length}/{tagsQuery.data?.pages[0]?.total}
+                </GlassCapsule>}
               </div>
             )
           ) : null}
@@ -1345,6 +1411,9 @@ export const DiscoverPage: React.FC = () => {
           {/* Sub 2: 视觉画廊 */}
           {view === 'gallery' ? (
             <div className="space-y-5">
+              {templateCount > 0 && <GlassCapsule size="sm" active={showTemplates} onClick={() => setShowTemplates(v => !v)}>
+                {showTemplates ? '收起空白模板' : `浏览频道模板 (${templateCount})`}
+              </GlassCapsule>}
               {visualChannels.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2">
                   {visualChannels.map((ch) => (
@@ -1369,7 +1438,7 @@ export const DiscoverPage: React.FC = () => {
                   <EmptyGlassState
                     icon={<Layers className="w-6 h-6" />}
                     title="暂无视觉频道"
-                    desc="点击右上角「新建频道」，输入喜欢的题材、穿搭或场景关键词即可逛剧照"
+                    desc="可按题材、穿搭或场景创建频道，已有匹配的剧照会显示在这里。"
                     action={
                       <PrimaryCta size="sm" onClick={() => setNewChannelOpen(true)}>
                         <Plus className="w-3.5 h-3.5" /> 新建自定义频道
@@ -1552,7 +1621,9 @@ export const DiscoverPage: React.FC = () => {
 
           {/* Sub 4: 高光片段墙 */}
           {view === 'clips' ? (
-            clipPicks.length === 0 ? (
+            picksError ? <EmptyGlassState title="暂时无法读取高光" desc="请检查连接，收藏记录不会因此移除。"
+              action={<GlassCapsule onClick={() => void reloadPicks()}>重试</GlassCapsule>} /> :
+            picksLoading ? <p role="status">正在读取高光…</p> : clipPicks.length === 0 ? (
               <EmptyGlassState
                 icon={<Clapperboard className="w-6 h-6" />}
                 title="还没有收藏的高光截帧"
@@ -1563,7 +1634,15 @@ export const DiscoverPage: React.FC = () => {
                 {clipPicks.map((p, idx) => (
                   <div
                     key={`${p.metadata_id}-${p.ms}-${idx}`}
-                    onClick={() => navigate(`/play/${p.metadata_id || 0}?t=${Math.floor(p.t)}`)}
+                    onClick={() => {
+                      if (!p.metadata_id) return;
+                      if (!p.file_key || p.version_status === 'offline') {
+                        pushToast('原版本暂时无法确认，请到文件页核对。', 'info');
+                        navigate(`/item/${p.metadata_id}?tab=files`);
+                        return;
+                      }
+                      void replay(p.metadata_id, 'pick', 0, p.file_key, p.ms ?? p.t * 1000);
+                    }}
                     className="glass-card overflow-hidden cursor-pointer group"
                   >
                     <div className="relative aspect-video bg-black/50">
@@ -1639,6 +1718,7 @@ export const DiscoverPage: React.FC = () => {
               </button>
             </div>
             <div className="space-y-3 text-xs">
+              <p className="text-[var(--text-dim)]">此频道的名称和描述仅当前账号可见。</p>
               <div>
                 <label className="block text-[var(--text-dim)] mb-1">频道名称</label>
                 <input
@@ -1696,7 +1776,7 @@ export const DiscoverPage: React.FC = () => {
       {similarModal ? (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setSimilarModal(null)}
+          onClick={dismissMatches}
         >
           <div
             className="w-full max-w-4xl max-h-[82vh] flex flex-col rounded-3xl glass-bar edge-light overflow-hidden"
@@ -1713,11 +1793,12 @@ export const DiscoverPage: React.FC = () => {
                   <div className="text-xs text-[var(--text-dim)]">{similarModal.items.length ? '点击剧照查看影片' : '按这张图的画面特征查找'}</div>
                 </div>
               </div>
-              <button type="button" aria-label="关闭相似画面" onClick={() => setSimilarModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+              {trail.current.length > 0 && <GlassCapsule size="sm" onClick={() => setSimilarModal(trail.current.pop() ?? null)}>上一步</GlassCapsule>}
+              <button type="button" aria-label="关闭相似画面" onClick={dismissMatches} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 overflow-y-auto">
+            <div ref={resultsRef} className="p-5 overflow-y-auto">
               {similarModal.loading ? (
                 <div className="py-12 text-center text-sm text-[var(--text-dim)]">正在比对全库相似画面…</div>
               ) : similarModal.failed ? (
@@ -1735,7 +1816,7 @@ export const DiscoverPage: React.FC = () => {
                     <div
                       key={`${it.url}-${i}`}
                       onClick={() => {
-                        setSimilarModal(null);
+                        if (session) qc.setQueryData(similarKey, [...trail.current, {...similarModal, top: resultsRef.current?.scrollTop}]);
                         navigate(`/item/${it.metadata_id}`);
                       }}
                       className="glass-card overflow-hidden cursor-pointer"
@@ -1746,7 +1827,14 @@ export const DiscoverPage: React.FC = () => {
                       ) : (
                         <SceneArt variant="scene" label={it.number} className="w-full aspect-video" />
                       )}
-                      <div className="p-2 text-xs font-bold text-[var(--ink)]">{it.number || `#${it.metadata_id}`}</div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 p-2 text-xs text-[var(--ink)]">
+                        <strong>{it.number || `#${it.metadata_id}`}</strong>
+                        <button type="button" onClick={e => {
+                          e.stopPropagation();
+                          trail.current = [...trail.current.slice(-9), {...similarModal, top: resultsRef.current?.scrollTop}];
+                          void openFindSimilar(it);
+                        }}>沿这张找</button>
+                      </div>
                     </div>
                   ))}
                 </div>

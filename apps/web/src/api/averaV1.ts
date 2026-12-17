@@ -116,8 +116,8 @@ export function claimItemToCreatorV1(creatorId: number, itemId: number) {
   return postV1(`creators/${creatorId}/claim-item`, { item_id: itemId });
 }
 
-export function fetchCategoryStudiosV1(contentType = 'western', q = '', limit = 120) {
-  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit) });
+export function fetchCategoryStudiosV1(contentType = 'western', q = '', limit = 120, offset = 0) {
+  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit), offset: String(offset) });
   if (q.trim()) sp.set('q', q.trim());
   return transport.request<Page<StudioCardV1>>(`/api/v1/creators/studios?${sp}`);
 }
@@ -2205,6 +2205,12 @@ export async function fetchSmartCollectionItems(collectionId: number): Promise<A
   return Array.isArray(res.items) ? res.items : [];
 }
 
+export function previewSmartCollection(rules: Record<string, unknown>) {
+  return transport.request<{ total: number; items: { number: string; title: string }[] }>('/api/v1/collections/smart/preview', {
+    method: 'POST', body: JSON.stringify({ name: '预览', rules }),
+  });
+}
+
 export async function updateSmartCollection(
   collectionId: number,
   patch: { name?: string; rules?: Record<string, unknown> },
@@ -2328,8 +2334,11 @@ export async function fetchUpdateManifest(): Promise<Record<string, unknown>> {
 }
 
 export async function fetchVirtualFacets(): Promise<Array<Record<string, unknown>>> {
-  const res = await transport.request<{ data?: Array<Record<string, unknown>> }>('/api/v1/virtual-facets');
-  return Array.isArray(res.data) ? res.data : [];
+  type Facets = Array<Record<string, unknown>>;
+  const res = await transport.request<{ data?: Facets | { items?: Facets } }>('/api/v1/virtual-facets');
+  const items = Array.isArray(res.data) ? res.data : res.data?.items;
+  if (!Array.isArray(items)) throw new Error('分类列表暂时无法读取');
+  return items;
 }
 
 export async function createVirtualFacet(kind: string, name: string): Promise<Record<string, unknown>> {

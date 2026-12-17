@@ -35,6 +35,13 @@ from server.providers.base import accumulate_source_tags, compute_marks, matches
 _SQLITE_IN_BATCH = 500
 _PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
 
+def _number_family(number: str) -> str:
+    value = number.strip().upper()
+    match = re.match(r"^([A-Z][A-Z0-9]{1,11})[\s_-]", value) or re.match(r"^([A-Z]{2,8})\d", value)
+    return match.group(1) if match else ""
+
+
+
 def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: set[int] | None = None):
     """Yield each visible item once, even when several authorized sources point to it."""
     if allowed_library_keys == set():
@@ -631,9 +638,9 @@ class UnifiedQueryBuilder:
                         continue
                     if allowed_ids is not None and int(r["id"]) not in allowed_ids:
                         continue
-                    m = re.match(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]", str(r["number"]))
-                    if m:
-                        counts[m.group(1).upper()] += 1
+                    family = _number_family(str(r["number"]))
+                    if family:
+                        counts[family] += 1
 
         # Union virtual facets (meta_override + self_facets) for series & tag
         if kind in ("series", "tag"):
@@ -1182,8 +1189,12 @@ class UnifiedQueryBuilder:
                 if ep_group_filter and str(r.get("episode_group_key") or "").strip() != ep_group_filter:
                     continue
 
-                if prefix_raw and not str(r["number"] or "").upper().startswith(prefix_raw):
-                    continue
+                if prefix_raw:
+                    number = str(r["number"] or "").strip().upper()
+                    if not number.startswith(prefix_raw):
+                        continue
+                    if str(params.get("prefix_exact")) == "1" and _number_family(number) != prefix_raw:
+                        continue
 
                 actors, tags, score_val = r["_actors"], r["_tags"], r["_score"]
 
@@ -1429,7 +1440,16 @@ class UnifiedQueryBuilder:
                     or str(rep["row"].get("series") or "").strip()
                     or str(rep["row"].get("title") or "").strip()
                 )
+                numbers = [str(x["row"].get("episode_no") or "").strip() for x in regular_eps]
+                # Only report internal gaps in a single, unambiguous sequence. Never infer the finale.
+                gaps = []
+                if numbers and all(re.fullmatch(r"[0-9]{1,4}", n) for n in numbers):
+                    seen = {int(n) for n in numbers}
+                    if len(seen) == len(numbers) and min(seen) > 0:
+                        gaps = [n for n in range(min(seen), max(seen)) if n not in seen][:4]
                 series_meta_by_ck[str(rep["row"]["canonical_key"])] = {
+                    "series_gaps": gaps,
+                    "series_numbers": numbers if numbers and len(numbers) <= 3 and all(n.isdecimal() for n in numbers) else [],
                     "is_series_card": True,
                     "series_title": s_title,
                     "episode_count": len(regular_eps) or len(ordered_all),

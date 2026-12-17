@@ -273,6 +273,7 @@ def build_creators_router() -> APIRouter:
         content_type: str = Query(default="western"),
         q: str = Query(default=""),
         limit: int = Query(default=120, ge=1, le=300),
+        offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
@@ -280,6 +281,7 @@ def build_creators_router() -> APIRouter:
             content_type=content_type,
             q=q,
             limit=limit,
+            offset=offset,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
         )

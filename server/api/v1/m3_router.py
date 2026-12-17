@@ -40,6 +40,11 @@ class ShortsFeedbackPayload(BaseModel):
     watch_ms: int = 0
 
 
+class WithdrawShortLike(BaseModel):
+    canonical_key: str = Field(min_length=1)
+    feedback_id: int = Field(gt=0, le=9223372036854775807)
+
+
 class VisualChannelCreatePayload(BaseModel):
     name: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
@@ -566,15 +571,22 @@ def build_m3_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/shorts/feedback/withdraw")
+    def withdraw_short_like(payload: WithdrawShortLike, principal: AuthPrincipal = Depends(require_user),
+                            ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.shorts.withdraw_like(principal.user_id, payload.feedback_id, payload.canonical_key)
+
     # --- 4. Vision Channels, Living Actor Universe & Contrast Blindbox ---
 
     @router.get("/ai/visual-channels")
     def list_visual_channels(
+        response: Response,
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
         allowed = resolve_allowed_library_keys(ctx, _user)
-        return {"ok": True, "items": ctx.vision.list_visual_channels(allowed_library_keys=allowed)}
+        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_user.user_id, allowed_library_keys=allowed)}
 
     @router.post("/ai/visual-channels")
     def create_visual_channel(
@@ -583,19 +595,21 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            return ctx.vision.create_custom_channel(payload.name, payload.prompt)
+            return ctx.vision.create_custom_channel(payload.name, payload.prompt, user_id=_user.user_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/ai/visual-channels/query")
     def query_visual_channel(
+        response: Response,
         q: str = Query(..., min_length=1),
         limit: int = Query(default=24, ge=1, le=60),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
         return ctx.vision.query_visual_channel(
-            q, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _user)
+            q, limit=limit, user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user)
         )
 
     @router.get("/ai/ml/config")
@@ -852,6 +866,22 @@ def build_m3_router() -> APIRouter:
                 private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
             ),
         }
+
+    @router.post("/collections/smart/preview")
+    def preview_smart_collection(
+        payload: SmartCollectionPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            items = ctx.search_curate.evaluate_smart_collection(
+                payload.rules, user_id=principal.user_id,
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="请检查片单条件和年份") from exc
+        return {"ok": True, "total": len(items), "items": items[:5]}
 
     @router.post("/collections/smart")
     def create_smart_collection(

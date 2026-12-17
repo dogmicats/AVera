@@ -50,12 +50,19 @@ class ShortsWaveEngine:
             raise ValueError(f"Unsupported shorts feedback action: {action}")
         now = utc_now_iso()
         with self.db.user_db() as uconn:
-            uconn.execute(
+            event = uconn.execute(
                 "INSERT INTO shorts_feedback(user_id, canonical_key, heat_level, action, watch_ms, created_at) "
                 "VALUES(?,?,?,?,?,?)",
                 (user_id, canonical_key, int(heat_level), action, int(watch_ms), now),
             )
-        return {"ok": True, "canonical_key": canonical_key, "action": action}
+        return {"ok": True, "canonical_key": canonical_key, "action": action, "feedback_id": event.lastrowid}
+
+    def withdraw_like(self, user_id: int, feedback_id: int, canonical_key: str) -> dict[str, Any]:
+        # Only retract the precise signal returned when this device saved this moment.
+        with self.db.user_db() as conn:
+            conn.execute("DELETE FROM shorts_feedback WHERE user_id=? AND id=? AND canonical_key=? AND action='like'",
+                         (user_id, feedback_id, canonical_key))
+        return {"ok": True}
 
     def _compute_wave_schedule(self, count: int, user_id: int, pace: str = "balanced") -> list[int]:
         """Compute invisible background heat wave [1..4] adapting to recent skip_fast/like signals."""

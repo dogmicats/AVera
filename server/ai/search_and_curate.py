@@ -801,7 +801,7 @@ class SearchAndCurateService:
             watched = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
 
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, scores_json, "
                 "content_type, poster_path FROM catalog_items ORDER BY updated_at DESC"

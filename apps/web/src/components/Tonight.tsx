@@ -712,6 +712,10 @@ export const TonightDock: React.FC = () => {
                             <div className="text-[11px] font-bold text-[var(--ink)] truncate tabular-nums">{item.number}</div>
                             <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">{item.title || item.number}</div>
                             <div className="mt-auto pt-2 flex items-center gap-1.5">
+                              {item.source_count === 0 || item.is_online === false ?
+                                <GlassCapsule size="sm" onClick={() => { closeDrawer(); navigate(`/item/${item.id}?tab=files`); }}>
+                                  {item.source_count === 0 ? '仅有资料' : '查看离线文件'}
+                                </GlassCapsule> :
                               <PrimaryCta
                                 size="sm"
                                 className="flex-1 justify-center !px-2"
@@ -721,7 +725,7 @@ export const TonightDock: React.FC = () => {
                                 }}
                               >
                                 <Play className="w-3 h-3 fill-current" /> 播放
-                              </PrimaryCta>
+                              </PrimaryCta>}
                               <GlassCapsule
                                 size="sm"
                                 title="移出稍后再看"
@@ -917,7 +921,7 @@ export const TonightDock: React.FC = () => {
                               }} className="text-xs text-[var(--ink)] cursor-pointer hover:underline">
                               {saving === item.id ? '保存中…' : item.watch_later ? '已在稍后再看 · 移出' : '移入稍后再看'}
                             </button>
-                            {item.is_online === false ? (
+                            {item.source_count === 0 || item.is_online === false ? (
                               <GlassCapsule size="sm" className="w-full justify-center !px-1" onClick={() => {
                                 closeDrawer(); navigate(`/item/${item.id}?tab=files`);
                               }}>{item.source_count === 0 ? '仅有资料 · 找片源' : '暂时离线 · 查看文件'}</GlassCapsule>
