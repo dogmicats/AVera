@@ -1328,7 +1328,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        from server.media.live_portrait import generate_item_live_cover, get_live_cover_path
+        from server.media.live_portrait import generate_item_live_cover, get_live_cover_path, poster_revision
         from server.rbac import assert_item_allowed
 
         cid, _ck = resolve_ck_by_id(ctx, item_id)
@@ -1360,7 +1360,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         if res.get("ok"):
             p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
             if p:
-                qs = f"variant=wide&v={int(p.stat().st_mtime)}" if is_wide else f"v={int(p.stat().st_mtime)}"
+                qs = f"variant=wide&v={int(p.stat().st_mtime)}" if is_wide else f"v={poster_revision(p)}"
                 if body.get("once") is True:
                     qs += "&once=1"
                 res["url"] = ctx.signer.signed_image_url(f"/api/user/items/{cid}/live-cover?{qs}")
@@ -1473,6 +1473,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         from server.media.live_portrait import (
             generate_actor_live_portrait_at,
             generate_item_live_cover,
+            poster_revision,
             get_live_cover_path,
             get_live_portrait_path,
         )
@@ -1500,7 +1501,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 raise HTTPException(status_code=400, detail=str(res.get("error") or "生成动态封面失败"))
             p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=False)
             pw = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=True)
-            v_p = int(p.stat().st_mtime) if p else 1
+            v_p = poster_revision(p) if p else 1
             v_w = int(pw.stat().st_mtime) if pw else 1
             return {
                 "ok": True,

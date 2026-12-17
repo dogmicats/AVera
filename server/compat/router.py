@@ -57,7 +57,7 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
             score = val
             break
     urls = ctx.sign_media_urls(iid)
-    from server.media.live_portrait import get_live_cover_path
+    from server.media.live_portrait import get_live_cover_path, poster_revision
 
     lc_p = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=False)
     lc_w = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=True)
@@ -86,7 +86,7 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
     }
     if lc_p:
         card["live_cover"] = ctx.signer.signed_image_url(
-            f"/api/user/items/{iid}/live-cover?v={int(lc_p.stat().st_mtime)}"
+            f"/api/user/items/{iid}/live-cover?v={poster_revision(lc_p)}"
         )
     if lc_w:
         card["live_cover_wide"] = ctx.signer.signed_image_url(
@@ -554,7 +554,7 @@ def build_compat_router() -> APIRouter:
             # A small library can fit entirely in the banner row.
             hero_pool = [dict(card) for card in cards if card["canonical_key"] not in hidden_home][:5]
             ctx.discovery.attach_history_progress(hero_pool, user_id=principal.user_id)
-        from server.media.live_portrait import LIVE_WIDE_VERSION, get_live_cover_path
+        from server.media.live_portrait import LIVE_WIDE_VERSION, get_live_cover_path, poster_revision
         for hero in hero_pool:
             hero["palette"] = ctx.palettes.get_or_extract(hero["canonical_key"])
             # v1 wides may be manual selections. Keep those frames and request
@@ -565,7 +565,7 @@ def build_compat_router() -> APIRouter:
                 if not path:
                     continue
                 try:
-                    revision = f"{LIVE_WIDE_VERSION}-{path.stat().st_mtime_ns}"
+                    revision = f"{LIVE_WIDE_VERSION}-{path.stat().st_mtime_ns}" if wide else poster_revision(path)
                 except OSError:
                     continue
                 variant = "wide" if wide else "poster"

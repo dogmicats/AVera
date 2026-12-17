@@ -17,7 +17,7 @@ from PIL import Image, ImageStat
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
 from server.media.image_proxy import fetch_remote_image_cached, is_allowed_local_image, media_type_for_path
-from server.media.live_portrait import _enforce_dir_budget, get_live_cover_path, resolve_local_item_video
+from server.media.live_portrait import _enforce_dir_budget, get_live_cover_path, poster_revision, resolve_local_item_video
 
 SCENE_VERSION = 3
 _MAX_FRAMES = 1600
@@ -122,7 +122,7 @@ def motion_works(assets_dir: Path) -> list[int]:
     from server.media.live_portrait import LIVE_COVER_MAX_FILES, LIVE_COVER_VERSION, LIVE_WIDE_VERSION, live_cover_dir
 
     keys: set[int] = set()
-    pattern = re.compile(rf"item_([1-9][0-9]{{0,17}})(?:_wide_v(?:1|{LIVE_WIDE_VERSION})|_v{LIVE_COVER_VERSION})\.webp")
+    pattern = re.compile(rf"item_([1-9][0-9]{{0,17}})(?:_wide_v(?:1|{LIVE_WIDE_VERSION})|_v(?:1|{LIVE_COVER_VERSION}))\.webp")
     try:
         with os.scandir(live_cover_dir(assets_dir)) as paths:
             for path in paths:
@@ -154,7 +154,7 @@ def actor_motion(assets_dir: Path, iid: int, sign) -> dict[str, str]:
         if not clip:
             continue
         try:
-            stamp = clip.stat().st_mtime_ns
+            stamp = clip.stat().st_mtime_ns if wide else poster_revision(clip)
         except OSError:
             continue
         variant = "variant=wide&" if wide else ""

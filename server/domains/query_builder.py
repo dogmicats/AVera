@@ -1612,7 +1612,7 @@ class UnifiedQueryBuilder:
                 card["title"] = presentation_title(card["title"], card["actors"]) or card["title"]
             if hint := cover_hint(card, cloud=mounted_only, size=size):
                 card["cover_hint"] = hint
-            from server.media.live_portrait import get_live_cover_path
+            from server.media.live_portrait import get_live_cover_path, poster_revision
 
             _assets_dir = self.db.db_dir.parent / "assets"
             lc_p = get_live_cover_path(_assets_dir, iid, wide=False)
@@ -1620,7 +1620,7 @@ class UnifiedQueryBuilder:
             if lc_p:
                 card["live_cover"] = self._pub_url(
                     f"/api/user/items/{iid}/live-cover",
-                    cache_v=str(int(lc_p.stat().st_mtime)),
+                    cache_v=poster_revision(lc_p),
                 )
             if lc_w:
                 card["live_cover_wide"] = self._pub_url(

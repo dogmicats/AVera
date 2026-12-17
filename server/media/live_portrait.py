@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from server.media import cover_focus
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import (
     FFmpegBusyError,
@@ -29,7 +30,7 @@ LIVE_PORTRAIT_VERSION = 1
 PORTRAIT_STILL_VERSION = 1
 LIVE_PORTRAIT_MAX_FILES = 400
 LIVE_PORTRAIT_MAX_BYTES = 200 * 1024 * 1024
-LIVE_COVER_VERSION = 1
+LIVE_COVER_VERSION = 2
 LIVE_WIDE_VERSION = 2
 WIDE_PREVIEW_SECONDS = 8.0
 LIVE_COVER_MAX_FILES = 600
@@ -696,6 +697,11 @@ def single_play_bytes(path: Path) -> bytes | None:
     return None
 
 
+def poster_revision(path: Path) -> str:
+    version = 1 if path.stem.endswith("_v1") else LIVE_COVER_VERSION
+    return f"{version}-{path.stat().st_mtime_ns}"
+
+
 def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
     for path in _cover_paths(assets_dir, item_id, wide):
         try:
@@ -711,6 +717,8 @@ def _cover_paths(assets_dir: Path, item_id: int, wide: bool):
     if wide:
         # v1 included hand-picked covers with no provenance marker. Preserve them.
         yield live_cover_dir(assets_dir) / f"item_{int(item_id)}_wide_v1.webp"
+    else:
+        yield live_cover_dir(assets_dir) / f"item_{int(item_id)}_v1.webp"
 
 
 def delete_item_live_cover(assets_dir: Path, item_id: int) -> bool:
@@ -826,7 +834,7 @@ def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0, *, exact
     return None
 
 
-def _portrait_crop_for_frame(jpg: bytes | None, *, ratio_w: int = 3, ratio_h: int = 4) -> tuple[float, str | None]:
+def _portrait_crop_for_frame(jpg: bytes | None, *, ratio_w: int = 3, ratio_h: int = 4, observe=None) -> tuple[float, str | None]:
     """Compute a head-safe portrait crop filter string & quality score from a JPEG frame."""
     if not jpg:
         return 0.0, None
@@ -846,6 +854,8 @@ def _portrait_crop_for_frame(jpg: bytes | None, *, ratio_w: int = 3, ratio_h: in
         if mean_luma < 22.0 or mean_luma > 242.0 or sharp < 18.0:
             return 0.05, None
         info = inspect_portrait_bytes(jpg, video_frame=True)
+        if observe is not None:
+            observe(info)
         if info.get("ok") and info.get("best_face") is not None and float(info.get("max_face_score") or 0) >= 0.62:
             crop = _crop(info["best_face"], w, h)
             score = 1.0 + float(info["max_face_score"]) * min(float(info.get("max_face_ratio") or 0.05), 0.30) * 4.0
@@ -942,7 +952,8 @@ def _encode_webp_atomic(
             tmp.unlink(missing_ok=True)
 
 
-def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int = 0) -> tuple[float, str | None]:
+def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int = 0,
+                            prefer_face=None) -> tuple[float, str | None]:
     """Probe a few local frames to pick a bright, sharp, head-safe moment (preferring clear faces)."""
     if duration and duration >= 60:
         probes = [
@@ -958,6 +969,8 @@ def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int
         off = seed_offset % len(probes)
         probes = probes[off:] + probes[:off]
 
+    wide_ready = False
+    matches = 0
     best_score = -1.0
     best_ts = probes[0] if probes else 20.0
     best_crop: str | None = None
@@ -989,12 +1002,44 @@ def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int
             ).stdout
         except (FFmpegBusyError, OSError, subprocess.SubprocessError):
             continue
-        sc, crop = _portrait_crop_for_frame(jpg)
-        if sc > best_score:
+        observed = []
+        sc, crop = _portrait_crop_for_frame(jpg, observe=observed.append if prefer_face else None)
+        if prefer_face and observed and prefer_face(float(ts), observed[0]):
+            matches += 1
+        if not wide_ready and sc > best_score:
             best_score, best_ts, best_crop = sc, float(ts), crop
-        if best_score >= 1.35:
+        wide_ready = best_score >= 1.35
+        if wide_ready and (not prefer_face or matches >= 2):
             break
     return best_ts, best_crop
+
+
+def _follow_cover(video_path, ts, seconds, refs, assets):
+    """One bounded decode for the whole interval, never one seek per frame."""
+    length = max(1.2, min(6., float(seconds)))
+    count = min(12, max(6, round(length * 2.5)))
+    interval = length / count
+    try:
+        frames = run_ffmpeg_guarded(
+            [*_ffmpeg, "-ss", f"{ts:.2f}", "-t", f"{length:.3f}", "-i", str(video_path),
+             "-vf", f"fps={count}/{length:.3f}:round=up,scale=768:768:force_original_aspect_ratio=decrease:force_divisible_by=2",
+             "-frames:v", str(count), "-an", "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=9,
+            wait_timeout=1.5, check=True,
+        ).stdout
+        samples = []
+        aspect = None
+        for data in frames.split(b"\xff\xd9")[:-1][:count]:
+            info = inspect_portrait_bytes(data + b"\xff\xd9", video_frame=True)
+            if info.get("best_bgr") is not None:
+                h, w = info["best_bgr"].shape[:2]
+                aspect = w / h
+            samples.append(cover_focus.locate(info, refs, assets))
+        if aspect and len(samples) >= count - 1:
+            return cover_focus.framing(samples, interval, aspect)
+    except (FFmpegBusyError, OSError, ValueError, subprocess.SubprocessError, ImportError):
+        pass
+    return None
 
 
 def generate_item_live_cover(
@@ -1036,24 +1081,35 @@ def generate_item_live_cover(
         sid, video_path, duration = resolved
         duration = _local_duration(video_path, duration)
 
+        refs = cover_focus.cast_references(db, assets_dir, item_id) if not wide or both else {}
+        candidates = []
+
+        def consider(at, info):
+            if cover_focus.locate(info, refs, assets_dir):
+                candidates.append(at)
+                return True
+            return False
+
         if start_sec is not None:
             ts = max(0.0, float(start_sec))
             if duration > 6:
                 ts = min(ts, float(duration - 4))
-            crop: str | None = None
-            if not wide or both:
-                try:
-                    jpg = run_ffmpeg_guarded(
-                        [*_ffmpeg, "-ss", f"{ts:.2f}", "-i", str(video_path), "-frames:v", "1", "-q:v", "4",
-                         "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                        mode="snap",
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, wait_timeout=2.0, check=True,
-                    ).stdout
-                    _, crop = _portrait_crop_for_frame(jpg)
-                except (FFmpegBusyError, OSError, subprocess.SubprocessError):
-                    crop = None
         else:
-            ts, crop = _pick_best_cover_moment(video_path, duration, seed_offset=seed_offset)
+            ts, _ = _pick_best_cover_moment(video_path, duration, seed_offset=seed_offset,
+                                             prefer_face=consider if refs else None)
+
+        poster_ts = ts
+        poster_filter = cover_focus.FULL_FRAME
+        if refs:
+            for at in (candidates or [ts])[:2]:
+                focus = _follow_cover(video_path, at, duration_sec, refs, assets_dir)
+                if focus:
+                    poster_ts, poster_filter = at, focus
+                    break
+            else:
+                # Even an uncertain shot with an initial match beats a stranger's close-up.
+                if candidates:
+                    poster_ts = candidates[0]
 
         targets = [False, True] if both else [wide]
         results: dict[str, Any] = {"ok": True, "item_id": int(item_id), "source_id": sid, "timestamp_sec": round(ts, 2)}
@@ -1062,15 +1118,13 @@ def generate_item_live_cover(
             if is_w:
                 vf = "fps=12,scale=768:480:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             else:
-                if crop:
-                    vf = f"{crop},scale=300:420:flags=lanczos,fps=12"
-                else:
-                    vf = "scale=300:420:force_original_aspect_ratio=increase:flags=lanczos,crop=300:420:(in_w-300)/2:min(in_h-420\\,in_h*0.08),fps=12"
+                vf = poster_filter
+                results["timestamp_sec"] = round(poster_ts, 2)
             ok, size, err = _encode_webp_atomic(
                 video_path,
                 dest,
                 start_sec=min(ts, max(0., duration - WIDE_PREVIEW_SECONDS))
-                if is_w and start_sec is None and duration else ts,
+                if is_w and start_sec is None and duration else (ts if is_w else poster_ts),
                 duration_sec=WIDE_PREVIEW_SECONDS if is_w and start_sec is None else duration_sec,
                 single_play=is_w,
                 vf=vf,
