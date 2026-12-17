@@ -667,17 +667,134 @@ def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
     return cues
 
 
+_INTRO_TITLE_RE = re.compile(
+    r"片头|开场预告|预告混剪|精华预告|精彩预告|片头预告|开场混剪|片头曲|主题曲|片头动画|片头介绍|"
+    r"演职员|制作名单|制作人员|片商|厂牌|免责声明|版权声明|版权警告|字幕组|人物导视|开场导视|前情提要|"
+    r"开场警告|官方警告|官网警告|正片开场警告|开场提醒|官方开场提醒|开场叮嘱|官方开场白|演员开场白|"
+    r"违法网站|非法网站|正规渠道|官方渠道|支持正版|官方网站|盗版|法律责任|打破第四面墙|"
+    r"片头花絮|GIGA\s*(?:片头|logo|预告|宣传|官方)|(?:^|[\s·\-_/【\[（(])(?:op|opening|intro|logo|preview|teaser|bumper)(?:$|[\s·\-_/】\]）)])",
+    re.I,
+)
+_OUTRO_TITLE_RE = re.compile(
+    r"片尾曲|片尾花絮|幕后花絮|制作花絮|下期预告|续集预告|NG\s*花絮|演职员表|片尾名单|片尾字幕|广告推荐|"
+    r"(?:^|[\s·\-_/【\[（(])(?:ed|ending|outro|credits|bloopers)(?:$|[\s·\-_/】\]）)])",
+    re.I,
+)
+_LYRIC_CUE_RE = re.compile(r"[♪♫♬♩]|^\s*(?:OP|ED|主题曲|片头曲|片尾曲)\s*[:：]", re.I)
+_CREDIT_CUE_RE = re.compile(
+    r"(?:GIGA|ギガ|PRESENTS|STARRING|DIRECTED\s+BY|PRODUCED\s+BY|監督|脚本|企画|製作|制作|出演|主題歌|挿入歌|"
+    r"この作品はフィクション|本片纯属虚构|版权所有|免责声明|字幕组|翻译\s*[:：]|校对\s*[:：]|时间轴\s*[:：]|"
+    r"违法网站|非法网站|正规渠道|官方渠道|支持正版|違法サイト|海賊版|著作権|公式(?:サイト|チャンネル)|"
+    r"https?://|www\.)",
+    re.I,
+)
+_INTRO_STUDIO_HINT_RE = re.compile(r"\b(?:GIGA|GHKO|GHPM|GHTK|GHLV|GTRL|ZEAA|TMA)\b|ギガ|特摄|特撮|女英雄|ヒロイン", re.I)
+
+
+def filter_non_story_edge_chapters(
+    chapters: list[dict[str, Any]],
+    *,
+    cues: list[SubtitleCue] | None = None,
+    meta: dict[str, Any] | None = None,
+    re_index: bool = False,
+) -> list[dict[str, Any]]:
+    """Conservatively strip opening studio bumpers/OPs/preview montages and trailing ED/bloopers.
+
+    Never drops chapters when fewer than 3 chapters exist so short films stay intact.
+    """
+    if len(chapters) < 3:
+        return list(chapters)
+    out = [dict(ch) for ch in chapters]
+    meta_blob = " ".join(
+        str((meta or {}).get(k) or "")
+        for k in ("number", "title", "studio", "plot")
+    )
+    meta_tags = " ".join(str(t) for t in ((meta or {}).get("tags") or []))
+    studio_intro_prone = bool(_INTRO_STUDIO_HINT_RE.search(f"{meta_blob} {meta_tags}"))
+    total_ms = max(
+        max((int(ch.get("end_ms") or 0) for ch in out), default=0),
+        int(float((meta or {}).get("runtime_sec") or 0) * 1000),
+    )
+
+    for _ in range(2):
+        if len(out) < 3:
+            break
+        ch0, ch1 = out[0], out[1]
+        s0 = int(ch0.get("start_ms") or 0)
+        e0 = int(ch0.get("end_ms") or s0)
+        dur0 = max(0, e0 - s0)
+        s1 = int(ch1.get("start_ms") or e0)
+        gap = max(0, s1 - e0)
+        kind0 = str(ch0.get("kind") or "plot").strip().lower()
+        kind1 = str(ch1.get("kind") or "plot").strip().lower()
+        text0 = f"{ch0.get('title') or ''} {ch0.get('detail') or ''} {ch0.get('quote_text') or ''}"
+
+        is_intro = False
+        if kind0 in ("intro", "op", "opening", "preview", "credits"):
+            is_intro = True
+        elif s0 <= 240_000 and e0 <= 540_000 and dur0 <= 390_000 and _INTRO_TITLE_RE.search(text0):
+            is_intro = True
+        elif cues and s0 <= 210_000 and e0 <= 480_000 and dur0 <= 330_000:
+            seg = [c for c in cues if s0 <= int(c.start_ms) <= e0]
+            if seg:
+                non_story_hits = sum(
+                    1 for c in seg if _LYRIC_CUE_RE.search(c.text) or _CREDIT_CUE_RE.search(c.text)
+                )
+                if non_story_hits / len(seg) >= 0.55:
+                    is_intro = True
+        if (
+            not is_intro
+            and s0 <= 60_000
+            and e0 <= 330_000
+            and dur0 <= 270_000
+            and (total_ms <= 0 or dur0 <= total_ms * 0.12)
+            and kind0 == "nsfw"
+            and kind1 == "plot"
+            and (
+                gap >= 15_000
+                or bool(re.search(r"预告|混剪|闪回|快剪|高能开场|片头|特摄|GIGA|ギガ", text0, re.I))
+                or (studio_intro_prone and dur0 <= 210_000)
+            )
+        ):
+            is_intro = True
+
+        if not is_intro:
+            break
+        out.pop(0)
+
+    if len(out) >= 3:
+        last = out[-1]
+        dur_last = max(0, int(last.get("end_ms") or 0) - int(last.get("start_ms") or 0))
+        kind_last = str(last.get("kind") or "plot").strip().lower()
+        text_last = f"{last.get('title') or ''} {last.get('detail') or ''}"
+        if kind_last in ("outro", "ed", "ending", "credits") or (
+            dur_last <= 300_000 and _OUTRO_TITLE_RE.search(text_last)
+        ):
+            out.pop()
+
+    if re_index:
+        for i, ch in enumerate(out, 1):
+            ch["idx"] = i
+    return out
+
+
 def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 58000) -> str:
-    """Compress cues into `#line_no text` format with >=60s silence/scene transition markers (1:1 legacy parity)."""
+    """Compress cues into `#line_no text` format with scene/intro transition markers and clock anchors."""
     lines: list[str] = []
     total = 0
     prev_e = 0
+    if cues:
+        head_mark = f"[--- 开场 {_fmt_ms_clock(int(cues[0].start_ms))} ---]"
+        if len(head_mark) + 1 <= max_chars:
+            lines.append(head_mark)
+            total += len(head_mark) + 1
     for c in cues:
         cur_s = int(c.start_ms)
-        if prev_e > 0 and (cur_s - prev_e) >= 60000:
+        gap_threshold = 20000 if cur_s <= 480000 else 60000
+        if prev_e > 0 and (cur_s - prev_e) >= gap_threshold:
             gap_s = int(round((cur_s - prev_e) / 1000.0))
             gap_txt = f"{gap_s // 60}分{gap_s % 60}秒" if gap_s >= 60 else f"{gap_s}秒"
-            marker = f"[--- 转场/静默约 {gap_txt} ---]"
+            marker = f"[--- 转场/静默约 {gap_txt} · 进入 {_fmt_ms_clock(cur_s)} ---]"
             if total + len(marker) + 1 <= max_chars:
                 lines.append(marker)
                 total += len(marker) + 1
@@ -1503,16 +1620,31 @@ class SubtitlePlotService:
         self._last_sub_used[canonical_key] = src
         return cues, sha, analysis_only
 
-    def _heuristic_chapters(self, cues: list[SubtitleCue], canonical_key: str) -> dict[str, Any]:
+    def _heuristic_chapters(
+        self,
+        cues: list[SubtitleCue],
+        canonical_key: str,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Zero-token deterministic fallback chapterizer when LLM is unconfigured."""
         if not cues:
             return {"summary": "", "ai_tags": [], "candidate_tags": [], "chapters": []}
-        total_ms = max(c.end_ms for c in cues)
-        bucket_n = min(6, max(3, len(cues) // 12))
-        step = max(1, len(cues) // bucket_n)
+        # Trim leading pure OP/lyric/credit cues within the first 4 minutes when enough main cues remain.
+        trim_idx = 0
+        while (
+            trim_idx < len(cues) - MIN_PLOT_LINES
+            and int(cues[trim_idx].start_ms) <= 240_000
+            and (_LYRIC_CUE_RE.search(cues[trim_idx].text) or _CREDIT_CUE_RE.search(cues[trim_idx].text))
+        ):
+            trim_idx += 1
+        work_cues = cues[trim_idx:] if trim_idx > 0 else cues
+        total_ms = max(c.end_ms for c in work_cues)
+        bucket_n = min(6, max(3, len(work_cues) // 12))
+        step = max(1, len(work_cues) // bucket_n)
         chapters: list[dict[str, Any]] = []
         for idx in range(bucket_n):
-            seg = cues[idx * step : (idx + 1) * step if idx < bucket_n - 1 else len(cues)]
+            seg = work_cues[idx * step : (idx + 1) * step if idx < bucket_n - 1 else len(work_cues)]
             if not seg:
                 continue
             nsfw_hits = sum(1 for c in seg if _NSFW_HINT_RE.search(c.text))
@@ -1538,7 +1670,8 @@ class SubtitlePlotService:
             else:
                 ch["idx"] = len(merged) + 1
                 merged.append(ch)
-        summary = f"{canonical_key} 共解析 {len(cues)} 条对白，划分为 {len(merged)} 个连续章节。"
+        merged = filter_non_story_edge_chapters(merged, cues=work_cues, meta=meta, re_index=True)
+        summary = f"{canonical_key} 共解析 {len(work_cues)} 条对白，划分为 {len(merged)} 个连续章节。"
         return {"summary": summary, "ai_tags": ["剧情铺陈"], "candidate_tags": [], "chapters": merged}
 
     def analyze_chapters(
@@ -1618,10 +1751,10 @@ class SubtitlePlotService:
             sys_prompt = (
                 "你是资深电影剪辑师与剧情编导。请结合「影片标题、官方简介」与「带行号(#1,#2...)的完整字幕台词」，输出严格合法的 JSON 对象（不要任何多余解释）。\n"
                 "核心叙事准则（极重要）：\n"
-                "- 务必完全忽略任何残留的片头免责声明、版权警告、未成年提示、字幕组署名、网址或广告水印，绝不要把这类无关内容拆成章节！\n"
+                "- **彻底跳过所有片头/片尾非正片内容**：不仅忽略免责声明、版权警告、未成年提示、字幕组署名、网址或广告水印，更必须识别并跳过**演员打破第四面墙的官方反盗版开场白/警告**（常见于 GIGA 等厂牌片头前 1–2 分钟：演员以本人或角色口吻对着镜头宣传官网/正规渠道、提醒勿在违法/盗版网站观看、呼吁支持正版）、**片头预告混剪**（开场前 0–6 分钟内快速剪辑后段高潮/打斗/受辱画面的精彩预告，台词破碎跳跃、常紧接静默/转场才进入正式故事）、**片头主题曲 OP / 歌词（♪）**、**厂牌 Logo / 演职员表 / 片头人物导视**，以及**片尾曲 ED / 幕后 NG 花絮 / 下期预告**。以上一律不要拆成章节！正片第一章的 `start_line` 必须从**真正进入故事正片的第一句连续剧情对白**开始（不要把反盗版开场白和正片第一场硬合并在一起）。\n"
                 "- 人物称谓、关系设定与故事走向必须与影片标题和官方简介保持一致，不要凭空臆造与简介矛盾的设定。\n"
                 "- **不要机械固定段数 & 一章一场景**：优先在 `[--- 转场/静默 ---]` 标记处自然切分场景边界，按真实的「时间推移 / 地点切换 / 关系转折 / 情绪递进」自然分幕；避免把两个不同地点硬塞在同一章，也避免把同一连续对话硬拆成碎章。\n"
-                f"- **必须完整覆盖至片尾结局**：从正片第一句有效剧情对白一路顺畅推进到影片末尾（最后一章的 end_line 须覆盖至接近最后一行 #{max_line}），绝不能在中途戛然而止！相邻章节须首尾衔接，不要留下大段未交代的剧情空白。\n"
+                f"- **必须完整覆盖至片尾结局**：从正片第一句有效剧情对白一路顺畅推进到正片结尾（最后一章的 end_line 须覆盖至正片最后有效对白，跳过纯片尾演职员表/下期预告），绝不能在中途戛然而止！相邻章节须首尾衔接，不要留下大段未交代的剧情空白。\n"
                 "JSON 字段要求：\n"
                 "1. summary: 两三句话精炼概括影片核心人物关系、关键转折与故事收束（克制、电影感、中文，60-110字）。\n"
                 "2. plot_tags: 按本片实际包含的剧情桥段自然挑选（不凑数、不机械截断：剧情单一可只选 1-2 个，多线或情节丰富可选 5-10 个）。\n"
@@ -1672,7 +1805,10 @@ class SubtitlePlotService:
                         c_start = cue_by_line.get(sl) or cues[0]
                         c_end = cue_by_line.get(el) or cues[-1]
                         c_quote = cue_by_line.get(ql) or c_start
-                        kind = "nsfw" if str(ch.get("kind") or "").lower() == "nsfw" else "plot"
+                        raw_kind = str(ch.get("kind") or "").strip().lower()
+                        if raw_kind in ("intro", "op", "opening", "preview", "credits", "outro", "ed", "ending"):
+                            continue
+                        kind = "nsfw" if raw_kind == "nsfw" else "plot"
                         s_ms = int(c_start.start_ms)
                         e_ms = max(int(c_end.end_ms), s_ms + 3000)
                         q_ms = int(c_quote.start_ms)
@@ -1690,6 +1826,9 @@ class SubtitlePlotService:
                             "thumb_ms": q_ms if kind == "plot" else s_ms,
                         })
                     if chapters_out:
+                        chapters_out = filter_non_story_edge_chapters(
+                            chapters_out, cues=cues, meta=meta, re_index=True,
+                        )
                         raw_tags = obj.get("plot_tags") if obj.get("plot_tags") is not None else obj.get("ai_tags")
                         parsed_data = {
                             "summary": str(obj.get("summary") or "").strip()[:300],
@@ -1709,7 +1848,7 @@ class SubtitlePlotService:
                 parsed_data = None
 
         if parsed_data is None:
-            parsed_data = self._heuristic_chapters(cues, canonical_key)
+            parsed_data = self._heuristic_chapters(cues, canonical_key, meta=self._full_item_meta(canonical_key))
 
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -2564,11 +2703,14 @@ class SubtitlePlotService:
             }
 
         chapters = list(ch_data["chapters"])
-        if prompt_style not in novel.LONG_STYLES:
-            chapters = chapters[:24]
         summary = str(ch_data.get("summary") or "")
         local_cues = (self._story_cues(canonical_key, ch_data, user_id)
                       if prompt_style in novel.LONG_STYLES else self.load_cues(canonical_key)[0])
+        # Even for already-split legacy chapters, drop opening intro/OP/preview montages
+        # and trailing ED/bloopers before planning or writing the Visual Novel.
+        chapters = filter_non_story_edge_chapters(chapters, cues=local_cues, meta=meta_info, re_index=False)
+        if prompt_style not in novel.LONG_STYLES:
+            chapters = chapters[:24]
         story_title = _fallback_story_title(meta_info, summary, chapters)
         epigraph = ""
         pages: list[dict[str, Any]] = []
@@ -3955,145 +4097,9 @@ class SubtitlePlotService:
         source_sid: str = "",
         max_chunks: int = 25,
     ) -> dict[str, Any]:
-        """On-demand AI subtitle translation (`zh` or `bilingual`) for pure Japanese/foreign tracks.
-
-        - Permanently cached by `sha256(src_bytes + mode)` in `/data/subtitles/` (zero repeat LLM cost).
-        - Strictly obeys all 7 LLM fuses via `self.llm.chat_complete(..., pool='interactive')`.
-        - Never overwrites an explicitly user-pinned track; saves as a new cached track ready for switching.
-        """
-        m_norm = "bilingual" if str(mode or "").strip().lower() in ("bilingual", "bi", "zh+jp", "中日双语") else "zh"
-        src_path: Path | None = None
-        if source_sid:
-            src_path = self._find_cached_file(source_sid.strip())
-        if src_path is None:
-            with self.db.user_db() as uconn:
-                row = uconn.execute(
-                    "SELECT filename FROM subtitle_owned WHERE canonical_key = ? AND source != 'ai_translate' ORDER BY created_at DESC LIMIT 1",
-                    (canonical_key,),
-                ).fetchone()
-            if row and row["filename"]:
-                cand = self.subtitles_dir / str(row["filename"])
-                if cand.is_file():
-                    src_path = cand
-        if src_path is None:
-            disc = self.discover_subtitles(canonical_key, include_cloud=True)
-            for d in disc:
-                p_str = str(d.get("path") or "")
-                if p_str and Path(p_str).is_file():
-                    src_path = Path(p_str)
-                    break
-        if src_path is None or not src_path.is_file():
-            raise FileNotFoundError(f"影片 {canonical_key} 暂未找到可供精译的源字幕文件。")
-
-        raw_bytes = src_path.read_bytes()
-        cache_key = hashlib.sha256(raw_bytes + f"::{m_norm}::v1".encode("utf-8")).hexdigest()[:24]
-        cached_file = self.subtitles_dir / f"{cache_key}.srt"
-        if cached_file.is_file():
-            return {
-                "ok": True,
-                "cached": True,
-                "mode": m_norm,
-                "subtitle_id": cache_key,
-                "stored_name": cached_file.name,
-                "lang": "中日双语" if m_norm == "bilingual" else "简体(AI精译)",
-                "hint": "已命中本地永久翻译缓存（0 Token 消耗），可直接在播放器切换。",
-            }
-
-        if not self.llm or not (
-            self.llm.is_configured("translate") if isinstance(self.llm, LLMCore) else self.llm.is_configured()
-        ):
-            raise RuntimeError("尚未配置 AI 模型接口，无法执行按需精译（请在「洗版与 AI 补译」页配置模型）。")
-
-        text, _enc = decode_subtitle_bytes(raw_bytes)
-        cues = parse_subtitle_cues(text)
-        if not cues:
-            raise ValueError("源字幕中没有解析到有效对白时间轴。")
-
-        def _fmt_srt_ts(ms: int) -> str:
-            ms = max(0, int(ms))
-            h = ms // 3_600_000
-            rem = ms % 3_600_000
-            m = rem // 60_000
-            rem %= 60_000
-            s = rem // 1000
-            f = rem % 1000
-            return f"{h:02d}:{m:02d}:{s:02d},{f:03d}"
-
-        chunk_size = 40
-        translated_map: dict[int, str] = {}
-        sys_prompt = (
-            "You are a professional Japanese-to-Simplified-Chinese subtitle translator. "
-            "Translate each numbered dialogue line naturally and faithfully into idiomatic Simplified Chinese. "
-            "Return ONLY a JSON object mapping line index strings (e.g. \"0\", \"1\") to Chinese text. No commentary."
-        )
-        chunks_run = 0
-        for start_i in range(0, len(cues), chunk_size):
-            if chunks_run >= max_chunks:
-                break
-            batch = cues[start_i : start_i + chunk_size]
-            lines = [f"{start_i + idx}: {c.text.replace(chr(10), ' ')}" for idx, c in enumerate(batch)]
-            res = self.llm.chat_complete(
-                sys_prompt,
-                "\n".join(lines),
-                pool="interactive",
-                task_type="subtitle_translate",
-                max_tokens=1800,
-            )
-            chunks_run += 1
-            raw_out = str((res or {}).get("text") or "").strip()
-            m_obj = re.search(r"\{[\s\S]*\}", raw_out)
-            if m_obj:
-                try:
-                    parsed = json.loads(m_obj.group(0))
-                    if isinstance(parsed, dict):
-                        for k, v in parsed.items():
-                            try:
-                                translated_map[int(str(k).strip())] = str(v or "").strip()
-                            except ValueError:
-                                continue
-                except Exception:
-                    pass
-
-        srt_blocks: list[str] = []
-        for idx, c in enumerate(cues):
-            orig = c.text.strip()
-            zh = translated_map.get(idx) or orig
-            body = f"{zh}\n{orig}" if (m_norm == "bilingual" and zh != orig) else zh
-            srt_blocks.append(f"{idx + 1}\n{_fmt_srt_ts(c.start_ms)} --> {_fmt_srt_ts(c.end_ms)}\n{body}\n")
-        out_bytes = "\n".join(srt_blocks).encode("utf-8")
-        self.subtitles_dir.mkdir(parents=True, exist_ok=True)
-        cached_file.write_bytes(out_bytes)
-        lang_label = "中日双语" if m_norm == "bilingual" else "简体(AI精译)"
-        now = utc_now_iso()
-        eff_analysis_only = self._item_has_hardsub_zh(canonical_key)
-        with self.db.user_db() as uconn:
-            if canonical_key:
-                uconn.execute(
-                    "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
-                    (cache_key, canonical_key, now),
-                )
-                uconn.execute(
-                    "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
-                    "VALUES(?,?,?,?,?,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
-                    "source=excluded.source, provider=excluded.provider, analysis_only=excluded.analysis_only",
-                    (canonical_key, cached_file.name, "ai_translate", "llm", 1 if eff_analysis_only else 0, now),
-                )
-                uconn.execute(
-                    "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (canonical_key, f"{canonical_key}.{m_norm}.srt", "ai_translate", "llm", cache_key, "translate", now),
-                )
-        return {
-            "ok": True,
-            "cached": False,
-            "mode": m_norm,
-            "subtitle_id": cache_key,
-            "stored_name": cached_file.name,
-            "lang": lang_label,
-            "cues_translated": len(translated_map),
-            "cues_total": len(cues),
-            "hint": f"已完成 AI {lang_label} 精译（共 {len(translated_map)}/{len(cues)} 句）并永久缓存。",
-        }
+        """Compatibility call. Require an explicit track and never fill missing translations."""
+        from server.ai.subtitle_translation import translate
+        return translate(self, canonical_key, 1, source_sid, mode, background=False, max_chunks=max_chunks)
 
     # ==================================================================
     # P0-9: Cross-Film Plot-Tag Scenes, Analyzed Chapters Wall & Batch Backfill

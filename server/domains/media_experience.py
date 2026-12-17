@@ -160,6 +160,85 @@ def build_animated_gif(images: list[Image.Image], *, duration: int = 700, width:
     return buf.getvalue(), frames[0]
 
 
+STILLS_BROWSE_FILTER_KEYS = frozenset({
+    "group_key", "group_id", "content_type", "content_types", "ctype",
+    "library_id", "library_key", "libs", "folder_scopes", "collection",
+    "stock", "mosaic", "sub", "has_subtitle", "multi", "min_score",
+    "year_from", "year_to", "cast_age_min", "cast_age_max", "cast_age_gender",
+    "state", "watchlater", "myrating", "q", "search", "qmode",
+    "female_n", "male_n", "female_min", "female_max", "male_min", "male_max",
+    "cast_min", "cast_max", "exclude_director", "exclude_director_id",
+    "marks", "prefix", "online_only", "orientation", "duration_bucket",
+    "has_metadata", "non_standard", "episode_group_key",
+    "actor", "actor_id", "tag", "tag_names", "series", "studio", "publisher", "director",
+})
+
+
+def resolve_stills_filter_scope(
+    ctx: Any,
+    principal: Any,
+    raw_qp: dict[str, Any],
+    *,
+    scope: str = "all",
+    scope_id: int = 0,
+    scope_name: str = "",
+) -> tuple[set[int] | None, set[int] | None]:
+    """Reuse QueryBuilder's exact browse predicate so group/category/filtered gacha never leaks out-of-scope items."""
+    from server.rbac import resolve_allowed_library_keys
+
+    filter_qp: dict[str, str] = {}
+    for k, v in (raw_qp or {}).items():
+        if k in STILLS_BROWSE_FILTER_KEYS and str(v or "").strip():
+            filter_qp[k] = str(v).strip()
+
+    # Translate numeric exclude_director_id (sent by CastFinder) to director name(s)
+    if "exclude_director_id" in filter_qp and "exclude_director" not in filter_qp:
+        names: list[str] = []
+        for part in filter_qp.pop("exclude_director_id").split(","):
+            p = part.strip()
+            if p.isdigit() and int(p) > 0:
+                nm = ctx.discovery.resolve_facet_name("director", int(p))
+                if nm and nm not in names:
+                    names.append(nm)
+        if names:
+            filter_qp["exclude_director"] = ",".join(names)
+
+    # Resolve numeric group_id or scope="group" to group_key (fail closed if missing)
+    raw_gid = filter_qp.pop("group_id", "")
+    if "group_key" not in filter_qp and (scope == "group" or raw_gid):
+        target_key = scope_name.strip() if scope == "group" else ""
+        if not target_key:
+            gid = int(raw_gid) if raw_gid.isdigit() else (int(scope_id) if scope == "group" and scope_id > 0 else 0)
+            if gid > 0:
+                with ctx.db.catalog_db() as cconn:
+                    row = cconn.execute("SELECT group_key FROM smart_groups WHERE id = ?", (gid,)).fetchone()
+                    if row:
+                        target_key = str(row["group_key"])
+        if not target_key:
+            return set(), None
+        filter_qp["group_key"] = target_key
+
+    if scope in ("category", "content_type") and scope_name.strip() and "content_type" not in filter_qp:
+        filter_qp["content_type"] = scope_name.strip()
+
+    if not filter_qp:
+        hidden: set[int] | None = None
+        if getattr(ctx, "smart_groups", None) is not None:
+            hidden = ctx.smart_groups.get_hidden_item_ids(
+                scope="catalog", active_group_key="", user_id=principal.user_id,
+            )
+        return None, hidden
+
+    allowed_keys = resolve_allowed_library_keys(ctx, principal)
+    res = ctx.query_builder.query_items(
+        filter_qp,
+        user_id=principal.user_id,
+        card_style="membership",
+        allowed_library_keys=allowed_keys,
+    )
+    return {int(iid) for iid in (res.get("items") or [])}, None
+
+
 class MediaExperienceDomainService:
     """Unified M3.5b domain service for highlights, preview sprites, temp covers, annotations, comments, stills, covers & streams."""
 
@@ -1342,9 +1421,13 @@ class MediaExperienceDomainService:
         scope_name: str = "",
         limit: int = 10,
         user_id: int = 1,
+        allowed_item_ids: set[int] | None = None,
+        exclude_item_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(36, int(limit or 10)))
         want = min(96, max(lim * 3, 24))
+        if allowed_item_ids is not None and len(allowed_item_ids) == 0:
+            return {"scope": scope, "id": scope_id, "items": [], "candidates": 0}
         allowed_cks: set[str] | None = None
         if scope == "favorite":
             with self.db.user_db() as uconn:
@@ -1367,7 +1450,18 @@ class MediaExperienceDomainService:
         joins = ""
         from server.ingest.inventory import inventory_scope
         allowed = inventory_scope(self.db, user_id)
-        if scope == "library":
+        if scope == "group" and allowed_item_ids is None:
+            gid = int(scope_id or 0)
+            if gid <= 0 and scope_name.strip():
+                with self.db.catalog_db() as cconn:
+                    gr = cconn.execute("SELECT id FROM smart_groups WHERE group_key = ?", (scope_name.strip(),)).fetchone()
+                    if gr:
+                        gid = int(gr["id"])
+            if gid <= 0:
+                return {"scope": scope, "id": scope_id, "items": [], "candidates": 0}
+            joins = " JOIN group_members gm ON gm.item_id = ci.id AND gm.group_id = ?"
+            params.append(gid)
+        elif scope == "library":
             lib_key = scope_name.strip()
             if not lib_key and scope_id > 0:
                 with self.db.catalog_db() as cconn:
@@ -1394,6 +1488,13 @@ class MediaExperienceDomainService:
         elif scope in ("series", "studio", "publisher", "director") and scope_name:
             where.append(f"ci.{scope} = ?")
             params.append(scope_name)
+
+        if allowed_item_ids is not None:
+            where.append("ci.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(sorted(int(x) for x in allowed_item_ids)))
+        if exclude_item_ids:
+            where.append("ci.id NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(sorted(int(x) for x in exclude_item_ids)))
 
         # Scope the sample before randomisation. As in the catalog, any granted
         # copy permits the title, but a named library must itself be granted.

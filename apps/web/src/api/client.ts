@@ -813,6 +813,7 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
     items?: SubtitleItem[];
     local?: SubtitleItem[];
     cached?: SubtitleItem[];
+    choice?: { subtitle_id?: string };
   }>(`/api/user/subtitles?item_id=${itemId}`);
   if (Array.isArray(res.items)) {
     return res.items.map((s) => ({ ...s, label: s.label || s.name || s.id }));
@@ -828,15 +829,12 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
     source: s.source || 'cache',
     label: s.label || s.name || s.id,
   }));
-  return [...locals, ...cached];
+  return [...locals, ...cached].map(s => ({ ...s, selected: res.choice?.subtitle_id === s.id }));
 }
 
 export async function loadLocalSubtitle(itemId: number, name: string): Promise<string> {
   if (demo()) return '';
-  const res = await transport.request<{ id?: string; data?: { id?: string } }>('/api/user/subtitles/local', {
-    method: 'POST',
-    body: JSON.stringify({ item_id: itemId, name }),
-  });
+  const res = await transport.request<{ id?: string; data?: { id?: string } }>('/api/user/subtitles/local?' + new URLSearchParams({item_id: String(itemId), name}));
   return String(res.id ?? res.data?.id ?? '');
 }
 
@@ -852,7 +850,7 @@ export async function saveSubtitleChoice(itemId: number, subId: string): Promise
   try {
     await transport.request('/api/user/subtitles/choice', {
       method: 'PUT',
-      body: JSON.stringify({ item_id: itemId, sid: subId }),
+      body: JSON.stringify({ item_id: itemId, subtitle_id: subId }),
     });
   } catch {
     // non-fatal

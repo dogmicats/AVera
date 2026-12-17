@@ -635,8 +635,33 @@ def build_m35_router() -> APIRouter:
         return ctx.media_exp.delete_annotation(canonical_key, aid, user_id=principal.user_id)
 
     @router.get("/stills")
-    def v1_stills(scope: str = "all", id: int = 0, name: str = "", limit: int = 10, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.get_stills_gacha(scope=scope, scope_id=id, scope_name=name, limit=limit, user_id=principal.user_id)
+    def v1_stills(
+        request: Request,
+        scope: str = "all",
+        id: int = 0,
+        name: str = "",
+        limit: int = 10,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.domains.media_experience import resolve_stills_filter_scope
+        from server.domains.query_builder import BadFilterError
+
+        try:
+            allowed_ids, exclude_ids = resolve_stills_filter_scope(
+                ctx, principal, dict(request.query_params), scope=scope, scope_id=id, scope_name=name,
+            )
+        except BadFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ctx.media_exp.get_stills_gacha(
+            scope=scope,
+            scope_id=id,
+            scope_name=name,
+            limit=limit,
+            user_id=principal.user_id,
+            allowed_item_ids=allowed_ids,
+            exclude_item_ids=exclude_ids,
+        )
 
     @router.get("/stills/liked")
     def v1_liked_stills(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -779,6 +804,47 @@ def build_m35_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def translation_access(ctx, principal, iid):
+        if principal.auth_mode in ("cast", "scoped_token") or not principal.effective_can_use_ai:
+            raise HTTPException(status_code=403, detail="需要本人登录并获准使用 AI。")
+        assert_item_allowed(ctx, principal, item_id=iid)
+        with ctx.db.catalog_for_user(principal.user_id) as c:
+            row = c.execute("SELECT canonical_key FROM catalog_items WHERE id=?", (iid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到作品。")
+        return row[0]
+
+    def translation_check(ctx, principal, iid, ck):
+        def check():
+            fresh = ctx.auth.get_user(principal.user_id)
+            if not fresh or fresh.get("is_disabled") or (fresh.get("role") != "admin" and not fresh.get("can_use_ai")):
+                raise HTTPException(status_code=403, detail="翻译权限不可用。")
+            if translation_access(ctx, principal, iid) != ck:
+                raise HTTPException(status_code=409, detail="原作品已变动。")
+            assert_can_use_ai(ctx, principal)
+        return check
+
+    @router.get("/subtitles/translation/{item_id}")
+    def translation_status(item_id: int, response: Response,
+                           principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ai.subtitle_translation import status
+        ck = translation_access(ctx, principal, item_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return status(ctx.subtitles,principal.user_id,ck,local=principal.is_admin)
+
+    @router.post("/subtitles/translation/{item_id}")
+    def start_translation(item_id: int, body: dict[str, Any], response: Response,
+                          principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ai.subtitle_translation import translate
+        ck = translation_access(ctx, principal, item_id)
+        try:
+            translate(ctx.subtitles,ck,principal.user_id,str(body.get("source_sid") or ""),
+                      str(body.get("mode") or "zh"),allow_retry=body.get("auto_retry") is True,revision=body.get("revision"),
+                      authorize=translation_check(ctx,principal,item_id,ck),local=principal.is_admin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return translation_status(item_id,response,principal,ctx)
+
     @router.post("/subtitles/translate")
     async def v1_sub_translate(
         request: Request,
@@ -790,14 +856,16 @@ def build_m35_router() -> APIRouter:
         ck = str((body or {}).get("canonical_key") or "").strip()
         if not ck:
             raise HTTPException(status_code=400, detail="请提供 canonical_key")
-        assert_item_allowed(ctx, principal, canonical_key=ck)
-        assert_can_use_ai(ctx, principal)
+        from server.ai.subtitle_translation import translate
+        with ctx.db.catalog_for_user(principal.user_id) as c:
+            row = c.execute("SELECT id FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到作品。")
         try:
             return await asyncio.to_thread(
-                ctx.subtitles.translate_subtitle_on_demand,
-                canonical_key=ck,
-                mode=str((body or {}).get("mode") or "zh"),
-                source_sid=str((body or {}).get("source_sid") or ""),
+                translate,ctx.subtitles,ck,principal.user_id,str(body.get("source_sid") or ""),
+                str(body.get("mode") or "zh"),background=False,local=principal.is_admin,
+                authorize=translation_check(ctx,principal,row[0],ck),
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

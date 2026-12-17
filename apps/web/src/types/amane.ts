@@ -512,6 +512,8 @@ export interface StoryPage {
   quote?: string;
   thumb?: string;
   frames?: string[];
+  clip?: string;
+  clip_ms?: number;
 }
 
 export type StoryScriptResp = StoryResponse;

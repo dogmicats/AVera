@@ -1,3 +1,4 @@
+import { SubtitleTranslation } from '@/components/SubtitleTranslation';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FrameAsCover } from '@/components/media/FrameAsCover';
 import { uploadCustomCover } from '@/api/averaV1';
@@ -1204,13 +1205,15 @@ export const PlayerPage: React.FC = () => {
     };
   }, []);
 
-  // 自动选择第一条外挂字幕
+  // Only initialise once per film. A new translated track must not override playback.
+  const initializedFor = useRef(0);
   useEffect(() => {
-    if (!selectedSubId && subtitles.length > 0) {
+    if (initializedFor.current !== metaId && subtitles.length > 0) {
+      initializedFor.current = metaId;
       const def = subtitles.find((s) => s.selected) ?? subtitles[0];
       if (def) setSelectedSubId(def.id);
     }
-  }, [subtitles, selectedSubId]);
+  }, [subtitles, metaId]);
 
   useEffect(() => {
     let active = true;
@@ -2440,6 +2443,9 @@ export const PlayerPage: React.FC = () => {
                 </button>
               ))}
             </div>
+
+            {!transport.isDemoMode() && <SubtitleTranslation key={metaId} itemId={metaId} selected={selectedSubId}
+              onReady={() => void qc.invalidateQueries({ queryKey: ['subtitles', metaId] })} />}
 
             {/* 时间偏移 & 字幕全套样式 & 快进步长（与鸿蒙 SubStyle / PlayerSettings 对齐） */}
             <div className="p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5 text-[11px]">

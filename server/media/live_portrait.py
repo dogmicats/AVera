@@ -38,6 +38,10 @@ LIVE_COVER_MAX_BYTES = 220 * 1024 * 1024
 LIVE_HIGHLIGHT_VERSION = 1
 LIVE_HIGHLIGHT_MAX_FILES = 300
 LIVE_HIGHLIGHT_MAX_BYTES = 150 * 1024 * 1024
+STORY_CLIP_VERSION = 1
+STORY_CLIP_MAX_FILES = 180
+STORY_CLIP_MAX_BYTES = 96 * 1024 * 1024
+STORY_CLIP_DURATION_SEC = 2.4
 _cache_lock = threading.RLock()
 _inflight_lock = threading.Lock()
 _inflight_keys: set[str] = set()
@@ -48,11 +52,20 @@ def live_portrait_dir(assets_dir: Path) -> Path:
     return assets_dir / "live_portraits"
 
 
+def story_clip_dir(assets_dir: Path) -> Path:
+    return assets_dir / "story_clips"
+
+
 def cleanup_interrupted_encodes(assets_dir: Path, *, age: float = 3600.) -> int:
-    """Only abandoned tempfile output under the three private encoder directories."""
+    """Only abandoned tempfile output under the private animated-WebP encoder directories."""
     cutoff = time.time() - max(300., age)
     removed = 0
-    for root in (live_portrait_dir(assets_dir), live_cover_dir(assets_dir), live_highlight_dir(assets_dir)):
+    for root in (
+        live_portrait_dir(assets_dir),
+        live_cover_dir(assets_dir),
+        live_highlight_dir(assets_dir),
+        story_clip_dir(assets_dir),
+    ):
         try:
             if root.is_symlink() or not root.is_dir() or root.resolve().parent != assets_dir.resolve():
                 continue
@@ -1233,6 +1246,139 @@ def generate_live_highlight_clip(
     if not ok:
         return {"ok": False, "error": err}
     return {"ok": True, "path": str(dest), "size_bytes": size}
+
+
+def _story_clip_dest(assets_dir: Path, item_id: int, ms: int) -> Path:
+    return story_clip_dir(assets_dir) / f"sc_{int(item_id)}_{max(0, int(ms))}_v{STORY_CLIP_VERSION}.webp"
+
+
+def get_story_clip_path(assets_dir: Path, item_id: int, ms: int) -> Path | None:
+    path = _story_clip_dest(assets_dir, item_id, ms)
+    try:
+        if path.is_file() and path.stat().st_size > 4096:
+            return path
+    except OSError:
+        pass
+    return None
+
+
+def select_story_clip_positions(pages: list[dict[str, Any]], *, max_clips: int = 3) -> set[int]:
+    """Pick at most 2-3 well-spaced anchor chapters (0-based) for living story illustrations.
+
+    Deterministic, zero-LLM, and guarantees adjacent chapters never both animate when len >= 4.
+    """
+    n = len(pages)
+    if n <= 0 or max_clips <= 0:
+        return set()
+    budget = 1 if n <= 2 else (2 if n <= 5 else min(3, int(max_clips)))
+    picked: list[int] = []
+
+    def _can_pick(i: int) -> bool:
+        if i < 0 or i >= n or i in picked:
+            return False
+        if n >= 4 and any(abs(i - p) <= 1 for p in picked):
+            return False
+        return True
+
+    def _score(i: int, *, prefer_climax: bool) -> tuple[int, int]:
+        pg = pages[i]
+        tone = str(pg.get("tone") or "").lower()
+        kind = str(pg.get("kind") or "plot").lower()
+        dur = max(0, int(pg.get("end_ms") or 0) - int(pg.get("start_ms") or 0))
+        if prefer_climax:
+            tier = 3 if tone == "climax" else (2 if (kind == "nsfw" or tone == "escalation") else 1)
+        else:
+            tier = 2 if kind == "plot" else 1
+        return (tier, min(dur, 900_000))
+
+    # 1. Opening atmosphere anchor (chapter 0, or 1 if 0 is very brief)
+    first_cand = 0
+    if n >= 3:
+        dur0 = max(0, int(pages[0].get("end_ms") or 0) - int(pages[0].get("start_ms") or 0))
+        if 0 < dur0 < 25_000:
+            first_cand = 1
+    picked.append(first_cand)
+
+    # 2. Mid-story escalation/climax anchor
+    if budget >= 2:
+        lo = max(1, n // 3)
+        hi = max(lo + 1, (2 * n + 2) // 3)
+        mid_cands = [i for i in range(lo, min(n, hi)) if _can_pick(i)]
+        if not mid_cands:
+            mid_cands = [i for i in range(1, n) if _can_pick(i)]
+        if mid_cands:
+            best_mid = max(mid_cands, key=lambda i: _score(i, prefer_climax=True))
+            picked.append(best_mid)
+
+    # 3. Late climax / emotional peak anchor
+    if budget >= 3:
+        lo = max(2, (2 * n) // 3)
+        late_cands = [i for i in range(lo, n) if _can_pick(i)]
+        if not late_cands:
+            late_cands = [i for i in range(n - 1, -1, -1) if _can_pick(i)]
+        if late_cands:
+            best_late = max(late_cands, key=lambda i: _score(i, prefer_climax=True))
+            picked.append(best_late)
+
+    return set(picked[:budget])
+
+
+def generate_story_clip(
+    db: Any,
+    assets_dir: Path,
+    item_id: int,
+    ms: int,
+    *,
+    duration_sec: float = STORY_CLIP_DURATION_SEC,
+    allowed_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    """Generate a compact, bounded 16:9 animated WebP clip for a Visual Novel hero frame (local files only)."""
+    safe_ms = max(0, int(ms))
+    existing = get_story_clip_path(assets_dir, item_id, safe_ms)
+    if existing is not None:
+        return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
+
+    resolved = resolve_local_item_video(db, item_id, allowed_keys=allowed_keys)
+    if not resolved:
+        return {"ok": False, "reason": "cloud_skip", "error": "仅本地在线影片支持小说动图插画（网盘片源已自动跳过）。"}
+    _sid, video_path, duration = resolved
+
+    if is_heavy_ffmpeg_busy():
+        return {"ok": False, "reason": "busy", "error": "busy"}
+
+    key = f"story_clip:{int(item_id)}:{safe_ms}"
+    with _inflight_lock:
+        if key in _inflight_keys:
+            return {"ok": False, "reason": "busy", "error": "busy"}
+        _inflight_keys.add(key)
+
+    try:
+        existing = get_story_clip_path(assets_dir, item_id, safe_ms)
+        if existing is not None:
+            return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
+        start_sec = float(safe_ms) / 1000.0
+        clip_len = max(1.5, min(3.2, float(duration_sec)))
+        if duration > 5:
+            start_sec = min(start_sec, max(0.0, float(duration) - clip_len - 0.5))
+        dest = _story_clip_dest(assets_dir, item_id, safe_ms)
+        ok, size, err = _encode_webp_atomic(
+            video_path,
+            dest,
+            start_sec=start_sec,
+            duration_sec=clip_len,
+            vf="scale=512:-2:flags=lanczos,fps=10",
+            max_files=STORY_CLIP_MAX_FILES,
+            max_bytes=STORY_CLIP_MAX_BYTES,
+            quality=62,
+            timeout_sec=18,
+            wait_timeout=1.0,
+        )
+        if not ok:
+            return {"ok": False, "reason": "busy" if err == "busy" else "encode_error", "error": err}
+        return {"ok": True, "path": str(dest), "size_bytes": size, "cached": False}
+    finally:
+        with _inflight_lock:
+            _inflight_keys.discard(key)
 
 
 def prewarm_local_live_covers(

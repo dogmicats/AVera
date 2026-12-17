@@ -506,8 +506,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         raw_tags = [str(t) for t in (res.get("ai_tags") or []) if str(t).strip()]
         status = str(res.get("status") or "ok")
         err_msg = "有效中文字幕不足，暂无法生成剧情章节" if status == "no_plot" else ""
+        from server.ai.subtitles import filter_non_story_edge_chapters
+
+        raw_chapters = filter_non_story_edge_chapters(list(res.get("chapters") or []), re_index=False)
         enriched_chapters: list[dict[str, Any]] = []
-        for pos, raw_ch in enumerate(res.get("chapters") or [], 1):
+        for pos, raw_ch in enumerate(raw_chapters, 1):
             ch = dict(raw_ch)
             ch_idx = int(ch.get("idx") or pos)
             ch["idx"] = ch_idx
@@ -591,7 +594,21 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raw_pages_in: list[dict[str, Any]],
             init_title: str,
             init_epigraph: str,
+            *,
+            attach_clips: bool = False,
         ) -> tuple[list[dict[str, Any]], str, str]:
+            clip_positions: set[int] = set()
+            clip_ver = 1
+            if attach_clips and raw_pages_in:
+                from server.media.live_portrait import (
+                    STORY_CLIP_VERSION,
+                    resolve_local_item_video,
+                    select_story_clip_positions,
+                )
+                clip_ver = STORY_CLIP_VERSION
+                allowed_keys = resolve_allowed_library_keys(ctx, principal)
+                if resolve_local_item_video(ctx.db, cid, allowed_keys=allowed_keys) is not None:
+                    clip_positions = select_story_clip_positions(raw_pages_in)
             out_pages: list[dict[str, Any]] = []
             st_title = init_title
             st_epi = init_epigraph
@@ -616,6 +633,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}&v=2"),
                     ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}&v=2"),
                 ]
+                if (pos - 1) in clip_positions:
+                    pg["clip"] = ctx.public_image_url(f"/api/user/story/{cid}/clip/{p_idx}?t={t0}&v={clip_ver}")
+                    pg["clip_ms"] = t0
+                else:
+                    pg.pop("clip", None)
+                    pg.pop("clip_ms", None)
                 out_pages.append(pg)
             return out_pages, st_title, st_epi
 
@@ -652,6 +675,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             list(res.get("pages") or []),
             str(res.get("story_title") or ""),
             str(res.get("epigraph") or ""),
+            attach_clips=True,
         )
         return {
             "ok": True,
@@ -766,6 +790,35 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             media_type=mime,
             headers={"Content-Disposition": f'attachment; filename="{filename}"',
                      "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/story/{item_id}/clip/{idx}")
+    @router.head("/story/{item_id}/clip/{idx}", include_in_schema=False)
+    def compat_story_clip(
+        item_id: int,
+        idx: int,
+        t: int = 0,
+        v: int = 1,
+        principal: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.live_portrait import generate_story_clip
+
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        allowed: set[str] | None = None
+        if principal.auth_mode != "signed":
+            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+            allowed = resolve_allowed_library_keys(ctx, principal)
+        safe_ms = max(0, min(86_400_000, int(t)))
+        res = generate_story_clip(ctx.db, ctx.discovery.assets_dir, cid, safe_ms, allowed_keys=allowed)
+        if not res.get("ok"):
+            if res.get("reason") == "busy":
+                return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "3"})
+            raise HTTPException(status_code=404, detail=str(res.get("error") or "Story clip unavailable"))
+        return FileResponse(
+            Path(res["path"]),
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.post("/chapters/analyze")
@@ -1863,9 +1916,38 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     # --- Stills & Covers ---
 
     @router.get("/stills")
-    def compat_stills(scope: str = "all", id: int = 0, limit: int = 10, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        scope_name = ctx.discovery.resolve_facet_name(scope, id) if (id > 0 and scope in ("tag", "series", "studio", "publisher", "director")) else ""
-        return ctx.media_exp.get_stills_gacha(scope=scope, scope_id=id, scope_name=scope_name, limit=limit, user_id=principal.user_id)
+    def compat_stills(
+        request: Request,
+        scope: str = "all",
+        id: int = 0,
+        name: str = "",
+        limit: int = 10,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.domains.media_experience import resolve_stills_filter_scope
+        from server.domains.query_builder import BadFilterError
+
+        scope_name = (
+            ctx.discovery.resolve_facet_name(scope, id)
+            if (id > 0 and scope in ("tag", "series", "studio", "publisher", "director"))
+            else name
+        )
+        try:
+            allowed_ids, exclude_ids = resolve_stills_filter_scope(
+                ctx, principal, dict(request.query_params), scope=scope, scope_id=id, scope_name=scope_name,
+            )
+        except BadFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ctx.media_exp.get_stills_gacha(
+            scope=scope,
+            scope_id=id,
+            scope_name=scope_name,
+            limit=limit,
+            user_id=principal.user_id,
+            allowed_item_ids=allowed_ids,
+            exclude_item_ids=exclude_ids,
+        )
 
     @router.get("/stills/liked")
     def compat_stills_liked(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

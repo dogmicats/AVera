@@ -7,7 +7,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Film,
   List,
+  Pause,
   Play,
   RefreshCw,
   X,
@@ -23,6 +25,114 @@ import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, Primar
 import type { StoryPage, StoryScriptResp, VoiceChoice } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
+const PREF_STORY_CLIPS = 'avera.story.animated_clips';
+
+interface StoryHeroFrameProps {
+  staticUrl: string;
+  clipUrl?: string;
+  clipsEnabled: boolean;
+  eager?: boolean;
+  timestampMs: number;
+  className?: string;
+  onOpenLightbox: () => void;
+  onJumpPlay: () => void;
+}
+
+const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
+  staticUrl,
+  clipUrl,
+  clipsEnabled,
+  eager = false,
+  timestampMs,
+  className = '',
+  onOpenLightbox,
+  onJumpPlay,
+}) => {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+  const [clipLoaded, setClipLoaded] = useState(false);
+  const [clipFailed, setClipFailed] = useState(false);
+  const [paused, setPaused] = useState(false);
+
+  useEffect(() => {
+    setClipLoaded(false);
+    setClipFailed(false);
+    setPaused(false);
+  }, [clipUrl]);
+
+  useEffect(() => {
+    if (!clipUrl || !clipsEnabled) {
+      setInView(false);
+      return;
+    }
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        setInView(Boolean(entries[0]?.isIntersecting));
+      },
+      { rootMargin: '80px 0px', threshold: 0.15 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [clipUrl, clipsEnabled]);
+
+  const shouldMountClip = Boolean(clipUrl && clipsEnabled && inView && !clipFailed && !paused);
+
+  return (
+    <div
+      ref={boxRef}
+      onClick={onOpenLightbox}
+      className={`relative aspect-video overflow-hidden bg-white/10 cursor-zoom-in group ${className}`}
+    >
+      <img
+        src={transport.resolveMediaUrl(staticUrl)}
+        alt=""
+        loading={eager ? 'eager' : 'lazy'}
+        decoding="async"
+        className="w-full h-full object-cover"
+      />
+      {shouldMountClip && clipUrl ? (
+        <img
+          src={transport.resolveMediaUrl(clipUrl)}
+          alt=""
+          decoding="async"
+          onLoad={() => setClipLoaded(true)}
+          onError={() => setClipFailed(true)}
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${clipLoaded ? 'opacity-100' : 'opacity-0'}`}
+        />
+      ) : null}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onJumpPlay();
+        }}
+        className="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer transition-colors tabular-nums"
+      >
+        <Play className="w-2.5 h-2.5 fill-current" />
+        {formatMs(timestampMs)}
+      </button>
+      {clipUrl && clipsEnabled && !clipFailed && (clipLoaded || paused) ? (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setPaused((v) => !v);
+          }}
+          title={paused ? '播放动图插画' : '暂停此动图'}
+          className="absolute bottom-2.5 right-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/78 border border-white/15 text-[10px] text-white/85 inline-flex items-center gap-1 hover:bg-[#0B0B12]/95 cursor-pointer transition-colors"
+        >
+          {paused ? <Play className="w-2.5 h-2.5 fill-current" /> : <Pause className="w-2.5 h-2.5" />}
+          {paused ? '静帧' : '动图'}
+        </button>
+      ) : null}
+    </div>
+  );
+};
 
 function cleanQuote(raw?: string): string {
   let s = (raw || '').trim();
@@ -142,6 +252,30 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const queryClient = useQueryClient();
   const [autoPreferCached, setAutoPreferCached] = useState(true);
   const [plotOnly, setPlotOnly] = useState(false);
+  const [clipsEnabled, setClipsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(PREF_STORY_CLIPS);
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return false;
+    }
+    return true;
+  });
+  const toggleClips = () => {
+    setClipsEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(PREF_STORY_CLIPS, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [curIdx, setCurIdx] = useState(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -360,6 +494,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   ) : null;
 
   const allPages = displayStory?.pages ?? [];
+  const hasStoryClips = useMemo(() => allPages.some((p) => Boolean(p.clip)), [allPages]);
   const pages = useMemo(() => {
     if (!plotOnly) return allPages;
     const filtered = allPages.filter((p) => p.kind === 'plot');
@@ -784,6 +919,17 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
               )
             ) : null}
 
+            {pages.length > 0 && hasStoryClips && !isStreamingDraft ? (
+              <GlassCapsule
+                size="sm"
+                active={clipsEnabled}
+                onClick={toggleClips}
+                title="仅在少数关键章节显示短动图，离开视野自动暂停"
+              >
+                <Film className="w-3.5 h-3.5" /> {clipsEnabled ? '动图开' : '动图关'}
+              </GlassCapsule>
+            ) : null}
+
             {(story?.previous_revision || previous) && (
               <GlassCapsule size="sm" disabled={isFetching} active={previous} onClick={() => {
                 setAutoPreferCached(false);
@@ -1062,29 +1208,18 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 {/* 主插画 + 两幅辅帧 */}
                 {frames.length > 0 ? (
                   <div className="space-y-2">
-                    <div
-                      onClick={() => openFrameLightbox(pg, 0)}
-                      className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in group"
-                    >
-                      <img
-                        src={transport.resolveMediaUrl(frames[0])}
-                        alt=""
-                        loading={idx > 0 ? 'lazy' : 'eager'}
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`);
-                        }}
-                        className="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer transition-colors tabular-nums"
-                      >
-                        <Play className="w-2.5 h-2.5 fill-current" />
-                        {formatMs(parseFrameMs(frames[0], pg.start_ms))}
-                      </button>
-                    </div>
+                    <StoryHeroFrame
+                      staticUrl={frames[0]}
+                      clipUrl={isStreamingDraft ? undefined : pg.clip}
+                      clipsEnabled={clipsEnabled}
+                      eager={idx === 0}
+                      timestampMs={parseFrameMs(frames[0], pg.start_ms)}
+                      className="rounded-xl border border-white/15"
+                      onOpenLightbox={() => openFrameLightbox(pg, 0)}
+                      onJumpPlay={() =>
+                        navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`)
+                      }
+                    />
                     {frames.length > 1 ? (
                       <div className="grid grid-cols-2 gap-2">
                         {frames.slice(1).map((subUrl, subIdx) => (
@@ -1201,6 +1336,21 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 <div className={`grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
                   {frames.map((fUrl, fIdx) => {
                     const ms = parseFrameMs(fUrl, activePage.start_ms);
+                    if (fIdx === 0 && activePage.clip) {
+                      return (
+                        <StoryHeroFrame
+                          key={`${activePage.idx}-fr-${fIdx}`}
+                          staticUrl={fUrl}
+                          clipUrl={isStreamingDraft ? undefined : activePage.clip}
+                          clipsEnabled={clipsEnabled}
+                          eager
+                          timestampMs={ms}
+                          className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-xl"
+                          onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
+                          onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
+                        />
+                      );
+                    }
                     return (
                       <div
                         key={`${activePage.idx}-fr-${fIdx}`}
