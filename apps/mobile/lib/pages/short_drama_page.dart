@@ -7,6 +7,7 @@ import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
+import 'my_dramas.dart';
 import 'site_rules.dart';
 
 part 'drama_catalog.dart';
@@ -811,6 +812,37 @@ class _ShortDramaPageState extends State<ShortDramaPage> {
                     ? '成人 AI 短剧 · 站外查新与个人追更'
                     : _summarySubtitle(),
           ),
+          if (app.isLoggedIn)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 2, AveraTokens.pagePad, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        backgroundColor: pal.soft,
+                        foregroundColor: pal.ink,
+                        side: BorderSide(color: pal.ink.withValues(alpha: 0.38), width: 0.75),
+                      ),
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                      ),
+                      icon: const Icon(Icons.video_library_outlined, size: 16),
+                      label: const Text('我的短剧'),
+                    ),
+                    const Text(
+                      '本地与挂载剧集 · 无需配置外站',
+                      style: TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           Expanded(
             child:
                 !app.isLoggedIn

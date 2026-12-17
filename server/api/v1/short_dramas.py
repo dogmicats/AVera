@@ -12,6 +12,7 @@ from server.auth import AuthPrincipal
 from server.context import AppContext
 from server.ingest import short_dramas as dramas
 from server.ingest.drama_library import enrich
+from server.domains import drama_watching
 
 
 class SourceInput(BaseModel):
@@ -52,6 +53,10 @@ class SeenInput(CatalogKey):
     revision: Id
 
 
+class LibrarySeenInput(CatalogKey):
+    revision: str = Field(pattern=r"^[a-f0-9]{24}$")
+
+
 class ToggleInput(BaseModel):
     enabled: StrictBool
 
@@ -67,6 +72,19 @@ def build_short_drama_router():
         except dramas.DramaError as exc:
             raise HTTPException(409, str(exc)) from exc
         return enrich(ctx, user, dramas.read(ctx, user, message))
+
+    @router.get("/library")
+    def owned_series(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return drama_watching.library(ctx, user)
+
+    @router.post("/library/follow")
+    def follow_local(body: FollowInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return drama_watching.library(ctx, user, target=body.key, enabled=body.enabled)
+
+    @router.post("/library/seen")
+    def acknowledge_local(body: LibrarySeenInput, ctx: AppContext = Depends(get_ctx),
+                          user: AuthPrincipal = Depends(_private_view)):
+        return drama_watching.library(ctx, user, target=body.key, revision=body.revision)
 
     @router.get("")
     def browse(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

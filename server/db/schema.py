@@ -2014,6 +2014,17 @@ CREATE INDEX IF NOT EXISTS reading_jobs_owner ON reading_jobs(user_id, updated_a
 """
 
 
+USER_SCHEMA_V30 = """
+-- Watching one's own files never creates a feed, a subscription or a download.
+CREATE TABLE IF NOT EXISTS drama_library_follows (
+    user_id INTEGER NOT NULL,
+    series_key TEXT NOT NULL,
+    seen_json TEXT NOT NULL,
+    PRIMARY KEY(user_id,series_key)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2044,4 +2055,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (27, "Separate per-task confirmations from automatic download grants", USER_SCHEMA_V27),
     (28, "Personal saved links, explicit destination rules and immutable transfer decisions", USER_SCHEMA_V28),
     (29, "Personal writing progress and receipts, never replay paid requests", USER_SCHEMA_V29),
+    (30, "Per-user local series arrivals, independent of discovery feeds", USER_SCHEMA_V30),
 ]

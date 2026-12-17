@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FrameAsCover } from '@/components/media/FrameAsCover';
 import { uploadCustomCover } from '@/api/averaV1';
+import { EpisodeStep } from '@/components/media/MyDramas';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -1628,6 +1629,7 @@ export const PlayerPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full md:shrink-0">
+            {searchParams.has('drama') && <EpisodeStep series={searchParams.get('drama')!} item={metaId} source={primarySourceId ?? 0} />}
             {chapters.length > 0 || expCap.plot_split ? (
               <GlassCapsule
                 size="sm"

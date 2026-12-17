@@ -18,6 +18,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
+import 'my_dramas.dart';
 
 /// Core Page #2: Library Tab (pixel-for-pixel 1:1 from amane-hap LibraryTab.ets + BrowseGrid.ets).
 ///
@@ -465,6 +466,16 @@ class _LibraryPageState extends State<LibraryPage> {
                       _load(reset: true);
                     },
                   ),
+                if (app.isLoggedIn)
+                  VelvetChip(
+                    label: '我的短剧',
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                      );
+                    },
+                  ),
               ],
             ),
           ],
@@ -722,6 +733,16 @@ class _LibraryPageState extends State<LibraryPage> {
                     onTap: () {
                       Navigator.of(ctx).pop();
                       widget.onOpenPlaylists?.call();
+                    },
+                  ),
+                if (app.isLoggedIn)
+                  VelvetChip(
+                    label: '我的短剧',
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                      );
                     },
                   ),
                 for (final c in const [2, 3, 4])

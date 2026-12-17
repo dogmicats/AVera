@@ -1,3 +1,4 @@
+import { MyDramas } from '@/components/media/MyDramas';
 import React from 'react';
 import { HashRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -50,6 +51,7 @@ export const App: React.FC = () => (
             <Routes>
               <Route path="/" element={<HomePage />} />
               <Route path="/library" element={<LibraryPage />} />
+              <Route path="/library/dramas" element={<MyDramas />} />
               <Route path="/facets" element={<FacetsPage />} />
               <Route path="/actors" element={<ActorsPage />} />
               <Route path="/actors/:id" element={<ActorDetailPage />} />

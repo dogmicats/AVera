@@ -1146,7 +1146,10 @@ export const DiscoverPage: React.FC = () => {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {['更新集数', '本地缺集', '我的来源'].map((lbl) => (
+                    <button type="button" className="rounded-full px-3 py-1 text-xs bg-[var(--soft)] text-[var(--ink)]"
+                      onClick={e => { e.stopPropagation(); navigate('/library/dramas'); }}
+                      onKeyDown={e => e.stopPropagation()}>我的短剧 · 接着看</button>
+                    {['更新集数', '我的来源'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"
@@ -1609,7 +1612,13 @@ export const DiscoverPage: React.FC = () => {
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
-          {view === 'dramas' ? <ShortDramaView isAdmin={isAdmin} browse={browseDrama} /> : null}
+          {view === 'dramas' ? <>
+            <div className="mb-3 flex items-center flex-wrap gap-2">
+              <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧 · 接着看</GlassCapsule>
+              <span className="text-xs text-[var(--text-dim)]">看片库已有的剧集，设置新集到库提醒</span>
+            </div>
+            <ShortDramaView isAdmin={isAdmin} browse={browseDrama} />
+          </> : null}
         </div>
       )}
 

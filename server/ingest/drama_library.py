@@ -19,7 +19,7 @@ def _title(value):
     return re.sub(r"[\s._·-]+", "", title.casefold()), season
 
 
-def _library_scope(conn, allowed):
+def _library_scope(conn, allowed, *, include_mounts=False):
     """Read cloud flags and eligible folders in the same snapshot as the files."""
     cloud, roots, libraries = set(), [], {}
     for row in conn.execute("SELECT library_key,name,provider,config_json,root_path,last_scan_at FROM libraries"):
@@ -33,7 +33,8 @@ def _library_scope(conn, allowed):
             cloud.add(key)
             if root:
                 roots.append(root)
-            continue
+            if not include_mounts or cfg is None:
+                continue
         if row["provider"] not in ("local", "strm") or (allowed is not None and key not in allowed):
             continue
         kind = normalize_content_type(str(cfg.get("default_content_type") or ""))
@@ -51,12 +52,17 @@ def _files(ctx, user, wanted):
     uncertain = set()
     with ctx.db.catalog_db() as conn:
         conn.execute("BEGIN")
-        cloud, roots, libraries = _library_scope(conn, allowed)
+        personal = wanted is None
+        cloud, roots, libraries = _library_scope(conn, allowed, include_mounts=personal)
+        hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user.user_id) if personal else set()
+        sources = ("cs.provider IN ('local','strm','legacy_amane')" if personal
+                   else "cs.provider='local' AND cs.is_strm=0")
         rows = conn.execute(
             "SELECT ci.id AS item_id,ci.canonical_key,ci.series,ci.episode_no,ci.poster_path,ci.locked_fields_json,"
-            "cs.id AS source_id,cs.library_key,cs.file_path,cs.is_online,cs.version_tags_json "
+            "cs.id AS source_id,cs.library_key,cs.file_path,cs.is_online,cs.version_tags_json,cs.is_strm,cs.created_at,"
+            "ci.content_type,cs.duration_sec,cs.media_info_json,ci.episode_group_key "
             "FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
-            "WHERE cs.provider='local' AND cs.is_strm=0 AND cs.file_path!='' "
+            f"WHERE {sources} AND cs.file_path!='' "
             "AND (ci.content_type='comic_3d' OR cs.library_key IN (SELECT value FROM json_each(?)) "
             "OR instr(cs.file_path,'短剧') OR instr(cs.file_path,'短劇')) "
             "AND NOT EXISTS (SELECT 1 FROM group_members gm JOIN smart_groups sg ON sg.id=gm.group_id "
@@ -65,17 +71,19 @@ def _files(ctx, user, wanted):
             (json.dumps(list(libraries)), *params),
         )
         for row in rows:
-            if row["library_key"] in cloud or is_path_on_cloud_mount(row["file_path"], roots):
+            mounted = row["library_key"] in cloud or is_path_on_cloud_mount(row["file_path"], roots)
+            if row["item_id"] in hidden or (mounted and not personal):
                 continue
             path = PurePosixPath(row["file_path"].replace("\\", "/"))
-            if row["library_key"] not in libraries and not short_drama_folder(str(path.parent)):
+            if (row["library_key"] not in libraries and not short_drama_folder(str(path.parent))
+                    and not (personal and row["content_type"] == "comic_3d" and row["episode_group_key"])):
                 continue
             title, season = _title(row["series"])
             if short_series_extra(path.stem):
                 continue
             ep = short_series_span(path.name, str(path.parent))
             if not ep:
-                if title in wanted:
+                if title and (personal or title in wanted):
                     uncertain.add((title, season))
                 continue
             raw, file_season, numbers = ep
@@ -87,17 +95,17 @@ def _files(ctx, user, wanted):
                 continue
             if stored and stored[1]:
                 file_season = int(stored[1])
-            if title and title != parsed and (title in wanted or "series" in row["locked_fields_json"]):
+            if title and title != parsed and (personal or title in wanted or "series" in row["locked_fields_json"]):
                 # Never replace a deliberate attribution or use a conflicting file as positive evidence.
                 uncertain.update(((title, season), (parsed, file_season)))
                 continue
-            if parsed not in wanted:
+            if not personal and parsed not in wanted:
                 continue
             if season and file_season and season != file_season:
                 uncertain.add((parsed, file_season))
                 continue
             span = f"{numbers[0]}–{numbers[-1]}" if len(numbers) > 1 else ""
-            version = dict(row, span=span)
+            version = dict(row, span=span, display=short_series_parts(raw)[0], mounted=mounted)
             for number in numbers:
                 matches[parsed].append((file_season or season, number, version))
     return matches, uncertain, libraries

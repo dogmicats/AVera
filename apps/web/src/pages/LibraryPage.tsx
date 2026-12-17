@@ -1270,6 +1270,9 @@ export const LibraryPage: React.FC = () => {
                 {total} {seriesCollapse ? '个系列' : '部'}
               </span>
             ) : null}
+            {!bossMode && (cfg?.owned_counts?.comic_3d ?? 0) > 0 && !customWallActive && (
+              <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧</GlassCapsule>
+            )}
             {showShelfEntry ? (
               <GlassCapsule
                 size="sm"

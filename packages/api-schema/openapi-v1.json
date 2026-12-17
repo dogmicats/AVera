@@ -30876,6 +30876,103 @@
         }
       }
     },
+    "/api/v1/short-dramas/library": {
+      "get": {
+        "tags": [
+          "short-dramas"
+        ],
+        "summary": "Owned Series",
+        "operationId": "owned_series_api_v1_short_dramas_library_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/short-dramas/library/follow": {
+      "post": {
+        "tags": [
+          "short-dramas"
+        ],
+        "summary": "Follow Local",
+        "operationId": "follow_local_api_v1_short_dramas_library_follow_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FollowInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/short-dramas/library/seen": {
+      "post": {
+        "tags": [
+          "short-dramas"
+        ],
+        "summary": "Acknowledge Local",
+        "operationId": "acknowledge_local_api_v1_short_dramas_library_seen_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibrarySeenInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/short-dramas/catalog/retry": {
       "post": {
         "tags": [
@@ -35530,6 +35627,45 @@
           "revision"
         ],
         "title": "AccountConnection"
+      },
+      "FollowInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$",
+            "title": "Key"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "enabled"
+        ],
+        "title": "FollowInput"
+      },
+      "LibrarySeenInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$",
+            "title": "Key"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$",
+            "title": "Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "revision"
+        ],
+        "title": "LibrarySeenInput"
       }
     }
   }
