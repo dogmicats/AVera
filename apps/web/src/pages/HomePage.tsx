@@ -33,6 +33,7 @@ import {
 import { fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { formatTime } from '@/adapters/player';
+import { formatFileDuration } from '@/components/FileFacts';
 import {
   AmbientBackdrop,
   EmptyGlassState,
@@ -241,11 +242,12 @@ export const HomePage: React.FC = () => {
     setHeroMediaFailed((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   };
 
-  const heroRuntimeMin = activeHero?.runtime
-    ? (activeHero.runtime > 600 ? Math.round(activeHero.runtime / 60) : Math.round(activeHero.runtime))
-    : activeHero?.duration
-      ? Math.round(activeHero.duration / 60)
-      : 0;
+  const heroFact = activeHero?.file_fact;
+  const fileSeconds = heroFact?.group_seconds || heroFact?.seconds;
+  const metadataSeconds = activeHero?.runtime_sec || activeHero?.runtime;
+  const durationCaption = fileSeconds && fileSeconds > 0
+    ? `${!heroFact?.online ? '离线记录' : (heroFact.parts > 1 ? '分段合计' : '文件时长')} ${formatFileDuration(fileSeconds)}`
+    : metadataSeconds && metadataSeconds > 0 ? `资料片长 ${formatFileDuration(metadataSeconds)}` : '';
   const heroYear = (activeHero?.release_date || activeHero?.release)?.slice(0, 4) || '';
   const heroScore = Number(activeHero?.score || 0);
   const heroCastChips = React.useMemo(() => {
@@ -682,8 +684,8 @@ export const HomePage: React.FC = () => {
                       {heroYear ? (
                         <span className="tabular-nums font-medium text-[var(--text-primary)]">{heroYear}</span>
                       ) : null}
-                      {heroRuntimeMin > 0 ? (
-                        <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
+                      {durationCaption ? (
+                        <span className="tabular-nums" title={fileSeconds ? heroFact?.label : undefined}>{durationCaption}</span>
                       ) : null}
                       {activeHero.studio ? (
                         <span className="text-[var(--text-primary)]/90 max-w-full truncate">

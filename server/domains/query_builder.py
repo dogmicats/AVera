@@ -375,6 +375,14 @@ class UnifiedQueryBuilder:
                     values = []
                 r["_" + field] = tuple(v for v in values if isinstance(v, str)) if isinstance(values, list) else ()
             actors = r["_actors"]
+            # Some imported/assigned works have only a verified actor link.
+            # Keep the same cast visible in actor detail as in the directory,
+            # without rewriting the user's denormalized metadata.
+            if not actors and int(r["id"]) in item_actor_ids:
+                actors = r["_actors"] = tuple(dict.fromkeys(
+                    actor_by_id[aid]["canonical_name"] for aid in item_actor_ids[int(r["id"])]
+                    if aid in actor_by_id and actor_by_id[aid]["canonical_name"]
+                ))
             r["_flags"] = detail_flags(r)
             r["_score"] = _best_score_of(r["scores_json"] or "{}")
             r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
@@ -918,6 +926,19 @@ class UnifiedQueryBuilder:
         director_name = str(params.get("director_name") or params.get("director") or "").strip()
         publisher_name = str(params.get("publisher_name") or params.get("publisher") or "").strip()
         actor_filter = str(params.get("actor") or "").strip()
+        linked_filter: set[int] = set()
+        if actor_filter:
+            query_name = norm_query(actor_filter).lower()
+            direct = {aid for aid, meta in snap["actor_by_id"].items()
+                      if actor_filter.lower() in meta["canonical_name"].lower()}
+            linked_filter.update(direct)
+            if query_name and not direct:
+                aliases = {canonical for alias, canonical in snap["actor_alias_pairs"] if alias == query_name}
+                exact = {aid for aid, meta in snap["actor_by_id"].items()
+                         if norm_query(meta["canonical_name"]).lower() == query_name
+                         or meta["canonical_name"] in aliases}
+                if len(exact) == 1:
+                    linked_filter.update(exact)
         tag_filter = str(params.get("tag") or "").strip()
         req_actor_ids = _parse_int_csv(str(params.get("actor_id") or ""), max_items=20)
         req_tag_names = _parse_str_csv(str(params.get("tag_names") or ""), max_items=12)
@@ -1189,7 +1210,8 @@ class UnifiedQueryBuilder:
                         continue
                 if publisher_name and str(r["publisher"] or "") != publisher_name:
                     continue
-                if actor_filter and not any(actor_filter.lower() in str(a).lower() for a in actors):
+                if (actor_filter and linked_filter.isdisjoint(item_actor_ids.get(iid, ()))
+                        and not any(actor_filter.lower() in str(a).lower() for a in actors)):
                     continue
                 if tag_filter and tag_filter not in tags:
                     continue

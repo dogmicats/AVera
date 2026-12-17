@@ -295,6 +295,7 @@ def build_compat_router() -> APIRouter:
         cache = ctx._home_snapshot_cache
         version = ctx.db.version(
             "personal_hidden_metadata", "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
+            "source_observations", "local_copy_proofs",
             "favorites", "history", "user_ratings", "watch_later", "cover_override",
             "smart_groups", "group_members", "app_settings", "media_chapters", "story_scripts",
             "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover",
@@ -633,8 +634,14 @@ def build_compat_router() -> APIRouter:
                 f"WHERE cs.item_id IN (SELECT value FROM json_each(?)) AND {predicate} GROUP BY cs.item_id",
                 (json.dumps(list({v["id"] for v in on_home})), *scoped),
             )}
+            # Only the small set of spotlight cards needs the same edition
+            # measurement as browse. Never probe a mounted file for a caption.
+            from server.domains.file_facts import creator_works
+            spotlight = creator_works(conn, {v["id"] for v in [*hero_pool, *banners]}, allowed_libs, "recent")
         for v in on_home:
             v["source_count"], v["is_online"] = inventory.get(v["id"], (0, False))
+        for v in [*hero_pool, *banners]:
+            v["file_fact"] = spotlight.get(v["id"], {}).get("file_fact")
         def prioritize(rows):
             return [v for v in rows if v.get("is_online")] or rows
 

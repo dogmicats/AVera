@@ -113,6 +113,9 @@ def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> d
         details.append(date)
     if tags:
         details += tags[:2]
+    # Clients that put size and duration below the poster still need dates
+    # and tags, without trying to parse or round the caption a second time.
+    caption = " · ".join(details)
     fact = card.get("file_fact")
     seconds = int((fact.get("seconds") if fact else card.get("runtime_sec")) or 0)
     if seconds > 0 and not details:
@@ -126,6 +129,7 @@ def cover_hint(card: dict[str, Any], *, cloud: bool = False, size: int = 0) -> d
         "creator": creator if creator != title else "",
         "group": series if series not in {creator, title} else "",
         "detail": " · ".join(details),
+        **({"caption": caption} if fact else {}),
         "variant": zlib.crc32(seed.encode("utf-8")) % 6,
         "cloud": bool(cloud),
     }
@@ -150,7 +154,7 @@ def style_domestic_cards(db, qb, items, *, user_id, allowed_library_keys):
     frozen, sizes, all_cloud = {}, {}, {}
     with db.catalog_db() as c:
         for row in c.execute(
-            "SELECT ci.id,ci.locked_fields_json,cs.library_key,cs.file_path,cs.file_size "
+            "SELECT ci.id,ci.locked_fields_json,cs.library_key,cs.file_path,CASE WHEN cs.is_strm THEN 0 ELSE cs.file_size END "
             "FROM catalog_items ci LEFT JOIN catalog_sources cs ON cs.item_id=ci.id AND " + condition +
             " WHERE ci.id IN (SELECT value FROM json_each(?))", (*args, json.dumps(ids)),
         ):
@@ -299,7 +303,7 @@ def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | 
         cloud = bool(srcs) and all(
             s["library_key"] in keys or is_path_on_cloud_mount(s["file_path"], roots) for s in srcs
         )
-        size = int(srcs[0]["file_size"] or 0) if len(srcs) == 1 else 0
+        size = int(srcs[0]["file_size"] or 0) if len(srcs) == 1 and not srcs[0]["is_strm"] else 0
         hint = cover_hint(dict(data, title=data.get("display_title") or data["title"]), cloud=cloud, size=size)
         if hint:
             data["cover_hint"] = hint

@@ -50,7 +50,12 @@ def test_home_preview_real_file_one_pass_and_no_history(api, tmp_path):
     ], check=True)
     with ctx.db.catalog_db() as c:
         upsert_catalog_source(c, item_id=iid, provider="local", library_key="disk", file_path=str(movie), duration_sec=10)
-    assert [v["id"] for v in client.get("/api/user/home").json()["hero"]] == [iid]
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_items SET runtime_sec=7260 WHERE id=?", (iid,))
+    hero, = client.get("/api/user/home").json()["hero"]
+    assert hero["id"] == iid
+    assert hero["runtime_sec"] == 7260 and hero["file_fact"]["seconds"] == 10
+    assert str(tmp_path) not in json.dumps(hero["file_fact"])
     path = f"/api/user/items/{iid}/live-cover/ensure"
     ready = client.post(path, json={"variant": "stage"}).json()
     assert ready["ok"] and not ready["cached"]

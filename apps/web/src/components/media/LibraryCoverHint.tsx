@@ -49,11 +49,13 @@ export function pickCoverVariant(seed: string | number): number {
 
 export const getLibraryCoverSurface = (variant: number): React.CSSProperties => COVER_TONES[pickCoverVariant(variant)].surface;
 
-export function normalizeCoverHint(raw: unknown): NormalizedCoverHint | null {
+export function normalizeCoverHint(raw: unknown, separateMeasurements = false): NormalizedCoverHint | null {
   if (!raw || typeof raw !== 'object') return null;
-  const o = raw as Partial<NormalizedCoverHint>;
+  const o = raw as Partial<NormalizedCoverHint> & { caption?: unknown };
   const clean = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
-  const creator = clean(o.creator), title = clean(o.title), group = clean(o.group), detail = clean(o.detail);
+  const creator = clean(o.creator), title = clean(o.title), group = clean(o.group), detail = clean(
+    separateMeasurements && typeof o.caption === 'string' ? o.caption : o.detail,
+  );
   if (!creator && !title && !group && !detail) return null;
   const variant = typeof o.variant === 'number' && Number.isFinite(o.variant)
     ? pickCoverVariant(o.variant)

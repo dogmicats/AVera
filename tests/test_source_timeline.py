@@ -96,3 +96,28 @@ def test_saved_filter_uses_one_real_matching_version_after_recompute(api):
     assert client.post("/api/v1/groups/recompute").is_success
     assert not browse(client,group_key=group)
     assert not browse(client,**params)
+
+
+def test_actor_cards_only_linked_cast_and_aliases_match_detail_across_pages(api):
+    c, ctx = api
+    titles(ctx, 38)
+    endpoint = "/api/v1/catalog/items"
+    def page(**values):
+        reply = c.get(endpoint, params={"limit": 30, **values})
+        assert reply.is_success
+        data = reply.json()
+        return data["total"], [s["id"] for s in data["items"]]
+
+    first = page(actor_id=1)
+    assert first[0] == 38 and len(first[1]) == 30
+    assert first == page(actor="青山") == page(actor="晴岚") == page(actor="晴嵐")
+    remaining = page(actor_id=1, offset=30)
+    assert len(remaining[1]) == 8 and set(remaining[1]).isdisjoint(first[1])
+    assert page(actor="North Shore") == page(actor="Northwind") == page(actor_id=2)
+    assert page(actor="North Shore")[0] == 4
+    assert not ctx.query_builder.query_items(dict(actor="Northwind"), user_id=1,
+                                             allowed_library_keys={"other"})["items"]
+    with ctx.db.catalog_db() as db:
+        db.execute("UPDATE actors SET aliases_json='[\"Northwind\"]' WHERE id=3")
+    assert page(actor="Northwind")[0] == 0
+    assert page(actor_id=2)[0] == 4

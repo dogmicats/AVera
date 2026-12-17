@@ -55,7 +55,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   const { setHoverContext, prefs, cardTitleFields, authUser } = app;
   const onlyInfo = item.source_count === 0;
   const privacyMasked = app.bossMode;
-  const coverHint = privacyMasked ? null : normalizeCoverHint(item.cover_hint);
+  const coverHint = privacyMasked ? null : normalizeCoverHint(item.cover_hint, Boolean(showFileFacts && item.file_fact));
 
   const accountScope = getArtworkAccountScope(authUser);
   const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
@@ -201,10 +201,11 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   const belowYear = dedupCover?.detail?.split(' · ').some(value => value.slice(0, 4) === rawYear) ? '' : rawYear;
   const names = item.actors?.length ? item.actors : item.studio ? [item.studio] : [];
   const extraNames = dedupCover ? names.filter(name => !inCover(name)) : names;
+  const hasFileReading = Boolean(showFileFacts && item.file_fact);
   const belowSub = extraNames.slice(0, 2).join(' · ') || (dedupCover ? '' :
     hasArtwork && item.local_hint ? [
       item.local_hint.filename,
-      item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
+      !hasFileReading && item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
       item.local_hint.folder,
     ].filter(Boolean).join(' · ') : '—');
   const hasFacts = Boolean(showFileFacts && !privacyMasked && hasFileFactsDisplay(item, fileFactsSort));
