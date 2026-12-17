@@ -34,7 +34,7 @@ import httpx
 from server.cache import TTLCache
 from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
-from server.ai.llm_core import LLMCore, LLMFuseTrippedError
+from server.ai.llm_core import LLMCore, LLMFuseTrippedError, LLMRefusalError
 from server.ai.subtitle_providers import (
     META_ONLY_REASON,
     MAX_SUB_BYTES,
@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v9_book_voice"
+ULTIMATE_STORY_PROMPT_VER = "v10_scene_voice"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -2014,8 +2014,14 @@ class SubtitlePlotService:
         n_ch = len(pages)
 
         # Imported source IDs can be sparse. Only show dense positions to the model.
+        scene_guide, scene_notes = novel.scene_notes(pages)
         sys_plan = novel.plan_prompt(style, n_ch)
         usr_plan = f"{head_txt}\n{timeline}\n--- 全书 {n_ch} 章原始事件 ---\n" + "\n".join(plan_briefs)
+        if scene_guide:
+            usr_plan += "\n" + scene_guide
+            for i, note in enumerate(scene_notes):
+                if note:
+                    write_briefs[i] += "\n  " + note
         usr_plan += f"\n逐项填入 chapters，必须给全 {n_ch} 章，最后一项是 idx={n_ch}。不能合并、删减或添加事件。"
         plan_res = self._call_story_llm_json(
             sys_plan, usr_plan, canonical_key=canonical_key, max_tokens=min(4096, 1900 + n_ch * 166),
@@ -2152,8 +2158,22 @@ class SubtitlePlotService:
             return nar, ""
 
         def revise_ending(num: int, item: dict, text: str, problem: str, following: str) -> dict:
-            # An awkward ending is not a missing chapter. Keep every earlier
-            # paragraph, even if the model attempts a wholesale rewrite.
+            # A literal closing voice-over can be followed by a short
+            # original beat. Target the pasted paragraph, preserving the beat.
+            suffix = ""
+            paired = False
+            original = text
+            if problem == novel_prose.LITERAL:
+                before, sep, last = text.rpartition("\n\n")
+                lines = [c.text for c in chapter_lines[num - 1]]
+                if "\n\n" in before and len(last) <= 90 and not novel_prose.pasted_ending(last, lines):
+                    if novel_prose.pasted_ending(before, lines):
+                        text, suffix = before, sep + last
+                    elif novel_prose.pasted_ending(before.rsplit(sep, 1)[-1] + sep + last, lines):
+                        # The two cues straddle a break. Treat them as one
+                        # edit span and leave all earlier paragraphs intact.
+                        paired = True
+                        text = before + last
             voice = novel.VOICES[pages[num - 1]["pov"]]
             system = (
                 "你是中文小说文字编辑。只修订已写完的一章的末段。保留已经写明的经过、人物选择、意愿和后果。"
@@ -2162,14 +2182,18 @@ class SubtitlePlotService:
             )
             material = (
                 f"只补写第 {num} 章的最后一段。{problem}\n{voice}。保持原文的直白程度和口吻。\n"
+                + ("把末段的翻译腔化进人物的心事里。只写人物自己会想、会说的中文，不复述字幕。\n"
+                   if problem == novel_prose.LITERAL else "")
                 + write_briefs[num - 1] + "\n本章原稿：\n" + text
+                + ("\n此段之后已有收尾（仅作衔接，勿改写或重复）：" + suffix.strip() if suffix else "")
                 + ("\n下章开头已定：" + following[:240] if following else "")
             )
             result = self._call_story_llm_json(
                 system, material, canonical_key=canonical_key, max_tokens=640, user_id=user_id,
             )
             end = result.get("ending") if isinstance(result, dict) else None
-            return dict(item, narration=novel_prose.closing_patch(text, end))
+            patched = novel_prose.closing_patch(original if paired else text, end, paired=paired)
+            return dict(item, narration=patched + suffix if patched else "")
 
         # Repair only unsound chapters. Valid prose stays in place. Only
         # split future batches after repeated evidence of dropped chapters.
@@ -2223,6 +2247,20 @@ class SubtitlePlotService:
         # the sparse playback ids. No missing prose can become an outline page.
         by_position = novel.indexed(accepted, 1, n_ch)
         if pages and len(by_position) == n_ch:
+            # One bounded editorial pass within the existing repair budget,
+            # only if narration contains ambiguous placeholders. Quotes and
+            # chapter boundaries are never handed to the editor for rewriting.
+            if repairs_left:
+                slots, excerpts = novel_prose.reference_request([
+                    (n, by_position[n]["narration"]) for n, p in enumerate(pages, 1)
+                    if novel.intimate_scene(p)
+                ])
+                if slots:
+                    edits = self._call_story_llm_json(
+                        novel_prose.REFERENCE_EDITOR, excerpts, canonical_key=canonical_key,
+                        max_tokens=min(1536, 128 + len(slots) * 42), user_id=user_id,
+                    )
+                    novel_prose.apply_references(by_position, slots, edits)
             for pidx, p in enumerate(pages, 1):
                 p.pop("_intimate", None)
                 hit = by_position[pidx]
@@ -2576,7 +2614,7 @@ class SubtitlePlotService:
                     "detail": str(exc) + (" 已保留原稿。" if old.get("novelized") else ""),
                 }
             except Exception as exc:
-                if isinstance(exc, novel.IncompleteDraft):
+                if isinstance(exc, (novel.IncompleteDraft, LLMRefusalError)):
                     llm_error = str(exc)
                 elif "安全策略" in str(exc):
                     llm_error = "模型因安全策略未能提供正文。"

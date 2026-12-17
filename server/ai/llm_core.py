@@ -31,6 +31,14 @@ class LLMFuseTrippedError(RuntimeError):
     """Raised when one of the 7 hard LLM safety fuses blocks execution."""
 
 
+class LLMRefusalError(RuntimeError):
+    """A completed request with a provider-declared refusal, not an empty draft."""
+
+
+def _request_phase(task: str) -> str:
+    return {"story_plan": "小说大纲", "story": "小说正文"}.get(normalize_task_slot(task), "模型请求")
+
+
 # Response text can contain a copy of the input or even a credential. Only
 # return allowlisted categories and actions to readers and the usage ledger.
 _REJECTION_HINTS = {
@@ -834,7 +842,7 @@ class LLMCore:
             if resp.status_code in (400, 422):
                 category, _ = _rejection(resp)
                 code = f"HTTP {resp.status_code}"
-                phase = {"story_plan": "小说大纲", "story": "小说正文"}.get(normalize_task_slot(task_type), "模型请求")
+                phase = _request_phase(task_type)
                 self._handle_transient_error(task_type, est_in, f"{code} {category}", user_id=user_id, profile=profile)
                 hint = _REJECTION_HINTS[category]
                 if self._circuit_tripped:
@@ -849,6 +857,9 @@ class LLMCore:
                 choice = data["choices"][0]
                 finish = str(choice.get("finish_reason") or "").lower()
                 blocked = finish in {"content_filter", "safety", "prohibited_content", "recitation", "blocklist"}
+                refusal = (choice.get("message") or {}).get("refusal") if not blocked else None
+                if refusal is True or (isinstance(refusal, str) and refusal.strip()):
+                    blocked, finish = True, "refusal"
                 raw_text = "" if blocked else str(choice["message"]["content"] or "")
             except Exception as exc:
                 self._handle_transient_error(task_type, est_in, "malformed response", user_id=user_id, profile=profile)
@@ -856,7 +867,9 @@ class LLMCore:
 
             if blocked:
                 self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile)
-                raise RuntimeError("当前模型因内容安全策略拦截了剧情改写，建议在「高级模型路由」中将「视觉小说」切换至 DeepSeek 等不拦截的模型")
+                reason = ("模型明确拒绝了这次请求，未说明可确认的原因。" if finish == "refusal"
+                          else "服务商返回了内容安全策略拦截标记。")
+                raise LLMRefusalError(f"{_request_phase(task_type)}未完成。{reason}可以继续查看原有资料。")
 
             clean_text = THINK_TAG_RE.sub("", raw_text).strip()
             u = data.get("usage") or {}

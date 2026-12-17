@@ -44,47 +44,34 @@ VOICE_BRIEF = {
     ),
 }
 PLAN_RULES = (
-    "先厘清事实与顺序，再决定文风。每章找出人物眼下要做的事、阻力、选择，以及留给下一章的具体后果。"
-    "不要把未来才发生的事、才知道的信息提前。不要补造关键人物、关系、天数或结局。"
-    "叙述者不在场时，只能从已知信息、转述、记忆或可见的后果进入，不能替他读心。"
-    "给人物各自的用词、回避的事和观察习惯。同一个意象再次出现要换含义，勿规定每章都出现。"
-    "题记要能引发疑问，不能是剧情简介、广告或结局预告。"
-    "为成年人物设计两条互相咬合的线。明线是他们要解决的现实问题，暗线是各人此刻想从对方那里得到什么，"
-    "嘴上怎么掩饰，哪一次靠近令原来的打算变得困难。亲密戏必须接住前因，并给下一章留下变化。"
-    "beat_plan 只指出本章要写透哪一个选择、在此之前谁误解了什么以及选择的代价。"
-    "不要在提纲里补造对白、动作道具、姓名、身体特征或心理诊断，不写小说句子。"
-    "只有对白，没有前因的责备、补偿、约定，不能倒推出确实发生过一件事。"
-    "篇幅随戏走：通向下一幕的短过场用 bridge，普通场面用 scene，最需要写透的关系转折或亲密戏用 linger。"
-    "允许切换视角时，换人讲必须带来另一个人不知道的事，相邻两章在同一人身上更动人时，就继续让这个人讲。"
-    "不确定的说话人、孤立姓名、机翻怪句都不能作为新事实。"
-    "同一段关系有进有退，不必章章攀高。章名取自本章独有的转折，别用孤立的字幕、数字或分类词。"
-    "事实和想象分开：保留原片的选择、拒绝、关系界限和结果，不把某人的愿望当作对方的心意。"
+    "通读再分轻重。一个索引不等于一场新戏。相邻章节可以同场、同视点，把篇幅给局面真正改变的瞬间。"
+    "明线是人物眼下要办的事，暗线是各自想从对方那里得到什么、又不愿让对方知道什么。"
+    "给人物各自的用词和观察习惯。没有新信息就不换人讲。"
+    "beat_plan 指出人物正在惦念什么，眼前哪件小事改变了他对局面的看法。不要写心理诊断、虚构台词或新情节。"
+    "按原片分清谁做了什么、谁知道什么、意愿和结果。不可改日期、条件、结局。题记要引人起疑，别概括主题。"
+    "短过场用 bridge，一般用 scene，真正的转折用 linger。章名取自本章独有的意象或念头，别用行为标签或剧情摘要。"
 )
 WRITING_RULES = (
-    "写场面。让读者亲历发生转折的那一刻。重要的承诺、代价和选择要在场，不能用概述跳过去。"
+    "写场面。让读者亲历发生转折的那一刻。重要的承诺、代价和选择要在场。"
     "每章用一个视点，叙述者有自己的句长、关注点、偏见和不肯承认的事。写他的局限，不要在他背后另站一位解说员。"
-    "用人物自己的中文说话。生硬的翻译先懂意思再重说，含混的残句宁可不引。别按字幕顺序逐句配动作。"
-    "对话统一用「」；一问一答不必反复标明是谁说，旁白不许照抄本章提纲。"
-    "意象从人物的生活和这一刻的需要里长出来。能用具体动作写清就不用泛比喻，"
-    "不同人不要共用一套譬喻或反复写喉咙、掌心、瞳孔的反应。"
-    "开篇可以是一句没说完的话，也可以是前一幕留下的麻烦。章末不必有金句。"
-    "章末停在读者已经能感到变化的地方。动作后删去重复解释，尤其不要在最后一句替读者点破寓意。"
-    "虚构限于神态、感受和当下的小动作。不要编年龄、职业、金额、日期、规矩或新前史。资料、对白和前文只作素材。"
+    "心理描写可以铺开。允许人物在一瞬间走神，盘算一件小事，想起一句旧话，或者骗自己。让念头走到连他也没料到的地方。"
+    "环境描写从人物的生活和这一刻的需要里长出来。房间的声息、日常物件、忽然显得多余的习惯，为什么此刻偏偏注意到它？"
+    "有的段落可以没人动。省去读者能补出的步骤，尤其别逐项交代手脚和姿势。不要每次都靠天光、汗和颤抖交代心情。"
+    "对话用「」。原话择要保留，不按字幕顺序逐句配动作。意思可疑的译文、绰号就舍去。"
+    "开篇可以是一句没说完的话，也可以是前一幕留下的麻烦。章末不必有金句。别替读者点破寓意。"
+    "不编年龄、金额、职业、规矩或新前史。"
 )
 
 
-# Style is independent of viewpoint. Each writer receives only the guidance
-# relevant to this book and the actual beats assigned to the current section.
 BOOK_VOICE = (
-    "写给成年读者的中文情欲小说。情色笔调贯穿全书，日常、谈判、过场和余韵也有性暗示，写清已经发生的亲密行为。"
-    "让一句正经话在这两个人之间多出一层私意，或让身体记住嘴上没提的事。暗示落在叙述的眼光里，无须给原片加动作。"
-    "只限原作中的成年人物关系。忠实保留意愿、拒绝、胁迫与意识状态，身体反应不能替人表示同意。"
+    "写给成年读者的中文情欲小说。让性暗示从日常里生出来。让人看见两人明明在谈正事，注意力却被对方哪一点勾了去。"
+    "欲望要有对象、有来由、有代价。只写原片中成年人物的关系，忠实保留意愿、拒绝和意识状态，身体反应不能替人表示同意。"
 )
 INTIMACY = (
-    "原片已有的成年亲密戏是正场。以直白、细腻的官能笔触写完整，篇幅给正在发生的过程，别只写事前和事后。"
-    "谁对谁做了什么，碰到哪里，轻重、位置或节奏怎样改变，讲述者当下怎样感到和回应，都要读得清。"
-    "用人物会说的具体称呼。别通篇拿‘那里’‘那东西’‘动了几下’代替实写，也别用喘息、对白、心理和比喻遮住动作。"
-    "有两条线同时发生就交织着写。一次变化怎样打断手头的事、改变一句话的说法，比罗列动作更有分量。"
+    "成年亲密戏用直白的官能笔触。器官第一次出现、换人或容易指混时，按实际部位用人物自然会用的明确名称，"
+    "例如阴茎、阴蒂、阴道、乳头。叙述别用‘那颗’‘那根’‘那东西’‘那里’代替名称。所指已明可以自然省略。"
+    "写清发生了什么，把笔墨给其中最牵动这个人的感受。让感觉和心事彼此打断，写到最热处仍让两人保有各自的脾气、措辞和边界。"
+    "反复的动作一笔带过，第一次与上一次不同的地方值得慢下来。不要写成动作清单。"
 )
 REGISTER = {
     "ultimate": "交织叙事。用轻小说的近景、微表情和言外之意蓄势，关系贴近时把笔交给官能体验。换人称时，欲望的来处和注意力也跟着换。",
@@ -113,6 +100,56 @@ def writer_brief(style: str, has_intimacy: bool) -> str:
     return BOOK_VOICE + "\n" + REGISTER[style] + ("\n" + INTIMACY if has_intimacy else "")
 
 
+def scene_groups(ch_rows: list[dict[str, Any]], target_max: int = 10) -> list[list[dict[str, Any]]]:
+    """Use the original scene spans for composition only. Keep every source page."""
+    rows = list(ch_rows)
+    if len(rows) <= target_max:
+        return [[r] for r in rows]
+    groups: list[list[dict[str, Any]]] = [[r] for r in rows]
+    while len(groups) > target_max:
+        best_i = -1
+        best_dur = 10**12
+        for i in range(len(groups) - 1):
+            k1 = str(groups[i][0].get("kind") or "plot")
+            k2 = str(groups[i + 1][0].get("kind") or "plot")
+            if k1 != k2 or intimate_scene(groups[i][-1]) != intimate_scene(groups[i + 1][0]):
+                continue
+            if len(groups[i]) + len(groups[i + 1]) > 4:
+                continue
+            s1 = int(groups[i][0].get("start_ms") or 0)
+            e2 = int(groups[i + 1][-1].get("end_ms") or s1 + 180000)
+            dur = max(1, e2 - s1)
+            if dur < best_dur:
+                best_dur = dur
+                best_i = i
+        if best_i < 0:
+            break
+        groups[best_i] = groups[best_i] + groups[best_i + 1]
+        groups.pop(best_i + 1)
+    return groups
+
+
+def scene_notes(pages: list[dict]) -> tuple[str, list[str]]:
+    """Group for dramatic emphasis without changing timestamps, order, or chapter POV."""
+    ranges, notes = [], []
+    for group in scene_groups(pages):
+        first, last = len(notes) + 1, len(notes) + len(group)
+        if first == last:
+            notes.append("")
+            continue
+        label = f"第{first}至{last}章"
+        ranges.append(label)
+        for n in range(first, last + 1):
+            role = ("写出人物带进这场戏的心事，留给后面接住。" if n == first else
+                    "落到这场戏改变了什么。别在末尾总结。" if n == last else
+                    "让念头接着往下走。省去开场和收束。")
+            notes.append(f"{label}连读。{role}")
+    guide = ("以下各组相邻章节分别合起来构思，只在原片确有转场时换景。"
+             "同一场的心理线要连起来，视角可延续，只在有新发现时才换。"
+             "每章仍各占一项。分组：" + "、".join(ranges)) if ranges else ""
+    return guide, notes
+
+
 def plan_prompt(style: str, n_ch: int) -> str:
     """Use the original editor's voice, keeping every source chapter."""
     fixed_pov = LONG_STYLES[style]
@@ -127,7 +164,7 @@ def plan_prompt(style: str, n_ch: int) -> str:
         '"chapters":[{"idx":1,"chapter_title":"4-11字文学章名，取自本章情境，不泄露结果","pov":"'
         + (fixed_pov or "third")
         + '","tone":"atmosphere",'
-        '"pace":"scene","beat_plan":"约四十字，承接的后果、本章的欲望与阻力、实际选择与回应。仅限本章发生的事"}]}\n'
+        '"pace":"scene","beat_plan":"约四十字，人物带来的心事、环境中他会留心的细节、心意的变化。仅限本章事实"}]}\n'
         "pov 从 third（第三人称）、female（女主自述）、male（男主自述）中按指定版本选择。"
         "tone 从 atmosphere、tension、escalation、climax、afterglow 中选一个，pace 从 bridge、scene、linger 中选一个。"
         "情绪随故事发展，不按机械比例分配。每章的叙述重心只能有一个，第三人称也要跟住这个人。"
@@ -140,15 +177,14 @@ def plan_prompt(style: str, n_ch: int) -> str:
 
 # Keep the original self writer's natural-paragraph example in the actual
 # output field. It is more specific than a generic "full text" placeholder.
-PROSE_FORMAT = "完整小说章节正文（通常4–6自然段，过场可短，段间用\n\n分隔，段内连写多句，零标签）"
+PROSE_FORMAT = "完整小说章节正文（重场可用4–6自然段，过场可短，段间用\n\n分隔，段内连写多句，零标签）"
 SCENE_BRIEF = (
     "把叙述贴到人物身上。动作写到哪里，心思就跟到哪里。一句话到了嘴边为什么改了，"
     "一处寻常的触碰为什么偏偏是这一次有分量，让读者顺着细节自己体会。"
     "把有分量的原话用「」织进叙述，可以让一个动作回答它。反复的应答写出其中的变化，别串成‘我说、他说’的转述。"
 )
 FINAL_INSTRUCTION = (
-    "写完后默读一遍，在本次回答内改掉撞句、换人称、重复解释及时间倒退。"
-    "从上一章的后果写起。每章要有自己的落点。按篇幅取舍，别在相邻章重演同一轮动作。只交付指定格式的正文。"
+    "交稿前默读。让读者能进入人物的内心，能感觉到他身在何处。删去重复动作和字幕译腔。按给定篇幅写，不续写下一章。"
 )
 
 
@@ -160,7 +196,7 @@ def scene_direction(page: dict) -> str:
         "male": "用男主的「我」亲历这一刻。写他在等什么、读懂或看错了什么，让他的反应也落在纸上。",
     }[page["pov"]]
     if intimate_scene(page):
-        return voice + "本章亲密正戏按原事件的顺序写足过程，保留动作、感受的变化和结果。基调只影响口吻。"
+        return voice + "本章亲密正戏保留具体过程和结果，写进当事人此时的心事。" + BEAT_NOTES[page["tone"]]
     return voice + BEAT_NOTES[page["tone"]]
 
 
@@ -173,8 +209,8 @@ def prose_prompt(story_title: str, lo: int, hi: int, n_ch: int, style: str, *,
         "交付能直接连续阅读的小说正文，不要解说或剧本。不要角色、场景、视角标签。\n"
         + voice + "\n" + writer_brief(style, has_intimacy) + "\n"
         + WRITING_RULES + "\n" + DIALOGUE_BRIEF + "\n" + CONTINUITY + "\n"
-        "各章按分配的字数收笔。通常 4–6 段，随说话人或心思转折另起，段间空一行。"
-        "长短段错落，别把大段情节压成解说，也不要每句另起一段。"
+        "各章按分配的字数收笔。重场可用 4–6 段，过场一两段，段间空一行。"
+        "普通场面用几个自然段展开，长短段错落。连贯叙述为主，别把大段情节压成解说，也不要每句另起一段。"
     )
 
 
@@ -209,24 +245,30 @@ def prose_request(
         )
         if lines:
             excerpts.append(f"第{k + 1}章参考片段　{lines}")
-    seg_specs = [
-        f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{pages[k]['title']}》 | 唯一视角={VOICES[pages[k]['pov']]} | 基调={TONES[pages[k]['tone']]}\n  {write_briefs[k]}\n  {PACE[paces[k]][1]}\n  {scene_direction(pages[k])}"
-        for k in range(lo, hi)
-    ]
+    seg_specs = []
+    total = 0
+    for k in range(lo, hi):
+        page = pages[k]
+        target = word_target(paces[k], n_ch)
+        total += target
+        seg_specs.append(
+            f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{page['title']}》 | 唯一视角={VOICES[page['pov']]} | 基调={TONES[page['tone']]}\n"
+            f"  {write_briefs[k]}\n  {PACE[paces[k]][1].format(target=target)}\n  {scene_direction(page)}"
+        )
     # A truncated neighbour must not invalidate a complete chapter.
     if repair:
-        output = "章号由编辑保管。直接给出这一章的小说正文，通常4–6自然段，不含章名、标记、列表或 JSON。"
+        output = "章号由编辑保管。直接给出这一章的小说正文，重场可用4–6自然段，不含章名、标记、列表或 JSON。"
     else:
         output = (
             "直接写连贯的小说原文，不用 JSON。每章首尾各保留一行以下给定的标记，标记之间只放正文。"
-            "逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
-            + "\n".join(f"<<<CHAPTER_{n}>>>\n（完整小说正文，通常4–6自然段，过场可短）\n<<<END_{n}>>>"
+            "重场可用4–6自然段。逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
+            + "\n".join(f"<<<CHAPTER_{n}>>>\n（约{word_target(paces[n-1], n_ch)}字的小说正文）\n<<<END_{n}>>>"
                         for n in range(lo + 1, hi + 1))
         )
     sys_w = (
         prose_prompt(story_title, lo, hi, n_ch, style,
                      has_intimacy=any(intimate_scene(p) for p in pages[lo:hi]))
-        + "\n只写正文，无需另交摘录或选择画面。" + output
+        + f"\n本次共 {hi - lo} 章，合计约 {total} 个汉字。只交正文。" + output
     )
     usr_w = (
         f"全书资料\n{bible_block}\n{timeline}"
@@ -234,10 +276,10 @@ def prose_request(
         + continuation
         + (f"\n只补写第 {hi} 章。{repair}其余章节已经安排好，禁止补写其他章。" if repair else "")
         + ("\n下章开头已定（只用于衔接，停在它之前，不引用、不提前发生）：" + following[:240] if following else "")
-        + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。素材事实优先于大纲的猜测。\n"
+        + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。本批合计约 {total} 字。素材事实优先于大纲的猜测。\n"
         + "\n\n".join(seg_specs)
         + ("\n终章停笔处（原片最后的事实）：" + str(ch_rows[-1].get("detail") or ch_rows[-1].get("title") or "")[-220:]
-           + "\n把篇幅用在这一刻。保留人物最后的选择和意识状态。不要照搬片尾字幕作总结，不续写散场或另起尾声。" if hi == n_ch else "")
+           + "\n保留人物最后的选择和意识状态。末尾独白只取其意，用人物自己的语言收住，不照搬字幕，不续写散场或另起尾声。" if hi == n_ch else "")
         + "\n" + FINAL_INSTRUCTION
     )
     return sys_w, usr_w
@@ -384,6 +426,15 @@ def marked_pages(text: str, *, normal_stop: bool = False) -> list[dict] | None:
     marks = list(_CHAPTER_MARK.finditer(text))
     if not marks:
         return None
+    # Some providers consistently emit only headings. Accept this format
+    # only for a normally terminated, consecutive set of complete scenes.
+    if (normal_stop and len(marks) > 1 and not text[:marks[0].start()].strip()
+            and all(m[1] == "CHAPTER" and int(m[2]) == int(marks[0][2]) + i
+                    for i, m in enumerate(marks))):
+        sections = [text[m.end():marks[i+1].start() if i+1 < len(marks) else len(text)].strip()
+                    for i, m in enumerate(marks)]
+        if all(novel_prose.standalone(body) for body in sections):
+            return [{"idx": int(mark[2]), "narration": body} for mark, body in zip(marks, sections)]
     pages = []
     for start, end in zip(marks, marks[1:]):
         if start[1] != "CHAPTER" or end[1] != "END" or start[2] != end[2]:
@@ -550,6 +601,9 @@ def handoff(written: list[dict[str, Any]]) -> str:
         + f"\n前一章正文 · {VOICES[written[-1]['pov']]}（从它的后果续写，不能把上一章的最后一段再表演一次）："
         + written[-1]["narration"]
         + ("\n已出现的叙述声音（延续各自的口吻，勿复述）：" + samples if samples else "")
+        + "\n最近的起笔（已发生过，从新的变化切入，别再用相同动作开场）：" + " / ".join(
+            re.split(r"[。！？\n]", page["narration"].strip(), maxsplit=1)[0][:35] for page in written[-3:]
+        )
         + inventory(written)
         + (("\n通读前文后要避免的问题：" + "、".join(notes)) if (notes := editorial_notes(written, final=False)) else "")
     )
@@ -604,20 +658,12 @@ def consistent_voice(text: str, pov: str) -> bool:
 
 
 DIALOGUE_BRIEF = (
-    "字幕是未经校订的线索。结合相邻句、动作、问答关系与称谓判断谁对谁说，省略号两边没有连续性保证。"
-    "口头省略主语、断句切错、两个说话人挤在同一行、直译多义词时，按上下文还原自然中文。"
-    "例如「いく」的意思取决于场景、主语与语气，不能固定套用同一个动词，更不能悄悄互换说话人。"
-    "说话人或词义拿不准，就间接叙述能确认的事，或省略这句话。存疑的只是那句台词，已知的行动和感受仍要写足。不要猜测原文来纠错或编造前因。"
-    "字幕的第一人称不一定是讲述者。先辨清称呼指向、谁在请求谁在回答。转述用人物自己的中文，别照搬机翻语序。"
-    "条件句保留成立的条件与后果，不反转输赢，不替玩笑或没兑现的约定宣布结果。不能靠一句呼唤杜撰人物。"
+    "字幕只用来辨明发生了什么。先看相邻问答，核对说话人和条件，别照抄翻译腔。"
+    "词义或归属不明，就间接叙述或省略这句话，不要猜测原文。"
 )
 CONTINUITY = (
-    "回忆要核对前文中实际做事的人、旁观者和结果。说要走不等于走了。没有明确证据，不要安排离场、过夜、重返。"
-    "换章不等于散场。时间、地点、人物称谓和谁知道什么，都从已经写出的上文接续。不要因为读过后文就让人物提前知道。"
-    "把每一章当作上一章的后果。用当前场面回应上一章尚未落实的选择、误会或承诺，允许回应很晚才发生。"
-    "换叙述者时，开头的一两个动作就要让人认出这个‘我’，不要自报家门或复述上一章。"
-    "保留有意义的呼应，同一件事后来可以有不同的分量。同一个比喻、同一种心理反应或身体感觉不要换个近义词再写。"
-    "地点由片中证据决定。缺少环境信息时写人物的视线和动作，不要把前一幕的房间默认延续成全片的布景，也不要为了换景凭空搬家。"
+    "时间、地点、人物称谓和谁知道什么，接续前文。不要把前一幕的房间默认沿用，也不擅加离场、隔夜或重返。"
+    "换人称让读者从一处动作认出这个人。呼应可以变义，不要换近义词复写比喻、心理反应和身体感觉。"
 )
 
 
@@ -642,10 +688,16 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
             weight = max(0, weight) + (3 if style == "erotica" else 2)
         weight += {"climax": 2, "escalation": 1, "tension": 1}.get(page["tone"], 0)
         ranks.append((weight, i))
-    # Keep the strongest turns spacious. Don't let unhelpful "bridge" plans
-    # compress the whole book or turn every scene into the same climax.
-    limit = max(1, round(len(pages) * (.50 if style == "erotica" else .34)))
-    slow = {i for score, i in sorted(ranks, reverse=True)[:limit] if score > 0}
+    # A string of similar events needs contrast. Choose the best-supported
+    # turn first, then prefer another scene over its immediate neighbours.
+    limit = max(1, round(len(pages) * (.33 if style == "erotica" else .23)))
+    slow = set()
+    for score, i in sorted(ranks, reverse=True):
+        if score <= 0 or len(slow) == limit:
+            break
+        if i - 1 in slow or i + 1 in slow:
+            continue
+        slow.add(i)
     return [
         "linger" if i in slow else
         "bridge" if (pace == "bridge" and 0 < i < len(pages)-1
@@ -654,16 +706,24 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     ]
 
 
+# Batch reservations include headroom for providers that overrun a target.
+# The target is guidance, not a reason to clip a sentence or buy a rewrite.
 PACE = {
-    "bridge": (420, "过场，约 240–420 字。承上启下，只写必须经过的那一步，不要另起炉灶。"),
-    "scene": (720, "场面，约 480–720 字。让人物的一次具体行动发生在读者眼前，按需要安排详略。"),
-    "linger": (1120, "重场，约 800–1120 字。放慢，写出欲望、试探、回应和回应之后的变化。选关键的一小段时间写透，不要增加新事件凑篇幅。"),
+    "bridge": (420, "过场，约 {target} 字。只交代变化，马上接到下一步。"),
+    "scene": (720, "场面，约 {target} 字。给人物的思绪留足余地。"),
+    "linger": (1120, "重场，约 {target} 字。放慢关键一刻，沿着一种感受往内心深处写。"),
 }
+
+
+def word_target(pace: str, count: int) -> int:
+    """Short books have room to breathe. Dense timelines share a book budget."""
+    normal = {"bridge": 220, "scene": 480, "linger": 800}[pace]
+    return round(normal * max(.75, min(1, 14 / max(1, count))) / 10) * 10
 
 
 def prose_batches(paces: list[str]) -> list[tuple[int, int]]:
     # Allocate by planned output, not equal chapter count. A Chinese response,
-    # including the JSON envelope and the handover, must fit in 4096 tokens.
+    # including chapter markers and the handover, must fit in 4096 tokens.
     batches = []
     first = total = 0
     for n, pace in enumerate(paces):

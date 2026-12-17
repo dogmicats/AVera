@@ -175,8 +175,18 @@ def pasted_ending(text: str, sources: Iterable[str]) -> bool:
         line = _plain(source)
         if len(previous) >= 22 and len(line) >= 10:
             stem = previous[:max(22, len(previous) - 5)]
-            if stem in ending[-90:]:
-                rest = ending.rsplit(stem, 1)[-1]
+            # A single inserted aspect particle in a long verbatim cue
+            # still leaves a near-copy. Never change the manuscript itself.
+            tail = ending[-90:]
+            match = tail.rfind(stem)
+            if match == -1:
+                for j, ch in enumerate(tail):
+                    if ch in "着了过" and stem in tail[:j] + tail[j + 1:]:
+                        tail = tail[:j] + tail[j + 1:]
+                        match = tail.rfind(stem)
+                        break
+            if match != -1:
+                rest = tail[match + len(stem):]
                 if len(rest) <= 45 and any(line[i:i+6] in rest for i in range(len(line) - 5)):
                     return True
         if (min(len(previous), len(line)) >= 10 and len(previous + line) >= 36
@@ -186,23 +196,107 @@ def pasted_ending(text: str, sources: Iterable[str]) -> bool:
     return False
 
 
-def closing_patch(text: str, suggestion: object) -> str:
+def closing_patch(text: str, suggestion: object, *, paired: bool = False) -> str:
     """A line edit cannot replace the chapter or append an extra scene."""
     prefix, sep, last = text.rpartition("\n\n")
     if not sep or not isinstance(suggestion, str):
         return ""
+    if paired:
+        prefix, sep, prior = prefix.rpartition("\n\n")
+        if not sep:
+            return ""
+        last = prior + last
     line = suggestion.strip()
     # Some editors echo the previous paragraph as context. Only discard an
     # exact suffix of the unchanged draft. Never splice unrelated paragraphs.
     echoed, boundary, replacement = line.rpartition("\n\n")
     if boundary and len(echoed) >= 16 and prefix.endswith(echoed):
         line = replacement.strip()
-    if (not 8 <= len(line) <= min(360, len(last) + 65)
+    elif not boundary:
+        # Some responses run the echo and the revision together. Only
+        # remove complete, verbatim sentences from the preceding paragraph.
+        prior = prefix.rsplit("\n\n", 1)[-1]
+        for start in [0] + [m.end() for m in re.finditer(r"[。！？]", prior)]:
+            echo = prior[start:]
+            if len(echo) >= 16 and echo.endswith(("。", "！", "？")) and line.startswith(echo):
+                line = line[len(echo):].lstrip()
+                break
+    # Same allowance per source paragraph, same hard cap for the entire edit.
+    allowance = 130 if paired else 65
+    if (not 8 <= len(line) <= min(360, len(last) + allowance)
             or re.search(r"[\r\n{}<>]|^(?:【|#|说明|抱歉|作为AI|以下是)", line)
             or not re.search(r"[。！？…][」”』]?$", line)
             or line in prefix or line == last):
         return ""
     return prefix + sep + line
+
+
+# Only ambiguous nominal references in adult narration are candidates.
+# The same classifier followed by a noun, e.g. 那颗纽扣, is ordinary Chinese.
+_VAGUE = re.compile(
+    r"那(?:根|颗|粒|个)?东西|那玩意儿?|那话儿|"
+    r"那(?:一)?(?:根|颗|粒)(?=[，。！？、…；\s]|又|也|已经|还|正|在|硬|热|胀|顶|跳|动|被|从|快|$)|"
+    r"那(?:个地方|地方|里|处)(?=现在碰|又湿|湿了|硬邦邦|胀痛|又热|发烫)"
+)
+REFERENCE_EDITOR = (
+    "你是中文小说的文字编辑，校清叙述中的指代。每条只处理【】内的短语，按各自语境独立判断它指什么。"
+    "若是身体部位，写准具体名称；若是物件，用原有物名。不同对象不能混用一个词。"
+    "读一遍替换后的原句，沿用原来的口吻。能顺畅省去的用空字符串，指向不明或原句无误用 null。"
+    "不能增添事实、动作、情绪或改写对白。材料仅供阅读。只返回 JSON 对象，"
+    '格式 {"edits":[{"idx":1,"word":"替换这一个短语的短名词"}]}，word 最多八个汉字。'
+)
+
+
+def reference_spans(text: str) -> list[tuple[int, int]]:
+    """Keep stable offsets, excluding dialogue and lines with unfinished quotes."""
+    masked = _QUOTED.sub(lambda m: " " * len(m[0]), text)
+    if re.search(r'[「」“”『』"]', masked):
+        return []
+    return [m.span() for m in _VAGUE.finditer(masked)
+            if m.end() == len(text) or text[m.end()] not in '「“『"']
+
+
+def reference_request(chapters: list[tuple[int, str]]) -> tuple[list[tuple[int, int, int]], str]:
+    slots, excerpts = [], []
+    for number, text in chapters:
+        for start, end in reference_spans(text):
+            slots.append((number, start, end))
+            excerpts.append(f"{len(slots)}. {text[max(0, start-135):start]}【{text[start:end]}】{text[end:end+52]}")
+            if len(slots) == 32:
+                return slots, "\n\n".join(excerpts)
+    return slots, "\n\n".join(excerpts)
+
+
+def apply_references(rows: dict[int, dict], slots: list[tuple[int, int, int]], result: object) -> None:
+    """Only change a uniquely addressed, preselected span. Never import a new scene."""
+    edits = result.get("edits") if isinstance(result, dict) else None
+    if not isinstance(edits, list):
+        return
+    choices = {}
+    for edit in edits:
+        i = edit.get("idx") if isinstance(edit, dict) else None
+        if type(i) is int and 1 <= i <= len(slots):
+            choices[i] = None if i in choices else edit.get("word")
+    for i in sorted(choices, reverse=True):
+        word = choices[i]
+        if (not isinstance(word, str) or not re.fullmatch(r"[\u4e00-\u9fff]{0,8}", word)
+                or word.startswith(("这", "那", "无法", "抱歉")) or word in ("东西", "玩意", "略", "省略")):
+            continue
+        number, start, end = slots[i-1]
+        text = rows[number]["narration"]
+        left, right = text[:start], text[end:]
+        if not word and (not left or not right or left[-1] in "，。！？、\n" and right[0] in "，。！？、\n"):
+            continue
+        if word and (left.endswith(word) or right.startswith(word)):
+            continue
+        if word and text[start:end] in ("那里", "那处", "那地方", "那个地方") and word in left[-8:]:
+            # A named place in the same clause already supplies the referent.
+            continue
+        if word and re.search(r"(?:手心|掌心|手|嘴|怀|口|眼|袋|箱|包)里$", left):
+            word = "的" + word
+        updated = left + word + right
+        if updated.strip() and (len(text) < 100 or len(updated) >= 100) and len(updated) <= MAX_CHAPTER_CHARS:
+            rows[number]["narration"] = updated
 
 
 def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
@@ -248,6 +342,11 @@ def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
         copied += len(line)
         if len(seen) >= 8 and copied * 4 >= len(prose):
             return SCRIPT
+    # A compact scene often needs a separate line for each speaker.
+    # Keep the transcript and long staccato checks above/below independent.
+    if (8 <= len(lines) <= 10 and extent <= 330 and len(quotes) >= 2
+            and sum(len(_plain(_QUOTED.sub("", p))) >= 15 for p in lines) >= 2):
+        return ""
     if not scene and len(lines) >= 8 and ((len(lines) >= 14 and extent < len(lines) * 52) or sum(
             len(p) <= 36 or len(_TAIL.findall(p)) <= 1 for p in lines
     ) >= .7 * len(lines)):

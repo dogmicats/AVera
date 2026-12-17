@@ -106,3 +106,33 @@ def test_repeated_refusals_retain_the_breaker_without_echoing_a_response(core):
     with pytest.raises(LLMFuseTrippedError, match="熔断"):
         call(core, lambda _: pytest.fail("must not make another call"))
     assert core._circuit_tripped and "private subtitle" not in core._trip_reason
+
+
+@pytest.mark.parametrize(("choice", "phase", "task", "note"), [
+    ({"finish_reason": "content_filter"}, "小说大纲", "story_plan", "content_filter"),
+    ({"finish_reason": "safety", "message": None}, "小说正文", "story_novel", "safety"),
+    ({"finish_reason": "stop", "message": {"refusal": "private subtitle", "content": None}},
+     "小说正文", "story_novel", "refusal"),
+])
+def test_declared_refusals_stop_at_the_correct_phase(core, choice, phase, task, note):
+    from server.ai.llm_core import LLMRefusalError
+    sent = []
+
+    def respond(req):
+        sent.append(req)
+        return httpx.Response(200, json={"choices": [choice]})
+
+    with pytest.raises(LLMRefusalError) as caught:
+        call(core, respond, task=task)
+    assert len(sent) == 1 and phase in str(caught.value)
+    assert "private subtitle" not in str(caught.value) and "DeepSeek" not in str(caught.value)
+    with core.db.user_db() as c:
+        assert [tuple(r) for r in c.execute("SELECT status, note FROM llm_usage_log")] == [("error", note)]
+
+
+def test_null_refusal_with_normal_content_is_accepted(core):
+    def respond(req):
+        return httpx.Response(200, json={"choices": [
+            {"finish_reason": "stop", "message": {"refusal": None, "content": "ok"}},
+        ]})
+    assert call(core, respond, task="story_novel")["text"] == "ok"

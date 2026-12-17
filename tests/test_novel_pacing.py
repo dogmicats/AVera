@@ -1,0 +1,161 @@
+"""Fictional scenes only. Keep every timestamp even on a dense timeline."""
+from server.ai import novel, novel_prose
+
+
+def test_dense_timelines_budget_the_whole_scene_without_dropping_nodes():
+    rows = [dict(kind="nsfw", tone="climax") for _ in range(18)]
+    plans = {i: {"pace": "linger"} for i in range(1, 19)}
+    for style in novel.LONG_STYLES:
+        paces = novel.pacing(rows, plans, style)
+        assert len(paces) == 18
+        assert not any(a == b == "linger" for a, b in zip(paces, paces[1:]))
+        assert 1 <= paces.count("linger") <= 6 and "bridge" not in paces
+        assert sum(novel.word_target(p, 18) for p in paces) < 8500
+        assert [i for lo, hi in novel.prose_batches(paces) for i in range(lo, hi)] == list(range(18))
+    for pace in novel.PACE:
+        assert 100 < novel.word_target(pace, 24) <= novel.word_target(pace, 18) < novel.word_target(pace, 10)
+
+
+def test_chapter_and_batch_targets_agree_in_first_and_repair_requests():
+    rows = [dict(kind="plot", pov="third", title="下雨", tone="tension") for _ in range(12)]
+    paces = ["scene", "bridge", "linger"] * 4
+    for lo, hi, repair in [(0, 3, ""), (1, 2, novel_prose.RELAY)]:
+        system, user = novel.prose_request(
+            "等信", "ultimate", lo, hi, pages=rows, ch_rows=rows, chapter_lines=[[]] * 12,
+            write_briefs=["等到邮局关门"] * 12, paces=paces, bible_block="", timeline="",
+            continuation="", repair=repair,
+        )
+        targets = [novel.word_target(p, len(rows)) for p in paces[lo:hi]]
+        assert f"合计约 {sum(targets)} 个汉字" in system and f"合计约 {sum(targets)} 字" in user
+        for target in targets:
+            assert f"约 {target} 字" in user
+        assert ("<<<CHAPTER_" in system) == (not repair)
+
+
+def test_heading_only_requires_a_complete_clean_consecutive_run():
+    scene = ("站台上的雨越下越密，湿了她刚刚擦干的车窗。她朝玻璃呵了口气，把他的名字写在上面。"
+             "他在窗外站了许久，像是要把那几个反写的字读懂。她心里偷偷倒数，数到三，他总该抬头了吧。"
+             "列车开动的那一刻，他终于从大衣口袋里摸出了眼镜。")
+    first = "<<<CHAPTER_4>>>\n" + scene
+    second = "<<<CHAPTER_5>>>\n" + scene.replace("车窗", "窗台")
+    draft = first + "\n" + second
+    assert not novel.marked_pages(draft, normal_stop=False)
+    assert [p["idx"] for p in novel.marked_pages(draft, normal_stop=True)] == [4, 5]
+    for broken in (draft[:-1], draft.replace("_5", "_7"), draft.replace("_5", "_4"),
+                   draft.replace("站台", "抱歉，我不能为你提供。站台"), draft + "<<<END_5>>>"):
+        assert len(novel.marked_pages(broken, normal_stop=True)) < 2
+
+
+def test_short_scene_with_action_between_speakers_keeps_its_breaks():
+    scene = "\n\n".join((
+        "邮筒已经空了，她把手伸进去，试着探了探最里面的角落。",
+        "「今天就这些？」", "「您找谁的信？」", "她收回手，雨水顺着手腕一直淌进大衣袖口。",
+        "「没有谁。」", "「那好。」", "邮差背过身去，慢吞吞地拿起了他那把旧锁。", "「等等！」",
+    ))
+    assert not novel_prose.problem(scene)
+    assert novel_prose.problem("\n\n".join(f"「第{i}封。」" for i in range(10))) == novel_prose.SCRIPT
+
+
+def test_group_for_composition_only_preserve_long_and_mixed_timelines():
+    for count in (1, 10, 12, 18, 27):
+        pages = [
+            dict(idx=7 * i, start_ms=1000 * i, end_ms=1000 * (i + 1),
+                 kind="plot" if i < 12 else "nsfw", _intimate=i == 1)
+            for i in range(count)
+        ]
+        grouped = novel.scene_groups(pages)
+        assert [id(p) for group in grouped for p in group] == list(map(id, pages))
+        for group in grouped:
+            assert 1 <= len(group) <= 4
+            assert len({(p["kind"], novel.intimate_scene(p)) for p in group}) == 1
+        guide, notes = novel.scene_notes(pages)
+        assert len(notes) == count and bool(guide) == (count > 10)
+        assert not notes[0] and (count < 2 or not notes[1])
+        if count > 10:
+            assert "心理" in guide and any("连读" in n for n in notes)
+
+
+def test_inner_life_and_setting_are_independent_of_intimacy():
+    for style in novel.LONG_STYLES:
+        for intimate in (True, False):
+            prompt = novel.prose_prompt("回信", 0, 1, 12, style, has_intimacy=intimate)
+            assert "心理描写" in prompt and "环境描写" in prompt
+            assert ("明确名称" in prompt) == intimate
+        # Ordinary deixis, quoted speech and places must survive formatting.
+        text = "她仍站在那里，手里攥着那颗纽扣。"
+        assert novel_prose.paragraphs(text) == text
+
+
+def test_patch_targets_pasted_penultimate_paragraph_and_keeps_afterthought():
+    from server.ai.subtitles import SubtitleCue, SubtitlePlotService
+    lines = ["她把那本从图书室借来的书放回楼梯口那个红色的还书箱里", "校车已经开走了她只好一个人走回去"]
+    first = "她的手摸到了封面上的划痕。借来的时候就有了，她记得。"
+    tail = "。".join(lines) + "。"
+    last = "脚下的落叶又厚了一层。"
+    replacement = "书落下去，箱子里闷闷的一声。末班校车刚走，她把书包换到左肩，慢慢往家走。"
+    svc = SubtitlePlotService.__new__(SubtitlePlotService)
+    calls = []
+
+    def reply(system, user, **kw):
+        calls.append(user)
+        if kw.get("planning"):
+            return {"chapters": [{"idx": 1, "pov": "third"}]}
+        if len(calls) == 2:
+            return {"pages": [{"narration": "\n\n".join([first, tail, last])}]}
+        assert novel_prose.LITERAL in user and "此段之后已有收尾" in user
+        return {"ending": replacement}
+
+    svc._call_story_llm_json = reply
+    _, _, pages, done = svc._generate_ultimate_novel(
+        "A", {}, "", [dict(idx=5, start_ms=100, end_ms=10000, detail="还书，独自走回家。")],
+        [SubtitleCue(i, i * 1000, i * 1000 + 500, line) for i, line in enumerate(lines, 1)],
+    )
+    assert len(calls) == 3 and done
+    assert pages[0]["narration"] == "\n\n".join([first, replacement, last])
+
+def test_moving_one_aspect_particle_does_not_hide_a_subtitle_pair():
+    lines = ["她静静看车窗后面那个戴旧草帽的年轻人向码头挥手告别", "他已经永远离开了这座城市"]
+    text = lines[0].replace("看车", "看着车") + "。\n\n" + lines[1] + "。"
+    assert novel_prose.pasted_ending(text, lines)
+    assert not novel_prose.pasted_ending(text, lines[::-1])
+    assert not novel_prose.pasted_ending(text, lines[:1])
+
+
+def test_patch_can_echo_a_complete_sentence_but_cannot_extend_the_edit():
+    intro = "那年冬天很冷。她看见舞台上的灯从左往右一盏一盏地灭了。"
+    echo = intro.split("。")[1] + "。"
+    end = "她把捏皱的票根放回了口袋。"
+    text = intro + "\n\n散场了。"
+    assert novel_prose.closing_patch(text, echo + end) == intro + "\n\n" + end
+    assert not novel_prose.closing_patch(text, end, paired=True)
+    text += "\n\n车开了。"
+    assert novel_prose.closing_patch(text, end, paired=True) == intro + "\n\n" + end
+    assert not novel_prose.closing_patch(text, end * 15, paired=True)
+
+
+def test_references_keep_quotes_concrete_nouns_and_real_locations():
+    text = "「那东西呢？」她站在那里。那颗纽扣、那根绳子都在。她手里那东西还热着。"
+    spans = novel_prose.reference_spans(text)
+    assert len(spans) == 1 and text[slice(*spans[0])] == "那东西"
+    assert not novel_prose.reference_spans("「那东西还在。")
+    rows = {3: {"narration": text}}
+    slots, excerpts = novel_prose.reference_request([(3, text)])
+    assert "【那东西】" in excerpts
+    novel_prose.apply_references(rows, slots, {"edits": [{"idx": 1, "word": "水杯"}]})
+    assert rows[3]["narration"] == text.replace("手里那东西", "手里的水杯")
+
+
+def test_reference_suggestions_never_rewrite_the_rest_of_a_sentence():
+    text = "他拿起那东西放在桌上。她也拿起那东西放在袋子里。"
+    slots, _ = novel_prose.reference_request([(1, text)])
+    assert len(slots) == 2
+    rows = {1: {"narration": text}}
+    for bad in [None, [], {"edits": [None, {}, {"idx": 3, "word": "水壶"}]},
+                {"edits": [{"idx": 1, "word": "茶壶"}, {"idx": 1, "word": "票根"}]},
+                {"edits": [{"idx": 1, "word": "纸条。他走了。"}, {"idx": 2, "word": None}]}]:
+        novel_prose.apply_references(rows, slots, bad)
+        assert rows[1]["narration"] == text
+    novel_prose.apply_references(rows, slots, {"edits": [
+        {"idx": 2, "word": "车票"}, {"idx": 1, "word": "报纸"},
+    ]})
+    assert rows[1]["narration"] == "他拿起报纸放在桌上。她也拿起车票放在袋子里。"
