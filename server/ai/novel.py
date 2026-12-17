@@ -246,6 +246,7 @@ def prose_request(
         if lines:
             excerpts.append(f"第{k + 1}章参考片段　{lines}")
     seg_specs = []
+    dense = n_ch > FULL_LENGTH_CHAPTERS
     total = 0
     for k in range(lo, hi):
         page = pages[k]
@@ -255,6 +256,8 @@ def prose_request(
             f"▶ 第{k + 1}章(idx={k + 1}) 规定章名=《{page['title']}》 | 唯一视角={VOICES[page['pov']]} | 基调={TONES[page['tone']]}\n"
             f"  {write_briefs[k]}\n  {PACE[paces[k]][1].format(target=target)}\n  {scene_direction(page)}"
         )
+        if dense:
+            seg_specs[-1] += " " + PARAGRAPHS[paces[k]]
     # A truncated neighbour must not invalidate a complete chapter.
     if repair:
         output = "章号由编辑保管。直接给出这一章的小说正文，重场可用4–6自然段，不含章名、标记、列表或 JSON。"
@@ -264,6 +267,11 @@ def prose_request(
             "重场可用4–6自然段。逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
             + "\n".join(f"<<<CHAPTER_{n}>>>\n（约{word_target(paces[n-1], n_ch)}字的小说正文）\n<<<END_{n}>>>"
                         for n in range(lo + 1, hi + 1))
+        )
+    if dense:
+        output += (
+            "\n章号只负责定位。标记内要换段，别把整章挤成一段。对白换人、注意力转移或心思转弯时，空一行另起一段。"
+            "台词在场就让人物直接开口，别压成‘她说、他说’的梗概。留给内心与环境的篇幅不要省。"
         )
     sys_w = (
         prose_prompt(story_title, lo, hi, n_ch, style,
@@ -281,6 +289,7 @@ def prose_request(
         + ("\n终章停笔处（原片最后的事实）：" + str(ch_rows[-1].get("detail") or ch_rows[-1].get("title") or "")[-220:]
            + "\n保留人物最后的选择和意识状态。末尾独白只取其意，用人物自己的语言收住，不照搬字幕，不续写散场或另起尾声。" if hi == n_ch else "")
         + "\n" + FINAL_INSTRUCTION
+        + ("\n每章分别展开成自然段，段与段之间空一行。按场面写足，别为赶到下一章把对白和心事挤进同一段。" if dense else "")
     )
     return sys_w, usr_w
 
@@ -706,6 +715,14 @@ def pacing(pages: list[dict], plans: dict[int, dict], style: str) -> list[str]:
     ]
 
 
+FULL_LENGTH_CHAPTERS = 14
+PARAGRAPHS = {
+    "bridge": "过场也写成两个自然段，保留前一场留下的后果。",
+    "scene": "写成 4–6 个自然段。让读者看到他在意的细节，听见原话，跟得上未说出口的心思。",
+    "linger": "用 6–9 个自然段写透这一场。给一句有分量的话和它留下的沉默各自的空间。",
+}
+
+
 # Batch reservations include headroom for providers that overrun a target.
 # The target is guidance, not a reason to clip a sentence or buy a rewrite.
 PACE = {
@@ -718,7 +735,11 @@ PACE = {
 def word_target(pace: str, count: int) -> int:
     """Short books have room to breathe. Dense timelines share a book budget."""
     normal = {"bridge": 220, "scene": 480, "linger": 800}[pace]
-    return round(normal * max(.75, min(1, 14 / max(1, count))) / 10) * 10
+    # A timestamp is still a full reading page. Discount gently: the
+    # previous inverse scaling reduced 18 ordinary pages to 370 characters
+    # each before the writer's own tendency to undershoot the target.
+    scale = max(.85, 1 - max(0, count - FULL_LENGTH_CHAPTERS) / 60)
+    return round(normal * scale / 10) * 10
 
 
 def prose_batches(paces: list[str]) -> list[tuple[int, int]]:

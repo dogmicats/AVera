@@ -58,9 +58,11 @@ def standalone(text: str) -> bool:
     return len(_TAIL.findall(narrative)) >= 3 and len(re.findall(r"[\u4e00-\u9fff]", text)) >= 70
 
 
-def _unbroken(text: str) -> str:
+def _unbroken(text: str, *, whole: bool = False) -> str:
     """Recover a missing paragraph separator only at complete narrative sentences."""
-    if len(text) < 360:
+    # A complete, unformatted scene and one intentionally long paragraph
+    # inside an already paced chapter are different cases.
+    if len(text) < (180 if whole else 360):
         return text
     # A quote and its attribution belong together. An unmatched quote makes
     # the remaining boundaries uncertain, so leave them alone.
@@ -80,14 +82,21 @@ def _unbroken(text: str) -> str:
             closing = delimiters[char]
         elif char in "。！？" and (i + 1 == len(text) or text[i+1] not in "。！？"):
             stops.append(i + 1)
-    if len(stops) < 4 or closing:
+    if len(stops) < (3 if whole else 4) or closing:
         return text
     breaks = [0]
-    count = min(9, max(2, round(len(text) / 150)))
+    count = min(9, max(2, round(len(text) / (92 if whole else 150))))
     for k in range(1, count):
-        choices = [i for i in stops if breaks[-1] + 65 <= i <= len(text) - 65]
+        margin = 46 if whole else 65
+        choices = [i for i in stops if breaks[-1] + margin <= i <= len(text) - margin]
         if choices:
-            breaks.append(min(choices, key=lambda i: abs(i - k * len(text) / count)))
+            # Prefer the next speaker, a thought or a new point in time to
+            # a nearby boundary within the same chain of actions.
+            def score(i: int) -> float:
+                turn = whole and re.match(r"[「“『]|这时|忽然|后来|直到|过了|原来|可是|然而|[他她我](?:却|想|记得|忽然)", text[i:])
+                return abs(i - k * len(text) / count) - (24 if turn else 0)
+
+            breaks.append(min(choices, key=score))
     return "\n\n".join(text[a:b] for a, b in zip(breaks, breaks[1:] + [len(text)]))
 
 
@@ -144,6 +153,8 @@ def paragraphs(raw: str) -> str:
     lines = [s for group in groups for s in group]
     if not lines:
         return ""
+    if len(lines) == 1:
+        return _unbroken(lines[0], whole=True)
     # Explicit boundaries have priority over soft wrapping inside each block.
     if 1 < len(groups) <= 6 and len(groups) != len(lines):
         if all(not _QUOTED.search(line) for g in groups if len(g) > 1 for line in g):
@@ -164,7 +175,19 @@ def _plain(text: str) -> str:
 
 
 def pasted_ending(text: str, sources: Iterable[str]) -> bool:
-    """Look for two adjacent, substantial cues pasted as the closing narration."""
+    """Check for a closing voice-over copied as narration or disguised as dialogue."""
+    # Ordinary dialogue, including quoted source lines, stays untouched.
+    # Only flag a long, verbatim closing cue with an unresolved placeholder.
+    # The regular reference editor deliberately skips all quoted material.
+    tail = text.rstrip()[-240:]
+    if re.search(r"的那里|那(?:根|颗)?东西|那玩意儿?", tail):
+        sources = list(sources)
+        closing = {_plain(source) for source in sources[-2:]}
+        for quote in _QUOTED.findall(tail):
+            if re.search(r"的那里|那(?:根|颗)?东西|那玩意儿?", quote):
+                line = _plain(quote)
+                if len(line) >= 24 and line in closing:
+                    return True
     if text.rstrip().endswith(("」", "”", "』", '"')):
         return False
     ending = _plain(_QUOTED.sub("", text)[-240:])

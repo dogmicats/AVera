@@ -10,7 +10,7 @@ def test_dense_timelines_budget_the_whole_scene_without_dropping_nodes():
         assert len(paces) == 18
         assert not any(a == b == "linger" for a, b in zip(paces, paces[1:]))
         assert 1 <= paces.count("linger") <= 6 and "bridge" not in paces
-        assert sum(novel.word_target(p, 18) for p in paces) < 8500
+        assert 9000 <= sum(novel.word_target(p, 18) for p in paces) <= 10000
         assert [i for lo, hi in novel.prose_batches(paces) for i in range(lo, hi)] == list(range(18))
     for pace in novel.PACE:
         assert 100 < novel.word_target(pace, 24) <= novel.word_target(pace, 18) < novel.word_target(pace, 10)
@@ -159,3 +159,52 @@ def test_reference_suggestions_never_rewrite_the_rest_of_a_sentence():
         {"idx": 2, "word": "车票"}, {"idx": 1, "word": "报纸"},
     ]})
     assert rows[1]["narration"] == "他拿起报纸放在桌上。她也拿起车票放在袋子里。"
+
+
+def test_dense_book_expands_scenes_without_changing_the_shorter_book():
+    for count in (12, 18):
+        pages = [dict(kind="plot", pov="third", title="等渡轮", tone="tension") for _ in range(count)]
+        system, user = novel.prose_request(
+            "回信", "ultimate", 0, 3, pages=pages, ch_rows=pages, chapter_lines=[[]] * count,
+            write_briefs=["站在渡口"] * count, paces=["scene", "linger", "bridge"] * (count // 3),
+            bible_block="", timeline="", continuation="",
+        )
+        if count == 18:
+            assert "整章挤成一段" in system and "写成 4–6 个自然段" in user and "6–9 个自然段" in user
+            assert "场面，约 450 字" in user and "重场，约 750 字" in user
+        else:
+            assert "整章挤成一段" not in system and "写成 4–6 个自然段" not in user
+            assert "场面，约 480 字" in user and "重场，约 800 字" in user
+
+
+def test_short_unformatted_pages_keep_every_character_and_respect_dialogue():
+    # A run of compressed chapters is easy to miss when testing total length.
+    passage = ("站台上的雾比刚才又浓了些。她把车票翻过来，背面的铅笔字只剩一点淡淡的灰。"
+               "「你还记得那班船吗？当时我们都没赶上。」他说。他往长椅的另一头挪了挪，给她腾了个地方。"
+               "她想起那年冬天，母亲坐在柜台后打盹，膝头还摊着一本记账的簿子。"
+               "过了很久，她才说自己记得。风把站牌吹得来回晃，生锈的铁钩发出刺耳的响声。"
+               "她低下头，把那张已经揉皱的车票重新夹回书里。"
+               "「走吧。」他说。她知道他已经猜到了。")
+    assert 180 <= len(passage) < 250
+    for i in range(11):
+        raw = passage + "汽笛又响了一声。" * i
+        result = novel_prose.paragraphs(raw)
+        assert len(result.split("\n\n")) >= 2
+        assert result.replace("\n", "") == raw
+        assert "吗？当时" in result and "。」他说。" in result
+        assert novel_prose.paragraphs(result) == result
+    # No splitting an intentionally long paragraph in an otherwise paced
+    # scene, an interrupted quotation or a genuine short transition.
+    for text in ("她坐了下来。\n\n" + passage, "「" + passage.replace("」", ""), passage[:110]):
+        assert novel_prose.paragraphs(text) == text
+
+
+def test_closing_translation_in_quotes_requires_a_long_exact_final_cue():
+    line = "这么多年来我一直都没有想过车站里留下来的那东西会属于我"
+    quote = "她想起了那天。\n\n「" + line + "。」"
+    assert novel_prose.pasted_ending(quote, iter([line, "片尾"]))
+    assert not novel_prose.pasted_ending(quote, [line, "其他台词", "片尾"])
+    assert not novel_prose.pasted_ending(quote, ["车站里留下来的那东西"])
+    normal = line.replace("那东西", "那封信")
+    assert not novel_prose.pasted_ending("「" + normal + "。」", [normal])
+    assert not novel_prose.pasted_ending("「那东西给你。」", ["那东西给你"])
