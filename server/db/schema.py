@@ -2192,6 +2192,22 @@ CREATE INDEX IF NOT EXISTS idx_issue_time ON work_unresolved(user_id,seen_at DES
 CREATE INDEX IF NOT EXISTS idx_origin_label ON work_origins(user_id,channel,origin,canonical_key);
 """
 
+USER_SCHEMA_V36 = """
+-- The owner explicitly checked a failed/cancelled cloud attempt. No replayable URI.
+CREATE TABLE IF NOT EXISTS download_recoveries (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    provider TEXT NOT NULL, request_id TEXT NOT NULL, remote_id TEXT NOT NULL,
+    binding TEXT NOT NULL, resource_id TEXT NOT NULL, prior_progress INTEGER,
+    prior_library_id INTEGER, prior_root_digest TEXT,
+    confirmed_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,task_id,revision),
+    UNIQUE(user_id,provider,request_id)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2228,4 +2244,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (33, "Record explicit destination changes for provably unsent tasks", USER_SCHEMA_V33),
     (34, "Scoped subscription works, origins and independent personal decisions", USER_SCHEMA_V34),
     (35, "Trace unresolved source identities without importing ambiguous metadata", USER_SCHEMA_V35),
+    (36, "Retain prior receipts on owner-confirmed cloud failure", USER_SCHEMA_V36),
 ]

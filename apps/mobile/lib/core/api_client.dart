@@ -783,6 +783,7 @@ class RetargetPreviewResponse {
     this.quotaTotal,
     required this.items,
     required this.eligible,
+    this.recovery = false,
   });
 
   final String service;
@@ -792,6 +793,7 @@ class RetargetPreviewResponse {
   final int? quotaTotal;
   final List<RetargetPreviewItem> items;
   final int eligible;
+  final bool recovery;
 
   List<RetargetPreviewItem> get submittableItems =>
       items.where((e) => e.canSubmit).toList(growable: false);
@@ -816,6 +818,7 @@ class RetargetPreviewResponse {
       quotaTotal: json['quota_total'] is num ? (json['quota_total'] as num).toInt() : null,
       items: List<RetargetPreviewItem>.unmodifiable(parsed),
       eligible: eligibleCount,
+      recovery: json['recovery'] == true,
     );
   }
 }
@@ -1946,13 +1949,15 @@ class AveraApiClient {
     required String provider,
     required String folderId,
     required List<({String taskId, int revision})> items,
+    bool recover = false,
   }) async {
     final cleanProvider = provider.trim();
     final cleanFolder = folderId.trim();
     if (cleanProvider.isEmpty ||
         cleanFolder.isEmpty ||
         cleanFolder == '0' ||
-        items.isEmpty) {
+        items.isEmpty ||
+        (recover && items.length != 1)) {
       throw ApiException(400, '');
     }
     final dedup = <String>{};
@@ -1970,6 +1975,7 @@ class AveraApiClient {
         'provider': cleanProvider,
         'folder_id': cleanFolder,
         'items': payloadItems,
+        if (recover) 'recover': true,
       },
     );
     final expected = {for (final item in items) item.taskId: item.revision};
@@ -1987,13 +1993,16 @@ class AveraApiClient {
     required String provider,
     required String folderId,
     required List<({String taskId, int revision, String proof})> items,
+    bool recover = false,
+    bool failureConfirmed = false,
   }) async {
     final cleanProvider = provider.trim();
     final cleanFolder = folderId.trim();
     if (cleanProvider.isEmpty ||
         cleanFolder.isEmpty ||
         cleanFolder == '0' ||
-        items.isEmpty) {
+        items.isEmpty ||
+        (recover && (!failureConfirmed || items.length != 1))) {
       throw ApiException(400, '');
     }
     final dedup = <String>{};
@@ -2016,6 +2025,8 @@ class AveraApiClient {
         'folder_id': cleanFolder,
         'confirm': true,
         'items': payloadItems,
+        if (recover) 'recover': true,
+        if (recover && failureConfirmed) 'failure_confirmed': true,
       },
     );
     final result = RetargetConfirmResponse.fromJson(res);

@@ -26,6 +26,7 @@ export interface DownloadTask {
   can_choose_folder?: boolean;
   can_retarget?: boolean;
   retarget_reason?: string;
+  can_recover?: boolean;
   can_pair_arrival?: boolean;
   match_state?: "indexed" | "mapping";
   match_library?: string;
@@ -236,6 +237,7 @@ export interface RetargetPreview {
   quota_total?: number | null;
   items: RetargetPreviewItem[];
   eligible: number;
+  recovery?: boolean;
 }
 export interface RetargetConfirmItem {
   task_id: string;
@@ -250,22 +252,28 @@ export const previewRetargetTasks = (
   provider: string,
   folderId: string,
   items: { task_id: string; revision: number }[],
+  options?: { recover?: boolean },
 ) =>
   send<RetargetPreview>('/retarget/preview', {
     provider,
     folder_id: folderId,
     items,
+    ...(options?.recover ? { recover: true } : {}),
   });
 export const confirmRetargetTasks = (
   provider: string,
   folderId: string,
   items: { task_id: string; revision: number; proof: string }[],
+  options?: { recover?: boolean; failureConfirmed?: boolean },
 ) =>
   send<RetargetConfirmResult>('/retarget/confirm', {
     provider,
     folder_id: folderId,
     confirm: true,
     items,
+    ...(options?.recover && options?.failureConfirmed
+      ? { recover: true, failure_confirmed: true }
+      : {}),
   });
 
 export const downloadChoices = () => transport.request<DownloadChoices>(base + '/choices');

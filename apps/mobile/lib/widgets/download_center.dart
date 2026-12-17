@@ -64,12 +64,13 @@ class _Task {
     this.matchedSourceId,
     this.canChooseFolder,
     this.canRetarget,
+    this.canRecover,
     this.retargetReason,
     this.canPairArrival,
   );
   final String id, title, provider, state, reason, matchState, matchLibrary, checkHint, number, retargetReason;
   final int? matchedSourceId;
-  final bool paused, frozen, canChooseFolder, canRetarget, canPairArrival;
+  final bool paused, frozen, canChooseFolder, canRetarget, canRecover, canPairArrival;
   final double? progress;
   final int revision;
   final List<String> actions;
@@ -87,6 +88,9 @@ class _Task {
 
   bool get isRetargetable =>
       canRetarget && !frozen && !_kBlockedRetargetStates.contains(state);
+
+  bool get isRecoverable =>
+      state == 'needs_review' && canRecover && !frozen;
 
   factory _Task.fromJson(Map<String, dynamic> m) {
     final t = (m['title'] ?? '').toString().trim(), p = m['progress'], r = m['revision'], a = m['actions'];
@@ -110,6 +114,7 @@ class _Task {
       m['matched_item_id'] is int && m['matched_source_id'] is int ? m['matched_source_id'] as int : null,
       m['can_choose_folder'] == true,
       m['can_retarget'] == true,
+      m['can_recover'] == true,
       _safeCenterText('${m['retarget_reason'] ?? ''}'),
       m['can_pair_arrival'] == true,
     );
@@ -548,6 +553,58 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
           }
         });
       }
+      await _load(silent: true);
+    }
+  }
+
+  Future<void> _openRecoverForTask(_Task task) async {
+    final session = _sessionKey;
+    if (!_canDownload ||
+        !_appResumed ||
+        session == null ||
+        _retargetSheetOpen ||
+        _busy.contains(task.id) ||
+        !task.isRecoverable) {
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn ||
+        !app.api.hasAuth ||
+        app.role.trim().toLowerCase() == 'demo') {
+      return;
+    }
+    final svc = _safeCenterText(task.intent?.service ?? '').isNotEmpty
+        ? _safeCenterText(task.intent!.service)
+        : _providerNameOf(task.provider);
+    final folder = _safeCenterText(task.intent?.folder ?? '').isNotEmpty
+        ? _safeCenterText(task.intent!.folder)
+        : _safeCenterText(task.intent?.destinationLabel ?? '');
+    final input = RetargetTaskInput(
+      taskId: task.id,
+      revision: task.revision,
+      title: task.title,
+      provider: task.provider,
+      service: svc,
+      folder: folder,
+      state: task.state,
+      paused: task.paused,
+    );
+    _retargetSheetOpen = true;
+    RetargetSheetOutcome? outcome;
+    try {
+      outcome = await showRetargetTasksSheet(
+        context,
+        tasks: [input],
+        providers: _retargetProviders,
+        sessionKey: session,
+        recover: true,
+      );
+    } finally {
+      _retargetSheetOpen = false;
+    }
+    if (!mounted || session != _sessionKey || outcome == null) return;
+    if (outcome.message.isNotEmpty) _toast(outcome.message);
+    if (outcome.refreshNeeded) {
       await _load(silent: true);
     }
   }
@@ -1275,6 +1332,15 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
             task.matchState.isNotEmpty);
     final canPickFolder = task.canChooseFolder && task.provider.isNotEmpty;
     final canRetarget = _retargetEnabled && _canDownload && task.isRetargetable;
+    final canRecover = !_selectMode &&
+        _canDownload &&
+        task.isRecoverable &&
+        _appResumed &&
+        TickerMode.of(context) &&
+        app.isLoggedIn &&
+        app.api.hasAuth &&
+        app.role.trim().toLowerCase() != 'demo' &&
+        _sessionKey != null;
     final canPairArrival = !_selectMode &&
         task.canPairArrival &&
         task.matchState != 'indexed' &&
@@ -1479,7 +1545,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
               onPaired: () => _load(silent: true),
             ),
           ),
-        if (!_selectMode && (task.actions.isNotEmpty || canPickFolder || canRetarget)) ...[
+        if (!_selectMode && (task.actions.isNotEmpty || canPickFolder || canRetarget || canRecover)) ...[
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 6, children: [
             if (canRetarget)
@@ -1493,6 +1559,18 @@ class _DownloadCenterPageState extends State<DownloadCenterPage>
                 onPressed: busy ? null : () => _openRetargetForTasks([task]),
                 icon: const Icon(Icons.swap_horiz_rounded, size: 15),
                 label: const Text('更换网盘或目录'),
+              ),
+            if (canRecover)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: pal.soft,
+                  foregroundColor: pal.ink,
+                  side: BorderSide(color: pal.ink.withValues(alpha: 0.4), width: 0.75),
+                ),
+                onPressed: busy ? null : () => _openRecoverForTask(task),
+                icon: const Icon(Icons.edit_outlined, size: 15),
+                label: const Text('修改任务'),
               ),
             if (canPickFolder)
               OutlinedButton.icon(

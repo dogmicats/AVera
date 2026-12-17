@@ -1,6 +1,7 @@
 """One owner's explicit destination edits. No receiver submission or change to global routing."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hmac
 import json
 import secrets
@@ -35,6 +36,43 @@ def _events(c, uid, ids):
     return result
 
 
+def _can_recover(task, events):
+    """Never infer refusal from missing IDs, 0% or the review flag alone."""
+    if (task["state"] != "needs_review" or task["migration_hold"] or task["legacy_order"] is not None
+            or task["provider"] in ("pending", "bridge") or task["issue"] == "already_owned"
+            or not all(task[k] for k in ("account_ref", "request_id", "folder_id", "resource_id", "uri"))
+            or not (task["target_mark"] or task["origin"] in ("pool", "saved"))):
+        return False
+    if not events or events[-1][:2] != (task["revision"], "needs_review"):
+        return False
+    for _, state, label in reversed(events):
+        if label == "reserve":
+            return state == "sending"
+        if label == "recover" or state not in ("submitted", "running", "needs_review"):
+            return False
+    return False
+
+
+def _current_attempt(c, uid, ids, events):
+    """Only a separately archived receipt opens a new editable pre-send history."""
+    archived = {}
+    for tid, revision in c.execute(
+            "SELECT r.task_id,r.revision FROM download_recoveries r JOIN download_tasks t "
+            "ON t.task_id=r.task_id AND t.user_id=r.user_id AND t.resource_id=r.resource_id "
+            "WHERE r.user_id=? AND r.task_id IN (SELECT value FROM json_each(?))",
+            (uid, json.dumps(ids))):
+        archived.setdefault(tid, set()).add(revision)
+    for tid, rows in events.items():
+        recovered = {n for n, _, event in rows if event == "recover"}
+        if (not rows or rows[0][2] != "selected" or recovered != archived.get(tid, set())
+                or any(n != i for i, (n, _, _) in enumerate(rows, 1))
+                or any(rows[n - 2][1] != "needs_review" for n in recovered)):
+            events[tid] = []
+        elif recovered:
+            events[tid] = rows[max(recovered) - 1:]
+    return events
+
+
 def _blocked(task, evidence):
     if task["migration_hold"] or task["legacy_order"] is not None or task["provider"] in ("bridge", "pending"):
         return _OLD
@@ -45,10 +83,9 @@ def _blocked(task, evidence):
     if task["state"] == "waiting_resource" or not task["resource_id"] or not task["uri"]:
         return "请先补齐待下载的资源。"
     # An empty remote id does not prove non-delivery. Require the entire pre-reservation history.
-    if (not evidence or evidence[0][2] != "selected" or len(evidence) != task["revision"]
-            or evidence[-1][1] != task["state"]
-            or any(n != i or state not in q.WAIT or event not in _PRE_SEND_EVENTS
-                   for i, (n, state, event) in enumerate(evidence, start=1))):
+    if (not evidence or evidence[-1][:2] != (task["revision"], task["state"])
+            or evidence[0][1] not in q.WAIT
+            or any(state not in q.WAIT or event not in _PRE_SEND_EVENTS for _, state, event in evidence[1:])):
         return _SENT
     if not task["target_mark"] and task["origin"] not in ("pool", "saved"):
         return "请在原来源核对这笔任务的接收权限。"
@@ -107,12 +144,15 @@ def annotate(c, uid, rows, entries):
     if not shown:
         return
     ids = list(shown)
-    events = _events(c, uid, ids)
+    events = _current_attempt(c, uid, ids, _events(c, uid, ids))
     for task in c.execute(
             "SELECT * FROM download_tasks WHERE user_id=? AND task_id IN (SELECT value FROM json_each(?))",
             (uid, json.dumps(ids))):
         out = shown[task["task_id"]]
         evidence = events.get(task["task_id"])
+        if _can_recover(task, evidence) and out.get("intent"):
+            out["can_recover"] = True
+            out["reason"] = "原网盘未确认结果。若已确认添加失败或已取消，可修改任务。"
         why = _blocked(task, evidence)
         if not why and not out.get("intent"):
             from server.downloads.planning import visible_intent
@@ -259,7 +299,22 @@ def _apply(c, task, plan, goal, grant, route):
         raise Ineligible(_CHANGED)
     c.execute("INSERT OR REPLACE INTO download_receiver_pins VALUES(?,?,?)",
               (tid, goal["provider"], goal["revision"]))
-    fresh = q.update(c, task, "retarget", provider=goal["provider"], provider_plugin=goal["plugin_id"],
+    recover = task["state"] == "needs_review"
+    if recover:
+        prior = c.execute("SELECT * FROM download_matches WHERE task_id=? AND user_id=?", (tid, uid)).fetchone()
+        c.execute(
+            "INSERT INTO download_recoveries(user_id,task_id,revision,provider,request_id,remote_id,binding,"
+            "resource_id,prior_progress,prior_library_id,prior_root_digest,confirmed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, tid, task["revision"] + 1, task["provider"], task["request_id"], task["remote_id"],
+             _binding(task), task["resource_id"], task["progress"], prior and prior["library_id"],
+             prior and prior["root_digest"], utc_now_iso()),
+        )
+        if prior and c.execute("DELETE FROM download_matches WHERE user_id=? AND task_id=? "
+                               "AND source_id IS NULL AND confirmed_at IS NULL", (uid, tid)).rowcount != 1:
+            raise Ineligible(_CHANGED)
+    fresh = q.update(c, task, "recover" if recover else "retarget",
+                     **({"request_id": "", "remote_id": "", "progress": None} if recover else {}),
+                     provider=goal["provider"], provider_plugin=goal["plugin_id"],
                      account_ref=goal["account"], folder_id=goal["id"], issue="", state=goal["status"],
                      checked_at=0, not_before=max(int(time.time()) + 60,
                          task["not_before"] if task["state"] == "queued" else 0))
@@ -271,7 +326,7 @@ def _apply(c, task, plan, goal, grant, route):
     )
 
 
-def _one(center, c, uid, session, request, evidence, goal, confirm):
+def _one(center, c, uid, session, request, evidence, goal, confirm, recover):
     tid = request["task_id"]
     out = dict(task_id=tid, revision=request["revision"], title="", canonical_key="", provider="", service="",
                folder="", protocol="", state="", paused=False, eligible=False, proof="", reason="")
@@ -285,7 +340,10 @@ def _one(center, c, uid, session, request, evidence, goal, confirm):
         if task["revision"] != request["revision"]:
             raise Ineligible(_CHANGED)
         why = _blocked(task, evidence)
-        if why:
+        if recover:
+            if not plan or not _can_recover(task, evidence):
+                raise Ineligible("没有可由本人处理的原回执，请刷新任务。")
+        elif why:
             raise Ineligible(why)
         out["protocol"] = protocol(task["uri"])
         old = task["provider"]
@@ -305,14 +363,16 @@ def _one(center, c, uid, session, request, evidence, goal, confirm):
             raise Ineligible("原文件夹绑定已变化，请先核对。")
         if old == goal["provider"] and (task["folder_id"] or plan.get("slot_folder")) == goal["id"]:
             raise Ineligible("已经是这个网盘和文件夹，无需更换。")
-        if _conflict(c, task, plan) or c.execute("SELECT 1 FROM download_matches WHERE user_id=? AND task_id=?",
-                                                (uid, tid)).fetchone():
+        match = c.execute("SELECT * FROM download_matches WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+        if _conflict(c, task, plan) or (match and (not recover or match["source_id"] is not None
+                                                  or match["confirmed_at"] is not None)):
             raise Ineligible("有相同资源或原接收记录，请先核对。")
         grant, route = _approved(center, c, task, goal["provider"], out["protocol"])
         authority = order_routes.order_record(c, task, grant) if grant else None
         if authority and authority["rejected_digest"]:
             raise Ineligible(_SENT)
-        signature = _proof((session, uid, tid, task["revision"], task["resource_id"], task["origin"],
+        signature = _proof((session, uid, tid, recover, task["request_id"], task["remote_id"],
+                            dict(match) if match else None, task["revision"], task["resource_id"], task["origin"],
                             task["source_ref"], task["canonical_key"], task["target_mark"], task["destination_key"],
                             task["uri"], _binding(task), entry.get("revision"), dict(plan), grant, route, goal,
                             dict(authority) if authority else None), request.get("proof", ""))
@@ -328,9 +388,32 @@ def _one(center, c, uid, session, request, evidence, goal, confirm):
     return out
 
 
-def change_targets(center, uid, session, *, provider, folder_id, items, confirm=False):
+@contextmanager
+def _original_guard(center, uid, ids, recover):
+    if not recover:
+        yield
+        return
+    with center.db.user_db() as c:
+        q.check_user(c, uid)
+        task = q.get_task(c, uid, ids[0])
+    # A manual status check may already be obtaining a late receipt.
+    # Never wait on two provider locks in opposite orders.
+    lock = center.access.guard(uid, task["provider"])
+    if not lock.acquire(blocking=False):
+        raise ValueError(_CHANGED)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def change_targets(center, uid, session, *, provider, folder_id, items, confirm=False, recover=False,
+                   failure_confirmed=False):
     _operator()
     ids = [p["task_id"] for p in items]
+    if (type(recover) is not bool or type(failure_confirmed) is not bool or (recover and len(ids) != 1)
+            or failure_confirmed != (recover and confirm)):
+        raise ValueError("请单独核实原任务的结果。")
     if (not session or not 1 <= len(ids) <= 50 or len(set(ids)) != len(ids)
             or type(confirm) is not bool or any(confirm != bool(p.get("proof")) for p in items)):
         raise ValueError("请重新选择任务。")
@@ -342,7 +425,7 @@ def change_targets(center, uid, session, *, provider, folder_id, items, confirm=
         with center.db.user_db() as c:
             _admin(c, uid)
     # List only the selected parent. Keep all receiver I/O outside the SQLite writer.
-    with access.guard(uid, pid):
+    with access.guard(uid, pid), _original_guard(center, uid, ids, recover):
         entry, selected = access.recheck_folder(uid, pid, session, folder_id)
         with center.plugins._installation_lock, center.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE" if confirm else "BEGIN")
@@ -360,12 +443,12 @@ def change_targets(center, uid, session, *, provider, folder_id, items, confirm=
                         plugin_id=entry["plugin_id"], revision=entry.get("revision", ""),
                         status=q.once_state(uid, pid, bound, key, folder_id),
                         quota_left=bound.get("quota_left"), quota_total=bound.get("quota_total"))
-            evidence = _events(c, uid, ids)
+            evidence = _current_attempt(c, uid, ids, _events(c, uid, ids))
             output = []
             for request in items:
                 if confirm:
                     c.execute("SAVEPOINT target_edit")
-                row = _one(center, c, uid, session, request, evidence.get(request["task_id"]), goal, confirm)
+                row = _one(center, c, uid, session, request, evidence.get(request["task_id"]), goal, confirm, recover)
                 if confirm:
                     if not row["eligible"]:
                         c.execute("ROLLBACK TO target_edit")
@@ -375,6 +458,6 @@ def change_targets(center, uid, session, *, provider, folder_id, items, confirm=
                     output.append(row)
             if confirm:
                 return dict(items=output, changed=sum(row["changed"] for row in output))
-            return dict(service=goal["service"], folder=folder, state=bound["state"],
+            return dict(recovery=recover, service=goal["service"], folder=folder, state=bound["state"],
                         quota_left=goal["quota_left"], quota_total=goal["quota_total"],
                         items=output, eligible=sum(row["eligible"] for row in output))

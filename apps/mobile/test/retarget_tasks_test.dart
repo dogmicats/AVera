@@ -17,6 +17,7 @@ void main() {
   for (final scenario in [
     'batch',
     'single',
+    'recover',
     'partial',
     'cancel',
     'offline',
@@ -26,16 +27,18 @@ void main() {
     'readonly',
   ]) {
     testWidgets('change cloud destination · $scenario', (tester) async {
+      final recovery = scenario == 'recover';
       final tasks = List.generate(
         4,
         (i) => <String, dynamic>{
           'task_id': 'task-$i',
           'title': '列车 $i',
-          'state': 'waiting_quota',
+          'state': recovery ? 'needs_review' : 'waiting_quota',
           'provider': 'west',
           'revision': 3,
-          'can_retarget': true,
-          'actions': ['pause', 'cancel'],
+          'can_retarget': !recovery,
+          'can_recover': recovery,
+          'actions': recovery ? ['check'] : ['pause', 'cancel'],
         },
       );
       final commands = <String>[];
@@ -73,8 +76,11 @@ void main() {
         expect(all.every((t) => t['revision'] == 3), isTrue);
         if (req.url.path == '$path/retarget/preview') {
           expect(payload.containsKey('confirm'), isFalse);
-          expect(all, hasLength(scenario == 'single' ? 1 : 4));
+          expect(all, hasLength(recovery || scenario == 'single' ? 1 : 4));
+          expect(payload['recover'] == true, recovery);
+          expect(payload.containsKey('failure_confirmed'), isFalse);
           return ok({
+            'recovery': recovery,
             'service': '东站',
             'folder': '资料室',
             'state': 'ready',
@@ -100,6 +106,8 @@ void main() {
         }
         expect(req.url.path, '$path/retarget/confirm');
         expect(payload['confirm'], isTrue);
+        expect(payload['recover'] == true, recovery);
+        expect(payload['failure_confirmed'] == true, recovery);
         if (scenario == 'offline') throw http.ClientException('network unavailable');
         if (scenario == 'partial') expect(all, hasLength(3));
         final result = <Map>[];
@@ -164,14 +172,14 @@ void main() {
 
       await open();
       final select = find.text('多选更换网盘或目录');
-      final start = find.text('更换网盘或目录');
+      final start = find.text(recovery ? '修改任务' : '更换网盘或目录');
       if (scenario == 'disabled' || scenario == 'readonly') {
         expect(select, findsNothing);
         expect(start, findsNothing);
         expect(commands, isEmpty);
         return;
       }
-      if (scenario != 'single') {
+      if (!recovery && scenario != 'single') {
         await tap(select);
         await tap(find.text('全选本页可改 (4)'));
       }
@@ -182,7 +190,12 @@ void main() {
       await tap(find.text('选定此文件夹'));
       await tap(find.text('预览变更'));
       expect(commands, ['$path/providers/east/folders', '$path/retarget/preview']);
-      if (scenario == 'switch') {
+      if (recovery) {
+        expect(find.text('确认修改并重新排队'), findsOneWidget);
+        expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+        await tap(find.text('我已在原网盘确认任务添加失败或已取消'));
+        await tap(find.text('确认修改并重新排队'));
+      } else if (scenario == 'switch') {
         api.token = 'changed';
         app.username = 'other';
         app.notifyListeners();
@@ -215,7 +228,7 @@ void main() {
       expect(
         tasks.where((t) => t['provider'] == 'east'),
         hasLength(
-          scenario == 'single'
+          recovery || scenario == 'single'
               ? 1
               : scenario == 'partial'
               ? 2

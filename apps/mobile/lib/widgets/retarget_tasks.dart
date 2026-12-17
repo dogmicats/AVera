@@ -100,6 +100,7 @@ Future<RetargetSheetOutcome?> showRetargetTasksSheet(
   required List<RetargetTaskInput> tasks,
   required List<RetargetProviderOption> providers,
   required String sessionKey,
+  bool recover = false,
 }) async {
   final dedup = <String>{};
   final cleanTasks = <RetargetTaskInput>[];
@@ -110,6 +111,11 @@ Future<RetargetSheetOutcome?> showRetargetTasksSheet(
     if (cleanTasks.length >= 50) break;
   }
   if (cleanTasks.isEmpty) return null;
+  if (recover &&
+      (cleanTasks.length != 1 ||
+          cleanTasks.first.state.trim().toLowerCase() != 'needs_review')) {
+    return null;
+  }
   final app = AveraAppScope.of(context);
   if (!app.isLoggedIn || !app.api.hasAuth || app.role.trim().toLowerCase() == 'demo') {
     return null;
@@ -127,6 +133,7 @@ Future<RetargetSheetOutcome?> showRetargetTasksSheet(
       tasks: List<RetargetTaskInput>.unmodifiable(cleanTasks),
       providers: List<RetargetProviderOption>.unmodifiable(providers),
       expectedSessionKey: sessionKey,
+      recover: recover,
     ),
   );
 }
@@ -136,11 +143,13 @@ class _RetargetTasksSheet extends StatefulWidget {
     required this.tasks,
     required this.providers,
     required this.expectedSessionKey,
+    this.recover = false,
   });
 
   final List<RetargetTaskInput> tasks;
   final List<RetargetProviderOption> providers;
   final String expectedSessionKey;
+  final bool recover;
 
   @override
   State<_RetargetTasksSheet> createState() => _RetargetTasksSheetState();
@@ -156,6 +165,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
   RetargetConfirmResponse? _confirmResult;
   bool _busy = false;
   bool _confirmUncertain = false;
+  bool _failureConfirmed = false;
   String? _inlineErr;
   int _sentCount = 0;
   final Map<String, String> _titlesByTaskId = <String, String>{};
@@ -204,6 +214,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
     _pickedFolder = null;
     _preview = null;
     _confirmResult = null;
+    _failureConfirmed = false;
     _inlineErr = null;
     _removeRouteSafe();
   }
@@ -232,6 +243,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
   @override
   void dispose() {
     _seq++;
+    _failureConfirmed = false;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -273,6 +285,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
       _preview = null;
       _confirmResult = null;
       _confirmUncertain = false;
+      _failureConfirmed = false;
       _inlineErr = null;
     });
   }
@@ -294,6 +307,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
       _busy = true;
       _inlineErr = null;
       _confirmUncertain = false;
+      _failureConfirmed = false;
     });
     try {
       final app = AveraAppScope.of(context);
@@ -303,8 +317,18 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
         items: [
           for (final t in widget.tasks) (taskId: t.taskId, revision: t.revision),
         ],
+        recover: widget.recover,
       );
       if (!mounted || seq != _seq || !_sameSession()) return;
+      if (widget.recover && !res.recovery) {
+        setState(() {
+          _preview = null;
+          _failureConfirmed = false;
+          _busy = false;
+          _inlineErr = '当前服务端暂不支持修改待核实任务，请先刷新并核对原单状态。';
+        });
+        return;
+      }
       for (final item in res.items) {
         final clean = safeDownloadText(
           item.title,
@@ -315,6 +339,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
       setState(() {
         _preview = res;
         _step = _RetargetStep.preview;
+        _failureConfirmed = false;
         _busy = false;
         _inlineErr = null;
       });
@@ -323,12 +348,17 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
       final code = e is ApiException ? e.statusCode : 0;
       setState(() {
         _busy = false;
+        _failureConfirmed = false;
         _inlineErr = switch (code) {
           401 => '登录状态已失效，请重新登录。',
           403 => '当前账号无权更改这些任务的目标网盘或目录。',
-          404 || 405 || 501 => '当前服务端暂不支持更改网盘或目录。',
+          404 || 405 || 501 => widget.recover
+              ? '当前服务端暂不支持修改待核实任务。'
+              : '当前服务端暂不支持更改网盘或目录。',
           409 => '任务或服务状态已变化，请返回刷新原单后再试。',
-          _ => '暂时无法获取变更预览，请确认网络和服务状态后重试。',
+          _ => widget.recover
+              ? '预览超时或暂时无法获取结果，请先刷新核对原单状态后再试。'
+              : '暂时无法获取变更预览，请确认网络和服务状态后重试。',
         };
       });
     }
@@ -348,6 +378,10 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
     }
     final submittable = preview.submittableItems;
     if (submittable.isEmpty) return;
+    if (widget.recover &&
+        (!preview.recovery || !_failureConfirmed || submittable.length != 1)) {
+      return;
+    }
     final seq = ++_seq;
     setState(() {
       _busy = true;
@@ -363,16 +397,21 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
           for (final item in submittable)
             (taskId: item.taskId, revision: item.revision, proof: item.proof),
         ],
+        recover: widget.recover,
+        failureConfirmed: widget.recover && _failureConfirmed,
       );
       if (!mounted || seq != _seq || !_sameSession()) return;
       final allOk = res.changed == preview.items.length && res.changed > 0;
       if (allOk) {
+        _failureConfirmed = false;
         Navigator.of(context).pop(
           RetargetSheetOutcome(
             refreshNeeded: true,
             changedCount: res.changed,
             failedTaskIds: const [],
-            message: '已更改 ${res.changed} 笔任务的接收网盘或文件夹',
+            message: widget.recover
+                ? '已保留原回执并重新排队。目录和额度就绪后按原授权继续。'
+                : '已更改 ${res.changed} 笔任务的接收网盘或文件夹',
           ),
         );
         return;
@@ -388,6 +427,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
           ],
         );
         _step = _RetargetStep.result;
+        _failureConfirmed = false;
         _busy = false;
         _inlineErr = null;
       });
@@ -397,11 +437,16 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
       setState(() {
         _busy = false;
         _confirmUncertain = true;
+        _failureConfirmed = false;
         _inlineErr = switch (code) {
           401 => '登录状态已失效，请重新登录后核对原单状态。',
           403 => '当前账号无权执行此项更改，请刷新核对原单。',
-          409 => '部分任务状态已变化，请先刷新核对原单再重新预览。',
-          _ => '未确认更改结果（可能网络超时或中断），请先刷新核对原单再重新预览，切勿重复提交。',
+          409 => widget.recover
+              ? '任务状态已变化，请先刷新核对原单状态再重新预览。'
+              : '部分任务状态已变化，请先刷新核对原单再重新预览。',
+          _ => widget.recover
+              ? '请求超时或未确认结果，请先刷新队列并核对原单状态，切勿重复提交。'
+              : '未确认更改结果（可能网络超时或中断），请先刷新核对原单再重新预览，切勿重复提交。',
         };
       });
     }
@@ -425,9 +470,9 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
     );
 
     final titleText = switch (_step) {
-      _RetargetStep.pick => '更换网盘或目录',
-      _RetargetStep.preview => '核对目标并确认更改',
-      _RetargetStep.result => '更改结果核对',
+      _RetargetStep.pick => widget.recover ? '修改任务去向' : '更换网盘或目录',
+      _RetargetStep.preview => widget.recover ? '核对并确认修改任务' : '核对目标并确认更改',
+      _RetargetStep.result => widget.recover ? '修改结果核对' : '更改结果核对',
     };
 
     return ConstrainedBox(
@@ -468,7 +513,9 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '已选 ${widget.tasks.length} 笔云端任务 · 更改接收链接的网盘文件夹（非取回本地）',
+                          widget.recover
+                              ? '保留原回执，为这条待核实任务更换网盘或目录（非取回本地）'
+                              : '已选 ${widget.tasks.length} 笔云端任务 · 更改接收链接的网盘文件夹（非取回本地）',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
@@ -511,6 +558,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
   }
 
   void _handleClose() {
+    _failureConfirmed = false;
     if (_step == _RetargetStep.result || _confirmUncertain) {
       final res = _confirmResult;
       final failedIds = res == null
@@ -532,6 +580,16 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
   Widget _buildPickStep(AveraPalette pal, ButtonStyle secBtn) {
     final prov = _selectedProvider;
     final browseableCount = widget.providers.where((p) => p.canBrowseFolders).length;
+    final recoverTask = widget.recover && widget.tasks.isNotEmpty ? widget.tasks.first : null;
+    final origLine = recoverTask == null
+        ? ''
+        : formatServiceFolderLine(
+            service: recoverTask.service.isNotEmpty ? recoverTask.service : recoverTask.provider,
+            folder: recoverTask.folder,
+          );
+    final pickedNewLine = prov != null && _pickedFolder != null
+        ? formatServiceFolderLine(service: prov.name, folder: _pickedFolder!.path)
+        : '';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -543,11 +601,53 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
             borderRadius: BorderRadius.circular(10),
             border: Border.all(color: AveraTokens.stroke, width: 0.75),
           ),
-          child: const Text(
-            '只更换所选任务在云端的接收位置。默认目录、下一批和本地保存不变。',
-            style: TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
+          child: Text(
+            widget.recover
+                ? '可更换为其他有权限网盘，或仅更换当前网盘的接收文件夹。不改动默认目录与下一批，也不会自动提交。'
+                : '只更换所选任务在云端的接收位置。默认目录、下一批和本地保存不变。',
+            style: const TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
           ),
         ),
+        if (recoverTask != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: pal.card,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AveraTokens.stroke, width: 0.75),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _titlesByTaskId[recoverTask.taskId] ?? safeDownloadText(recoverTask.title, fallback: '未命名任务'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  pickedNewLine.isNotEmpty
+                      ? '原 → 新：$origLine → $pickedNewLine'
+                      : '原去向：$origLine',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: pickedNewLine.isNotEmpty ? pal.ink : AveraTokens.textDim,
+                    fontWeight: pickedNewLine.isNotEmpty ? FontWeight.w500 : FontWeight.w400,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         const Text(
           '1. 选择接收网盘',
@@ -660,6 +760,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
                   _preview = null;
                   _confirmResult = null;
                   _confirmUncertain = false;
+                  _failureConfirmed = false;
                   _inlineErr = null;
                 });
               }
@@ -783,23 +884,107 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
           ),
         ),
         const SizedBox(height: 8),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: pal.cardHi,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: AveraTokens.stroke, width: 0.75),
+        if (widget.recover)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: AveraTokens.gold.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AveraTokens.gold.withValues(alpha: 0.45), width: 0.75),
+            ),
+            child: const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: EdgeInsets.only(top: 1),
+                  child: Icon(Icons.warning_amber_rounded, size: 17, color: AveraTokens.gold),
+                ),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '原网盘可能仍在处理，重复提交会占用额度。若不确定，请先核对状态。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.gold,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: pal.cardHi,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AveraTokens.stroke, width: 0.75),
+            ),
+            child: const Text(
+              '未暂停且条件已满足的任务可能按原授权继续，额度不足会在所选网盘等待。本次只改这些任务，不改变默认或下一批，任务不会自动换网盘。已暂停任务将保持暂停。',
+              style: TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
+            ),
           ),
-          child: const Text(
-            '未暂停且条件已满足的任务可能按原授权继续，额度不足会在所选网盘等待。本次只改这些任务，不改变默认或下一批，任务不会自动换网盘。已暂停任务将保持暂停。',
-            style: TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
-          ),
-        ),
         const SizedBox(height: 10),
         for (final item in preview.items) ...[
           _buildPreviewItemCard(pal, item, targetLine),
           const SizedBox(height: 6),
+        ],
+        if (widget.recover) ...[
+          const SizedBox(height: 4),
+          Container(
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: pal.card,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _failureConfirmed ? pal.ink.withValues(alpha: 0.45) : AveraTokens.strokeHi,
+                width: 0.75,
+              ),
+            ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: (!_busy && !_confirmUncertain && submittable.isNotEmpty)
+                  ? () => setState(() => _failureConfirmed = !_failureConfirmed)
+                  : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Checkbox(
+                      value: _failureConfirmed,
+                      activeColor: pal.accent,
+                      checkColor: pal.onAccent,
+                      side: const BorderSide(color: AveraTokens.strokeHi, width: 1.2),
+                      visualDensity: VisualDensity.compact,
+                      onChanged: (!_busy && !_confirmUncertain && submittable.isNotEmpty)
+                          ? (v) => setState(() => _failureConfirmed = v == true)
+                          : null,
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        '我已在原网盘确认任务添加失败或已取消',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: (!_busy && !_confirmUncertain && submittable.isNotEmpty)
+                              ? AveraTokens.textPrimary
+                              : AveraTokens.textFaint,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ],
       ],
     );
@@ -813,7 +998,14 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
         fallback: _titlesByTaskId[item.taskId] ?? '未命名任务',
       ),
     );
-    final oldLine = formatServiceFolderLine(service: item.service, folder: item.folder);
+    final fallbackTask = widget.recover && widget.tasks.isNotEmpty ? widget.tasks.first : null;
+    final oldService = item.service.isNotEmpty
+        ? item.service
+        : (fallbackTask != null
+            ? (fallbackTask.service.isNotEmpty ? fallbackTask.service : fallbackTask.provider)
+            : '');
+    final oldFolder = item.folder.isNotEmpty ? item.folder : (fallbackTask?.folder ?? '');
+    final oldLine = formatServiceFolderLine(service: oldService, folder: oldFolder);
     final proto = item.protocol.isNotEmpty ? item.protocol.toUpperCase() : '';
     final reason = safeDownloadText(item.reason);
     final ok = item.canSubmit;
@@ -848,7 +1040,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
             runSpacing: 4,
             children: [
               _badge(
-                ok ? '可更改' : '本次跳过',
+                ok ? (widget.recover ? '可修改' : '可更改') : '本次跳过',
                 ok ? pal.soft : AveraTokens.gold.withValues(alpha: 0.14),
                 ok ? pal.ink : AveraTokens.gold,
               ),
@@ -858,20 +1050,33 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
             ],
           ),
           const SizedBox(height: 6),
-          Text(
-            '原去向：$oldLine',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
-          ),
-          if (ok) ...[
-            const SizedBox(height: 2),
+          if (widget.recover)
             Text(
-              '改到：$targetLine',
+              ok ? '原 → 新：$oldLine → $targetLine' : '原去向：$oldLine',
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: ok ? pal.ink : AveraTokens.textDim,
+                fontWeight: ok ? FontWeight.w500 : FontWeight.w400,
+              ),
+            )
+          else ...[
+            Text(
+              '原去向：$oldLine',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11.5, color: pal.ink, fontWeight: FontWeight.w500),
+              style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
             ),
+            if (ok) ...[
+              const SizedBox(height: 2),
+              Text(
+                '改到：$targetLine',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11.5, color: pal.ink, fontWeight: FontWeight.w500),
+              ),
+            ],
           ],
           if (!ok || reason.isNotEmpty) ...[
             const SizedBox(height: 4),
@@ -911,9 +1116,11 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                res.changed > 0
-                    ? '已更改 ${res.changed} 笔，另有 $unchangedCount 笔未更改'
-                    : '未更改任何任务（$unchangedCount 笔未通过核验）',
+                widget.recover
+                    ? (res.changed > 0 ? '已修改并重新排队' : '未修改任务（未通过核验）')
+                    : (res.changed > 0
+                        ? '已更改 ${res.changed} 笔，另有 $unchangedCount 笔未更改'
+                        : '未更改任何任务（$unchangedCount 笔未通过核验）'),
                 style: const TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w600,
@@ -921,9 +1128,11 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
                 ),
               ),
               const SizedBox(height: 4),
-              const Text(
-                '未修改与失败的任务仍保留在原队列中，不会消失。请刷新核对最新状态，如需调整请重新预览。',
-                style: TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
+              Text(
+                widget.recover
+                    ? '原任务与原回执仍保留在原队列中，未重新发送。请先刷新核对最新状态，确认后再决定是否重新修改。'
+                    : '未修改与失败的任务仍保留在原队列中，不会消失。请刷新核对最新状态，如需调整请重新预览。',
+                style: const TextStyle(fontSize: 12, color: AveraTokens.textDim, height: 1.4),
               ),
             ],
           ),
@@ -997,6 +1206,11 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
     }
     if (_step == _RetargetStep.preview) {
       final submittableCount = _preview?.submittableItems.length ?? 0;
+      final recoveryReady = !widget.recover ||
+          (_preview != null &&
+              _preview!.recovery &&
+              _failureConfirmed &&
+              submittableCount == 1);
       if (_confirmUncertain) {
         return Wrap(
           alignment: WrapAlignment.end,
@@ -1023,6 +1237,7 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
                 : () => setState(() {
                       _step = _RetargetStep.pick;
                       _preview = null;
+                      _failureConfirmed = false;
                       _inlineErr = null;
                     }),
             child: const Text('返回重选'),
@@ -1034,8 +1249,12 @@ class _RetargetTasksSheetState extends State<_RetargetTasksSheet>
           ),
           FilledButton(
             style: primaryBtn,
-            onPressed: (!_busy && submittableCount > 0) ? _confirmChange : null,
-            child: Text(_busy ? '提交中…' : '确认更改 ($submittableCount)'),
+            onPressed: (!_busy && submittableCount > 0 && recoveryReady) ? _confirmChange : null,
+            child: Text(
+              widget.recover
+                  ? (_busy ? '提交中…' : '确认修改并重新排队')
+                  : (_busy ? '提交中…' : '确认更改 ($submittableCount)'),
+            ),
           ),
         ],
       );

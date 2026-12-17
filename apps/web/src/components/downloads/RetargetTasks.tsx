@@ -30,6 +30,7 @@ import { TaskFolderPicker } from './TaskFolderPicker';
 
 export interface RetargetTasksProps {
   open: boolean;
+  mode?: 'retarget' | 'recover';
   tasks: DownloadTask[];
   providers: DownloadProvider[];
   onClose: () => void;
@@ -222,12 +223,14 @@ function validateConfirmResponse(
 
 export function RetargetTasks({
   open,
+  mode = 'retarget',
   tasks,
   providers,
   onClose,
   onRefresh,
   onOpenSettings,
 }: RetargetTasksProps) {
+  const isRecover = mode === 'recover';
   const { authUser, transportCfg, captureSession, bossMode, pushToast } = useApp();
   const isBossMode = Boolean(bossMode);
 
@@ -237,6 +240,7 @@ export function RetargetTasks({
   }, [authUser, transportCfg]);
 
   const uniqueTasks = useMemo(() => {
+    const limit = isRecover ? 1 : MAX_RETARGET_TASKS;
     const seen = new Set<string>();
     const list: DownloadTask[] = [];
     for (const t of tasks) {
@@ -244,10 +248,10 @@ export function RetargetTasks({
       if (!id || seen.has(id)) continue;
       seen.add(id);
       list.push(t);
-      if (list.length >= MAX_RETARGET_TASKS) break;
+      if (list.length >= limit) break;
     }
     return list;
-  }, [tasks]);
+  }, [tasks, isRecover]);
 
   const connectableProviders = useMemo(
     () => providers.filter(isConnectableProvider),
@@ -263,6 +267,7 @@ export function RetargetTasks({
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const [confirmStep, setConfirmStep] = useState(false);
+  const [failureConfirmed, setFailureConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmUncertain, setConfirmUncertain] = useState<string | null>(null);
   const [result, setResult] = useState<VerifiedResult | null>(null);
@@ -290,6 +295,7 @@ export function RetargetTasks({
     setPreviewLoading(false);
     setPreviewError(null);
     setConfirmStep(false);
+    setFailureConfirmed(false);
     setSubmitting(false);
     setConfirmUncertain(null);
     setResult(null);
@@ -328,7 +334,7 @@ export function RetargetTasks({
       resetAll();
       return;
     }
-    const nextInitKey = `${sessionKey}|${taskSignature}`;
+    const nextInitKey = `${sessionKey}|${mode}|${taskSignature}`;
     if (initKeyRef.current === nextInitKey) return;
     resetAll();
     initKeyRef.current = nextInitKey;
@@ -345,7 +351,7 @@ export function RetargetTasks({
     if (connectableProviders.length === 1) {
       setSelectedProviderId(connectableProviders[0].id);
     }
-  }, [open, authUser, isBossMode, sessionKey, taskSignature, connectableProviders, uniqueTasks, resetAll]);
+  }, [open, authUser, isBossMode, sessionKey, mode, taskSignature, connectableProviders, uniqueTasks, resetAll]);
 
   useEffect(() => {
     if (!open) return;
@@ -410,6 +416,7 @@ export function RetargetTasks({
       setPreviewError(null);
       setPreview(null);
       setConfirmStep(false);
+      setFailureConfirmed(false);
       setConfirmUncertain(null);
       setResult(null);
 
@@ -418,11 +425,17 @@ export function RetargetTasks({
           providerId,
           folder.id,
           uniqueTasks.map((t) => ({ task_id: t.task_id, revision: t.revision })),
+          isRecover ? { recover: true } : undefined,
         );
         if (!mountedRef.current || seq !== seqRef.current) return;
         if (!isSameSession() || bossRef.current || document.hidden) {
           resetAll();
           onCloseRef.current();
+          return;
+        }
+        if (isRecover && res.recovery !== true) {
+          setPreviewLoading(false);
+          setPreviewError('服务端未确认允许修改此待核实任务，请先刷新列表核对状态。');
           return;
         }
         if (!validatePreviewResponse(res, uniqueTasks)) {
@@ -438,7 +451,7 @@ export function RetargetTasks({
         setPreviewError('生成更换预览失败，请检查连接或先刷新任务列表后再试。');
       }
     },
-    [authUser, captureSession, uniqueTasks, resetAll],
+    [authUser, captureSession, uniqueTasks, isRecover, resetAll],
   );
 
   const handleSelectProvider = (providerId: string) => {
@@ -450,6 +463,7 @@ export function RetargetTasks({
     setPreview(null);
     setPreviewError(null);
     setConfirmStep(false);
+    setFailureConfirmed(false);
     setConfirmUncertain(null);
     setResult(null);
   };
@@ -458,6 +472,7 @@ export function RetargetTasks({
     if (!isConcreteFolder(folder) || !selectedProviderId) return;
     setFolderPickerOpen(false);
     setSelectedFolder(folder);
+    setFailureConfirmed(false);
     void runPreview(selectedProviderId, folder);
   };
 
@@ -474,8 +489,12 @@ export function RetargetTasks({
     ) {
       return;
     }
+    if (isRecover && (!failureConfirmed || preview.recovery !== true)) {
+      return;
+    }
     if (!validatePreviewResponse(preview, uniqueTasks)) {
       setConfirmStep(false);
+      setFailureConfirmed(false);
       setPreview(null);
       setPreviewError('当前预览与所选任务不一致，请刷新列表后重新预览。');
       return;
@@ -498,6 +517,7 @@ export function RetargetTasks({
           revision: it.revision,
           proof: it.proof,
         })),
+        isRecover ? { recover: true, failureConfirmed: true } : undefined,
       );
       if (!mountedRef.current || seq !== seqRef.current) return;
       if (!isSameSession() || bossRef.current || document.hidden) {
@@ -548,7 +568,12 @@ export function RetargetTasks({
       onRefresh();
 
       if (res.changed > 0 && unchangedCount === 0) {
-        pushToast(`已更换 ${res.changed} 笔`, 'accent');
+        pushToast(
+          isRecover
+            ? '已保留原回执并重新排队。目录和额度就绪后按原授权继续。'
+            : `已更换 ${res.changed} 笔`,
+          'accent',
+        );
       } else if (res.changed > 0) {
         pushToast(`已更换 ${res.changed} 笔，未修改 ${unchangedCount} 笔`, 'info');
       } else {
@@ -674,18 +699,28 @@ export function RetargetTasks({
                 id="retarget-tasks-dialog-title"
                 className="text-sm font-semibold text-[var(--ink)] sm:text-base"
               >
-                {result
-                  ? '更换结果'
-                  : confirmStep
-                    ? '确认更换网盘或目录'
-                    : '更换接收网盘或目录'}
+                {isRecover
+                  ? result
+                    ? '修改结果'
+                    : confirmStep
+                      ? '确认修改任务'
+                      : '修改任务'
+                  : result
+                    ? '更换结果'
+                    : confirmStep
+                      ? '确认更换网盘或目录'
+                      : '更换接收网盘或目录'}
               </h3>
-              <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-dim)] tabular-nums">
-                {uniqueTasks.length} 笔
-              </span>
+              {!isRecover && (
+                <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--text-dim)] tabular-nums">
+                  {uniqueTasks.length} 笔
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-[var(--text-dim)] break-words">
-              仅调整接收链接的云端网盘文件夹，并非取回本地。
+              {isRecover
+                ? '只修改这笔云端任务，原回执会保留。不会更改默认去向。'
+                : '仅调整接收链接的云端网盘文件夹，并非取回本地。'}
             </p>
           </div>
           <button
@@ -720,8 +755,9 @@ export function RetargetTasks({
                     <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
                     <div className="min-w-0 space-y-0.5">
                       <p className="font-semibold text-[var(--ink)]">
-                        已更换 {result.changed} 笔
-                        {unchangedRows.length > 0 ? ` · 未修改 ${unchangedRows.length} 笔` : ''}
+                        {isRecover && result.changed > 0 && unchangedRows.length === 0
+                          ? '已保留原回执并重新排队。目录和额度就绪后按原授权继续。'
+                          : `已更换 ${result.changed} 笔${unchangedRows.length > 0 ? ` · 未修改 ${unchangedRows.length} 笔` : ''}`}
                       </p>
                       {unchangedRows.length > 0 && (
                         <p className="text-[11px] text-[var(--text-dim)]">
@@ -825,9 +861,7 @@ export function RetargetTasks({
                   </div>
                 </div>
                 <p className="text-[11px] leading-snug text-[var(--text-primary)]">
-                  将更换 {eligiblePreviewItems.length} 笔
-                  {ineligibleCount > 0 ? `（跳过 ${ineligibleCount} 笔不可改）` : ''}。
-                  暂停任务保持暂停，未暂停按原授权继续（无额度则等待）；不改默认、下一批及其他规则，不会自动换盘。
+                  {`将更换 ${eligiblePreviewItems.length} 笔${ineligibleCount > 0 ? `（跳过 ${ineligibleCount} 笔不可改）` : ''}。暂停任务保持暂停，未暂停按原授权继续（无额度则等待）；不改默认、下一批及其他规则，不会自动换盘。`}
                 </p>
               </div>
 
@@ -1035,14 +1069,42 @@ export function RetargetTasks({
                       </div>
                     </div>
 
-                    <div className="flex items-start gap-1.5 text-[11px] text-[var(--text-dim)] leading-snug">
-                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
-                      <span>
-                        可改 <strong className="text-[var(--ink)]">{eligiblePreviewItems.length}</strong> 笔
-                        {ineligibleCount > 0 ? `，不可改 ${ineligibleCount} 笔（保留原状）` : ''}。
-                        暂停保持暂停，未暂停按原授权继续（无额度则等待）；不改默认或下一批，不会自动换盘。
-                      </span>
-                    </div>
+                    {isRecover ? (
+                      <div className="space-y-2">
+                        <div
+                          className="flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] leading-snug"
+                          style={badgeStyle('danger')}
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            原网盘可能仍在处理，重复提交会占用额度。若不确定，请先核对状态。
+                          </span>
+                        </div>
+                        {eligiblePreviewItems.length > 0 && (
+                          <label className="flex items-start gap-2 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-2 text-xs text-[var(--ink)] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={failureConfirmed}
+                              disabled={submitting || previewLoading}
+                              onChange={(e) => setFailureConfirmed(e.target.checked)}
+                              className="mt-0.5 h-4 w-4 shrink-0"
+                            />
+                            <span className="leading-snug">
+                              我已在原网盘确认任务添加失败或已取消
+                            </span>
+                          </label>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex items-start gap-1.5 text-[11px] text-[var(--text-dim)] leading-snug">
+                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
+                        <span>
+                          可改 <strong className="text-[var(--ink)]">{eligiblePreviewItems.length}</strong> 笔
+                          {ineligibleCount > 0 ? `，不可改 ${ineligibleCount} 笔（保留原状）` : ''}。
+                          暂停保持暂停，未暂停按原授权继续（无额度则等待）；不改默认或下一批，不会自动换盘。
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {renderPreviewRows(preview.items, preview.service, preview.folder)}
@@ -1104,9 +1166,13 @@ export function RetargetTasks({
               {preview && eligiblePreviewItems.length > 0 && (
                 <button
                   type="button"
-                  disabled={submitting || previewLoading}
+                  disabled={
+                    submitting ||
+                    previewLoading ||
+                    (isRecover && !failureConfirmed)
+                  }
                   onClick={() => {
-                    if (!confirmStep) {
+                    if (!confirmStep && !isRecover) {
                       setConfirmStep(true);
                     } else {
                       void handleConfirm();
@@ -1121,10 +1187,14 @@ export function RetargetTasks({
                   )}
                   <span>
                     {submitting
-                      ? '更换中…'
-                      : confirmStep
-                        ? `确认更换（${eligiblePreviewItems.length} 笔）`
-                        : `下一步：更换 ${eligiblePreviewItems.length} 笔`}
+                      ? isRecover
+                        ? '修改中…'
+                        : '更换中…'
+                      : isRecover
+                        ? '确认修改并重新排队'
+                        : confirmStep
+                          ? `确认更换（${eligiblePreviewItems.length} 笔）`
+                          : `下一步：更换 ${eligiblePreviewItems.length} 笔`}
                   </span>
                 </button>
               )}

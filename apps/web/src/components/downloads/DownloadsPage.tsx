@@ -467,6 +467,7 @@ function CloudDownloads({
   const [cancelTarget, setCancelTarget] = useState<DownloadTask | null>(null);
   const [folderTask, setFolderTask] = useState<DownloadTask | null>(null);
   const [retargetTasks, setRetargetTasks] = useState<DownloadTask[] | null>(null);
+  const [recoverTask, setRecoverTask] = useState<DownloadTask | null>(null);
   const [selectedRetargetIds, setSelectedRetargetIds] = useState<string[]>([]);
   const [batchEditing, setBatchEditing] = useState<boolean>(false);
   const [arrivalOpenId, setArrivalOpenId] = useState<string | null>(null);
@@ -499,6 +500,7 @@ function CloudDownloads({
       setCancelTarget(null);
       setFolderTask(null);
       setRetargetTasks(null);
+      setRecoverTask(null);
       setSelectedRetargetIds([]);
       setArrivalOpenId(null);
       setSettingsOpen(false);
@@ -508,6 +510,7 @@ function CloudDownloads({
       setCancelTarget(null);
       setFolderTask(null);
       setRetargetTasks(null);
+      setRecoverTask(null);
       setSelectedRetargetIds([]);
       setArrivalOpenId(null);
       setSettingsOpen(false);
@@ -525,6 +528,7 @@ function CloudDownloads({
         setCancelTarget(null);
         setFolderTask(null);
         setRetargetTasks(null);
+        setRecoverTask(null);
         setSelectedRetargetIds([]);
         setArrivalOpenId(null);
       }
@@ -533,6 +537,7 @@ function CloudDownloads({
       setCancelTarget(null);
       setFolderTask(null);
       setRetargetTasks(null);
+      setRecoverTask(null);
       setSelectedRetargetIds([]);
       setArrivalOpenId(null);
     };
@@ -620,7 +625,7 @@ function CloudDownloads({
   // Refresh the host's queue, never a provider or a login ticket. Leave
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
-    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || batchEditing || arrivalOpenId || busyAction ||
+    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || recoverTask || batchEditing || arrivalOpenId || busyAction ||
         settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
@@ -646,7 +651,7 @@ function CloudDownloads({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
-      folderTask, retargetTasks, batchEditing, arrivalOpenId, settingsOpen, fetchList]);
+      folderTask, retargetTasks, recoverTask, batchEditing, arrivalOpenId, settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -911,7 +916,7 @@ function CloudDownloads({
     const list: DownloadTask[] = [];
     for (const t of data.items) {
       const id = t.task_id.trim();
-      if (!t.can_retarget || !id || seen.has(id)) continue;
+      if ((t.state === 'needs_review' && t.can_recover === true) || !t.can_retarget || !id || seen.has(id)) continue;
       seen.add(id);
       list.push(t);
       if (list.length >= MAX_RETARGET_SELECT) break;
@@ -1639,7 +1644,13 @@ function CloudDownloads({
 
                     const showRetargetCheckbox = retargetEnabled && pageRetargetableTasks.length > 0;
                     const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
-                    const canRetargetTask = retargetEnabled && Boolean(task.can_retarget);
+                    const canRecoverTask =
+                      !isBossMode &&
+                      canDownload &&
+                      task.state === 'needs_review' &&
+                      task.can_recover === true;
+                    const canRetargetTask =
+                      !canRecoverTask && retargetEnabled && Boolean(task.can_retarget);
 
                     return (
                       <article
@@ -1950,9 +1961,26 @@ function CloudDownloads({
                         {/* Backend-allowed actions only */}
                         {(allowedActions.length > 0 ||
                           canOpenMatchedFile ||
+                          canRecoverTask ||
                           canRetargetTask ||
                           (Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()))) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
+                            {canRecoverTask && (
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                onClick={() => setRecoverTask(task)}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                style={{
+                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
+                                }}
+                              >
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
+                                <span>修改任务</span>
+                              </button>
+                            )}
                             {canRetargetTask && (
                               <button
                                 type="button"
@@ -2094,6 +2122,19 @@ function CloudDownloads({
           </>
         )}
       </div>
+
+      {/* Single-task recovery for needs_review tasks confirmed failed */}
+      {recoverTask && !isBossMode && data && (
+        <RetargetTasks
+          open
+          mode="recover"
+          tasks={[recoverTask]}
+          providers={data.providers}
+          onClose={() => setRecoverTask(null)}
+          onRefresh={handleSilentRefresh}
+          onOpenSettings={handleOpenSettingsPanel}
+        />
+      )}
 
       {/* Retarget existing unsent tasks (single or batch) */}
       {retargetTasks && retargetTasks.length > 0 && !isBossMode && data && (

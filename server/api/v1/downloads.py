@@ -78,12 +78,14 @@ class ConfirmTargetItem(ChangeTargetItem):
 
 
 class PreviewTarget(_Payload):
+    recover: bool = False
     provider: str = Field(min_length=1, max_length=120)
     folder_id: str = Field(min_length=1, max_length=120)
     items: list[ChangeTargetItem] = Field(min_length=1, max_length=50)
 
 
 class ConfirmTarget(PreviewTarget):
+    failure_confirmed: bool = False
     items: list[ConfirmTargetItem] = Field(min_length=1, max_length=50)
     confirm: Literal[True]
 
