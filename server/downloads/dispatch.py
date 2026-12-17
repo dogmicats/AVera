@@ -63,7 +63,8 @@ def _receipt(task, answer, *, query):
 
 
 class Dispatch:
-    def __init__(self, center, *, enabled):
+    def __init__(self, center, *, enabled, upgrades_only=False):
+        self.upgrades_only = upgrades_only
         self.center = center
         self.db = center.db
         self.enabled = enabled
@@ -71,7 +72,7 @@ class Dispatch:
         self._worker = None
 
     def start(self):
-        if self.enabled and not self._worker:
+        if (self.enabled or self.upgrades_only) and not self._worker:
             self._stop.clear()
             self._worker = threading.Thread(target=self._run, name="avera-download-center", daemon=True)
             self._worker.start()
@@ -91,8 +92,9 @@ class Dispatch:
                 log.warning("Download check deferred (%s)", type(exc).__name__)
 
     def tick(self, limit=8):
-        if not self.enabled or self._stop.is_set():
+        if not (self.enabled or self.upgrades_only) or self._stop.is_set():
             return 0
+        self.center.upgrades.poll()
         # Fair across accounts, one send per service per cycle. Never let slow
         # confirmations block a different account behind all historical tasks.
         with self.db.user_db() as c:
@@ -102,9 +104,10 @@ class Dispatch:
                 "ORDER BY t.priority DESC,t.legacy_order IS NULL,t.legacy_order,t.id) AS seq "
                 "FROM download_tasks t JOIN users u ON u.id=t.user_id WHERE u.is_disabled=0 "
                 "AND (u.role='admin' OR u.can_download=1) AND t.migration_hold=0 AND t.paused=0 AND t.not_before<=? "
+                "AND (?=0 OR (t.target_mark<>'' AND t.upgrade_grant<>'' AND u.role='admin')) "
                 "AND t.state IN (" + ",".join("?" for _ in STATUSES) + ")) "
                 "SELECT user_id,task_id FROM due WHERE seq=1 ORDER BY not_before,id LIMIT ?",
-                (int(time.time()), *STATUSES, min(25, max(1, limit))),
+                (int(time.time()), int(self.upgrades_only), *STATUSES, min(25, max(1, limit))),
             ).fetchall()
         attempts = 0
         for uid, task_id in due:
@@ -116,6 +119,13 @@ class Dispatch:
             except (ValueError, PermissionError, sqlite3.Error):
                 continue
         return attempts
+
+    def _can_send(self, task):
+        if self._stop.is_set():
+            return False
+        if self.upgrades_only:
+            return bool(task["target_mark"] and task["upgrade_grant"] and not task["migration_hold"])
+        return self.enabled
 
     def _in_library(self, task):
         visible, args = source_condition(inventory_scope(self.db, task["user_id"]))
@@ -133,6 +143,39 @@ class Dispatch:
             return rows[0][0]
         return None
 
+    def _validate_reservation(self, task):
+        """Refuse a stale reservation after waiting for a plugin reload.
+
+        The grant, source proof, receiver or library may have changed since
+        the request was reserved. Never hold the database lock during I/O.
+        """
+        uid = task["user_id"]
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = q.get_task(c, uid, task["task_id"])
+            if (current["revision"] != task["revision"] or current["state"] != "sending"
+                    or current["request_id"] != task["request_id"] or current["migration_hold"]):
+                return current
+            if self._can_send(current):
+                issue = self.center.upgrades.check(c, current)
+            else:
+                issue = "upgrade_wait"
+            if not issue:
+                seen = self.center.upgrades.edition(uid, current["canonical_key"], current["target_mark"],
+                                                    current["original_item_id"])
+                if not seen:
+                    issue = "upgrade_changed"
+                elif seen.online:
+                    return _delay(c, current, 0, state="completed", item_id=seen.item_id, progress=100,
+                                  issue="upgrade_owned")
+                elif seen.present:
+                    issue = "upgrade_offline"
+            if issue == "upgrade_wait":
+                return _delay(c, current, 90, state="queued", issue=issue)
+            if issue:
+                return _delay(c, current, 0, state="failed", issue=issue)
+        return None
+
     def step(self, uid, task_id, *, check_revision=None):
         manual = check_revision is not None
         with self.db.user_db() as c:
@@ -144,10 +187,11 @@ class Dispatch:
             if manual:
                 if task["revision"] != check_revision or "check" not in q.actions(task):
                     raise ValueError("请刷新后再核对。")
-            elif (not self.enabled or self._stop.is_set() or task["not_before"] > time.time()
+            elif (not self._can_send(task) or task["not_before"] > time.time()
                   or task["state"] not in STATUSES or task["migration_hold"] or task["paused"]):
                 return task
-            iid = self._in_library(task)
+            upgrade = bool(task["target_mark"])
+            iid = None if upgrade else self._in_library(task)
             query = task["state"] in TRACKED or task["state"] == "needs_review"
             entry = self.center.plugins.download_providers().get(provider)
             if entry and not query and not iid and task["state"] in ("waiting_quota", "waiting_space"):
@@ -167,6 +211,19 @@ class Dispatch:
                     raise ValueError("任务已变化，请刷新后再核对。")
                 if not manual and fresh["not_before"] > time.time():
                     return fresh
+                if upgrade:
+                    seen = self.center.upgrades.edition(uid, task["canonical_key"], task["target_mark"],
+                                                        task["original_item_id"])
+                    if seen and seen.online:
+                        return _delay(c, task, 0, item_id=seen.item_id, state="completed", progress=100,
+                                      issue="" if query else "upgrade_owned")
+                    if not query:
+                        issue = ("upgrade_changed" if not seen else "upgrade_offline" if seen.present
+                                 else self.center.upgrades.check(c, task))
+                        if issue == "upgrade_wait":
+                            return _delay(c, task, 90, issue=issue)
+                        if issue:
+                            return _delay(c, task, 0, state="failed", issue=issue)
                 if iid:
                     if query:
                         return _delay(c, task, 0, item_id=iid, state="completed", progress=100, issue="")
@@ -191,7 +248,7 @@ class Dispatch:
                         return _delay(c, task, 0, state="waiting_resource", issue="")
                     if bound["state"] != "ready":
                         return _delay(c, task, 300, state=bound["state"], issue="")
-                    if self._stop.is_set() or not self.enabled:
+                    if not self._can_send(task):
                         return task
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
                                     request_id=task["request_id"] or secrets.token_hex(16), issue="")
@@ -204,6 +261,10 @@ class Dispatch:
                 payload.update(uri=task["uri"], destination=task["folder_id"], destination_key=task["destination_key"])
             try:
                 access._unchanged(provider, entry)
+                if upgrade and not query:
+                    stopped = self._validate_reservation(task)
+                    if stopped is not None:
+                        return stopped
                 response = call(entry, "query" if query else "submit", uid, **payload)
             except Unavailable:
                 response = dict(state="unavailable")

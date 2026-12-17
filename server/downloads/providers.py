@@ -94,7 +94,8 @@ def _clock():
 class InteractiveServices:
     """Only direct AVera sessions can create a login or pick a returned folder."""
 
-    def __init__(self, db, plugins):
+    def __init__(self, db, plugins, *, upgrades=None):
+        self.upgrades = upgrades
         self.db, self.plugins = db, plugins
         self._guards = tuple(threading.RLock() for _ in range(64))
         self._session_lock = threading.Lock()
@@ -109,6 +110,9 @@ class InteractiveServices:
             q.check_user(c, uid)
             if not q.matches(c, uid, provider, entry):
                 raise Unavailable
+            if self.upgrades and self.upgrades.center.dispatch.upgrades_only:
+                if not self.upgrades.destinations(c, uid, provider):
+                    raise Unavailable
             bound = account(c, uid, provider)
         return entry, bound
 
@@ -117,10 +121,11 @@ class InteractiveServices:
         if not current or entry["handler"] is not current["handler"]:
             raise Unavailable
 
-    @staticmethod
-    def describe(c, uid, provider, entry, *, private=False):
+    def describe(self, c, uid, provider, entry, *, private=False):
         bound = account(c, uid, provider)
-        enabled = q.matches(c, uid, provider, entry)
+        scoped = self.upgrades and self.upgrades.center.dispatch.upgrades_only
+        targets = self.upgrades.destinations(c, uid, provider) if scoped else {}
+        enabled = q.matches(c, uid, provider, entry) and (not scoped or bool(targets))
         label = q.safe_text(entry.get("name"), 48) if enabled else ""
         out = {"id": provider, "name": label or provider, "destinations": [],
                "state": bound.get("state", "waiting_login") if enabled else "unavailable"}
@@ -140,6 +145,9 @@ class InteractiveServices:
         ):
             # The label is optional. It can never select or rename a remote folder.
             labels.setdefault(key, label or key)
+        if scoped:
+            labels = targets
+            names = {k: v for k, v in names.items() if k in targets}
         repeats = Counter(labels.values())
         for key in sorted(labels.keys() | names.keys(), key=lambda k: (k != DEFAULT_DIRECTORY, k)):
             label = labels.get(key, key)

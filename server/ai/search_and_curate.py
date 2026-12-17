@@ -387,7 +387,7 @@ class SearchAndCurateService:
                 if not allowed_item_ids:
                     return []
             home_hidden_ids = (
-                self.smart_groups.get_hidden_item_ids(scope="home")
+                self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id)
                 if getattr(self, "smart_groups", None) is not None
                 else set()
             )
@@ -781,7 +781,7 @@ class SearchAndCurateService:
         if allowed_library_keys is not None and not allowed_library_keys:
             return []
         if private_hidden_ids is None and getattr(self, "smart_groups", None):
-            private_hidden_ids = self.smart_groups.get_hidden_item_ids(scope="catalog")
+            private_hidden_ids = self.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user_id)
         min_rating = float(rules.get("min_rating") or 0)
         types = content_type_filter(str(rules.get("content_type") or ""))
         min_score = float(rules.get("min_score") or 0)

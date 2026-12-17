@@ -1196,3 +1196,28 @@ Neon 独立建议补标签、相似片、组合筛选、改动记录、撤销与
 
 ### 05R9-F · 2026-12-17 01:35:17 · 文件名中的同版附加信息
 初次离线演练发现旧标签规则漏掉片源中的帧率、插帧及带副本编号的字幕后缀。由同一文件的明确命名补充，沿用 server/db/ltx.py、server/db/canonical.py、server/providers/base.py 与 tests/test_ltx_sources.py 的既有范围。候选尚未上线。只重新验证片源标注、过滤显示、登记片源逐条迁移及恢复，不重复无关联的客户端打包。
+
+### 05R10-A · 2026-12-17 01:46:58 · 本人隐藏与补选
+- 已从获授权的协作会话核回新要求。开发主线维护 server/domains/{catalog_visibility,smart_groups,query_builder,search_stats_tier,personal_memory}.py、server/{api/v1,compat,ai,mcp} 相关片库读取、server/db/schema.py 及 tests/test_catalog_visibility.py。仅对本人收起指定的旧忽略且无片源的条目，可恢复，保留原始数据。新增真实片源必须自动重现。
+- 主线维护 apps/web/src/components/{HiddenMetadata,LibraryFilters}.tsx、必要的片库入口与 API、私有组件静态准入及下载设置，Flutter 对应文件另登记。高额度 Neon 先在隔离副本实现 HiddenMetadata.tsx，主线适配和核验。版本接收继续在 codex/download-edition-check 工作区，额外预留 server/{downloads/providers,context,config}.py 和插件契约测试，个人配置仍独立。旧执行方和当前队列不接管。
+
+### 05R10-B · 2026-12-17 01:58:02 · 限定任务与挂载预检
+- 隔离联调追加 server/downloads/{dispatch,service,providers,upgrades,queue}.py、server/plugins/manager.py、server/db/schema.py、server/{context,config}.py、apps/web/src/{api/downloads,api/catalogMetadata,components/downloads/DownloadsPage,pages/LibraryPage,types/amane}、apps/mobile/lib/{widgets/download_center,core/api_client}.dart 与 tests/test_download_upgrade.py。仅批准目标、来源、接收器、协议和位置均匹配的任务可进入独立轮询，普通任务总开关保持原值，未绑定时等待个人选择。合成核验后再做部署。
+- 本地部署工具需要在停止服务前验证每一个真实挂载子目录。旧环境根目录可用仍可发生子路径冻结，不能用空目录取代、回退到只读或因无法读取而删除条目。
+
+### 05R10-C · 2026-12-17 02:10:47 · 多端看见已隐藏资料
+移动端追加 apps/mobile/lib/{pages/library_page,widgets/hidden_metadata}.dart，使用原片库筛选和账号会话。网页按既有 trusted 宿主扩展 apps/web/src/components/plugins/SubscriptionReviewEntries.tsx，允许清单声明“选择后交给已授权的服务”，其余纯记录页面拒绝误切。复用原生对话框候选，避免首稿自行构造过多焦点处理。两人意见一致，真实资料和名单不出 NAS。
+
+### 05R10-D · 2026-12-17 02:36:28 · 受限派送与跨端核验
+- 05R9 已于 02:14:06 在 NAS 核对。访问中断约 34 分钟。停服前未验证每条已挂载路径的实际子目录，读到 FUSE 根并不代表子目录可用。恢复中未改挂载权限，未操作其他服务。后续切换前对所有绑定源做限时检查，再检查挂载稳定性与运行负载。有异常保留当前运行实例。
+- 高额度 Neon 延用 library-stock 会话给出移动端恢复名单，主线补回登录会话、搜索竞争与末页恢复验证。独立复核建议明确补选等待与核实、保护长列表定位、核对服务可用性和切号缓存。主线已加入来源迟滞提示、授权状态、仅页面可见时等待下一轮的列表刷新、发送前再核对。私有页面由原负责人另行维护，按双方确认的可选入口接入。全量模式保留，实际窄屏测量未发现决定后偏移，暂不增加虚拟滚动复杂度。
+- 网页窄屏、安卓隔离模拟器各自验证末页 31 → 30，重新搜索并检查片库重现。合成接收器实测页面先开下载中心，核验后卡片自动出现，连接设置及选定目录后原任务排队。只有受限的版本接收可用，公版不开启，旧任务不接管。
+
+### 05R10-E · 2026-12-17 02:39:24 · 搜索交付缺项与本人接口登记
+- 真实 NAS 与干净工作树缺少 server/data 下四张静态词典，繁简体关键词回归实际失败。已对照旧版生成器和出厂表，主线追加 server/search_tables/ 只带出厂资源及来源许可，统一 server/db/text_norm.py 和 server/domains/search_stats_tier.py 的路径，tests/test_keyword_search.py 加随包验证。不会把运行期 data 目录放开。
+- 新增的两项隐藏管理为本人专属，补入 tools/mcp_permissions.json 与 tests/test_mcp_surface.py。助手没有新增权限。
+
+### 05R10-F · 2026-12-17 03:02:04 · 正式实例与联合核验
+- 内外入口、本人片库、补选、原只读历史与授权范围核对通过。正式环境无新回执。普通队列关闭，以后不得通过通用开关代替这次受限接收。演练数据独立清理，恢复脚本对有后续决定的数据库拒绝直接覆盖。
+- 上批漏查挂载子目录，影响可用性。切换前实测绑定目标及其稳定性，脚本保留在本机运维目录。搜索词典随两种镜像和本机成品重新验证。新增的两个应用操作仅限本人，权限清单覆盖 834 个请求方法，助手工具数量保持 52。
+- 52 项助手工具、队列范围与接收器职责收口于本轮。更换服务需重新确认授权和目录。没有启用通用自动接单，没有放行测试专用取回或改动播放内核。

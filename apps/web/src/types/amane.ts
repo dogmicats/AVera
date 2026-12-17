@@ -343,6 +343,7 @@ export interface BrowseResult {
 export interface ClientConfig {
   content_types?: Array<{ key: string; label: string; count: number }>;
   owned_counts?: Record<string, number>;
+  hidden_metadata_count?: number;
   version: string;
   image_token: string;
   playback_source: string;

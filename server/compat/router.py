@@ -237,6 +237,8 @@ def build_compat_router() -> APIRouter:
         with ctx.db.catalog_db() as cconn:
             libs = _list_libraries_with_counts(cconn, allowed_libs)
             hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+            hidden_records = ctx.smart_groups.hidden_metadata_ids(principal.user_id) - hidden
+            hidden.update(hidden_records)
             from server.ingest.inventory import source_condition
             visibility, args = source_condition(allowed_libs)
             ids = {r[0] for r in cconn.execute(
@@ -259,6 +261,7 @@ def build_compat_router() -> APIRouter:
             counts["cn"] += counts["cn_studio"]  # Legacy cn filter includes studio titles.
             owned_counts["cn"] += owned_counts["cn_studio"]
         return {
+            "hidden_metadata_count": len(hidden_records) if allowed_libs is None and principal.auth_mode in ("bearer", "cookie") else 0,
             "owned_counts": dict(owned_counts),
             "content_types": [{"key": k, "label": label, "count": counts[k]} for k, label in labels.items() if counts[k]],
             "version": VERSION,
@@ -291,7 +294,7 @@ def build_compat_router() -> APIRouter:
         # Keep a single snapshot per permission scope. Hero filters must also match.
         cache = ctx._home_snapshot_cache
         version = ctx.db.version(
-            "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
+            "personal_hidden_metadata", "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
             "favorites", "history", "user_ratings", "watch_later", "cover_override",
             "smart_groups", "group_members", "app_settings", "media_chapters", "story_scripts",
             "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover",
@@ -382,7 +385,7 @@ def build_compat_router() -> APIRouter:
                 lib["posters"] = lib_posters
 
             # Modern Home View: Non-empty Content Categories with distinct real covers
-            hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+            hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id)
             cat_cks_map: dict[str, list[str]] = {}
             for ck_v, ct_v in visible_categories(cconn, allowed_libs, hidden_ids):
                 cat_cks_map.setdefault(ct_v, []).append(str(ck_v))
@@ -460,7 +463,7 @@ def build_compat_router() -> APIRouter:
         # Append pinned non-private smart-group shelves to modern category_rows (cap at 6)
         try:
             pinned_groups = [
-                g for g in ctx.smart_groups.list_groups()
+                g for g in ctx.smart_groups.list_groups(user_id=principal.user_id, allowed_library_keys=allowed_libs)
                 if g.get("pinned", True) is not False and g.get("visibility_mode") != "private"
             ][:6]
             for grp in pinned_groups:
@@ -533,7 +536,7 @@ def build_compat_router() -> APIRouter:
             allowed_library_keys=allowed_libs,
         )
         banners = banners_res["items"]
-        hidden_home = ctx.smart_groups.get_hidden_canonical_keys(scope="home")
+        hidden_home = ctx.smart_groups.get_hidden_canonical_keys(scope="home", user_id=principal.user_id)
         banner_cks = {str(b["canonical_key"]) for b in banners} | hidden_home
 
         hero_pool = ctx.discovery.build_hero_free_pool(

@@ -48,7 +48,7 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
         return []
     allowed = resolve_allowed_library_keys(ctx, user)
     visible, params = source_condition(allowed)
-    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+    hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user.user_id)
     online, counts = set(), defaultdict(int)
     tags, sub, previews = defaultdict(set), set(), {}
     clouds = get_cloud_mount_scope(ctx.db)

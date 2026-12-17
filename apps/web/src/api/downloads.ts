@@ -7,6 +7,7 @@ export type DownloadState = 'queued' | 'waiting_login' | 'waiting_destination' |
 export interface DownloadTask {
   task_id: string;
   canonical_key: string;
+  target_mark?: string;
   title: string;
   provider: string;
   sources: string[];
@@ -50,6 +51,9 @@ export interface DownloadList {
   total: number;
   providers: DownloadProvider[];
   dispatch_enabled: boolean;
+  edition_check_in?: number | null;
+  edition_dispatch?: { target_mark: string; delayed: boolean }[];
+  edition_routes?: { protocol: DownloadProtocol; provider: string; label: string }[];
   can_download: boolean;
 }
 const base = '/api/v1/downloads';

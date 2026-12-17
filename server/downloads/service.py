@@ -6,16 +6,30 @@ import json
 from server.db.connection import utc_now_iso
 from server.downloads import queue as q
 from server.downloads.dispatch import Dispatch
+from server.downloads.upgrades import Upgrades
 from server.downloads.providers import DEFAULT_DIRECTORY, PROTOCOLS, InteractiveServices, Unavailable
 from server.ingest.pool import _RADAR_CHANNELS
 from server.ingest.source_clues import chosen_resource
 
 
 class DownloadCenter:
-    def __init__(self, db, plugins, smart_groups, *, dispatch=False):
+    def __init__(self, db, plugins, smart_groups, *, dispatch=False, upgrade_dispatch=False):
         self.db, self.plugins, self.smart_groups = db, plugins, smart_groups
-        self.access = InteractiveServices(db, plugins)
-        self.dispatch = Dispatch(self, enabled=dispatch)
+        if dispatch and upgrade_dispatch:
+            raise ValueError("请明确选择普通派送或仅按授权版本派送。")
+        self.dispatch = Dispatch(self, enabled=dispatch, upgrades_only=upgrade_dispatch)
+        self.upgrades = Upgrades(self)
+        self.access = InteractiveServices(db, plugins, upgrades=self.upgrades)
+        if hasattr(plugins, "_upgrade_center"):
+            plugins._upgrade_center = self.upgrades
+
+    def set_upgrade_permission(self, *, user_id, plugin_id, target_mark, enabled, routes=None):
+        """Local operator only. Not registered as a plugin action, remote API or assistant tool."""
+        return self.upgrades.permission(user_id=user_id, plugin_id=plugin_id, target_mark=target_mark,
+                                         enabled=enabled, routes=routes)
+
+    def run_upgrade_refresh(self, *, user_id, plugin_id, target_mark):
+        return self.upgrades.refresh(user_id=user_id, plugin_id=plugin_id, target_mark=target_mark)
 
     def start(self):
         self.dispatch.start()
@@ -24,7 +38,7 @@ class DownloadCenter:
         self.dispatch.close()
 
     def choices(self, uid):
-        entries = self.plugins.download_providers()
+        entries = {} if self.dispatch.upgrades_only else self.plugins.download_providers()
         with self.db.user_db() as c:
             q.check_user(c, uid)
             assigned = c.execute("SELECT protocol,provider,plugin_id FROM download_routes WHERE user_id=?", (uid,))
@@ -57,6 +71,8 @@ class DownloadCenter:
                     "SELECT DISTINCT provider FROM download_tasks WHERE user_id=? AND state NOT IN ('cancelled','completed') "
                     "UNION SELECT provider FROM download_accounts WHERE user_id=?", (uid, uid),
                 )}) - {"pending", "bridge"}
+                if self.dispatch.upgrades_only:
+                    names = self.upgrades.providers(c, uid)
                 providers = [self.access.describe(c, uid, pid, entries.get(pid), private=True) for pid in sorted(names)]
             available = {p["id"]: p["state"] for p in providers}
             for item in data["items"]:
@@ -66,7 +82,10 @@ class DownloadCenter:
                     state = available.get(item["provider"])
                     if state in ("unavailable", "waiting_login"):
                         item["reason"] = q.REASONS[state]
-            return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers, routes=routes)
+            editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
+            return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
+                        edition_dispatch=editions, edition_check_in=next_check,
+                        edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
     def change(self, uid, task_id, action, revision):
         if action == "check":
@@ -77,6 +96,8 @@ class DownloadCenter:
             return q.present(q.get_task(c, uid, task_id))
 
     def route(self, uid, protocol, provider, previous):
+        if self.dispatch.upgrades_only:
+            raise PermissionError("此处仅能管理已授权版本的接收目录。")
         if protocol not in PROTOCOLS:
             raise ValueError("请选择可用的链接类型。")
         entries = self.plugins.download_providers()
@@ -102,6 +123,8 @@ class DownloadCenter:
 
     def from_pool(self, uid, item_id, link, provider, *, use_route):
         """Confirm one exact resource in the current user's pool. Never accept an arbitrary URL."""
+        if self.dispatch.upgrades_only:
+            raise PermissionError("普通下载仍然关闭，请保留原选择。")
         entries = self.plugins.download_providers()
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")

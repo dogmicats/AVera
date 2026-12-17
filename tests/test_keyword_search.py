@@ -73,3 +73,14 @@ def test_hidden_literal_does_not_disclose_result_or_change_count(api):
                    (json.dumps({"title": "冬季总集"}, ensure_ascii=False),))
     assert _ids(_look(c, "東山 冬季")) == [b]
     assert _ids(ctx.query_builder.query_items({"q": "东山 冬季"}, user_id=2)) == []
+
+
+def test_clean_checkout_includes_all_factory_search_tables():
+    from server.db.text_norm import DATA_DIR, load_builtin_aliases, norm_query, to_pinyin_keys
+
+    # Offline builds cannot recover missing tables from a developer's data volume.
+    assert all((DATA_DIR / name).is_file() for name in ("t2s.tsv", "jp2s.tsv", "pinyin.tsv", "alias.tsv"))
+    assert norm_query("東山") == "东山"
+    assert norm_query("捜査") == norm_query("搜査")
+    assert to_pinyin_keys("捜查官") == ("scg", "souchaguan")
+    assert ("tag", "寝取") in load_builtin_aliases()["ntr"]

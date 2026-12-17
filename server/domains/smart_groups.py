@@ -298,6 +298,17 @@ class SmartGroupService:
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
         self.image_url_fn: Callable[[str], str] | None = None
+        from server.cache import TTLCache
+        self._unowned_hidden = TTLCache(60, 16)
+
+    def hidden_metadata_ids(self, user_id: int | None):
+        from server.domains.catalog_visibility import active_ids
+        if user_id is None:
+            return frozenset()
+        ver = self.db.version("catalog_items", "catalog_sources", "personal_hidden_metadata")
+        return self._unowned_hidden.get_or_create(
+            user_id, lambda: frozenset(active_ids(self.db, user_id)), version=ver, shared=True,
+        )
 
     def _pub_url(self, raw: str) -> str:
         s = str(raw or "").strip()
@@ -560,6 +571,7 @@ class SmartGroupService:
         *,
         scope: str = "catalog",  # "catalog" | "home" | "stats"
         active_group_key: str = "",
+        user_id: int | None = None,
     ) -> set[int]:
         """Return item_ids that MUST be excluded under Deny > Allow privacy rules."""
         with self.db.catalog_db() as cconn:
@@ -583,10 +595,11 @@ class SmartGroupService:
                         "JOIN smart_groups sg ON sg.id = gm.group_id "
                         "WHERE sg.visibility_mode = 'private'"
                     ).fetchall()
-        return {int(r["item_id"]) for r in rows}
+        return {int(r["item_id"]) for r in rows} | self.hidden_metadata_ids(user_id)
 
-    def get_hidden_canonical_keys(self, *, scope: str = "home", active_group_key: str = "") -> set[str]:
-        hidden_ids = self.get_hidden_item_ids(scope=scope, active_group_key=active_group_key)
+    def get_hidden_canonical_keys(self, *, scope: str = "home", active_group_key: str = "",
+                                  user_id: int | None = None) -> set[str]:
+        hidden_ids = self.get_hidden_item_ids(scope=scope, active_group_key=active_group_key, user_id=user_id)
         if not hidden_ids:
             return set()
         out: set[str] = set()
@@ -640,6 +653,7 @@ class SmartGroupService:
         self,
         *,
         include_previews: bool = True,
+        user_id: int | None = None,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
@@ -665,13 +679,14 @@ class SmartGroupService:
                         ).fetchall()
                     }
             out: list[dict[str, Any]] = []
+            hidden = self.hidden_metadata_ids(user_id)
             for g in rows:
                 gid = int(g["id"])
-                if allowed_iids is not None:
+                if allowed_iids is not None or hidden:
                     m_ids = [
                         int(x["item_id"])
                         for x in cconn.execute("SELECT item_id FROM group_members WHERE group_id = ?", (gid,)).fetchall()
-                        if int(x["item_id"]) in allowed_iids
+                        if (allowed_iids is None or int(x["item_id"]) in allowed_iids) and int(x["item_id"]) not in hidden
                     ]
                     g["item_count"] = len(m_ids)
                 previews: list[str] = []
@@ -684,7 +699,7 @@ class SmartGroupService:
                         (gid,),
                     ).fetchall()
                     for pr in p_rows:
-                        if allowed_iids is not None and int(pr["id"]) not in allowed_iids:
+                        if int(pr["id"]) in hidden or (allowed_iids is not None and int(pr["id"]) not in allowed_iids):
                             continue
                         if sign_fn:
                             u = sign_fn(int(pr["id"])).get("thumb_sm") or sign_fn(int(pr["id"])).get("thumb_md") or ""
@@ -890,7 +905,7 @@ class SmartGroupService:
                 src_info = {}
             else:
                 rows, src_info = self._load_item_pool(cconn)
-        hidden = self.get_hidden_item_ids()
+        hidden = self.get_hidden_item_ids(user_id=user_id)
         matched_rows: list[dict[str, Any]] = []
         for r in rows:
             iid = int(r["id"])

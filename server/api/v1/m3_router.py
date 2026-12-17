@@ -318,7 +318,7 @@ def mount_ai_routes(router: APIRouter, *, compat: bool = False) -> None:
             limit=limit, offset=offset, content_type=content_type, sign_fn=ctx.sign_media_urls,
             q=q, story_only=story_only,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
-            hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+            hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
         )
 
     for alias in (("/chapters/analyzed", "/plot_tags/analyzed") if compat else ("/ai/chapters",)):
@@ -827,7 +827,7 @@ def build_m3_router() -> APIRouter:
             "items": ctx.search_curate.list_smart_collections(
                 user_id=principal.user_id,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
-                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
             ),
         }
 
@@ -853,7 +853,7 @@ def build_m3_router() -> APIRouter:
                 user_id=principal.user_id,
                 sign_fn=_m3_sign_fn(ctx),
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
-                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -898,7 +898,7 @@ def build_m3_router() -> APIRouter:
                 user_id=principal.user_id,
                 sign_fn=_m3_sign_fn(ctx),
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
-                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
             ),
         }
 

@@ -109,7 +109,7 @@ class ShortsWaveEngine:
 
         cloud_libs, _cloud_roots = get_cloud_mount_scope(self.db)
         home_hidden_ids = (
-            self.smart_groups.get_hidden_item_ids(scope="home")
+            self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id)
             if getattr(self, "smart_groups", None) is not None
             else set()
         )

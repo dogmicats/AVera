@@ -196,7 +196,7 @@ def credits(provider, key, payload):
 def _cards(ctx, uid, allowed, *, only=""):
     with ctx.db.user_db() as conn:
         selections = _selections(conn, uid, only)
-    hidden = ctx.smart_groups.get_hidden_canonical_keys(scope="catalog")
+    hidden = ctx.smart_groups.get_hidden_canonical_keys(scope="catalog", user_id=uid)
     keys = set(selections) - {number_key(k) for k in hidden}
     with ctx.db.catalog_db() as conn:
         inventory = _inventory(conn, keys, allowed)

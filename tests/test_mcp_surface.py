@@ -233,6 +233,9 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     assert table["GET /api/v1/media/play/{source_id}"]["access"] == "blocked"
     assert table["POST /api/v1/downloads/tasks/{task_id}"]["tools"] == ["pause_download"]
     assert table["GET /api/v1/mcp/history"]["access"] == "owner"
+    for name in ("list", "restore"):
+        rule = table[f"POST /api/v1/hidden-metadata/{name}"]
+        assert rule["access"] == "owner" and not rule["tools"]
 
 
 def test_admin_preview_binds_contents_subject_and_no_implicit_resubmit(api):

@@ -14,8 +14,9 @@ export type ReviewRegistration = {
   pluginId: string;
   version: string;
   label: string;
-  /** A closed list of personal decisions, isolated from delivery and subscription actions. */
+  /** No direct dispatch from selection actions. A separate authorized service may read opt-ins. */
   selectionOnly?: true;
+  forwardWanted?: true;
   expectedSize?: number;
   page: React.ComponentType<{
     run: (action: string, payload: Body) => Promise<Body>;
@@ -36,6 +37,7 @@ function matches(result: Body, item: ReviewRegistration, userId: number): result
   if (result.ready !== true || result.owner !== userId || result.version !== item.version) return false;
   if (item.selectionOnly) {
     return result.mode === 'selection' && result.dispatch === false &&
+      (item.forwardWanted ? result.forward_wanted === true : (result.forward_wanted === undefined || result.forward_wanted === false)) &&
       (item.expectedSize === undefined || item.expectedSize === result.total);
   }
   return result.mode === 'shadow' || result.mode === 'live';
@@ -102,7 +104,7 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
       if (item.selectionOnly ? mode !== 'selection' : mode !== 'live') {
         throw new Error('当前只能查看，原任务仍负责处理');
       }
-      dirty.current = !item.selectionOnly;
+      dirty.current = !item.selectionOnly || item.forwardWanted === true;
     }
     try {
       const result = await request(action, payload);
@@ -125,7 +127,7 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
       <Layers className="size-3.5" /> {item.label}{mode === 'shadow' ? ' · 只读' : ''}
     </GlassCapsule>
     {open && <HostedPage label={item.label} onClose={close}>
-      <Page run={run} onClose={close} onOpenDownloads={item.selectionOnly ? undefined : () => {
+      <Page run={run} onClose={close} onOpenDownloads={item.selectionOnly && !item.forwardWanted ? undefined : () => {
         if (active.current && session()) { close(); navigate('/downloads'); }
       }} />
     </HostedPage>}

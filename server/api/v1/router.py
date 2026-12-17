@@ -16,7 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from server.domains import playback_history
+from server.domains import catalog_visibility, playback_history
 from server.domains.catalog_origin import attach_origins
 from server.domains.library_art import apply_detail_art
 from server.domains.catalog_removal import MetadataRemoval, removal_revision
@@ -176,6 +176,17 @@ def client_ip_of(request: Request) -> str:
 
 
 # --- Pydantic payloads ---
+
+class HiddenMetadataPage(BaseModel):
+    expected_user_id: int = Field(gt=0, strict=True)
+    q: str = Field(default="", max_length=160)
+    offset: int = Field(default=0, ge=0, le=2**31 - 1)
+
+
+class RestoreHiddenMetadata(BaseModel):
+    expected_user_id: int = Field(gt=0, strict=True)
+    item_id: int = Field(gt=0, strict=True)
+
 
 class SetupPayload(BaseModel):
     username: str = "admin"
@@ -1725,6 +1736,35 @@ def build_v1_router() -> APIRouter:
     def _refresh_catalog(ctx: AppContext):
         ctx.query_builder.invalidate_catalog()
         ctx._home_snapshot_cache.clear()
+
+    def _check_hidden_access(ctx, principal, expected, response):
+        response.headers["Cache-Control"] = "private, no-store"
+        if principal.auth_mode not in ("cookie", "bearer") or expected != principal.user_id:
+            raise HTTPException(403, "请重新打开当前账号的片库。")
+        if resolve_allowed_library_keys(ctx, principal) is not None:
+            raise HTTPException(403, "当前账号只能查看指定资料库的影片。")
+        # Private groups keep their own stronger visibility rules.
+        return ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+
+    @router.post("/hidden-metadata/list")
+    def list_hidden_metadata(
+        payload: HiddenMetadataPage, response: Response,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        private = _check_hidden_access(ctx, principal, payload.expected_user_id, response)
+        return catalog_visibility.listing(ctx.db, principal.user_id, private, payload.q, payload.offset)
+
+    @router.post("/hidden-metadata/restore")
+    def restore_hidden_metadata(
+        payload: RestoreHiddenMetadata, response: Response,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        private = _check_hidden_access(ctx, principal, payload.expected_user_id, response)
+        if not catalog_visibility.restore(ctx.db, principal.user_id, payload.item_id, private):
+            raise HTTPException(409, "这条资料的状态已变化，请重新打开列表。")
+        _refresh_catalog(ctx)
+        ctx.search_curate.invalidate_daily_recommendations_cache(user_id=principal.user_id)
+        return {"ok": True}
 
     @router.post("/catalog/{item_id:int}/remove-metadata")
     def remove_catalog_metadata(

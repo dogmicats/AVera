@@ -11,7 +11,8 @@ import re
 import unicodedata
 from pathlib import Path
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# These are versioned application resources, outside the ignored runtime data tree.
+DATA_DIR = Path(__file__).resolve().parent.parent / "search_tables"
 
 _SEP_RE = re.compile(
     r"[\s\-_·・./\\|,，、;；:：()（）\[\]【】「」『』!！?？'\"“”‘’+~@#&*]+"

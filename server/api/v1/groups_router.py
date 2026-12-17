@@ -105,7 +105,7 @@ def build_groups_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         """Return the 7 canonical content types with live counts (respecting private isolation & RBAC)."""
-        hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+        hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id)
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         all_meta = get_all_content_type_meta()
         all_meta.pop("cn_studio", None)  # The existing `cn` UI entry includes this precise storage type.
@@ -153,7 +153,7 @@ def build_groups_router() -> APIRouter:
     ) -> dict[str, Any]:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         items = ctx.smart_groups.list_groups(
-            include_previews=include_previews,
+            include_previews=include_previews, user_id=principal.user_id,
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
             allowed_library_keys=allowed_libs,
         )

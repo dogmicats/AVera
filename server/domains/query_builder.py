@@ -249,7 +249,7 @@ class UnifiedQueryBuilder:
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache",
+            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata",
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None) -> dict[str, Any]:
@@ -549,7 +549,7 @@ class UnifiedQueryBuilder:
             }
         counts: Counter[str] = Counter()
         private_hidden_ids = (
-            self.smart_groups.get_hidden_item_ids(scope="catalog")
+            self.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user_id)
             if self.smart_groups is not None
             else set()
         )
@@ -969,7 +969,7 @@ class UnifiedQueryBuilder:
         if self.smart_groups is not None:
             privacy_hidden_ids = self.smart_groups.get_hidden_item_ids(
                 scope="home" if exclude_home_hidden else "catalog",
-                active_group_key=active_group_key,
+                active_group_key=active_group_key, user_id=user_id,
             )
 
         sub_raw = str(params.get("sub") or params.get("has_subtitle") or "").strip().lower()
