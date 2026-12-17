@@ -428,58 +428,66 @@ class _LibraryPageState extends State<LibraryPage> {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (ctx) => DecoratedBox(
         decoration: BoxDecoration(
           color: pal.bgRaised,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
           border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '按库浏览',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+        child: SafeArea(
+          top: false,
+          minimum: const EdgeInsets.only(bottom: 12),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                VelvetChip(
-                  label: '全部',
-                  active: _libraryKey.isEmpty,
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    setState(() => _libraryKey = '');
-                    _load(reset: true);
-                  },
+                const Text(
+                  '按库浏览',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
                 ),
-                for (final lib in app.libraries)
-                  VelvetChip(
-                    label: '${lib.name} (${lib.count})',
-                    active: _libraryKey == lib.libraryKey,
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      setState(() => _pickLibrary(lib.libraryKey));
-                      _load(reset: true);
-                    },
-                  ),
-                if (app.isLoggedIn)
-                  VelvetChip(
-                    label: '我的短剧',
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      Navigator.of(context).push(
-                        MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
-                      );
-                    },
-                  ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    VelvetChip(
+                      label: '全部',
+                      active: _libraryKey.isEmpty,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        setState(() => _libraryKey = '');
+                        _load(reset: true);
+                      },
+                    ),
+                    for (final lib in app.libraries)
+                      VelvetChip(
+                        label: '${lib.name} (${lib.count})',
+                        active: _libraryKey == lib.libraryKey,
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          setState(() => _pickLibrary(lib.libraryKey));
+                          _load(reset: true);
+                        },
+                      ),
+                    if (app.isLoggedIn)
+                      VelvetChip(
+                        label: '我的短剧',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                          );
+                        },
+                      ),
+                  ],
+                ),
               ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -699,75 +707,83 @@ class _LibraryPageState extends State<LibraryPage> {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (ctx) => DecoratedBox(
         decoration: BoxDecoration(
           color: pal.bgRaised,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
           border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '片库工具箱',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+        child: SafeArea(
+          top: false,
+          minimum: const EdgeInsets.only(bottom: 12),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (widget.onOpenAdvancedFilter != null)
-                  VelvetChip(
-                    label: '高级筛选 / 甄选',
-                    active: true,
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      widget.onOpenAdvancedFilter?.call();
-                    },
-                  ),
-                if (widget.onOpenPlaylists != null)
-                  VelvetChip(
-                    label: '智能片单 & 片段精选',
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      widget.onOpenPlaylists?.call();
-                    },
-                  ),
-                if (app.isLoggedIn)
-                  VelvetChip(
-                    label: '我的短剧',
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      Navigator.of(context).push(
-                        MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
-                      );
-                    },
-                  ),
-                if (app.isLoggedIn && app.api.hasAuth && app.role.toLowerCase() == 'admin')
-                  VelvetChip(
-                    label: '片源核对',
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      Navigator.of(context).push(
-                        MaterialPageRoute<void>(builder: (_) => const MySourceReviewPage()),
-                      );
-                    },
-                  ),
-                for (final c in const [2, 3, 4])
-                  VelvetChip(
-                    label: '$c 列海报',
-                    active: app.preferences.gridColumns == c,
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      app.setGridColumns(c);
-                    },
-                  ),
+                const Text(
+                  '片库工具箱',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (widget.onOpenAdvancedFilter != null)
+                      VelvetChip(
+                        label: '高级筛选 / 甄选',
+                        active: true,
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          widget.onOpenAdvancedFilter?.call();
+                        },
+                      ),
+                    if (widget.onOpenPlaylists != null)
+                      VelvetChip(
+                        label: '智能片单 & 片段精选',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          widget.onOpenPlaylists?.call();
+                        },
+                      ),
+                    if (app.isLoggedIn)
+                      VelvetChip(
+                        label: '我的短剧',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(builder: (_) => const MyDramasPage()),
+                          );
+                        },
+                      ),
+                    if (app.isLoggedIn && app.api.hasAuth && app.role.toLowerCase() == 'admin')
+                      VelvetChip(
+                        label: '片源核对',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(builder: (_) => const MySourceReviewPage()),
+                          );
+                        },
+                      ),
+                    for (final c in const [2, 3, 4])
+                      VelvetChip(
+                        label: '$c 列海报',
+                        active: app.preferences.gridColumns == c,
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          app.setGridColumns(c);
+                        },
+                      ),
+                  ],
+                ),
               ],
             ),
-          ],
+          ),
         ),
       ),
     );

@@ -56,13 +56,14 @@ void main() {
       Future<void> show(
         String title,
         double width, {
-        bool legacy = false,
+        bool legacy = false, bool measured = false,
       }) async {
         final item = MediaItem.fromJson({
           'id': 6,
           'title': title,
           'number': 'AB-9',
           'actors': ['白昼港口'],
+          if(measured) 'file_fact': {'seconds': 31,'bytes':55574528,'online':true,'source_id':1,'parts':1},
           if (!legacy) ...{
             'urls': {'thumb_md': '/preview/6'},
             'cover_hint': {
@@ -70,6 +71,7 @@ void main() {
               'creator': '白昼港口',
               'group': '海岸',
               'detail': '53 MB · 2026',
+              if (measured) 'caption': '2026',
               'variant': -1,
               'cloud': true,
             },
@@ -90,7 +92,7 @@ void main() {
                     ),
                     child: Align(
                       alignment: Alignment.topLeft,
-                      child: PosterCard(item: item, fixedWidth: width),
+                      child: PosterCard(item: item, fixedWidth: width, showFileFact: measured),
                     ),
                   ),
                 ),
@@ -110,6 +112,12 @@ void main() {
         expect(find.text('53 MB · 2026'), findsOneWidget);
         expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
       }
+      await show('海岛来信', 165, measured:true);
+      expect(find.text('53 MB · 2026'), findsNothing);
+      expect(find.textContaining('53 MB'), findsOneWidget);
+      expect(find.textContaining('31秒'), findsOneWidget);
+      expect(find.text('2026'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
       await show('旧片', 108, legacy: true);
       expect(find.byType(AveraCachedImage), findsOneWidget);
       expect(find.text('最后一班渡轮'), findsNothing);

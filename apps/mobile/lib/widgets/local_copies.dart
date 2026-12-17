@@ -18,7 +18,7 @@ const int _kDefaultMaxChoices = 1024;
 const int _kManagePageSize = 100;
 
 String _scopeKeyFor(AveraAppState app) =>
-    '${app.isLoggedIn ? 1 : 0}|${app.isAdmin ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+    '${app.isLoggedIn ? 1 : 0}|${app.api.hasAuth ? 1 : 0}|${app.isAdmin ? 1 : 0}|${app.currentUser.id}|${app.role}|${app.displayName}|${app.api.activeBase}|${app.api.sessionKey}';
 
 String _str(dynamic raw) => raw is String ? raw.trim() : '';
 
@@ -101,6 +101,16 @@ List<String> _strListOf(dynamic raw) {
     if (s.isNotEmpty && !out.contains(s)) out.add(s);
   }
   return out;
+}
+
+List<int> _posIntListOf(dynamic raw) {
+  if (raw is! List) return const [];
+  final out = <int>[];
+  for (final e in raw) {
+    final v = _posInt(e);
+    if (v != null && !out.contains(v)) out.add(v);
+  }
+  return List<int>.unmodifiable(out);
 }
 
 List<Map<String, dynamic>> _mapListOf(dynamic raw) {
@@ -241,7 +251,9 @@ class LocalCopySource {
     this.reason = '',
     this.choice = '',
     this.targetKeys = const [],
+    this.sameCutIds = const [],
     this.isLocal = false,
+    this.available,
     this.usesNetwork = false,
     this.method = '',
     this.partGroup,
@@ -261,12 +273,16 @@ class LocalCopySource {
   final String reason;
   final String choice;
   final List<String> targetKeys;
+  final List<int> sameCutIds;
   final bool isLocal;
+  final bool? available;
   final bool usesNetwork;
   final String method;
   final int? partGroup;
   final int? partNumber;
   final int? partCount;
+
+  bool get isVerifiedAvailableLocal => isLocal && available == true;
 
   String get methodDisplay => _methodLabel(method);
 
@@ -340,6 +356,12 @@ class LocalCopySource {
         j['is_local'] == true ||
         j['already_local'] == true ||
         provider == 'local';
+    final bool? availableFlag =
+        j['available'] is bool
+            ? j['available'] as bool
+            : (j['online'] is bool
+                ? (j['online'] as bool) && j['missing'] != true
+                : (j['missing'] == true ? false : null));
     final usesNet =
         j['is_cloud'] == true ||
         j['is_remote'] == true ||
@@ -366,7 +388,9 @@ class LocalCopySource {
       ),
       choice: choice,
       targetKeys: targetKeys,
+      sameCutIds: _posIntListOf(j['same_cut_ids']),
       isLocal: isLocal,
+      available: availableFlag,
       usesNetwork: usesNet,
       method: _str(j['method']),
       partGroup: _posInt(j['part_group']),
@@ -416,6 +440,7 @@ class LocalCopyJob {
     this.itemId = 0,
     this.canonicalKey = '',
     this.sourceId = 0,
+    this.localSourceId = 0,
     this.number = '',
     this.title = '',
     this.sourceTitle = '',
@@ -451,6 +476,7 @@ class LocalCopyJob {
   final int itemId;
   final String canonicalKey;
   final int sourceId;
+  final int localSourceId;
   final String number;
   final String title;
   final String sourceTitle;
@@ -599,6 +625,7 @@ class LocalCopyJob {
       itemId: _nonNegInt(j['item_id']) ?? 0,
       canonicalKey: _str(j['canonical_key']),
       sourceId: _nonNegInt(j['source_id']) ?? 0,
+      localSourceId: _nonNegInt(j['local_source_id']) ?? 0,
       number: _firstStr([j['number'], j['item_number']]),
       title: _firstStr([j['title'], j['item_title']]),
       sourceTitle: _firstStr([
@@ -1714,6 +1741,7 @@ class _LocalCopyConfirmDialogState extends State<_LocalCopyConfirmDialog>
     if (!mounted || _invalidated) return false;
     final app = AveraAppScope.of(context);
     return app.isLoggedIn &&
+        app.api.hasAuth &&
         app.isAdmin &&
         _scopeKeyFor(app) == widget.expectedScope;
   }
@@ -1775,13 +1803,23 @@ class _LocalCopyConfirmDialogState extends State<_LocalCopyConfirmDialog>
         _invalidateAndClose();
         return;
       }
-      final avail = _nonNegInt(res['available_bytes']);
+      if (!res.containsKey('available_bytes')) {
+        setState(() {
+          _availableBytes = null;
+          _status = _SpaceCheckStatus.failed;
+        });
+        return;
+      }
+      final rawAvail = res['available_bytes'];
+      final avail = _nonNegInt(rawAvail);
       setState(() {
         _availableBytes = avail;
         _status =
             avail != null
                 ? _SpaceCheckStatus.ready
-                : _SpaceCheckStatus.unknown;
+                : (rawAvail == null
+                    ? _SpaceCheckStatus.unknown
+                    : _SpaceCheckStatus.failed);
       });
     } catch (err) {
       if (!mounted ||
@@ -1834,11 +1872,11 @@ class _LocalCopyConfirmDialogState extends State<_LocalCopyConfirmDialog>
   bool get _canConfirm =>
       !_invalidated &&
       _appResumed &&
+      _isScopeAlive() &&
       !_isInsufficient &&
       (_status == _SpaceCheckStatus.ready ||
           _status == _SpaceCheckStatus.unknown ||
-          _status == _SpaceCheckStatus.unsupported ||
-          _status == _SpaceCheckStatus.failed);
+          _status == _SpaceCheckStatus.unsupported);
 
   String get _freeHint {
     switch (_status) {
@@ -1931,8 +1969,9 @@ class _LocalCopyConfirmDialogState extends State<_LocalCopyConfirmDialog>
         );
       case _SpaceCheckStatus.failed:
         return _noticeBox(
-          '空间核对失败，提交后将按实际执行时检查，也可点击重新检查。',
+          '空间核对失败，暂不提交，请稍后点击重新检查。',
           pal: pal,
+          isError: true,
         );
       case _SpaceCheckStatus.networkLost:
         return _noticeBox(
@@ -2104,6 +2143,9 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
   String _error = '';
   String _notice = '';
   bool _noticeIsError = false;
+  bool _queuedNoticeTracked = false;
+  String _queuedNoticeJobId = '';
+  String _queuedNoticeScope = '';
   String _loadedScope = '';
   int _loadSeq = 0;
   int _sessionGen = 0;
@@ -2160,6 +2202,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _selectedTargetKey = '';
       _error = '';
       _notice = '';
+      _clearQueuedNoticeTracking();
       _unsupported = false;
       _loading = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2174,7 +2217,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     if (_appResumed == resumed) return;
     _appResumed = resumed;
     _syncPollTimer();
-    if (resumed && _hasActiveJobs && !_pollInFlight) {
+    if (resumed && (_hasActiveJobs || _queuedNoticeTracked) && !_pollInFlight) {
       unawaited(_load(silent: true));
     }
   }
@@ -2199,6 +2242,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     _submitting = false;
     _selectedTargetKey = '';
     _notice = '';
+    _clearQueuedNoticeTracking();
     _error = app.isLoggedIn && app.isAdmin ? '' : '账号或服务会话已变化，当前操作已失效。';
     _loading = app.isLoggedIn && app.isAdmin;
     if (app.isLoggedIn && app.isAdmin) {
@@ -2208,10 +2252,75 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     }
   }
 
+  void _clearQueuedNoticeTracking() {
+    _queuedNoticeTracked = false;
+    _queuedNoticeJobId = '';
+    _queuedNoticeScope = '';
+  }
+
+  void _reconcileQueuedNotice(LocalCopyItemData parsed, String reqScope) {
+    if (!_queuedNoticeTracked || _noticeIsError) return;
+    if (_queuedNoticeScope != reqScope) {
+      _clearQueuedNoticeTracking();
+      _notice = '';
+      return;
+    }
+    LocalCopyJob? matched;
+    if (_queuedNoticeJobId.isNotEmpty) {
+      for (final j in parsed.jobs) {
+        if (j.jobId == _queuedNoticeJobId) {
+          matched = j;
+          break;
+        }
+      }
+    }
+    if (matched == null) {
+      _clearQueuedNoticeTracking();
+      _notice = '';
+      return;
+    }
+    if (matched.state == 'queued') return;
+    if (matched.isFinished) {
+      _clearQueuedNoticeTracking();
+      final localId = matched.localSourceId;
+      _notice = parsed.sources.any((s) => s.sourceId == localId && s.isVerifiedAvailableLocal)
+          ? '已保存在本地，任务已完成。' : '';
+    } else if (matched.isRunningStage &&
+        !matched.pausing &&
+        !matched.cancelPending) {
+      _notice = '任务已开始（${matched.stateLabel}），可在下方查看进度。';
+    } else {
+      _clearQueuedNoticeTracking();
+      _notice = '';
+    }
+  }
+
+  bool _hasVerifiedLocalCopy(LocalCopyItemData data, LocalCopySource src) {
+    if (src.isVerifiedAvailableLocal) return true;
+    final byId = <int, LocalCopySource>{
+      for (final s in data.sources) s.sourceId: s,
+    };
+    for (final cutId in src.sameCutIds) {
+      if (cutId == src.sourceId) continue;
+      final peer = byId[cutId];
+      if (peer != null && peer.isVerifiedAvailableLocal) return true;
+    }
+    for (final peer in data.sources) {
+      if (peer.sourceId != src.sourceId &&
+          peer.isVerifiedAvailableLocal &&
+          peer.sameCutIds.contains(src.sourceId)) {
+        return true;
+      }
+    }
+    // A historic job does not prove that today's origin is the same cut.
+    return false;
+  }
+
   bool _isAlive(String expectedScope) {
     if (!mounted) return false;
     final app = AveraAppScope.of(context);
     return app.isLoggedIn &&
+        app.api.hasAuth &&
         app.isAdmin &&
         _scopeKeyFor(app) == expectedScope &&
         _loadedScope == expectedScope;
@@ -2318,6 +2427,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         _error = '';
         _loading = false;
         _reconcileSelections(parsed);
+        _reconcileQueuedNotice(parsed, reqScope);
       });
       _syncPollTimer();
     } catch (err) {
@@ -2428,6 +2538,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _submitting = true;
       _notice = '';
       _noticeIsError = false;
+      _clearQueuedNoticeTracking();
     });
     try {
       final res = await app.api.postJson(
@@ -2441,6 +2552,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         timeout: const Duration(seconds: 20),
       );
       if (!_isAlive(reqScope) || gen != _sessionGen) return;
+      final submittedJob = _extractJobFromResponse(res);
       final existing =
           res['existing'] == true ||
           res['reused'] == true ||
@@ -2450,18 +2562,35 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       setState(() {
         _submitting = false;
         _noticeIsError = false;
-        _notice =
-            serverMsg.isNotEmpty
-                ? serverMsg
-                : (existing
-                    ? '该版本已在队列中或已存在任务，可在下方查看进度。'
-                    : '已提交排队（已提交不等于已保存，请在下方或任务列表查看进度）。');
+        if (submittedJob != null && submittedJob.isFinished) {
+          _clearQueuedNoticeTracking();
+          _notice = '已保存在本地，任务已完成。';
+        } else if (submittedJob != null &&
+            submittedJob.isRunningStage &&
+            !submittedJob.pausing &&
+            !submittedJob.cancelPending) {
+          _queuedNoticeTracked = true;
+          _queuedNoticeJobId = submittedJob.jobId;
+          _queuedNoticeScope = reqScope;
+          _notice = '任务已开始（${submittedJob.stateLabel}），可在下方查看进度。';
+        } else {
+          _queuedNoticeTracked = true;
+          _queuedNoticeJobId = submittedJob?.jobId ?? '';
+          _queuedNoticeScope = reqScope;
+          _notice =
+              serverMsg.isNotEmpty
+                  ? serverMsg
+                  : (existing
+                      ? '该版本已在队列中或已存在任务，可在下方查看进度。'
+                      : '已提交排队（已提交不等于已保存，请在下方或任务列表查看进度）。');
+        }
       });
       await _load(silent: true);
     } catch (err) {
       if (!_isAlive(reqScope) || gen != _sessionGen) return;
       setState(() {
         _submitting = false;
+        _clearQueuedNoticeTracking();
         _noticeIsError = true;
         _notice = _mapApiError(err, fallback: '提交本地保存失败，请刷新状态后核对。');
       });
@@ -2519,6 +2648,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _busyJobIds.add(job.jobId);
       _notice = '';
       _noticeIsError = false;
+      _clearQueuedNoticeTracking();
     });
     try {
       final encodedId = Uri.encodeComponent(job.jobId);
@@ -2596,7 +2726,10 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final alive =
-        app.isLoggedIn && app.isAdmin && _scopeKeyFor(app) == _loadedScope;
+        app.isLoggedIn &&
+        app.api.hasAuth &&
+        app.isAdmin &&
+        _scopeKeyFor(app) == _loadedScope;
     final data = _data;
     final selectedSource = data != null ? _currentSource(data) : null;
     final allowedTargets =
@@ -2797,6 +2930,20 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                               final picked =
                                   selectedSource?.sourceId == src.sourceId;
                               final saveable = src.canSaveAny;
+                              final verifiedLocal = _hasVerifiedLocalCopy(
+                                data,
+                                src,
+                              );
+                              final localBadge =
+                                  src.isVerifiedAvailableLocal
+                                      ? '已保存在本地'
+                                      : '已有本地副本';
+                              final statusText =
+                                  saveable
+                                      ? (verifiedLocal
+                                          ? '$localBadge · 可存到其他目录'
+                                          : '可保存')
+                                      : (verifiedLocal ? localBadge : '不可保存');
                               final sizeStr =
                                   src.hasKnownSize
                                       ? sizeText(src.sizeBytes!)
@@ -2806,7 +2953,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                 if (src.methodDisplay.isNotEmpty)
                                   src.methodDisplay,
                                 sizeStr,
-                                saveable ? '可保存' : '不可保存',
+                                statusText,
                               ].join(' · ');
                               return Padding(
                                 padding: const EdgeInsets.only(bottom: 8),
@@ -2891,7 +3038,8 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                                   style: TextStyle(
                                                     fontSize: 11,
                                                     color:
-                                                        saveable
+                                                        (saveable ||
+                                                                verifiedLocal)
                                                             ? pal.ink
                                                             : AveraTokens
                                                                 .textFaint,
@@ -2901,7 +3049,9 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                                     src.reason.isNotEmpty) ...[
                                                   const SizedBox(height: 3),
                                                   Text(
-                                                    '不可保存原因：${src.reason}',
+                                                    verifiedLocal
+                                                        ? src.reason
+                                                        : '不可保存原因：${src.reason}',
                                                     style: const TextStyle(
                                                       fontSize: 11,
                                                       height: 1.35,
@@ -2925,12 +3075,21 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                       if (selectedSource != null) ...[
                         const SizedBox(height: 6),
                         if (!selectedSource.canSaveAny)
-                          _noticeBox(
-                            selectedSource.reason.isNotEmpty
-                                ? '所选版本当前不可保存：${selectedSource.reason}'
-                                : '所选版本当前不可保存（可能已在目标片库中或片源暂不可用）。',
-                            pal: pal,
-                          )
+                          if (_hasVerifiedLocalCopy(data, selectedSource))
+                            _noticeBox(
+                              selectedSource.isVerifiedAvailableLocal
+                                  ? '当前版本已保存在本地，可直接播放。'
+                                  : '当前版本已有本地副本，可直接播放本地版本。',
+                              pal: pal,
+                              highlight: true,
+                            )
+                          else
+                            _noticeBox(
+                              selectedSource.reason.isNotEmpty
+                                  ? '所选版本当前不可保存：${selectedSource.reason}'
+                                  : '所选版本当前不可保存（可能已在目标片库中或片源暂不可用）。',
+                              pal: pal,
+                            )
                         else if (allowedTargets.isNotEmpty) ...[
                           if (allowedTargets.length == 1)
                             _noticeBox(
@@ -3263,6 +3422,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     if (!mounted) return false;
     final app = AveraAppScope.of(context);
     return app.isLoggedIn &&
+        app.api.hasAuth &&
         app.isAdmin &&
         _scopeKeyFor(app) == expectedScope &&
         _loadedScope == expectedScope;
@@ -3741,10 +3901,24 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       });
     } catch (err) {
       if (!_isAlive(reqScope) || seq != _batchSeq) return;
+      final authFailed =
+          err is ApiException &&
+          (err.statusCode == 401 || err.statusCode == 403);
       setState(() {
         _batchLoading = false;
         _batchLoadingMore = false;
         _batchUnsupported = _isUnsupportedStatus(err);
+        if (authFailed) {
+          _canManage = false;
+          _selectedSources.clear();
+          _batchItems = const [];
+          _batchActors = const [];
+          _batchPrechecked = false;
+        } else if (reset && !targetsOnly) {
+          _selectedSources.clear();
+          _batchItems = const [];
+          _batchPrechecked = false;
+        }
         _batchError = _mapApiError(
           err,
           fallback: '批量预检失败，请检查网络后重试。',
@@ -4796,11 +4970,21 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         unknownCount++;
       }
     }
+    final app = AveraAppScope.of(context);
+    final alive =
+        app.isLoggedIn &&
+        app.api.hasAuth &&
+        app.isAdmin &&
+        _scopeKeyFor(app) == _loadedScope;
     final canSearch =
-        !_batchLoading && !_batchSubmitting && _batchTargetKey.isNotEmpty;
+        alive && !_batchLoading && !_batchSubmitting && _batchTargetKey.isNotEmpty;
     final canSubmit =
+        alive &&
         _canManage &&
+        !_batchLoading &&
         !_batchSubmitting &&
+        _batchError.isEmpty &&
+        _batchPrechecked &&
         _batchTargetKey.isNotEmpty &&
         _selectedSources.isNotEmpty;
 

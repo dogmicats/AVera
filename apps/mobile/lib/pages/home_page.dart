@@ -838,8 +838,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
+  String _heroDurationText(int seconds) {
+    if (seconds <= 0) return '';
+    if (seconds < 60) return '$seconds秒';
+    return runtimeText(seconds);
+  }
+
   String _heroMetaLine(MediaItem item) {
-    final rt = item.runtimeSec > 0 ? runtimeText(item.runtimeSec) : '';
+    final f = item.fileFact;
+    final actualSec = (f != null && !f.missing) ? f.displaySeconds : null;
+    final rt = (actualSec != null && actualSec > 0)
+        ? '${f!.online ? (f.displayParts > 1 ? "分段合计" : "文件时长") : "离线记录"} ${_heroDurationText(actualSec)}'
+        : (item.runtimeSec > 0
+            ? '资料片长 ${_heroDurationText(item.runtimeSec)}'
+            : '');
     final studio = item.studio.trim();
     if (rt.isNotEmpty && studio.isNotEmpty) return '$rt · $studio';
     if (rt.isNotEmpty) return rt;

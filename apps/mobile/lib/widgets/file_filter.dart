@@ -66,18 +66,23 @@ class FileFilterState {
   }
 
   String get summary {
+    String bounds(int? min, int? max) {
+      if (min == null) return '≤ $max';
+      if (max == null) return '≥ $min';
+      return '$min–$max';
+    }
     final parts = <String>[];
     if (sizeKnown == 'no') {
       parts.add('大小未知');
     } else if (minMib != null || maxMib != null) {
-      parts.add('大小 ${minMib ?? ''}–${maxMib ?? ''} MiB');
+      parts.add('大小 ${bounds(minMib, maxMib)} MiB');
     } else if (sizeKnown == 'yes') {
       parts.add('大小已知');
     }
     if (durationKnown == 'no') {
       parts.add('时长未知');
     } else if (minMinutes != null || maxMinutes != null) {
-      parts.add('时长 ${minMinutes ?? ''}–${maxMinutes ?? ''} 分');
+      parts.add('时长 ${bounds(minMinutes, maxMinutes)} 分');
     } else if (durationKnown == 'yes') {
       parts.add('时长已知');
     }

@@ -2653,8 +2653,8 @@ class _DetailPageState extends State<DetailPage> {
                                       Expanded(
                                         child: GlassCapsule(
                                           label: app.findOfflineTask(widget.canonicalKey)?.status == 'done'
-                                              ? '已缓存'
-                                              : '下载',
+                                              ? '本机已缓存'
+                                              : '本机离线',
                                           icon: Icons.download_rounded,
                                           active: app.findOfflineTask(widget.canonicalKey)?.status == 'done',
                                           onTap: () {
@@ -2733,7 +2733,7 @@ class _DetailPageState extends State<DetailPage> {
                                         ),
                                       if (showLocalCopyEntry)
                                         GlassCapsule(
-                                          label: '本地保存',
+                                          label: '存到电脑或 NAS',
                                           icon: Icons.storage_rounded,
                                           fontSize: 11.5,
                                           onTap: () => _openLocalCopySheet(

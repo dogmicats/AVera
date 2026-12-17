@@ -532,6 +532,18 @@ class _LivePortraitTaskStatus {
   }
 }
 
+class _WorksPageResult {
+  const _WorksPageResult({
+    required this.items,
+    required this.total,
+    required this.ok,
+  });
+
+  final List<MediaItem> items;
+  final int total;
+  final bool ok;
+}
+
 /// Living Actor Universe Detail Page (生涯曲线 / 人设衣橱 / 反差 3D 翻卡盲盒 / 写真画廊 / 共演).
 class ActorDetailPage extends StatefulWidget {
   const ActorDetailPage({super.key, required this.actorId, required this.actorName, this.onPortraitChanged});
@@ -545,10 +557,18 @@ class ActorDetailPage extends StatefulWidget {
 
 class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingObserver {
   static const Duration _livePortraitPollInterval = Duration(seconds: 3);
+  static const int _worksPageSize = 30;
 
+  final ScrollController _scrollCtrl = ScrollController();
   Map<String, dynamic> _detail = const {};
   Map<String, dynamic> _universe = const {};
   List<MediaItem> _works = const [];
+  int? _worksTotal;
+  int _worksOffset = 0;
+  bool _worksHasMore = false;
+  bool _worksLoadingMore = false;
+  bool _worksInitialFailed = false;
+  String _worksError = '';
   List<ContrastPair> _blindbox = const [];
   List<String> _gallery = const [];
   List<ActorStill> _stills = const [];
@@ -577,6 +597,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
   bool _liveSheetOpen = false;
   String? _sessionKey;
   int _loadSeq = 0;
+  int _worksReqSeq = 0;
   int _livePortraitSeq = 0;
   int _livePortraitActionSeq = 0;
   int _taskFetchToken = 0;
@@ -589,6 +610,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _scrollCtrl.addListener(_onScroll);
   }
 
   @override
@@ -611,6 +633,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
     if (nextKey != _sessionKey) {
       _sessionKey = nextKey;
       _loadSeq++;
+      _worksReqSeq++;
       _livePortraitSeq++;
       _livePortraitActionSeq++;
       _taskFetchToken++;
@@ -638,6 +661,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
     super.didUpdateWidget(oldWidget);
     if (oldWidget.actorId != widget.actorId || oldWidget.actorName != widget.actorName) {
       _loadSeq++;
+      _worksReqSeq++;
       _livePortraitSeq++;
       _livePortraitActionSeq++;
       _taskFetchToken++;
@@ -653,9 +677,12 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
   @override
   void dispose() {
     _stopLivePortraitPollTimer();
+    _scrollCtrl.removeListener(_onScroll);
+    _scrollCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _liveSheetTick.dispose();
     _loadSeq++;
+    _worksReqSeq++;
     _livePortraitSeq++;
     _livePortraitActionSeq++;
     _taskFetchToken++;
@@ -668,6 +695,12 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
     _detail = const {};
     _universe = const {};
     _works = const [];
+    _worksTotal = null;
+    _worksOffset = 0;
+    _worksHasMore = false;
+    _worksLoadingMore = false;
+    _worksInitialFailed = false;
+    _worksError = '';
     _blindbox = const [];
     _gallery = const [];
     _syncStillView(const []);
@@ -718,6 +751,138 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
     setState(() => _blindbox = next);
   }
 
+  Map<String, String>? _worksQuery({int offset = 0}) {
+    final name = widget.actorName.trim();
+    final Map<String, String> query;
+    if (widget.actorId > 0) {
+      query = {'actor_id': '${widget.actorId}'};
+    } else if (name.isNotEmpty) {
+      query = {'actor': name};
+    } else {
+      return null;
+    }
+    query['limit'] = '$_worksPageSize';
+    if (offset > 0) {
+      query['offset'] = '$offset';
+    }
+    return query;
+  }
+
+  static List<MediaItem> _mergeUniqueWorks(
+    List<MediaItem> existing,
+    List<MediaItem> incoming,
+  ) {
+    final seenIds = <int>{};
+    final seenKeys = <String>{};
+    final out = <MediaItem>[];
+    void addAll(List<MediaItem> list) {
+      for (final item in list) {
+        final hasId = item.id > 0;
+        final ck = item.canonicalKey.trim();
+        if (hasId && seenIds.contains(item.id)) continue;
+        if (ck.isNotEmpty && seenKeys.contains(ck)) continue;
+        if (hasId) seenIds.add(item.id);
+        if (ck.isNotEmpty) seenKeys.add(ck);
+        out.add(item);
+      }
+    }
+
+    addAll(existing);
+    addAll(incoming);
+    return out;
+  }
+
+  Future<_WorksPageResult> _fetchWorksPage(
+    AveraApiClient api, {
+    required int offset,
+  }) async {
+    final query = _worksQuery(offset: offset);
+    if (query == null) {
+      return const _WorksPageResult(items: <MediaItem>[], total: 0, ok: true);
+    }
+    try {
+      final res = await api.listCatalogItems(query);
+      return _WorksPageResult(items: res.items, total: res.total, ok: true);
+    } catch (_) {
+      return const _WorksPageResult(items: <MediaItem>[], total: 0, ok: false);
+    }
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients ||
+        _loading ||
+        _worksLoadingMore ||
+        !_worksHasMore ||
+        _worksError.isNotEmpty) {
+      return;
+    }
+    final pos = _scrollCtrl.position;
+    if (pos.maxScrollExtent - pos.pixels <= 320) {
+      _loadMoreWorks();
+    }
+  }
+
+  Future<void> _loadMoreWorks({bool reset = false, bool fromUser = false}) async {
+    if (_loading || _worksLoadingMore) return;
+    if (!reset) {
+      if (!_worksHasMore) return;
+      if (!fromUser && _worksError.isNotEmpty) return;
+    }
+    final app = AveraAppScope.of(context);
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (sessionKey.isEmpty) return;
+    final reqOffset = reset ? 0 : _worksOffset;
+    if (_worksQuery(offset: reqOffset) == null) return;
+
+    final reqSeq = ++_worksReqSeq;
+    final loadSeq = _loadSeq;
+    final targetActorId = widget.actorId;
+    final targetActorName = widget.actorName;
+
+    setState(() {
+      _worksLoadingMore = true;
+      _worksError = '';
+    });
+
+    final res = await _fetchWorksPage(app.api, offset: reqOffset);
+    if (!mounted ||
+        reqSeq != _worksReqSeq ||
+        loadSeq != _loadSeq ||
+        targetActorId != widget.actorId ||
+        targetActorName != widget.actorName ||
+        !app.isLoggedIn ||
+        app.api.sessionKey != sessionKey) {
+      return;
+    }
+
+    if (!res.ok) {
+      setState(() {
+        _worksLoadingMore = false;
+        if (reset) {
+          _worksInitialFailed = true;
+          _worksError = '作品列表加载失败，请重试';
+        } else {
+          _worksError = '加载更多失败，请重试';
+        }
+      });
+      return;
+    }
+
+    final base = reset ? const <MediaItem>[] : _works;
+    final merged = _mergeUniqueWorks(base, res.items);
+    final nextOffset = reqOffset + res.items.length;
+    final effectiveTotal = res.total > merged.length ? res.total : merged.length;
+    setState(() {
+      _works = merged;
+      _worksTotal = effectiveTotal;
+      _worksOffset = nextOffset;
+      _worksHasMore = res.items.isNotEmpty && nextOffset < effectiveTotal;
+      _worksInitialFailed = false;
+      _worksLoadingMore = false;
+      _worksError = '';
+    });
+  }
+
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
     final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
@@ -731,7 +896,13 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
       return;
     }
     final seq = ++_loadSeq;
-    setState(() => _loading = true);
+    _worksReqSeq++;
+    setState(() {
+      _loading = true;
+      _worksLoadingMore = false;
+      _worksInitialFailed = false;
+      _worksError = '';
+    });
     try {
       final actor = widget.actorId > 0
           ? app.api.getJson('/api/v1/actors/${widget.actorId}').catchError((_) => <String, dynamic>{})
@@ -743,12 +914,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
                 .getJson('/api/v1/actors/${Uri.encodeComponent(widget.actorName)}/universe')
                 .catchError((_) => <String, dynamic>{})
             : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
-        widget.actorName.isNotEmpty
-            ? app.api
-                .listCatalogItems({'actor': widget.actorName, 'limit': '30'})
-                .then((r) => r.items)
-                .catchError((_) => <MediaItem>[])
-            : Future<List<MediaItem>>.value(const <MediaItem>[]),
+        _fetchWorksPage(app.api, offset: 0),
         actor.then((data) {
           final gender = '${data['gender'] ?? ''}'.trim().toLowerCase();
           if (widget.actorName.isEmpty || const {'male', 'm', '男'}.contains(gender) ||
@@ -769,7 +935,20 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
       }
       final det = _asMap(results[0]);
       final uni = _asMap(results[1]);
-      final works = results[2] is List<MediaItem> ? results[2] as List<MediaItem> : const <MediaItem>[];
+      final worksRes = results[2] is _WorksPageResult
+          ? results[2] as _WorksPageResult
+          : const _WorksPageResult(items: <MediaItem>[], total: 0, ok: false);
+      final works = worksRes.ok
+          ? _mergeUniqueWorks(const <MediaItem>[], worksRes.items)
+          : const <MediaItem>[];
+      final worksTotal = worksRes.ok
+          ? (worksRes.total > works.length ? worksRes.total : works.length)
+          : null;
+      final worksOffset = worksRes.ok ? worksRes.items.length : 0;
+      final worksHasMore = worksRes.ok &&
+          worksRes.items.isNotEmpty &&
+          worksTotal != null &&
+          worksOffset < worksTotal;
       final rawBlindbox =
           results[3] is List<ContrastPair> ? results[3] as List<ContrastPair> : const <ContrastPair>[];
       final blindbox = rawBlindbox
@@ -790,6 +969,12 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
         _detail = det;
         _universe = uni;
         _works = works;
+        _worksTotal = worksTotal;
+        _worksOffset = worksOffset;
+        _worksHasMore = worksHasMore;
+        _worksInitialFailed = !worksRes.ok;
+        _worksLoadingMore = false;
+        _worksError = worksRes.ok ? '' : '作品列表加载失败，请重试';
         _blindbox = blindbox;
         _fav = det['is_favorite'] == true || det['favorite'] == true;
         _gallery = gallery;
@@ -808,7 +993,16 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
         _fetchLivePortraitTask(initial: isInitialTaskCheck);
       }
     } catch (_) {
-      if (mounted && seq == _loadSeq) setState(() => _loading = false);
+      if (mounted && seq == _loadSeq) {
+        setState(() {
+          _loading = false;
+          _worksLoadingMore = false;
+          if (_worksTotal == null) {
+            _worksInitialFailed = true;
+            _worksError = '作品列表加载失败，请重试';
+          }
+        });
+      }
     }
   }
 
@@ -1873,6 +2067,33 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
         _failedLivePortraitUrl != resolvedLivePortrait;
     final liveActive =
         !_loading && app.isLoggedIn && (ModalRoute.of(context)?.isCurrent ?? true);
+    final textScale =
+        MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.5).toDouble();
+    final gridAspectRatio =
+        textScale > 1.05 ? (0.47 / (0.85 + 0.15 * textScale)) : 0.47;
+    final spanLabel = hasSpan
+        ? '活跃年份 ${span['from_year']}–${span['to_year']}'
+        : '';
+    final String headerSubtitle;
+    if (_loading) {
+      headerSubtitle = spanLabel.isNotEmpty ? spanLabel : '正在加载作品…';
+    } else if (_worksTotal == null) {
+      if (_worksInitialFailed) {
+        headerSubtitle =
+            spanLabel.isNotEmpty ? '$spanLabel · 作品加载失败' : '作品加载失败';
+      } else {
+        headerSubtitle = spanLabel;
+      }
+    } else {
+      final total = _worksTotal!;
+      headerSubtitle =
+          spanLabel.isNotEmpty ? '$spanLabel · $total 部' : '$total 部作品';
+    }
+    final worksCountLabel = _worksTotal != null
+        ? '${_worksTotal!} 部'
+        : (_worksLoadingMore
+            ? '加载中…'
+            : (_worksInitialFailed ? '加载失败' : ''));
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -1881,9 +2102,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
           children: [
             NavHeader(
               title: widget.actorName,
-              subtitle: hasSpan
-                  ? '活跃年份 ${span['from_year']}–${span['to_year']} · ${_works.length} 部'
-                  : '${_works.length} 部作品',
+              subtitle: headerSubtitle,
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -1906,6 +2125,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
               child: _loading
                   ? Center(child: CircularProgressIndicator(color: pal.accent))
                   : ListView(
+                      controller: _scrollCtrl,
                       padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
                       children: [
                         // Header Profile Card
@@ -2220,30 +2440,139 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
 
                         // Works Grid
                         const SizedBox(height: 18),
-                        SectionHead(title: '全部作品', count: '${_works.length} 部'),
+                        SectionHead(title: '全部作品', count: worksCountLabel),
                         const SizedBox(height: 10),
-                        GridView.builder(
-                          shrinkWrap: true,
-                          physics: const NeverScrollableScrollPhysics(),
-                          itemCount: _works.length,
-                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 3,
-                            crossAxisSpacing: 10,
-                            mainAxisSpacing: 12,
-                            childAspectRatio: 0.49,
-                          ),
-                          itemBuilder: (_, i) => PosterCard(
-                            item: _works[i],
-                            onTap: () => Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => DetailPage(
-                                  canonicalKey: _works[i].canonicalKey,
-                                  previewItem: _works[i],
+                        if (_worksInitialFailed && _works.isEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+                            decoration: BoxDecoration(
+                              color: pal.card,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: AveraTokens.stroke),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    _worksError.isNotEmpty ? _worksError : '作品列表加载失败，请重试',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      color: AveraTokens.textDim,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                GlassCapsule(
+                                  label: _worksLoadingMore ? '加载中…' : '重试',
+                                  icon: Icons.refresh_rounded,
+                                  fontSize: 11.5,
+                                  padH: 10,
+                                  padV: 6,
+                                  onTap: _worksLoadingMore
+                                      ? null
+                                      : () => _loadMoreWorks(reset: true, fromUser: true),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (_works.isNotEmpty) ...[
+                          GridView.builder(
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            itemCount: _works.length,
+                            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 3,
+                              crossAxisSpacing: 10,
+                              mainAxisSpacing: 12,
+                              childAspectRatio: gridAspectRatio,
+                            ),
+                            itemBuilder: (_, i) => PosterCard(
+                              item: _works[i],
+                              showFileFact: true,
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => DetailPage(
+                                    canonicalKey: _works[i].canonicalKey,
+                                    previewItem: _works[i],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
+                          if (_worksLoadingMore) ...[
+                            const SizedBox(height: 14),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: pal.accent,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                const Text(
+                                  '正在加载更多作品…',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: AveraTokens.textDim,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ] else if (_worksError.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _worksError,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: AveraTokens.textDim,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                GlassCapsule(
+                                  label: '重试',
+                                  icon: Icons.refresh_rounded,
+                                  fontSize: 11.5,
+                                  padH: 10,
+                                  padV: 5,
+                                  onTap: () => _loadMoreWorks(fromUser: true),
+                                ),
+                              ],
+                            ),
+                          ] else if (_worksHasMore) ...[
+                            const SizedBox(height: 12),
+                            Center(
+                              child: GlassCapsule(
+                                label: '加载更多 (${_works.length}/${_worksTotal ?? _works.length})',
+                                icon: Icons.expand_more_rounded,
+                                fontSize: 11.5,
+                                padH: 12,
+                                padV: 6,
+                                onTap: () => _loadMoreWorks(fromUser: true),
+                              ),
+                            ),
+                          ],
+                        ] else if (_worksTotal == 0)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 12),
+                            child: Text(
+                              '暂无作品',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: AveraTokens.textFaint,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
             ),

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../pages/detail_page.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
@@ -197,6 +198,7 @@ class _WritingActivityProfileRowState extends State<WritingActivityProfileRow>
     super.didChangeDependencies();
     final wasCurrent = _routeCurrent;
     _routeCurrent =
+        !ExperienceFocusBoundary.isOccludedOf(context) &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
         TickerMode.valuesOf(context).enabled;
     final app = AveraAppScope.of(context);
@@ -471,6 +473,7 @@ class _WritingActivityPageState extends State<WritingActivityPage>
     super.didChangeDependencies();
     final wasCurrent = _routeCurrent;
     _routeCurrent =
+        !ExperienceFocusBoundary.isOccludedOf(context) &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
         TickerMode.valuesOf(context).enabled;
     final app = AveraAppScope.of(context);

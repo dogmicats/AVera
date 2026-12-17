@@ -157,7 +157,9 @@ class _PosterCardState extends State<PosterCard> {
     CoverHint h,
     AveraPalette pal, {
     bool hasCaption = false,
+    String? detailOverride,
   }) {
+    final detail = detailOverride ?? h.detail;
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.25,
       child: LayoutBuilder(
@@ -216,10 +218,10 @@ class _PosterCardState extends State<PosterCard> {
                     ),
                   ),
                 ],
-                if (!hasCaption && !compact && h.detail.isNotEmpty) ...[
+                if (!hasCaption && !compact && detail.isNotEmpty) ...[
                   const SizedBox(height: 4),
                   Text(
-                    h.detail,
+                    detail,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -239,7 +241,7 @@ class _PosterCardState extends State<PosterCard> {
   String _formatFileFactLine(
     MediaItem item,
     bool simpleCaption,
-    CoverHint? hint,
+    String hintDetail,
     String displayTitle,
   ) {
     final f = item.fileFact;
@@ -247,13 +249,21 @@ class _PosterCardState extends State<PosterCard> {
     final b = f.displayBytes;
     final s = f.displaySeconds;
     final p = f.displayParts;
-    final dur = s == null ? '' : (s >= 60 ? '${(s / 60).round()}分' : '<1分');
+    final validBytes = (b != null && b > 0) ? b : null;
+    final validSec = (s != null && s > 0) ? s : null;
+    final sizeSeg = validBytes == null ? '' : validBytes >= 1048576 && validBytes < 10485760
+        ? '${double.parse((validBytes / 1048576).toStringAsFixed(2))} MiB'
+        : sizeText(validBytes);
+    final dur =
+        validSec == null
+            ? ''
+            : (validSec >= 60 ? '${(validSec / 60).round()}分' : '$validSec秒');
     final parts = <String>[];
-    if (b == null && s == null) {
+    if (validBytes == null && validSec == null) {
       parts.add('大小/时长未知');
     } else {
-      parts.add(b != null ? sizeText(b) : '大小未知');
-      parts.add(s != null ? dur : '时长未知');
+      parts.add(validBytes != null ? sizeSeg : '大小未知');
+      parts.add(validSec != null ? dur : '时长未知');
     }
     if (p > 1) {
       parts.add('$p段合');
@@ -265,13 +275,22 @@ class _PosterCardState extends State<PosterCard> {
     if (!f.online && item.isOnline) {
       parts.add('离线');
     }
-    if (simpleCaption && hint != null && hint.detail.isNotEmpty) {
-      parts.removeWhere((seg) => hint.detail.contains(seg));
+    if (simpleCaption && hintDetail.isNotEmpty) {
+      final detailSegs = hintDetail
+          .split(RegExp(r'\s*·\s*'))
+          .map((seg) => seg.trim())
+          .where((seg) => seg.isNotEmpty)
+          .toSet();
+      parts.removeWhere((seg) => seg != sizeSeg && detailSegs.contains(seg));
     }
     return parts.join(' · ');
   }
 
-  String _formatDateLine(MediaItem item, bool simpleCaption, CoverHint? hint) {
+  String _formatDateLine(
+    MediaItem item,
+    bool simpleCaption,
+    String hintDetail,
+  ) {
     if (!widget.showDate) return '';
     if (widget.sortKey == 'first_source' && item.firstSourceAt.length >= 4) {
       return '首次文件 ${dateText(item.firstSourceAt)}';
@@ -284,8 +303,7 @@ class _PosterCardState extends State<PosterCard> {
       return '资料更新 ${dateText(item.metadataUpdatedAt)}';
     }
     if (item.releaseDate.length >= 4 &&
-        (!simpleCaption ||
-            !(hint?.detail.contains(dateText(item.releaseDate)) ?? false))) {
+        (!simpleCaption || !hintDetail.contains(dateText(item.releaseDate)))) {
       return dateText(item.releaseDate);
     }
     return '';
@@ -373,8 +391,22 @@ class _PosterCardState extends State<PosterCard> {
             : '';
     final ratio = item.history.progressRatio;
     final sc = scoreText(item.score);
-    final factLine = _formatFileFactLine(item, simpleCaption, hint, displayTitle);
-    final dateLine = _formatDateLine(item, simpleCaption, hint);
+    final hintDetail = widget.showFileFact && item.fileFact?.missing == false
+        ? (hint?.caption ?? hint?.detail ?? '')
+        : (hint?.detail ?? '');
+    final factLine = _formatFileFactLine(
+      item,
+      simpleCaption,
+      hintDetail,
+      displayTitle,
+    );
+    final dateLine = _formatDateLine(item, simpleCaption, hintDetail);
+    final hintCloud = hint?.cloud ?? false;
+    final showDetailRow =
+        simpleCaption &&
+        (hintDetail.isNotEmpty || (hintCloud && factLine.isEmpty));
+    final showCloudOnFact =
+        simpleCaption && hintCloud && !showDetailRow && factLine.isNotEmpty;
 
     final posterBox = Container(
       decoration: BoxDecoration(
@@ -389,12 +421,23 @@ class _PosterCardState extends State<PosterCard> {
             aspectRatio: 0.704,
             child:
                 hint != null && posterUrl.isEmpty
-                    ? _coverHintBox(hint, pal, hasCaption: simpleCaption)
+                    ? _coverHintBox(
+                      hint,
+                      pal,
+                      hasCaption: simpleCaption,
+                      detailOverride: hintDetail,
+                    )
                     : AveraCachedImage(
                       url: posterUrl,
                       fit: BoxFit.cover,
                       errorWidget:
-                          hint != null ? _coverHintBox(hint, pal) : null,
+                          hint != null
+                              ? _coverHintBox(
+                                hint,
+                                pal,
+                                detailOverride: hintDetail,
+                              )
+                              : null,
                     ),
           ),
 
@@ -557,11 +600,11 @@ class _PosterCardState extends State<PosterCard> {
                 ),
               ),
             ],
-            if (hint.detail.isNotEmpty || hint.cloud) ...[
+            if (showDetailRow) ...[
               const SizedBox(height: 3),
               Row(
                 children: [
-                  if (hint.cloud) ...[
+                  if (hintCloud) ...[
                     const Icon(
                       Icons.cloud_outlined,
                       size: 12,
@@ -571,7 +614,7 @@ class _PosterCardState extends State<PosterCard> {
                   ],
                   Flexible(
                     child: Text(
-                      hint.detail,
+                      hintDetail,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -620,19 +663,52 @@ class _PosterCardState extends State<PosterCard> {
             ),
           ],
           if (factLine.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              factLine,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 9.5,
-                color: (item.fileFact?.online ?? true)
-                    ? AveraTokens.textDim
-                    : AveraTokens.textFaint,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
+            SizedBox(
+              height:
+                  (simpleCaption && coverCaption.isEmpty && !showDetailRow)
+                      ? 4
+                      : 2,
             ),
+            if (showCloudOnFact)
+              Row(
+                children: [
+                  Icon(
+                    Icons.cloud_outlined,
+                    size: 12,
+                    color: (item.fileFact?.online ?? true)
+                        ? AveraTokens.textDim
+                        : AveraTokens.textFaint,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      factLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        color: (item.fileFact?.online ?? true)
+                            ? AveraTokens.textDim
+                            : AveraTokens.textFaint,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else
+              Text(
+                factLine,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 9.5,
+                  color: (item.fileFact?.online ?? true)
+                      ? AveraTokens.textDim
+                      : AveraTokens.textFaint,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
           ],
           if (dateLine.isNotEmpty) ...[
             const SizedBox(height: 2),

@@ -1,6 +1,7 @@
 import 'site_rules.dart';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../widgets/tonight.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -36,33 +37,28 @@ class _ProfilePageState extends State<ProfilePage> {
   String _loadedScopeKey = '';
 
   String _scopeKey(AveraAppState app) =>
-      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+      '${app.isLoggedIn ? 1 : 0}|${app.currentUser.id}|${app.api.sessionKey}';
 
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
-  }
+  bool _visible = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = AveraAppScope.of(context);
     final nextScope = _scopeKey(app);
-    if (_loadedScopeKey.isEmpty) {
-      _loadedScopeKey = nextScope;
-      return;
-    }
+    final active = !ExperienceFocusBoundary.isOccludedOf(context);
+    final refresh = active && (!_visible || _loadedScopeKey != nextScope);
+    _visible = active;
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
       _stats = const {};
       _digest = const {};
-      if (app.isLoggedIn) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _load();
-        });
-      }
+    }
+    if (refresh && app.isLoggedIn) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _visible && nextScope == _loadedScopeKey) _load();
+      });
     }
   }
 
@@ -293,7 +289,7 @@ class _ProfilePageState extends State<ProfilePage> {
                       pal,
                       icon: Icons.history_rounded,
                       title: '观看记录',
-                      subtitle: '${_stats['history'] ?? 0} 条 · 可续播',
+                      subtitle: _stats['history'] is int ? '${_stats['history']} 条 · 可续播' : '查看并续播',
                       onTap: () => _openSimpleMediaList(
                         '观看记录',
                         const {},

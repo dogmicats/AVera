@@ -137,10 +137,12 @@ class CoverHint {
     this.title = '',
     this.group = '',
     this.detail = '',
+    this.caption,
     this.variant = 0,
     this.cloud = false,
   });
   final String creator, title, group, detail;
+  final String? caption;
   final int variant;
   final bool cloud;
   static CoverHint? fromJson(dynamic raw) {
@@ -156,6 +158,7 @@ class CoverHint {
       title: field('title'),
       group: field('group'),
       detail: field('detail'),
+      caption: raw['caption'] is String ? field('caption') : null,
       variant: v % 6,
       cloud: raw['cloud'] == true || raw['cloud'] == 1,
     );
