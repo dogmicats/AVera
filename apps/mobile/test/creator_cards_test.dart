@@ -20,8 +20,10 @@ void main() {
       'Creator collages, library and offsite sources stay separate (admin $admin)',
       (tester) async {
         final paths = <String>[];
+        final queries = <Map<String, String>>[];
         final client = MockClient((req) async {
           paths.add(req.url.path);
+          queries.add(req.url.queryParameters);
           expect(req.url.host, 'fixture.invalid');
           expect(req.method, 'GET');
           const root = '/api/v1/creators';
@@ -37,6 +39,7 @@ void main() {
                     'id': 7,
                     'name': '主创甲',
                     'creator_kind': 'onlyfans',
+                    'aliases': ['主创别名'],
                     'item_count': 2,
                     'platform': '摄影周刊',
                     'preview_images': [
@@ -70,6 +73,9 @@ void main() {
                     'canonical_key': 'demo-one',
                     'title': '雨中漫步',
                     'number': 'DEMO-001',
+                    'source_summary': '场景 2 · 1:31 · 2 份片源',
+                    'latest_source_at': '2026-12-02T11:00:00Z',
+                    'release_date': '2021-05-06',
                   },
                 ],
               };
@@ -205,6 +211,24 @@ void main() {
         expect(find.textContaining('旧资料占位'), findsNothing);
         expect(find.textContaining('海边纪行'), findsWidgets);
         expect(find.textContaining('手持摄影'), findsWidgets);
+        expect(find.textContaining('场景 2'), findsOneWidget);
+        await press(find.text('新到片源'));
+        expect(queries.last['order'], 'latest_source');
+        expect(find.textContaining('2026-12-02'), findsOneWidget);
+        await press(find.text('发行时间'));
+        expect(queries.last['order'], 'release');
+        expect(find.textContaining('2021-05-06'), findsOneWidget);
+        await tester.enterText(find.byType(TextField), '主创');
+        await tester.pump(const Duration(milliseconds: 127));
+        await tester.enterText(find.byType(TextField), '主创别名');
+        await tester.pump(const Duration(milliseconds: 410));
+        await tester.pumpAndSettle();
+        expect(queries.last['q'], '主创别名');
+        expect(queries.where((e) => e['q'] == '主创'), isEmpty);
+        await press(find.text('新增片源'));
+        expect(queries.last['sort'], 'latest_source');
+        expect(queries.last['q'], '主创别名');
+        expect(find.textContaining('主创别名'), findsWidgets);
         await pump(1.8);
         expect(tester.takeException(), isNull);
         await press(find.text('站外热榜'));

@@ -150,9 +150,17 @@ export function fetchCreatorsV1(params: {
   return transport.request<Page<CreatorV1>>(`/api/v1/creators?${query}`);
 }
 
-export function fetchCreatorDetailV1(creatorId: number, ownedOnly = false, offset = 0) {
+export type CreatorDetailOrder = 'default' | 'latest_source' | 'release';
+
+export function fetchCreatorDetailV1(
+  creatorId: number,
+  ownedOnly = false,
+  offset = 0,
+  order: CreatorDetailOrder = 'default',
+) {
   const params = new URLSearchParams({ offset: String(offset), limit: '120' });
   if (ownedOnly) params.set('owned_only', 'true');
+  if (order !== 'default') params.set('order', order);
   return transport.request<{
     creator: CreatorV1; works: MediaItem[]; total?: number; has_more?: boolean;
   }>(`/api/v1/creators/${creatorId}?${params}`);

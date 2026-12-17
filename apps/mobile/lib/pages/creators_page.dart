@@ -41,9 +41,19 @@ class _CreatorWork {
     required this.title,
     this.coverHint,
     this.hasExplicitCover = false,
+    this.sourceSummary = '',
+    this.firstSourceAt = '',
+    this.latestSourceAt = '',
+    this.releaseDate = '',
   });
   final int id;
-  final String canonicalKey, number, title;
+  final String canonicalKey,
+      number,
+      title,
+      sourceSummary,
+      firstSourceAt,
+      latestSourceAt,
+      releaseDate;
   final CoverHint? coverHint;
   final bool hasExplicitCover;
 }
@@ -377,6 +387,21 @@ bool _shouldShowNumber(String number, String title) {
   return true;
 }
 
+final RegExp _kDateOnlyRe = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+final RegExp _kDatePrefixRe = RegExp(r'^\d{4}-\d{2}-\d{2}');
+
+String _formatWorkDate(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return '';
+  if (_kDateOnlyRe.hasMatch(s)) return s;
+  final dt = DateTime.tryParse(s);
+  if (dt != null) {
+    final l = dt.toLocal();
+    return '${l.year}-${l.month.toString().padLeft(2, '0')}-${l.day.toString().padLeft(2, '0')}';
+  }
+  return _kDatePrefixRe.firstMatch(s)?.group(0) ?? '';
+}
+
 List<_CreatorWork> _parseWorks(AveraApiClient api, Map<String, dynamic> obj) {
   final raw = obj['works'];
   if (raw is! List) return const [];
@@ -419,6 +444,16 @@ List<_CreatorWork> _parseWorks(AveraApiClient api, Map<String, dynamic> obj) {
         title: title.isNotEmpty ? title : (numStr.isNotEmpty ? numStr : '未命名作品'),
         coverHint: hint,
         hasExplicitCover: hasExplicitCover,
+        sourceSummary: _cleanText(m['source_summary']),
+        firstSourceAt:
+            m['first_source_at'] is String
+                ? (m['first_source_at'] as String).trim()
+                : '',
+        latestSourceAt:
+            m['latest_source_at'] is String
+                ? (m['latest_source_at'] as String).trim()
+                : '',
+        releaseDate: _cleanText(m['release_date']),
       ),
     );
   }
@@ -885,7 +920,13 @@ class _CreatorsPageState extends State<CreatorsPage>
       _saveBusyUris = <String>{},
       _saveDoneUris = <String>{};
   List<_SniffItem> _sniffItems = const [];
+  final TextEditingController _libSearchCtrl = TextEditingController();
+  final ScrollController _libScrollCtrl = ScrollController();
+  Timer? _libSearchTimer;
   String _activeTab = 'library',
+      _libQuery = '',
+      _libSort = 'count_desc',
+      _worksOrder = 'default',
       _libError = '',
       _worksError = '',
       _worksMoreError = '',
@@ -948,6 +989,7 @@ class _CreatorsPageState extends State<CreatorsPage>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
+      _libSearchTimer?.cancel();
       _choicesSeq++;
       _saveSeq++;
       _downloadChoices = null;
@@ -985,6 +1027,9 @@ class _CreatorsPageState extends State<CreatorsPage>
     _epoch++;
     _choicesSeq++;
     _saveSeq++;
+    _libSearchTimer?.cancel();
+    _libSearchCtrl.dispose();
+    _libScrollCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1019,6 +1064,7 @@ class _CreatorsPageState extends State<CreatorsPage>
     _worksSeq++;
     _expandedLibId = -1;
     _expandedLibDetail = null;
+    _worksOrder = 'default';
     _worksList = const [];
     _worksLoading = false;
     _worksLoadingMore = false;
@@ -1032,9 +1078,13 @@ class _CreatorsPageState extends State<CreatorsPage>
   }
 
   void _resetState() {
+    _libSearchTimer?.cancel();
     _closeSniff(notify: false);
     _clearWorksState();
     _libTotal = _discTotal = _libOffset = _discOffset = 0;
+    _libQuery = '';
+    _libSort = 'count_desc';
+    _libSearchCtrl.clear();
     _epoch++;
     _tabEpoch++;
     _choicesSeq++;
@@ -1063,8 +1113,14 @@ class _CreatorsPageState extends State<CreatorsPage>
 
   void _switchTab(String next) {
     if (_activeTab == next) return;
+    final pendingSearch = _libSearchTimer?.isActive == true;
+    _libSearchTimer?.cancel();
     setState(() {
       _closeSniff(notify: false);
+      if (pendingSearch) {
+        _libQuery = _libSearchCtrl.text.trim();
+        _libLoaded = false;
+      }
       _activeTab = next;
       _tabEpoch++;
       _feedbackText = '';
@@ -1151,6 +1207,8 @@ class _CreatorsPageState extends State<CreatorsPage>
                   'limit': '48',
                   'offset': '$offset',
                   'owned_only': 'true',
+                  'sort': _libSort,
+                  if (_libQuery.isNotEmpty) 'q': _libQuery,
                 },
               )
               : await app.api.getJson(
@@ -1245,7 +1303,38 @@ class _CreatorsPageState extends State<CreatorsPage>
     return 'nt:${w.number}|${w.title}';
   }
 
-  Future<void> _loadWorks(_LibCreator item, {bool append = false}) async {
+  void _onLibSearchChanged(String raw) {
+    setState(() {});
+    _libSearchTimer?.cancel();
+    final next = raw.trim();
+    if (next == _libQuery) return;
+    _libSearchTimer = Timer(const Duration(milliseconds: 320), () {
+      if (!mounted || _activeTab != 'library') return;
+      _applyLibFilter(query: next);
+    });
+  }
+
+  void _applyLibFilter({String? query, String? sort, bool force = false}) {
+    _libSearchTimer?.cancel();
+    final nextQ = query ?? _libSearchCtrl.text.trim();
+    final nextSort = sort ?? _libSort;
+    final changed = nextQ != _libQuery || nextSort != _libSort;
+    if (!force && !changed && _libLoaded && _libError.isEmpty) return;
+    setState(() {
+      _libQuery = nextQ;
+      _libSort = nextSort;
+    });
+    if (changed && _libScrollCtrl.hasClients) {
+      _libScrollCtrl.jumpTo(0);
+    }
+    _loadTab('library');
+  }
+
+  Future<void> _loadWorks(
+    _LibCreator item, {
+    bool append = false,
+    String? order,
+  }) async {
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
     if (append) {
@@ -1256,6 +1345,9 @@ class _CreatorsPageState extends State<CreatorsPage>
         return;
       }
     }
+    final reqOrder =
+        order ??
+        (append || _expandedLibId == item.id ? _worksOrder : 'default');
     final e = _epoch,
         t = _tabEpoch,
         scope = _scopeKey(app),
@@ -1269,6 +1361,7 @@ class _CreatorsPageState extends State<CreatorsPage>
       } else {
         _expandedLibId = targetId;
         _expandedLibDetail = item;
+        _worksOrder = reqOrder;
         _worksList = const [];
         _worksLoading = true;
         _worksLoadingMore = false;
@@ -1288,12 +1381,14 @@ class _CreatorsPageState extends State<CreatorsPage>
           'owned_only': 'true',
           'limit': '$_kWorksPageSize',
           'offset': '$offset',
+          'order': reqOrder,
         },
       );
       if (!_reqAlive(e, scope) ||
           t != _tabEpoch ||
           seq != _worksSeq ||
-          _expandedLibId != targetId) {
+          _expandedLibId != targetId ||
+          _worksOrder != reqOrder) {
         return;
       }
       if (!mounted) return;
@@ -1354,7 +1449,8 @@ class _CreatorsPageState extends State<CreatorsPage>
       if (!_reqAlive(e, scope) ||
           t != _tabEpoch ||
           seq != _worksSeq ||
-          _expandedLibId != targetId) {
+          _expandedLibId != targetId ||
+          _worksOrder != reqOrder) {
         return;
       }
       final msg = _safeError(
@@ -1609,10 +1705,20 @@ class _CreatorsPageState extends State<CreatorsPage>
 
   String _subtitleText() =>
       _activeTab == 'library'
-          ? (_libLoaded ? '片库 $_libTotal 位' : '片库创作者与作品')
+          ? (_libLoaded
+              ? (_libQuery.isNotEmpty ? '匹配 $_libTotal 位' : '片库 $_libTotal 位')
+              : '片库创作者与作品')
           : (_discLoaded ? '未收录 $_discTotal 位' : '发现未收录创作者');
 
   String _libSubline(_LibCreator item) {
+    if (_libQuery.isNotEmpty) {
+      final q = _libQuery.toLowerCase();
+      if (!item.name.toLowerCase().contains(q)) {
+        for (final a in [...item.aliases, ...item.handles]) {
+          if (a.toLowerCase().contains(q)) return '别名：$a';
+        }
+      }
+    }
     if (item.platform.isNotEmpty) return item.platform;
     if (item.styleTags.isNotEmpty) return item.styleTags.take(2).join(' · ');
     return '';
@@ -1923,6 +2029,22 @@ class _CreatorsPageState extends State<CreatorsPage>
     return _worksList.isNotEmpty ? '已显示 ${_worksList.length} 部' : '';
   }
 
+  String _workDateLabel(_CreatorWork w) {
+    final latest = _formatWorkDate(w.latestSourceAt);
+    final first = _formatWorkDate(w.firstSourceAt);
+    final rel = _formatWorkDate(w.releaseDate);
+    if (_worksOrder == 'latest_source') {
+      if (latest.isNotEmpty) return '新增 $latest';
+      if (first.isNotEmpty) return '首次 $first';
+      return '';
+    }
+    if (_worksOrder == 'release') return rel.isNotEmpty ? '发行 $rel' : '';
+    if (rel.isNotEmpty) return '发行 $rel';
+    if (latest.isNotEmpty) return '新增 $latest';
+    if (first.isNotEmpty) return '首次 $first';
+    return '';
+  }
+
   Widget _buildWorkRow(AveraPalette pal, _CreatorWork w) {
     final hint = w.hasExplicitCover ? null : w.coverHint;
     final primaryTitle =
@@ -1940,7 +2062,8 @@ class _CreatorsPageState extends State<CreatorsPage>
                 hint.detail.trim().toLowerCase() != primaryNorm &&
                 hint.detail.trim().toLowerCase() !=
                     groupText.trim().toLowerCase()
-            ? hint.detail
+            ? hint.detail.split(' · ').where((bit) =>
+                bit != w.releaseDate && bit != w.sourceSummary).join(' · ')
             : '';
     final isCloud = hint?.cloud == true;
     final showCloudOnly =
@@ -1950,6 +2073,17 @@ class _CreatorsPageState extends State<CreatorsPage>
         (groupText.isNotEmpty || detailText.isNotEmpty || showCloudOnly);
     final showNumber =
         hint == null && _shouldShowNumber(w.number, primaryTitle);
+    final dateLabel = _workDateLabel(w);
+    final summaryText =
+        w.sourceSummary.isNotEmpty &&
+                w.sourceSummary.trim().toLowerCase() !=
+                    detailText.trim().toLowerCase()
+            ? w.sourceSummary
+            : '';
+    final factLine = <String>[
+      if (summaryText.isNotEmpty) summaryText,
+      if (dateLabel.isNotEmpty) dateLabel,
+    ].join(' · ');
     final accentBarColor =
         hint != null ? (hint.variant.isEven ? pal.accent : pal.accent2) : null;
 
@@ -1970,7 +2104,7 @@ class _CreatorsPageState extends State<CreatorsPage>
               if (accentBarColor != null) ...[
                 Container(
                   width: 3,
-                  height: showHintMeta ? 30 : 18,
+                  height: (showHintMeta || factLine.isNotEmpty) ? 30 : 18,
                   decoration: BoxDecoration(
                     color: accentBarColor,
                     borderRadius: BorderRadius.circular(2),
@@ -2098,6 +2232,19 @@ class _CreatorsPageState extends State<CreatorsPage>
                         style: const TextStyle(
                           fontSize: 10.5,
                           color: AveraTokens.textFaint,
+                        ),
+                      ),
+                    ],
+                    if (factLine.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        factLine,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          color: AveraTokens.textFaint,
+                          fontFeatures: [FontFeature.tabularFigures()],
                         ),
                       ),
                     ],
@@ -2259,6 +2406,29 @@ class _CreatorsPageState extends State<CreatorsPage>
                             ],
                           ),
                         ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final opt in const [
+                        ('default', '默认'),
+                        ('latest_source', '新到片源'),
+                        ('release', '发行时间'),
+                      ])
+                        _pillBtn(
+                          opt.$2,
+                          pal,
+                          active: _worksOrder == opt.$1,
+                          onTap: () {
+                            if (_worksOrder == opt.$1 && _worksError.isEmpty) {
+                              return;
+                            }
+                            _loadWorks(active, order: opt.$1);
+                          },
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   if (_worksLoading && _worksList.isEmpty)
@@ -2700,6 +2870,94 @@ class _CreatorsPageState extends State<CreatorsPage>
     );
   }
 
+  Widget _buildLibControls(AveraPalette pal) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      AveraTokens.pagePad,
+      0,
+      AveraTokens.pagePad,
+      8,
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+          decoration: BoxDecoration(
+            color: pal.card,
+            borderRadius: BorderRadius.circular(AveraTokens.rImg),
+            border: Border.all(color: AveraTokens.stroke, width: 0.75),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.search_rounded,
+                size: 16,
+                color: AveraTokens.textFaint,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: TextField(
+                  controller: _libSearchCtrl,
+                  textInputAction: TextInputAction.search,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: AveraTokens.textPrimary,
+                  ),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    border: InputBorder.none,
+                    hintText: '搜创作者名称或别名',
+                    hintStyle: TextStyle(
+                      fontSize: 12,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                  onChanged: _onLibSearchChanged,
+                  onSubmitted: (v) => _applyLibFilter(query: v.trim()),
+                ),
+              ),
+              if (_libSearchCtrl.text.isNotEmpty || _libQuery.isNotEmpty)
+                GestureDetector(
+                  onTap: () {
+                    _libSearchCtrl.clear();
+                    _applyLibFilter(query: '');
+                  },
+                  behavior: HitTestBehavior.opaque,
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            _pillBtn(
+              '按作品数',
+              pal,
+              active: _libSort == 'count_desc',
+              onTap: () => _applyLibFilter(sort: 'count_desc'),
+            ),
+            _pillBtn(
+              '新增片源',
+              pal,
+              active: _libSort == 'latest_source',
+              onTap: () => _applyLibFilter(sort: 'latest_source'),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context),
@@ -2729,13 +2987,26 @@ class _CreatorsPageState extends State<CreatorsPage>
           onAction: () => _loadTab('library'),
         );
       } else if (_libItems.isEmpty) {
-        body = const AveraEmptyState(
-          icon: Icons.person_search_rounded,
-          title: '片库暂无创作者',
-          subtitle: '可切换至「站外热榜」浏览更多创作者资料。',
-        );
+        body =
+            _libQuery.isNotEmpty
+                ? AveraEmptyState(
+                  icon: Icons.person_search_rounded,
+                  title: '未找到匹配的片库创作者',
+                  subtitle: '可换个名称或别名再试，或清空搜索查看全部已收录创作者。',
+                  actionLabel: '清空搜索',
+                  onAction: () {
+                    _libSearchCtrl.clear();
+                    _applyLibFilter(query: '');
+                  },
+                )
+                : const AveraEmptyState(
+                  icon: Icons.person_search_rounded,
+                  title: '片库暂无创作者',
+                  subtitle: '可切换至「站外热榜」浏览更多创作者资料。',
+                );
       } else {
         body = ListView.separated(
+          controller: _libScrollCtrl,
           padding: const EdgeInsets.fromLTRB(
             AveraTokens.pagePad,
             2,
@@ -2822,11 +3093,30 @@ class _CreatorsPageState extends State<CreatorsPage>
                           _tabPill('站外热榜', 'discover', pal),
                         ],
                       ),
-                      _pillBtn('刷新', pal, onTap: () => _loadTab(_activeTab)),
+                      _pillBtn(
+                        '刷新',
+                        pal,
+                        onTap:
+                            () =>
+                                _activeTab == 'library'
+                                    ? _applyLibFilter(force: true)
+                                    : _loadTab(_activeTab),
+                      ),
                     ],
                   ),
                 ),
               ),
+              if (app.isLoggedIn && _activeTab == 'library')
+                _buildLibControls(pal),
+              if (app.isLoggedIn &&
+                  _activeTab == 'library' &&
+                  _libLoading &&
+                  _libItems.isNotEmpty)
+                LinearProgressIndicator(
+                  minHeight: 2,
+                  backgroundColor: pal.cardHi,
+                  valueColor: AlwaysStoppedAnimation<Color>(pal.accent),
+                ),
               if (_feedbackText.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(

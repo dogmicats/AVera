@@ -24,6 +24,8 @@ from urllib.parse import urlsplit
 
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.text_norm import norm_query
+from server.domains.file_facts import creator_works
 from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
 from server.domains.creator_visuals import is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
@@ -537,6 +539,20 @@ def _library_scope(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
     return f"library_key IN ({','.join('?' for _ in keys)})", tuple(keys)
 
 
+def _newest_files(conn, allowed, ids):
+    """Use file arrival, never profile refresh or the last library scan."""
+    from server.ingest.inventory import source_condition
+    if not ids:
+        return {}
+    visible, args = source_condition(allowed)
+    return dict(conn.execute(
+        "SELECT cs.item_id,MAX(COALESCE(NULLIF(so.replaced_at,''),cs.created_at)) "
+        "FROM catalog_sources cs LEFT JOIN source_observations so ON so.source_id=cs.id "
+        f"WHERE {visible} AND cs.item_id IN (SELECT value FROM json_each(?)) GROUP BY cs.item_id",
+        (*args, json.dumps(sorted(ids))),
+    ))
+
+
 def _visible_duplicates(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
     # A visible work can also have a private copy. Check both actual sources.
     if keys is None:
@@ -587,7 +603,7 @@ class CreatorHubService:
                 limit=limit, offset=offset, allowed_library_keys=allowed_library_keys,
             ),
             version=self.db.version("actors", "item_actors", "catalog_items", "catalog_sources",
-                                    "duplicate_candidates", "creator_blocklist", "group_members", "smart_groups"),
+                                    "duplicate_candidates", "creator_blocklist", "group_members", "smart_groups", "source_observations"),
         )
         # Refresh display-only profiles after the cached work query. Edits and locked
         # fields are never backfilled from a plugin, a hidden entry or another user.
@@ -666,7 +682,7 @@ class CreatorHubService:
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """List creators/performers with live work counts, duration, aliases, previews & duplicate badges."""
-        q_low = (q or "").strip().lower()
+        q_low = norm_query(q)
         ct_filter = (content_type or "").strip().lower()
         kind_filter = (creator_kind or "").strip().lower()
         visible, params = _visible_work(allowed_library_keys, owned_only)
@@ -686,6 +702,9 @@ class CreatorHubService:
                     continue
                 actor_items[int(row["actor_id"])].append(dict(row))
 
+            arrivals = _newest_files(cconn, allowed_library_keys, {
+                item["item_id"] for works in actor_items.values() for item in works
+            }) if sort == "latest_source" else {}
             # Count open perceptual duplicates per item_id
             dup_by_item: Counter[int] = Counter()
             for dr in cconn.execute(
@@ -734,8 +753,8 @@ class CreatorHubService:
             sh = str(a.get("social_handle") or "")
             als = _parse_aliases_json(a.get("aliases_json"))
             if q_low:
-                hay = f"{cname} {sh} {' '.join(als)}".lower()
-                if q_low not in hay:
+                hay = [norm_query(value) for value in (cname, sh, *als)]
+                if not any(q_low in value for value in hay):
                     continue
 
             if ckind != "jav_actor":
@@ -779,6 +798,8 @@ class CreatorHubService:
                 "_previews": previews,
                 "_works": [int(it["item_id"]) for it in items[:8]],
                 "item_count": len(items),
+                **({"latest_source_at": max((arrivals.get(it["item_id"], "") for it in items), default="")}
+                    if sort == "latest_source" else {}),
                 "total_duration_sec": tot_dur,
                 "open_duplicates": dup_hits,
                 "bio": _parse_bio_text(a.get("bio_json")),
@@ -788,7 +809,9 @@ class CreatorHubService:
                 "external_ids": json.loads(str(a.get("external_ids_json") or "{}")) if a.get("external_ids_json") else {},
             })
 
-        if sort == "recent":
+        if sort == "latest_source":
+            out.sort(key=lambda x: (x["latest_source_at"], x["id"]), reverse=True)
+        elif sort == "recent":
             out.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
         elif sort in ("name", "name_asc"):
             out.sort(key=lambda x: x["name"].lower())
@@ -862,6 +885,7 @@ class CreatorHubService:
         user_id: int | None = None,
         limit: int = 120,
         offset: int = 0,
+        order: str = "default",
     ) -> dict[str, Any]:
         visible, params = _visible_work(allowed_library_keys, owned_only)
         works_sql = ("SELECT ia.item_id FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
@@ -892,8 +916,14 @@ class CreatorHubService:
                 for it in fact_items:
                     it["_bundle"] = str(it.pop("_path") or "").replace(chr(92), "/").rpartition("/")[0]
                 fact_items = serial_order(fact_items, row["canonical_name"])
+            if order == "latest_source":
+                added = _newest_files(cconn, allowed_library_keys, {it["id"] for it in fact_items})
+                fact_items.sort(key=lambda it: (added.get(it["id"], ""), it["id"]), reverse=True)
+            elif order == "release":
+                fact_items.sort(key=lambda it: (it["release_date"] or "", it["id"]), reverse=True)
             items = fact_items[offset:offset + limit]
             by_id = {it["id"]: it for it in items}
+            facts = creator_works(cconn, by_id, allowed_library_keys, order)
             for attrs in cconn.execute(
                 "SELECT id,canonical_key,number,runtime_sec,studio,poster_path,fanart_path FROM catalog_items "
                 "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(by_id)),),
@@ -914,10 +944,11 @@ class CreatorHubService:
                 if sign_fn
                 else self._pub_url(str(it.get("poster_path") or it.get("fanart_path") or ""))
             )
-            if local and not (it["poster_path"] or it["fanart_path"]):
+            if (local or row["creator_kind"] in ("western_star", "western_performer")) and not (it["poster_path"] or it["fanart_path"]):
                 poster = ""
             works.append({
                 "id": iid,
+                **facts.get(iid, {}),
                 "canonical_key": str(it["canonical_key"]),
                 "number": str(it["number"]),
                 "title": str(it["title"]),
@@ -1457,8 +1488,8 @@ class CreatorHubService:
             else:
                 allowed_ids = None
             rows = cconn.execute(
-                "SELECT id, studio, poster_path, fanart_path FROM catalog_items "
-                "WHERE LOWER(COALESCE(content_type,'')) = ? AND TRIM(COALESCE(studio,'')) != '' "
+                "SELECT ci.id,ci.studio,ci.poster_path,ci.fanart_path FROM catalog_items ci "
+                f"WHERE {_NOT_PRIVATE} AND LOWER(COALESCE(ci.content_type,''))=? AND TRIM(COALESCE(ci.studio,''))!='' "
                 "ORDER BY release_date DESC, id DESC",
                 (ct_low,),
             ).fetchall()

@@ -201,6 +201,7 @@ export const LibraryPage: React.FC = () => {
   const setChannelView = (nextView: string, extra?: Record<string, string>) => {
     const next = new URLSearchParams(searchParams);
     next.delete('creator');
+    next.delete('creator_order');
     next.delete('unassigned');
     next.delete('dedup');
     if (nextView) next.set('view', nextView);
@@ -236,6 +237,7 @@ export const LibraryPage: React.FC = () => {
     next.delete('preset');
     next.delete('view');
     next.delete('creator');
+    next.delete('creator_order');
     next.delete('unassigned');
     next.delete('dedup');
     if (key || savedView?.contentType) next.set('ct', key);
@@ -387,6 +389,7 @@ export const LibraryPage: React.FC = () => {
   sourceParams.delete('group');
   sourceParams.delete('view');
   sourceParams.delete('creator');
+  sourceParams.delete('creator_order');
   sourceParams.delete('unassigned');
   sourceParams.delete('dedup');
   sourceParams.delete('preset');
@@ -1467,7 +1470,7 @@ export const LibraryPage: React.FC = () => {
             <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input value={q} onChange={(e) => setQ(e.target.value)}
               placeholder={
-                studioWallActive ? '搜索厂牌名…' : creatorKind ? '搜索网黄、演员名或别名…' : '搜番号 / 标题 / 演员…'
+                studioWallActive ? '搜索厂牌名…' : creatorKind === 'western_performer' ? '搜索演员或别名…' : creatorKind ? '搜索创作者或别名…' : '搜番号 / 标题 / 演员…'
               }
               aria-label="搜索媒体库"
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-[var(--bg-root)] border border-[var(--stroke)] text-sm placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]" />

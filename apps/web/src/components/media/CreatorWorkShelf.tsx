@@ -6,10 +6,18 @@ import {
   pickCoverVariant,
   type NormalizedCoverHint,
 } from '@/components/media/LibraryCoverHint';
+import type { CreatorDetailOrder } from '@/api/averaV1';
 import type { MediaItem } from '@/types/amane';
+
+type CreatorWorkItem = MediaItem & {
+  source_summary?: string;
+  latest_source_at?: string;
+  first_source_at?: string;
+};
 
 export interface CreatorWorkShelfProps {
   works: MediaItem[];
+  order?: CreatorDetailOrder;
   onOpen: (id: number) => void;
   onUnlink?: (id: number) => void;
   busy: boolean;
@@ -65,8 +73,10 @@ interface PreparedWork {
   tooltipTitle: string;
   group: string;
   releaseDate: string;
+  latestDate: string;
   studio: string;
   detail: string;
+  sourceSummary: string;
   cloud: boolean;
   indexMeta: string;
 }
@@ -92,6 +102,25 @@ function cleanMetaValue(raw: unknown): string {
   const value = cleanText(raw);
   if (!value || /^[-—–]+$/.test(value)) return '';
   return value;
+}
+
+function formatUtcDate(raw?: unknown): string {
+  const trimmed = cleanText(raw);
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const iso =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(trimmed) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const parsed = new Date(iso);
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
 }
 
 function collectWorkImageUrls(work: MediaItem): string[] {
@@ -157,6 +186,7 @@ function chooseMinColPx(items: PreparedWork[], collapsedGroup: boolean): number 
       : 0;
     const metaWeight = Math.max(
       measureVisualWeight(item.indexMeta || (item.cloud ? '网盘' : '')),
+      measureVisualWeight(item.sourceSummary),
       extraGroupWeight,
     );
     metaWeights.push(metaWeight);
@@ -232,12 +262,13 @@ function handleInteractiveKeyDown(
 const VisualWorkCard: React.FC<{
   prepared: PreparedWork;
   imageUrl: string;
+  order: CreatorDetailOrder;
   onOpen: (id: number) => void;
   onUnlink?: (id: number) => void;
   busy: boolean;
   onImageFail: (url: string) => void;
-}> = ({ prepared, imageUrl, onOpen, onUnlink, busy, onImageFail }) => {
-  const { work, visualTitle, releaseDate, studio, detail, cloud } = prepared;
+}> = ({ prepared, imageUrl, order, onOpen, onUnlink, busy, onImageFail }) => {
+  const { work, visualTitle, releaseDate, latestDate, studio, detail, sourceSummary, cloud } = prepared;
   const hasFooterPair = Boolean(releaseDate || studio);
   const hasFooterHint = !hasFooterPair && Boolean(detail || cloud);
 
@@ -287,7 +318,29 @@ const VisualWorkCard: React.FC<{
         >
           {visualTitle}
         </div>
-        {hasFooterPair ? (
+        {sourceSummary ? (
+          <div
+            className="text-[11px] text-[var(--ink)]/90 truncate tabular-nums leading-snug"
+            title={sourceSummary}
+          >
+            {sourceSummary}
+          </div>
+        ) : null}
+        {order === 'latest_source' ? (
+          <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums min-w-0">
+            <span className={latestDate ? 'shrink-0 text-[var(--ink)]' : 'shrink-0 text-[var(--text-faint)]'}>
+              {latestDate ? `新到 ${latestDate}` : '新到日期未知'}
+            </span>
+            {studio ? <span className="truncate">{studio}</span> : null}
+          </div>
+        ) : order === 'release' ? (
+          <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums min-w-0">
+            <span className={releaseDate ? 'shrink-0 text-[var(--ink)]' : 'shrink-0 text-[var(--text-faint)]'}>
+              {releaseDate || '发行日期未知'}
+            </span>
+            {studio ? <span className="truncate">{studio}</span> : null}
+          </div>
+        ) : hasFooterPair ? (
           <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums min-w-0">
             {releaseDate ? <span className="shrink-0">{releaseDate}</span> : null}
             {studio ? <span className="truncate">{studio}</span> : null}
@@ -308,14 +361,21 @@ const VisualWorkCard: React.FC<{
 const IndexWorkTile: React.FC<{
   prepared: PreparedWork;
   inGroupFolio: boolean;
+  order: CreatorDetailOrder;
   onOpen: (id: number) => void;
   onUnlink?: (id: number) => void;
   busy: boolean;
-}> = ({ prepared, inGroupFolio, onOpen, onUnlink, busy }) => {
-  const { work, variant, indexTitle, tooltipTitle, group, indexMeta, cloud } = prepared;
+}> = ({ prepared, inGroupFolio, order, onOpen, onUnlink, busy }) => {
+  const { work, variant, indexTitle, tooltipTitle, group, releaseDate, latestDate, sourceSummary, indexMeta, cloud } = prepared;
   const tone = INDEX_TONES[pickCoverVariant(variant)];
   const showInlineGroup = !inGroupFolio && Boolean(group) && group !== indexTitle;
-  const showMetaRow = Boolean(indexMeta || cloud);
+  const orderBadge =
+    order === 'latest_source'
+      ? (latestDate ? `新到 ${latestDate}` : '新到日期未知')
+      : order === 'release'
+        ? (releaseDate ? `发行 ${releaseDate}` : '发行日期未知')
+        : '';
+  const showMetaRow = Boolean(indexMeta || cloud || orderBadge);
   const surfaceStyle: React.CSSProperties = {
     backgroundColor: inGroupFolio
       ? 'color-mix(in srgb, var(--bg-root) 55%, var(--card))'
@@ -353,15 +413,30 @@ const IndexWorkTile: React.FC<{
         >
           {indexTitle}
         </div>
+        {sourceSummary ? (
+          <div
+            className="text-[11px] text-[var(--ink)]/90 truncate tabular-nums leading-tight pt-0.5"
+            title={sourceSummary}
+          >
+            {sourceSummary}
+          </div>
+        ) : null}
         {showMetaRow ? (
           <div
-            className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--text-dim)] tabular-nums leading-tight pt-0.5"
-            title={indexMeta || '网盘'}
+            className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 text-[11px] text-[var(--text-dim)] tabular-nums leading-tight pt-0.5"
+            title={[orderBadge, indexMeta || (cloud ? '网盘' : '')].filter(Boolean).join(' · ')}
           >
+            {orderBadge ? (
+              <span className={orderBadge.endsWith('未知') ? 'text-[var(--text-faint)] shrink-0' : 'text-[var(--ink)] shrink-0'}>
+                {orderBadge}
+              </span>
+            ) : null}
             {cloud ? (
               <Cloud className="w-3 h-3 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />
             ) : null}
-            <span className="truncate">{indexMeta || '网盘'}</span>
+            {indexMeta || (!orderBadge && cloud) ? (
+              <span className="truncate">{indexMeta || '网盘'}</span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -394,6 +469,7 @@ const IndexWorkTile: React.FC<{
 
 export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
   works,
+  order = 'default',
   onOpen,
   onUnlink,
   busy,
@@ -413,14 +489,19 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
   const preparedWorks = useMemo<PreparedWork[]>(() => {
     if (privacyMasked) return [];
     return works.map((work) => {
+      const workExt = work as CreatorWorkItem;
       const hint = normalizeCoverHint(work.cover_hint);
       const cleanWorkTitle = cleanMetaValue(work.title);
       const cleanNumber = cleanMetaValue(work.number);
       const group = cleanMetaValue(hint?.group);
       const creator = cleanMetaValue(hint?.creator);
       const hintTitle = cleanMetaValue(hint?.title);
-      const detail = cleanMetaValue(hint?.detail);
-      const releaseDate = cleanMetaValue(work.release) || cleanMetaValue(work.release_date);
+      const sourceSummary = cleanMetaValue(workExt.source_summary);
+      const releaseDate = cleanMetaValue(work.release_date) || cleanMetaValue(work.release);
+      const detail = cleanMetaValue(hint?.detail).split(' · ').filter(bit =>
+        bit !== releaseDate && bit.toLowerCase() !== sourceSummary.toLowerCase()
+      ).join(' · ');
+      const latestDate = formatUtcDate(workExt.latest_source_at);
       const studio = cleanMetaValue(work.studio);
 
       const visualTitle = cleanWorkTitle || cleanNumber || hintTitle || group || '未命名作品';
@@ -429,7 +510,14 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
       const variant = hint
         ? hint.variant
         : pickCoverVariant(work.id || indexTitle);
-      const indexMeta = buildMetaLine(indexTitle, group, creator, detail, releaseDate, studio);
+      const indexMeta = buildMetaLine(
+        indexTitle,
+        group,
+        creator,
+        detail,
+        order === 'default' && releaseDate ? `发行 ${releaseDate}` : '',
+        studio,
+      );
 
       return {
         work,
@@ -441,13 +529,15 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
         tooltipTitle,
         group,
         releaseDate,
+        latestDate,
         studio,
         detail,
+        sourceSummary,
         cloud: Boolean(hint?.cloud),
         indexMeta,
       };
     });
-  }, [works, privacyMasked]);
+  }, [works, privacyMasked, order]);
 
   const segments = useMemo<ShelfSegment[]>(() => {
     if (privacyMasked || preparedWorks.length === 0) return [];
@@ -573,6 +663,7 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
                   key={prepared.work.id}
                   prepared={prepared}
                   imageUrl={imageUrl}
+                  order={order}
                   onOpen={onOpen}
                   onUnlink={onUnlink}
                   busy={busy}
@@ -623,6 +714,7 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
                           key={prepared.work.id}
                           prepared={prepared}
                           inGroupFolio
+                          order={order}
                           onOpen={onOpen}
                           onUnlink={onUnlink}
                           busy={busy}
@@ -640,6 +732,7 @@ export const CreatorWorkShelf: React.FC<CreatorWorkShelfProps> = ({
                       key={prepared.work.id}
                       prepared={prepared}
                       inGroupFolio={false}
+                      order={order}
                       onOpen={onOpen}
                       onUnlink={onUnlink}
                       busy={busy}

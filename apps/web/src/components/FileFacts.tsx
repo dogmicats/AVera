@@ -5,6 +5,7 @@ export interface FileFactsInfo {
   bytes: number | null;
   seconds: number | null;
   label: string;
+  form?: string;
   parts: number;
   online: boolean;
   source_id: number;
@@ -136,9 +137,9 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
           <span className={sort === 'file_duration' && durationKnown ? 'text-[var(--ink)] font-medium' : durationKnown ? 'text-[var(--text-dim)]' : 'text-[var(--text-faint)]'}>
             {durationText}
           </span>
-          {!compact && fact.label ? (
+          {(compact ? fact.form : fact.label) ? (
             <span className="px-1 py-0.5 rounded bg-[var(--soft)] text-[10px] text-[var(--ink)] truncate max-w-28">
-              {fact.label}
+              {compact ? fact.form : fact.label}
             </span>
           ) : null}
           {multiPart ? (

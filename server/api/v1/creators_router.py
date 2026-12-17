@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
@@ -302,6 +302,7 @@ def build_creators_router() -> APIRouter:
     @router.get("/creators/{creator_id:int}")
     def get_creator_detail(
         creator_id: int,
+        order: Literal["default", "latest_source", "release"] = Query(default="default"),
         owned_only: bool = Query(default=False),
         limit: int = Query(default=120, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
@@ -310,7 +311,7 @@ def build_creators_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.creators.get_creator_detail(
-                creator_id, owned_only=owned_only, show_folder=principal.role == "admin", user_id=principal.user_id,
+                creator_id, order=order, owned_only=owned_only, show_folder=principal.role == "admin", user_id=principal.user_id,
                 limit=limit, offset=offset,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),

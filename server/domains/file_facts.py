@@ -15,6 +15,26 @@ SORTS = {"file_size": "bytes", "file_duration": "seconds", "first_source": "firs
          "latest_source": "latest_source_at", "metadata_updated": "metadata_updated_at"}
 
 
+_SCENE = re.compile(r"(?i)(?<![a-z])(?:scene|场景|場景)[\s._#-]*0*(\d{1,3})(?!\d)")
+_FULL = re.compile(r"(?i)(?:\bfull[\s_.-]*(?:movie|film|feature)\b|完整版|完整影片|完整电影|整片版)")
+_REPOST = re.compile(r"(?i)(?:[\[【(（\s_.-]|^)(?:转载|轉載|搬运|搬運|repost)(?=[\]】)）\s_.-]|$)")
+
+
+def _form(leaf):
+    # File-level explicit statements only. A directory, another cut or a long
+    # running time is not evidence that this is a feature film.
+    text = leaf.rpartition(".")[0].replace("_", " ")
+    scenes = {int(n) for n in _SCENE.findall(text) if 0 < int(n) < 500}
+    full = bool(_FULL.search(text))
+    if len(scenes) > 1 or (scenes and full):
+        return ""
+    if scenes:
+        return f"场景 {next(iter(scenes))}"
+    if full:
+        return "整片"
+    return "标注转载" if _REPOST.search(text) else ""
+
+
 def record(conn, sid, meta, stamp):
     if not meta.get("duration_sec"):
         return
@@ -35,9 +55,11 @@ def _token(s):
 
 class Evidence:
     def __init__(self, conn, focus=None):
-        where = " WHERE item_id=?" if focus is not None else ""
-        src = " WHERE source_id IN (SELECT id FROM catalog_sources WHERE item_id=?)" if where else ""
-        args = (focus,) if where else ()
+        multi = isinstance(focus, (list, tuple))
+        match = " IN (SELECT value FROM json_each(?))" if multi else "=?"
+        where = " WHERE item_id" + match if focus is not None else ""
+        src = " WHERE source_id IN (SELECT id FROM catalog_sources" + where + ")" if where else ""
+        args = (json.dumps(focus) if multi else focus,) if where else ()
         self.metadata = dict(conn.execute("SELECT item_id,changed_at FROM catalog_metadata_changes" + where, args))
         self.observed = {row["source_id"]: row for row in conn.execute("SELECT * FROM source_observations" + src, args)}
         # A completed, verified same-cut export is evidence of the target of a
@@ -47,7 +69,7 @@ class Evidence:
             "SELECT p.origin_source_id,p.origin_revision,p.bytes,s.duration_sec,s.video_width,s.video_height,"
             "s.library_key,s.media_info_json FROM local_copy_proofs p JOIN catalog_sources s ON p.local_source_id=s.id "
             "WHERE p.same_cut=1 AND p.bytes=s.file_size AND s.is_strm=0" +
-            (" AND s.item_id=?" if where else ""), args,
+            (" AND s.item_id" + match if where else ""), args,
         ):
             self.verified.setdefault(r[0], []).append(r)
 
@@ -88,7 +110,10 @@ class Evidence:
         if row["is_strm"]:
             ext = "STRM"
         label = " · ".join(marks) or ("播放引用" if row["is_strm"] else ext or "文件")
-        data = dict(source_id=sid, label=label, bytes=int(size) if size and size > 0 else None,
+        form = _form(leaf)
+        if form:
+            label = form if not marks else form + " · " + label
+        data = dict(source_id=sid, label=label, form=form, bytes=int(size) if size and size > 0 else None,
                     seconds=int(seconds) if seconds and seconds > 0 else None, measured=bool(seconds),
                     parts=1, online=bool(row["is_online"]), resolution=f"{width}×{height}" if width and height else "",
                     library=library if library and not any(c in library for c in "/\\") else "",
@@ -120,7 +145,7 @@ def editions(files):
         values = [e["fact"] for e in group]
         if ([f["part_number"] for f in values] != list(range(1, len(values) + 1))
                 or len({(e["provider"], e["kind"], e["tags"], e["fact"]["format"]) for e in group}) != 1
-                or any(len({f[k] for f in values if f[k]}) > 1 for k in ("resolution", "codec"))):
+                or any(len({f.get(k) for f in values if f.get(k)}) > 1 for k in ("resolution", "codec", "form"))):
             result.extend(group)
             continue
         combined = dict(values[0])
@@ -223,3 +248,50 @@ def details(conn, item_id, rows, allowed=None):
                               names.get(s["library_key"], ""), allowed=allowed) for s in rows]
     editions(files)
     return {s["id"]: s["fact"] for s in files}
+
+
+def creator_works(conn, targets, allowed, order):
+    """Build only the requested page, once, from the same facts as library browse."""
+    if not targets:
+        return {}
+    from server.ingest.inventory import source_condition
+
+    visible, args = source_condition(allowed)
+    evidence = Evidence(conn, list(targets))
+    result, sources = {}, defaultdict(list)
+    names = dict(conn.execute("SELECT library_key,name FROM libraries"))
+    for s in conn.execute(
+        "SELECT cs.* FROM catalog_sources cs WHERE cs.item_id IN (SELECT value FROM json_each(?)) "
+        f"AND {visible} ORDER BY cs.id", (json.dumps(list(targets)), *args),
+    ):
+        kind = "strm" if s["is_strm"] else "file"
+        sources[s["item_id"]].append(evidence.measure(s, kind, names.get(s["library_key"], ""), allowed=allowed))
+    for iid, files in sources.items():
+        versions = editions(files)
+        selected = choose({"editions": versions}, {}, order)
+        if not selected:
+            continue
+        summary = []
+        if selected.get("form"):
+            summary.append(selected["form"])
+        if selected["parts"] > 1:
+            summary.append(f"{selected['parts']} 段合计")
+        if selected["seconds"]:
+            minutes, seconds = divmod(int(selected["seconds"]), 60)
+            hours, mins = divmod(minutes, 60)
+            duration = f"{hours}:{mins:02}:{seconds:02}" if hours else (
+                f"{mins}:{seconds:02}" if mins else f"{seconds} 秒")
+            summary.append(duration if selected["online"] else duration + "（离线）")
+        elif not selected["online"]:
+            summary.append("离线")
+        if len(versions) > 1:
+            summary.append(f"{len(versions)} 份片源")
+        elif selected["evidence"] == "reference":
+            summary.append("播放引用")
+        result[iid] = {
+            "file_fact": selected,
+            "first_source_at": min((f["fact"]["first_at"] for f in files if f["fact"]["first_at"]), default=""),
+            "latest_source_at": max((f["fact"]["added_at"] for f in files), default=""),
+            "source_count": len(files), "source_summary": " · ".join(summary),
+        }
+    return result

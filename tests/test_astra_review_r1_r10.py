@@ -182,8 +182,16 @@ def test_r3_source_allowlist_and_compatibility(api):
             assert set(src) == {
                 "id", "item_id", "library_key", "library_name", "provider", "is_online", "is_strm",
                 "is_cloud_mount", "file_size", "disc_part", "version_tags", "media_info", "filename",
-                "play_direct", "play_remux",
+                "play_direct", "play_remux", "file_fact",
             }
+            # File readings are a typed projection, never a second copy of media_info or a file path.
+            fact = src["file_fact"]
+            assert set(fact) == {
+                "source_id", "label", "form", "bytes", "seconds", "measured", "parts", "online", "resolution",
+                "library", "format", "codec", "evidence", "first_at", "added_at", "missing",
+            }
+            assert fact["source_id"] == src["id"] and fact["library"] == src["library_name"]
+            assert not any(v in str(fact) for v in ("/", "\\", "private=", "vault", "internal.example"))
             assert src["play_direct"] and src["play_remux"]
             assert "/" not in src["filename"] and "\\" not in src["filename"]
         assert detail["sources"][0]["filename"] == "film1.mp4"

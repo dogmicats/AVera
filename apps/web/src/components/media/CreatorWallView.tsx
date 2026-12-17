@@ -1,6 +1,6 @@
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
@@ -23,11 +23,13 @@ import {
   sniffCreatorResourcesV1,
   toggleCreatorSubscribeV1,
   unlinkCreatorWorkV1,
+  type CreatorDetailOrder,
   type CreatorSniffItem,
   type CreatorSniffResponse,
   type CreatorV1,
   type StudioCardV1,
 } from '@/api/averaV1';
+import type { MediaItem } from '@/types/amane';
 import {
   EmptyGlassState,
   GlassCapsule,
@@ -982,30 +984,78 @@ const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> 
   );
 };
 
+type CreatorWallSort = 'count_desc' | 'latest_source' | 'recent' | 'name_asc';
+type CreatorWorkItem = MediaItem & {
+  source_summary?: string;
+  latest_source_at?: string;
+  first_source_at?: string;
+};
+
+const CREATOR_ORDER_OPTIONS: ReadonlyArray<readonly [CreatorDetailOrder, string]> = [
+  ['default', '默认'],
+  ['latest_source', '新到片源'],
+  ['release', '发行时间'],
+];
+
+let lastCreatorScroll: { key: string; y: number } | null = null;
+
+function readSavedWallSort(kind: string): CreatorWallSort {
+  try {
+    const saved = localStorage.getItem(`avera_creator_sort_${kind}`);
+    if (saved === 'count_desc' || saved === 'latest_source' || saved === 'recent' || saved === 'name_asc') {
+      return saved;
+    }
+  } catch {
+    // ignore storage error
+  }
+  return 'count_desc';
+}
+
+function cleanWorkMeta(raw?: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  return !value || /^[-—–]+$/.test(value) ? '' : value;
+}
+
+function formatWorkUtcDate(raw?: unknown): string {
+  const trimmed = cleanWorkMeta(raw);
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const iso =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(trimmed) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const parsed = new Date(iso);
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
 export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   creatorKind,
   searchQuery,
   isAdmin,
 }) => {
   const navigate = useNavigate();
+  const nav = useNavigationType();
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const app = useApp();
   const { pushToast, authUser } = app;
   const privacyMasked = app.bossMode;
   const isInfluencer = creatorKind === 'cn_selfie';
-  const viewer = authUser?.id;
+  const viewer = authUser?.user_id ?? authUser?.id;
 
-  const [sort, setSort] = useState<'count_desc' | 'name_asc' | 'recent'>(() => {
-    try {
-      const saved = localStorage.getItem(`avera_creator_sort_${creatorKind}`);
-      if (saved === 'count_desc' || saved === 'name_asc' || saved === 'recent') return saved;
-    } catch {
-      // ignore storage error
-    }
-    return 'count_desc';
-  });
-  const updateSort = (next: 'count_desc' | 'name_asc' | 'recent') => {
+  const [sort, setSort] = useState<CreatorWallSort>(() => readSavedWallSort(creatorKind));
+  useEffect(() => {
+    setSort(readSavedWallSort(creatorKind));
+  }, [creatorKind]);
+  const updateSort = (next: CreatorWallSort) => {
     setSort(next);
     try {
       localStorage.setItem(`avera_creator_sort_${creatorKind}`, next);
@@ -1016,11 +1066,27 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   // Sub-view state synced in URL searchParams so clicking into an item and pressing Back returns to the EXACT sub-view!
   const rawCreatorParam = Number(searchParams.get('creator') || 0);
   const selectedId = rawCreatorParam > 0 ? rawCreatorParam : null;
+  const rawCreatorOrder = searchParams.get('creator_order');
+  const creatorOrder: CreatorDetailOrder =
+    rawCreatorOrder === 'latest_source' || rawCreatorOrder === 'release' ? rawCreatorOrder : 'default';
   const viewingUnassigned = searchParams.get('unassigned') === '1';
   const showDedup = searchParams.get('dedup') === '1';
+  const scrollKey = `${viewer ?? 0}:${sort}:${searchQuery.trim()}:${creatorKind}:${selectedId ?? 0}:${creatorOrder}:${viewingUnassigned ? 1 : 0}:${showDedup ? 1 : 0}`;
+
+  const setCreatorOrder = (nextOrder: CreatorDetailOrder) => {
+    lastCreatorScroll = null;
+    const next = new URLSearchParams(searchParams);
+    if (nextOrder === 'default') next.delete('creator_order');
+    else next.set('creator_order', nextOrder);
+    setSearchParams(next, { replace: true });
+  };
 
   const setSelectedId = (id: number | null) => {
+    if (id !== null && id > 0 && selectedId === null) {
+      lastCreatorScroll = { key: scrollKey, y: window.scrollY };
+    }
     const next = new URLSearchParams(searchParams);
+    next.delete('creator_order');
     if (id !== null && id > 0) {
       next.set('creator', String(id));
       next.delete('unassigned');
@@ -1031,6 +1097,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   };
   const setViewingUnassigned = (open: boolean) => {
     const next = new URLSearchParams(searchParams);
+    next.delete('creator_order');
     if (open) {
       next.set('unassigned', '1');
       next.delete('creator');
@@ -1042,6 +1109,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const setShowDedup = (open: boolean | ((prev: boolean) => boolean)) => {
     const val = typeof open === 'function' ? open(showDedup) : open;
     const next = new URLSearchParams(searchParams);
+    next.delete('creator_order');
     if (val) {
       next.set('dedup', '1');
       next.delete('creator');
@@ -1050,6 +1118,10 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       next.delete('dedup');
     }
     setSearchParams(next);
+  };
+  const openWork = (workId: number) => {
+    lastCreatorScroll = { key: scrollKey, y: window.scrollY };
+    navigate(`/item/${workId}`);
   };
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [busyKey, setBusyKey] = useState('');
@@ -1065,6 +1137,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   useEffect(() => {
     if (prevAuthUserRef.current === authUser) return;
     prevAuthUserRef.current = authUser;
+    lastCreatorScroll = null;
     setSniffModal(null);
     setShowSuggestions(false);
     setBusyKey('');
@@ -1180,9 +1253,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     data: workPages, isLoading: detailLoading, isError, refetch: refetchDetail,
     hasNextPage, fetchNextPage, isFetchingNextPage, isFetchNextPageError,
   } = useInfiniteQuery({
-    queryKey: ['v1-creator-detail', selectedId, viewer, isInfluencer],
+    queryKey: ['v1-creator-detail', selectedId, viewer, isInfluencer, creatorOrder],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => fetchCreatorDetailV1(selectedId!, isInfluencer, pageParam),
+    queryFn: ({ pageParam }) => fetchCreatorDetailV1(selectedId!, isInfluencer, pageParam, creatorOrder),
     getNextPageParam: (last, _, offset) =>
       last.has_more && last.works.length ? offset + last.works.length : undefined,
     enabled: selectedId !== null,
@@ -1226,6 +1299,20 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const suggestions = suggestionsResp?.items ?? [];
   const dedupItems = dedupResp?.items ?? [];
   const dedupTotal = dedupResp?.total ?? dedupItems.length;
+
+  const restoreReady =
+    selectedId !== null
+      ? !detailLoading && works.length > 0
+      : viewingUnassigned
+        ? !unassignedLoading && unassignedItems.length > 0
+        : !isLoading && creators.length > 0;
+  useEffect(() => {
+    if (nav !== 'POP' || !restoreReady || !lastCreatorScroll || lastCreatorScroll.key !== scrollKey) return;
+    const y = lastCreatorScroll.y;
+    lastCreatorScroll = null;
+    const raf = window.requestAnimationFrame(() => window.scrollTo({ top: y }));
+    return () => window.cancelAnimationFrame(raf);
+  }, [nav, restoreReady, scrollKey]);
 
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ['v1-creators-wall'] });
@@ -1278,7 +1365,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               return (
                 <div key={w.id} className="glass-card overflow-hidden flex flex-col">
                   <div
-                    onClick={() => navigate(`/item/${w.id}`)}
+                    onClick={() => openWork(w.id)}
                     className="relative aspect-video bg-black/50 overflow-hidden cursor-pointer group"
                   >
                     <SafeWorkThumb
@@ -1291,7 +1378,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                   <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
                   {thumb || !coverHint ? (
                       <div
-                        onClick={() => navigate(`/item/${w.id}`)}
+                        onClick={() => openWork(w.id)}
                         className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)] break-words"
                       >
                         {w.title || w.number}
@@ -1466,7 +1553,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           />
         ) : (
           <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
               <GlassCapsule size="sm" onClick={() => setSelectedId(null)}>
                 <ArrowLeft className="w-3.5 h-3.5" /> 返回列表
               </GlassCapsule>
@@ -1538,6 +1625,32 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           </div>
         )}
 
+        {!detailError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0" role="group" aria-label="作品顺序">
+              <span className="text-[var(--text-dim)] shrink-0">作品顺序</span>
+              {CREATOR_ORDER_OPTIONS.map(([key, label]) => (
+                <GlassCapsule
+                  key={key}
+                  size="sm"
+                  active={creatorOrder === key}
+                  aria-pressed={creatorOrder === key}
+                  onClick={() => setCreatorOrder(key)}
+                >
+                  {label}
+                </GlassCapsule>
+              ))}
+            </div>
+            {works.length > 0 ? (
+              <span className="text-[11px] text-[var(--text-faint)] tabular-nums shrink-0">
+                {detailResp?.total && detailResp.total > works.length
+                  ? `已显示 ${works.length} / ${detailResp.total} 部`
+                  : `共 ${detailResp?.total ?? works.length} 部`}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         {detailLoading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {Array.from({ length: 8 }).map((_, i) => (
@@ -1561,10 +1674,11 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           />
         ) : works.length === 0 ? (
           <EmptyGlassState title="该创作者名下暂无可见作品" desc="可能已被移出或不在当前权限范围内。" />
-        ) : isInfluencer ? (
+        ) : isInfluencer || works.every(w => !w.poster && !w.fanart) ? (
           <CreatorWorkShelf
             works={works}
-            onOpen={(workId) => navigate(`/item/${workId}`)}
+            order={creatorOrder}
+            onOpen={openWork}
             onUnlink={isAdmin ? (workId) => void handleUnlinkWork(workId) : undefined}
             busy={busyKey.startsWith('unlink-')}
             privacyMasked={privacyMasked}
@@ -1572,13 +1686,25 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {works.map((w) => {
+              const workExt = w as CreatorWorkItem;
               const thumb = w.fanart || w.poster || '';
               const coverHint = privacyMasked ? null : normalizeCoverHint(w.cover_hint);
+              const sourceSummary = privacyMasked ? '' : cleanWorkMeta(workExt.source_summary);
+              const releaseDate = cleanWorkMeta(w.release_date) || cleanWorkMeta(w.release);
+              const latestDate = formatWorkUtcDate(workExt.latest_source_at);
+              const orderDateLabel =
+                creatorOrder === 'latest_source'
+                  ? (latestDate ? `新到 ${latestDate}` : '新到日期未知')
+                  : creatorOrder === 'release'
+                    ? (releaseDate ? `发行 ${releaseDate}` : '发行日期未知')
+                    : '';
+              const showFullFooter = Boolean(thumb || !coverHint);
+              const showCompactFacts = !showFullFooter && !privacyMasked && Boolean(sourceSummary || orderDateLabel);
               return (
                 <div
                   key={w.id}
-                  onClick={() => navigate(`/item/${w.id}`)}
-                  className="group glass-card overflow-hidden cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                  onClick={() => openWork(w.id)}
+                  className="group glass-card overflow-hidden cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all flex flex-col min-w-0"
                 >
                   <div className="relative aspect-video bg-black/50 overflow-hidden">
                     <SafeWorkThumb
@@ -1602,15 +1728,43 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       </button>
                     ) : null}
                   </div>
-                  {thumb || !coverHint ? (
-                    <div className="p-3 space-y-1">
-                      <div className="text-xs font-semibold text-white line-clamp-2 leading-snug break-words">
+                  {showFullFooter ? (
+                    <div className="p-3 space-y-1 min-w-0">
+                      <div className="text-xs font-semibold text-white line-clamp-2 leading-snug break-words" title={w.title || w.number}>
                         {w.title || w.number}
                       </div>
-                      <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums">
-                        <span>{w.release || w.release_date || '—'}</span>
+                      {sourceSummary ? (
+                        <div className="text-[11px] text-[var(--ink)]/90 truncate tabular-nums leading-snug" title={sourceSummary}>
+                          {sourceSummary}
+                        </div>
+                      ) : null}
+                      <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2 tabular-nums min-w-0">
+                        {creatorOrder === 'latest_source' ? (
+                          <span className={latestDate ? 'shrink-0 text-[var(--ink)]' : 'shrink-0 text-[var(--text-faint)]'}>
+                            {latestDate ? `新到 ${latestDate}` : '新到日期未知'}
+                          </span>
+                        ) : creatorOrder === 'release' ? (
+                          <span className={releaseDate ? 'shrink-0 text-[var(--ink)]' : 'shrink-0 text-[var(--text-faint)]'}>
+                            {releaseDate || '发行日期未知'}
+                          </span>
+                        ) : (
+                          <span className="shrink-0">{releaseDate || '—'}</span>
+                        )}
                         {w.studio ? <span className="truncate">{w.studio}</span> : null}
                       </div>
+                    </div>
+                  ) : showCompactFacts ? (
+                    <div className="px-3 py-2 space-y-0.5 min-w-0 border-t border-[var(--stroke)]">
+                      {sourceSummary ? (
+                        <div className="text-[11px] text-[var(--ink)]/90 truncate tabular-nums leading-snug" title={sourceSummary}>
+                          {sourceSummary}
+                        </div>
+                      ) : null}
+                      {orderDateLabel ? (
+                        <div className={`text-[11px] truncate tabular-nums ${orderDateLabel.endsWith('未知') ? 'text-[var(--text-faint)]' : 'text-[var(--ink)]'}`}>
+                          {orderDateLabel}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -1646,7 +1800,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             {(
               [
                 ['count_desc', '按作品数'],
-                ['recent', '最近更新'],
+                ['latest_source', '新增片源'],
+                ['recent', '资料更新'],
                 ['name_asc', '按名称'],
               ] as const
             ).map(([k, lbl]) => (
