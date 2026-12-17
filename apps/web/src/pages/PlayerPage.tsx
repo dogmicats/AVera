@@ -1658,7 +1658,7 @@ export const PlayerPage: React.FC = () => {
               onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
               title={`用本机 ${prefs.defaultExternalPlayer} 播放器打开`}
             >
-              外部播放 <ExternalLink className="w-3 h-3" />
+              用 {prefs.defaultExternalPlayer} 打开 <ExternalLink className="w-3 h-3" />
             </GlassCapsule>
             <GlassIconButton
               round
@@ -2123,7 +2123,7 @@ export const PlayerPage: React.FC = () => {
                         size="sm"
                         onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
                       >
-                        {prefs.defaultExternalPlayer} 直播 <ExternalLink className="w-3 h-3" />
+                        用 {prefs.defaultExternalPlayer} 打开 <ExternalLink className="w-3 h-3" />
                       </GlassCapsule>
                       <GlassCapsule
                         size="sm"

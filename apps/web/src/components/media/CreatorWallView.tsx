@@ -95,6 +95,15 @@ function getCreatorPlatform(creator?: CreatorV1 | null): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+function librarySummary(creator?: CreatorV1 | null): string {
+  if (!creator) return '';
+  return [
+    creator.measured_count && creator.measured_seconds
+      ? `实测 ${creator.measured_count} 部 · ${formatTime(creator.measured_seconds)}` : '',
+    creator.latest_source_at ? `最近入库 ${creator.latest_source_at.slice(0, 10)}` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 function getCreatorBio(creator?: CreatorV1 | null): string {
   const raw = creator?.display_bio ?? creator?.bio ?? '';
   if (typeof raw !== 'string') return '';
@@ -427,6 +436,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   const platform = getCreatorPlatform(creator);
   const profileLabel = getCreatorProfileLabel(creator);
   const displayPlatform = platform === profileLabel ? '' : platform;
+  const facts = privacyMasked ? '' : librarySummary(creator);
   const displayBio = privacyMasked ? '' : getCreatorBio(creator);
   const styleTags = privacyMasked ? [] : getCreatorStyleTags(creator);
   const signatureWorks = privacyMasked ? [] : getCreatorSignatureWorks(creator);
@@ -462,10 +472,9 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
   const shownDossierTags = styleTags.slice(0, 4);
   const showDossierSignature =
     signatureWorks.length > 0 &&
-    !duplicateCue &&
-    (!displayBio || hasDuplicateName);
+    !duplicateCue;
   const hasDossierDetails =
-    Boolean(displayBio) ||
+    Boolean(facts) || Boolean(displayBio) ||
     shownDossierTags.length > 0 ||
     showDossierSignature ||
     identityParts.length > 0 ||
@@ -626,6 +635,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
             ) : null}
           </div>
 
+          {facts && <div className="text-[11px] text-[var(--text-dim)] tabular-nums" title="每部取已知片源中最长的一份合计">{facts}</div>}
           {shownDossierTags.length > 0 || showDossierSignature ? (
             <div
               className="pl-1 pt-2 border-t space-y-1 min-w-0"
@@ -939,6 +949,9 @@ const LocalInfluencerProfileHeader: React.FC<LocalInfluencerProfileHeaderProps> 
               </div>
             ) : null}
 
+            {!privacyMasked && librarySummary(creator) && <div className="text-xs text-[var(--text-dim)]">
+              {librarySummary(creator)} · 每部按最长实测片源合计
+            </div>}
             {displayBio ? (
               <div className="space-y-1 min-w-0">
                 <p
@@ -1230,24 +1243,33 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     }
   };
 
-  const { data: unassignedResp, isLoading: unassignedLoading, isError: unassignedError, refetch: refetchUnassigned } = useQuery({
-    queryKey: ['v1-unassigned-items', creatorKind, searchQuery.trim(), viewer],
-    queryFn: () => fetchUnassignedItemsV1('cn_selfie', searchQuery.trim(), 120),
+  const [personSearch, setPersonSearch] = useState('');
+  const unassigned = useInfiniteQuery({
+    queryKey: ['v1-unassigned-items', 'pages', creatorKind, searchQuery.trim(), viewer],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchUnassignedItemsV1('cn_selfie', searchQuery.trim(), 120, pageParam),
+    getNextPageParam: (last, _, offset) => offset + 120 < last.total ? offset + 120 : undefined,
     enabled: creatorKind === 'cn_selfie',
   });
-
-  const { data: listResp, isLoading, isError: listError, refetch: refetchList } = useQuery({
-    queryKey: ['v1-creators-wall', creatorKind, searchQuery.trim(), sort, viewer],
-    queryFn: () =>
-      fetchCreatorsV1({
-        creator_kind: creatorKind,
-        owned_only: isInfluencer || undefined,
-        q: searchQuery.trim() || undefined,
-        sort,
-        limit: 120,
-        offset: 0,
-      }),
+  const { isLoading: unassignedLoading, refetch: refetchUnassigned } = unassigned;
+  const unassignedError = unassigned.isError && !unassigned.data;
+  const searchPerson = viewingUnassigned && isAdmin;
+  const term = searchPerson ? personSearch.trim() : searchQuery.trim();
+  const wall = useInfiniteQuery({
+    queryKey: ['v1-creators-wall', 'pages', creatorKind, term, sort, viewer, searchPerson],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchCreatorsV1({
+      creator_kind: creatorKind, owned_only: isInfluencer && !searchPerson || undefined,
+      q: term || undefined, sort, limit: 120, offset: pageParam,
+    }),
+    getNextPageParam: (last, _, offset) => offset + 120 < last.total ? offset + 120 : undefined,
   });
+  const { isLoading, refetch: refetchList } = wall;
+  const listError = wall.isError && !wall.data;
+  const morePeople = wall.hasNextPage && <div className="flex justify-center py-2">
+    <GlassCapsule size="sm" disabled={wall.isFetching} onClick={() => void wall.fetchNextPage()}>
+      {wall.isFetchNextPageError ? '重试加载' : '加载更多创作者'}
+    </GlassCapsule></div>;
 
   const {
     data: workPages, isLoading: detailLoading, isError, refetch: refetchDetail,
@@ -1279,8 +1301,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     enabled: isAdmin && (showDedup || creatorKind === 'cn_selfie'),
   });
 
-  const creators = listResp?.items ?? [];
-  const totalCreators = listResp?.total ?? creators.length;
+  const creators = Array.from(new Map(wall.data?.pages.flatMap(page => page.items.map(c => [c.id, c] as const))).values());
+  const totalCreators = wall.data?.pages[0]?.total ?? creators.length;
   const duplicateNameKeys = useMemo(() => {
     const counts = new Map<string, number>();
     for (const c of creators) {
@@ -1294,8 +1316,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     }
     return dups;
   }, [creators]);
-  const unassignedItems = unassignedResp?.items ?? [];
-  const unassignedTotal = unassignedResp?.total ?? unassignedItems.length;
+  const unassignedItems = Array.from(new Map(unassigned.data?.pages.flatMap(page => page.items.map(c => [c.id,c] as const))).values());
+  const unassignedTotal = unassigned.data?.pages[0]?.total ?? unassignedItems.length;
   const suggestions = suggestionsResp?.items ?? [];
   const dedupItems = dedupResp?.items ?? [];
   const dedupTotal = dedupResp?.total ?? dedupItems.length;
@@ -1336,9 +1358,17 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               {unassignedTotal} 部
             </span>
           </div>
-          <span className="text-xs text-[var(--text-dim)]">可直接点击播放，也可按需一键归入已有网黄</span>
+          <span className="text-xs text-[var(--text-dim)]">{isAdmin ? "可打开作品或为散片选择创作者" : "打开作品查看可用片源"}</span>
         </div>
 
+        {isAdmin && <div className="flex flex-wrap items-center gap-2">
+          <input type="search" placeholder="按姓名或别名查找可归入的创作者" value={personSearch}
+            className="w-full sm:w-72 rounded-xl px-3 py-2 text-sm bg-[var(--card)] border border-[var(--stroke)]"
+            onChange={e => setPersonSearch(e.target.value)} />
+          {morePeople}
+          {listError ? <button onClick={() => void refetchList()}>重新加载创作者</button> :
+            !isLoading && !creators.length && <span className="text-xs">找不到可归入的创作者</span>}
+        </div>}
         {unassignedLoading ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {Array.from({ length: 8 }).map((_, i) => (
@@ -1418,6 +1448,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             })}
           </div>
         )}
+        {unassigned.hasNextPage && <GlassCapsule disabled={unassigned.isFetching} onClick={() => void unassigned.fetchNextPage()}>
+          {unassigned.isFetchNextPageError ? '重试加载' : '加载更多散片'}
+        </GlassCapsule>}
       </div>
     );
   }
@@ -1790,13 +1823,18 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
 
   // Sub-view A: Creator avatar wall + optional inline dedup & suggestions (STRICTLY owned local library!)
   return (
-    <div className="space-y-4">
+    <div className="space-y-2 md:space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[var(--text-dim)] tabular-nums">
+          <span className="text-[var(--text-dim)] tabular-nums hidden md:inline">
             我已收录 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
           </span>
-          <div className="flex flex-wrap items-center gap-1">
+          <select aria-label="创作者排序" value={sort} onChange={e => updateSort(e.target.value as typeof sort)}
+            className="md:hidden py-1 px-1.5 rounded-full bg-[var(--card)] border border-[var(--stroke)] text-[var(--ink)]">
+            <option value="count_desc">按作品数</option><option value="latest_source">新增片源</option>
+            <option value="recent">资料更新</option><option value="name_asc">按名称</option>
+          </select>
+          <div className="hidden md:flex flex-wrap items-center gap-1">
             {(
               [
                 ['count_desc', '按作品数'],
@@ -1812,6 +1850,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <span className="md:hidden text-[var(--text-dim)]">{totalCreators} 位</span>
           {creatorKind === 'cn_selfie' ? (
             <GlassCapsule
               size="sm"
@@ -1819,7 +1858,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               onClick={() => navigate('/discover?tab=creators')}
               title="前往发现页浏览站外创作者与榜单"
             >
-              <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 去发现页逛站外热榜
+              <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /><span className="hidden md:inline">去发现页逛站外热榜</span><span className="md:hidden">热榜</span>
               <ArrowUpRight className="w-3.5 h-3.5 text-[var(--ink)]" />
             </GlassCapsule>
           ) : null}
@@ -1831,7 +1870,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                   active={showSuggestions}
                   onClick={() => setShowSuggestions((v) => !v)}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 待归集 ({suggestions.length})
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /><span className="hidden md:inline">待</span>归集 ({suggestions.length})
                 </GlassCapsule>
               ) : null}
               <GlassCapsule
@@ -1839,7 +1878,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                 active={showDedup}
                 onClick={() => setShowDedup((v) => !v)}
               >
-                <Layers className="w-3.5 h-3.5 text-[var(--gold)]" /> 视觉查重
+                <Layers className="w-3.5 h-3.5 text-[var(--gold)]" /><span className="hidden md:inline">视觉</span>查重
                 {dedupTotal > 0 ? (
                   <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
                     {dedupTotal}
@@ -2144,6 +2183,10 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         </div>
       ) : null}
 
+      {creatorKind === 'cn_selfie' && unassignedTotal > 0 && creators.length > 0 &&
+        <button type="button" className="text-xs cursor-pointer text-[var(--ink)]" onClick={() => setViewingUnassigned(true)}>
+          未归属散片 · {unassignedTotal} 部 →
+        </button>}
       {/* Creator card grid (cn_selfie uses multi-image gallery cards; others keep avatar cards) */}
       {isLoading ? (
         creatorKind === 'cn_selfie' ? (
@@ -2169,7 +2212,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             </GlassCapsule>
           }
         />
-      ) : creators.length === 0 ? (
+      ) : creators.length === 0 && !(creatorKind === 'cn_selfie' && unassignedTotal > 0) ? (
         <EmptyGlassState
           title={searchQuery.trim() ? '没有找到匹配的创作者' : '还没有归集到创作者档案'}
           desc="可切换到「全部视频」浏览，或在扫描本地目录后自动归集创作者。"
@@ -2189,7 +2232,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               onSelect={setSelectedId}
             />
           ))}
-          {unassignedTotal > 0 ? (
+          {unassignedTotal > 0 && creators.length === 0 ? (
             <article
               onClick={() => setViewingUnassigned(true)}
               className="group glass-card overflow-hidden flex flex-col cursor-pointer border-dashed border-[rgba(var(--ink-rgb),0.45)] hover:border-[var(--accent)] transition-all min-w-0"
@@ -2203,7 +2246,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               >
                 <PackageOpen className="w-10 h-10 text-[var(--ink)] opacity-85 group-hover:scale-105 transition-transform duration-300" />
                 <div className="text-sm font-semibold text-white">未归属散片</div>
-                <div className="text-[11px] text-[var(--text-dim)]">直接播放或一键归入已有网黄</div>
+                <div className="text-[11px] text-[var(--text-dim)]">{isAdmin ? "查看作品或选择创作者" : "查看作品和可用片源"}</div>
               </div>
               <div className="mt-auto px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
                 <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums shrink-0">
@@ -2271,6 +2314,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           })}
         </div>
       )}
+      {morePeople}
       {!isInfluencer ? renderSniffModal() : null}
     </div>
   );

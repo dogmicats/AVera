@@ -8,7 +8,7 @@ import json
 from fastapi import HTTPException
 
 from server.domains import playback_history
-from server.ingest.drama_library import _files, _missing, _versions
+from server.ingest.drama_library import _files, _missing, _versions, _title
 from server.rbac import resolve_allowed_library_keys
 
 
@@ -121,7 +121,103 @@ def _render(name, rows, uncertain, history, watches):
     return (last_seen, catalogued), item, present
 
 
-def library(ctx, user, *, target="", enabled=None, revision=None):
+def _directory(ctx, user):
+    # The tracker only reads saved listings here. A damaged listing must not block local playback.
+    try:
+        return ctx.drama_tracker.read(user)["items"]
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        return []
+
+
+def _numbers(record):
+    _, fixed = _title(record["title"])
+    return {(int(ep.get("season") or fixed), int(ep["number"]))
+            for ep in record.get("episodes", ()) if str(ep.get("number", "")).isdigit()
+            and 0 < int(ep["number"]) <= 9999}
+
+
+def _describe(ctx, groups, catalog, records):
+    by_name = defaultdict(list)
+    for record in records:
+        if not record.get("reference"):
+            by_name[_title(record["title"])[0]].append(record)
+    for name, (_, item, _) in catalog.items():
+        rows = [r for _, _, r in groups[name]]
+        image = next((r["item_id"] for r in rows if r["poster_path"]), None)
+        item.update(basis="片库分集", listed=0, poster_url=ctx.sign_media_urls(image)["thumb_md"] if image else "")
+        # Only present shared metadata as series facts. Episode-specific plots stay on the episode.
+        for field, label in (("plot", "plot"), ("release_date", "year"), ("tags_json", "genre")):
+            values = {str(row[field] or "").strip() for row in rows}
+            if field == "release_date":
+                values = {v[:4] for v in values if v[:4].isdigit()}
+            if len(values) != 1:
+                continue
+            value = values.pop()
+            if field == "tags_json":
+                try:
+                    value = " · ".join(str(v) for v in json.loads(value)[:4] if isinstance(v, str))
+                except (ValueError, TypeError, KeyError):
+                    continue
+            if value:
+                item[label] = value[:600]
+        slots = {(ep["season"], ep["number"]) for ep in item["episodes"] if ep["versions"]}
+        seasons = {s for s, n in slots}
+        hits = []
+        for rec in by_name[name]:
+            listed = _numbers(rec)
+            rs = {s for s, n in listed} or {_title(rec["title"])[1]}
+            if rs == {0} and seasons == {1}:
+                listed = {(1, n) for _, n in listed}
+            elif not rs.issubset(seasons) or (0 in rs and len(seasons) > 1):
+                continue
+            if not listed or not listed.intersection(slots):
+                continue
+            hits.append((rec, listed))
+        if len(hits) != 1 or len(by_name[name]) > 1 or "无法确认" in item["note"]:
+            if by_name[name]:
+                item["note"] += " 目录与分集尚未唯一对应，仅按片库记录显示。"
+            continue
+        rec, listed = hits[0]
+        item.update(listed=len(listed), directory_key=rec["key"],
+                    basis="片库分集 · " + (rec.get("source_name") or "已保存目录"),
+                    status=rec.get("status", ""))
+        if not item["poster_url"] and rec.get("poster_url"):
+            item["poster_url"] = rec["poster_url"]
+        if not item["poster_url"] and rec.get("source") and ctx.drama_tracker.art:
+            cover = ctx.drama_tracker.art.path(rec["key"])
+            if cover:
+                item["poster_url"] = ctx.public_image_url(cover)
+        missing = listed - slots
+        item["missing"] = _missing(missing).replace("本地缺", "片库缺")
+        episodes = {(e["season"], e["number"]): e for e in item["episodes"] if e["versions"]}
+        for season, n in missing:
+            label = (f"第 {season} 季 · " if season else "") + f"第 {n} 集"
+            episodes[season, n] = dict(season=season, number=n, label=label, versions=[], missing=True)
+        item["episodes"] = [dict(episodes[k], listed=k in listed) for k in sorted(episodes)]
+
+
+def join_discovery(ctx, user, records):
+    # One read per board, not per card. Never substitute cloud files for the separate local count.
+    if not any(record.get("source") and record.get("episodes") for record in records):
+        return
+    by_key = {it.get("directory_key"): it for it in library(ctx, user, directory=records)["items"]
+              if it.get("directory_key")}
+    for rec in records:
+        group = by_key.get(rec["key"])
+        if not group or rec["library"]["state"] == "ambiguous":
+            continue
+        summary = f"片库有 {group['total']} 集 · {group['available']} 集可播"
+        resume = group["resume"]
+        if resume:
+            sec = int(resume["position"])
+            summary += f" · {resume['episode_label']} 看到 {sec//60:02}:{sec%60:02}"
+        rec["shelf"] = dict(key=group["key"], state="ready", summary=summary, missing=group["missing"],
+                            note=group["note"], episodes=group["episodes"])
+        if not rec["poster_url"]:
+            rec["poster_url"] = group["poster_url"]
+
+
+def library(ctx, user, *, target="", enabled=None, revision=None, directory=None):
     matches, uncertain, _ = _files(ctx, user, None)
     # A compilation has no chapter offsets. Keep that file in the ordinary
     # library rather than offering multiple buttons leading to the same start.
@@ -151,6 +247,7 @@ def library(ctx, user, *, target="", enabled=None, revision=None):
                 conn.execute("INSERT OR REPLACE INTO drama_library_follows(user_id,series_key,seen_json) VALUES(?,?,?)",
                              (user.user_id, target, json.dumps(sorted(watches[target]))))
         catalog[name] = _render(name, groups[name], uncertain, history, watches)
+    _describe(ctx, groups, catalog, _directory(ctx, user) if directory is None else directory)
     items = [item for _, item, _ in sorted(catalog.values(), key=lambda x: (
         bool(x[1]["resume"]), bool(x[1]["unread"]), x[1]["following"], x[0], x[1]["key"]
     ), reverse=True)]

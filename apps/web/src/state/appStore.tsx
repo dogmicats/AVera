@@ -124,8 +124,6 @@ interface AppContextValue {
   addSavedView: (view: Omit<SavedView, 'id'>) => void;
   removeSavedView: (id: string) => void;
 
-  searchOpen: boolean;
-  setSearchOpen: React.Dispatch<React.SetStateAction<boolean>>;
 
   quickLookItem: MediaItem | null;
   quickLookList: MediaItem[];
@@ -312,7 +310,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (view) => !view.ownerScope || view.ownerScope === viewScope,
   ), [allSavedViews, viewScope]);
 
-  const [searchOpen, setSearchOpen] = useState(false);
   const [quickLookItem, setQuickLookItem] = useState<MediaItem | null>(null);
   const [quickLookList, setQuickLookList] = useState<MediaItem[]>([]);
   const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
@@ -740,14 +737,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (view: Omit<SavedView, 'id'>) => {
       const id = `sv-${Date.now()}`;
       setSavedViews((prev) => [...prev, { ...view, id, ownerScope: viewScope }]);
-      pushToast(`已固定视图「${view.name}」到侧边栏`, 'accent');
+      pushToast(`已保存到常用筛选「${view.name}」`, 'accent');
     },
     [pushToast, viewScope],
   );
 
   const removeSavedView = useCallback((id: string) => {
-    setSavedViews((prev) => prev.filter((v) => v.id !== id));
-  }, []);
+    const view = savedViews.find(v => v.id === id);
+    if (!view) return;
+    const index = allSavedViews.indexOf(view);
+    const session = sessionSeqRef.current;
+    setSavedViews(prev => prev.filter(v => v !== view));
+    pushToast(`已移除常用筛选「${view.name}」`, 'info', {
+      label: '撤销',
+      run: () => {
+        if (sessionSeqRef.current !== session) return;
+        setSavedViews(prev => {
+          if (prev.some(v => v.id === id)) return prev;
+          const next = [...prev];
+          const following = allSavedViews.slice(index + 1).find(v => next.includes(v));
+          next.splice(following ? next.indexOf(following) : Math.min(index, next.length), 0, view);
+          return next;
+        });
+      },
+    });
+  }, [allSavedViews, savedViews, pushToast]);
 
   const openQuickLook = useCallback((item: MediaItem, list: MediaItem[] = []) => {
     setQuickLookItem(item);
@@ -789,24 +803,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * 显式精简老板键：纯「瞬间静音 + 暂停 + 最小化（Desktop）/ 纯黑屏（Web）」
    * 彻底移除旧版假计算器 / 假系统监控表格伪装
    */
-  const toggleBossMode = useCallback(() => {
-    setBossMode((prev) => {
-      const next = !prev;
-      if (next) {
-        document.querySelectorAll('video, audio').forEach((el) => {
-          const media = el as HTMLMediaElement;
-          media.muted = true;
-          if (!media.paused) media.pause();
-        });
-        if (isTauriRuntime()) {
-          void desktopBridge.mpvCommand('mute', true);
-          void desktopBridge.mpvCommand('pause', true);
-          void desktopBridge.bossMuteAndMinimize();
-        }
-      }
-      return next;
-    });
+  const masked = useRef(false);
+  const silence = useCallback((media: HTMLMediaElement) => {
+    if (!media.muted) media.muted = true;
+    if (!media.paused) media.pause();
   }, []);
+  React.useLayoutEffect(() => {
+    // Also cover late autoplay and source changes while the privacy screen is up.
+    const guard = (e: Event) => {
+      if (masked.current && e.target instanceof HTMLMediaElement) silence(e.target);
+    };
+    const events = ['play', 'playing', 'volumechange', 'loadedmetadata'];
+    events.forEach(type => document.addEventListener(type, guard, true));
+    return () => events.forEach(type => document.removeEventListener(type, guard, true));
+  }, [silence]);
+  const toggleBossMode = useCallback(() => {
+    masked.current = !masked.current;
+    setBossMode(masked.current);
+    if (!masked.current) return;
+    document.querySelectorAll<HTMLMediaElement>('video, audio').forEach(silence);
+    if (isTauriRuntime()) {
+      void desktopBridge.mpvCommand('mute', true);
+      void desktopBridge.mpvCommand('pause', true);
+      void desktopBridge.bossMuteAndMinimize();
+    }
+  }, [silence]);
 
   const setHoverContext = useCallback((item: MediaItem | null, list: MediaItem[] = []) => {
     setHoveredItem(item);
@@ -850,8 +871,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       savedViews,
       addSavedView,
       removeSavedView,
-      searchOpen,
-      setSearchOpen,
       quickLookItem,
       quickLookList,
       openQuickLook,
@@ -908,7 +927,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       savedViews,
       addSavedView,
       removeSavedView,
-      searchOpen,
       quickLookItem,
       quickLookList,
       openQuickLook,

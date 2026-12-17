@@ -51,6 +51,7 @@ export interface MediaItem {
   live_cover_wide?: string;
   updated_at?: string;
   position?: number;
+  finished?: boolean;
   resume_file_key?: string;
   resume_status?: 'matched' | 'unassigned' | 'unmatched';
   resume_label?: string;

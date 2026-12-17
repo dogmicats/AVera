@@ -1,7 +1,7 @@
 import { SiteRulesPanel } from '@/components/admin/SiteRulesPanel';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
 import { Bell, Check, ChevronDown, ChevronUp, RefreshCw, CheckCheck } from 'lucide-react';
 import { DramaPoster, LocalEpisodes, normalizeInventory, type DramaInventory } from './DramaLibrary';
@@ -33,6 +33,7 @@ export interface Series {
   cover_retryable?: boolean;
   cover_hint?: string;
   library?: DramaInventory;
+  shelf?: DramaInventory;
 }
 
 interface Props {
@@ -125,7 +126,9 @@ export function SeriesRow({
     : Array.from(new Set(item.new_numbers.filter((n) => Number.isInteger(n) && n > 0)));
   const unreadSet = new Set(unreadList);
 
-  const inventory = normalizeInventory(item.library);
+  const navigate = useNavigate();
+  const inventory = normalizeInventory(item.shelf ?? item.library);
+  const openDrama = () => navigate('/library/dramas/' + (inventory?.key || 'catalog-' + encodeURIComponent(item.key)));
   const hasLocalLibrary = Boolean(inventory);
   const localCount = inventory ? inventory.episodes.filter((ep) => ep.versions.length > 0).length : 0;
   const playableCount = inventory
@@ -265,9 +268,8 @@ export function SeriesRow({
               ? 'relative shrink-0 rounded-xl text-left disabled:cursor-default enabled:cursor-pointer'
               : 'relative shrink-0 rounded-xl sm:w-full sm:rounded-none text-left disabled:cursor-default enabled:cursor-pointer'
           }
-          onClick={onExpand}
-          aria-label={`${expanded ? '收起' : '展开'}《${title}》分集`}
-          aria-expanded={expanded}
+          onClick={openDrama}
+          aria-label={`查看《${title}》整剧详情`}
           disabled={!canExpand || (busy && !expanded)}
         >
           <DramaPoster
@@ -320,8 +322,7 @@ export function SeriesRow({
                 <button
                   type="button"
                   className="text-left cursor-pointer hover:text-[var(--ink)] transition-colors [overflow-wrap:anywhere]"
-                  onClick={onExpand}
-                  aria-expanded={expanded}
+                  onClick={openDrama}
                   disabled={busy && !expanded}
                 >
                   {title}
@@ -486,6 +487,7 @@ export function SeriesRow({
             </p>
           )}
 
+          {item.shelf && item.library?.state === 'ready' && <p className="text-xs text-[var(--text-dim)]">仅本地副本 · {item.library.summary}</p>}
           {inventory ? (
             <>
               <LocalEpisodes library={inventory} newNumbers={unreadList} />

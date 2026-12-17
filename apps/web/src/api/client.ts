@@ -1888,6 +1888,32 @@ export async function sendShortsFeedback(payload: {
   }
 }
 
+export async function fetchMinePage(
+  kind: 'favorites' | 'history' | 'watch_later', offset: number,
+  order: 'recent' | 'plays' = 'recent', q = '', unfinished = false,
+): Promise<{ items: MediaItem[]; total: number }> {
+  const limit = 120;
+  if (demo()) {
+    const data = kind === 'history' ? await fetchHistory(order) :
+      kind === 'favorites' ? await fetchFavorites() : await fetchWatchLater();
+    const list = data.filter(m => {
+      const finished = m.finished ?? (!!m.duration && (m.position ?? 0) / m.duration >= 0.95);
+      return !(unfinished && finished) &&
+        [m.number, m.title, ...(m.actors ?? [])].some(s => String(s || '').toLowerCase().includes(q.toLowerCase()));
+    });
+    return { items: list.slice(offset, offset + limit), total: list.length };
+  }
+  if (kind === 'watch_later') return fetchBrowse({ watchLater: true, limit, offset });
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (kind === 'favorites') params.set('visible', '1');
+  else {
+    params.set('order', order);
+    if (q) params.set('q', q);
+    if (unfinished) params.set('unfinished', '1');
+  }
+  return transport.request(`/api/user/${kind}?${params}`);
+}
+
 export async function fetchFavorites(): Promise<MediaItem[]> {
   if (demo()) return DEMO_ITEMS.filter((m) => m.favorite);
   const res = await transport.request<{ items?: MediaItem[] }>('/api/user/favorites?limit=120');

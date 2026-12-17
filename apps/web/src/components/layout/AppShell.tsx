@@ -99,7 +99,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     toggleRail,
     savedViews,
     removeSavedView,
-    setSearchOpen,
     quickLookItem,
     openQuickLook,
     closeQuickLook,
@@ -195,18 +194,62 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [paletteMenuOpen, accountMenuOpen]);
 
+  // Opening search pushes one entry on the current page. Results replace it.
+  const searchSession = React.useMemo(() => Math.random().toString(36), [authUser?.id, transportCfg.serverBase]);
+  const searchOpen = location.state?.searchSession === searchSession;
+  const origin = useRef<HTMLElement | null>(null);
+  const toggleSearch = React.useCallback(() => {
+    if (searchOpen) { navigate(-1); return; }
+    origin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    navigate(location.pathname + location.search + location.hash, {
+      state: { ...location.state, searchSession, underlayKey: location.key },
+    });
+  }, [location, navigate, searchOpen, searchSession]);
+  useLayoutEffect(() => {
+    if (!searchOpen && origin.current) {
+      if (origin.current.isConnected) origin.current.focus({ preventScroll: true });
+      origin.current = null;
+    }
+  }, [searchOpen]);
+
+  const heldKeys = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    const shield = (e: KeyboardEvent) => {
+      const key = e.code || e.key;
+      const privacyKey = eventMatchesShortcut(e, sc.bossKey) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b');
+      const held = heldKeys.current.has(key);
+      if (e.type === 'keyup') heldKeys.current.delete(key);
+      if (!bossMode && !(held && (e.repeat || e.type === 'keyup')) &&
+          (!privacyKey || document.body.dataset.recordingShortcut === '1')) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.type !== 'keydown' || e.repeat) return;
+      heldKeys.current.add(key);
+      if (privacyKey || (bossMode && e.key === 'Escape')) {
+        tonight.closeDrawer();
+        setWritingMenuOpen(false);
+        toggleBossMode();
+      }
+    };
+    window.addEventListener('keydown', shield, true);
+    window.addEventListener('keyup', shield, true);
+    return () => {
+      window.removeEventListener('keydown', shield, true);
+      window.removeEventListener('keyup', shield, true);
+    };
+  }, [bossMode, sc.bossKey, toggleBossMode, tonight.closeDrawer]);
+
   // 全局桌面效率快捷键总线（全部读取用户本机自定义 prefs.shortcuts，默认 Ctrl+F 搜索）
   useEffect(() => {
     const onKeyDown = async (e: KeyboardEvent) => {
       // 正在录制自定义快捷键时由 ShortcutsModal 独占捕获
-      if (document.body.dataset.recordingShortcut === '1') return;
+      if (bossMode || e.defaultPrevented || document.body.dataset.recordingShortcut === '1') return;
 
       // The active review surface owns its shortcuts. The privacy key stays global.
       const reviewOpen = document.querySelector('dialog[data-review-page][open],dialog[data-transfer-panel][open]');
-      const privacyKey = eventMatchesShortcut(e, sc.bossKey) ||
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b');
       const choosingDownload = e.target instanceof Element && e.target.closest('[data-download-form]');
-      if ((reviewOpen || choosingDownload) && !privacyKey && !bossMode) return;
+      if (reviewOpen || choosingDownload) return;
       // Ctrl/Cmd + F remains the default. Don't steal a custom binding on K.
       if (
         eventMatchesShortcut(e, sc.search) ||
@@ -216,24 +259,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         e.preventDefault();
         tonight.closeDrawer();
         setWritingMenuOpen(false);
-        setSearchOpen((v) => !v);
+        toggleSearch();
         return;
       }
-      // 全局老板键（默认 F9，同时保留 Ctrl+Shift+B 备用）
-      if (privacyKey) {
-        e.preventDefault();
-        tonight.closeDrawer();
-        setWritingMenuOpen(false);
-        toggleBossMode();
-        return;
-      }
-      if (bossMode) {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          toggleBossMode();
-        }
-        return;
-      }
+      if (searchOpen) return;
+      // Keep the canvas shortcut only on the canvas; never steal keyboard focus.
+      if (e.key === 'Tab' && (e.shiftKey || e.target !== document.body ||
+          document.querySelector('dialog[open],[role="dialog"]'))) return;
 
       if (tonight.drawerOpen) {
         return;
@@ -334,7 +366,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    bossMode,
+    searchOpen, toggleSearch, bossMode,
     canGoBack,
     canGoForward,
     closeQuickLook,
@@ -351,7 +383,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     qc,
     quickLookItem,
     sc,
-    setSearchOpen,
     setShortcutsOpen,
     stepQuickLook,
     toggleBossMode,
@@ -456,12 +487,12 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                     <div
                       key={sv.id}
                       className="group flex items-center justify-between gap-1 px-3 py-2 rounded-xl text-xs text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] cursor-pointer"
-                      onClick={() => navigate(`/library?sv=${encodeURIComponent(sv.id)}`)}
                     >
-                      <span className="inline-flex items-center gap-2 min-w-0">
+                      <button type="button" className="flex-1 inline-flex items-center gap-2 min-w-0"
+                        onClick={() => navigate(`/library?sv=${encodeURIComponent(sv.id)}`)}>
                         <Bookmark className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
                         <span className="truncate">{sv.name}</span>
-                      </span>
+                      </button>
                       <button
                         type="button"
                         title="删除该常用筛选"
@@ -469,7 +500,8 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                           e.stopPropagation();
                           removeSavedView(sv.id);
                         }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded hover:text-[var(--danger)] cursor-pointer"
+                        aria-label={`删除常用筛选 ${sv.name}`}
+                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded hover:text-[var(--danger)] cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -579,14 +611,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 onClick={() => {
                   tonight.closeDrawer();
                   setWritingMenuOpen(false);
-                  setSearchOpen(true);
+                  toggleSearch();
                 }}
                 title="搜索影片、演员、番号" aria-label="全局搜索"
                 className="flex-1 min-w-9 overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
               >
                 <span className="inline-flex items-center gap-2.5 min-w-0">
                   <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  <span className="truncate">搜演员、片名、番号，或按描述找…</span>
+                  <span className="md:hidden whitespace-nowrap">全库搜</span>
+                  <span className="hidden md:block truncate">搜演员、片名、番号，或按描述找…</span>
                 </span>
                 <kbd className="hidden lg:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
                   {formatShortcutLabel(sc.search)}
@@ -939,7 +972,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       ) : null}
 
       {/* 全局浮层：老板键 / QuickLook / Ctrl+K 三维搜索 / 快捷清单 / 连接配置 / 快捷键指南 / Toast */}
-      <GlobalOverlays />
+      <GlobalOverlays searchOpen={searchOpen} />
     </div>
   );
 };

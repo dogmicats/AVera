@@ -2,7 +2,7 @@ import { MyMemories, useMemoryAccess, useReplayMoment } from '@/components/Perso
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useState } from 'react';
 import { Navigate, useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
   BarChart3,
   Cast,
@@ -34,13 +34,11 @@ import {
   fetchBrowse,
   fetchCollections,
   fetchFacets,
-  fetchFavorites,
+  fetchMinePage,
   fetchHighlightPicks,
-  fetchHistory,
   fetchStatsCalendar,
   fetchStatsOverview,
   fetchTaste,
-  fetchWatchLater,
   renameCollection,
   setDailyPreset,
 } from '@/api/client';
@@ -151,6 +149,35 @@ function SubPills<K extends string>({ label, options, active, counts, onChange }
       ))}
     </nav>
   );
+}
+
+function useMinePages<T extends { id: number }>(
+  key: readonly unknown[], size: number, load: (offset: number) => Promise<{ items: T[]; total: number }>,
+) {
+  const { authUser } = useApp();
+  const query = useInfiniteQuery({
+    queryKey: [key[0], 'pages', authUser?.id ?? authUser?.user_id, ...key.slice(1)],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => load(pageParam),
+    getNextPageParam: (last, _pages, offset) => offset + size < last.total ? offset + size : undefined,
+    retry: false,
+  });
+  const items = [...new Map(query.data?.pages.flatMap(page => page.items.map(item => [item.id, item] as const))).values()];
+  const more = query.hasNextPage ? (
+    <div className="flex items-center justify-center py-3 gap-2 text-xs">
+      {query.isFetchNextPageError && <span role="alert">未能加载下一页</span>}
+      <button type="button" className="px-4 py-2 rounded-full border border-[var(--stroke)] cursor-pointer"
+        disabled={query.isFetching} onClick={() => void query.fetchNextPage()}>
+        {query.isFetchingNextPage ? '加载中…' : query.isFetchNextPageError ? '重试加载' : '加载更多'}
+      </button>
+    </div>
+  ) : null;
+  return { ...query, items, total: query.data?.pages[0]?.total, more };
+}
+
+function useHistoryPages(order: 'recent' | 'plays', term = '', unfinished = false) {
+  return useMinePages(['history', order, term, unfinished], 120,
+    offset => fetchMinePage('history', offset, order, term, unfinished));
 }
 
 function queryNotice(query: UseQueryResult) {
@@ -381,17 +408,17 @@ const MineContent: React.FC = () => {
     if (next.toString() !== params.toString()) setParams(next);
   };
 
-  const favorites = useQuery({ queryKey: ['favorites'], queryFn: fetchFavorites });
-  const watchLater = useQuery({ queryKey: ['watch-later'], queryFn: fetchWatchLater });
-  const history = useQuery({ queryKey: ['history'], queryFn: () => fetchHistory('recent') });
+  const favorites = useMinePages(['favorites'], 120, offset => fetchMinePage('favorites', offset));
+  const watchLater = useMinePages(['watch-later'], 120, offset => fetchMinePage('watch_later', offset));
+  const history = useHistoryPages('recent');
   const { data: stats } = useQuery({ queryKey: ['stats-overview'], queryFn: fetchStatsOverview });
   const { data: calendar = [] } = useQuery({ queryKey: ['stats-calendar'], queryFn: fetchStatsCalendar });
-  const favoriteCount = stats?.favorites ?? favorites.data?.length;
+  const favoriteCount = favorites.total;
   const { hours, days } = watchTotals(stats);
   const metrics = [
     { label: '收藏', value: favoriteCount, jump: () => go('favorites') },
-    { label: '稍后再看', value: watchLater.data?.length, jump: () => go('footprint', 'watch_later') },
-    { label: '已看', value: stats?.history ?? history.data?.length, jump: () => go('footprint', 'history') },
+    { label: '稍后再看', value: watchLater.total, jump: () => go('footprint', 'watch_later') },
+    { label: '已看', value: history.total, jump: () => go('footprint', 'history') },
     { label: '累计', value: hours != null ? `${Number(hours.toFixed(1))}h` : undefined, jump: () => go('stats', 'report') },
   ];
 
@@ -468,7 +495,7 @@ const MineContent: React.FC = () => {
           {route.sub === 'history' && <WatchHistoryView />}
           {route.sub === 'ratings' && <MyRatings onOpenMemories={() => go('favorites', undefined, true)} />}
           {route.sub === 'watch_later' && (queryNotice(watchLater) ?? (
-            <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在今晚候选里点「留到以后」，下次还能回来继续看。" />
+            <><PosterGrid items={watchLater.items} title="还没有待看影片" desc="在今晚候选里点「留到以后」，下次还能回来继续看。" />{watchLater.more}</>
           ))}
           {route.sub !== 'history' && route.sub !== 'ratings' && route.sub !== 'watch_later' && <Assets active={route.sub} />}
         </>
@@ -502,27 +529,45 @@ function WatchHistoryView() {
   const [kw, setKw] = useState('');
   const [unfinishedOnly, setUnfinishedOnly] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState(false);
+  const deletingRef = React.useRef(false);
 
-  const q = useQuery({
-    queryKey: ['history', order],
-    queryFn: () => fetchHistory(order),
-  });
+  const [term, setTerm] = useState('');
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setTerm(kw.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [kw]);
+  const searching = term !== kw.trim();
+  const q = useHistoryPages(order, term, unfinishedOnly);
+  const isFinished = (m: { finished?: boolean | null; duration?: number | null; position?: number | null }) =>
+    typeof m.finished === 'boolean' ? m.finished : Boolean(m.duration && m.duration > 0 && m.position != null && m.position / m.duration >= 0.95);
 
-  const filtered = (q.data ?? []).filter((m) => {
-    if (unfinishedOnly && m.duration && m.position && m.position / m.duration >= 0.95) return false;
-    if (kw.trim()) {
-      const low = kw.trim().toLowerCase();
-      return (
-        String(m.number || '').toLowerCase().includes(low) ||
-        String(m.title || '').toLowerCase().includes(low) ||
-        (m.actors || []).some((a) => a.toLowerCase().includes(low))
-      );
+  const filtered = searching ? [] : q.items;
+  React.useEffect(() => {
+    if (!filtered.length) setConfirmClear(false);
+  }, [filtered.length]);
+
+  const runDelete = async (task: () => Promise<unknown>, toastMsg: string, keepConfirm?: boolean) => {
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    if (!keepConfirm) setConfirmClear(false);
+    setDeleteError(false);
+    try {
+      await task();
+      pushToast(toastMsg, 'info');
+      void qc.invalidateQueries({ queryKey: ['history'] });
+    } catch {
+      setDeleteError(true);
+    } finally {
+      setConfirmClear(false);
+      deletingRef.current = false;
+      setDeleting(false);
     }
-    return true;
-  });
+  };
 
-  if (q.isLoading) return queryNotice(q);
-  if (q.isError) return queryNotice(q);
+
 
   return (
     <div className="space-y-4">
@@ -531,39 +576,48 @@ function WatchHistoryView() {
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
-              value={kw}
-              onChange={(e) => setKw(e.target.value)}
+              maxLength={512} value={kw}
+              onChange={(e) => { setKw(e.target.value); setConfirmClear(false); }}
               placeholder="搜番号、片名或演员…"
               className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48 focus:outline-none focus:border-[var(--ink)]"
             />
           </div>
-          <GlassCapsule size="sm" active={order === 'recent'} onClick={() => setOrder('recent')}>最近观看</GlassCapsule>
-          <GlassCapsule size="sm" active={order === 'plays'} onClick={() => setOrder('plays')}>看得最多</GlassCapsule>
-          <GlassCapsule size="sm" active={unfinishedOnly} onClick={() => setUnfinishedOnly((v) => !v)}>仅未看完</GlassCapsule>
+          <GlassCapsule size="sm" active={order === 'recent'} onClick={() => { setOrder('recent'); setConfirmClear(false); }}>最近观看</GlassCapsule>
+          <GlassCapsule size="sm" active={order === 'plays'} onClick={() => { setOrder('plays'); setConfirmClear(false); }}>看得最多</GlassCapsule>
+          <GlassCapsule size="sm" active={unfinishedOnly} onClick={() => { setUnfinishedOnly((v) => !v); setConfirmClear(false); }}>仅未看完</GlassCapsule>
         </div>
-        {(q.data?.length ?? 0) > 0 ? (
+        {filtered.length > 0 && !deleteError ? (
           <GlassCapsule
             size="sm"
             active={confirmClear}
-            onClick={async () => {
-              if (!confirmClear) {
-                setConfirmClear(true);
-                window.setTimeout(() => setConfirmClear(false), 3500);
-                return;
-              }
-              await clearHistory();
-              setConfirmClear(false);
-              pushToast('已清空全部观影历史', 'info');
-              void qc.invalidateQueries({ queryKey: ['history'] });
+            onClick={() => {
+              if (deletingRef.current) return;
+              if (!deleteError) setConfirmClear(true);
             }}
           >
-            <Trash2 className="w-3.5 h-3.5" /> {confirmClear ? '再点确认清空' : '清空记录'}
+            <Trash2 className="w-3.5 h-3.5" /> 清空全部观看记录
           </GlassCapsule>
         ) : null}
       </div>
+      {confirmClear && filtered.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--danger)]/40 bg-white/[0.06] px-3 py-2 text-xs">
+          <span className="text-[var(--text-dim)]">清空全部观看记录？也会清空当前筛选外的记录，无法恢复</span>
+          <div className="flex items-center gap-2">
+            <button type="button" disabled={deleting} onClick={() => setConfirmClear(false)} className="px-2.5 py-1 rounded-full border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50">取消</button>
+            <button type="button" disabled={deleting} onClick={() => { if (filtered.length > 0) void runDelete(() => clearHistory(), '已清空全部观影历史', true); }} className="px-2.5 py-1 rounded-full border border-[var(--danger)]/50 text-[var(--danger)] hover:bg-white/[0.06] cursor-pointer disabled:opacity-50">{deleting ? '清空中…' : '确认清空'}</button>
+          </div>
+        </div>
+      ) : null}
+      {deleteError ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--danger)]/40 bg-white/[0.06] px-3 py-2 text-xs">
+          <span className="text-[var(--danger)]">未能移除，请刷新记录后重试</span>
+          <button type="button" onClick={() => { setDeleteError(false); void qc.invalidateQueries({ queryKey: ['history'] }); }} className="px-2.5 py-1 rounded-full border border-[var(--stroke)] text-white hover:border-[var(--ink)] cursor-pointer">刷新记录</button>
+        </div>
+      ) : null}
 
-      {filtered.length === 0 ? (
-        <EmptyGlassState title="还没有符合条件的观看记录" desc="播放影片后，可以在这里按进度续播或管理记录。" />
+      {searching ? <p role="status">正在搜索…</p> : queryNotice(q) ?? (filtered.length === 0 ? (
+        term || unfinishedOnly ? <EmptyGlassState title="没有符合条件的观看记录" desc="换个关键词或取消筛选试试。" /> :
+          <EmptyGlassState title="还没有观看记录" desc="播放影片后，可以在这里按进度续播或管理记录。" />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {filtered.map((m) => {
@@ -579,8 +633,8 @@ function WatchHistoryView() {
             const dur = m.duration || 0;
             const pos = m.position || 0;
             const posSec = Math.max(0, Math.floor(pos));
-            const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
-            const done = pct >= 95;
+            const pct = dur > 0 ? Math.min(100, Math.floor(Math.max(0, pos) * 1000 / dur) / 10) : 0;
+            const done = isFinished(m);
             const handleResume = () => {
               if (resumeKey) {
                 navigate(`/play/${m.id}?t=${posSec}&key=${encodeURIComponent(resumeKey)}`);
@@ -608,7 +662,7 @@ function WatchHistoryView() {
                     />
                   ) : null}
                   <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
-                    <div className="h-full bg-[var(--accent)]" style={{ width: `${Math.max(4, pct)}%` }} />
+                    <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
                   </div>
                 </button>
                 <div className="min-w-0 flex-1 space-y-1">
@@ -622,7 +676,7 @@ function WatchHistoryView() {
                   </button>
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)] tabular-nums">
                     {done ? (
-                      <span className="text-emerald-300 font-medium">✓ 已看完 · 100%</span>
+                      <span className="text-emerald-300 font-medium">✓ 已看完 · {formatTime(pos)}{dur > 0 ? ` · ${pct}%` : ''}</span>
                     ) : (
                       <span>看到 {formatTime(pos)}{dur > 0 ? ` · ${pct}%` : ''}</span>
                     )}
@@ -645,12 +699,9 @@ function WatchHistoryView() {
                   <button
                     type="button"
                     title="移除该条记录"
-                    onClick={async () => {
-                      await deleteHistoryItem(m.id);
-                      pushToast(`已移除 ${m.number} 的观看记录`, 'info');
-                      void qc.invalidateQueries({ queryKey: ['history'] });
-                    }}
-                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                    disabled={deleting || deleteError}
+                    onClick={() => void runDelete(() => deleteHistoryItem(m.id), `已移除 ${m.number} 的观看记录`)}
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -659,7 +710,8 @@ function WatchHistoryView() {
             );
           })}
         </div>
-      )}
+      ))}
+      {!searching && q.more}
     </div>
   );
 }
@@ -679,7 +731,7 @@ function useFavoriteFacets(kind: 'tag' | 'series' | 'director') {
 function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemoryFocusHandled }: {
   active: FavoriteTab;
   onChange: (tab: FavoriteTab) => void;
-  movies: UseQueryResult<MediaItem[]>;
+  movies: ReturnType<typeof useMinePages<MediaItem>>;
   count?: number;
   memoryFocusToken?: number;
   onMemoryFocusHandled?: () => void;
@@ -691,10 +743,7 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
     queryFn: fetchLikedStills,
     enabled: !transport.isDemoMode(),
   });
-  const actors = useQuery({
-    queryKey: ['fav-actors'],
-    queryFn: () => fetchActors({ favorite: true, limit: 80 }),
-  });
+  const actors = useMinePages(['fav-actors'], 80, offset => fetchActors({ favorite: true, limit: 80, offset }));
   const tag = useFavoriteFacets('tag');
   const series = useFavoriteFacets('series');
   const director = useFavoriteFacets('director');
@@ -703,7 +752,7 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
   const counts = {
     movies: count,
     stills: stills.data?.length,
-    actors: actors.data?.total || actors.data?.items.length,
+    actors: actors.total,
     tag: tag.data?.length,
     series: series.data?.length,
     director: director.data?.length,
@@ -720,7 +769,7 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
       <SubPills label="收藏" options={favoriteTabs} active={active} onChange={onChange} counts={counts} />
       {queryNotice(queries[active]) ?? (
         active === 'movies' ? (
-          <PosterGrid items={movies.data ?? []} title="还没有收藏影片" desc="在影片详情点爱心即可收藏。" />
+          <PosterGrid items={movies.items} title="还没有收藏影片" desc="在影片详情点爱心即可收藏。" />
         ) : active === 'stills' ? (
           images.length ? (
             <div className="columns-2 sm:columns-3 md:columns-4 gap-3">
@@ -742,9 +791,9 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
             </div>
           ) : <EmptyGlassState icon={<ImageIcon />} title="还没有收藏剧照" desc="打开剧照，点爱心收藏。" />
         ) : active === 'actors' ? (
-          actors.data?.items.length ? (
+          actors.items.length ? (
             <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-4">
-              {actors.data.items.map((a) => (
+              {actors.items.map((a) => (
                 <button
                   type="button"
                   key={a.id}
@@ -777,6 +826,7 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
           </div>
         ) : <EmptyGlassState title={`还没有收藏${favoriteTabs.find(([key]) => key === active)?.[1]}`} />
       )}
+      {active === 'movies' ? movies.more : active === 'actors' ? actors.more : null}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useInfiniteQuery } from '@tanstack/react-query';
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Search, SlidersHorizontal, Star, Users, X } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { defaultActors } from '@/api/warmRoutes';
@@ -61,8 +62,21 @@ function ageBandToBirthday(bandKey: string): { birthdayMin?: string; birthdayMax
   };
 }
 
+type ActorReturn = {
+  drawerOpen: boolean; rating: string; hasImageOnly: boolean; ageBand: string;
+  heightBand: string; cupBand: string; birthplace: string; top: number;
+};
+
 export const ActorsPage: React.FC = () => {
   const navigate = useNavigate();
+  const qc = useQueryClient();
+  const location = useLocation();
+  const nav = useNavigationType();
+  const { authUser, transportCfg } = useApp();
+  const scope = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  const entry = location.state?.underlayKey ?? location.key;
+  const returnKey = useMemo(() => ['actors-return', scope, entry], [scope, entry]);
+  const [saved] = useState(() => nav === 'POP' && scope ? qc.getQueryData<ActorReturn>(returnKey) : undefined);
   const [searchParams, setSearchParams] = useSearchParams();
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [debouncedQ, setDebouncedQ] = useState(() => searchParams.get('q') || '');
@@ -74,14 +88,14 @@ export const ActorsPage: React.FC = () => {
   const [favOnly, setFavOnly] = useState(() => searchParams.get('fav') === '1');
   const [sort, setSort] = useState<string>(() => searchParams.get('sort') || defaultActors.sort);
   const [order, setOrder] = useState<'desc' | 'asc'>(() => (searchParams.get('order') === 'asc' ? 'asc' : defaultActors.order));
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [rating, setRating] = useState('');
-  const [hasImageOnly, setHasImageOnly] = useState(false);
-  const [ageBand, setAgeBand] = useState('');
-  const [heightBand, setHeightBand] = useState('');
-  const [cupBand, setCupBand] = useState('');
-  const [birthplace, setBirthplace] = useState('');
-  const [debouncedBirthplace, setDebouncedBirthplace] = useState('');
+  const [drawerOpen, setDrawerOpen] = useState(saved?.drawerOpen ?? false);
+  const [rating, setRating] = useState(saved?.rating ?? '');
+  const [hasImageOnly, setHasImageOnly] = useState(saved?.hasImageOnly ?? false);
+  const [ageBand, setAgeBand] = useState(saved?.ageBand ?? '');
+  const [heightBand, setHeightBand] = useState(saved?.heightBand ?? '');
+  const [cupBand, setCupBand] = useState(saved?.cupBand ?? '');
+  const [birthplace, setBirthplace] = useState(saved?.birthplace ?? '');
+  const [debouncedBirthplace, setDebouncedBirthplace] = useState(saved?.birthplace ?? '');
   const [hoveredActorId, setHoveredActorId] = useState<number | null>(null);
 
   useEffect(() => {
@@ -152,6 +166,21 @@ export const ActorsPage: React.FC = () => {
 
   const items = useMemo(() => (data?.pages ?? []).flatMap((p) => p.items), [data]);
   const total = data?.pages?.[0]?.total ?? items.length;
+
+  const restored = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (!saved || restored.current || !items.length) return;
+    restored.current = true;
+    window.scrollTo(0, saved.top);
+  }, [saved, items.length]);
+  React.useLayoutEffect(() => {
+    if (!scope) return;
+    const remember = () => qc.setQueryData<ActorReturn>(returnKey, {
+      drawerOpen, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace, top: window.scrollY,
+    });
+    remember();
+    return () => { remember(); };
+  }, [qc, scope, returnKey, drawerOpen, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace]);
 
   const resetFilters = () => {
     setRating('');

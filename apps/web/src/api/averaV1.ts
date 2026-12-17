@@ -13,6 +13,9 @@ import type {
  * ========================================================================= */
 
 export interface CreatorV1 {
+  measured_seconds?: number;
+  measured_count?: number;
+  latest_source_at?: string;
   id: number;
   name: string;
   creator_kind?: string;
@@ -103,8 +106,8 @@ export interface StudioCardV1 {
   preview_posters: string[];
 }
 
-export function fetchUnassignedItemsV1(contentType = 'cn_selfie', q = '', limit = 80) {
-  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit) });
+export function fetchUnassignedItemsV1(contentType = 'cn_selfie', q = '', limit = 80, offset = 0) {
+  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit), offset: String(offset) });
   if (q.trim()) sp.set('q', q.trim());
   return transport.request<Page<MediaItem>>(`/api/v1/creators/unassigned?${sp}`);
 }

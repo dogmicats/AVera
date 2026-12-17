@@ -796,7 +796,7 @@ class CreatorHubService:
                 "aliases": als,
                 "_avatar": a.get("avatar_path") or "",
                 "_previews": previews,
-                "_works": [int(it["item_id"]) for it in items[:8]],
+                "_works": [int(it["item_id"]) for it in items],
                 "item_count": len(items),
                 **({"latest_source_at": max((arrivals.get(it["item_id"], "") for it in items), default="")}
                     if sort == "latest_source" else {}),
@@ -829,6 +829,7 @@ class CreatorHubService:
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
             with self.db.catalog_db() as conn:
+                _source_facts(conn, page, allowed_library_keys)
                 _local_previews(conn, page, wall=True, cloud_roots=roots)
         else:
             for card in page:
@@ -990,7 +991,8 @@ class CreatorHubService:
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(self.db)
             with self.db.catalog_db() as conn:
-                card["_works"] = [work["id"] for work in fact_items[:8]]
+                card["_works"] = [work["id"] for work in fact_items]
+                _source_facts(conn, [card], allowed_library_keys)
                 _local_previews(conn, [card], wall=True, cloud_roots=roots)
             Directory.read(self.db).decorate(card)
             card["preview_images"] = [self._pub_url(ref) for ref in card.get("preview_images", [])]
@@ -2170,6 +2172,26 @@ def _source_options(profiles: list[dict]) -> list[dict]:
     return options
 
 
+def _source_facts(conn, cards, allowed):
+    """Sum one known file duration per work. Do not add versions or estimate missing runtimes."""
+    from server.ingest.inventory import source_condition
+    condition, args = source_condition(allowed)
+    ids = {i for card in cards for i in card["_works"]}
+    if not ids:
+        return
+    durations = dict(conn.execute(
+        "SELECT cs.item_id, MAX(cs.duration_sec) FROM catalog_sources cs "
+        f"WHERE {condition} AND cs.item_id IN (SELECT value FROM json_each(?)) AND cs.duration_sec>0 "
+        "GROUP BY cs.item_id", (*args, json.dumps(sorted(ids)))))
+    arrivals = _newest_files(conn, allowed, ids)
+    for card in cards:
+        works = set(card["_works"])
+        known = [durations[i] for i in works if i in durations]
+        card["measured_count"] = len(known)
+        card["measured_seconds"] = int(sum(known))
+        card["latest_source_at"] = max((arrivals.get(i, "") for i in works), default="")
+
+
 def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = False,
                     cloud_roots: list[str] | None = None) -> None:
     from server.media.cloud_guard import is_path_on_cloud_mount
@@ -2181,37 +2203,38 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
         for row in conn.execute(
             "SELECT ci.id,ci.poster_path,ci.fanart_path,ci.extrafanart_json FROM catalog_items ci "
             "WHERE ci.id IN (SELECT value FROM json_each(?)) "
+            "AND (ci.poster_path!='' OR ci.fanart_path!='' OR ci.extrafanart_json NOT IN ('','[]')) "
             "AND (SELECT COUNT(*) FROM item_actors ia WHERE ia.item_id=ci.id)=1",
             (json.dumps(sorted(ids)),),
         ):
             if wall:
                 refs = [*still_refs(row["extrafanart_json"]), row["fanart_path"], row["poster_path"]]
-                usable = []
-                for ref in dict.fromkeys(refs):
-                    if not ref or ref.startswith(("//", "\\", "http:", "https:")):
-                        continue
-                    if is_path_on_cloud_mount(ref, cloud_roots or []):
-                        continue
-                    path = Path(ref)
-                    try:
-                        if not path.is_absolute() or is_path_on_cloud_mount(path.resolve(), cloud_roots or []):
-                            continue
-                        if not path.is_file() or path.stat().st_size == 0:
-                            continue
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    usable.append(ref)
-                    if len(usable) >= 3:
-                        break
-                posters[row["id"]] = usable
+                posters[row["id"]] = [ref for ref in dict.fromkeys(refs)
+                                      if ref and not ref.startswith(("//", "\\", "http:", "https:"))]
             else:
                 posters[row["id"]] = [row["poster_path"], row["fanart_path"], *_parse_aliases_json(row["extrafanart_json"])]
+    def usable(ref):
+        try:
+            path = Path(ref)
+            return (path.is_absolute() and not is_path_on_cloud_mount(ref, cloud_roots or [])
+                    and not is_path_on_cloud_mount(path.resolve(), cloud_roots or [])
+                    and path.is_file() and path.stat().st_size > 0)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     for item in page:
         works = sorted(item.pop("_works"), reverse=True)
         local, extra = [], []
+        checked = 0
         for iid in works:
             picked = False
             for ref in posters.get(iid, []):
+                if wall:
+                    if checked >= 24 or (picked and len(extra) >= 3):
+                        break
+                    checked += 1
+                    if not usable(ref):
+                        continue
                 if ref and ref not in local and not ref.lower().startswith(("http:", "https:", "//")):
                     if not picked:
                         local.append(ref)

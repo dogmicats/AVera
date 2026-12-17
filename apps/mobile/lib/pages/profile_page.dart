@@ -759,6 +759,9 @@ class _FilteredListPage extends StatefulWidget {
 class _FilteredListPageState extends State<_FilteredListPage> {
   List<MediaItem> _items = const [];
   bool _loading = true;
+  bool _moreBusy = false;
+  int _next = 0;
+  int _total = 0;
   String _error = '';
   int _loadSeq = 0;
   String _loadedScopeKey = '';
@@ -784,6 +787,8 @@ class _FilteredListPageState extends State<_FilteredListPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
+      _next = _total = 0;
+      _moreBusy = false;
       _items = const [];
       _error = '';
       _loading = app.isLoggedIn;
@@ -795,7 +800,10 @@ class _FilteredListPageState extends State<_FilteredListPage> {
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool append = false}) async {
+    if (append && (_moreBusy || _loading || _next >= _total)) return;
+    final offset = append ? _next : 0;
+    final limit = append || _next < 60 ? 60 : _next.clamp(60, 180).toInt();
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKey(app);
     _loadedScopeKey = reqScope;
@@ -813,12 +821,13 @@ class _FilteredListPageState extends State<_FilteredListPage> {
     final seq = ++_loadSeq;
     setState(() {
       _loading = _items.isEmpty;
+      _moreBusy = true;
       _error = '';
     });
     try {
-      final items = widget.useUserHistory
-          ? await app.api.getUserHistory(limit: 60)
-          : (await app.api.listCatalogItems({...widget.query, 'limit': '60'})).items;
+      final page = widget.useUserHistory
+          ? await app.api.userHistoryPage(limit: limit, offset: offset)
+          : await app.api.listCatalogItems({...widget.query, 'limit': '$limit', 'offset': '$offset'});
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq ||
@@ -827,7 +836,13 @@ class _FilteredListPageState extends State<_FilteredListPage> {
         return;
       }
       setState(() {
-        _items = items;
+        _next = offset + limit;
+        _total = page.total;
+        _moreBusy = false;
+        _items = {
+          if (append) for (final item in _items) item.canonicalKey: item,
+          for (final item in page.items) item.canonicalKey: item,
+        }.values.toList();
         _error = '';
         _loading = false;
       });
@@ -836,6 +851,7 @@ class _FilteredListPageState extends State<_FilteredListPage> {
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
       setState(() {
+        _moreBusy = false;
         _error = '请检查网络连接后重试';
         _loading = false;
       });
@@ -850,7 +866,7 @@ class _FilteredListPageState extends State<_FilteredListPage> {
       body: DynamicAmbientBackdrop(
         child: Column(
           children: [
-            NavHeader(title: widget.title, subtitle: '${_items.length} 部'),
+            NavHeader(title: widget.title, subtitle: '$_total 部'),
             Expanded(
               child: _loading
                   ? Center(child: CircularProgressIndicator(color: pal.accent))
@@ -866,14 +882,19 @@ class _FilteredListPageState extends State<_FilteredListPage> {
                           ? const AveraEmptyState(icon: Icons.inbox_outlined, title: '当前列表为空')
                           : GridView.builder(
                               padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
-                              itemCount: _items.length,
+                              itemCount: _items.length + (_next < _total ? 1 : 0),
                               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: 3,
                                 crossAxisSpacing: 10,
                                 mainAxisSpacing: 12,
                                 childAspectRatio: 0.49,
                               ),
-                              itemBuilder: (_, i) => PosterCard(
+                              itemBuilder: (_, i) => i == _items.length
+                                  ? Center(child: TextButton(
+                                      onPressed: _moreBusy ? null : () => _load(append: true),
+                                      child: Text(_moreBusy ? '加载中…' : _error.isEmpty ? '加载更多' : '重试加载'),
+                                    ))
+                                  : PosterCard(
                                 item: _items[i],
                                 onTap: () => Navigator.of(context)
                                     .push(

@@ -78,26 +78,32 @@ import { MiniPlayerBar } from './MiniPlayerBar';
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import type { PublicLoginUser, SmartSearchResponse } from '@/types/amane';
 
-export const GlobalOverlays: React.FC = () => {
+function PrivacyScreen({ restore }: { restore: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  React.useLayoutEffect(() => {
+    const el = ref.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return (
+    <dialog ref={ref} onDoubleClick={restore} onCancel={e => e.preventDefault()} aria-label="隐私保护"
+      className="fixed inset-0 m-0 p-0 border-0 max-w-none max-h-none w-full h-full bg-[var(--bg-root)] flex items-center justify-center select-none">
+      <div className="text-center space-y-2 opacity-0 hover:opacity-50 transition-opacity p-8">
+        <div className="text-xs text-[var(--text-faint)]">媒体已静音暂停</div>
+        <div className="text-[11px] text-[var(--text-faint)]">按 Esc 或双击任意处恢复</div>
+      </div>
+    </dialog>
+  );
+}
+
+export const GlobalOverlays: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => {
   const { toasts, bossMode, toggleBossMode } = useApp();
 
-  if (bossMode) {
-    return (
-      <div
-        onDoubleClick={toggleBossMode}
-        className="fixed inset-0 z-[100] bg-[#0B0B0F] flex items-center justify-center select-none"
-      >
-        <div className="text-center space-y-2 opacity-0 hover:opacity-50 transition-opacity p-8">
-          <div className="text-xs text-[var(--text-faint)]">媒体已静音暂停</div>
-          <div className="text-[11px] text-[var(--text-faint)]">按 F9 / Esc 或双击任意处恢复</div>
-        </div>
-      </div>
-    );
-  }
+  if (bossMode) return <PrivacyScreen restore={toggleBossMode} />;
 
   return (
     <>
-      <SmartSearchModal />
+      <SmartSearchModal searchOpen={searchOpen} />
       <QuickLookModal />
       <LightboxModal />
       <MiniPlayerBar />
@@ -171,14 +177,16 @@ type InFlightSearch = {
   scopeKey: string;
 };
 
-const SmartSearchModal: React.FC = () => {
-  const navigate = useNavigate();
+const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => {
+  const go = useNavigate();
+  const navigate = (to: string) => go(to, { replace: true });
+  const dialog = useRef<HTMLDivElement>(null);
   const qc = useQueryClient();
-  const { searchOpen, setSearchOpen, pushToast } = useApp();
+  const { pushToast } = useApp();
   const { data: expCap } = useExperienceCapabilities(undefined, { enabled: searchOpen });
   const canAiSearch = Boolean(expCap?.search);
   const [query, setQuery] = useState('');
-  const jumpChapter = useChapterJump(`${searchOpen}-${query}`);
+  const jumpChapter = useChapterJump(`${searchOpen}-${query}`, true);
   const [scope, setScope] = useState<Array<SearchSuggestItem['kind']>>(() => {
     try {
       const saved = localStorage.getItem(SEARCH_SCOPE_KEY);
@@ -497,7 +505,6 @@ const SmartSearchModal: React.FC = () => {
   };
 
   const openSuggestItem = (it: SearchSuggestItem) => {
-    setSearchOpen(false);
     if (it.kind === 'film' && it.id) {
       navigate(`/item/${it.id}`);
     } else if (it.kind === 'actor' && it.id) {
@@ -510,11 +517,26 @@ const SmartSearchModal: React.FC = () => {
   useEffect(() => {
     if (!searchOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSearchOpen(false);
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) go(-1);
+        return;
+      }
+      if (e.key !== 'Tab' || !dialog.current) return;
+      const controls = Array.from(dialog.current.querySelectorAll<HTMLElement>(
+        'button:enabled, input:enabled, a[href], select:enabled, textarea:enabled, [tabindex="0"]',
+      )).filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+      const idx = controls.indexOf(document.activeElement as HTMLElement);
+      if (idx < 0 || (e.shiftKey ? idx === 0 : idx === controls.length - 1)) {
+        e.preventDefault();
+        controls[e.shiftKey ? controls.length - 1 : 0]?.focus();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [searchOpen, setSearchOpen]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [searchOpen, go]);
 
   if (!searchOpen) return null;
 
@@ -580,9 +602,10 @@ const SmartSearchModal: React.FC = () => {
   return (
     <div
       className="fixed inset-0 z-50 bg-black/74 backdrop-blur-md flex items-start justify-center pt-[6vh] px-3 sm:px-4"
-      onClick={() => setSearchOpen(false)}
+      onClick={() => go(-1)}
     >
       <div
+        ref={dialog} role="dialog" aria-modal="true" aria-label="全库搜索"
         className="w-full max-w-4xl max-h-[84vh] flex flex-col rounded-3xl bg-[#141016]/96 border border-[var(--stroke-hi)] edge-light overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -606,7 +629,7 @@ const SmartSearchModal: React.FC = () => {
             aria-label="全库搜索词"
             placeholder={
               wandOn
-                ? (aiOn ? '描述想看的情节或画面，回车用 AI 查找…' : '描述想看的情节或画面（仅本地查找）…')
+                ? (aiOn ? '描述想看的情节或画面，点搜索用 AI 查找…' : '描述想看的情节或画面（仅本地查找）…')
                 : '演员、片名、番号、拼音…'
             }
             className="min-w-0 flex-1 bg-transparent text-[15px] text-white placeholder:text-[var(--text-faint)] focus:outline-none"
@@ -643,6 +666,8 @@ const SmartSearchModal: React.FC = () => {
           <PrimaryCta size="sm" type="submit" disabled={loading}>
             {loading && pendingMode === 'ai' ? '搜索中…' : '搜索'}
           </PrimaryCta>
+          <button type="button" aria-label="关闭全库搜索" onClick={() => go(-1)}
+            className="shrink-0 text-xs text-[var(--text-dim)] hover:text-white cursor-pointer py-2">关闭</button>
         </form>
 
         {/* 搜索范围芯片（对齐 3.0.1 ALL_KINDS）+ 白盒理解胶囊 / 三维结果 Tab + 高级筛选 */}
@@ -759,7 +784,6 @@ const SmartSearchModal: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setSearchOpen(false);
                 navigate('/advanced-filter');
               }}
               className="inline-flex items-center gap-1 text-xs text-[var(--ink)] hover:underline cursor-pointer shrink-0"
@@ -892,7 +916,7 @@ const SmartSearchModal: React.FC = () => {
                             onClick={() => void executeSearch(query, 'words', [], 0)}
                             className="text-[var(--ink)] hover:underline cursor-pointer"
                           >
-                            回车查看全部结果 →
+                            点「搜索」查看全部结果 →
                           </button>
                         ) : null}
                       </div>
@@ -961,7 +985,6 @@ const SmartSearchModal: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          setSearchOpen(false);
                           navigate(`/library?q=${encodeURIComponent(query.trim())}`);
                         }}
                         className="text-white/80 hover:text-[var(--ink)] cursor-pointer"
@@ -990,7 +1013,7 @@ const SmartSearchModal: React.FC = () => {
               ) : (
                 <div className="py-10 text-center space-y-3">
                   <div className="text-xs text-[var(--text-dim)]">
-                    还没有直接匹配。可以回车搜索，或试试本地按描述找。
+                    还没有直接匹配。点「搜索」查看全部结果，或试试本地按描述找。
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-3">
                     <PrimaryCta size="sm" onClick={() => void executeSearch(query, 'words', [], 0)}>
@@ -1012,7 +1035,7 @@ const SmartSearchModal: React.FC = () => {
             <div className="py-4 space-y-6">
               <div className="space-y-2.5">
                 <div className="text-xs font-semibold text-[var(--text-dim)]">
-                  {aiOn ? '猜你想搜（点选填入，回车用 AI 搜索）' : '猜你想搜（点击即搜）'}
+                  {aiOn ? '猜你想搜（点选填入，点搜索用 AI 搜索）' : '猜你想搜（点击即搜）'}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {(recs.length > 0 ? recs : ['2024年后 未看过 中字', '4K 破解', '暖光 剧情']).slice(0, 10).map((r) => (
@@ -1107,7 +1130,6 @@ const SmartSearchModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      setSearchOpen(false);
                       navigate('/library');
                     }}
                     className="text-[var(--ink)] hover:underline cursor-pointer"
@@ -1144,7 +1166,7 @@ const SmartSearchModal: React.FC = () => {
                   {only ? (
                     <div className="glass-card flex gap-3 sm:gap-6 items-center p-3 sm:p-4">
                       <button type="button" aria-label={`查看 ${only.number}${only.title}`}
-                        onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}
+                        onClick={() => { navigate(`/item/${only.id}`); }}
                         className="relative aspect-[116/164] w-[32%] max-w-44 shrink-0 rounded-xl overflow-hidden bg-black/30 cursor-pointer">
                         <span className="text-xs font-bold text-[var(--text-faint)]">{only.number}</span>
                         {(only.poster || only.fanart) && (
@@ -1156,7 +1178,7 @@ const SmartSearchModal: React.FC = () => {
                       <div className="min-w-0 flex-1 py-1 space-y-2 sm:space-y-3">
                         <div className="text-xs font-semibold text-[var(--ink)] tabular-nums">{only.number}</div>
                         <button type="button" className="block cursor-pointer text-left text-sm sm:text-lg text-[var(--text-primary)] font-semibold line-clamp-4 hover:underline"
-                          onClick={() => { setSearchOpen(false); navigate(`/item/${only.id}`); }}>
+                          onClick={() => { navigate(`/item/${only.id}`); }}>
                           {only.title || only.number}
                         </button>
                         <div className="text-xs text-[var(--text-dim)] line-clamp-2">
@@ -1169,7 +1191,7 @@ const SmartSearchModal: React.FC = () => {
                         )}
                         {onlyScene ? (
                           <button type="button" className="text-xs cursor-pointer text-[var(--text-primary)] hover:underline"
-                            onClick={() => void jumpChapter(only.id, onlyScene.start_ms, () => setSearchOpen(false))}>
+                            onClick={() => void jumpChapter(only.id, onlyScene.start_ms)}>
                             从 {formatMs(onlyScene.start_ms)} 看这段
                           </button>
                         ) : null}
@@ -1181,7 +1203,6 @@ const SmartSearchModal: React.FC = () => {
                         <div
                           key={m.id}
                           onClick={() => {
-                            setSearchOpen(false);
                             navigate(`/item/${m.id}`);
                           }}
                           className="glass-card p-2 cursor-pointer group"
@@ -1274,7 +1295,6 @@ const SmartSearchModal: React.FC = () => {
                         key={`${s.url}-${idx}`}
                         onClick={() => {
                           if (s.metadata_id > 0) {
-                            setSearchOpen(false);
                             navigate(`/item/${s.metadata_id}`);
                           }
                         }}
@@ -1293,7 +1313,7 @@ const SmartSearchModal: React.FC = () => {
                     <div
                       key={`${sc.metadata_id}-${sc.start_ms}-${idx}`}
                       onClick={() => {
-                        void jumpChapter(sc.metadata_id, sc.start_ms, () => setSearchOpen(false));
+                        void jumpChapter(sc.metadata_id, sc.start_ms);
                       }}
                       className="glass-card p-3 flex items-center gap-4 cursor-pointer"
                     >
@@ -1337,7 +1357,7 @@ const SmartSearchModal: React.FC = () => {
               ? (aiOn ? 'AI 搜索已开启 · 提交时才使用 AI' : '按描述在本地查找')
               : result && mode === 'spoken'
                 ? '当前为本地按描述找结果 · 不调用 AI'
-                : '回车搜索片库'}
+                : '点「搜索」查看全部结果'}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             {harnessMenuOpen ? (

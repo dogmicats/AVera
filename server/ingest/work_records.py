@@ -99,7 +99,11 @@ def checked_links(values, key):
             names = extract_all_numbers(filename(value))
         except (ValueError, IndexError):
             continue
-        if not names or set(names) == {key}:
+        # A deliberately kept episode is keyed by its exact resource digest.
+        # A code in its display filename does not turn it into a different movie.
+        exact_clue = key.startswith("CR-") and key == "CR-" + hashlib.sha256(
+            resource_identity(value).encode()).hexdigest()[:24].upper()
+        if exact_clue or not names or set(names) == {key}:
             valid.append(value)
     return dedup_links(valid)[:96]
 

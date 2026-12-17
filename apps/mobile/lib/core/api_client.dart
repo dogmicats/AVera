@@ -1313,13 +1313,17 @@ class AveraApiClient {
 
   Future<Map<String, dynamic>> getUserHome() => getJson('/api/user/home');
 
-  Future<List<MediaItem>> getUserHistory({int limit = 60}) async {
-    final res = await getJson('/api/user/history', query: {'limit': '$limit'});
+  Future<List<MediaItem>> getUserHistory({int limit = 60}) async =>
+      (await userHistoryPage(limit: limit)).items;
+
+  Future<({List<MediaItem> items, int total})> userHistoryPage({
+    int limit = 60,
+    int offset = 0,
+  }) async {
+    final res = await getJson('/api/user/history', query: {'limit': '$limit', 'offset': '$offset'});
     final raw = (res['items'] as List?) ?? const [];
-    return raw
-        .whereType<Map>()
-        .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e)))
-        .toList();
+    final items = raw.whereType<Map>().map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e))).toList();
+    return (items: items, total: (res['total'] as num?)?.toInt() ?? items.length);
   }
 
   // --- User Actions (History, Favorites, Ratings, Watch Later, Comments, Annotations) ---

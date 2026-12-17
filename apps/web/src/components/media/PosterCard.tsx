@@ -32,6 +32,7 @@ function formatSize(bytes: number) {
 }
 
 interface PosterCardProps {
+  dramaSeries?: boolean;
   item: MediaItem;
   list?: MediaItem[];
   variant?: 'poster' | 'landscape' | 'compact';
@@ -44,6 +45,7 @@ interface PosterCardProps {
 export const PosterCard: React.FC<PosterCardProps> = ({
   item,
   list,
+  dramaSeries = false,
   variant = 'poster',
   showReason = false,
   showFileFacts = false,
@@ -218,7 +220,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       className="group relative flex flex-col cursor-pointer select-none"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onClick={() => navigate(`/item/${item.id}`)}
+      onClick={() => navigate(dramaSeries ? `/library/dramas/item-${item.id}` : `/item/${item.id}`)}
     >
       <div
         className={[

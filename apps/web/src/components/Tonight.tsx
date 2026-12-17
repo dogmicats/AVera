@@ -197,7 +197,7 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const activeStorageKey = connected && !isDemo ? realScopeKey : null;
   const available = Boolean(activeStorageKey);
   const hasBlockingOverlay = Boolean(
-    bossMode || quickLookItem || app.searchOpen || app.shortcutsOpen || app.connectModalOpen ||
+    bossMode || quickLookItem || location.state?.searchSession || app.shortcutsOpen || app.connectModalOpen ||
     app.tagModalItem || app.lightbox,
   );
 

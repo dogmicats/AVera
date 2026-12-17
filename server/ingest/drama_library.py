@@ -33,7 +33,7 @@ def _library_scope(conn, allowed, *, include_mounts=False):
             cloud.add(key)
             if root:
                 roots.append(root)
-            if not include_mounts or cfg is None:
+            if not include_mounts or not isinstance(cfg, dict):
                 continue
         if row["provider"] not in ("local", "strm") or (allowed is not None and key not in allowed):
             continue
@@ -60,7 +60,7 @@ def _files(ctx, user, wanted):
         rows = conn.execute(
             "SELECT ci.id AS item_id,ci.canonical_key,ci.series,ci.episode_no,ci.poster_path,ci.locked_fields_json,"
             "cs.id AS source_id,cs.library_key,cs.file_path,cs.is_online,cs.version_tags_json,cs.is_strm,cs.created_at,"
-            "ci.content_type,cs.duration_sec,cs.media_info_json,ci.episode_group_key "
+            "ci.content_type,cs.duration_sec,cs.media_info_json,ci.episode_group_key,ci.plot,ci.release_date,ci.tags_json "
             "FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
             f"WHERE {sources} AND cs.file_path!='' "
             "AND (ci.content_type='comic_3d' OR cs.library_key IN (SELECT value FROM json_each(?)) "
@@ -132,13 +132,18 @@ def _missing(pairs):
     parts = []
     for season, numbers in groups.items():
         first = f"第 {season} 季" if season else ""
-        if len(numbers) > 2 and numbers[-1] - numbers[0] + 1 == len(numbers):
-            label = f"{numbers[0]}–{numbers[-1]}"
-        elif len(numbers) > 5:
+        runs = []
+        for n in numbers:
+            if runs and n == runs[-1][-1] + 1:
+                runs[-1].append(n)
+            else:
+                runs.append([n])
+        if len(runs) > 5:
             parts.append(f"{first}共 {len(numbers)} 集")
             continue
         else:
-            label = "、".join(map(str, numbers))
+            label = "、".join(f"{run[0]}–{run[-1]}" if len(run) > 2
+                              else "、".join(map(str, run)) for run in runs)
         parts.append(f"{first}第 {label} 集")
     if len(parts) > 2:
         return f"本地缺 {len(pairs)} 集"
@@ -216,4 +221,7 @@ def enrich(ctx, user, response):
                               ctx.sign_media_urls(image)["thumb_md"] if image else "")
         if "cover_state" in item and item["poster_url"]:
             item.update(cover_state="ready", cover_hint="", cover_retryable=False)
+    # Keep the local-only inventory for clients that manage physical copies.
+    from server.domains.drama_watching import join_discovery
+    join_discovery(ctx, user, items)
     return response

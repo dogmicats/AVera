@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp, Play } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 
 export interface DramaLocalVersion {
+  position?: number; finished?: boolean; where?: string;
   item_id: number;
   source_id: number;
   file_key: string;
@@ -20,6 +21,7 @@ export interface DramaInventoryEpisode {
 }
 
 export interface DramaInventory {
+  key?: string;
   state: 'ready' | 'unconfigured' | 'ambiguous' | 'pending';
   summary: string;
   missing: string;
@@ -100,7 +102,7 @@ export function normalizeInventory(raw?: DramaInventory): DramaInventory | null 
           const versions: DramaLocalVersion[] = Array.isArray(ep.versions)
             ? ep.versions
                 .filter((v): v is DramaLocalVersion => Boolean(v && typeof v === 'object'))
-                .map((v) => {
+                .map((v): DramaLocalVersion | null => {
                   const itemId = Number(v.item_id);
                   if (!Number.isInteger(itemId) || itemId <= 0) return null;
                   const sourceId = Number(v.source_id);
@@ -109,7 +111,8 @@ export function normalizeInventory(raw?: DramaInventory): DramaInventory | null 
                     item_id: itemId,
                     source_id: sourceId,
                     file_key: typeof v.file_key === 'string' ? v.file_key.trim() : '',
-                    label: cleanText(v.label),
+                    label: cleanText(v.label), where: cleanText(v.where),
+                    position: Number(v.position || 0), finished: v.finished === true,
                     online: v.online === true,
                   };
                 })
@@ -127,7 +130,7 @@ export function normalizeInventory(raw?: DramaInventory): DramaInventory | null 
     : [];
 
   return {
-    state,
+    state, key: /^[a-f0-9]{24}$/.test(raw.key || '') ? raw.key : undefined,
     summary: cleanNotice(raw.summary),
     missing: state === 'ready' ? cleanNotice(raw.missing) : '',
     note: cleanNotice(raw.note),
@@ -457,8 +460,8 @@ export function LocalEpisodes({ library, newNumbers }: LocalEpisodesProps) {
 
   const filterTabs: { id: EpisodeFilter; label: string; count: number }[] = [
     { id: 'all', label: '全部', count: episodes.length },
-    ...(localCount > 0 && localCount < episodes.length ? [{ id: 'local' as const, label: '本地已收', count: localCount }] : []),
-    ...(missingCount > 0 && missingCount < episodes.length ? [{ id: 'missing' as const, label: '本地缺', count: missingCount }] : []),
+    ...(localCount > 0 && localCount < episodes.length ? [{ id: 'local' as const, label: inventory.key ? '片库已收' : '本地已收', count: localCount }] : []),
+    ...(missingCount > 0 && missingCount < episodes.length ? [{ id: 'missing' as const, label: inventory.key ? '片库缺' : '本地缺', count: missingCount }] : []),
     ...(unreadCount > 0 && unreadCount < episodes.length ? [{ id: 'unread' as const, label: '新提醒', count: unreadCount }] : []),
   ];
   const showFilters = episodes.length > 6 && filterTabs.length > 1;
@@ -470,7 +473,10 @@ export function LocalEpisodes({ library, newNumbers }: LocalEpisodesProps) {
 
   const openVersion = (v: DramaLocalVersion) => {
     if (v.online && v.file_key) {
-      navigate(`/play/${v.item_id}?key=${encodeURIComponent(v.file_key)}`);
+      const params = new URLSearchParams({ key: v.file_key });
+      if (inventory.key) params.set('drama', inventory.key);
+      if (v.position && !v.finished && Number.isFinite(v.position)) params.set('t', String(v.position));
+      navigate(`/play/${v.item_id}?${params}`);
       return;
     }
     navigate(`/item/${v.item_id}`);
@@ -649,7 +655,7 @@ export function LocalEpisodes({ library, newNumbers }: LocalEpisodesProps) {
               return (
                 <span
                   key={epKey}
-                  title={`${ep.label} 本地缺`}
+                  title={`${ep.label} ${inventory.key ? "片库缺" : "本地缺"}`}
                   className={`min-h-8 sm:min-h-9 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg border border-dashed text-[11px] sm:text-xs inline-flex items-center gap-1 sm:gap-1.5 min-w-0 max-w-full ${
                     isNew
                       ? 'border-[var(--stroke-hi)] bg-[var(--soft)] text-white/85'
@@ -657,7 +663,7 @@ export function LocalEpisodes({ library, newNumbers }: LocalEpisodesProps) {
                   }`}
                 >
                   <span className="truncate">{compactLabel}</span>
-                  <span className="text-[10px] text-[var(--gold)] shrink-0">本地缺</span>
+                  <span className="text-[10px] text-[var(--gold)] shrink-0">{inventory.key ? '片库缺' : '本地缺'}</span>
                   {isNew && <span className="text-[10px] text-[var(--ink)] font-semibold shrink-0">新</span>}
                 </span>
               );

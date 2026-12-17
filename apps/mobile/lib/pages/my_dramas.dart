@@ -156,6 +156,10 @@ class _MyDramaItem {
     required this.key,
     required this.revision,
     required this.title,
+    required this.poster,
+    required this.plot,
+    required this.status,
+    required this.basis,
     required this.following,
     required this.unread,
     required this.total,
@@ -171,6 +175,10 @@ class _MyDramaItem {
   final String key;
   final String revision;
   final String title;
+  final String poster;
+  final String plot;
+  final String status;
+  final String basis;
   final bool following;
   final int unread;
   final int total;
@@ -198,6 +206,11 @@ class _MyDramaItem {
       key: key,
       revision:
           raw['revision'] is String ? (raw['revision'] as String).trim() : '',
+      poster: raw['poster_url'] is String && RegExp(r'^/api/(user|v1)/').hasMatch(raw['poster_url'])
+          ? raw['poster_url'] as String : '',
+      plot: _cleanDramaText(raw['plot'], maxLen: 480),
+      status: _cleanDramaText(raw['status']),
+      basis: _cleanDramaText(raw['basis']),
       title: title.isNotEmpty ? title : '未命名剧集',
       following: raw['following'] == true,
       unread: _intVal(raw['unread']).clamp(0, 999999),
@@ -874,16 +887,25 @@ class _MyDramasPageState extends State<MyDramasPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            drama.title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-              color: AveraTokens.textPrimary,
-            ),
-          ),
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (drama.poster.isNotEmpty) ...[
+              AveraCachedImage(
+                url: AveraAppScope.of(context).api.resolveUrl(drama.poster),
+                width: 76, height: 108, borderRadius: BorderRadius.circular(10),
+              ),
+              const SizedBox(width: 12),
+            ],
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(drama.title, maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
+              for (final line in [drama.status, drama.plot, drama.basis])
+                if (line.isNotEmpty) Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Text(line, maxLines: expanded ? 8 : 2, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+                ),
+            ])),
+          ]),
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,

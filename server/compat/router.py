@@ -135,6 +135,34 @@ def _fetch_cards_by_cks(cconn: sqlite3.Connection, cks: list[str], ctx: AppConte
     return {r["canonical_key"]: _item_card(r, ctx, marks=marks_map.get(int(r["id"]), [])) for r in rows}
 
 
+def _visible_personal_page(conn, user_id, allowed, *, history=False, unfinished=False,
+                           order="recent", keyword="", limit, offset):
+    """Count and slice the same visible set, before materializing cards or playback details."""
+    table = "history" if history else "favorites"
+    where = ["u.user_id = ?"]
+    args = [user_id]
+    if allowed is not None:
+        where.append("EXISTS (SELECT 1 FROM catalog_sources src WHERE src.item_id = i.id "
+                     "AND src.library_key IN (SELECT value FROM json_each(?)))")
+        args.append(json.dumps(sorted(allowed)))
+    if history and unfinished:
+        where.append("u.finished = 0")
+    if keyword.strip():
+        conn.create_function("fold_text", 1, lambda v: str(v or "").casefold(), deterministic=True)
+        where.append("(instr(fold_text(coalesce(nullif(i.number,''),i.canonical_key)), ?) "
+                     "OR instr(fold_text(i.title), ?) OR EXISTS "
+                     "(SELECT 1 FROM json_each(i.actors_json) WHERE instr(fold_text(value), ?)))")
+        args.extend([keyword.strip().casefold()] * 3)
+    source = f"FROM personal.{table} u JOIN catalog_items i ON i.canonical_key=u.canonical_key WHERE " + " AND ".join(where)
+    sorting = "u.created_at DESC"
+    if history:
+        sorting = ("u.plays DESC, " if order == "plays" else "") + "u.played_at DESC"
+    total = conn.execute("SELECT count(*) " + source, args).fetchone()[0]
+    rows = conn.execute(f"SELECT u.* {source} ORDER BY {sorting}, u.canonical_key LIMIT ? OFFSET ?",
+                        (*args, limit, offset)).fetchall()
+    return total, rows
+
+
 def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
     """Resolve item by exact catalog_items.id first; fall back to legacy_metadata_id ONLY if absent (fixes dual-ID collision)."""
     row = conn.execute("SELECT * FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
@@ -903,9 +931,17 @@ def build_compat_router() -> APIRouter:
     def compat_favorites(
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        visible: bool = False,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        if visible:
+            allowed = resolve_allowed_library_keys(ctx, principal)
+            with ctx.db.catalog_for_user(principal.user_id) as conn:
+                total, rows = _visible_personal_page(conn, principal.user_id, allowed, limit=limit, offset=offset)
+                keys = [row["canonical_key"] for row in rows]
+                cards = _fetch_cards_by_cks(conn, keys, ctx)
+                return {"items": [cards[k] for k in keys if k in cards], "total": total}
         with ctx.db.user_db() as uconn:
             total = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
             cks = [
@@ -986,18 +1022,17 @@ def build_compat_router() -> APIRouter:
         offset: int = Query(default=0, ge=0),
         unfinished: str = "",
         order: str = "recent",
+        q: str = Query(default="", max_length=512),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        clause = "WHERE user_id = ? AND finished = 0" if unfinished in ("1", "true") else "WHERE user_id = ?"
-        order_sql = "plays DESC, played_at DESC" if order == "plays" else "played_at DESC"
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        with ctx.db.catalog_for_user(principal.user_id) as conn:
+            total, rows = _visible_personal_page(
+                conn, principal.user_id, allowed, history=True, order=order,
+                unfinished=unfinished in ("1", "true"), keyword=q, limit=limit, offset=offset,
+            )
         with ctx.db.user_db() as uconn:
-            total = int(uconn.execute(f"SELECT COUNT(*) FROM history {clause}", (principal.user_id,)).fetchone()[0])
-            rows = uconn.execute(
-                f"SELECT canonical_key, position, duration, played_at, client_ts, finished, plays,file_key,source_stamp FROM history {clause} "
-                f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                (principal.user_id, limit, offset),
-            ).fetchall()
             cks = [r["canonical_key"] for r in rows]
             ratings: dict[str, int] = {}
             collections: dict[str, list[int]] = {}
@@ -1015,9 +1050,8 @@ def build_compat_router() -> APIRouter:
                     collections.setdefault(ck, []).append(cid)
         by_ck: dict[str, dict[str, Any]] = {}
         if cks:
-            with ctx.db.catalog_db() as cconn:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
-        allowed = resolve_allowed_library_keys(ctx, principal)
         versions = playback_history.sources_for(ctx.db, cks, allowed)
         items = []
         for r in rows:

@@ -149,7 +149,7 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode, transportCfg } = useApp();
+  const { savedViews, addSavedView, removeSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode, transportCfg } = useApp();
   const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
   const owner = authUser?.user_id ?? authUser?.id ?? 0;
@@ -1537,13 +1537,30 @@ export const LibraryPage: React.FC = () => {
         </div>
       ) : null}
 
-      <div className="glass-card relative z-10 p-3.5 space-y-3">
+      <div className={creatorKind ? 'relative z-10' : 'glass-card relative z-10 p-3.5 space-y-3'}>
         <div className="flex flex-wrap items-center gap-2">
+          {savedViews.length > 0 && (
+            <details className={creatorKind ? "md:hidden w-full text-xs text-[var(--text-dim)] order-last" : "md:hidden w-full text-xs text-[var(--text-dim)]"}>
+              <summary className="cursor-pointer py-1.5 text-[var(--ink)]">常用筛选 · {savedView?.name || savedViews.length}</summary>
+              <div className="max-h-52 overflow-y-auto">
+                {savedViews.map(view => (
+                  <div key={view.id} className="flex items-center">
+                    <button type="button" className="text-left truncate flex-1 py-3" onClick={e => {
+                      e.currentTarget.closest('details')?.removeAttribute('open');
+                      navigate(`/library?sv=${encodeURIComponent(view.id)}`);
+                    }}>{view.name}</button>
+                    <button type="button" aria-label={`删除常用筛选 ${view.name}`} className="px-3 py-3"
+                      onClick={() => removeSavedView(view.id)}>移除</button>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
           <div className="relative min-w-0 basis-full lg:flex-1 lg:basis-56 lg:mr-auto">
             <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input value={q} onChange={(e) => setQ(e.target.value)}
               placeholder={
-                studioWallActive ? '搜索厂牌名…' : creatorKind === 'western_performer' ? '搜索演员或别名…' : creatorKind ? '搜索创作者或别名…' : '搜番号 / 标题 / 演员…'
+                studioWallActive ? '搜索厂牌名…' : creatorKind === 'western_performer' ? '搜索演员或别名…' : creatorKind ? '搜索创作者或别名…' : '搜当前片库的番号、标题或演员…'
               }
               aria-label="搜索媒体库"
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-[var(--bg-root)] border border-[var(--stroke)] text-sm placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]" />
@@ -1611,9 +1628,9 @@ export const LibraryPage: React.FC = () => {
                   value={saveName}
                   onChange={(e) => setSaveName(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void confirmSaveView();
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat) void confirmSaveView();
                   }}
-                  placeholder="输入分组名称"
+                  placeholder={canGroup ? "输入分组名称" : "筛选名称"}
                   className="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                 />
 
@@ -2068,7 +2085,7 @@ export const LibraryPage: React.FC = () => {
           <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 gap-4 space-y-4">
             {items.map((item, idx) => (
               <div key={item.id} className="break-inside-avoid">
-                <PosterCard
+                <PosterCard dramaSeries={seriesCollapse && contentType === 'comic_3d'}
                   item={item}
                   list={items}
                   variant={idx % 3 === 0 ? 'landscape' : 'poster'}
@@ -2165,7 +2182,7 @@ export const LibraryPage: React.FC = () => {
                     >
                       {rowSlice.map((item) => (
                         <div key={item.id} className="relative">
-                          <PosterCard
+                          <PosterCard dramaSeries={seriesCollapse && contentType === 'comic_3d'}
                             item={item}
                             list={items}
                             variant={layout === 'justified' ? 'landscape' : 'poster'}

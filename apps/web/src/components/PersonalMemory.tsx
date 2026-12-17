@@ -140,7 +140,7 @@ function useMemoryPlay(opts: { enabled: boolean; scope: string; open: boolean; l
 
 // Keep the old single-version action. A work-level chapter has no cut of
 // its own, so multiple cuts use the existing time-and-version picker.
-export function useChapterJump(context: string) {
+export function useChapterJump(context: string, replace = false) {
   const navigate = useNavigate();
   const { enabled, scope } = useMemoryAccess();
   const current = useRef<AbortController | null>(null);
@@ -148,7 +148,7 @@ export function useChapterJump(context: string) {
   useEffect(() => () => current.current?.abort(), [location.key, context, scope]);
   return async (itemId: number, start: number, close?: () => void) => {
     const ms = Math.max(0, Math.round(Number(start) || 0));
-    if (transport.isDemoMode()) { close?.(); navigate(`/play/${itemId}?t=${ms / 1000}`); return; }
+    if (transport.isDemoMode()) { close?.(); navigate(`/play/${itemId}?t=${ms / 1000}`, { replace }); return; }
     if (!enabled || !itemId) return;
     current.current?.abort();
     const controller = new AbortController();
@@ -160,7 +160,7 @@ export function useChapterJump(context: string) {
     } catch { /* the existing picker can explain missing files */ }
     if (controller.signal.aborted) return;
     close?.();
-    navigate(key ? `/play/${itemId}?t=${ms / 1000}&key=${key}` : `/item/${itemId}?tab=files&moment_ms=${ms}`);
+    navigate(key ? `/play/${itemId}?t=${ms / 1000}&key=${key}` : `/item/${itemId}?tab=files&moment_ms=${ms}`, { replace });
   };
 }
 
