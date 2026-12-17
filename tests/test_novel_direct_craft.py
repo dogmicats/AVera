@@ -162,17 +162,27 @@ def test_expanded_vague_references_preserve_verbs_and_run_even_without_repairs_l
     assert "旧打火机" in pages[0]["narration"] and "那东西" not in pages[0]["narration"]
 
 
-def test_inventory_surfaces_repeated_micro_cliches():
-    chapters = [
-        {"narration": "她咬住下唇，指节发白地攥紧床单，慢条斯理地抬起头。"},
-        {"narration": "他慢悠悠地笑了，她再次咬着唇，掌心掐出红印，膝盖发软。"},
+def test_inventory_dynamically_detects_film_agnostic_repetitions_without_banning():
+    # Office/hotel genre — zero hardcoded film words, yet repeated phrasing is caught automatically.
+    office_chapters = [
+        {"narration": "会议室百叶窗斜斜切进一道光，他推了推眼镜，指尖扣紧桌沿。衬衫领口微微敞开，她听见他轻笑一声。"},
+        {"narration": "茶水间水汽氤氲，他又推了推眼镜，手指搭上她的腕骨。她的衬衫领口歪了一寸，他轻笑一声压低声音。"},
+        {"narration": "电梯门合拢，他再次推了推眼镜，指尖擦过她微敞的衬衫领口，听见一声极轻的叹息，轻笑一声没有退开。"},
     ]
-    note = novel.inventory(chapters)
-    assert "前文已用腻的动作与副词口癖" in note
-    assert "咬唇/咬牙(2次)" in note
-    assert "攥拳/掐掌心/指节发白(2次)" in note
-    assert "慢悠悠/慢条斯理(2次)" in note
-    assert "膝盖发软" not in note  # count == 1 must not trigger
+    note = novel.inventory(office_chapters, story_terms="会议室 电梯")
+    assert "前文已经高频重复出现的词与动作习惯（并非禁用" in note
+    assert "推了推眼镜(3次)" in note
+    assert "衬衫领口(3次)" in note
+    assert "会议室" not in note  # story_terms must be excluded
+    assert "严禁复用" not in note  # soft moderation, never permanent ban
+
+    # Infrequent 1-2x usage of any concrete word must NOT trigger premature warnings.
+    mild_chapters = [
+        {"narration": "夜风灌进车厢，她咬住下唇，指尖按在滚烫的皮肤上，花穴微颤。"},
+        {"narration": "走廊灯灭了一盏，她推开玻璃门，掌心还留着刚才的余温。"},
+    ]
+    mild_note = novel.inventory(mild_chapters)
+    assert "咬住下唇" not in mild_note and "花穴" not in mild_note
 
 
 def test_story_art_render_interleaves_illustrations_between_paragraphs():
@@ -215,12 +225,28 @@ def test_malformed_snap_tags_never_leak_and_quote_led_guard_avoids_false_positiv
     assert pages == [{"idx": 2, "narration": body}]
     assert "SNAP" not in pages[0]["narration"]
 
-    # Robotic quote-led transcript expansion (>=7 lines, >=75% quote-led with gloss, <=1 pure narration) is caught.
+    # Robotic quote-led transcript expansion (3+ consecutive or >=50% quote-led with gloss) triggers CADENCE.
     robotic = "\n\n".join(
         f"「第{i}句台词。」她低头看了一眼桌角，又把手指慢慢收紧，心里盘算着下一句话怎么接。"
-        for i in range(1, 9)
+        for i in range(1, 5)
     )
-    assert novel_prose.problem(robotic) == novel_prose.SCRIPT
+    assert novel_prose.problem(robotic) == novel_prose.CADENCE
+
+    # Alternating [isolated quote] \n\n [narration gloss] script layout also triggers CADENCE.
+    alternating = "\n\n".join(
+        f"「第{i}句。」\n\n她往后退了半步，听着走廊尽头的脚步声慢慢停在门外，掌心全是冷汗。"
+        for i in range(1, 6)
+    )
+    assert novel_prose.problem(alternating) == novel_prose.CADENCE
+
+    # Newly expanded _VAGUE contexts catch remaining '那里' leaks while ignoring real spatial locations.
+    vague_probe = (
+        "她站在那里。肩胛骨上那里还残留着翅膀的轮廓。"
+        "能量从那里漏出去，那里还湿着，那里酸得厉害，那里被撞得发麻，那个地方被撞得发颤，那里就缩一下。"
+    )
+    assert [vague_probe[s:e] for s, e in novel_prose.reference_spans(vague_probe)] == [
+        "那里", "那里", "那里", "那里", "那个地方", "那里",
+    ]
 
     # Natural dialogue scene with narrative paragraphs interleaved must NOT be falsely flagged.
     natural = "\n\n".join([

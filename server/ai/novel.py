@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict
 from typing import Any
 
 LONG_STYLES = {
@@ -46,7 +47,7 @@ VOICE_BRIEF = {
 PLAN_RULES = (
     "通读全片再分轻重，把这部影片策划成起承转合完整、张力层层递进的中短篇小说。相邻章节可以同场、同视点，把篇幅给局面真正改变与情欲爆发的瞬间。"
     "明线是人物眼下要办的事，暗线是两人的性格防线、欲望动机、禁忌张力与各自不肯明说的私心。"
-    "给人物各自的用词和观察习惯，并固定全书唯一的人物/组织译名，后续章节严禁中途改名。没有新信息就不换人讲。"
+    "给人物各自的用词和观察习惯，并固定全书唯一的人物/组织称谓，后续章节严禁中途改名。若原片简介或字幕中对组织、代号、外来专名或非人/异化种族本身已出现外文原词或正式专名，优先保留原词以维持异样感与作品气质，不要擅自改成生硬的机翻音译；字幕若混杂原词与谐音误译，全书一律以正式原词/正式名为准。没有新信息就不换人讲。"
     "多视角模式（ultimate）下，若男主或对手方在原片中有独立行动与博弈，应安排其第一人称视角或近距观察，避免只在女主与第三人称间单调反复。"
     "beat_plan 写出本章的欲念钩子或情感转折、环境中撬动情绪的细节与局面变化；不要写心理诊断、虚构台词或新情节。"
     "按原片分清谁做了什么、谁知道什么、意愿与结局，不可改日期、条件和走向。题记要点破关系的宿命张力与禁忌暗涌，别概括主题。"
@@ -73,7 +74,8 @@ INTIMACY = (
     "亲密正戏正面落笔、绝不客气，别把滚烫的欲念藏在‘火焰’‘潮水’‘理智断线’等空洞套话后面，也绝不一笔带过。"
     "顺着原片已发生的亲密互动把感官浓度拉满——大胆而细腻地写出体温炙烤、衣料摩擦、肌肤贴合的湿热触感、"
     "呼吸凌乱、声息从压抑到失控颤抖与理智融化的沉浸官能质感。"
-    "写到身体部位、体液与亲密动作时，按文风与讲述者口吻直接使用具体明确的中文实词与明确名称（如胸乳、乳尖、小穴/花穴、阴蒂、阴茎/肉棒、精液/白浊等，非人或异物触碰则写清其真实形态与质感），绝不沿用字幕里的审查泛称或含糊代词打码。"
+    "写到身体部位、体液与亲密动作时，按文风与讲述者口吻直接使用具体明确的中文实词与明确名称（如胸乳、乳尖、小穴、花穴、软肉、穴口、阴蒂、肉棒、阴茎、肉柱、精液、白浊等；若属非人或异形生物，按语境写清其粗硬肉茎、触手等真实形态），绝不沿用字幕里的审查泛称或含糊代词打码。"
+    "但绝不把同一个器官词（如「阴茎」「花穴」）当标签机械反复贴满全篇：偶尔直呼其名能制造强烈冲击力，随后就应交替换写局部与质感（前端、柱身、根部、腿心、湿热缝隙、褶皱、深处，以及撑开感、温度、阻力与水声），同一器官词在单章内至多直写一两次，绝不连段复读。"
     "每场只贴紧这个讲述者此刻最敏锐的感受，沿着它留下的变化一层层写深写透，绝不从头到脚套公式罗列五感或复读前章动作，让人认得出这是哪两个人的沉沦。"
 )
 REGISTER = {
@@ -283,14 +285,14 @@ def prose_request(
             "重场可用4–6自然段。逐章替换括号内的说明，不加标题或批注。必须写完本次所有章节。\n"
             + "\n".join(f"<<<CHAPTER_{n}>>>\n（约{word_target(paces[n-1], n_ch)}字的小说正文）\n<<<END_{n}>>>"
                         for n in range(lo + 1, hi + 1))
-            + ("\n若某章提供了带 #行号 的参考片段，可在该章 <<<END_n>>> 后另起一行附 <<<SNAP_n: 行1,行2,行3>>>"
-               "（从本章参考片段里按时间升序挑 3 个最贴合开场、转折、高潮画面的行号数字，无参考片段则不写）。"
+            + ("\n紧接在每章 <<<END_n>>> 后另起一行附 <<<SNAP_n: 行1,行2,行3>>>"
+               "（从该章带 #行号 的参考片段里按时间升序挑 3 个分别贴合开场、转折、高潮画面的行号数字；若该章未提供参考片段则不写）。"
                if excerpts else "")
         )
     if dense:
         output += (
-            "\n章号只负责定位。标记内要换段，别把整章挤成一段。对白换人、注意力转移或心思转弯时，空一行另起一段。"
-            "重要的话让人物直接开口，别压成‘她说、他说’的梗概。留给内心与环境的篇幅不要省。"
+            "\n章号只负责定位。标记内按自然段展开，别把整章挤成一段，也绝不把每句短台词拆成独立一行再配一段动作解说。"
+            "绝大多数段落从动作、感官、空间或心境起笔，把关键对白自然织进段落中段或段尾，避免连续多段以引号开头。留给内心与环境的篇幅不要省。"
         )
     sys_w = (
         prose_prompt(story_title, lo, hi, n_ch, style,
@@ -306,7 +308,7 @@ def prose_request(
         + f"\n本次写第 {lo + 1}–{hi} 章，全书 {n_ch} 章。本批合计约 {total} 字。事件先后与人物关系以原片素材为准，感官细节与情绪张力按本章基调放开写足。\n"
         + "\n\n".join(seg_specs)
         + ("\n终章停笔处（原片最后的事实）：" + str(ch_rows[-1].get("detail") or ch_rows[-1].get("title") or "")[-220:]
-           + "\n保留人物最后的选择和意识状态。末尾独白只取其意，用人物自己的语言收住，不照搬字幕，不续写散场或另起尾声。" if hi == n_ch else "")
+           + "\n保留人物最后的选择和意识状态。末尾独白只取其意，用人物自己的语言和当下身体感受收住，严禁照搬字幕或写成「就这样，……成了……」式的片尾旁白总结腔，不续写散场或另起尾声。" if hi == n_ch else "")
         + "\n" + FINAL_INSTRUCTION
         + ("\n每章分别展开成自然段，段与段之间空一行。按场面写足，别为赶到下一章把对白和心事挤进同一段。" if dense else "")
         + ("\n同一场戏跨过章号时，让欲念与感官张力一路贯穿过去。前戏重光影留白与心理拉扯，贴近后彻底放开、让滚烫的触感与感官接管节拍，事后留足发烫的余韵。"
@@ -628,7 +630,7 @@ def plan_focus(raw: object, fallback: str) -> str:
     return fallback[:155] if outside_quotes(focus) != focus else focus
 
 
-def handoff(written: list[dict[str, Any]]) -> str:
+def handoff(written: list[dict[str, Any]], *, story_terms: str = "") -> str:
     if not written:
         return ""
     voices: dict[str, str] = {}
@@ -657,7 +659,7 @@ def handoff(written: list[dict[str, Any]]) -> str:
         + "\n最近的起笔（已发生过，从新的变化切入，别再用相同动作开场）：" + " / ".join(
             re.split(r"[。！？\n]", page["narration"].strip(), maxsplit=1)[0][:35] for page in written[-3:]
         )
-        + inventory(written)
+        + inventory(written, story_terms=story_terms)
         + (("\n通读前文后要避免的问题：" + "、".join(notes)) if (notes := editorial_notes(written, final=False)) else "")
     )
 
@@ -711,9 +713,10 @@ def consistent_voice(text: str, pov: str) -> bool:
 
 
 DIALOGUE_BRIEF = (
-    "字幕只用来辨明发生了什么。先看相邻问答，核对说话人和条件，绝不照抄机翻病句、断字残句、双标点（！？）或机翻审查词。"
-    "同一人物与组织全书必须沿用大纲定好的固定译名，绝不随字幕中途换名。"
-    "能改变关系的对白才值得让它单独响起来，且多把对白自然嵌进动作与心理段落中段，避免连续多段都以引号开头。词义或归属不明，就间接叙述或省略这句话，不要猜测原文。"
+    "字幕只用来辨明发生了什么。先看相邻问答，核对说话人和条件，绝不照抄机翻病句、断字残句、双标点（！？/？！）、一连串十几个重复单字喊叫或机翻审查词。"
+    "同一人物、组织、代号或非人/异化种族全书必须沿用大纲定好的固定称谓（优先保留原片正式原词或外文专名），字幕里出现谐音或生硬音译一律改回固定称谓，绝不中途换名。"
+    "严禁反复用「一句台词起手＋一段动作心理解析」或「孤立短台词空行＋一段解析」的固定模板分段：绝大多数自然段应以动作、感官、空间或心境起段，把能改变关系或情绪失守的关键台词自然织进段落中段或段尾，绝不连续三段都以引号开头。"
+    "绝不把乙的台词直接接在甲的冒号后面，换说话人必须另起句或明确说话人。词义或归属不明，就间接叙述或省略这句话，不要猜测原文。"
 )
 CONTINUITY = (
     "时间、地点、人物称谓和谁知道什么，接续前文。不要把前一幕的房间默认沿用，也不擅加离场、隔夜或重返。"
@@ -805,26 +808,135 @@ def prose_batches(paces: list[str]) -> list[tuple[int, int]]:
     return batches
 
 
-_CLICHE_TICS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("咬唇/咬牙", re.compile(r"咬[着住](?:下)?[嘴唇牙]")),
-    ("攥拳/掐掌心/指节发白", re.compile(r"攥紧拳头|指节发白|指甲掐进掌心|掌心掐")),
-    ("喉咙里漏/挤出一声", re.compile(r"喉咙里(?:漏|挤|冲|滚)出一声")),
-    ("眼前一白/光碎了", re.compile(r"眼前(?:白了一瞬|一白|一黑)|眼前的光[^，。！？\n]{0,6}碎")),
-    ("脚趾蜷起", re.compile(r"脚趾[^，。！？\n]{0,6}蜷")),
-    ("膝盖发软", re.compile(r"膝盖(?:一软|软了|软下去|发软)")),
-    ("慢悠悠/慢条斯理", re.compile(r"慢悠悠|慢条斯理")),
-    ("冷笑拖长", re.compile(r"笑了一声[，,]不响")),
-    ("意识飘出又落回", re.compile(r"意识[^，。！？\n]{0,8}飘[^，。！？\n]{0,8}落回来")),
-    ("裙摆堆/翻到腰上", re.compile(r"裙摆[^，。！？\n]{0,6}腰")),
+_PRON_NORM = str.maketrans("我他她它", "某某某某")
+_STOP_EDGE = set(
+    "我他她它某的了着地得在把被从往向对让给又也还都就才却但可而并不没很太更最像是有这那一两几每再只已正刚"
+    "个种道片团阵股截根只条张声下上里外中前后左右"
 )
+_STOP_CORE = set("我他她它某的了着地得在把被从往向对让给又也还都就才却但可而并不没很太更最像是有这那一两几每再只已正刚")
+_GRAMMAR_PHRASES = {"越来越", "不知什么时候", "不知道为什么", "没有说话", "没来得及", "一点一点"}
+_NEUTRAL_WORDS_2 = {
+    "没有", "自己", "什么", "一个", "一样", "已经", "时候", "还是", "不是", "只是",
+    "起来", "下去", "出来", "进来", "过来", "过去", "回去", "一下", "一点", "那样",
+    "这样", "这个", "那个", "怎么", "为什么", "因为", "所以", "但是", "可是", "然而",
+    "觉得", "感觉", "知道", "听见", "看见", "发现", "好像", "仿佛", "似乎", "应该",
+    "一直", "忽然", "突然", "慢慢", "渐渐", "终于", "差点", "几乎", "完全", "彻底",
+    "开始", "继续", "准备", "打算", "试图", "想要", "能够", "可以", "必须", "需要",
+    "声音", "身体", "地方", "东西", "样子", "表情", "目光", "视线", "呼吸", "空气",
+    "对方", "两人", "大家", "同伴", "家伙", "事情", "刚才", "此刻", "现在",
+    "身后", "身前", "身边", "眼前", "头顶", "脚下", "手里", "掌心", "指尖", "手指",
+    "脸上", "眼底", "嘴角", "嘴唇", "肩头", "后背", "胸口", "腰间", "小腹", "大腿",
+    "腿间", "膝盖", "脚踝", "手臂", "手腕", "脖颈", "耳边", "头发", "衣服", "地面",
+    "皮肤", "布料", "衣料", "房间", "走廊", "灯光", "窗户", "门口", "地板", "树影",
+}
 
 
-def inventory(written: list[dict]) -> str:
-    """Surface repeated language, overused physical tics and locations; never edit by substring."""
+def _overused_phrases(written: list[dict], *, story_terms: str = "", top_k: int = 8) -> list[tuple[str, int]]:
+    """Film-agnostic dynamic repetition miner.
+    Discovers whatever phrasing habits or content words THIS specific book has
+    repeated heavily so upcoming chapters naturally vary without banning any term."""
+    n = len(written)
+    if n < 2:
+        return []
+    cleaned_chs = [outside_quotes(page["narration"]) for page in written]
+    all_text = " ".join(cleaned_chs)
+
+    span_ch: dict[str, set[int]] = defaultdict(set)
+    span_total: Counter[str] = Counter()
+    span_surface: dict[str, Counter[str]] = defaultdict(Counter)
+    for ci, text in enumerate(cleaned_chs):
+        for clause in re.split(r"[^\u4e00-\u9fff]+", text):
+            L = len(clause)
+            if L < 3:
+                continue
+            for length in (3, 4, 5, 6, 7):
+                if L < length:
+                    break
+                for i in range(L - length + 1):
+                    seg = clause[i:i + length]
+                    if seg in _GRAMMAR_PHRASES or seg[0] in _STOP_EDGE or seg[-1] in _STOP_EDGE:
+                        continue
+                    if sum(1 for ch in seg if ch not in _STOP_CORE) < max(2, length - 1):
+                        continue
+                    key = seg.translate(_PRON_NORM)
+                    if "某" in key and length <= 3:
+                        continue
+                    span_ch[key].add(ci)
+                    span_total[key] += 1
+                    span_surface[key][seg] += 1
+
+    candidates: list[tuple[str, str, int, int]] = []
+    for key, chs in span_ch.items():
+        if len(chs) < 2:
+            continue
+        tot = span_total[key]
+        recent_both = (n - 1 in chs and n - 2 in chs)
+        if tot >= 3 or (recent_both and len(key) >= 4):
+            surf = span_surface[key].most_common(1)[0][0]
+            if story_terms and surf in story_terms:
+                continue
+            lefts = Counter(m.group(1) for m in re.finditer(rf"([\u4e00-\u9fff]){re.escape(surf)}", all_text))
+            rights = Counter(m.group(1) for m in re.finditer(rf"{re.escape(surf)}([\u4e00-\u9fff])", all_text))
+            if lefts and lefts.most_common(1)[0][1] >= tot * 0.85 and lefts.most_common(1)[0][0] not in _STOP_CORE:
+                continue
+            if rights and rights.most_common(1)[0][1] >= tot * 0.85 and rights.most_common(1)[0][0] not in _STOP_CORE:
+                continue
+            candidates.append((key, surf, tot, len(chs)))
+
+    candidates.sort(key=lambda x: (-x[2] * x[3], -len(x[0])))
+    kept: list[tuple[str, str, int, int]] = []
+    for key, surf, tot, ch_cnt in candidates:
+        if any(
+            key in k_key or k_key in key
+            or any(
+                key[i:i + 2] in k_key
+                for i in range(len(key) - 1)
+                if key[i] not in _STOP_CORE and key[i + 1] not in _STOP_CORE
+            )
+            for k_key, _, _, _ in kept
+        ):
+            continue
+        kept.append((key, surf, tot, ch_cnt))
+
+    w2_ch: dict[str, set[int]] = defaultdict(set)
+    w2_tot: Counter[str] = Counter()
+    w2_recent: Counter[str] = Counter()
+    for ci, text in enumerate(cleaned_chs):
+        for clause in re.split(r"[^\u4e00-\u9fff]+", text):
+            for i in range(len(clause) - 1):
+                w = clause[i:i + 2]
+                if w in _NEUTRAL_WORDS_2 or any(ch in _STOP_EDGE for ch in w):
+                    continue
+                if story_terms and w in story_terms:
+                    continue
+                w2_ch[w].add(ci)
+                w2_tot[w] += 1
+                if ci >= n - 2:
+                    w2_recent[w] += 1
+
+    w2_clean: list[tuple[str, str, int, int]] = []
+    for w, tot in w2_tot.most_common():
+        ch_cnt = len(w2_ch[w])
+        if not ((tot >= 4 and ch_cnt >= 3) or (w2_recent[w] >= 3 and ch_cnt >= 2)):
+            continue
+        if any(w in k_key for k_key, _, _, _ in kept):
+            continue
+        lefts = Counter(m.group(1) for m in re.finditer(rf"([\u4e00-\u9fff]){re.escape(w)}", all_text))
+        rights = Counter(m.group(1) for m in re.finditer(rf"{re.escape(w)}([\u4e00-\u9fff])", all_text))
+        if (lefts and lefts.most_common(1)[0][1] >= tot * 0.7) or (rights and rights.most_common(1)[0][1] >= tot * 0.7):
+            continue
+        w2_clean.append((w, w, tot, ch_cnt))
+
+    merged = kept[:5] + w2_clean[:3]
+    merged.sort(key=lambda x: (-x[2] * x[3], -len(x[0])))
+    return [(surf, tot) for _, surf, tot, _ in merged[:top_k]]
+
+
+def inventory(written: list[dict], *, story_terms: str = "") -> str:
+    """Surface repeated language, dynamically detected high-frequency habits and locations; never edit by substring."""
     if not written:
         return ""
     figures, locations = [], []
-    tic_counts: dict[str, int] = {}
     for page in written:
         clean = outside_quotes(page["narration"])
         for m in re.finditer(r"[^。！？，\n]{0,6}(?:仿佛|好像|像|犹如|宛如|好似|陌生|自己的声音|别人的声音)[^。！？，\n]{2,21}", clean):
@@ -834,15 +946,11 @@ def inventory(written: list[dict]) -> str:
         for place in re.findall(r"[\u4e00-\u9fa5]{0,3}(?:房里|室里|门口|窗边|街角|床边|走廊|楼梯|站台|厨房|浴室|天台|车内|桌边|地板|瓷砖)", clean):
             if place not in locations:
                 locations.append(place)
-        for label, pat in _CLICHE_TICS:
-            hits = len(pat.findall(clean))
-            if hits:
-                tic_counts[label] = tic_counts.get(label, 0) + hits
     avoid = sample_dialogue(figures, 12)
-    overused = [f"{k}({v}次)" for k, v in sorted(tic_counts.items(), key=lambda kv: -kv[1]) if v >= 2][:6]
+    overused = [f"{w}({c}次)" for w, c in _overused_phrases(written, story_terms=story_terms)]
     return (
         (("\n前文的修辞（连同近义说法一起避开）：" + " / ".join(avoid)) if avoid else "")
-        + (("\n前文已用腻的动作与副词口癖（本章必须彻底换写法，严禁复用）：" + " / ".join(overused)) if overused else "")
+        + (("\n前文已经高频重复出现的词与动作习惯（并非禁用，只是近期出现太多次，本章尽量换别的写法、角度或细节来替代，避免连续刷屏）：" + " / ".join(overused)) if overused else "")
         + ("\n已经写过的环境（不是本章的地点依据）：" + " / ".join(locations[-6:]) if locations else "")
     )
 

@@ -60,7 +60,7 @@ STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v2"
-ULTIMATE_STORY_PROMPT_VER = "v14_direct_craft"
+ULTIMATE_STORY_PROMPT_VER = "v16_universal_craft"
 
 _CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
 
@@ -2098,7 +2098,7 @@ class SubtitlePlotService:
             # The epigraph is displayed separately. Repeating it in every
             # request caused the same line to open multiple chapters.
             + f"原片资料（全书背景，按所在章揭示，简介的宣传措辞不能顶替事实）\n{head_txt}\n"
-            + (f"{bible_chars}\n" if bible_chars else "")
+            + (f"{bible_chars}（以上为全书唯一固定译名，字幕中若出现谐音或异译名一律改回此处称谓）\n" if bible_chars else "")
             + (f"贯穿意象：{bible_motifs}\n" if bible_motifs else "")
             + "全书章节大纲（统一称谓，尊重原片时序。写作重点不能更改原事件，不能挪用其他章的动作和对白）：\n"
             + "\n".join(outline_lines)
@@ -2114,7 +2114,7 @@ class SubtitlePlotService:
             sys_w, usr_w = novel.prose_request(
                 story_title, style, lo, hi, pages=pages, ch_rows=ch_rows, chapter_lines=chapter_lines,
                 write_briefs=write_briefs, paces=paces, bible_block=bible_block, timeline=timeline,
-                continuation=novel.handoff(written), repair=repair, following=following,
+                continuation=novel.handoff(written, story_terms=bible_block), repair=repair, following=following,
             )
             res = self._call_story_llm_json(
                 sys_w, usr_w, canonical_key=canonical_key, max_tokens=4096, user_id=user_id,
@@ -2147,6 +2147,8 @@ class SubtitlePlotService:
             if displaced(nar, num):
                 return "", "上一版的日期有出入。严格按原事件时序，拿不准的天数不要写。"
             if issue := novel_prose.problem(nar, (cue.text for cue in chapter_lines[num - 1]), raw=raw):
+                if issue == novel_prose.CADENCE:
+                    return nar, issue
                 return "", issue
             if not novel.consistent_voice(nar, pages[num - 1]["pov"]):
                 return "", "上次偏离了指定的叙述者，必须全章沿用指定人称。"
@@ -2205,7 +2207,7 @@ class SubtitlePlotService:
         # Repair only unsound chapters. Valid prose stays in place. Only
         # split future batches after repeated evidence of dropped chapters.
         # Never repeat a failed transport call, a refusal or an entire book.
-        repairs_left = min(4, n_ch)
+        repairs_left = min(6 if n_ch >= 14 else 4, n_ch)
         damaged_batches = 0
         while chunks:
             lo, hi = chunks.pop(0)
@@ -2225,7 +2227,7 @@ class SubtitlePlotService:
                     repairs_left -= 1
                     following = block.get(num + 1)
                     next_text, _ = validate(following, num + 1) if following else ("", "")
-                    if nar and item and "\n\n" in nar and problem != novel_prose.CLONE:
+                    if nar and item and "\n\n" in nar and problem not in (novel_prose.CLONE, novel_prose.CADENCE):
                         revised = revise_ending(num, item, nar, problem, next_text)
                     else:
                         repaired = request_block(num - 1, num, repair=problem, following=next_text)
@@ -2241,6 +2243,7 @@ class SubtitlePlotService:
                         novel_prose.RELAY: "仍在逐句转述对白", novel_prose.SCRIPT: "仍像字幕清单",
                         novel_prose.FRAGMENTS: "仍是零散短句",
                         novel_prose.CODA: "多写了原片以后的情节",
+                        novel_prose.CADENCE: "仍在反复以台词起段配解说",
                     }.get(problem, "没有收到能与这一章对应的完整正文")
                     raise novel.IncompleteDraft(f"第 {num} 章{reason}，已停止本次写作。")
                 page = pages[num - 1]
@@ -2313,9 +2316,10 @@ class SubtitlePlotService:
                             break
                 if len(pts) == 3:
                     pts.sort()
+                    end_cap = max(s_ms + 2, e_ms - min(3000, span_ch // 10))
                     for k in range(1, 3):
                         if pts[k] - pts[k - 1] < min_gap:
-                            pts[k] = min(e_ms - 1, pts[k - 1] + min_gap)
+                            pts[k] = min(end_cap, pts[k - 1] + min_gap)
                     if pts[-1] < e_ms and len(set(pts)) == 3:
                         p["frame_times"] = pts
                     elif fallback_times:

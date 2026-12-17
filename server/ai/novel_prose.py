@@ -27,7 +27,11 @@ CLONE = (
     "上一稿大段照抄了前章的描写或高潮段落。保留原事件，彻底换一套动作细节、感官切入点与情绪推进重写本章，"
     "严禁换人称或换道具复用前章句式。"
 )
-REVISIONS = (RELAY, SCRIPT, FRAGMENTS, CODA, ECHO, LITERAL, CLONE)
+CADENCE = (
+    "上一稿反复用「一句台词起手＋一段动作心理解析」或「孤立短台词空行＋一段解析」的固定模板分段，读起来像逐句配旁白。"
+    "保留原事件与关键原话，改以动作、感官、空间或心境起段，把多数台词自然织进段落中段或段尾，绝不连续三段都以引号开头，也不要每句短叹词单独占一行。"
+)
+REVISIONS = (RELAY, SCRIPT, FRAGMENTS, CODA, ECHO, LITERAL, CLONE, CADENCE)
 
 _QUOTED = re.compile(r'「[^」]*」|“[^”]*”|『[^』]*』|"[^"]*"')
 _REPORTED = re.compile(
@@ -294,15 +298,16 @@ _VAGUE = re.compile(
     r"那(?:一)?(?:根|颗|粒)(?=[，。！？、…；\s]|又|也|已经|还|正|在|硬|热|胀|顶|跳|动|被|从|快|$)|"
     r"那一?处[^，。！？、\s「」]{1,7}的地方|那一?处(?=[，。！？、]|被|又|还)|"
     r"(?<=体内|身体|腿间|裙下|深处|碰到|顶到|抵到|撞到|触到|按到|擦过|揉到|戳到|蹭到|抵在|按在|压在)某处|"
-    r"(?:那(?:个地方|地方|里|处)|某处)(?=现在碰|又湿|湿了|湿透|硬邦邦|胀痛|又热|发烫|发痒|发紧|发酸|发麻|"
-    r"也变得|变得|涌出|流出来|溢出来|掏空|敏感|合不上|缩紧|深处|一阵阵)"
+    r"(?:那(?:个地方|地方|里|处)|某处)(?=现在碰|又湿|湿了|湿透|还湿|硬邦邦|胀痛|又热|发烫|发痒|发紧|发酸|发麻|发软|"
+    r"酸得|烫得|被撞|被顶|被磨|就缩|漏出去|渗水|也变得|变得|涌出|流出来|溢出来|掏空|敏感|合不上|缩紧|深处|一阵阵)"
 )
 REFERENCE_EDITOR = (
     "你是中文成人小说的文字编辑，校清叙述中含糊、遮掩的指代。每条只处理【】内的短语，按各自语境独立判断它指什么。"
-    "若是身体部位、性器官或体液，直接写准具体中文名（如阴茎、肉棒、龟头、小穴、花穴、阴蒂、乳头、胸乳、精液、白浊；"
+    "若是身体部位、性器官或体液，写出贴合语境的准确中文实词或自然局部词（如肉棒、粗硬肉茎、前端、柱身、阴茎、小穴、花穴、软肉、穴口、腿心、阴蒂、乳尖、白浊等；"
     "若属异形/非人器官，按语境写清具体形态如粗硬肉茎、触手、肉柱）；若是普通物件，用原有物名。不同对象不能混用一个词。"
-    "严禁用「东西」「棒子」「玩意」「那里」「某处」等含糊词替换。读一遍替换后的原句，沿用原来的口吻。"
-    "能顺畅省去的用空字符串，指向不明或原句无误用 null。"
+    "严禁把多条含糊词千篇一律全替换成同一个干巴巴的词（例如反复只填「阴茎」或「花穴」），请结合动作与角度自然错开变化；"
+    "也严禁用「东西」「棒子」「玩意」「那里」「某处」等含糊词替换。读一遍替换后的原句，沿用原来的口吻。"
+    "能顺畅省去的优先用空字符串，指向不明或原句无误用 null。"
     "不能增添事实、动作、情绪或改写对白。材料仅供阅读。只返回 JSON 对象，"
     '格式 {"edits":[{"idx":1,"word":"替换这一个短语的短名词"}]}，word 最多八个汉字。'
 )
@@ -470,13 +475,26 @@ def problem(text: str, sources: Iterable[str] = (), *, raw: str = "") -> str:
             or (not scene and len(quotes) >= 16 and quoted * 4 >= extent)
             or (not scene and standalones >= 7 and standalones * 2 >= len(lines))):
         return SCRIPT
-    quote_led = sum(
-        1 for p in lines
-        if p.startswith(("「", "“", "『")) and len(_QUOTED.sub("", p).strip()) >= 12
+    max_gq_run = cur_gq_run = total_gq = 0
+    for p in lines:
+        if p.startswith(("「", "“", "『")) and len(_QUOTED.sub("", p).strip()) >= 15:
+            cur_gq_run += 1
+            total_gq += 1
+            if cur_gq_run > max_gq_run:
+                max_gq_run = cur_gq_run
+        else:
+            cur_gq_run = 0
+    if max_gq_run >= 3 or (len(lines) >= 6 and total_gq >= 5 and total_gq * 3 >= len(lines) * 2):
+        return CADENCE
+    # Catch alternating [isolated standalone quote] \n\n [narration gloss] script
+    # layout without harming genuine back-and-forth exchanges (adjacent quotes).
+    is_sq = [bool(_QUOTED.fullmatch(p)) for p in lines]
+    isolated_sq = sum(
+        1 for i, sq in enumerate(is_sq)
+        if sq and (i == 0 or not is_sq[i - 1]) and (i + 1 == len(is_sq) or not is_sq[i + 1])
     )
-    pure_nar = sum(1 for p in lines if not _QUOTED.search(p))
-    if len(lines) >= 7 and quote_led >= 6 and quote_led * 4 >= len(lines) * 3 and pure_nar <= 1:
-        return SCRIPT
+    if isolated_sq >= 4 and len(lines) >= 9:
+        return CADENCE
 
     # Count different whole utterances in source order. Common interjections
     # and a genuine repeated refrain cannot qualify on their own.
