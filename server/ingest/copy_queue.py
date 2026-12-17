@@ -8,7 +8,7 @@ from collections import defaultdict
 from server.domains.source_parts import part_fields
 from server.ingest import copy_files as files
 from server.ingest.copy_files import CopyIssue
-from server.ingest.local_copies import MAX_PLANNED, ISSUES, _display, _target_stamp
+from server.ingest.local_copies import MAX_PLANNED, ISSUES, _display, _target_stamp, valid_choice
 from server.providers.base import source_filename
 
 
@@ -120,7 +120,7 @@ def submit_batch(service, owner, selections):
         for item in selections:
             entry = choices.get(item.source_id)
             src = sources.get(item.source_id)
-            if (not entry or not src or src["item_id"] != item.item_id or item.choice != entry["choice"]):
+            if not entry or not src or src["item_id"] != item.item_id or not valid_choice(entry, item.choice):
                 invalid.append({"source_id": item.source_id, "message": ISSUES["changed"]})
                 continue
             identity = files.stamp(item.item_id, item.source_id, _target_stamp(target))

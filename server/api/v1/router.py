@@ -1250,7 +1250,8 @@ def build_v1_router() -> APIRouter:
             from server.ingest.mounted_exports import configure_request
             configure_request(ctx, cfg_data, json.loads(existing["config_json"] or "{}") if existing else {},
                               payload.config, library_key=payload.library_key, owner=_admin.user_id,
-                              provider=payload.provider, root=root_path_val, readonly=payload.read_only)
+                              provider=payload.provider, root=root_path_val, readonly=payload.read_only,
+                              previous_root=existing["root_path"] if existing else "")
             if (payload.provider != "local" or cfg_data["is_cloud_mount"] or payload.read_only
                     or existing and (existing["root_path"] != root_path_val or existing["provider"] != "local")):
                 cfg_data.pop("accept_local_copies", None)
@@ -1358,7 +1359,7 @@ def build_v1_router() -> APIRouter:
             from server.ingest.mounted_exports import configure_request
             configure_request(ctx, cfg, json.loads(row["config_json"] or "{}"), payload.config,
                               library_key=library_key, owner=_admin.user_id, provider=provider,
-                              root=new_root, readonly=bool(new_ro))
+                              root=new_root, readonly=bool(new_ro), previous_root=row["root_path"])
             if new_root != row["root_path"] or new_ro or cfg.get("is_cloud_mount") or provider != "local":
                 cfg.pop("accept_local_copies", None)
             if provider == "strm":

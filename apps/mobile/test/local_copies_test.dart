@@ -41,6 +41,36 @@ const task = <String, dynamic>{
   'message': '已暂停，原件未动。',
 };
 void main() {
+  test('manual mount override applies only to the chosen source and target', () {
+    final entry = LocalCopyItemData.fromJson({
+      'can_manage': true,
+      'sources': [
+        {...source, 'method': '专用取回', 'mount_choice': 'once'},
+        {
+          ...source,
+          'source_id': 48,
+          'can_save': false,
+          'choice': '',
+          'reason': '服务暂不可用',
+          'mount_choice': 'manual48',
+        },
+        {...source, 'source_id': 49, 'choice': 'ordinary'},
+      ],
+      'targets': [
+        {'library_key': 'home', 'name': '本地'},
+      ],
+    }).sources;
+    expect(entry.first.effectiveChoice(), 'ok47');
+    expect(entry.first.effectiveChoice(useMountFallback: true), 'once');
+    expect(entry[1].canSaveTo('home'), isFalse);
+    expect(entry[1].canSaveTo('home', useMountFallback: true), isTrue);
+    expect(entry[1].canSaveTo('other', useMountFallback: true), isFalse);
+    expect(entry[1].effectiveChoice(useMountFallback: true), 'manual48');
+    expect(entry[1].effectiveChoice(), isEmpty);
+    expect(entry.last.hasMountFallback, isFalse);
+    expect(entry.last.effectiveChoice(useMountFallback: true), 'ordinary');
+  });
+
   test('decode server permissions and actual progress', () {
     final item = LocalCopyItemData.fromJson({
       'can_manage': true,

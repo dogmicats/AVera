@@ -77,6 +77,7 @@ import {
 import {
   formatLocalCopyError,
   getAllowedCopyTargets,
+  canStartLocalCopy,
   getLocalCopiesUserScope,
   isActiveLocalCopyState,
   LocalCopyConfirmPanel,
@@ -1419,7 +1420,7 @@ export const DetailPage: React.FC = () => {
     }
   };
 
-  const handleConfirmLocalCopy = async (src: CopySource, targetKey: string) => {
+  const handleConfirmLocalCopy = async (src: CopySource, targetKey: string, choice?: string) => {
     if (!canManageLocalCopies || !detail) return;
     if (copySubmittingRef.current.has(src.source_id)) return;
     const activeForSource = (localCopies?.jobs ?? []).some(
@@ -1433,7 +1434,7 @@ export const DetailPage: React.FC = () => {
     setCopySubmittingSourceId(src.source_id);
     setCopySubmitError('');
     try {
-      await requestLocalCopy(detail.id, src, targetKey);
+      await requestLocalCopy(detail.id, src, targetKey, choice);
       setCopyConfirmSourceId(null);
       pushToast('已加入手动入库队列', 'accent');
       await Promise.all([
@@ -2938,7 +2939,7 @@ export const DetailPage: React.FC = () => {
               const allowedTargets = getAllowedCopyTargets(copySrc, copyTargets);
               const hasActiveCopy = Boolean(sourceJob && isActiveLocalCopyState(sourceJob.state));
               const canSaveToLocal = Boolean(
-                canManageLocalCopies && copySrc?.can_save && allowedTargets.length > 0 && !hasActiveCopy,
+                canManageLocalCopies && canStartLocalCopy(copySrc) && allowedTargets.length > 0 && !hasActiveCopy,
               );
               const isCopyConfirmOpen = copyConfirmSourceId === copySourceId && canSaveToLocal;
               const copyConfirmFallbackLabel =
@@ -3072,7 +3073,7 @@ export const DetailPage: React.FC = () => {
                       targets={allowedTargets}
                       submitting={copySubmittingSourceId === copySourceId}
                       errorText={copySubmitError}
-                      onConfirm={(targetKey) => void handleConfirmLocalCopy(copySrc, targetKey)}
+                      onConfirm={(targetKey, choice) => void handleConfirmLocalCopy(copySrc, targetKey, choice)}
                       onCancel={() => {
                         setCopyConfirmSourceId(null);
                         setCopySubmitError('');

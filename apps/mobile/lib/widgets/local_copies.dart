@@ -250,6 +250,7 @@ class LocalCopySource {
     this.canCopyFlag = false,
     this.reason = '',
     this.choice = '',
+    this.mountChoice = '',
     this.targetKeys = const [],
     this.sameCutIds = const [],
     this.isLocal = false,
@@ -272,6 +273,7 @@ class LocalCopySource {
   final bool canCopyFlag;
   final String reason;
   final String choice;
+  final String mountChoice;
   final List<String> targetKeys;
   final List<int> sameCutIds;
   final bool isLocal;
@@ -292,15 +294,44 @@ class LocalCopySource {
 
   bool get hasKnownSize => sizeBytes != null && sizeBytes! > 0;
 
-  bool canSaveTo(String targetKey) =>
-      canCopyFlag &&
-      sourceId > 0 &&
-      choice.isNotEmpty &&
+  bool get hasMountFallback =>
+      sourceId > 0 && mountChoice.isNotEmpty && targetKeys.isNotEmpty;
+
+  bool canMountFallbackTo(String targetKey) =>
+      hasMountFallback &&
       targetKey.isNotEmpty &&
       targetKeys.contains(targetKey);
 
+  bool canSaveTo(String targetKey, {bool useMountFallback = false}) {
+    if (canCopyFlag &&
+        sourceId > 0 &&
+        choice.isNotEmpty &&
+        targetKey.isNotEmpty &&
+        targetKeys.contains(targetKey)) {
+      return true;
+    }
+    return useMountFallback && canMountFallbackTo(targetKey);
+  }
+
   bool get canSaveAny =>
       canCopyFlag && sourceId > 0 && choice.isNotEmpty && targetKeys.isNotEmpty;
+
+  bool canSaveAnyWith({bool useMountFallback = false}) =>
+      canSaveAny || (useMountFallback && hasMountFallback);
+
+  bool usesMountFallbackChoice(bool useMountFallback) =>
+      useMountFallback && mountChoice.isNotEmpty;
+
+  String effectiveChoice({bool useMountFallback = false}) =>
+      usesMountFallbackChoice(useMountFallback) ? mountChoice : choice;
+
+  String effectiveMethodDisplay({bool useMountFallback = false}) =>
+      usesMountFallbackChoice(useMountFallback)
+          ? _methodLabel('mount')
+          : methodDisplay;
+
+  bool effectiveIsDedicatedFetch({bool useMountFallback = false}) =>
+      usesMountFallbackChoice(useMountFallback) ? false : isDedicatedFetch;
 
   String get displayTitle {
     final st = _sanitizeLabel(sourceTitle);
@@ -335,6 +366,7 @@ class LocalCopySource {
       _str(j['filename'] ?? j['file_name'] ?? j['name']),
     );
     final choice = _str(j['choice']);
+    final mountChoice = _str(j['mount_choice']);
     final targetKeys = _strListOf(j['target_keys']);
     final bool canCopy;
     if (j['can_save'] is bool) {
@@ -387,6 +419,7 @@ class LocalCopySource {
             j['message'],
       ),
       choice: choice,
+      mountChoice: mountChoice,
       targetKeys: targetKeys,
       sameCutIds: _posIntListOf(j['same_cut_ids']),
       isLocal: isLocal,
@@ -888,9 +921,17 @@ class LocalCopyBatchItem {
 
   /// Returns unambiguous eligible sources for one-click auto-selection,
   /// or null if the work has a local copy already or has multiple cuts/groups.
-  List<LocalCopySource>? unambiguousSourcesFor(String targetKey) {
+  List<LocalCopySource>? unambiguousSourcesFor(
+    String targetKey, {
+    bool useMountFallback = false,
+  }) {
     if (hasLocal) return null;
-    final eligible = sources.where((s) => s.canSaveTo(targetKey)).toList();
+    final eligible =
+        sources
+            .where(
+              (s) => s.canSaveTo(targetKey, useMountFallback: useMountFallback),
+            )
+            .toList();
     if (eligible.isEmpty) return null;
     if (eligible.length == 1) return eligible.first.isPart ? null : eligible;
 
@@ -1090,6 +1131,73 @@ Widget _noTargetGuidance(AveraPalette pal) {
     '当前没有可接收副本的本地片库。请由管理员前往「片源设置」为本地片库开启「接收本地副本」（移动端不会擅自创建或修改片库目录）。',
     pal: pal,
     highlight: true,
+  );
+}
+
+Widget _buildMountFallbackToggle({
+  required AveraPalette pal,
+  required bool value,
+  required bool disabled,
+  required String title,
+  required String subtitle,
+  required ValueChanged<bool> onChanged,
+}) {
+  return Material(
+    color: value ? pal.cardHi : pal.card,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(10),
+      side: BorderSide(
+        color: value ? pal.ink.withValues(alpha: 0.55) : AveraTokens.stroke,
+        width: value ? 1.0 : 0.75,
+      ),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      onTap: disabled ? null : () => onChanged(!value),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 24,
+              height: 24,
+              child: Checkbox(
+                value: value,
+                activeColor: pal.accent,
+                checkColor: pal.onAccent,
+                onChanged: disabled ? null : (v) => onChanged(v == true),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: value ? pal.ink : AveraTokens.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      height: 1.4,
+                      color: AveraTokens.textDim,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
   );
 }
 
@@ -2153,6 +2261,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
   LocalCopyItemData? _data;
   int? _selectedSourceId;
   String _selectedTargetKey = '';
+  bool _useMountFallback = false;
   Timer? _pollTimer;
   bool _pollInFlight = false;
 
@@ -2200,6 +2309,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _submitting = false;
       _selectedSourceId = widget.initialSourceId;
       _selectedTargetKey = '';
+      _useMountFallback = false;
       _error = '';
       _notice = '';
       _clearQueuedNoticeTracking();
@@ -2241,6 +2351,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     _busyJobIds.clear();
     _submitting = false;
     _selectedTargetKey = '';
+    _useMountFallback = false;
     _notice = '';
     _clearQueuedNoticeTracking();
     _error = app.isLoggedIn && app.isAdmin ? '' : '账号或服务会话已变化，当前操作已失效。';
@@ -2362,6 +2473,11 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     for (final s in data.sources) {
       if (s.canSaveAny) return s;
     }
+    for (final s in data.sources) {
+      if (s.hasMountFallback && _targetsForSource(data, s).isNotEmpty) {
+        return s;
+      }
+    }
     return data.sources.first;
   }
 
@@ -2376,6 +2492,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
   }
 
   void _reconcileSelections(LocalCopyItemData data) {
+    final prevSourceId = _selectedSourceId;
     final src = _currentSource(data);
     _selectedSourceId = src?.sourceId;
     final allowed = _targetsForSource(data, src);
@@ -2383,6 +2500,13 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _selectedTargetKey = '';
     } else if (!allowed.any((t) => t.libraryKey == _selectedTargetKey)) {
       _selectedTargetKey = allowed.first.libraryKey;
+    }
+    if (prevSourceId != _selectedSourceId ||
+        src == null ||
+        !src.hasMountFallback ||
+        allowed.isEmpty ||
+        !data.canManage) {
+      _useMountFallback = false;
     }
   }
 
@@ -2407,6 +2531,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       setState(() {
         _loading = _data == null;
         _error = '';
+        _useMountFallback = false;
       });
     }
     try {
@@ -2453,13 +2578,23 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     LocalCopyItemData data,
     LocalCopySource source,
     LocalCopyTarget target,
-    List<LocalCopyTarget> allowedTargets,
-  ) async {
+    List<LocalCopyTarget> allowedTargets, {
+    required bool useMountFallback,
+  }) async {
+    final activeFallback =
+        useMountFallback && source.usesMountFallbackChoice(true);
     if (_submitting ||
         !data.canManage ||
-        !source.canSaveTo(target.libraryKey)) {
+        !source.canSaveTo(
+          target.libraryKey,
+          useMountFallback: activeFallback,
+        )) {
       return;
     }
+    final submitChoice = source.effectiveChoice(
+      useMountFallback: activeFallback,
+    );
+    if (submitChoice.isEmpty) return;
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKeyFor(app);
     if (!_isAlive(reqScope) || !_appResumed) return;
@@ -2467,11 +2602,19 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     final gen = _sessionGen;
     final sizeLabel =
         source.hasKnownSize ? sizeText(source.sizeBytes!) : '大小未知';
-    final methodText = source.methodDisplay;
+    final methodText = source.effectiveMethodDisplay(
+      useMountFallback: activeFallback,
+    );
+    final methodSummary =
+        activeFallback && methodText.isNotEmpty
+            ? '$methodText（仅本次备用，可能较慢）'
+            : methodText;
     final notes = [
       '• 副本将存到运行 AVera 的电脑或 NAS。手机离线需另选。',
       '• 原片文件完整保留，不会被删除或修改。',
-      if (source.isDedicatedFetch)
+      if (activeFallback)
+        '• 仅本次改走普通挂载复制（可能较慢），不会改变后续默认方式。',
+      if (source.effectiveIsDedicatedFetch(useMountFallback: activeFallback))
         '• 专用取回中途暂停或取消只影响 AVera 接收，外部服务可能仍在继续。',
       '• ${source.usesNetwork ? '该版本来自网盘或远端存储，复制会消耗对应网盘流量与服务器网络。' : '复制会占用目标片库存储空间，若经由远端存储将消耗对应流量。'}',
     ].join('\n');
@@ -2512,7 +2655,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                 ],
                 const SizedBox(height: 6),
                 Text(
-                  '${methodText.isNotEmpty ? '方式：$methodText\n' : ''}大小：$sizeLabel\n目标片库：${activeTarget.name}$freeHint',
+                  '${methodSummary.isNotEmpty ? '方式：$methodSummary\n' : ''}大小：$sizeLabel\n目标片库：${activeTarget.name}$freeHint',
                   style: const TextStyle(
                     fontSize: 12.5,
                     height: 1.5,
@@ -2527,11 +2670,17 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         !result.confirmed ||
         !_isAlive(reqScope) ||
         !_appResumed ||
-        gen != _sessionGen) {
+        gen != _sessionGen ||
+        (activeFallback && !_useMountFallback)) {
       return;
     }
     final chosenTarget = result.target;
-    if (!source.canSaveTo(chosenTarget.libraryKey)) return;
+    if (!source.canSaveTo(
+      chosenTarget.libraryKey,
+      useMountFallback: activeFallback,
+    )) {
+      return;
+    }
 
     setState(() {
       _selectedTargetKey = chosenTarget.libraryKey;
@@ -2547,7 +2696,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
           'item_id': widget.itemId,
           'source_id': source.sourceId,
           'target_library_key': chosenTarget.libraryKey,
-          'choice': source.choice,
+          'choice': submitChoice,
         },
         timeout: const Duration(seconds: 20),
       );
@@ -2561,6 +2710,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       _markMutated();
       setState(() {
         _submitting = false;
+        _useMountFallback = false;
         _noticeIsError = false;
         if (submittedJob != null && submittedJob.isFinished) {
           _clearQueuedNoticeTracking();
@@ -2743,6 +2893,14 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         break;
       }
     }
+    final canOfferFallback =
+        alive &&
+        data != null &&
+        data.canManage &&
+        selectedSource != null &&
+        selectedSource.hasMountFallback &&
+        allowedTargets.isNotEmpty;
+    final activeFallback = canOfferFallback && _useMountFallback;
     final canSubmit =
         alive &&
         !_submitting &&
@@ -2750,7 +2908,10 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         data.canManage &&
         selectedSource != null &&
         selectedTarget != null &&
-        selectedSource.canSaveTo(selectedTarget.libraryKey);
+        selectedSource.canSaveTo(
+          selectedTarget.libraryKey,
+          useMountFallback: activeFallback,
+        );
 
     final workHeader = [
       if (_sanitizeLabel(widget.workNumber).isNotEmpty)
@@ -2929,7 +3090,18 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                             builder: (_) {
                               final picked =
                                   selectedSource?.sourceId == src.sourceId;
-                              final saveable = src.canSaveAny;
+                              final usesFallback =
+                                  picked &&
+                                  activeFallback &&
+                                  src.usesMountFallbackChoice(true);
+                              final saveableDefault = src.canSaveAny;
+                              final hasFallback =
+                                  data.canManage &&
+                                  src.hasMountFallback &&
+                                  _targetsForSource(data, src).isNotEmpty;
+                              final saveableNow = src.canSaveAnyWith(
+                                useMountFallback: usesFallback,
+                              );
                               final verifiedLocal = _hasVerifiedLocalCopy(
                                 data,
                                 src,
@@ -2939,19 +3111,31 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                       ? '已保存在本地'
                                       : '已有本地副本';
                               final statusText =
-                                  saveable
+                                  usesFallback
+                                      ? (verifiedLocal
+                                          ? '$localBadge · 仅本次备用（可能较慢）'
+                                          : '仅本次备用（可能较慢）')
+                                      : saveableDefault
                                       ? (verifiedLocal
                                           ? '$localBadge · 可存到其他目录'
                                           : '可保存')
-                                      : (verifiedLocal ? localBadge : '不可保存');
+                                      : (verifiedLocal
+                                          ? (hasFallback
+                                              ? '$localBadge · 可选备用'
+                                              : localBadge)
+                                          : (hasFallback
+                                              ? '默认不可保存 · 可选备用'
+                                              : '不可保存'));
+                              final methodText = src.effectiveMethodDisplay(
+                                useMountFallback: usesFallback,
+                              );
                               final sizeStr =
                                   src.hasKnownSize
                                       ? sizeText(src.sizeBytes!)
                                       : '大小未知';
                               final meta = <String>[
                                 if (src.libraryName.isNotEmpty) src.libraryName,
-                                if (src.methodDisplay.isNotEmpty)
-                                  src.methodDisplay,
+                                if (methodText.isNotEmpty) methodText,
                                 sizeStr,
                                 statusText,
                               ].join(' · ');
@@ -2974,6 +3158,10 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                             ? null
                                             : () {
                                               setState(() {
+                                                if (_selectedSourceId !=
+                                                    src.sourceId) {
+                                                  _useMountFallback = false;
+                                                }
                                                 _selectedSourceId =
                                                     src.sourceId;
                                                 _reconcileSelections(data);
@@ -3038,20 +3226,22 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                                   style: TextStyle(
                                                     fontSize: 11,
                                                     color:
-                                                        (saveable ||
+                                                        (saveableNow ||
                                                                 verifiedLocal)
                                                             ? pal.ink
                                                             : AveraTokens
                                                                 .textFaint,
                                                   ),
                                                 ),
-                                                if (!saveable &&
+                                                if (!saveableDefault &&
                                                     src.reason.isNotEmpty) ...[
                                                   const SizedBox(height: 3),
                                                   Text(
                                                     verifiedLocal
                                                         ? src.reason
-                                                        : '不可保存原因：${src.reason}',
+                                                        : (usesFallback
+                                                            ? '原方式说明：${src.reason}'
+                                                            : '不可保存原因：${src.reason}'),
                                                     style: const TextStyle(
                                                       fontSize: 11,
                                                       height: 1.35,
@@ -3074,7 +3264,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                       ],
                       if (selectedSource != null) ...[
                         const SizedBox(height: 6),
-                        if (!selectedSource.canSaveAny)
+                        if (!selectedSource.canSaveAny) ...[
                           if (_hasVerifiedLocalCopy(data, selectedSource))
                             _noticeBox(
                               selectedSource.isVerifiedAvailableLocal
@@ -3089,12 +3279,39 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                   ? '所选版本当前不可保存：${selectedSource.reason}'
                                   : '所选版本当前不可保存（可能已在目标片库中或片源暂不可用）。',
                               pal: pal,
-                            )
-                        else if (allowedTargets.isNotEmpty) ...[
+                            ),
+                          if (canOfferFallback) const SizedBox(height: 8),
+                        ],
+                        if (canOfferFallback) ...[
+                          _buildMountFallbackToggle(
+                            pal: pal,
+                            value: activeFallback,
+                            disabled: _submitting,
+                            title: '仅本次改用普通挂载复制（备用）',
+                            subtitle:
+                                activeFallback
+                                    ? '已选仅本次改走普通挂载复制，可能较慢；切换版本、提交、换号或重开后恢复默认。'
+                                    : (selectedSource.canSaveAny
+                                        ? '${selectedSource.methodDisplay.isNotEmpty ? '当前默认方式：${selectedSource.methodDisplay}。' : '当前按默认方式保存。'}勾选后仅本次改走普通挂载复制，可能较慢。'
+                                        : '默认不会自动降级；勾选后仅本次改走普通挂载复制，可能较慢。'),
+                            onChanged:
+                                (v) => setState(() => _useMountFallback = v),
+                          ),
+                          if (selectedSource.canSaveAnyWith(
+                                useMountFallback: activeFallback,
+                              ) &&
+                              allowedTargets.isNotEmpty)
+                            const SizedBox(height: 8),
+                        ],
+                        if (selectedSource.canSaveAnyWith(
+                              useMountFallback: activeFallback,
+                            ) &&
+                            allowedTargets.isNotEmpty) ...[
                           if (allowedTargets.length == 1)
                             _noticeBox(
                               '保存目标：${allowedTargets.first.name}'
                               '${allowedTargets.first.freeBytes != null && allowedTargets.first.freeBytes! > 0 ? '（余 ${sizeText(allowedTargets.first.freeBytes!)}）' : ''}'
+                              '${activeFallback ? ' · 方式：${selectedSource.effectiveMethodDisplay(useMountFallback: true)}（仅本次备用，可能较慢）' : (selectedSource.methodDisplay.isNotEmpty ? ' · 方式：${selectedSource.methodDisplay}' : '')}'
                               ' · 存到运行 AVera 的电脑或 NAS（原片保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'}）。点击下方确认后开始。',
                               pal: pal,
                             )
@@ -3135,7 +3352,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                             ),
                             const SizedBox(height: 10),
                             _noticeBox(
-                              '原片完整保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'} · ${selectedSource.usesNetwork ? '复制将消耗网盘/远端流量与服务器网络' : '将写入运行 AVera 的电脑或 NAS 片库'}。点击下方按钮核对确认后才提交。',
+                              '${activeFallback ? '方式：${selectedSource.effectiveMethodDisplay(useMountFallback: true)}（仅本次备用，可能较慢） · ' : (selectedSource.methodDisplay.isNotEmpty ? '方式：${selectedSource.methodDisplay} · ' : '')}原片完整保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'} · ${selectedSource.usesNetwork ? '复制将消耗网盘/远端流量与服务器网络' : '将写入运行 AVera 的电脑或 NAS 片库'}。点击下方按钮核对确认后才提交。',
                               pal: pal,
                             ),
                           ],
@@ -3162,6 +3379,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                               selectedSource,
                                               selectedTarget!,
                                               allowedTargets,
+                                              useMountFallback: activeFallback,
                                             )
                                             : null,
                                   ),
@@ -3318,6 +3536,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   bool _batchHasMore = false;
   int _batchMaxChoices = _kDefaultMaxChoices;
   final Map<int, _SelectedBatchEntry> _selectedSources = {};
+  bool _batchUseMountFallback = false;
   String _autoSelectSummary = '';
   _BatchSubmitReceipt? _batchReceipt;
   int _batchSeq = 0;
@@ -3402,6 +3621,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     _batchActors = const [];
     _batchItems = const [];
     _selectedSources.clear();
+    _batchUseMountFallback = false;
     _autoSelectSummary = '';
     _batchReceipt = null;
     _batchPrechecked = false;
@@ -3494,6 +3714,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         !_targets.any((t) => t.libraryKey == _batchTargetKey)) {
       _batchTargetKey = _targets.length == 1 ? _targets.first.libraryKey : '';
       _selectedSources.clear();
+      _batchUseMountFallback = false;
     }
   }
 
@@ -3836,6 +4057,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         _batchError = '';
         if (!targetsOnly) {
           _selectedSources.clear();
+          _batchUseMountFallback = false;
           _autoSelectSummary = '';
           _batchReceipt = null;
           _batchNotice = '';
@@ -3890,12 +4112,16 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
           _batchHasMore = parsed.hasMore;
           if (reset) {
             _batchItems = parsed.items;
+            _batchUseMountFallback = false;
           } else {
             final seen = _batchItems.map((e) => e.itemId).toSet();
             _batchItems = [
               ..._batchItems,
               ...parsed.items.where((e) => seen.add(e.itemId)),
             ];
+            if (!_batchHasMountFallback) {
+              _batchUseMountFallback = false;
+            }
           }
         }
       });
@@ -3911,11 +4137,13 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         if (authFailed) {
           _canManage = false;
           _selectedSources.clear();
+          _batchUseMountFallback = false;
           _batchItems = const [];
           _batchActors = const [];
           _batchPrechecked = false;
         } else if (reset && !targetsOnly) {
           _selectedSources.clear();
+          _batchUseMountFallback = false;
           _batchItems = const [];
           _batchPrechecked = false;
         }
@@ -3928,11 +4156,40 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     }
   }
 
+  int get _batchMountFallbackSourceCount {
+    if (_batchTargetKey.isEmpty) return 0;
+    int count = 0;
+    for (final item in _batchItems) {
+      for (final src in item.sources) {
+        if (src.canMountFallbackTo(_batchTargetKey)) count++;
+      }
+    }
+    return count;
+  }
+
+  bool get _batchHasMountFallback => _batchMountFallbackSourceCount > 0;
+
+  void _setBatchUseMountFallback(bool next) {
+    if (_batchSubmitting || _batchUseMountFallback == next) return;
+    if (next && (!_canManage || !_batchHasMountFallback)) return;
+    setState(() {
+      _batchUseMountFallback = next;
+      if (!next) {
+        _selectedSources.removeWhere(
+          (_, entry) => !entry.source.canSaveTo(_batchTargetKey),
+        );
+        _autoSelectSummary = '';
+      }
+    });
+  }
+
   void _autoSelectUnambiguous() {
     if (_batchTargetKey.isEmpty || _batchItems.isEmpty) return;
+    final useFallback = _batchUseMountFallback && _batchHasMountFallback;
     final next = <int, _SelectedBatchEntry>{};
     int pickedWorks = 0;
     int skippedHasLocal = 0;
+    int skippedNeedFallback = 0;
     int skippedAmbiguous = 0;
     int skippedLimit = 0;
 
@@ -3941,9 +4198,18 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         skippedHasLocal++;
         continue;
       }
-      final unambiguous = item.unambiguousSourcesFor(_batchTargetKey);
+      final unambiguous = item.unambiguousSourcesFor(
+        _batchTargetKey,
+        useMountFallback: useFallback,
+      );
       if (unambiguous == null || unambiguous.isEmpty) {
-        skippedAmbiguous++;
+        if (!useFallback &&
+            !item.sources.any((s) => s.canSaveTo(_batchTargetKey)) &&
+            item.sources.any((s) => s.canMountFallbackTo(_batchTargetKey))) {
+          skippedNeedFallback++;
+        } else {
+          skippedAmbiguous++;
+        }
         continue;
       }
       if (next.length + unambiguous.length > _batchMaxChoices) {
@@ -3961,9 +4227,11 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       }
     }
 
-    final totalSkipped = skippedHasLocal + skippedAmbiguous + skippedLimit;
+    final totalSkipped =
+        skippedHasLocal + skippedNeedFallback + skippedAmbiguous + skippedLimit;
     final skipParts = <String>[
       if (skippedHasLocal > 0) '已有其他本地版 $skippedHasLocal 部',
+      if (skippedNeedFallback > 0) '需开启备用 $skippedNeedFallback 部',
       if (skippedAmbiguous > 0) '多版/分组需手选 $skippedAmbiguous 部',
       if (skippedLimit > 0) '超出单次上限 $skippedLimit 部',
     ];
@@ -3978,7 +4246,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   }
 
   void _toggleBatchSource(LocalCopyBatchItem item, LocalCopySource src) {
-    if (!src.canSaveTo(_batchTargetKey)) return;
+    final activeFallback = _batchUseMountFallback && _batchHasMountFallback;
+    if (!src.canSaveTo(_batchTargetKey, useMountFallback: activeFallback)) {
+      return;
+    }
     if (_selectedSources.containsKey(src.sourceId)) {
       setState(() => _selectedSources.remove(src.sourceId));
       return;
@@ -4012,7 +4283,21 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
 
     final gen = _sessionGen;
     final submitTargetKey = _batchTargetKey;
-    final entries = _selectedSources.values.toList();
+    final useMountFallback = _batchUseMountFallback && _batchHasMountFallback;
+    final entries =
+        _selectedSources.values
+            .where(
+              (e) =>
+                  e.source.canSaveTo(
+                    submitTargetKey,
+                    useMountFallback: useMountFallback,
+                  ) &&
+                  e.source
+                      .effectiveChoice(useMountFallback: useMountFallback)
+                      .isNotEmpty,
+            )
+            .toList();
+    if (entries.isEmpty) return;
     if (entries.length > _batchMaxChoices) {
       setState(() {
         _batchNoticeIsError = true;
@@ -4033,6 +4318,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     int knownBytes = 0;
     int knownCount = 0;
     int unknownCount = 0;
+    int fallbackCount = 0;
     final workIds = <int>{};
     final localWorkIds = <int>{};
     final methods = <String>[];
@@ -4046,14 +4332,25 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       } else {
         unknownCount++;
       }
-      final m = e.source.methodDisplay;
+      if (e.source.usesMountFallbackChoice(useMountFallback)) {
+        fallbackCount++;
+      }
+      final m = e.source.effectiveMethodDisplay(
+        useMountFallback: useMountFallback,
+      );
       if (m.isNotEmpty && !methods.contains(m)) methods.add(m);
-      if (e.source.isDedicatedFetch) hasDedicatedFetch = true;
+      if (e.source.effectiveIsDedicatedFetch(
+        useMountFallback: useMountFallback,
+      )) {
+        hasDedicatedFetch = true;
+      }
     }
 
     final notes = [
       '• 副本将存到运行 AVera 的电脑或 NAS。手机离线需另选。',
       '• 所有原片文件完整保留，不会被删除或修改。',
+      if (fallbackCount > 0)
+        '• 仅本次对 $fallbackCount 份带备用选项的片源改走普通挂载复制（可能较慢），其余片源仍按默认方式，提交后恢复默认。',
       if (hasDedicatedFetch)
         '• 包含专用取回任务，中途暂停或取消只影响 AVera 接收，外部服务可能仍在继续。',
       '• 来自网盘或远端存储的文件将消耗网盘流量与服务器网络。',
@@ -4079,7 +4376,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                 Text(
                   '目标片库：${activeTarget.name}$freeHint\n'
                   '总文件数：${entries.length} 份（涉及 ${workIds.length} 部影片）\n'
-                  '${methods.isNotEmpty ? '方式：${methods.join(' / ')}\n' : ''}'
+                  '${methods.isNotEmpty ? '方式：${methods.join(' / ')}${fallbackCount > 0 ? '（含 $fallbackCount 份仅本次备用，可能较慢）' : ''}\n' : ''}'
                   '已知大小：${knownCount > 0 ? '${sizeText(knownBytes)}（$knownCount 份）' : '0 份'}\n'
                   '未知大小：$unknownCount 份',
                   style: const TextStyle(
@@ -4108,6 +4405,8 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         !_appResumed ||
         gen != _sessionGen ||
         _batchTargetKey != submitTargetKey ||
+        (_batchUseMountFallback && _batchHasMountFallback) !=
+            useMountFallback ||
         _selectedSources.isEmpty) {
       return;
     }
@@ -4128,7 +4427,9 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                     'item_id': e.itemId,
                     'source_id': e.source.sourceId,
                     'target_library_key': submitTargetKey,
-                    'choice': e.source.choice,
+                    'choice': e.source.effectiveChoice(
+                      useMountFallback: useMountFallback,
+                    ),
                   },
                 )
                 .toList(),
@@ -4158,6 +4459,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       setState(() {
         _batchSubmitting = false;
         _selectedSources.clear();
+        _batchUseMountFallback = false;
         _autoSelectSummary = '';
         _batchReceipt = _BatchSubmitReceipt(
           submitted: submitted,
@@ -4957,10 +5259,15 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   }
 
   Widget _buildBatchTab(AveraPalette pal) {
+    final fallbackSourceCount = _batchMountFallbackSourceCount;
+    final activeBatchFallback =
+        _batchUseMountFallback && fallbackSourceCount > 0;
     int knownBytes = 0;
     int knownCount = 0;
     int unknownCount = 0;
+    int selectedFallbackCount = 0;
     final selectedWorkIds = <int>{};
+    final selectedMethods = <String>[];
     for (final e in _selectedSources.values) {
       selectedWorkIds.add(e.itemId);
       if (e.source.hasKnownSize) {
@@ -4968,6 +5275,15 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         knownCount++;
       } else {
         unknownCount++;
+      }
+      if (e.source.usesMountFallbackChoice(activeBatchFallback)) {
+        selectedFallbackCount++;
+      }
+      final m = e.source.effectiveMethodDisplay(
+        useMountFallback: activeBatchFallback,
+      );
+      if (m.isNotEmpty && !selectedMethods.contains(m)) {
+        selectedMethods.add(m);
       }
     }
     final app = AveraAppScope.of(context);
@@ -5135,6 +5451,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                                     setState(() {
                                       _batchTargetKey = t.libraryKey;
                                       _selectedSources.clear();
+                                      _batchUseMountFallback = false;
                                       _autoSelectSummary = '';
                                       _batchReceipt = null;
                                     });
@@ -5200,6 +5517,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                             setState(() {
                               _batchQuery = v.trim();
                               _selectedActor = null;
+                              _batchUseMountFallback = false;
                             });
                             unawaited(_runBatchPrecheck(reset: true));
                           },
@@ -5240,6 +5558,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                                   setState(() {
                                     _batchQuery = _batchSearchCtrl.text.trim();
                                     _selectedActor = null;
+                                    _batchUseMountFallback = false;
                                   });
                                   unawaited(_runBatchPrecheck(reset: true));
                                 }
@@ -5280,7 +5599,17 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                             _batchSubmitting
                                 ? null
                                 : () {
-                                  setState(() => _selectedActor = null);
+                                  setState(() {
+                                    _selectedActor = null;
+                                    _batchUseMountFallback = false;
+                                    _selectedSources.removeWhere(
+                                      (_, entry) =>
+                                          !entry.source.canSaveTo(
+                                            _batchTargetKey,
+                                          ),
+                                    );
+                                    _autoSelectSummary = '';
+                                  });
                                   if (_batchTargetKey.isNotEmpty &&
                                       _batchQuery.isNotEmpty) {
                                     unawaited(_runBatchPrecheck(reset: true));
@@ -5315,7 +5644,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                           onTap:
                               canSearch
                                   ? () {
-                                    setState(() => _selectedActor = a);
+                                    setState(() {
+                                      _selectedActor = a;
+                                      _batchUseMountFallback = false;
+                                    });
                                     unawaited(_runBatchPrecheck(reset: true));
                                   }
                                   : null,
@@ -5385,6 +5717,20 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                                           }),
                                 ),
                             ],
+                          ),
+                        ],
+                        if (_canManage && fallbackSourceCount > 0) ...[
+                          const SizedBox(height: 8),
+                          _buildMountFallbackToggle(
+                            pal: pal,
+                            value: activeBatchFallback,
+                            disabled: _batchSubmitting,
+                            title: '仅本次对支持备用的源改用普通挂载复制',
+                            subtitle:
+                                activeBatchFallback
+                                    ? '已开启仅本次备用：仅对这 $fallbackSourceCount 份带备用选项的片源改走普通挂载复制（可能较慢），其余仍按默认方式；提交、切换批次、换号或重开后重置。'
+                                    : '当前已加载候选中有 $fallbackSourceCount 份片源带备用选项。默认按原方式且不自动降级；勾选后仅本次对有备用的源改走普通挂载复制，可能较慢。',
+                            onChanged: _setBatchUseMountFallback,
                           ),
                         ],
                         if (_autoSelectSummary.isNotEmpty) ...[
@@ -5457,6 +5803,22 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                       fontFeatures: [FontFeature.tabularFigures()],
                     ),
                   ),
+                  if (selectedMethods.isNotEmpty ||
+                      selectedFallbackCount > 0) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      selectedFallbackCount > 0
+                          ? '本次方式：${selectedMethods.isNotEmpty ? selectedMethods.join(' / ') : _methodLabel('mount')} · 含 $selectedFallbackCount 份仅本次备用（可能较慢）'
+                          : '本次方式：${selectedMethods.join(' / ')}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color:
+                            selectedFallbackCount > 0
+                                ? pal.ink
+                                : AveraTokens.textFaint,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   Row(
                     children: [
@@ -5486,11 +5848,30 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
   }
 
   Widget _buildBatchItemCard(LocalCopyBatchItem item, AveraPalette pal) {
-    final eligible =
-        item.sources.where((s) => s.canSaveTo(_batchTargetKey)).toList();
-    if (eligible.isEmpty) return const SizedBox.shrink();
+    final activeFallback = _batchUseMountFallback && _batchHasMountFallback;
+    final displaySources =
+        item.sources
+            .where((s) => s.canSaveTo(_batchTargetKey, useMountFallback: true))
+            .toList();
+    if (displaySources.isEmpty) return const SizedBox.shrink();
+    final pickableNow =
+        displaySources
+            .where(
+              (s) => s.canSaveTo(
+                _batchTargetKey,
+                useMountFallback: activeFallback,
+              ),
+            )
+            .toList();
     final isAmbiguous =
-        !item.hasLocal && item.unambiguousSourcesFor(_batchTargetKey) == null;
+        !item.hasLocal &&
+        pickableNow.isNotEmpty &&
+        item.unambiguousSourcesFor(
+              _batchTargetKey,
+              useMountFallback: activeFallback,
+            ) ==
+            null;
+    final needsFallbackOnly = pickableNow.isEmpty;
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(11),
@@ -5512,7 +5893,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
               color: AveraTokens.textPrimary,
             ),
           ),
-          if (item.hasLocal || isAmbiguous) ...[
+          if (item.hasLocal || isAmbiguous || needsFallbackOnly) ...[
             const SizedBox(height: 4),
             Wrap(
               spacing: 6,
@@ -5552,25 +5933,60 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                       ),
                     ),
                   ),
+                if (needsFallbackOnly)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: pal.cardHi,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AveraTokens.stroke, width: 0.6),
+                    ),
+                    child: const Text(
+                      '默认不可保存 · 开启备用后可选',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ],
           const SizedBox(height: 6),
-          for (final src in eligible)
+          for (final src in displaySources)
             Builder(
               builder: (_) {
-                final checked = _selectedSources.containsKey(src.sourceId);
+                final canPick = src.canSaveTo(
+                  _batchTargetKey,
+                  useMountFallback: activeFallback,
+                );
+                final usesFallback = src.usesMountFallbackChoice(
+                  activeFallback,
+                );
+                final fallbackOnly =
+                    !src.canSaveTo(_batchTargetKey) &&
+                    src.canMountFallbackTo(_batchTargetKey);
+                final checked =
+                    canPick && _selectedSources.containsKey(src.sourceId);
                 final sizeStr =
                     src.hasKnownSize ? sizeText(src.sizeBytes!) : '大小未知';
+                final methodStr = src.effectiveMethodDisplay(
+                  useMountFallback: activeFallback,
+                );
                 final meta = <String>[
                   if (src.libraryName.isNotEmpty) src.libraryName,
-                  if (src.methodDisplay.isNotEmpty) src.methodDisplay,
+                  if (methodStr.isNotEmpty)
+                    (usesFallback ? '$methodStr（仅本次备用，可能较慢）' : methodStr),
                   sizeStr,
+                  if (fallbackOnly && !activeFallback) '默认不可保存 · 可选备用',
                 ].join(' · ');
                 return InkWell(
                   borderRadius: BorderRadius.circular(8),
                   onTap:
-                      _batchSubmitting
+                      (_batchSubmitting || !canPick)
                           ? null
                           : () => _toggleBatchSource(item, src),
                   child: Padding(
@@ -5586,7 +6002,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                             activeColor: pal.accent,
                             checkColor: pal.onAccent,
                             onChanged:
-                                _batchSubmitting
+                                (_batchSubmitting || !canPick)
                                     ? null
                                     : (_) => _toggleBatchSource(item, src),
                           ),
@@ -5600,9 +6016,12 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                                 src.displayTitle,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12.5,
-                                  color: AveraTokens.textPrimary,
+                                  color:
+                                      canPick
+                                          ? AveraTokens.textPrimary
+                                          : AveraTokens.textDim,
                                 ),
                               ),
                               if (src.secondaryFileHint.isNotEmpty)
@@ -5617,11 +6036,29 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                                 ),
                               Text(
                                 meta,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 11,
-                                  color: AveraTokens.textDim,
+                                  color:
+                                      usesFallback
+                                          ? pal.ink
+                                          : (canPick
+                                              ? AveraTokens.textDim
+                                              : AveraTokens.textFaint),
                                 ),
                               ),
+                              if (fallbackOnly && src.reason.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  activeFallback
+                                      ? '原方式说明：${src.reason}'
+                                      : '不可保存原因：${src.reason}',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    height: 1.35,
+                                    color: AveraTokens.textDim,
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),

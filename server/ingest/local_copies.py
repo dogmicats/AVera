@@ -84,6 +84,11 @@ def _choice(src: dict, library: dict, provider) -> str:
                  (provider.plugin_id, provider.revision, provider.prefix) if provider else None)
 
 
+def valid_choice(entry, choice):
+    return bool(choice and (entry.get("can_save") and choice == entry.get("choice")
+                            or choice == entry.get("mount_choice")))
+
+
 def _display(value: str) -> str:
     value = " ".join(str(value or "").split())
     return "" if "://" in value or value.startswith(("\\", "/")) else value[:120]
@@ -158,6 +163,13 @@ class LocalCopyService:
         for lib in result.values():
             lib["config"] = cfg = _json(lib.pop("config_json"))
             lib["cloud"] = configured_cloud_mount(lib["provider"], lib["name"], lib["root_path"], cfg)
+            if lib["provider"] == "local":
+                try:
+                    lib["root_grant"] = mounted.grant_for(self.ctx.plugins, lib["root_path"])
+                except CopyIssue:
+                    lib["blocked"] = True
+                if lib.get("root_grant"):
+                    lib["cloud"] = True
         return result
 
     @staticmethod
@@ -192,9 +204,21 @@ class LocalCopyService:
         reason = ""
         choices: list[str] = []
         provider = None
+        grant = lib.get("root_grant") if lib else None
+        backup = False
         if admin and kind in ("link", "mounted"):
             paired = lib and mounted.CONFIG_KEY in lib["config"]
-            if paired:
+            if grant or (lib and lib.get("blocked")):
+                if (grant and not paired and owner == grant.owner and lib["read_only"]
+                        and kind == "mounted" and src["provider"] == "local"):
+                    try:
+                        mounted.request_fields(src, lib)
+                    except CopyIssue:
+                        pass
+                    else:
+                        backup = True
+                        provider = self.ctx.plugins.mounted_root_provider(grant)
+            elif paired:
                 if kind == "mounted":
                     provider = mounted.resolve(self.ctx.plugins, lib, owner)
                     if provider is not None:
@@ -206,7 +230,7 @@ class LocalCopyService:
                 provider = self.ctx.plugins.media_export_provider(src["library_key"], src["stream_ref"])
             if not online or not lib or not src["file_path"] or not lib["root_path"]:
                 reason = "source"
-            elif paired and not provider:
+            elif lib.get("blocked") or (grant and not backup) or (paired and not provider):
                 reason = "export_unavailable"
             elif kind == "link" and not provider:
                 reason = "provider"
@@ -225,8 +249,8 @@ class LocalCopyService:
                       definition=definition,
                       library_name=_display(src["library_name"]), size_bytes=0 if src["is_strm"] else src["file_size"],
                       available=online, can_save=bool(choices), needs_target=reason == "target",
-                      method=("专用取回" if isinstance(provider, mounted.MountedExport)
-                              else "普通挂载复制" if kind == "mounted" and not (lib and mounted.CONFIG_KEY in lib["config"])
+                      method=("专用取回" if isinstance(provider, mounted.MountedExport) or backup
+                              else "普通挂载复制" if kind == "mounted" and not grant and not lib.get("blocked") and mounted.CONFIG_KEY not in lib["config"]
                               else "完整原片链接" if provider and kind == "link" else ""),
                       reason=ISSUES.get(reason, ""),
                       choice=stamp(_choice(src, lib, provider), sorted(_target_stamp(targets[k]) for k in choices))
@@ -234,6 +258,13 @@ class LocalCopyService:
         if choices and isinstance(provider, mounted.MountedExport):
             result["choice"] = mounted.CHOICE_PREFIX + result["choice"]
             result["status_text"] = "由已配对服务取回 · 只保存当前文件"
+        if choices and backup:
+            result["status_text"] = "默认专用取回" if provider else "专用取回暂不可用"
+            result["mount_choice"] = mounted.MANUAL_PREFIX + stamp(
+                _choice(src, lib, None), lib["id"], grant.owner, grant.plugin_id, grant.revision, grant.digest,
+                sorted(_target_stamp(targets[k]) for k in choices))
+            if not provider:
+                result.update(can_save=False, choice="", reason=ISSUES["export_unavailable"])
         return result, provider
 
     def _sample_copy(self, job, done: int, total: int) -> None:
@@ -353,8 +384,9 @@ class LocalCopyService:
                 entries[src["id"]]["same_cut_ids"].append(src["origin_source_id"])
             if src["library_key"] in origin["target_keys"]:
                 origin["target_keys"].remove(src["library_key"])
-                origin["can_save"] = bool(origin["target_keys"])
-                if not origin["can_save"]:
+                if not origin["target_keys"]:
+                    origin["can_save"] = False
+                    origin.pop("mount_choice", None)
                     origin["reason"] = ("本地库已有从此来源保存的副本。" if available else ISSUES["missing"])
 
         jobs = []
@@ -450,6 +482,10 @@ class LocalCopyService:
                 key, iid = r["library_key"], r["item_id"]
                 if iid in result or not (allowed.get(key, set()) - set(json.loads(r["occupied"]))):
                     continue
+                grant = libs[key].get("root_grant")
+                if libs[key].get("blocked") or (grant and (grant.owner != owner or r["is_strm"]
+                        or not libs[key]["read_only"] or mounted.CONFIG_KEY in libs[key]["config"])):
+                    continue
                 if mounted.CONFIG_KEY in libs[key]["config"] and (r["is_strm"] or not mounted.resolve(
                         self.ctx.plugins, libs[key], owner)):
                     continue
@@ -480,7 +516,7 @@ class LocalCopyService:
             retry = False
         if entries is not None and not _json(job["manifest_json"]).get("verified"):
             source = entries.get(job["source_id"]) or {}
-            if not source.get("can_save") or job["choice"] != source.get("choice"):
+            if not valid_choice(source, job["choice"]):
                 retry = False
         manifest = _json(job["manifest_json"])
         verified = bool(manifest.get("verified"))
@@ -542,10 +578,10 @@ class LocalCopyService:
         if not local_only:
             if job["choice"].startswith(mounted.CHOICE_PREFIX) and not isinstance(provider, mounted.MountedExport):
                 raise CopyIssue("export_unavailable")
-            if not entry["can_save"] or job["target_key"] not in entry["target_keys"]:
-                raise CopyIssue("provider" if src["is_strm"] else "source")
-            if job["choice"] != entry["choice"]:
+            if not valid_choice(entry, job["choice"]) or job["target_key"] not in entry["target_keys"]:
                 raise CopyIssue("changed")
+            if job["choice"] == entry.get("mount_choice"):
+                provider = None
         return src, libs[src["library_key"]], target, provider, identity
 
     @staticmethod

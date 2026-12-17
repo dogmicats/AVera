@@ -13,6 +13,7 @@ export interface CopySource {
   reason: string;
   needs_target?: boolean;
   choice: string;
+  mount_choice?: string;
   target_keys: string[];
   // Only byte-confirmed pairs, not a guess from similar titles or durations.
   same_cut_ids: number[];
@@ -165,10 +166,15 @@ export const listCopyCandidates = (q: string) =>
     '/api/v1/local-copies/candidates?q=' + encodeURIComponent(q),
   );
 
-export const requestLocalCopy = (item: number, from: CopySource, to: string) =>
+export const requestLocalCopy = (item: number, from: CopySource, to: string, choice?: string) =>
   transport.request<LocalCopyJob>('/api/v1/local-copies', {
     method: 'POST',
-    body: JSON.stringify({item_id: item, source_id: from.source_id, target_library_key: to, choice: from.choice}),
+    body: JSON.stringify({
+      item_id: item,
+      source_id: from.source_id,
+      target_library_key: to,
+      choice: typeof choice === 'string' && choice.trim() ? choice : from.choice,
+    }),
   });
 
 export const pauseLocalCopy = (job: string) =>

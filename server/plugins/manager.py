@@ -134,6 +134,9 @@ class PluginManager:
         self._creator_trend_providers: dict[str, Any] = {}
         self._media_exports: dict[str, dict[str, Any]] = {}
         self._mounted_exports: dict[str, dict[tuple[str, int], Any]] = {}
+        from server.ingest.mounted_exports import read_grants
+        self.mounted_root_grants = read_grants()
+        self._mounted_roots: dict[str, dict[Any, Any]] = {}
         self.creator_trends_ingestor: Any = None
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
@@ -217,6 +220,17 @@ class PluginManager:
             if key in routes:
                 raise ValueError("同一账号的同一来源不可重复注册。")
             routes[key] = MountedExport(plugin_id, stamp(plugin_id, version, config, key), owner, open_export)
+            labels.add("transfer")
+
+        def register_mounted_root(root: str, open_export: Any, *, owner: int, revision: str) -> None:
+            from server.ingest.copy_files import stamp
+            from server.ingest.mounted_exports import MountedExport, RootGrant
+            grant = RootGrant(root, owner, plugin_id, revision, code_digest)
+            routes = self._mounted_roots.setdefault(plugin_id, {})
+            if not callable(open_export) or not version or grant in routes:
+                raise ValueError("请核对取回服务的版本和来源，不能重复注册。")
+            routes[grant] = MountedExport(plugin_id, stamp(version, code_digest, root, owner, revision),
+                                          owner, open_export, root)
             labels.add("transfer")
 
         def register_creator_trend_provider(fn: Any) -> None:
@@ -583,6 +597,7 @@ class PluginManager:
             register_creator_trend_provider=register_creator_trend_provider,
             register_media_export=register_media_export,
             register_mounted_export=register_mounted_export,
+            register_mounted_root=register_mounted_root,
             register_review_metadata=register_review_metadata,
             register_review_history=register_review_history,
             ingest_creator_trends=ingest_creator_trends,
@@ -667,6 +682,7 @@ class PluginManager:
         self._creator_trend_providers.clear()
         self._media_exports.clear()
         self._mounted_exports.clear()
+        self._mounted_roots.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
@@ -821,6 +837,11 @@ class PluginManager:
                         # No untrusted text or user history in diagnostic logs.
                         continue
         return result
+
+    def mounted_root_provider(self, grant):
+        if grant.plugin_id in self._loaded_modules and grant in (self.mounted_root_grants or ()):
+            return self._mounted_roots.get(grant.plugin_id, {}).get(grant)
+        return None
 
     def mounted_export_provider(self, library_key: str, plugin_id: str, owner: int):
         if plugin_id not in self._loaded_modules or type(owner) is not int:
@@ -988,6 +1009,7 @@ class PluginManager:
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
             register_mounted_export=lambda *args, **kw: None,
+            register_mounted_root=lambda *args, **kw: None,
             register_review_metadata=lambda *args, **kw: None,
             register_review_history=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
@@ -1075,6 +1097,7 @@ class PluginManager:
         self._download_providers = {k: v for k, v in self._download_providers.items() if v["plugin_id"] != pid}
         self._media_exports.pop(pid, None)
         self._mounted_exports.pop(pid, None)
+        self._mounted_roots.pop(pid, None)
         self._review_metadata.pop(pid, None)
         self._review_history.pop(pid, None)
         for key in tuple(self._upgrade_targets):

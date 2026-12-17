@@ -46,6 +46,8 @@ import {
   formatSafeFileName,
   getLocalCopiesUserScope,
   getLocalCopyCheckingNote,
+  getMountFallbackChoice,
+  hasMountFallback,
   isActiveLocalCopyState,
   isCancelPendingLocalCopy,
   isPausingLocalCopy,
@@ -54,6 +56,7 @@ import {
   LocalCopyJobCard,
   LocalCopyPrecheckInfo,
   type LocalCopyPrecheckVerdict,
+  MOUNT_FALLBACK_METHOD,
   sanitizeCopyMessage,
   usePageVisible,
 } from '@/components/LocalCopies';
@@ -85,11 +88,19 @@ interface SelectedBatchEntry {
   title: string;
   has_local: boolean;
   source_id: number;
+  can_save: boolean;
   choice: string;
+  mount_choice?: string;
   label: string;
   size_bytes: number;
   method?: string;
   target_library_key: string;
+}
+
+interface ResolvedBatchEntry extends SelectedBatchEntry {
+  effective_choice: string;
+  effective_method?: string;
+  using_mount_fallback: boolean;
 }
 
 interface ControlReceiptState {
@@ -105,9 +116,43 @@ interface BatchSubmitReceiptState {
   rejected: Array<{ source_id: number; label: string; message: string }>;
 }
 
-function isBatchSourceEligible(src: BatchCopySource, targetKey: string): boolean {
-  if (!targetKey || !src.can_save || !src.choice) return false;
+function hasBatchMountFallbackForTarget(src: BatchCopySource, targetKey: string): boolean {
+  if (!targetKey || !hasMountFallback(src)) return false;
   return Array.isArray(src.target_keys) && src.target_keys.includes(targetKey);
+}
+
+function isBatchSourceVisibleForTarget(src: BatchCopySource, targetKey: string): boolean {
+  if (!targetKey) return false;
+  if (!Array.isArray(src.target_keys) || !src.target_keys.includes(targetKey)) return false;
+  const hasDefault = Boolean(src.can_save && typeof src.choice === 'string' && src.choice.trim());
+  return hasDefault || hasMountFallback(src);
+}
+
+function isBatchSourceEligible(src: BatchCopySource, targetKey: string, useMountFallback = false): boolean {
+  if (!targetKey) return false;
+  if (!Array.isArray(src.target_keys) || !src.target_keys.includes(targetKey)) return false;
+  if (useMountFallback && hasMountFallback(src)) return true;
+  return Boolean(src.can_save && typeof src.choice === 'string' && src.choice.trim());
+}
+
+function resolveBatchEntry(entry: SelectedBatchEntry, useMountFallback: boolean): ResolvedBatchEntry | null {
+  const mountChoice = typeof entry.mount_choice === 'string' && entry.mount_choice.trim() ? entry.mount_choice : '';
+  if (useMountFallback && mountChoice) {
+    return {
+      ...entry,
+      effective_choice: mountChoice,
+      effective_method: MOUNT_FALLBACK_METHOD,
+      using_mount_fallback: true,
+    };
+  }
+  const defaultChoice = typeof entry.choice === 'string' && entry.choice.trim() ? entry.choice : '';
+  if (!entry.can_save || !defaultChoice) return null;
+  return {
+    ...entry,
+    effective_choice: defaultChoice,
+    effective_method: entry.method,
+    using_mount_fallback: false,
+  };
 }
 
 function hasPartMetadata(src: BatchCopySource): boolean {
@@ -118,8 +163,14 @@ function hasPartMetadata(src: BatchCopySource): boolean {
   );
 }
 
-function classifyBatchItem(item: BatchCopyItem, targetKey: string): BatchItemClassification {
-  const eligible = (Array.isArray(item.sources) ? item.sources : []).filter((s) => isBatchSourceEligible(s, targetKey));
+function classifyBatchItem(
+  item: BatchCopyItem,
+  targetKey: string,
+  useMountFallback = false,
+): BatchItemClassification {
+  const eligible = (Array.isArray(item.sources) ? item.sources : []).filter((s) =>
+    isBatchSourceEligible(s, targetKey, useMountFallback),
+  );
   if (eligible.length === 0) return { kind: 'none', sources: [] };
   if (item.has_local) return { kind: 'has_local', sources: [] };
 
@@ -244,6 +295,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const [batchError, setBatchError] = useState('');
   const [batchNotice, setBatchNotice] = useState('');
   const [batchSelected, setBatchSelected] = useState<Record<string, SelectedBatchEntry>>({});
+  const [batchUseMountFallback, setBatchUseMountFallback] = useState(false);
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
   const [batchSpaceVerdict, setBatchSpaceVerdict] = useState<LocalCopyPrecheckVerdict | null>(null);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
@@ -337,8 +389,29 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     if (bossMode) {
       setBatchConfirmOpen(false);
       setBatchSpaceVerdict(null);
+      setBatchUseMountFallback(false);
     }
   }, [bossMode]);
+
+  useEffect(() => {
+    if (!batchOpen) {
+      setBatchUseMountFallback(false);
+      setBatchConfirmOpen(false);
+      setBatchSpaceVerdict(null);
+      setBatchSelected((prev) => {
+        let changed = false;
+        const next: Record<string, SelectedBatchEntry> = {};
+        for (const [k, entry] of Object.entries(prev)) {
+          if (resolveBatchEntry(entry, false)) {
+            next[k] = entry;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [batchOpen]);
 
   useEffect(() => {
     if (!batchConfirmOpen) setBatchSpaceVerdict(null);
@@ -365,6 +438,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         setBatchPreview(null);
         setBatchItems([]);
         setBatchSelected({});
+        setBatchUseMountFallback(false);
         setBatchConfirmOpen(false);
       }
       return;
@@ -379,6 +453,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       setBatchPreview(null);
       setBatchItems([]);
       setBatchSelected({});
+      setBatchUseMountFallback(false);
       setBatchConfirmOpen(false);
     }
   }, [targets, selectedTargetKey]);
@@ -476,6 +551,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       setBatchPreview(null);
       setBatchItems([]);
       setBatchSelected({});
+      setBatchUseMountFallback(false);
       setBatchConfirmOpen(false);
       setBatchError('');
       setBatchNotice('');
@@ -494,6 +570,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     } else {
       setBatchLoading(true);
       setBatchSelected({});
+      setBatchUseMountFallback(false);
       setBatchConfirmOpen(false);
       setBatchNotice('');
       if (!preserveReceipt) setBatchReceipt(null);
@@ -538,6 +615,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         setBatchPreview(null);
         setBatchItems([]);
         setBatchSelected({});
+        setBatchUseMountFallback(false);
         setBatchConfirmOpen(false);
       }
     } finally {
@@ -554,6 +632,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     abortBatchRequest();
     setSelectedTargetKey(nextKey);
     setBatchSelected({});
+    setBatchUseMountFallback(false);
     setBatchConfirmOpen(false);
     setBatchReceipt(null);
     setBatchNotice('');
@@ -582,6 +661,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       setBatchPreview(null);
       setBatchItems([]);
       setBatchSelected({});
+      setBatchUseMountFallback(false);
       setBatchConfirmOpen(false);
       setBatchError('');
       setBatchNotice('');
@@ -597,6 +677,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     if (!selectedTargetKey) return;
     setSelectedActor(actor);
     setBatchSelected({});
+    setBatchUseMountFallback(false);
     setBatchConfirmOpen(false);
     setBatchReceipt(null);
     setBatchNotice('');
@@ -606,6 +687,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const handleClearActorFilter = () => {
     setSelectedActor(null);
     setBatchSelected({});
+    setBatchUseMountFallback(false);
     setBatchConfirmOpen(false);
     setBatchReceipt(null);
     setBatchNotice('');
@@ -624,10 +706,45 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       ? Math.floor(batchPreview.max_choices)
       : DEFAULT_MAX_CHOICES;
 
-  const activeSelectedEntries = useMemo(
-    () => Object.values(batchSelected).filter((entry) => entry.target_library_key === selectedTargetKey),
-    [batchSelected, selectedTargetKey],
+  const batchFallbackStats = useMemo(() => {
+    let capableCount = 0;
+    let fallbackOnlyCount = 0;
+    for (const item of batchItems) {
+      for (const src of Array.isArray(item.sources) ? item.sources : []) {
+        if (!hasBatchMountFallbackForTarget(src, selectedTargetKey)) continue;
+        capableCount += 1;
+        if (!src.can_save || typeof src.choice !== 'string' || !src.choice.trim()) {
+          fallbackOnlyCount += 1;
+        }
+      }
+    }
+    return { capableCount, fallbackOnlyCount };
+  }, [batchItems, selectedTargetKey]);
+
+  const hasBatchFallbackOption = useMemo(
+    () =>
+      batchFallbackStats.capableCount > 0 ||
+      Object.values(batchSelected).some(
+        (entry) => entry.target_library_key === selectedTargetKey && Boolean(entry.mount_choice),
+      ),
+    [batchFallbackStats.capableCount, batchSelected, selectedTargetKey],
   );
+
+  useEffect(() => {
+    if (!hasBatchFallbackOption && batchUseMountFallback) {
+      setBatchUseMountFallback(false);
+    }
+  }, [hasBatchFallbackOption, batchUseMountFallback]);
+
+  const activeSelectedEntries = useMemo(() => {
+    const list: ResolvedBatchEntry[] = [];
+    for (const entry of Object.values(batchSelected)) {
+      if (entry.target_library_key !== selectedTargetKey) continue;
+      const resolved = resolveBatchEntry(entry, batchUseMountFallback);
+      if (resolved) list.push(resolved);
+    }
+    return list;
+  }, [batchSelected, selectedTargetKey, batchUseMountFallback]);
 
   const selectedCount = activeSelectedEntries.length;
   const selectedFilmCount = useMemo(
@@ -647,18 +764,29 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     [activeSelectedEntries],
   );
   const selectedMethods = useMemo(
-    () => Array.from(new Set(activeSelectedEntries.map((e) => e.method).filter((m): m is string => Boolean(m)))),
+    () =>
+      Array.from(
+        new Set(activeSelectedEntries.map((e) => e.effective_method).filter((m): m is string => Boolean(m))),
+      ),
+    [activeSelectedEntries],
+  );
+  const selectedFallbackCapableCount = useMemo(
+    () => activeSelectedEntries.filter((e) => Boolean(e.mount_choice)).length,
+    [activeSelectedEntries],
+  );
+  const selectedUsingFallbackCount = useMemo(
+    () => activeSelectedEntries.filter((e) => e.using_mount_fallback).length,
     [activeSelectedEntries],
   );
   const batchSelectionSig = useMemo(
     () =>
       activeSelectedEntries
-        .map((e) => `${e.item_id}:${e.source_id}:${e.choice}:${e.size_bytes}`)
+        .map((e) => `${e.item_id}:${e.source_id}:${e.effective_choice}:${e.size_bytes}`)
         .sort()
         .join(','),
     [activeSelectedEntries],
   );
-  const batchCheckKey = `${userScope}|${selectedTargetKey}|${batchSelectionSig}`;
+  const batchCheckKey = `${userScope}|${selectedTargetKey}|${batchUseMountFallback ? 'mount' : 'default'}|${batchSelectionSig}`;
   const canSubmitBatchSpace = Boolean(
     batchConfirmOpen &&
       selectedTargetKey &&
@@ -670,10 +798,10 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const itemClassifications = useMemo(() => {
     const map = new Map<number, BatchItemClassification>();
     for (const item of batchItems) {
-      map.set(item.item_id, classifyBatchItem(item, selectedTargetKey));
+      map.set(item.item_id, classifyBatchItem(item, selectedTargetKey, batchUseMountFallback));
     }
     return map;
-  }, [batchItems, selectedTargetKey]);
+  }, [batchItems, selectedTargetKey, batchUseMountFallback]);
 
   const unambiguousSummary = useMemo(() => {
     let itemCount = 0;
@@ -688,8 +816,39 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     return { itemCount, fileCount };
   }, [batchItems, itemClassifications]);
 
+  const handleToggleBatchMountFallback = (next: boolean) => {
+    if (batchSubmitting || next === batchUseMountFallback) return;
+    setBatchUseMountFallback(next);
+    setBatchSpaceVerdict(null);
+    if (!next) {
+      const kept: Record<string, SelectedBatchEntry> = {};
+      let removedCount = 0;
+      let remainingCount = 0;
+      for (const [k, entry] of Object.entries(batchSelected)) {
+        if (entry.target_library_key !== selectedTargetKey) continue;
+        if (resolveBatchEntry(entry, false)) {
+          kept[k] = entry;
+          remainingCount += 1;
+        } else {
+          removedCount += 1;
+        }
+      }
+      if (removedCount > 0) {
+        setBatchSelected(kept);
+        if (remainingCount === 0) {
+          setBatchConfirmOpen(false);
+        }
+        setBatchNotice(`已恢复默认方式，已移除 ${removedCount} 份默认方式不可用的条目。`);
+      } else {
+        setBatchNotice('');
+      }
+    } else {
+      setBatchNotice('');
+    }
+  };
+
   const handleToggleBatchSource = (item: BatchCopyItem, src: BatchCopySource) => {
-    if (!selectedTargetKey || !isBatchSourceEligible(src, selectedTargetKey) || batchSubmitting) return;
+    if (!selectedTargetKey || !isBatchSourceEligible(src, selectedTargetKey, batchUseMountFallback) || batchSubmitting) return;
     const key = selectionKey(item.item_id, src.source_id);
     setBatchConfirmOpen(false);
     setBatchNotice('');
@@ -710,6 +869,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     }
 
     const safeLabel = sanitizeCopyMessage(src.label, `版本 #${src.source_id}`);
+    const mountChoice = getMountFallbackChoice(src);
     const entry: SelectedBatchEntry = {
       key,
       item_id: item.item_id,
@@ -717,7 +877,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       title: sanitizeCopyMessage(item.title, `影片 #${item.item_id}`),
       has_local: Boolean(item.has_local),
       source_id: src.source_id,
+      can_save: Boolean(src.can_save),
       choice: src.choice,
+      mount_choice: mountChoice || undefined,
       label: safeLabel,
       size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
       method: src.method,
@@ -726,7 +888,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
 
     setBatchSelected((prev) => {
       if (prev[key]) return prev;
-      const currentCount = Object.values(prev).filter((e) => e.target_library_key === selectedTargetKey).length;
+      const currentCount = Object.values(prev).filter(
+        (e) => e.target_library_key === selectedTargetKey && Boolean(resolveBatchEntry(e, batchUseMountFallback)),
+      ).length;
       if (currentCount >= maxChoices) return prev;
       return { ...prev, [key]: entry };
     });
@@ -737,7 +901,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     setBatchConfirmOpen(false);
     const next: Record<string, SelectedBatchEntry> = {};
     for (const [k, entry] of Object.entries(batchSelected)) {
-      if (entry.target_library_key === selectedTargetKey) {
+      if (entry.target_library_key === selectedTargetKey && resolveBatchEntry(entry, batchUseMountFallback)) {
         next[k] = entry;
       }
     }
@@ -758,6 +922,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       }
       for (const src of missingForItem) {
         const key = selectionKey(item.item_id, src.source_id);
+        const mountChoice = getMountFallbackChoice(src);
         next[key] = {
           key,
           item_id: item.item_id,
@@ -765,7 +930,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           title: sanitizeCopyMessage(item.title, `影片 #${item.item_id}`),
           has_local: Boolean(item.has_local),
           source_id: src.source_id,
+          can_save: Boolean(src.can_save),
           choice: src.choice,
+          mount_choice: mountChoice || undefined,
           label: sanitizeCopyMessage(src.label, `版本 #${src.source_id}`),
           size_bytes: src.size_bytes > 0 ? src.size_bytes : 0,
           method: src.method,
@@ -809,7 +976,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           item_id: entry.item_id,
           source_id: entry.source_id,
           target_library_key: selectedTargetKey,
-          choice: entry.choice,
+          choice: entry.effective_choice,
         })),
       );
       if (!isSameSession()) return;
@@ -829,6 +996,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         rejected,
       });
       setBatchSelected({});
+      setBatchUseMountFallback(false);
       setBatchConfirmOpen(false);
       setBatchNotice('');
 
@@ -1509,6 +1677,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                         setBatchPreview(null);
                         setBatchItems([]);
                         setBatchSelected({});
+                        setBatchUseMountFallback(false);
                         setBatchConfirmOpen(false);
                         setBatchError('');
                         setBatchNotice('');
@@ -1672,6 +1841,44 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 </div>
               </div>
 
+              {hasBatchFallbackOption ? (
+                <label
+                  className={[
+                    'flex items-start gap-2 rounded-xl border px-3 py-2 text-[11px] leading-relaxed transition-colors',
+                    batchUseMountFallback
+                      ? 'border-[var(--accent)] bg-[var(--soft)]'
+                      : 'border-[var(--stroke)] bg-white/[0.04] hover:border-[var(--stroke-hi)]',
+                    batchSubmitting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+                  ].join(' ')}
+                >
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-checked={batchUseMountFallback}
+                    checked={batchUseMountFallback}
+                    disabled={batchSubmitting}
+                    onChange={(e) => handleToggleBatchMountFallback(e.target.checked)}
+                    className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-white">本次改用普通挂载复制</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--text-dim)] tabular-nums">
+                        适用 {batchFallbackStats.capableCount} 份
+                      </span>
+                    </div>
+                    <div className="text-[var(--text-dim)] break-words">
+                      仅影响本批可切换的文件，速度可能较慢。下次仍用专用取回。
+                      {!batchUseMountFallback && batchFallbackStats.fallbackOnlyCount > 0 ? (
+                        <span className="text-[var(--gold)]">
+                          {' '}另有 {batchFallbackStats.fallbackOnlyCount} 份默认方式暂不可用，开启后可选。
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                </label>
+              ) : null}
+
               <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
                 同一版的分段会一起勾选。已有本地版、有多种剪辑或分段不齐的，请自己选。
               </p>
@@ -1693,10 +1900,10 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 <div className="space-y-2.5 max-h-[52vh] overflow-y-auto pr-0.5">
                   {batchItems.map((item) => {
                     const cls = itemClassifications.get(item.item_id) ?? { kind: 'none', sources: [] };
-                    const eligibleSources = (Array.isArray(item.sources) ? item.sources : []).filter((s) =>
-                      isBatchSourceEligible(s, selectedTargetKey),
+                    const displaySources = (Array.isArray(item.sources) ? item.sources : []).filter((s) =>
+                      isBatchSourceVisibleForTarget(s, selectedTargetKey),
                     );
-                    const grouped = groupItemSources(eligibleSources);
+                    const grouped = groupItemSources(displaySources);
                     const hasMultipleGroups = grouped.filter((g) => g.groupId !== null).length > 1;
                     const safeItemTitle = sanitizeCopyMessage(item.title, `影片 #${item.item_id}`);
 
@@ -1743,6 +1950,10 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                                 <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--gold)]">
                                   包含多个版本/剪辑 · 请手动勾选
                                 </span>
+                              ) : displaySources.length > 0 && !batchUseMountFallback ? (
+                                <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-[var(--gold)]">
+                                  默认方式暂不可用 · 开启普通挂载复制后可选
+                                </span>
                               ) : null}
                             </div>
                           </div>
@@ -1767,13 +1978,24 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                               ) : null}
                               {group.list.map((src) => {
                                 const key = selectionKey(item.item_id, src.source_id);
-                                const checked = Boolean(batchSelected[key] && batchSelected[key].target_library_key === selectedTargetKey);
+                                const eligible = isBatchSourceEligible(src, selectedTargetKey, batchUseMountFallback);
+                                const usingFallback = batchUseMountFallback && hasMountFallback(src);
+                                const checked = Boolean(
+                                  eligible &&
+                                    batchSelected[key] &&
+                                    batchSelected[key].target_library_key === selectedTargetKey &&
+                                    resolveBatchEntry(batchSelected[key], batchUseMountFallback),
+                                );
                                 const atLimit = !checked && selectedCount >= maxChoices;
+                                const rowDisabled = !eligible || atLimit || batchSubmitting;
                                 const safeLabel = sanitizeCopyMessage(src.label, `版本 #${src.source_id}`);
                                 const safeLibraryName = sanitizeCopyMessage(src.library_name, '');
                                 const safeSourceTitle = sanitizeCopyMessage(src.source_title, '');
                                 const safeFilename = formatSafeFileName(src.filename);
-                                const safeStatus = sanitizeCopyMessage(src.status_text, '');
+                                const safeStatus = usingFallback ? '本次从挂载盘读取' : sanitizeCopyMessage(src.status_text, '');
+                                const unavailableReason = !eligible
+                                  ? sanitizeCopyMessage(src.reason, '默认方式当前不可用')
+                                  : '';
                                 const kindLabel = COPY_SOURCE_KIND_LABEL[src.kind] ?? '片源';
                                 const partBadge =
                                   typeof src.part_number === 'number' && src.part_number > 0
@@ -1790,13 +2012,13 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                                       checked
                                         ? 'bg-[var(--soft)] border-[var(--accent)]'
                                         : 'bg-white/[0.04] border-[var(--stroke)] hover:border-[var(--stroke-hi)]',
-                                      atLimit || batchSubmitting ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer',
+                                      rowDisabled ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer',
                                     ].join(' ')}
                                   >
                                     <input
                                       type="checkbox"
                                       checked={checked}
-                                      disabled={atLimit || batchSubmitting}
+                                      disabled={rowDisabled}
                                       onChange={() => handleToggleBatchSource(item, src)}
                                       className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
                                     />
@@ -1812,6 +2034,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                                           <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-dim)] shrink-0">
                                             {kindLabel}
                                           </span>
+                                          {usingFallback ? (
+                                            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--gold)] shrink-0">
+                                              {MOUNT_FALLBACK_METHOD}
+                                            </span>
+                                          ) : null}
                                         </div>
                                         <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
                                           {src.size_bytes > 0 ? formatBytes(src.size_bytes) : '大小未知'}
@@ -1830,6 +2057,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                                           <span className="text-[var(--text-faint)]">· {safeStatus}</span>
                                         ) : null}
                                       </div>
+                                      {unavailableReason ? (
+                                        <div className="text-[11px] text-[var(--gold)] break-words">
+                                          {unavailableReason} · 开启「本次改用普通挂载复制」后可选
+                                        </div>
+                                      ) : null}
                                     </div>
                                   </label>
                                 );
@@ -1909,6 +2141,37 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                         <div className="text-[var(--gold)]">
                           提示：其中 {selectedHasLocalFilmCount} 部作品已有其他本地版，已按你的明确勾选纳入本次副本保存。
                         </div>
+                      ) : null}
+                      {selectedFallbackCapableCount > 0 ? (
+                        <label
+                          className={[
+                            'flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed transition-colors',
+                            batchUseMountFallback
+                              ? 'border-[var(--accent)] bg-[var(--soft)]'
+                              : 'border-[var(--stroke)] bg-white/[0.04] hover:border-[var(--stroke-hi)]',
+                            batchSubmitting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+                          ].join(' ')}
+                        >
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-checked={batchUseMountFallback}
+                            checked={batchUseMountFallback}
+                            disabled={batchSubmitting}
+                            onChange={(e) => handleToggleBatchMountFallback(e.target.checked)}
+                            className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
+                          />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="font-medium text-white">本次改用普通挂载复制</div>
+                            <div className="text-[var(--text-dim)] break-words">
+                              {batchUseMountFallback
+                                ? selectedUsingFallbackCount < selectedCount
+                                  ? `已对 ${selectedUsingFallbackCount} 份切换，其余 ${selectedCount - selectedUsingFallbackCount} 份保持默认。速度可能较慢，只影响这次。`
+                                  : `已对当前 ${selectedUsingFallbackCount} 份切换，速度可能较慢，仅影响这次，关闭后恢复默认。`
+                                : `仅对已选中支持备用的 ${selectedFallbackCapableCount} 份生效，速度可能较慢，只影响这次，关闭后恢复默认。`}
+                            </div>
+                          </div>
+                        </label>
                       ) : null}
                       <LocalCopyPrecheckInfo
                         checkKey={batchCheckKey}

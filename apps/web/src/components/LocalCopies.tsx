@@ -195,11 +195,26 @@ export function getLocalCopiesUserScope(
   return srv ? `${String(uid)}:${String(role)}@${srv}` : `${String(uid)}:${String(role)}`;
 }
 
+export const MOUNT_FALLBACK_METHOD = '普通挂载复制';
+
+export function getMountFallbackChoice(source: CopySource | null | undefined): string {
+  if (!source || typeof source.mount_choice !== 'string') return '';
+  return source.mount_choice.trim() ? source.mount_choice : '';
+}
+
+export function hasMountFallback(source: CopySource | null | undefined): boolean {
+  return Boolean(getMountFallbackChoice(source));
+}
+
+export function canStartLocalCopy(source: CopySource | null | undefined): boolean {
+  return Boolean(source && (source.can_save || hasMountFallback(source)));
+}
+
 export function getAllowedCopyTargets(
   source: CopySource | undefined,
   targets: Copies['targets'] | undefined,
 ): Copies['targets'] {
-  if (!source || !source.can_save) return [];
+  if (!source || !canStartLocalCopy(source)) return [];
   const allTargets = Array.isArray(targets) ? targets : [];
   if (allTargets.length === 0) return [];
   if (Array.isArray(source.target_keys) && source.target_keys.length > 0) {
@@ -436,13 +451,28 @@ export const LocalCopyConfirmPanel: React.FC<{
   targets: Copies['targets'];
   submitting: boolean;
   errorText?: string;
-  onConfirm: (targetKey: string) => void;
+  onConfirm: (targetKey: string, choice?: string) => void;
   onCancel: () => void;
 }> = ({ source, fallbackLabel, fallbackSize = 0, targets, submitting, errorText, onConfirm, onCancel }) => {
   const { authUser, capabilities, transportCfg, bossMode } = useApp();
   const userScope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
   const [selectedTarget, setSelectedTarget] = useState<string>(() => targets[0]?.library_key ?? '');
   const [spaceVerdict, setSpaceVerdict] = useState<LocalCopyPrecheckVerdict | null>(null);
+  const [useMountFallback, setUseMountFallback] = useState(false);
+
+  const mountChoice = getMountFallbackChoice(source);
+  const hasFallback = Boolean(mountChoice);
+
+  useEffect(() => {
+    setUseMountFallback(false);
+    setSpaceVerdict(null);
+  }, [userScope, source.source_id, mountChoice]);
+
+  useEffect(() => {
+    if (!hasFallback || bossMode) {
+      setUseMountFallback(false);
+    }
+  }, [hasFallback, bossMode]);
 
   useEffect(() => {
     if (targets.length === 0) {
@@ -454,15 +484,30 @@ export const LocalCopyConfirmPanel: React.FC<{
     }
   }, [targets, selectedTarget]);
 
+  const fallbackActive = hasFallback && useMountFallback && !bossMode;
+  const defaultCanSave = Boolean(source.can_save);
+  const canUseCurrentMethod = fallbackActive || defaultCanSave;
+  const effectiveChoice = fallbackActive ? mountChoice : defaultCanSave ? source.choice : '';
+  const defaultReason = sanitizeCopyMessage(source.reason, '');
   const versionLabel = source.label || fallbackLabel || `版本 #${source.source_id}`;
   const displaySize = source.size_bytes > 0 ? source.size_bytes : source.kind === 'link' ? 0 : fallbackSize;
-  const methodList = useMemo(() => (source.method ? [source.method] : []), [source.method]);
-  const checkKey = `${userScope}|${selectedTarget}|${source.source_id}:${source.choice}:${displaySize}`;
+  const methodList = useMemo(() => {
+    if (fallbackActive) return [MOUNT_FALLBACK_METHOD];
+    return source.method ? [source.method] : [];
+  }, [fallbackActive, source.method]);
+  const checkKey = `${userScope}|${selectedTarget}|${source.source_id}:${fallbackActive ? 'mount' : 'default'}:${effectiveChoice}:${displaySize}`;
   const canSubmitSpace = Boolean(
     selectedTarget &&
+      canUseCurrentMethod &&
       !bossMode &&
       (transport.isDemoMode() || (spaceVerdict?.checkKey === checkKey && spaceVerdict.canSubmit)),
   );
+
+  const handleCancel = () => {
+    setUseMountFallback(false);
+    setSpaceVerdict(null);
+    onCancel();
+  };
 
   return (
     <div className="mt-2 p-3 rounded-xl bg-black/35 border border-[var(--stroke-hi)] space-y-2.5 text-xs">
@@ -480,7 +525,7 @@ export const LocalCopyConfirmPanel: React.FC<{
           type="button"
           aria-label="关闭确认面板"
           disabled={submitting}
-          onClick={onCancel}
+          onClick={handleCancel}
           className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50"
         >
           <X className="w-3.5 h-3.5" />
@@ -519,6 +564,53 @@ export const LocalCopyConfirmPanel: React.FC<{
         )}
       </div>
 
+      {!defaultCanSave ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-[var(--gold)] bg-black/35 px-2.5 py-1.5 text-[11px] text-[var(--gold)] leading-relaxed break-words"
+        >
+          {defaultReason || '默认方式当前不可用'}
+          {hasFallback && !fallbackActive
+            ? ' 可手动选择下方的普通复制。'
+            : !hasFallback
+              ? '，当前不可提交。'
+              : ''}
+        </div>
+      ) : null}
+
+      {hasFallback ? (
+        <label
+          className={[
+            'flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed transition-colors',
+            fallbackActive
+              ? 'border-[var(--accent)] bg-[var(--soft)]'
+              : 'border-[var(--stroke)] bg-white/[0.04] hover:border-[var(--stroke-hi)]',
+            submitting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+          ].join(' ')}
+        >
+          <input
+            type="checkbox"
+            role="switch"
+            aria-checked={fallbackActive}
+            checked={fallbackActive}
+            disabled={submitting}
+            onChange={(e) => {
+              setSpaceVerdict(null);
+              setUseMountFallback(e.target.checked);
+            }}
+            className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
+          />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-medium text-white">本次改用普通挂载复制</div>
+            <div className="text-[var(--text-dim)] break-words">
+              {fallbackActive
+                ? '本次直接读取挂载盘，下次仍用专用取回。'
+                : '速度可能较慢，仅影响这次保存。'}
+            </div>
+          </div>
+        </label>
+      ) : null}
+
       <LocalCopyPrecheckInfo
         checkKey={checkKey}
         targetKey={selectedTarget}
@@ -541,14 +633,20 @@ export const LocalCopyConfirmPanel: React.FC<{
       ) : null}
 
       <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-white/[0.06]">
-        <GlassCapsule size="sm" disabled={submitting} onClick={onCancel}>
+        <GlassCapsule size="sm" disabled={submitting} onClick={handleCancel}>
           取消
         </GlassCapsule>
         <PrimaryCta
           size="sm"
           disabled={submitting || !canSubmitSpace}
           onClick={() => {
-            if (!submitting && selectedTarget && canSubmitSpace) onConfirm(selectedTarget);
+            if (!submitting && selectedTarget && canSubmitSpace) {
+              if (fallbackActive) {
+                onConfirm(selectedTarget, mountChoice);
+              } else {
+                onConfirm(selectedTarget);
+              }
+            }
           }}
         >
           {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <HardDrive className="w-3 h-3" />}
@@ -1118,11 +1216,11 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   const canManage = isAdmin && Boolean(manageData?.can_manage);
 
   useEffect(() => {
-    if (!canManage) {
+    if (!canManage || bossMode) {
       setConfirmSourceId(null);
       setSubmitError('');
     }
-  }, [canManage]);
+  }, [canManage, bossMode]);
 
   useEffect(() => {
     if (open && isAdmin && !transport.isDemoMode()) {
@@ -1231,9 +1329,14 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   const selectedTargets = itemCopiesQuery.data?.targets?.length ? itemCopiesQuery.data.targets : targets;
   const selectedItemJobs = itemCopiesQuery.data?.jobs ?? [];
 
-  const handleConfirmCopy = async (itemId: number, src: CopySource, targetKey: string) => {
+  const handleConfirmCopy = async (itemId: number, src: CopySource, targetKey: string, choice?: string) => {
     const key = `${itemId}:${src.source_id}`;
     if (submittingRef.current.has(key)) return;
+    const overrideChoice = typeof choice === 'string' && choice.trim() ? choice : undefined;
+    if (!overrideChoice && !src.can_save) {
+      setSubmitError('默认方式当前不可用，请先开启普通挂载复制后重试');
+      return;
+    }
     const existingActive = [...selectedItemJobs, ...recentJobs].some(
       (j) => j.item_id === itemId && j.source_id === src.source_id && isActiveLocalCopyState(j.state),
     );
@@ -1245,7 +1348,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     setSubmittingKey(key);
     setSubmitError('');
     try {
-      await requestLocalCopy(itemId, src, targetKey);
+      await requestLocalCopy(itemId, src, targetKey, overrideChoice);
       setConfirmSourceId(null);
       pushToast('已加入手动入库队列', 'accent');
       await Promise.all([
@@ -1409,7 +1512,15 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() =>
+          setOpen((v) => {
+            if (v) {
+              setConfirmSourceId(null);
+              setSubmitError('');
+            }
+            return !v;
+          })
+        }
         className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
       >
         <div className="min-w-0">
@@ -1565,7 +1676,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                         const hasActiveJob = Boolean(job && isActiveLocalCopyState(job.state));
                         const isConfirming = confirmSourceId === src.source_id;
                         const subKey = `${selectedCandidate.item_id}:${src.source_id}`;
-                        const canStartCopy = src.can_save && allowed.length > 0 && !hasActiveJob;
+                        const canStartCopy = canStartLocalCopy(src) && allowed.length > 0 && !hasActiveJob;
 
                         return (
                           <div
@@ -1609,7 +1720,9 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                                 targets={allowed}
                                 submitting={submittingKey === subKey}
                                 errorText={submitError}
-                                onConfirm={(targetKey) => void handleConfirmCopy(selectedCandidate.item_id, src, targetKey)}
+                                onConfirm={(targetKey, choice) =>
+                                  void handleConfirmCopy(selectedCandidate.item_id, src, targetKey, choice)
+                                }
                                 onCancel={() => {
                                   setConfirmSourceId(null);
                                   setSubmitError('');

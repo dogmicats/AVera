@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 from typing import Callable
@@ -17,6 +18,7 @@ from server.ingest.copy_files import CopyIssue, stamp
 
 CONFIG_KEY = "mounted_export"
 CHOICE_PREFIX = "mounted-v1:"
+MANUAL_PREFIX = "mount-once:"
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,58 @@ class MountedExport:
     revision: str
     owner: int
     open_export: Callable = field(repr=False)
+    root: str = ""
     prefix: str = field(default="mounted-v1", init=False)
+
+
+@dataclass(frozen=True)
+class RootGrant:
+    """Operator-pinned independently of plugin discovery, even while uninstalled."""
+    root: str
+    owner: int
+    plugin_id: str
+    revision: str
+    digest: str
+
+    def __post_init__(self):
+        if (not isinstance(self.root, str) or not self.root or not Path(self.root).is_absolute()
+                or Path(self.root).parent == Path(self.root) or ".." in Path(self.root).parts
+                or str(Path(self.root)) != self.root or type(self.owner) is not int or self.owner < 1
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,48}", self.plugin_id)
+                or not all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (self.revision, self.digest))):
+            raise ValueError("取回服务的来源授权不完整。")
+
+
+def read_grants():
+    path = os.environ.get("AVERA_MOUNTED_ROOTS_FILE")
+    if not path:
+        return ()
+    try:
+        body = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(body, list) or not 1 <= len(body) <= 512:
+            return None
+        grants = tuple(RootGrant(**row) for row in body)
+        if any(Path(a.root).is_relative_to(b.root) for a in grants for b in grants if a is not b):
+            return None
+        return grants
+    except (OSError, ValueError, TypeError):
+        # A broken explicit policy must not turn into an unpaired installation.
+        return None
+
+
+def grant_for(plugins, root):
+    grants = getattr(plugins, "mounted_root_grants", ())
+    if grants is None:
+        raise CopyIssue("export_unavailable")
+    if not grants:
+        return None
+    path = Path(root)
+    if ".." in path.parts:
+        raise CopyIssue("changed")
+    for grant in grants:
+        if path.is_relative_to(grant.root):
+            return grant
+    return None
 
 
 def configure(plugins, cfg, previous, changes, *, library_key, owner, provider, root, readonly):
@@ -61,9 +114,21 @@ def configure(plugins, cfg, previous, changes, *, library_key, owner, provider, 
     cfg[CONFIG_KEY] = dict(binding, root=key, revision=plugin.revision)
 
 
-def configure_request(ctx, cfg, previous, changes, **kwargs):
+def configure_request(ctx, cfg, previous, changes, *, previous_root="", **kwargs):
     from fastapi import HTTPException
     try:
+        if kwargs["provider"] == "local" or previous_root:
+            root = kwargs["root"]
+            if previous_root and previous_root != root and grant_for(ctx.plugins, previous_root):
+                raise CopyIssue("changed")
+            grant = grant_for(ctx.plugins, root)
+            if grant:
+                if kwargs["owner"] != grant.owner:
+                    raise CopyIssue("permission")
+                if (not kwargs["readonly"] or kwargs["provider"] != "local"
+                        or CONFIG_KEY in (changes or {}) or CONFIG_KEY in previous):
+                    raise CopyIssue("changed")
+                cfg["is_cloud_mount"] = True
         configure(ctx.plugins, cfg, previous, changes or {}, **kwargs)
     except CopyIssue as exc:
         if str(exc) == "permission":
@@ -127,6 +192,8 @@ def open_stream(provider, src, library, job, check, progress):
 
     check(True)
     try:
+        if provider.root:
+            fields["library_root"] = library["root_path"]
         cm = provider.open_export(owner=job["user_id"], job_id=job["job_id"], check=check, progress=report, **fields)
         with cm as payload:
             check(True)
