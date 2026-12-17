@@ -11,6 +11,17 @@ _actor = contextvars.ContextVar("download_actor", default=None)
 
 
 _assistant = contextvars.ContextVar("download_assistant", default=False)
+_reviewing = contextvars.ContextVar("review_without_delivery", default=False)
+
+
+@contextlib.contextmanager
+def review_scope():
+    """A native candidate page can record decisions, never call download controls."""
+    token = _reviewing.set(True)
+    try:
+        yield
+    finally:
+        _reviewing.reset(token)
 
 
 @contextlib.contextmanager
@@ -54,7 +65,7 @@ def _methods(plugin_id: str, migration_user=None, lookup=None):
             raise PermissionError("只能操作本人队列。")
 
     def enqueue_download(conn, payload):
-        if _assistant.get():
+        if _assistant.get() or _reviewing.get():
             raise PermissionError("新选择和资源补充请回主站确认。")
         check(conn, payload.get("user_id"))
         provider = queue.identifier(payload.get("provider"))
@@ -69,7 +80,7 @@ def _methods(plugin_id: str, migration_user=None, lookup=None):
 
     def cancel_download(conn, *, user_id, task_id):
         check(conn, user_id)
-        if _assistant.get() or migration_user is not None:
+        if _assistant.get() or _reviewing.get() or migration_user is not None:
             raise PermissionError("撤销请通过主站下载中心确认。")
         task = queue.get_task(conn, user_id, task_id)
         if task["origin"] != plugin_id:

@@ -6,6 +6,7 @@ import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
+import '../widgets/candidate_lists.dart';
 import '../widgets/contrast_flip_card.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/plot_wall.dart';
@@ -2592,6 +2593,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
           _buildRadarFollowsSection(pal),
           const SizedBox(height: 14),
         ],
+        CandidateLists(onOpenDownloads: _openDownloadCenter),
         SectionHead(
           title: activeBucket == null ? '全部分来源订阅池' : '${activeBucket.name} · 候选条目',
           count: '$_poolTotal 条',

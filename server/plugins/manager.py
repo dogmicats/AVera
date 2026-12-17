@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.plugins import purposes
+from server.plugins import purposes, candidates
 from server.downloads import action_scope, action_user, plugin_methods
 from server.media.classifier import (
     clear_all_custom_content_types,
@@ -64,7 +64,12 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
     entry = str(data.get("entry") or "plugin.py").strip()
     if ".." in entry or entry.startswith(("/", "\\")):
         raise PluginManifestError(f"非法入口路径：{entry!r}")
+    try:
+        review = candidates.declaration(data)
+    except ValueError as exc:
+        raise PluginManifestError(str(exc)) from exc
     return {
+        **({"review": review} if review else {}),
         "id": pid,
         "name": name,
         "version": version,
@@ -119,6 +124,7 @@ class PluginManager:
         self.proxy_router = proxy_router
         self.sniffer = sniffer
         self._loaded_modules: dict[str, Any] = {}
+        self._review_pages: dict[str, dict[str, Any]] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._download_providers: dict[str, dict[str, Any]] = {}
         self._upgrade_targets: dict[tuple[int, str, str], Any] = {}
@@ -153,7 +159,8 @@ class PluginManager:
 
     def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "", version: str = "",
                   declarations: list[dict] | None = None,
-                  registrations: set[str] | None = None, code_digest: str = "", bundled_receiver: bool = False) -> SimpleNamespace:
+                  registrations: set[str] | None = None, code_digest: str = "", bundled_receiver: bool = False,
+                  has_review: bool = False) -> SimpleNamespace:
         labels = registrations if registrations is not None else set()
 
         def ingest_creator_trends(items: list[dict], *, source_name: str = "",
@@ -257,6 +264,7 @@ class PluginManager:
                 "action_id": action_id,
                 "fn": fn,
                 "requires_admin": bool(spec.get("requires_admin")),
+                "review_only": has_review and action_id in candidates.ACTIONS,
                 "version": version,
                 "delivery": spec.get("delivery") is True or mount in ("pool", "pool_batch", "wanted"),
                 "mount": mount,
@@ -613,6 +621,7 @@ class PluginManager:
         """Scan plugin directories, validate manifests, load enabled plugins with full fault isolation."""
         self._loaded_modules.clear()
         self._action_handlers.clear()
+        self._review_pages.clear()
         self._download_providers.clear()
         self._upgrade_targets.clear()
         self._creator_trend_providers.clear()
@@ -681,11 +690,14 @@ class PluginManager:
                     if callable(setup_fn):
                         setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], version=manifest["version"],
                                                 declarations=manifest["actions"], registrations=labels,
+                                                has_review="review" in manifest,
                                                 code_digest=hashlib.sha256(entry_file.read_bytes()).hexdigest(),
                                                 bundled_receiver=bool(manifest.get("download_adapter")
                                                     and self._is_bundled_receiver(pid, pdir, entry_file))))
                     if labels:
                         manifest["_registered_purposes"] = sorted(labels)
+                    if manifest.get("review"):
+                        candidates.bind(self, manifest)
                     self._loaded_modules[pid] = mod
                     status = "loaded"
                     loaded_n += 1
@@ -980,6 +992,7 @@ class PluginManager:
         # Do not run setup() for other plugins just to unload this one. Hooks
         # already executing can finish, but future lookups must not find them.
         unregister_plugin_content_types(pid)
+        self._review_pages.pop(pid, None)
         module = self._loaded_modules.pop(pid, None)
         if module and sys.modules.get(module.__name__) is module:
             sys.modules.pop(module.__name__, None)
@@ -1071,6 +1084,10 @@ class PluginManager:
             d["description"] = str(manifest.get("description") or "")
             d["author"] = str(manifest.get("author") or "")
             d["actions"] = list(manifest.get("actions") or [])
+            if manifest.get("review"):
+                # List commands require the session, generation and row checks of
+                # the dedicated route. Do not advertise them as callable buttons.
+                d["actions"] = [a for a in d["actions"] if a.get("id") not in candidates.ACTIONS]
             d["hooks"] = list(manifest.get("hooks") or [])
             d["config_schema"] = norm_schema
             d["schedules"] = sched_by_pid.get(pid, [])
@@ -1164,6 +1181,8 @@ class PluginManager:
         entry = self._action_handlers.get(key)
         if not entry:
             raise FileNotFoundError(f"插件动作 {key} 未加载或不存在")
+        if entry.get("review_only"):
+            raise PermissionError("请从本人订阅池打开该清单。")
         # Verify the concrete callback, even if a hot reload replaced its manifest.
         if entry.get("requires_admin") and is_admin is False:
             raise PermissionError("仅管理员可执行此操作。")
@@ -1244,7 +1263,7 @@ class PluginManager:
                 if not isinstance(a, dict):
                     continue
                 handler = self._action_handlers.get(f"{p['plugin_id']}:{a.get('id')}")
-                if p["plugin_id"] == "download_bridge" and not handler:
+                if (handler and handler.get("review_only")) or (p["plugin_id"] == "download_bridge" and not handler):
                     continue
                 actions.append({**a, "plugin_id": p["plugin_id"], "delivery": bool(handler and handler.get("delivery"))})
         return {

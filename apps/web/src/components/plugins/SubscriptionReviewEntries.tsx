@@ -6,6 +6,9 @@ import { useQueryClient } from '@tanstack/react-query';
 import { fetchPlugins, runPluginAction } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule } from '@/components/ui/GlassKit';
+import { transport, TransportError } from '@/adapters/transport';
+import { transfersChanged } from '@/api/downloads';
+import { CandidateReview } from './CandidateReview';
 import { HostedPage } from './HostedPage';
 
 type Body = Record<string, unknown>;
@@ -134,12 +137,90 @@ function ReviewEntry({ item, uid }: { item: ReviewRegistration; uid: number }) {
   </>;
 }
 
+type Candidate = {
+  id: string; label: string; mode: 'shadow' | 'selection'; owner: number;
+  revision: string; forward_wanted: boolean;
+};
+
+function ListButton({ page, clear }: {page: Candidate; clear: () => void}) {
+  const { captureSession, pushToast } = useApp();
+  const session = useMemo(() => captureSession(), [captureSession]);
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const active = useRef(false);
+  const { id, revision, owner } = page;
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const run = useCallback(async (action: string, payload: Body) => {
+    if (!active.current || !session()) throw new Error('页面已关闭');
+    try {
+      const res = await transport.request<{ok:boolean; result: Body}>(`/api/v1/candidate-lists/${id}`, {
+        method:'POST', cache:'no-store', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ action, payload, revision, owner }),
+      });
+      if (!active.current || !session() || res.ok !== true || !res.result) throw new Error();
+      if (action === 'save') transfersChanged();
+      return res.result;
+    } catch (err) {
+      if (active.current && session() && err instanceof TransportError && [403,404,409].includes(err.status)) {
+        setOpen(false);
+        clear();
+        pushToast('清单有变动，请重新打开核对。没有自动重试。', 'info');
+      }
+      throw new Error('请刷新后核对。');
+    }
+  }, [clear, id, revision, owner, session, pushToast]);
+  const close = useCallback(() => setOpen(false), []);
+  return <>
+    <GlassCapsule size="sm" onClick={() => setOpen(true)} aria-haspopup="dialog">
+      <Layers className="size-3.5" /> {page.label}{page.mode === 'shadow' ? ' · 只读' : ''}
+    </GlassCapsule>
+    {open && session() && <HostedPage label={page.label} onClose={close}>
+      <CandidateReview label={page.label} mode={page.mode} forwardWanted={page.forward_wanted}
+        run={run} onClose={close} onOpenDownloads={(links?: boolean) => {
+          if (session()) { close(); navigate(links ? '/downloads?tab=links' : '/downloads'); }
+        }} />
+    </HostedPage>}
+  </>;
+}
+
+function DeclaredLists({ uid }: {uid: number}) {
+  const { captureSession, capabilities } = useApp();
+  const [items, setItems] = useState<Candidate[]>([]);
+  const [version, bump] = useState(0);
+  const clear = useCallback(() => { setItems([]); bump(n => n + 1); }, []);
+  useEffect(() => {
+    const current = captureSession();
+    let seq = 0;
+    const ctrl = new AbortController();
+    const refresh = async () => {
+      if (document.hidden || !current() || ctrl.signal.aborted) return;
+      const stamp = ++seq;
+      try {
+        const data = await transport.request<{items:Candidate[]}>('/api/v1/candidate-lists',
+          {cache:'no-store', signal:ctrl.signal});
+        if (stamp !== seq || !current() || ctrl.signal.aborted) return;
+        setItems(data.items.filter(x => x.owner === uid && /^[a-z0-9][a-z0-9_-]{1,48}$/.test(x.id) &&
+          /^[a-f0-9]{32}$/.test(x.revision) && (x.mode === 'selection' || x.mode === 'shadow') &&
+          !linked.some(existing => existing.pluginId === x.id)));
+      } catch { if (stamp === seq && !ctrl.signal.aborted) setItems([]); }
+    };
+    void refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => { ctrl.abort(); document.removeEventListener('visibilitychange', refresh); };
+  }, [uid, version, captureSession, capabilities?.plugins]);
+  return <>{items.map(page => <ListButton key={page.id + page.revision} page={page} clear={clear} />)}</>;
+}
+
 export function SubscriptionReviewEntries({ sessionKey }: { sessionKey: string }) {
   const { authUser, bossMode, transportCfg } = useApp();
   const uid = authUser?.id ?? authUser?.user_id;
-  if (!uid || authUser?.role !== 'admin' || bossMode || !linked.length ||
+  if (!uid || authUser?.role !== 'admin' || bossMode || transport.isDemoMode() ||
       typeof HTMLDialogElement === 'undefined' || !HTMLDialogElement.prototype.showModal) return null;
-  return <>{linked.map(item => (
+  return <><DeclaredLists key={JSON.stringify([sessionKey, transportCfg.serverBase, uid])} uid={uid} />
+    {linked.map(item => (
     <ReviewEntry key={JSON.stringify([sessionKey, transportCfg.serverBase, uid, item.pluginId])}
       item={item} uid={uid} />
   ))}</>;

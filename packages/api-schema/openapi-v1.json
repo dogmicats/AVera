@@ -31317,6 +31317,76 @@
         }
       }
     },
+    "/api/v1/candidate-lists": {
+      "get": {
+        "tags": [
+          "candidate-lists"
+        ],
+        "summary": "Index",
+        "operationId": "index_api_v1_candidate_lists_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/candidate-lists/{plugin_id}": {
+      "post": {
+        "tags": [
+          "candidate-lists"
+        ],
+        "summary": "Run",
+        "operationId": "run_api_v1_candidate_lists__plugin_id__post",
+        "parameters": [
+          {
+            "name": "plugin_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{1,48}$",
+              "title": "Plugin Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/site-rules/covers": {
       "post": {
         "tags": [
@@ -36026,6 +36096,44 @@
         },
         "type": "object",
         "title": "CreatorSubscribePayload"
+      },
+      "ReviewCommand": {
+        "properties": {
+          "owner": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Owner"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "browse",
+              "decide",
+              "manage",
+              "save"
+            ],
+            "title": "Action"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "maxProperties": 4,
+            "title": "Payload"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "owner",
+          "revision",
+          "action"
+        ],
+        "title": "ReviewCommand"
       }
     }
   }

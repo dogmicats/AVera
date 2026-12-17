@@ -162,7 +162,11 @@ class Shelf:
                 raise PermissionError
             canonical_key = record["canonical_key"]
             title = record["title"]
-        if canonical_key:
+        if origin == "candidate":
+            # Only the native list handler supplies this value, after matching
+            # the exact resource from the active, owner-scoped plugin snapshot.
+            label = "插件清单"
+        elif canonical_key:
             chosen_resource(c, uid, canonical_key, {}, uri=selected_uri)
             label = "影片详情" if catalog_id else "资源嗅探"
         else:

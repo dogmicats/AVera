@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from server.db.connection import utc_now_iso
-from server.downloads import _actor, _assistant, queue as q
+from server.downloads import _actor, _assistant, _reviewing, queue as q
 from server.ingest.inventory import inventory_scope, source_condition
 from server.providers.base import MARK_ORDER, source_edition_marks
 
@@ -277,7 +277,7 @@ class Upgrades:
         uid = payload.get("user_id")
         key = key_for(uid, plugin_id, mark)
         context = _refresh.get()
-        if (_assistant.get() or not self.enabled or (self.center.dispatch.upgrades_only and not context)
+        if (_assistant.get() or _reviewing.get() or not self.enabled or (self.center.dispatch.upgrades_only and not context)
                 or (not context and _actor.get() != (plugin_id, uid))
                 or (context and context[0] != key)):
             raise PermissionError("请从已授权的本人版本来源操作。")
