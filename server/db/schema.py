@@ -1887,6 +1887,65 @@ CREATE INDEX IF NOT EXISTS idx_download_confirmations_owner ON download_confirma
 """
 
 
+USER_SCHEMA_V28 = """
+ALTER TABLE local_copy_jobs ADD COLUMN method TEXT NOT NULL DEFAULT '';
+-- Saving a link conveys no dispatch authority. The scheduler never reads this table.
+CREATE TABLE IF NOT EXISTS download_saved_links (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    resource_id TEXT NOT NULL, uri TEXT NOT NULL, protocol TEXT NOT NULL,
+    canonical_key TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
+    pool_item_id INTEGER, catalog_id INTEGER, marks_json TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(user_id,resource_id)
+);
+CREATE INDEX IF NOT EXISTS idx_saved_links_owner ON download_saved_links(user_id,created_at DESC,id);
+-- An additional manual edition is protected by the active work lock and
+-- permanent resource lock. Empty target markers are not edition identifiers.
+DROP INDEX uq_download_edition;
+CREATE UNIQUE INDEX uq_download_edition ON download_tasks(user_id,work_key,target_mark)
+    WHERE state != 'cancelled' AND target_mark != '';
+-- Only locations explicitly picked from this service and account can be reused.
+CREATE TABLE IF NOT EXISTS download_places (
+    user_id INTEGER NOT NULL, provider TEXT NOT NULL, account_ref TEXT NOT NULL,
+    destination_key TEXT NOT NULL, label TEXT NOT NULL,
+    PRIMARY KEY(user_id,provider,account_ref,destination_key),
+    FOREIGN KEY(user_id,provider,account_ref,destination_key)
+        REFERENCES download_destinations(user_id,provider,account_ref,destination_key) ON DELETE CASCADE
+);
+-- Rules choose an already authorized storage location, never a receiving service.
+CREATE TABLE IF NOT EXISTS download_folder_rules (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL, account_ref TEXT NOT NULL, plugin_id TEXT NOT NULL,
+    revision TEXT NOT NULL, rules_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,provider,account_ref)
+);
+-- Keep the original authorization slot on the task. The resolved location and
+-- displayed explanation are immutable for that particular reservation.
+CREATE TABLE IF NOT EXISTS download_intents (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source TEXT NOT NULL, decision TEXT NOT NULL, purpose TEXT NOT NULL,
+    marks_json TEXT NOT NULL, library TEXT NOT NULL, original_id INTEGER,
+    folder_key TEXT NOT NULL, folder_name TEXT NOT NULL, label TEXT NOT NULL,
+    rule TEXT NOT NULL, service TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_download_intents_user ON download_intents(user_id,task_id);
+-- Matching a cloud folder with a media root never grants read, write, or
+-- dispatch rights. A changed root invalidates the mapping.
+CREATE TABLE IF NOT EXISTS download_inboxes (
+    user_id INTEGER NOT NULL, provider TEXT NOT NULL, account_ref TEXT NOT NULL, folder_id TEXT NOT NULL,
+    library_id INTEGER NOT NULL, root_digest TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,provider,account_ref,folder_id),
+    UNIQUE(user_id,library_id),
+    FOREIGN KEY(user_id,provider) REFERENCES download_accounts(user_id,provider) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS download_matches (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL, library_id INTEGER NOT NULL, root_digest TEXT NOT NULL,
+    source_id INTEGER, confirmed_at TEXT
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1915,4 +1974,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (25, "Owner grants and exact editions for requested upgrades", USER_SCHEMA_V25),
     (26, "Personal list of hidden metadata without an owned source", USER_SCHEMA_V26),
     (27, "Separate per-task confirmations from automatic download grants", USER_SCHEMA_V27),
+    (28, "Personal saved links, explicit destination rules and immutable transfer decisions", USER_SCHEMA_V28),
 ]

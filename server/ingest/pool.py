@@ -488,6 +488,7 @@ class SubscriptionPoolService:
         blocked_keywords: list[str] | None = None,
         user_id: int = 1,
         clue_origin: str = "",
+        from_plugin: bool = False,
     ) -> dict[str, Any]:
         """Ingest one or many candidates with multi-number splitting, per-channel filters, tombstone & auto_push."""
         channel = normalize_channel_slug(source_channel)
@@ -572,6 +573,8 @@ class SubscriptionPoolService:
                     "links": entry_links,
                 }
 
+                if from_plugin:
+                    meta_extra["picked_by_plugin"] = True
                 if channel in (pool_sources.MANUAL, pool_sources.RSS):
                     meta_extra["pool_origin"] = channel
                     if channel == pool_sources.RSS and (source_channel or "").lower().startswith("rss:"):

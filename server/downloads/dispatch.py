@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-from server.downloads import queue as q
+from server.downloads import editions, inboxes, queue as q
 from server.downloads.providers import BOUND, Unavailable, account, call, destination
 from server.ingest.inventory import inventory_scope, source_condition
 
@@ -182,18 +182,22 @@ class Dispatch:
             if (current["revision"] != task["revision"] or current["state"] != "sending"
                     or current["request_id"] != task["request_id"] or current["migration_hold"]):
                 return current
+            ref, provider = current["account_ref"], current["provider"]
+            if (account(c, uid, provider).get("account_ref") != ref or not ref
+                    or destination(c, uid, provider, ref, q.storage_key(c, current)) != current["folder_id"]):
+                return _delay(c, current, 300, state="waiting_destination", issue="folder_changed")
             if not current["target_mark"]:
-                issue = self.center.selections.check(c, current) if self._can_send(current, c) else "selection_permission"
+                issue = "selection_permission"
+                if self._can_send(current, c):
+                    issue = self.center.selections.check(c, current) if self.upgrades_only else ""
                 if issue == "selection_wait":
                     return _delay(c, current, 90, state="queued", issue=issue)
                 if issue:
                     return _delay(c, current, 0, state="failed", issue=issue)
-                ref = current["account_ref"]
-                provider = current["provider"]
-                if (account(c, uid, provider).get("account_ref") != ref or not ref
-                        or destination(c, uid, provider, ref, current["destination_key"]) != current["folder_id"]):
-                    return _delay(c, current, 300, state="waiting_destination", issue="folder_changed")
-                if self._in_library(current):
+                seen = editions.for_task(self.center, c, current)
+                if seen and seen.ambiguous:
+                    return _delay(c, current, 0, state="failed", issue="intent_changed")
+                if (seen.present if seen else self._in_library(current)):
                     return _delay(c, current, 0, state="needs_review", issue="already_owned")
                 return None
             if self._can_send(current, c):
@@ -231,7 +235,9 @@ class Dispatch:
                   or task["state"] not in STATUSES or task["migration_hold"] or task["paused"]):
                 return task
             upgrade = bool(task["target_mark"])
-            iid = None if upgrade else self._in_library(task)
+            with self.db.user_db() as probe:
+                intent = None if upgrade else editions.for_task(self.center, probe, task)
+            iid = None if upgrade or intent else self._in_library(task)
             query = task["state"] in TRACKED or task["state"] == "needs_review"
             entry = self.center.plugins.download_providers().get(provider)
             scoped_selection = self.upgrades_only and not upgrade and task["origin"] == "pool"
@@ -264,7 +270,13 @@ class Dispatch:
                         if issue == "selection_wait":
                             return _delay(c, task, 90, issue=issue)
                         return _delay(c, task, 0, state="failed", issue=issue)
-                if upgrade:
+                if query and task["state"] in ("downloaded", "needs_review") and task["folder_id"]:
+                    linked, issue = inboxes.match(self.center, c, task)
+                    if linked:
+                        return _delay(c, task, 0, item_id=linked, state="completed", progress=100, issue="")
+                    if task["state"] == "downloaded":
+                        return _delay(c, task, 300, issue=issue)
+                if upgrade and not query:
                     seen = self.center.upgrades.edition(uid, task["canonical_key"], task["target_mark"],
                                                         task["original_item_id"])
                     if seen and seen.online:
@@ -277,9 +289,14 @@ class Dispatch:
                             return _delay(c, task, 90, issue=issue)
                         if issue:
                             return _delay(c, task, 0, state="failed", issue=issue)
-                if iid:
-                    if query:
-                        return _delay(c, task, 0, item_id=iid, state="completed", progress=100, issue="")
+                if intent:
+                    if not query and intent.ambiguous:
+                        return _delay(c, task, 0, state="failed", issue="intent_changed")
+                    if not query and intent.present:
+                        return _delay(c, task, 0, state="needs_review", issue="already_owned")
+                    if intent.online:
+                        iid = intent.item_id
+                if iid and not query:
                     return _delay(c, task, 0, state="needs_review", issue="already_owned")
                 if query and (not task["remote_id"] or task["state"] == "downloaded"):
                     return _delay(c, task, 300)
@@ -292,7 +309,7 @@ class Dispatch:
                         return _delay(c, task, 300, issue="waiting_login")
                     return _delay(c, task, 300, state="waiting_login", issue="")
                 if not query:
-                    target = destination(c, uid, provider, ref, task["destination_key"])
+                    target = destination(c, uid, provider, ref, q.storage_key(c, task))
                     if not target:
                         return _delay(c, task, 120, state="waiting_destination", issue="")
                     if task["folder_id"] and task["folder_id"] != target:
@@ -305,6 +322,7 @@ class Dispatch:
                         return task
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
                                     request_id=task["request_id"] or secrets.token_hex(16), issue="")
+                    inboxes.pin(c, task)
                 elif not task["request_id"]:
                     return _delay(c, task, 300, state="needs_review", issue="")
             payload = {k: task[k] for k in ("request_id", "task_id", "account_ref", "resource_id", "canonical_key")}
@@ -314,7 +332,7 @@ class Dispatch:
                 payload.update(uri=task["uri"], destination=task["folder_id"], destination_key=task["destination_key"])
             try:
                 access._unchanged(provider, entry)
-                if (upgrade or scoped_selection) and not query:
+                if (upgrade or scoped_selection or intent) and not query:
                     stopped = self._validate_reservation(task)
                     if stopped is not None:
                         return stopped
@@ -330,4 +348,10 @@ class Dispatch:
                     return current
                 delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
                          "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
+                if changes.get("state") == "downloaded":
+                    linked, issue = inboxes.match(self.center, c, current)
+                    if linked:
+                        changes.update(item_id=linked, state="completed", issue="")
+                    else:
+                        changes["issue"] = issue
                 return _delay(c, current, delay, **changes)

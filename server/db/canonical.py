@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,6 +43,24 @@ _AD_TLD = (
     r"(?:com|net|org|cc|la|tv|me|io|co|vip|top|xyz|info|biz|pw|club|site|pro|app|gg|to|uk|jp|tw|hk|cx|sx|"
     r"ws|bz|li|im|one|fun|icu|live|online|store|shop|work|world|cloud|wiki|moe|ac|sh|ai)"
 )
+_DOMAIN_VIDEO = re.compile(
+    rf"(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?\.){{1,4}}{_AD_TLD}"
+    r"(?:\s*\(\d{1,3}\))?\.(?:mp4|m4v|mkv|webm|ts|avi|mov|wmv|flv|mpg|mpeg)", re.I | re.ASCII,
+)
+
+
+def is_domain_companion(path: str | Path, size: int) -> bool:
+    """Small ad clip inside a numbered bundle. Never classify by size or substring alone."""
+    if not 0 < size <= 64 * 1024**2:
+        return False
+    parent, _, leaf = unicodedata.normalize("NFKC", str(path)).replace("\\", "/").rpartition("/")
+    if not _DOMAIN_VIDEO.fullmatch(leaf.strip()) or re.search(r"[a-zA-Z]{2,8}-[0-9]{2,6}", leaf):
+        return False
+    folder = parent.rsplit("/", 1)[-1]
+    return any(p.search(folder) for p in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE,
+                                          _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE, _STD_CODE_RE))
+
+
 _AD_PREFIX_RE = re.compile(
     rf"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|{_AD_HOST}{_AD_TLD}[@_\-\s]+)+",
     re.I,

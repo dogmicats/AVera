@@ -49,30 +49,31 @@ export default defineConfig({
     fs: {
       allow: [path.resolve(__dirname, '../..')],
     },
+    // Preserve the browser-visible Host so authenticated writes pass the same-origin check.
     proxy: {
       '/api': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/img': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/mcp': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/tokens.css': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/logo.png': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/userscript': {
         target: averaTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },

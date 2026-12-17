@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from collections import Counter
 import hashlib
+import json
 import io
 import secrets
 import threading
@@ -135,6 +136,10 @@ class InteractiveServices:
                "state": bound.get("state", "waiting_login") if enabled else "unavailable"}
         if enabled:
             out["authorization"] = entry.get("authorization", "qr")
+            out["connection_checked"] = bool(bound)
+            out["place_rules"] = True
+            if private and c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin":
+                out["inbox_mapping"] = True
         if not private:
             return out
         if bound:
@@ -152,12 +157,44 @@ class InteractiveServices:
         if scoped:
             labels = targets
             names = {k: v for k, v in names.items() if k in targets}
+        descriptions = {}
+        if scoped:
+            manual = self.upgrades.center.selections.destinations(c, uid, provider)
+            editions = {}
+            for row in self.upgrades._for_user(c, uid):
+                for route in json.loads(row["routes_json"]).values():
+                    if route["provider"] == provider and self.upgrades._matches(route):
+                        editions.setdefault(route["destination_key"], set()).add(row["target_mark"])
+            for key in manual.keys() | editions.keys():
+                if key in manual and key in editions:
+                    labels[key] = "手动选片与洗版共用目录"
+                    descriptions[key] = "本人逐条确认和已授权的版本更新共用。"
+                elif key in manual:
+                    labels[key] = "手动选片的默认目录"
+                    descriptions[key] = "从订阅池逐条确认时使用，可以包含任意版本。"
+                elif manual or len(editions) > 1 or labels.get(key) in ("破解", "洗版"):
+                    labels[key] = " / ".join(sorted(editions[key])) + " 洗版保存目录"
+                    descriptions[key] = "已有原片，由已授权的版本来源补入目标版本。"
+        else:
+            descriptions[DEFAULT_DIRECTORY] = "没有单独指定或匹配规则时使用。"
+        extra = dict(c.execute(
+            "SELECT destination_key,label FROM download_places WHERE user_id=? AND provider=? AND account_ref=?",
+            (uid, provider, bound.get("account_ref", "")),
+        )) if enabled else {}
+        if extra:
+            labels.update(extra)
+            names.update({k: v for k, v in c.execute(
+                "SELECT destination_key,name FROM download_destinations WHERE user_id=? AND provider=? AND account_ref=?",
+                (uid, provider, bound["account_ref"]),
+            ) if k in extra})
         repeats = Counter(labels.values())
         for key in sorted(labels.keys() | names.keys(), key=lambda k: (k != DEFAULT_DIRECTORY, k)):
             label = labels.get(key, key)
             if repeats[label] > 1:
                 label = f"{label} ({key})"
-            out["destinations"].append({"key": key, "label": label, "name": names.get(key, "")})
+            out["destinations"].append({"key": key, "label": label, "name": names.get(key, ""),
+                                        **({"description": descriptions[key]} if key in descriptions else {}),
+                                        **({"custom": True} if key in extra else {})})
         return out
 
     def _session(self, uid, provider, session, entry):
@@ -216,7 +253,7 @@ class InteractiveServices:
                 raise Unavailable
             result = call(entry, "status", uid, **({"account_ref": bound["account_ref"]} if bound else {}))
             self._unchanged(provider, entry)
-            return self._remember(uid, provider, entry, result, interactive=interactive)
+            return dict(self._remember(uid, provider, entry, result, interactive=interactive), connection_checked=True)
 
     def login(self, uid, provider, session, login_id=None):
         with self.guard(uid, provider):
@@ -294,13 +331,13 @@ class InteractiveServices:
         with self.guard(uid, provider):
             entry, bound = self._entry(uid, provider)
             folder = self._session(uid, provider, session, entry)["folders"].get(folder_id)
-            if not folder or folder[0] != bound["account_ref"] or bound["state"] not in BOUND:
+            if not folder or not bound or folder[0] != bound["account_ref"] or bound["state"] not in BOUND:
                 raise ValueError("目录已过期，请重新选择。")
             with self.db.user_db() as c:
                 c.execute("BEGIN IMMEDIATE")
                 q.check_user(c, uid)
                 offered = self.describe(c, uid, provider, entry, private=True)["destinations"]
-                if key not in {d["key"] for d in offered}:
+                if key not in {d["key"] for d in offered if not d.get("custom")}:
                     raise ValueError("没有对应的保存位置。")
                 c.execute(
                     "INSERT INTO download_destinations(user_id,provider,account_ref,destination_key,folder_id,name)"

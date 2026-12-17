@@ -281,6 +281,7 @@ class PluginManager:
             return self.pool.ingest_items(
                 entries,
                 source_channel=eff_channel,
+                from_plugin=True,
                 blocked_keywords=blocked_keywords,
                 user_id=user_id,
             )
@@ -449,12 +450,22 @@ class PluginManager:
             """Check catalog & playable-source ownership status for a batch of canonical keys."""
             from server.db.canonical import normalize_number
 
+            from server.domains.smart_groups import SmartGroupService
+            from server.downloads.editions import source_marks
+            from server.ingest.inventory import inventory_scope, source_condition
+
+            uid = action_user()
+            allowed = inventory_scope(self.db, uid)
+            visible, args = source_condition(allowed)
+            hidden = SmartGroupService(self.db).get_hidden_item_ids(user_id=uid)
             norm_map = {normalize_number(k): k for k in canonical_keys if str(k or "").strip()}
             keys = [k for k in norm_map if k]
             if not keys:
                 return {}
             out: dict[str, dict[str, Any]] = {
-                k: {"exists": False, "has_file": False, "source_count": 0, "version_tags": [], "is_cracked": False, "is_uncensored": False, "item_id": 0, "title": ""}
+                k: {"exists": False, "has_file": False, "source_count": 0, "version_tags": [],
+                    "is_cracked": False, "is_uncensored": False, "is_ltx": False, "is_leaked": False,
+                    "is_standard_crack": False, "editions": [], "item_id": 0, "title": ""}
                 for k in keys
             }
             with self.db.catalog_db() as cconn:
@@ -463,6 +474,12 @@ class PluginManager:
                     f"SELECT id, canonical_key, title FROM catalog_items WHERE canonical_key IN ({ph})",
                     tuple(keys),
                 ).fetchall()
+                permitted = None if allowed is None else {r[0] for r in cconn.execute(
+                    "SELECT DISTINCT item_id FROM catalog_sources WHERE item_id IN (SELECT value FROM json_each(?)) "
+                    "AND library_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps([r["id"] for r in item_rows]), json.dumps(sorted(allowed))),
+                )}
+                item_rows = [r for r in item_rows if r["id"] not in hidden and (permitted is None or r["id"] in permitted)]
                 id_to_ck = {int(r["id"]): str(r["canonical_key"]) for r in item_rows}
                 for r in item_rows:
                     ck = str(r["canonical_key"])
@@ -470,8 +487,11 @@ class PluginManager:
                 if id_to_ck:
                     ph2 = ",".join("?" * len(id_to_ck))
                     for sr in cconn.execute(
-                        f"SELECT item_id, version_tags_json, file_path, is_online FROM catalog_sources WHERE item_id IN ({ph2})",
-                        tuple(id_to_ck.keys()),
+                        "SELECT item_id,version_tags_json,file_path,is_online,provider,has_external_sub "
+                        f"FROM catalog_sources cs WHERE item_id IN ({ph2}) AND " + visible +
+                        " AND lower(file_path) NOT GLOB '*.part' AND lower(file_path) NOT GLOB '*.tmp' "
+                        "AND lower(file_path) NOT GLOB '*.downloading'",
+                        (*id_to_ck, *args),
                     ).fetchall():
                         ck = id_to_ck[int(sr["item_id"])]
                         ent = out[ck]
@@ -479,16 +499,19 @@ class PluginManager:
                         if int(sr["is_online"] or 0) == 1:
                             ent["has_file"] = True
                         try:
-                            vtags = list(json.loads(sr["version_tags_json"] or "[]"))
-                        except Exception:
-                            vtags = []
-                        fp_low = str(sr["file_path"] or "").lower()
-                        merged = sorted(set(ent["version_tags"]) | set(vtags))
-                        ent["version_tags"] = merged
-                        if any(t in merged for t in ("破解", "LTX")) or "cracked" in fp_low or "破解" in fp_low:
-                            ent["is_cracked"] = True
-                        if any(t in merged for t in ("无码", "无码流出")) or "流出" in fp_low:
-                            ent["is_uncensored"] = True
+                            marks = set(source_marks(sr))
+                            labels = json.loads(sr["version_tags_json"] or "[]")
+                        except (TypeError, ValueError):
+                            marks, labels = set(), []
+                        # Keep legacy summary flags for readers. New consumers use
+                        # editions to avoid joining badges from unrelated copies.
+                        ent["version_tags"] = sorted(set(ent["version_tags"]) | set(labels))
+                        ent["editions"].append(dict(marks=sorted(marks), online=bool(sr["is_online"])))
+                        ent["is_ltx"] |= "LTX" in marks
+                        ent["is_leaked"] |= "流出" in marks
+                        ent["is_standard_crack"] |= "破解" in marks
+                        ent["is_cracked"] |= bool(marks & {"破解", "LTX"})
+                        ent["is_uncensored"] |= bool(marks & {"无码", "流出"})
             return out
 
         return SimpleNamespace(

@@ -33,7 +33,7 @@ _LOCAL = """, jobs AS (
                    WHEN observed='paused' THEN 3
                    WHEN observed IN ('failed','missing') THEN 1
                    WHEN observed IN ('copying','checking','indexing') THEN 0
-                   ELSE 2 END AS rank FROM visible
+                   ELSE 2 END AS rank FROM visible WHERE observed!='cancelled'
 ) """
 
 

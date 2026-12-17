@@ -1,16 +1,14 @@
 """User-facing download center. Listing never contacts a plugin or reads media."""
 from __future__ import annotations
 
-import json
-
-from server.db.connection import utc_now_iso
-from server.downloads import queue as q
+from server.downloads.directories import Directories
+from server.downloads.planning import Planning, display
+from server.downloads import inboxes, queue as q
 from server.downloads.dispatch import Dispatch
 from server.downloads.upgrades import Upgrades
 from server.downloads.selections import Selections
-from server.downloads.providers import DEFAULT_DIRECTORY, PROTOCOLS, InteractiveServices, Unavailable
-from server.ingest.pool import _RADAR_CHANNELS
-from server.ingest.source_clues import chosen_resource
+from server.downloads.links import Shelf
+from server.downloads.providers import PROTOCOLS, InteractiveServices, Unavailable
 
 
 class DownloadCenter:
@@ -21,6 +19,9 @@ class DownloadCenter:
         self.dispatch = Dispatch(self, enabled=dispatch, upgrades_only=upgrade_dispatch)
         self.upgrades = Upgrades(self)
         self.selections = Selections(self)
+        self.links = Shelf(self)
+        self.directories = Directories(self)
+        self.planning = Planning(self)
         self.access = InteractiveServices(db, plugins, upgrades=self.upgrades)
         if hasattr(plugins, "_upgrade_center"):
             plugins._upgrade_center = self.upgrades
@@ -56,7 +57,7 @@ class DownloadCenter:
                 (uid,),
             ).fetchone()[0]
             scoped = self.dispatch.upgrades_only
-            return {"routes": {} if scoped else routes, "dispatch_enabled": self.dispatch.enabled,
+            return {"link_shelf": True, "intent_preview": True, "routes": {} if scoped else routes, "dispatch_enabled": self.dispatch.enabled,
                     "restricted": scoped, "selection": self.selections.options(c, uid),
                     "attention": attention, "services": [
                 {"id": pid, "name": q.safe_text(entry["name"], 48) or pid} for pid, entry in entries.items()
@@ -87,6 +88,9 @@ class DownloadCenter:
                     if selection:
                         names.update(r["provider"] for r in selection["routes"].values())
                 providers = [self.access.describe(c, uid, pid, entries.get(pid), private=True) for pid in sorted(names)]
+            if can:
+                display(c, uid, data["items"])
+                inboxes.explain(self, c, uid, data["items"])
             available = {p["id"]: p["state"] for p in providers}
             for item in data["items"]:
                 if not can:
@@ -97,13 +101,20 @@ class DownloadCenter:
                         item["reason"] = q.REASONS[state]
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
+                        link_shelf=can, intent_preview=can,
+                        saved_count=self.links.count(c, uid) if can else 0,
                         restricted=self.dispatch.upgrades_only, selection=selection,
                         edition_dispatch=editions, edition_check_in=next_check,
                         edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
     def change(self, uid, task_id, action, revision):
         if action == "check":
-            return q.present(self.dispatch.step(uid, task_id, check_revision=revision))
+            task = q.present(self.dispatch.step(uid, task_id, check_revision=revision))
+            with self.db.user_db() as c:
+                q.check_user(c, uid)
+                display(c, uid, [task])
+                inboxes.explain(self, c, uid, [task])
+            return task
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
             q.mutate(c, user_id=uid, task_id=task_id, action=action, revision=revision)
@@ -136,57 +147,5 @@ class DownloadCenter:
         return {"protocol": protocol, "provider": provider}
 
     def from_pool(self, uid, item_id, link, provider, *, use_route, selection_revision=""):
-        """Confirm one exact resource in the current user's pool. Never accept an arbitrary URL."""
-        restricted = self.dispatch.upgrades_only
-        if restricted != bool(selection_revision):
-            raise PermissionError("请回到订阅池重新确认下载方式。")
-        entries = self.plugins.download_providers()
-        with self.db.user_db() as c:
-            c.execute("BEGIN IMMEDIATE")
-            q.check_user(c, uid)
-            row = c.execute(
-                "SELECT * FROM subscription_pool_items i WHERE id=? AND user_id=? "
-                "AND decision IN ('new','pending','wanted') AND NOT EXISTS ("
-                "SELECT 1 FROM tombstone_ledger t WHERE t.user_id=i.user_id AND t.canonical_key=i.canonical_key)",
-                (item_id, uid),
-            ).fetchone()
-            if not row:
-                raise ValueError("选择已变化，请核对原条目。")
-            meta = json.loads(row["meta_json"] or "{}")
-            ck = row["canonical_key"]
-            selected, _ = chosen_resource(c, uid, ck, meta, uri=link)
-            scope, rule = "", {}
-            if restricted:
-                if use_route:
-                    raise PermissionError("此项下载只允许本人确认的服务。")
-                scope, rule = self.selections.prepare(c, uid, provider, selected, selection_revision)
-            elif use_route:
-                protocol = "magnet" if selected.lower().startswith("magnet:") else "ed2k"
-                saved = c.execute("SELECT provider,plugin_id FROM download_routes WHERE user_id=? AND protocol=?",
-                                  (uid, protocol)).fetchone()
-                if not saved or saved[0] != provider:
-                    raise ValueError("接收服务已更改，请确认后再加入。")
-                if provider in entries and entries[provider]["plugin_id"] != saved[1]:
-                    raise Unavailable
-            elif provider not in entries:
-                raise Unavailable
-            result = q.enqueue(c, dict(
-                user_id=uid, canonical_key=ck, title=meta.get("title"), source="pool", source_ref=f"pool:{item_id}",
-                uri=selected, provider=provider, destination_key=rule.get("destination_key", DEFAULT_DIRECTORY),
-                destination_label=rule.get("label", ""),
-            ), origin="pool", confirm_new=restricted, provider_plugin=rule["plugin_id"] if restricted else (
-                saved[1] if use_route else entries[provider]["plugin_id"]))
-            if restricted:
-                task = q.get_task(c, uid, result["task_id"])
-                if not result["created"]:
-                    return {"task": q.present(task), "created": False}
-                self.selections.confirm(c, task, item_id, selected, scope)
-            now = utc_now_iso()
-            if row["channel"] in _RADAR_CHANNELS:
-                c.execute(
-                    "UPDATE radar_items SET state='wanted',updated_at=? WHERE user_id=? AND canonical_key=? "
-                    "AND state NOT IN ('ignored','folded_compilation')", (now, uid, ck),
-                )
-            c.execute("UPDATE subscription_pool_items SET decision='wanted',updated_at=? WHERE id=? AND user_id=?",
-                      (now, item_id, uid))
-            return {"task": q.present(q.get_task(c, uid, result["task_id"])), "created": result["created"]}
+        return self.planning.select(uid, item_id=item_id, selected_uri=link, provider=provider,
+                                    use_route=use_route, selection_revision=selection_revision)

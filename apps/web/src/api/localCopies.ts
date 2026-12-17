@@ -29,7 +29,12 @@ export interface LocalCopyJob {
   label: string;
   title: string;
   target_name: string;
-  state: 'queued' | 'copying' | 'checking' | 'indexing' | 'ready' | 'failed' | 'paused';
+  state: 'queued' | 'copying' | 'checking' | 'indexing' | 'ready' | 'failed' | 'paused' | 'cancelled';
+  generation?: number;
+  can_cancel?: boolean;
+  cancel_pending?: boolean;
+  remote_active?: boolean;
+  method?: string;
   status_text: string;
   message: string;
   bytes_done: number;
@@ -176,6 +181,12 @@ export const retryLocalCopy = (job: string) =>
     method: 'POST',
     body: JSON.stringify({}),
   });
+
+export const cancelLocalCopy = (job: LocalCopyJob) => {
+  if (!job.can_cancel || !job.generation) throw new Error('保存状态已变化，请刷新任务。');
+  return transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job.job_id)
+    + '/cancel?generation=' + job.generation, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+};
 
 export const discardLocalCopy = (job: string) =>
   transport.request<{ ok: boolean }>('/api/v1/local-copies/' + encodeURIComponent(job) + '/discard', {

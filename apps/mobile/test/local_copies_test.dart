@@ -131,12 +131,16 @@ void main() {
     expect(LocalCopyQueueSnapshot.fromJson({'current':task})?.current,isNull);
     expect(LocalCopyQueueSnapshot.fromJson(null),isNull);
   });
-  for (final mode in ['viewer', 'continue', 'discard', 'switched', 'batch', 'dashboard']) {
+  for (final mode in ['viewer', 'continue', 'discard', 'switched', 'batch', 'dashboard', 'cancelWhilePausing']) {
     testWidgets('local copy · $mode', (tester) async {
       final active = {
         ...task, 'state':'copying', 'can_pause':true, 'can_retry':false,
         'can_discard':false, 'resume_bytes':0, 'message':'', 'bytes_done':999,
         'canonical_key':'SAIL-830', 'rate_bps':2048, 'eta_seconds':65,
+        if (mode == 'cancelWhilePausing') ...{
+          'bytes_done': 0, 'generation': 3, 'can_pause': false, 'can_cancel': true, 'pausing': true,
+          'remote_active': true, 'method': '专用取回',
+        },
       };
       final paths = <String>[];
       final writes = <String>[];
@@ -144,14 +148,18 @@ void main() {
         final path = req.url.path;
         paths.add(path);
         if (req.method == 'POST') writes.add(path);
+        if (mode=='cancelWhilePausing' && req.method == 'POST') {
+          expect(req.url.queryParameters['generation'], '3');
+          expect(jsonDecode(req.body), {'confirm':true});
+        }
         return http.Response(
           jsonEncode(
             req.method == 'POST'
                 ? {'ok': true}
                 : {
                   'can_manage': true,
-                  'jobs': [mode=='dashboard'?active:task],
-                  if (mode=='dashboard') 'queue': {
+                  'jobs': [mode=='dashboard'||mode=='cancelWhilePausing'?active:task],
+                  if (mode=='dashboard'||mode=='cancelWhilePausing') 'queue': {
                     'current':active,'waiting':4,
                     'next_titles':['冬日长堤','远山','海风'],
                     'paused':2,'failed':1,
@@ -231,7 +239,14 @@ void main() {
         expect(find.text('需管理员登录'), findsOneWidget);
       } else {
         expect(paths.first, '/api/v1/local-copies');
-        if (mode=='dashboard') {
+        if (mode=='cancelWhilePausing') {
+          expect(find.textContaining('正在暂停'), findsWidgets);
+          await tap(find.text('取消保存'));
+          expect(writes, isEmpty);
+          expect(find.text('取消本地保存？'), findsOneWidget);
+          await tap(find.text('确认取消'));
+          expect(writes, ['/api/v1/local-copies/7b900/cancel']);
+        } else if (mode=='dashboard') {
           expect(find.textContaining('渡船'),findsOneWidget);
           expect(find.textContaining('99%'),findsOneWidget);
           expect(find.textContaining('100%'),findsNothing);

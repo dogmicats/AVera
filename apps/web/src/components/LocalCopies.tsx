@@ -16,10 +16,12 @@ import {
   Search,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
 import { transport, TransportError } from '@/adapters/transport';
 import {
+  cancelLocalCopy,
   discardLocalCopy,
   fetchLocalCopies,
   listCopyCandidates,
@@ -51,6 +53,7 @@ export const LOCAL_COPY_STATE_LABEL: Record<LocalCopyJob['state'], string> = {
   ready: '已就绪',
   failed: '失败',
   paused: '已暂停',
+  cancelled: '已取消',
 };
 
 const UNSAFE_URL_RE = /\b(?:https?|rtsp|rtmp|ftp|ftps|smb|file|wss?):\/\/|\bmagnet:\?/i;
@@ -61,6 +64,42 @@ const UNSAFE_RAW_ERROR_RE =
 
 export function isActiveLocalCopyState(state: LocalCopyJob['state']): boolean {
   return ACTIVE_STATES.has(state);
+}
+
+export function isCancelPendingLocalCopy(job: LocalCopyJob | null | undefined): boolean {
+  return Boolean(job?.cancel_pending) && job?.state !== 'cancelled' && job?.state !== 'ready';
+}
+
+export function isPausingLocalCopy(job: LocalCopyJob | null | undefined): boolean {
+  return Boolean(job?.pausing) && !isCancelPendingLocalCopy(job) && job?.state !== 'cancelled' && job?.state !== 'ready';
+}
+
+export function canCancelLocalCopy(job: LocalCopyJob | null | undefined): boolean {
+  if (!job || !job.can_cancel) return false;
+  if (typeof job.generation !== 'number' || !Number.isFinite(job.generation) || job.generation <= 0) {
+    return false;
+  }
+  if (job.state === 'ready' || job.state === 'cancelled' || job.cancel_pending) return false;
+  return true;
+}
+
+export function formatLocalCopyDirection(method?: string, targetName?: string): string {
+  const safeMethod = sanitizeCopyMessage(method, '');
+  const safeTarget = sanitizeCopyMessage(targetName, '');
+  if (safeMethod && safeTarget) return `${safeMethod} → ${safeTarget}`;
+  if (safeTarget) return `目标：${safeTarget}`;
+  if (safeMethod) return `方式：${safeMethod}`;
+  return '';
+}
+
+export function getLocalCopyCheckingNote(job: LocalCopyJob): string {
+  if (job.state === 'checking') {
+    return '已完成复制，正在核验文件完整性，暂不可取消';
+  }
+  if (job.state === 'indexing') {
+    return '核验通过，正在写入本地库，暂不可取消';
+  }
+  return '';
 }
 
 export function sanitizeCopyMessage(raw: unknown, fallback = ''): string {
@@ -189,6 +228,8 @@ export function pickJobForSource(jobs: LocalCopyJob[], sourceId: number): LocalC
     if (!matched) {
       matched = job;
     } else if (isActiveLocalCopyState(job.state) && !isActiveLocalCopyState(matched.state)) {
+      matched = job;
+    } else if (matched.state === 'cancelled' && job.state !== 'cancelled') {
       matched = job;
     }
   }
@@ -337,15 +378,134 @@ export const LocalCopyConfirmPanel: React.FC<{
   );
 };
 
+export const LocalCopyCancelConfirm: React.FC<{
+  job: LocalCopyJob;
+  cancelling?: boolean;
+  onConfirm: () => Promise<boolean> | void;
+  onClose: () => void;
+}> = ({ job, cancelling = false, onConfirm, onClose }) => (
+  <div
+    role="region"
+    aria-label="确认取消本地保存"
+    className="p-3 rounded-xl bg-black/40 border border-[var(--danger)] space-y-2"
+  >
+    <div className="text-xs font-semibold text-white">确认取消本次本地保存？</div>
+    <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+      将清理这次尚未完成的暂存。云端原件和已保存的本地副本都会保留。
+    </p>
+    {job.remote_active ? (
+      <p className="text-[11px] text-[var(--gold)] leading-relaxed">
+        外部取回可能继续。不会删除远端文件或重复提交。
+      </p>
+    ) : null}
+    <div className="flex flex-wrap items-center justify-end gap-1.5">
+      <GlassCapsule size="sm" disabled={cancelling} onClick={onClose}>
+        暂不取消
+      </GlassCapsule>
+      <button
+        type="button"
+        disabled={cancelling}
+        onClick={async () => {
+          if (cancelling) return;
+          const ok = await onConfirm();
+          if (ok !== false) onClose();
+        }}
+        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border border-[var(--danger)] bg-black/35 text-[var(--danger)] hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        {cancelling ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
+        {cancelling ? '取消中…' : '确认取消保存'}
+      </button>
+    </div>
+  </div>
+);
+
+const SelfManagedLocalCopyCancelConfirm: React.FC<{
+  job: LocalCopyJob;
+  onBusyChange: (busy: boolean) => void;
+  onClose: () => void;
+}> = ({ job, onBusyChange, onClose }) => {
+  const qc = useQueryClient();
+  const { pushToast, captureSession, bossMode } = useApp();
+  const [cancelling, setCancelling] = useState(false);
+  const lockRef = useRef(false);
+  const mountedRef = useRef(true);
+  const bossModeRef = useRef(Boolean(bossMode));
+  bossModeRef.current = Boolean(bossMode);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onBusyChange(false);
+    };
+  }, [onBusyChange]);
+
+  useEffect(() => {
+    if (bossMode) onClose();
+  }, [bossMode, onClose]);
+
+  const handleConfirm = async (): Promise<boolean> => {
+    if (lockRef.current || bossModeRef.current || !canCancelLocalCopy(job)) return false;
+    const isSameSession = captureSession();
+    lockRef.current = true;
+    setCancelling(true);
+    onBusyChange(true);
+    try {
+      const updated = await cancelLocalCopy(job);
+      if (!mountedRef.current || !isSameSession() || bossModeRef.current) return false;
+      if (updated?.state === 'cancelled') {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已取消本地保存并清理暂存，云端原件不受影响'),
+          'accent',
+        );
+      } else if (updated?.cancel_pending) {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已阻止入库，等待读取退出后清理暂存'),
+          'info',
+        );
+      } else {
+        pushToast(sanitizeCopyMessage(updated?.message, '已提交取消请求，正在同步状态'), 'info');
+      }
+      await qc.invalidateQueries({ queryKey: ['local-copies'] });
+      return true;
+    } catch (e) {
+      if (!mountedRef.current || !isSameSession() || bossModeRef.current) return false;
+      pushToast(formatLocalCopyError(e, '取消保存失败，请刷新任务状态后重试'), 'danger');
+      if (e instanceof TransportError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ['local-copies'] });
+      }
+      return false;
+    } finally {
+      lockRef.current = false;
+      if (mountedRef.current) {
+        setCancelling(false);
+        onBusyChange(false);
+      }
+    }
+  };
+
+  return (
+    <LocalCopyCancelConfirm
+      job={job}
+      cancelling={cancelling}
+      onConfirm={handleConfirm}
+      onClose={onClose}
+    />
+  );
+};
+
 export const LocalCopyJobCard: React.FC<{
   job: LocalCopyJob;
   showTitle?: boolean;
   canManage: boolean;
   pausingAction?: boolean;
   retrying?: boolean;
+  cancelling?: boolean;
   discarding?: boolean;
+  bossMode?: boolean;
   onPause?: (job: LocalCopyJob) => void;
   onRetry?: (job: LocalCopyJob) => void;
+  onCancel?: (job: LocalCopyJob) => Promise<boolean> | void;
   onDiscard?: (job: LocalCopyJob) => Promise<boolean> | void;
   onPlayReady?: (job: LocalCopyJob) => void;
   onOpenItem?: (itemId: number) => void;
@@ -359,9 +519,12 @@ export const LocalCopyJobCard: React.FC<{
   canManage,
   pausingAction = false,
   retrying = false,
+  cancelling = false,
   discarding = false,
+  bossMode = false,
   onPause,
   onRetry,
+  onCancel,
   onDiscard,
   onPlayReady,
   onOpenItem,
@@ -371,36 +534,61 @@ export const LocalCopyJobCard: React.FC<{
   compact = false,
 }) => {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [internalCancelling, setInternalCancelling] = useState(false);
 
   useEffect(() => {
     setConfirmDiscard(false);
-  }, [job.job_id, job.can_discard, job.state, canManage]);
+  }, [job.job_id, job.can_discard, job.state, canManage, bossMode]);
+
+  useEffect(() => {
+    setConfirmCancel(false);
+  }, [job.job_id, job.generation, job.can_cancel, job.cancel_pending, job.state, canManage, bossMode]);
 
   const active = isActiveLocalCopyState(job.state);
-  const isPausing = Boolean(job.pausing);
-  const stateLabel = isPausing ? '正在暂停' : (LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中');
+  const isCancelPending = isCancelPendingLocalCopy(job);
+  const isPausing = isPausingLocalCopy(job);
+  const isCancelled = job.state === 'cancelled';
+  const stateLabel = isCancelPending
+    ? '正在取消'
+    : isPausing
+      ? '正在暂停'
+      : (LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中');
   const statusText = sanitizeCopyMessage(job.status_text, stateLabel);
   const safeTitle = sanitizeCopyMessage(job.title, job.item_id > 0 ? `影片 #${job.item_id}` : '本地保存任务');
   const safeLabel = sanitizeCopyMessage(job.label, '');
-  const safeTargetName = sanitizeCopyMessage(job.target_name, '');
+  const directionText = formatLocalCopyDirection(job.method, job.target_name);
   const updatedAtText = formatCopyUpdatedAt(job.updated_at);
   const resumeBytes =
     typeof job.resume_bytes === 'number' && Number.isFinite(job.resume_bytes) && job.resume_bytes > 0
       ? job.resume_bytes
       : 0;
+  const rawMessage = sanitizeCopyMessage(job.message, '');
   const failureNote =
     job.state === 'failed'
       ? sanitizeCopyMessage(job.message, '保存未完成，请检查源片连接和目标目录空间后重试')
-      : sanitizeCopyMessage(job.message, '');
+      : rawMessage;
   const hasProgress = job.bytes_total > 0;
   const pct = computeCopyPercent(job.bytes_done, job.bytes_total);
-  const rateText = job.state === 'copying' ? formatCopyRate(job.rate_bps) : '';
-  const etaText = job.state === 'copying' ? formatCopyEta(job.eta_seconds) : '';
-  const canPauseNow = canManage && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
-  const canRetryNow = canManage && Boolean(job.can_retry) && Boolean(onRetry);
-  const canDiscardNow = canManage && Boolean(job.can_discard) && job.state !== 'ready' && Boolean(onDiscard);
-  const anyBusy = pausingAction || retrying || discarding;
+  const rateText = job.state === 'copying' && !isPausing && !isCancelPending ? formatCopyRate(job.rate_bps) : '';
+  const etaText = job.state === 'copying' && !isPausing && !isCancelPending ? formatCopyEta(job.eta_seconds) : '';
+  const canPauseNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
+  const canRetryNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_retry) && Boolean(onRetry);
+  const canCancelNow = canManage && !bossMode && canCancelLocalCopy(job);
+  const supportsNewCancel = canCancelNow || isCancelPending || isCancelled;
+  const canDiscardNow =
+    canManage && !bossMode && !supportsNewCancel && Boolean(job.can_discard) && job.state !== 'ready' && Boolean(onDiscard);
+  const isCancellingNow = cancelling || internalCancelling;
+  const anyBusy = pausingAction || retrying || discarding || isCancellingNow;
   const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
+  const showCheckingNote =
+    (job.state === 'checking' || job.state === 'indexing') &&
+    !isCancelPending &&
+    !canPauseNow &&
+    !canRetryNow &&
+    !canCancelNow &&
+    !canDiscardNow;
+  const checkingNote = showCheckingNote ? (rawMessage || getLocalCopyCheckingNote(job)) : '';
 
   return (
     <div
@@ -449,28 +637,32 @@ export const LocalCopyJobCard: React.FC<{
                   'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0',
                   job.state === 'ready'
                     ? 'bg-[var(--soft)] text-[var(--ink)]'
-                    : job.state === 'failed'
-                      ? 'bg-white/[0.08] text-[var(--danger)]'
-                      : isPausing || job.state === 'paused'
-                        ? 'bg-white/[0.08] text-[var(--gold)]'
-                        : active
-                          ? 'bg-[var(--soft)] text-[var(--ink)]'
-                          : 'bg-white/[0.08] text-[var(--text-dim)]',
+                    : isCancelled
+                      ? 'bg-white/[0.06] text-[var(--text-dim)]'
+                      : job.state === 'failed'
+                        ? 'bg-white/[0.08] text-[var(--danger)]'
+                        : isCancelPending || isPausing || job.state === 'paused'
+                          ? 'bg-white/[0.08] text-[var(--gold)]'
+                          : active
+                            ? 'bg-[var(--soft)] text-[var(--ink)]'
+                            : 'bg-white/[0.08] text-[var(--text-dim)]',
                 ].join(' ')}
               >
-                {active || isPausing ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : null}
+                {active || isPausing || isCancelPending ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : null}
                 {job.state === 'ready' ? <CheckCircle2 className="w-2.5 h-2.5" /> : null}
                 {stateLabel}
               </span>
-              {safeTargetName ? <span>目标：{safeTargetName}</span> : null}
-              {statusText && statusText !== stateLabel ? <span className="break-words">· {statusText}</span> : null}
-              {hasProgress && (active || job.state === 'paused') ? (
+              {directionText ? <span className="break-words">{directionText}</span> : null}
+              {statusText && statusText !== stateLabel && (!isCancelPending || !statusText.includes('暂停')) ? (
+                <span className="break-words">· {statusText}</span>
+              ) : null}
+              {hasProgress && (active || job.state === 'paused') && !isCancelled ? (
                 <span className="tabular-nums text-[var(--ink)]">
                   · {formatBytes(job.bytes_done) || '0 B'} / {formatBytes(job.bytes_total)}
                   {pct !== null ? ` (${pct}%)` : ''}
-                  {pct === 100 && job.state === 'copying' ? ' · 待校验入库' : ''}
+                  {pct === 100 && job.state === 'copying' && !isCancelPending ? ' · 待校验入库' : ''}
                 </span>
-              ) : !hasProgress && job.bytes_done > 0 && (active || job.state === 'paused') ? (
+              ) : !hasProgress && job.bytes_done > 0 && (active || job.state === 'paused') && !isCancelled ? (
                 <span className="tabular-nums text-[var(--ink)]">
                   · 已存 {formatBytes(job.bytes_done)}（大小未知）
                 </span>
@@ -503,12 +695,29 @@ export const LocalCopyJobCard: React.FC<{
               {retryButtonLabel}
             </GlassCapsule>
           ) : null}
+          {canCancelNow ? (
+            <GlassCapsule
+              size="sm"
+              active={confirmCancel}
+              disabled={anyBusy}
+              onClick={() => {
+                setConfirmDiscard(false);
+                setConfirmCancel((v) => !v);
+              }}
+            >
+              {isCancellingNow ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
+              {isCancellingNow ? '取消中…' : '取消保存'}
+            </GlassCapsule>
+          ) : null}
           {canDiscardNow ? (
             <GlassCapsule
               size="sm"
               active={confirmDiscard}
               disabled={anyBusy}
-              onClick={() => setConfirmDiscard((v) => !v)}
+              onClick={() => {
+                setConfirmCancel(false);
+                setConfirmDiscard((v) => !v);
+              }}
             >
               <Trash2 className="w-3 h-3" />
               清理暂存
@@ -527,25 +736,52 @@ export const LocalCopyJobCard: React.FC<{
         </div>
       </div>
 
-      {hasProgress && (active || job.state === 'paused') ? (
+      {hasProgress && (active || job.state === 'paused') && !isCancelled ? (
         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
           <div
-            className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-300 ${job.state === 'paused' ? 'opacity-55' : ''}`}
+            className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-300 ${job.state === 'paused' || isCancelPending ? 'opacity-55' : ''}`}
             style={{ width: `${pct ?? 0}%` }}
           />
         </div>
       ) : null}
 
-      {resumeBytes > 0 && (
+      {resumeBytes > 0 && !isCancelled && job.state !== 'ready' && (
         <div className="text-xs text-[var(--ink)]">
           已保留暂存 {formatBytes(resumeBytes)}（能否续传取决于片源支持）
         </div>
       )}
 
-      {job.state === 'failed' && failureNote ? (
+      {isCancelPending ? (
+        <div className="text-[11px] text-[var(--gold)] leading-relaxed break-words">
+          {rawMessage || '已阻止入库，等待读取退出后清理暂存'}
+        </div>
+      ) : isCancelled ? (
+        rawMessage && rawMessage !== statusText ? (
+          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{rawMessage}</div>
+        ) : null
+      ) : job.state === 'failed' && failureNote ? (
         <div className="text-[11px] text-[var(--danger)] leading-relaxed break-words">{failureNote}</div>
+      ) : checkingNote ? (
+        <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{checkingNote}</div>
       ) : job.state !== 'ready' && failureNote && failureNote !== statusText ? (
         <div className="text-[11px] text-[var(--text-faint)] leading-relaxed break-words">{failureNote}</div>
+      ) : null}
+
+      {confirmCancel && canCancelNow ? (
+        onCancel ? (
+          <LocalCopyCancelConfirm
+            job={job}
+            cancelling={cancelling}
+            onConfirm={() => onCancel(job)}
+            onClose={() => setConfirmCancel(false)}
+          />
+        ) : (
+          <SelfManagedLocalCopyCancelConfirm
+            job={job}
+            onBusyChange={setInternalCancelling}
+            onClose={() => setConfirmCancel(false)}
+          />
+        )
       ) : null}
 
       {confirmDiscard && canDiscardNow ? (
@@ -590,26 +826,35 @@ export const LocalCopyTabStrip: React.FC<{
   const primary =
     jobs.find((j) => isActiveLocalCopyState(j.state)) ??
     jobs.find((j) => j.state === 'failed') ??
+    jobs.find((j) => j.state === 'paused') ??
     jobs.find((j) => j.state === 'ready') ??
     jobs[0];
   if (!primary) return null;
 
   const active = isActiveLocalCopyState(primary.state);
+  const cancelPending = isCancelPendingLocalCopy(primary);
+  const pausing = isPausingLocalCopy(primary);
+  const cancelled = primary.state === 'cancelled';
   const pct = computeCopyPercent(primary.bytes_done, primary.bytes_total);
-  const label = sanitizeCopyMessage(primary.status_text, LOCAL_COPY_STATE_LABEL[primary.state] ?? '处理中');
+  const fallbackLabel = cancelPending
+    ? '正在取消'
+    : pausing
+      ? '正在暂停'
+      : (LOCAL_COPY_STATE_LABEL[primary.state] ?? '处理中');
+  const label = cancelPending ? '正在取消' : sanitizeCopyMessage(primary.status_text, fallbackLabel);
 
   return (
-    <GlassCapsule size="sm" active={active} onClick={onOpenFilesTab} title="查看当前影片的手动入库进度">
-      {active ? (
-        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ink)]" />
+    <GlassCapsule size="sm" active={active && !cancelPending} onClick={onOpenFilesTab} title="查看当前影片的手动入库进度">
+      {active || cancelPending ? (
+        <Loader2 className={`w-3.5 h-3.5 animate-spin ${cancelPending ? 'text-[var(--gold)]' : 'text-[var(--ink)]'}`} />
       ) : primary.state === 'ready' ? (
         <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ink)]" />
       ) : (
-        <HardDrive className="w-3.5 h-3.5 text-[var(--gold)]" />
+        <HardDrive className={`w-3.5 h-3.5 ${cancelled ? 'text-[var(--text-dim)]' : 'text-[var(--gold)]'}`} />
       )}
       <span className="truncate max-w-[14rem]">
         手动入库：{label}
-        {active && pct !== null ? ` ${pct}%` : ''}
+        {active && !cancelPending && !pausing && pct !== null ? ` ${pct}%` : ''}
       </span>
     </GlassCapsule>
   );
@@ -618,7 +863,7 @@ export const LocalCopyTabStrip: React.FC<{
 export const OrganizerLocalCopiesPanel: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, authUser, capabilities, transportCfg } = useApp();
+  const { pushToast, authUser, capabilities, transportCfg, captureSession, bossMode } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
   const userScope = getLocalCopiesUserScope(authUser, capabilities, transportCfg.serverBase);
   const pageVisible = usePageVisible();
@@ -637,16 +882,20 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [pausingMap, setPausingMap] = useState<Record<string, boolean>>({});
   const [retryingMap, setRetryingMap] = useState<Record<string, boolean>>({});
+  const [cancellingMap, setCancellingMap] = useState<Record<string, boolean>>({});
   const [discardingMap, setDiscardingMap] = useState<Record<string, boolean>>({});
 
   const searchSeqRef = useRef(0);
   const submittingRef = useRef<Set<string>>(new Set());
   const pausingRef = useRef<Set<string>>(new Set());
   const retryingRef = useRef<Set<string>>(new Set());
+  const cancellingRef = useRef<Set<string>>(new Set());
   const discardingRef = useRef<Set<string>>(new Set());
   const prevScopeRef = useRef(userScope);
   const seenReadyRef = useRef<Set<string>>(new Set());
   const hadActiveRef = useRef(false);
+  const bossModeRef = useRef(Boolean(bossMode));
+  bossModeRef.current = Boolean(bossMode);
 
   // Account or permission switch: drop previous user's cached local-copies and reset panel UI
   useEffect(() => {
@@ -673,7 +922,13 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     retry: false,
     refetchIntervalInBackground: false,
     refetchInterval: (q) =>
-      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
+      open &&
+      pageVisible &&
+      Boolean(
+        q.state.data?.jobs?.some(
+          (j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing) || Boolean(j.cancel_pending),
+        ),
+      )
         ? 3500
         : false,
   });
@@ -701,7 +956,13 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     retry: false,
     refetchIntervalInBackground: false,
     refetchInterval: (q) =>
-      open && pageVisible && Boolean(q.state.data?.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)))
+      open &&
+      pageVisible &&
+      Boolean(
+        q.state.data?.jobs?.some(
+          (j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing) || Boolean(j.cancel_pending),
+        ),
+      )
         ? 3500
         : false,
   });
@@ -819,7 +1080,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   };
 
   const handlePauseJob = async (job: LocalCopyJob) => {
-    if (!canManage || !job.can_pause || job.pausing || pausingRef.current.has(job.job_id)) return;
+    if (!canManage || !job.can_pause || job.pausing || job.cancel_pending || job.state === 'cancelled' || pausingRef.current.has(job.job_id)) return;
     pausingRef.current.add(job.job_id);
     setPausingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
@@ -851,7 +1112,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   };
 
   const handleRetryJob = async (job: LocalCopyJob) => {
-    if (!canManage || !job.can_retry || retryingRef.current.has(job.job_id)) return;
+    if (!canManage || !job.can_retry || job.cancel_pending || job.state === 'cancelled' || retryingRef.current.has(job.job_id)) return;
     retryingRef.current.add(job.job_id);
     setRetryingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
@@ -869,6 +1130,56 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     } finally {
       retryingRef.current.delete(job.job_id);
       setRetryingMap((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const handleCancelJob = async (job: LocalCopyJob): Promise<boolean> => {
+    if (!canManage || bossModeRef.current || !canCancelLocalCopy(job) || cancellingRef.current.has(job.job_id)) {
+      return false;
+    }
+    const isSameSession = captureSession();
+    cancellingRef.current.add(job.job_id);
+    setCancellingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      const updated = await cancelLocalCopy(job);
+      if (!isSameSession() || bossModeRef.current) return false;
+      if (updated?.state === 'cancelled') {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已取消本地保存并清理暂存，云端原件不受影响'),
+          'accent',
+        );
+      } else if (updated?.cancel_pending) {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已阻止入库，等待读取退出后清理暂存'),
+          'info',
+        );
+      } else {
+        pushToast(sanitizeCopyMessage(updated?.message, '已提交取消请求，正在同步状态'), 'info');
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+      return true;
+    } catch (e) {
+      if (!isSameSession() || bossModeRef.current) return false;
+      pushToast(formatLocalCopyError(e, '取消保存失败，请刷新任务状态后重试'), 'danger');
+      if (e instanceof TransportError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] });
+        if (job.item_id > 0) {
+          void qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] });
+        }
+      }
+      return false;
+    } finally {
+      cancellingRef.current.delete(job.job_id);
+      setCancellingMap((prev) => {
         const next = { ...prev };
         delete next[job.job_id];
         return next;
@@ -1130,11 +1441,14 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                                 job={job}
                                 compact
                                 canManage={canManage}
+                                bossMode={Boolean(bossMode)}
                                 pausingAction={Boolean(pausingMap[job.job_id])}
                                 retrying={Boolean(retryingMap[job.job_id])}
+                                cancelling={Boolean(cancellingMap[job.job_id])}
                                 discarding={Boolean(discardingMap[job.job_id])}
                                 onPause={(j) => void handlePauseJob(j)}
                                 onRetry={(j) => void handleRetryJob(j)}
+                                onCancel={(j) => handleCancelJob(j)}
                                 onDiscard={(j) => handleDiscardJob(j)}
                                 onPlayReady={(j) => {
                                   if (j.local_source_id != null) {
@@ -1188,11 +1502,14 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
                     job={job}
                     showTitle
                     canManage={canManage}
+                    bossMode={Boolean(bossMode)}
                     pausingAction={Boolean(pausingMap[job.job_id])}
                     retrying={Boolean(retryingMap[job.job_id])}
+                    cancelling={Boolean(cancellingMap[job.job_id])}
                     discarding={Boolean(discardingMap[job.job_id])}
                     onPause={(j) => void handlePauseJob(j)}
                     onRetry={(j) => void handleRetryJob(j)}
+                    onCancel={(j) => handleCancelJob(j)}
                     onDiscard={(j) => handleDiscardJob(j)}
                     onOpenItem={(iid) => navigate(`/item/${iid}?tab=files`)}
                     onPlayReady={(j) => {

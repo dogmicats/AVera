@@ -349,6 +349,34 @@ class LocalCopySource {
   }
 }
 
+String _methodLabel(String raw) {
+  final m = raw.trim().toLowerCase();
+  if (m.isEmpty) return '';
+  switch (m) {
+    case 'mount':
+    case 'mounted':
+    case 'filesystem':
+    case 'local_mount':
+    case 'copy':
+      return '普通挂载复制';
+    case 'provider':
+    case 'dedicated':
+    case 'connector':
+    case 'plugin':
+    case 'fetch':
+      return '专用取回';
+    case 'link':
+    case 'direct':
+    case 'url':
+    case 'stream':
+    case 'full_link':
+    case 'source_link':
+      return '完整原片链接';
+    default:
+      return _sanitizeMessage(raw);
+  }
+}
+
 class LocalCopyJob {
   const LocalCopyJob({
     required this.jobId,
@@ -363,6 +391,11 @@ class LocalCopyJob {
     this.targetLibraryKey = '',
     this.targetLibraryName = '',
     this.state = '',
+    this.generation = 0,
+    this.canCancel = false,
+    this.cancelPending = false,
+    this.remoteActive = false,
+    this.method = '',
     this.copiedBytes = 0,
     this.totalBytes = 0,
     this.progressOverride,
@@ -393,6 +426,11 @@ class LocalCopyJob {
   final String targetLibraryKey;
   final String targetLibraryName;
   final String state;
+  final int generation;
+  final bool canCancel;
+  final bool cancelPending;
+  final bool remoteActive;
+  final String method;
   final int copiedBytes;
   final int totalBytes;
   final double? progressOverride;
@@ -410,19 +448,36 @@ class LocalCopyJob {
   final int? partNumber;
   final int? partCount;
 
+  bool get isCancelled => state == 'cancelled';
+
+  bool get isFinalizingStage => state == 'checking' || state == 'indexing';
+
   bool get isActive =>
-      state == 'queued' ||
-      state == 'copying' ||
-      state == 'checking' ||
-      state == 'indexing' ||
-      pausing;
+      !isCancelled &&
+      (state == 'queued' ||
+          state == 'copying' ||
+          state == 'checking' ||
+          state == 'indexing' ||
+          pausing ||
+          cancelPending);
 
   bool get isRunningStage =>
-      state == 'copying' || state == 'checking' || state == 'indexing';
+      !isCancelled &&
+      (state == 'copying' || state == 'checking' || state == 'indexing');
 
   bool get isFinished => state == 'ready';
 
+  bool get canCancelNow =>
+      canCancel &&
+      generation > 0 &&
+      !cancelPending &&
+      !isCancelled &&
+      !isFinished &&
+      !isFinalizingStage;
+
   bool get hasKnownTotal => totalBytes > 0;
+
+  String get methodDisplay => _methodLabel(method);
 
   String get detailKey {
     final ck = canonicalKey.trim();
@@ -441,6 +496,8 @@ class LocalCopyJob {
   }
 
   String get stateLabel {
+    if (isCancelled) return '已取消';
+    if (cancelPending) return '正在取消';
     if (pausing) return '正在暂停';
     switch (state) {
       case 'queued':
@@ -457,6 +514,8 @@ class LocalCopyJob {
         return '失败';
       case 'paused':
         return '已暂停';
+      case 'cancelled':
+        return '已取消';
       default:
         return '处理中';
     }
@@ -526,6 +585,11 @@ class LocalCopyJob {
         fallback: '本地片库',
       ),
       state: _str(j['state'] ?? j['status']).toLowerCase(),
+      generation: _posInt(j['generation']) ?? 0,
+      canCancel: j['can_cancel'] == true,
+      cancelPending: j['cancel_pending'] == true,
+      remoteActive: j['remote_active'] == true,
+      method: _str(j['method']),
       copiedBytes: copied,
       totalBytes: total,
       progressOverride: prog,
@@ -905,7 +969,8 @@ class _BatchSubmitReceipt {
 }
 
 Color _jobStateColor(LocalCopyJob job, AveraPalette pal) {
-  if (job.pausing) return AveraTokens.gold;
+  if (job.isCancelled) return AveraTokens.textDim;
+  if (job.cancelPending || job.pausing) return AveraTokens.gold;
   switch (job.state) {
     case 'queued':
     case 'copying':
@@ -917,6 +982,8 @@ Color _jobStateColor(LocalCopyJob job, AveraPalette pal) {
       return AveraTokens.danger;
     case 'paused':
       return AveraTokens.gold;
+    case 'cancelled':
+      return AveraTokens.textDim;
     default:
       return AveraTokens.textDim;
   }
@@ -966,6 +1033,77 @@ Widget _noTargetGuidance(AveraPalette pal) {
   );
 }
 
+Future<bool> _confirmCancelJob(BuildContext context, LocalCopyJob job) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) {
+      final pal = AveraThemeScope.paletteOf(ctx);
+      final versionText = job.versionDisplay;
+      final extra = <String>[
+        '• 只结束本次到电脑或 NAS 的本地保存，并清理本次未完成的暂存文件。',
+        '• 云端原件及已完成的本地副本会完整保留，不受影响。',
+        if (job.remoteActive)
+          '• 已触发的外部或远端任务可能仍在继续，取消不会要求远端删除，也不会自动重投。',
+      ].join('\n');
+      return AlertDialog(
+        backgroundColor: pal.bgRaised,
+        title: const Text(
+          '取消本地保存？',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+            color: AveraTokens.textPrimary,
+          ),
+        ),
+        content: SingleChildScrollView(
+          child: Text(
+            '确定取消「${job.workHeading}${versionText.isNotEmpty ? ' · $versionText' : ''}」的本地保存吗？\n\n$extra',
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.5,
+              color: AveraTokens.textDim,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('暂不'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: TextButton.styleFrom(foregroundColor: AveraTokens.danger),
+            child: const Text('确认取消'),
+          ),
+        ],
+      );
+    },
+  );
+  return ok == true;
+}
+
+String _cancelFeedbackText(
+  LocalCopyJob? updated, {
+  required bool hadRemoteActive,
+}) {
+  if (updated == null) return '已提交取消请求，请以最新任务状态为准。';
+  final remote = updated.remoteActive || hadRemoteActive;
+  if (updated.isCancelled) {
+    return remote
+        ? '已取消本次本地保存并清理暂存，云端原件已保留；外部任务可能仍在继续，不会要求远端删除或重投。'
+        : '已取消本次本地保存并清理未完成暂存，云端原件与已完成副本已保留。';
+  }
+  if (updated.cancelPending) {
+    return remote
+        ? '已阻止入库，正在等待清理本次暂存；外部任务可能继续，不会要求远端删除或重投。'
+        : '已阻止入库，正在等待本次未完成暂存清理完成。';
+  }
+  if (updated.isFinished) {
+    return '文件已完成核验入库，已保留完成的本地副本。';
+  }
+  return '任务状态已更新：${updated.stateLabel}。';
+}
+
 Future<bool> _confirmDiscardJob(BuildContext context, LocalCopyJob job) async {
   final ok = await showDialog<bool>(
     context: context,
@@ -1012,6 +1150,9 @@ String _transferred(int bytes) => bytes > 0 ? sizeText(bytes) : '0 B';
 String _jobProgressDetailText(LocalCopyJob job) {
   final ratio = job.progressRatio;
   final pct = ratio != null ? '${(ratio * 100).floor()}%' : '';
+  if (job.cancelPending) {
+    return '正在取消 · 已阻止入库，等待清理';
+  }
   if (job.pausing) {
     if (job.totalBytes > 0) {
       return '正在暂停 · $pct · ${_transferred(job.copiedBytes)} / ${sizeText(job.totalBytes)}';
@@ -1046,7 +1187,9 @@ String _jobProgressDetailText(LocalCopyJob job) {
 }
 
 String _jobSpeedEtaText(LocalCopyJob job) {
-  if (job.state != 'copying' || job.pausing) return '';
+  if (job.state != 'copying' || job.pausing || job.cancelPending || job.isCancelled) {
+    return '';
+  }
   final rate = job.rateBps != null ? _formatRateBps(job.rateBps!) : '';
   final eta = job.etaSeconds != null ? _formatEtaSeconds(job.etaSeconds!) : '';
   if (rate.isNotEmpty && eta.isNotEmpty) {
@@ -1069,12 +1212,14 @@ Widget _buildJobCard({
   VoidCallback? onOpenDetail,
   VoidCallback? onPause,
   VoidCallback? onRetry,
+  VoidCallback? onCancel,
   VoidCallback? onDiscard,
 }) {
   final stateColor = _jobStateColor(job, pal);
   final ratio = job.progressRatio;
   final updatedText = _formatUpdatedAt(job.updatedAt);
   final versionText = job.versionDisplay;
+  final methodText = job.methodDisplay;
   final fileHint =
       job.filename.isNotEmpty && job.filename != versionText
           ? job.filename
@@ -1088,14 +1233,21 @@ Widget _buildJobCard({
               ? '${_transferred(job.copiedBytes)} / ${sizeText(job.totalBytes)}'
               : (job.copiedBytes > 0 ? '已复制 ${sizeText(job.copiedBytes)}' : ''));
   final metaParts = <String>[
+    if (methodText.isNotEmpty) methodText,
     if (job.sourceLibraryName.isNotEmpty) '来自 ${job.sourceLibraryName}',
     if (job.targetLibraryName.isNotEmpty) '存到 ${job.targetLibraryName}',
     if (bytesText.isNotEmpty) bytesText,
     if (updatedText.isNotEmpty) updatedText,
   ];
-  final showPause = canManage && job.canPause && !job.pausing;
-  final showRetry = canManage && job.canRetry && !job.pausing;
-  final showDiscard = canManage && job.canDiscard && !job.pausing;
+  final showPause =
+      canManage && job.canPause && !job.pausing && !job.cancelPending && !job.isCancelled;
+  final showRetry =
+      canManage && job.canRetry && !job.pausing && !job.cancelPending && !job.isCancelled;
+  final showCancel = canManage && job.canCancelNow && onCancel != null;
+  final showDiscard =
+      canManage && job.canDiscard && !job.pausing && !job.cancelPending && !job.isCancelled;
+  final showFinalizingHint =
+      canManage && job.isFinalizingStage && !job.cancelPending && !job.isCancelled;
   final canOpenWork = showWorkHeading && onOpenDetail != null && job.detailKey.isNotEmpty;
 
   final headingText = Text(
@@ -1268,7 +1420,10 @@ Widget _buildJobCard({
             ),
           ],
         ],
-        if (!job.isFinished && job.resumeBytes > 0) ...[
+        if (!job.isFinished &&
+            !job.isCancelled &&
+            !job.cancelPending &&
+            job.resumeBytes > 0) ...[
           const SizedBox(height: 5),
           Text(
             '已复制 ${sizeText(job.resumeBytes)}，可以从这里继续',
@@ -1281,11 +1436,35 @@ Widget _buildJobCard({
           ),
         ] else if (job.state == 'failed' &&
             !job.verifyOnly &&
+            !job.cancelPending &&
             job.resumeBytes == 0 &&
             job.canRetry) ...[
           const SizedBox(height: 5),
           const Text(
             '没有可用断点，需要从头复制',
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: AveraTokens.textFaint,
+            ),
+          ),
+        ],
+        if (job.cancelPending) ...[
+          const SizedBox(height: 5),
+          Text(
+            job.remoteActive
+                ? '已阻止入库，正在等待清理本次暂存；外部任务可能继续，不会要求远端删除或重投。'
+                : '已阻止入库，正在等待本次未完成暂存清理完成。',
+            style: const TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: AveraTokens.gold,
+            ),
+          ),
+        ] else if (showFinalizingHint) ...[
+          const SizedBox(height: 5),
+          const Text(
+            '正在核验或落位入库，此时不可取消，以保护刚写入的本地副本。',
             style: TextStyle(
               fontSize: 11,
               height: 1.35,
@@ -1309,7 +1488,7 @@ Widget _buildJobCard({
             ),
           ),
         ],
-        if (showPause || showRetry || showDiscard) ...[
+        if (showPause || showRetry || showCancel || showDiscard) ...[
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -1340,6 +1519,23 @@ Widget _buildJobCard({
                   padV: 5,
                   dim: busy,
                   onTap: busy ? null : onRetry,
+                ),
+              if (showCancel)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: AveraTokens.danger,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: busy ? null : onCancel,
+                  child: Text(
+                    busy ? '处理中…' : '取消保存',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
                 ),
               if (showDiscard)
                 TextButton(
@@ -1699,7 +1895,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         return AlertDialog(
           backgroundColor: pal.bgRaised,
           title: const Text(
-            '确认保存到服务器片库？',
+            '确认保存到电脑或 NAS？',
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.bold,
@@ -1832,15 +2028,28 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
     if (data == null || !data.canManage || _busyJobIds.contains(job.jobId)) {
       return;
     }
-    if (action == 'pause' && (!job.canPause || job.pausing)) return;
-    if (action == 'retry' && (!job.canRetry || job.pausing)) return;
-    if (action == 'discard' && (!job.canDiscard || job.pausing)) return;
+    if (action == 'pause' &&
+        (!job.canPause || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
+    if (action == 'retry' &&
+        (!job.canRetry || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
+    if (action == 'cancel' && !job.canCancelNow) return;
+    if (action == 'discard' &&
+        (!job.canDiscard || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
 
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKeyFor(app);
     if (!_isAlive(reqScope)) return;
 
-    if (action == 'discard') {
+    if (action == 'cancel') {
+      final confirmed = await _confirmCancelJob(context, job);
+      if (!confirmed || !_isAlive(reqScope)) return;
+    } else if (action == 'discard') {
       final confirmed = await _confirmDiscardJob(context, job);
       if (!confirmed || !_isAlive(reqScope)) return;
     }
@@ -1855,7 +2064,14 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
       final encodedId = Uri.encodeComponent(job.jobId);
       final res = await app.api.postJson(
         '$_kLocalCopiesBase/$encodedId/$action',
-        body: const <String, dynamic>{},
+        query:
+            action == 'cancel'
+                ? <String, String>{'generation': '${job.generation}'}
+                : null,
+        body:
+            action == 'cancel'
+                ? const <String, dynamic>{'confirm': true}
+                : const <String, dynamic>{},
         timeout: const Duration(seconds: 15),
       );
       if (!_isAlive(reqScope) || gen != _sessionGen) return;
@@ -1876,6 +2092,11 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
         _noticeIsError = false;
         if (action == 'discard') {
           _notice = '已永久清除未完成任务及暂存文件（原片已保留）。';
+        } else if (action == 'cancel') {
+          _notice = _cancelFeedbackText(
+            updated,
+            hadRemoteActive: job.remoteActive,
+          );
         } else if (updated != null) {
           _notice =
               updated.pausing ? '任务正在暂停。' : '任务状态已更新：${updated.stateLabel}。';
@@ -1960,12 +2181,17 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    '本地保存到片库',
-                    maxLines: 1,
+            SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text(
+                    '保存到本地（电脑 / NAS）',
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 15.5,
@@ -1973,29 +2199,34 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                       color: AveraTokens.textPrimary,
                     ),
                   ),
-                ),
-                if (alive && !_unsupported)
-                  GlassCapsule(
-                    label: '任务管理',
-                    fontSize: 11,
-                    padH: 9,
-                    padV: 5,
-                    onTap: _openManagePage,
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      if (alive && !_unsupported)
+                        GlassCapsule(
+                          label: '任务管理',
+                          fontSize: 11,
+                          padH: 9,
+                          padV: 5,
+                          onTap: _openManagePage,
+                        ),
+                      GlassCapsule(
+                        label: '关闭',
+                        dim: true,
+                        fontSize: 11,
+                        padH: 9,
+                        padV: 5,
+                        onTap: () => Navigator.of(context).pop(_changed),
+                      ),
+                    ],
                   ),
-                const SizedBox(width: 6),
-                GlassCapsule(
-                  label: '关闭',
-                  dim: true,
-                  fontSize: 11,
-                  padH: 9,
-                  padV: 5,
-                  onTap: () => Navigator.of(context).pop(_changed),
-                ),
-              ],
+                ],
+              ),
             ),
             const SizedBox(height: 4),
             const Text(
-              '存到 AVera 所在电脑或 NAS 的片库（与「下载到此设备（离线）」独立，不影响原片与收藏）。',
+              '「保存到本地」指存到运行 AVera 的电脑或 NAS 片库，非手机离线缓存，不影响原片与收藏。',
               style: TextStyle(
                 fontSize: 11.5,
                 height: 1.4,
@@ -2239,45 +2470,54 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                             pal: pal,
                           )
                         else if (allowedTargets.isNotEmpty) ...[
-                          const Text(
-                            '目标本地片库',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: AveraTokens.textPrimary,
+                          if (allowedTargets.length == 1)
+                            _noticeBox(
+                              '保存目标：${allowedTargets.first.name}'
+                              '${allowedTargets.first.freeBytes != null && allowedTargets.first.freeBytes! > 0 ? '（余 ${sizeText(allowedTargets.first.freeBytes!)}）' : ''}'
+                              ' · 存到运行 AVera 的电脑或 NAS（原片保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'}）。点击下方确认后开始。',
+                              pal: pal,
+                            )
+                          else ...[
+                            const Text(
+                              '目标本地片库（电脑 / NAS）',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: AveraTokens.textPrimary,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 6),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              for (final t in allowedTargets)
-                                GlassCapsule(
-                                  label:
-                                      t.freeBytes != null && t.freeBytes! > 0
-                                          ? '${t.name} · 余 ${sizeText(t.freeBytes!)}'
-                                          : t.name,
-                                  active: t.libraryKey == _selectedTargetKey,
-                                  fontSize: 11.5,
-                                  padH: 10,
-                                  padV: 6,
-                                  onTap:
-                                      _submitting
-                                          ? null
-                                          : () => setState(
-                                            () =>
-                                                _selectedTargetKey =
-                                                    t.libraryKey,
-                                          ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          _noticeBox(
-                            '原片完整保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'} · ${selectedSource.usesNetwork ? '复制将消耗网盘/远端流量与服务器网络' : '将写入目标本地片库'}。点击下方按钮核对确认后才提交。',
-                            pal: pal,
-                          ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                for (final t in allowedTargets)
+                                  GlassCapsule(
+                                    label:
+                                        t.freeBytes != null && t.freeBytes! > 0
+                                            ? '${t.name} · 余 ${sizeText(t.freeBytes!)}'
+                                            : t.name,
+                                    active: t.libraryKey == _selectedTargetKey,
+                                    fontSize: 11.5,
+                                    padH: 10,
+                                    padV: 6,
+                                    onTap:
+                                        _submitting
+                                            ? null
+                                            : () => setState(
+                                              () =>
+                                                  _selectedTargetKey =
+                                                      t.libraryKey,
+                                            ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            _noticeBox(
+                              '原片完整保留 · 大小：${selectedSource.hasKnownSize ? sizeText(selectedSource.sizeBytes!) : '大小未知'} · ${selectedSource.usesNetwork ? '复制将消耗网盘/远端流量与服务器网络' : '将写入运行 AVera 的电脑或 NAS 片库'}。点击下方按钮核对确认后才提交。',
+                              pal: pal,
+                            ),
+                          ],
                           const SizedBox(height: 10),
                           Row(
                             children: [
@@ -2285,7 +2525,12 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                                 child: Opacity(
                                   opacity: canSubmit ? 1.0 : 0.55,
                                   child: GlassPrimaryButton(
-                                    label: _submitting ? '提交中…' : '核对并保存到片库',
+                                    label:
+                                        _submitting
+                                            ? '提交中…'
+                                            : (allowedTargets.length == 1
+                                                ? '确认保存到电脑 / NAS'
+                                                : '核对并保存到片库'),
                                     icon: Icons.storage_rounded,
                                     height: 40,
                                     busy: _submitting,
@@ -2320,6 +2565,7 @@ class _LocalCopyItemSheetState extends State<_LocalCopyItemSheet>
                             showWorkHeading: false,
                             onPause: () => _jobAction(job, 'pause'),
                             onRetry: () => _jobAction(job, 'retry'),
+                            onCancel: () => _jobAction(job, 'cancel'),
                             onDiscard: () => _jobAction(job, 'discard'),
                           ),
                       ],
@@ -2361,7 +2607,7 @@ class LocalCopiesEntryCard extends StatelessWidget {
           style: TextStyle(fontSize: 14, color: AveraTokens.textPrimary),
         ),
         subtitle: const Text(
-          '在电脑或 NAS 上保存作品，查看进度和断点',
+          '存到运行 AVera 的电脑或 NAS（非手机离线），查看进度、取消与断点',
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
@@ -2581,10 +2827,14 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       _pollTimer = null;
       return;
     }
-    final cadence = _queue?.current?.pausing == true
-        ? const Duration(milliseconds: 900)
-        : _hasActiveTasks ? const Duration(milliseconds: 2500)
-        : const Duration(seconds: 12);
+    final cadence =
+        (_queue?.current?.pausing == true ||
+                _queue?.current?.cancelPending == true ||
+                _jobs.any((j) => j.cancelPending))
+            ? const Duration(milliseconds: 900)
+            : _hasActiveTasks
+            ? const Duration(milliseconds: 2500)
+            : const Duration(seconds: 12);
     if (_pollCadence != cadence) {
       _pollTimer?.cancel();
       _pollTimer = null;
@@ -2758,15 +3008,28 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     if (!_canManage || _busyJobIds.contains(job.jobId) || _batchControlling) {
       return;
     }
-    if (action == 'pause' && (!job.canPause || job.pausing)) return;
-    if (action == 'retry' && (!job.canRetry || job.pausing)) return;
-    if (action == 'discard' && (!job.canDiscard || job.pausing)) return;
+    if (action == 'pause' &&
+        (!job.canPause || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
+    if (action == 'retry' &&
+        (!job.canRetry || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
+    if (action == 'cancel' && !job.canCancelNow) return;
+    if (action == 'discard' &&
+        (!job.canDiscard || job.pausing || job.cancelPending || job.isCancelled)) {
+      return;
+    }
 
     final app = AveraAppScope.of(context);
     final reqScope = _scopeKeyFor(app);
     if (!_isAlive(reqScope)) return;
 
-    if (action == 'discard') {
+    if (action == 'cancel') {
+      final confirmed = await _confirmCancelJob(context, job);
+      if (!confirmed || !_isAlive(reqScope)) return;
+    } else if (action == 'discard') {
       final confirmed = await _confirmDiscardJob(context, job);
       if (!confirmed || !_isAlive(reqScope)) return;
     }
@@ -2785,7 +3048,14 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
       final encodedId = Uri.encodeComponent(job.jobId);
       final res = await app.api.postJson(
         '$_kLocalCopiesBase/$encodedId/$action',
-        body: const <String, dynamic>{},
+        query:
+            action == 'cancel'
+                ? <String, String>{'generation': '${job.generation}'}
+                : null,
+        body:
+            action == 'cancel'
+                ? const <String, dynamic>{'confirm': true}
+                : const <String, dynamic>{},
         timeout: const Duration(seconds: 15),
       );
       if (!_isAlive(reqScope) || gen != _sessionGen) return;
@@ -2822,6 +3092,11 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
         _tasksNoticeIsError = false;
         if (action == 'discard') {
           _tasksNotice = '已永久清除「${job.workHeading}」的未完成任务与暂存文件（原片已保留）。';
+        } else if (action == 'cancel') {
+          _tasksNotice = _cancelFeedbackText(
+            updated,
+            hadRemoteActive: job.remoteActive,
+          );
         } else {
           // A pending acknowledgement soon becomes stale. Render the latest
           // job itself instead of pinning a conflicting status above it.
@@ -2852,9 +3127,10 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
             .where((j) => _selectedJobIds.contains(j.jobId))
             .where(
               (j) =>
-                  action == 'pause'
-                      ? (j.canPause && !j.pausing)
-                      : (j.canRetry && !j.pausing),
+                  !j.pausing &&
+                  !j.cancelPending &&
+                  !j.isCancelled &&
+                  (action == 'pause' ? j.canPause : j.canRetry),
             )
             .toList();
     if (targetJobs.isEmpty) return;
@@ -3334,11 +3610,25 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
     final curBusy =
         cur != null && (_busyJobIds.contains(cur.jobId) || _batchControlling);
     final curShowPause =
-        cur != null && _canManage && cur.canPause && !cur.pausing;
+        cur != null &&
+        _canManage &&
+        cur.canPause &&
+        !cur.pausing &&
+        !cur.cancelPending &&
+        !cur.isCancelled;
+    final curShowCancel = cur != null && _canManage && cur.canCancelNow;
+    final curShowFinalizingHint =
+        cur != null &&
+        _canManage &&
+        cur.isFinalizingStage &&
+        !cur.cancelPending &&
+        !cur.isCancelled;
     final curCanOpen = cur != null && cur.detailKey.isNotEmpty;
     final curVersion = cur?.versionDisplay ?? '';
+    final curMethod = cur?.methodDisplay ?? '';
     final curTarget = cur?.targetLibraryName ?? '';
     final curSub = [
+      if (curMethod.isNotEmpty) curMethod,
       if (curVersion.isNotEmpty) curVersion,
       if (curTarget.isNotEmpty) '存到 $curTarget',
     ].join(' · ');
@@ -3414,76 +3704,58 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
           ),
           if (cur != null) ...[
             const SizedBox(height: 8),
-            Row(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (curCanOpen)
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => _openDetailForJob(cur),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  cur.workHeading,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: AveraTokens.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 2),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                size: 16,
-                                color: pal.ink,
-                              ),
-                            ],
-                          ),
-                        )
-                      else
-                        Text(
-                          cur.workHeading,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: AveraTokens.textPrimary,
+                if (curCanOpen)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _openDetailForJob(cur),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            cur.workHeading,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AveraTokens.textPrimary,
+                            ),
                           ),
                         ),
-                      if (curSub.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          curSub,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: AveraTokens.textDim,
-                          ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 16,
+                          color: pal.ink,
                         ),
                       ],
-                    ],
+                    ),
+                  )
+                else
+                  Text(
+                    cur.workHeading,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textPrimary,
+                    ),
                   ),
-                ),
-                if (curShowPause) ...[
-                  const SizedBox(width: 8),
-                  GlassCapsule(
-                    label: curBusy ? '处理中…' : '暂停',
-                    fontSize: 11,
-                    padH: 9,
-                    padV: 4,
-                    dim: curBusy,
-                    onTap: curBusy ? null : () => _controlSingleJob(cur, 'pause'),
+                if (curSub.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    curSub,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AveraTokens.textDim,
+                    ),
                   ),
                 ],
               ],
@@ -3523,6 +3795,71 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                         fontSize: 11,
                         color: pal.ink,
                         fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+            if (cur.cancelPending) ...[
+              const SizedBox(height: 5),
+              Text(
+                cur.remoteActive
+                    ? '已阻止入库，正在等待清理本次暂存；外部任务可能继续，不会要求远端删除或重投。'
+                    : '已阻止入库，正在等待本次未完成暂存清理完成。',
+                style: const TextStyle(
+                  fontSize: 11,
+                  height: 1.35,
+                  color: AveraTokens.gold,
+                ),
+              ),
+            ] else if (curShowFinalizingHint) ...[
+              const SizedBox(height: 5),
+              const Text(
+                '正在核验或落位入库，此时不可取消，以保护刚写入的本地副本。',
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.35,
+                  color: AveraTokens.textFaint,
+                ),
+              ),
+            ],
+            if (curShowPause || curShowCancel) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (curShowPause)
+                    GlassCapsule(
+                      label: curBusy ? '处理中…' : '暂停',
+                      fontSize: 11,
+                      padH: 9,
+                      padV: 4,
+                      dim: curBusy,
+                      onTap:
+                          curBusy
+                              ? null
+                              : () => _controlSingleJob(cur, 'pause'),
+                    ),
+                  if (curShowCancel)
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        foregroundColor: AveraTokens.danger,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed:
+                          curBusy
+                              ? null
+                              : () => _controlSingleJob(cur, 'cancel'),
+                      child: Text(
+                        curBusy ? '处理中…' : '取消保存',
+                        style: const TextStyle(fontSize: 11.5),
                       ),
                     ),
                 ],
@@ -3604,19 +3941,35 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
 
   Widget _buildTasksTab(AveraPalette pal) {
     final controllable =
-        _jobs.where((j) => (j.canPause || j.canRetry) && !j.pausing).toList();
+        _jobs
+            .where(
+              (j) =>
+                  (j.canPause || j.canRetry) &&
+                  !j.pausing &&
+                  !j.cancelPending &&
+                  !j.isCancelled,
+            )
+            .toList();
     final selectedPauseCount =
         _jobs
             .where(
               (j) =>
-                  _selectedJobIds.contains(j.jobId) && j.canPause && !j.pausing,
+                  _selectedJobIds.contains(j.jobId) &&
+                  j.canPause &&
+                  !j.pausing &&
+                  !j.cancelPending &&
+                  !j.isCancelled,
             )
             .length;
     final selectedRetryCount =
         _jobs
             .where(
               (j) =>
-                  _selectedJobIds.contains(j.jobId) && j.canRetry && !j.pausing,
+                  _selectedJobIds.contains(j.jobId) &&
+                  j.canRetry &&
+                  !j.pausing &&
+                  !j.cancelPending &&
+                  !j.isCancelled,
             )
             .length;
 
@@ -3924,7 +4277,9 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                 selectable:
                     _selectMode &&
                     (job.canPause || job.canRetry) &&
-                    !job.pausing,
+                    !job.pausing &&
+                    !job.cancelPending &&
+                    !job.isCancelled,
                 selected: _selectedJobIds.contains(job.jobId),
                 onToggleSelect: (checked) {
                   setState(() {
@@ -3941,6 +4296,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
                         : null,
                 onPause: () => _controlSingleJob(job, 'pause'),
                 onRetry: () => _controlSingleJob(job, 'retry'),
+                onCancel: () => _controlSingleJob(job, 'cancel'),
                 onDiscard: () => _controlSingleJob(job, 'discard'),
               ),
             if (_tasksHasMore)
@@ -4652,7 +5008,7 @@ class _LocalCopiesPageState extends State<LocalCopiesPage>
           children: [
             const NavHeader(
               title: '本地保存管理',
-              subtitle: '网盘存到 NAS / 电脑 · 与手机离线和外部接收独立',
+              subtitle: '保存到运行 AVera 的电脑或 NAS · 非手机离线',
             ),
             if (!allowed)
               const Expanded(

@@ -29052,6 +29052,162 @@
         }
       }
     },
+    "/api/v1/downloads/links/save": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Save Link",
+        "operationId": "save_link_api_v1_downloads_links_save_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/links/list": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Saved Links",
+        "operationId": "saved_links_api_v1_downloads_links_list_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/links/copy": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Copy Links",
+        "operationId": "copy_links_api_v1_downloads_links_copy_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkIDs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/links/remove": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Remove Links",
+        "operationId": "remove_links_api_v1_downloads_links_remove_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkIDs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/downloads/routes": {
       "post": {
         "tags": [
@@ -29068,6 +29224,221 @@
             }
           },
           "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/preview": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Preview Selection",
+        "operationId": "preview_selection_api_v1_downloads_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewList"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/providers/{provider}/inboxes": {
+      "get": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Incoming Folders",
+        "operationId": "incoming_folders_api_v1_downloads_providers__provider__inboxes_get",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Pair Library",
+        "operationId": "pair_library_api_v1_downloads_providers__provider__inboxes_post",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryPair"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/providers/{provider}/places": {
+      "get": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "List Places",
+        "operationId": "list_places_api_v1_downloads_providers__provider__places_get",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Edit Places",
+        "operationId": "edit_places_api_v1_downloads_providers__provider__places_post",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FolderSettings"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
@@ -29800,6 +30171,67 @@
         }
       }
     },
+    "/api/v1/local-copies/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "Local copies"
+        ],
+        "summary": "Cancel",
+        "operationId": "cancel_api_v1_local_copies__job_id__cancel_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "generation",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "title": "Generation"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelSave"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/local-copies/{job_id}/discard": {
       "post": {
         "tags": [
@@ -30329,6 +30761,20 @@
           "file"
         ],
         "title": "Body_jvedio_import_upload_api_v1_migration_jvedio_upload_post"
+      },
+      "CancelSave": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "confirm"
+        ],
+        "title": "CancelSave"
       },
       "CaretakerHeartbeatPayload": {
         "properties": {
@@ -31040,6 +31486,49 @@
         "type": "object",
         "title": "DedupScanPayload"
       },
+      "DirectoryRule": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 30,
+            "title": "Source",
+            "default": ""
+          },
+          "decision": {
+            "type": "string",
+            "maxLength": 30,
+            "title": "Decision",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "maxLength": 30,
+            "title": "Purpose",
+            "default": ""
+          },
+          "marks": {
+            "items": {
+              "type": "string",
+              "maxLength": 20
+            },
+            "type": "array",
+            "maxItems": 12,
+            "title": "Marks"
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "title": "DirectoryRule"
+      },
       "DisableUserPayload": {
         "properties": {
           "disabled": {
@@ -31743,6 +32232,42 @@
         "type": "object",
         "title": "LibraryNotifyPayload"
       },
+      "LibraryPair": {
+        "properties": {
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Revision"
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Key"
+          },
+          "library_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "key",
+          "library_id"
+        ],
+        "title": "LibraryPair"
+      },
       "LibraryUpdatePayload": {
         "properties": {
           "name": {
@@ -31826,6 +32351,117 @@
         },
         "type": "object",
         "title": "LibraryUpdatePayload"
+      },
+      "LinkIDs": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "title": "LinkIDs"
+      },
+      "LinkInput": {
+        "properties": {
+          "selected_uri": {
+            "type": "string",
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Selected Uri"
+          },
+          "item_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Id"
+          },
+          "catalog_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Id"
+          },
+          "canonical_key": {
+            "type": "string",
+            "maxLength": 180,
+            "title": "Canonical Key",
+            "default": ""
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "sniff",
+              "discovery"
+            ],
+            "title": "Origin",
+            "default": "manual"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 240,
+            "title": "Title",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "selected_uri"
+        ],
+        "title": "LinkInput"
+      },
+      "LinkQuery": {
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Q",
+            "default": ""
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 30
+          },
+          "offset": {
+            "type": "integer",
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Offset",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LinkQuery"
       },
       "LocalizePostersPayload": {
         "properties": {
@@ -33153,6 +33789,64 @@
         "type": "object",
         "title": "ScraperSourcePatchPayload"
       },
+      "SelectionDraft": {
+        "properties": {
+          "item_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Id"
+          },
+          "selected_uri": {
+            "type": "string",
+            "maxLength": 8192,
+            "title": "Selected Uri",
+            "default": ""
+          },
+          "link_id": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{32})?$",
+            "title": "Link Id",
+            "default": ""
+          },
+          "folder_key": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Folder Key",
+            "default": ""
+          },
+          "provider": {
+            "type": "string",
+            "maxLength": 49,
+            "minLength": 1,
+            "title": "Provider"
+          },
+          "use_route": {
+            "type": "boolean",
+            "title": "Use Route",
+            "default": false
+          },
+          "selection_revision": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{32})?$",
+            "title": "Selection Revision",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider"
+        ],
+        "title": "SelectionDraft"
+      },
       "SelfPasswordPayload": {
         "properties": {
           "old_password": {
@@ -33985,6 +34679,57 @@
         ],
         "title": "Folder"
       },
+      "FolderSettings": {
+        "properties": {
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "rules",
+              "add",
+              "remove"
+            ],
+            "title": "Action"
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Key",
+            "default": ""
+          },
+          "folder_id": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Folder Id",
+            "default": ""
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 36,
+            "title": "Label",
+            "default": ""
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/DirectoryRule"
+            },
+            "type": "array",
+            "maxItems": 25,
+            "title": "Rules"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "FolderSettings"
+      },
       "Parent": {
         "properties": {
           "parent_id": {
@@ -34055,16 +34800,35 @@
       "PoolPick": {
         "properties": {
           "item_id": {
-            "type": "integer",
-            "maximum": 9007199254740991.0,
-            "minimum": 1.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Item Id"
           },
           "selected_uri": {
             "type": "string",
             "maxLength": 8192,
-            "minLength": 1,
-            "title": "Selected Uri"
+            "title": "Selected Uri",
+            "default": ""
+          },
+          "link_id": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{32})?$",
+            "title": "Link Id",
+            "default": ""
+          },
+          "folder_key": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Folder Key",
+            "default": ""
           },
           "provider": {
             "type": "string",
@@ -34082,16 +34846,39 @@
             "pattern": "^(?:[a-f0-9]{32})?$",
             "title": "Selection Revision",
             "default": ""
+          },
+          "plan_revision": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{32})?$",
+            "title": "Plan Revision",
+            "default": ""
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "item_id",
-          "selected_uri",
           "provider"
         ],
         "title": "PoolPick"
+      },
+      "PreviewList": {
+        "properties": {
+          "picks": {
+            "items": {
+              "$ref": "#/components/schemas/SelectionDraft"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Picks"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "picks"
+        ],
+        "title": "PreviewList"
       },
       "RoutePreference": {
         "properties": {

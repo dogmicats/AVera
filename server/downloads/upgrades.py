@@ -301,8 +301,7 @@ class Upgrades:
         if not self._proof(target, dict(payload, resource_id=rk, target_mark=mark)):
             raise ValueError("目标版本缺少已核实的资源。")
         entry = self.plugins._download_providers.get(provider, {})
-        return q.enqueue(c, dict(payload), origin=plugin_id, provider_plugin=entry.get("plugin_id", ""),
-                         upgrade=(mark, grant, seen.item_id))
+        return self.center.planning.upgrade(c, dict(payload), mark, seen.item_id, entry, plugin_id, grant)
 
     def check(self, c, task):
         """Run after the task revision check and before reserving an external request."""

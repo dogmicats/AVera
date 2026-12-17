@@ -3,7 +3,7 @@
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, ConfigDict
 
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
@@ -21,6 +21,11 @@ class SaveChoice(BaseModel):
 
 class SaveBatch(BaseModel):
     items: list[SaveChoice] = Field(min_length=1, max_length=1024)
+
+
+class CancelSave(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
 
 
 class QueueAction(BaseModel):
@@ -106,6 +111,16 @@ def build_local_copies_router():
               generation: int | None = Query(None, ge=0, le=2**53 - 1)):
         try:
             return ctx.local_copies.pause(user.user_id, job_id, generation=generation)
+        except CopyIssue as exc:
+            _failure(exc)
+
+    @router.post("/{job_id}/cancel")
+    def cancel(job_id: str, payload: CancelSave, generation: int = Query(ge=1, le=2**53 - 1),
+               user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        if not payload.confirm or not user.session_id or user.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请从自己的保存任务确认取消。")
+        try:
+            return ctx.local_copies.cancel(user.user_id, job_id, generation=generation)
         except CopyIssue as exc:
             _failure(exc)
 

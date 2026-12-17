@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -101,10 +102,27 @@ def evidence(path: Path) -> tuple[int, int]:
     return info.st_size, info.st_mtime_ns
 
 
+def _stream_blocks(handle):
+    # On a slow mount a blocking 4 MiB first read can hide progress for minutes.
+    # Start small, grow only when reads actually complete quickly. Keep a single
+    # sequential reader and the existing independent durable checkpoint policy.
+    size = min(BLOCK, 32 * 1024)
+    while True:
+        start = time.monotonic()
+        chunk = handle.read(size)
+        if not chunk:
+            return
+        delay = time.monotonic() - start
+        yield chunk
+        if delay < .12:
+            size = min(BLOCK, size * 2)
+        elif delay > .7:
+            size = min(BLOCK, max(16 * 1024, size // 2))
+
+
 def _chunks(path: Path) -> Iterator[bytes]:
     with path.open("rb") as handle:
-        while chunk := handle.read(BLOCK):
-            yield chunk
+        yield from _stream_blocks(handle)
 
 
 def digest_file(path: Path, check: Callable[[], None] = lambda: None) -> str:
@@ -193,8 +211,7 @@ def _resume_prefix(path: Path, source: Path, record: dict, size: int, check: Cal
 def _remainder(path: Path, offset: int) -> Iterator[bytes]:
     with path.open("rb") as handle:
         handle.seek(offset)
-        while data := handle.read(BLOCK):
-            yield data
+        yield from _stream_blocks(handle)
 
 
 def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
@@ -263,6 +280,7 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
                 if count - saved >= CHECKPOINT:
                     commit_prefix()
                 progress(count, size)
+                check()
             commit_prefix()
             out.flush()
             os.fsync(out.fileno())

@@ -1,0 +1,263 @@
+"""Personal bookmarks. Only explicit copy can return a URI to a client.
+
+This module cannot enqueue work, call a receiver, mark a subscription wanted,
+or read files. A saved link is not a pending download.
+"""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from dataclasses import dataclass
+from urllib.parse import parse_qsl, unquote
+
+from server.db.canonical import extract_version_tags
+from server.db.connection import utc_now_iso
+from server.downloads import queue as q
+from server.ingest.inventory import inventory_scope
+from server.ingest.pool import extract_all_numbers
+from server.ingest.source_clues import chosen_resource
+from server.providers.base import compute_marks
+
+
+@dataclass(frozen=True)
+class Resource:
+    key: str
+    uri: str
+    title: str
+    source: str
+    marks: tuple[str, ...]
+    item_id: int | None = None
+    catalog_id: int | None = None
+    conflict: bool = False
+
+
+def file_marks(name: str, tags=(), subtitles=False) -> tuple[str, ...]:
+    """Parse only the concrete leaf. Never infer one file's features from another."""
+    leaf = name.replace("\\", "/").rsplit("/", 1)[-1]
+    labels = [*tags, *extract_version_tags(leaf.replace("_", "."), filename=leaf)]
+    if any(t.upper() in ("CHS", "CHT") for t in tags):
+        labels.append("中字")
+    marks = set(compute_marks(labels, subtitles))
+    marks.update(t.upper() for t in labels if t.upper() in ("1080P", "720P", "HDR", "60FPS"))
+    if "LTX" in marks:
+        marks.discard("破解")
+    if "流出" in marks or "破解" in marks or "LTX" in marks:
+        marks.discard("无码")
+    return tuple(sorted(marks))
+
+
+def filename(uri: str) -> str:
+    if uri.lower().startswith("ed2k:"):
+        name = unquote(uri.split("|")[2])
+    else:
+        names = {v for k, v in parse_qsl(uri[8:].split("#", 1)[0], max_num_fields=96)
+                 if k.lower() == "dn" and v.strip()}
+        if len(names) > 1:
+            raise ValueError("资源名称有冲突，请确认文件。")
+        name = next(iter(names), "")
+    return q.safe_text(name.replace("\\", "/").rsplit("/", 1)[-1], 240)
+
+
+def _clean_title(title, default=""):
+    safe = q.safe_text(title, 140)
+    if not safe or re.search(r"(?i)(?:xt=urn|[a-f0-9]{32}|www\.|ed2k:|https?:)", safe):
+        return default
+    return safe
+
+
+def _source(row, meta):
+    if meta.get("picked_by_plugin"):
+        return "插件清单"
+    if row["channel"] in ("manual_mcp", "userscript_import"):
+        return "发现选片" if meta.get("creator_clue") else "手动选片"
+    return "订阅池"
+
+
+def pool_resource(c, uid, item_id, uri, *, sending=False) -> Resource:
+    row = c.execute("SELECT * FROM subscription_pool_items WHERE user_id=? AND id=?", (uid, item_id)).fetchone()
+    if not row or row["decision"] not in ("new", "pending", "wanted", "upgrade_available"):
+        raise ValueError("请重新选择订阅条目。")
+    key = row["canonical_key"]
+    if sending and c.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
+                             (uid, key)).fetchone():
+        raise ValueError("请先核对原条目。")
+    meta = json.loads(row["meta_json"] or "{}")
+    selected, _ = chosen_resource(c, uid, key, meta, uri=uri)
+    return resolve(c, uid, selected, key, _source(row, meta), meta.get("title"), item_id=item_id)
+
+
+def resolve(c, uid, uri, key, origin, title="", *, item_id=None, catalog_id=None) -> Resource:
+    q.resource_key(uri)
+    name = filename(uri)
+    if not name and key:
+        scoped = c.execute("SELECT title FROM sniff_scoped WHERE user_id=? AND canonical_key=? AND uri=?",
+                           (uid, key, uri)).fetchone()
+        if scoped:
+            name = _clean_title(str(scoped["title"] or "").replace("\\", "/").rsplit("/", 1)[-1])
+    numbers = extract_all_numbers(name)
+    if not key:
+        key = numbers[0] if len(numbers) == 1 else ""
+    marks = file_marks(name)
+    conflict = (len(numbers) > 1 or bool(key and numbers and q.work_key(key) != q.work_key(numbers[0]))
+                or len({"破解", "流出", "LTX"}.intersection(marks)) > 1
+                or len({"4K", "1080P", "720P"}.intersection(marks)) > 1)
+    if key:
+        q.work_key(key)
+    return Resource(key, uri, _clean_title(title) or _clean_title(name) or key or "未命名链接",
+                    origin, marks, item_id, catalog_id, conflict)
+
+
+class Shelf:
+    def __init__(self, center):
+        self.center = center
+        self.db = center.db
+
+    def _visible(self, uid, rows):
+        if not rows:
+            return []
+        ids = [r["catalog_id"] for r in rows if r["catalog_id"]]
+        keys = [r["canonical_key"] for r in rows if r["canonical_key"]]
+        allowed = inventory_scope(self.db, uid)
+        hidden = self.center.smart_groups.get_hidden_item_ids(user_id=uid)
+        if not ids and not keys:
+            return rows
+        with self.db.catalog_db() as cat:
+            items = cat.execute(
+                "SELECT id,canonical_key FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) "
+                "OR canonical_key IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids), json.dumps(keys)),
+            ).fetchall()
+            access = None if allowed is None else {r[0] for r in cat.execute(
+                "SELECT DISTINCT item_id FROM catalog_sources WHERE item_id IN (SELECT value FROM json_each(?)) "
+                "AND library_key IN (SELECT value FROM json_each(?))",
+                (json.dumps([x["id"] for x in items]), json.dumps(sorted(allowed))),
+            )}
+        found = {x["canonical_key"]: x["id"] for x in items}
+        def visible(row):
+            iid = found.get(row["canonical_key"])
+            if row["catalog_id"] and iid != row["catalog_id"]:
+                return False
+            return iid is None or (iid not in hidden and (access is None or iid in access))
+        return [row for row in rows if visible(row)]
+
+    def check(self, uid, resource):
+        ref = dict(catalog_id=resource.catalog_id, canonical_key=resource.key)
+        if not self._visible(uid, [ref]):
+            raise PermissionError
+
+    def _input(self, c, uid, selected_uri, item_id=None, catalog_id=None, canonical_key="", title="", origin="manual"):
+        if len(selected_uri) > 8192 or selected_uri != selected_uri.strip():
+            raise ValueError("请一次选择一条链接。")
+        q.resource_key(selected_uri)
+        if item_id is not None:
+            if catalog_id is not None or canonical_key:
+                raise ValueError("请重新选择来源。")
+            return pool_resource(c, uid, item_id, selected_uri)
+        if catalog_id is not None:
+            with self.db.catalog_db() as cat:
+                record = cat.execute("SELECT canonical_key,title FROM catalog_items WHERE id=?",
+                                     (catalog_id,)).fetchone()
+            if not record or canonical_key and canonical_key != record["canonical_key"]:
+                raise PermissionError
+            canonical_key = record["canonical_key"]
+            title = record["title"]
+        if canonical_key:
+            chosen_resource(c, uid, canonical_key, {}, uri=selected_uri)
+            label = "影片详情" if catalog_id else "资源嗅探"
+        else:
+            label = {"discovery": "发现选片", "sniff": "资源嗅探"}.get(origin, "手动保存")
+        return resolve(c, uid, selected_uri, canonical_key, label, title, catalog_id=catalog_id)
+
+    def save(self, uid, **data):
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            q.check_user(c, uid)
+            res = self._input(c, uid, **data)
+            self.check(uid, res)
+            rk = q.resource_key(res.uri)
+            old = c.execute("SELECT id,canonical_key,catalog_id FROM download_saved_links "
+                            "WHERE user_id=? AND resource_id=?", (uid, rk)).fetchone()
+            if old:
+                if not self._visible(uid, [old]):
+                    raise PermissionError
+                return dict(created=False, id=old["id"])
+            lid = secrets.token_hex(16)
+            c.execute("INSERT INTO download_saved_links(id,user_id,resource_id,uri,protocol,canonical_key,title,"
+                      "source,pool_item_id,catalog_id,marks_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (lid, uid, rk, res.uri, "magnet" if res.uri.lower().startswith("magnet:") else "ed2k",
+                       res.key, res.title, res.source, res.item_id, res.catalog_id, json.dumps(res.marks),
+                       utc_now_iso()))
+            return dict(created=True, id=lid)
+
+    def _rows(self, c, uid, ids):
+        if not 1 <= len(ids) <= 50 or len(set(ids)) != len(ids):
+            raise ValueError("请重新选择要操作的链接。")
+        rows = self._visible(uid, c.execute("SELECT * FROM download_saved_links WHERE user_id=? "
+                                           "AND id IN (SELECT value FROM json_each(?))",
+                                           (uid, json.dumps(ids))).fetchall())
+        found = {row["id"]: row for row in rows}
+        if set(found) != set(ids):
+            raise ValueError("链接或访问范围已变化。")
+        return [found[key] for key in ids]
+
+    def _index(self, c, uid):
+        rows = c.execute("SELECT id,canonical_key,catalog_id FROM download_saved_links "
+                         "WHERE user_id=? ORDER BY created_at DESC,rowid DESC", (uid,)).fetchall()
+        return [r["id"] for r in self._visible(uid, rows)]
+
+    def count(self, c, uid):
+        return len(self._index(c, uid))
+
+    def listing(self, uid, query="", offset=0, limit=30):
+        qtext = " ".join(query.strip().casefold().split())
+        with self.db.user_db() as c:
+            c.execute("BEGIN")
+            q.check_user(c, uid)
+            ids = set(self._index(c, uid))
+            results = []
+            total = 0
+            for row in c.execute("SELECT id,title,canonical_key,protocol,source,created_at,marks_json,resource_id "
+                                 "FROM download_saved_links WHERE user_id=? ORDER BY created_at DESC,rowid DESC", (uid,)):
+                if row["id"] not in ids:
+                    continue
+                marks = json.loads(row["marks_json"])
+                text = " ".join([row[k] for k in ("title", "canonical_key", "source", "protocol")] + marks).casefold()
+                if qtext and not all(word in text for word in qtext.split()):
+                    continue
+                total += 1
+                if total <= offset or len(results) >= limit:
+                    continue
+                associated = c.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND resource_id=? "
+                                       "AND state!='cancelled' LIMIT 1", (uid, row["resource_id"])).fetchone()
+                results.append(dict(id=row["id"], title=row["title"], number=row["canonical_key"],
+                                    source=row["source"], protocol=row["protocol"], marks=marks,
+                                    created_at=row["created_at"], submitted=bool(associated)))
+            return dict(user_id=uid, items=results, total=total)
+
+    def copy(self, uid, ids):
+        with self.db.user_db() as c:
+            c.execute("BEGIN")
+            q.check_user(c, uid)
+            return dict(uris=[r["uri"] for r in self._rows(c, uid, ids)])
+
+    def remove(self, uid, ids):
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            q.check_user(c, uid)
+            self._rows(c, uid, ids)
+            c.execute("DELETE FROM download_saved_links WHERE user_id=? AND id IN (SELECT value FROM json_each(?))",
+                      (uid, json.dumps(ids)))
+            return dict(removed=len(ids))
+
+    def resolve(self, c, uid, link_id, restricted):
+        row = self._rows(c, uid, [link_id])[0]
+        if row["pool_item_id"]:
+            selected = pool_resource(c, uid, row["pool_item_id"], row["uri"], sending=True)
+            if selected.key != row["canonical_key"]:
+                raise ValueError("原作品有变化。")
+            return selected
+        if restricted:
+            raise PermissionError("此服务只接受从订阅池逐条确认的链接。")
+        return resolve(c, uid, row["uri"], row["canonical_key"], row["source"], row["title"],
+                       catalog_id=row["catalog_id"])

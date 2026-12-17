@@ -133,11 +133,7 @@ class Selections:
             (tid, uid, grant, item_id, task["canonical_key"], hashlib.sha256(link.encode()).hexdigest(),
              task["provider"], task["destination_key"], utc_now_iso()),
         )
-        # A later folder change must not redirect a selection to a different directory.
-        ref = account(c, uid, task["provider"]).get("account_ref")
-        if ref:
-            folder = destination(c, uid, task["provider"], ref, task["destination_key"])
-            q.update(c, task, "selection", account_ref=ref, folder_id=folder or "")
+        # The queue records the resolved folder independently of the permission slot.
 
     def check(self, c, task, *, submitted=False):
         uid = task["user_id"]

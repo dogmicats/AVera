@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 ACTIVE = ("queued", "copying", "checking", "indexing", "planned")
 LABELS = {
     "planned": "分批等待保存", "queued": "等待保存", "copying": "正在复制", "checking": "检查完整文件", "indexing": "确认入库",
-    "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停",
+    "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停", "cancelled": "已取消保存",
 }
 ISSUES = {
     "export_review": "取回结果待核对。请检查原任务，确认前不要重复提交。",
@@ -49,6 +49,9 @@ ISSUES = {
     "sidecar": "伴随的字幕或资料未能完整复制。请检查对应文件后重试。",
     "interrupted": "上次保存因服务中断而暂停，原件未动。",
     "paused": "已暂停，原件未动。",
+    "cancelled": "已取消本地保存，云端原件保留。",
+    "cancel_cleanup": "已取消，不会入库。正在等读取结束后清理本次暂存。",
+    "cancel_review": "已取消。暂存位置已变化，未删除无法核实的文件。请检查目标库。",
     "expired": "暂存内容已清理，本次需要从头复制。",
     "index": "文件已落位，关联尚未完成。重试将重新核对本地文件，不会重新搬运。",
     "missing": "本地副本暂时不可用。请检查目标磁盘后重试确认。",
@@ -117,6 +120,7 @@ class LocalCopyService:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._pausing: set[str] = set()
+        self._cancelling: set[str] = set()
         self._sample_lock = threading.Lock()
         self._sample_key: tuple[str, int, int] | None = None
         self._samples: deque[tuple[float, int]] = deque(maxlen=18)
@@ -130,6 +134,15 @@ class LocalCopyService:
                 "UPDATE local_copy_jobs SET state='paused',failure='interrupted',generation=generation+1,"
                 "updated_at=? WHERE state IN ('queued','copying','checking','indexing','planned')", (utc_now_iso(),),
             )
+
+        # A restart invalidates an old writer. Only its owned scratch space
+        # can be discarded. No connection to the cloud is resumed.
+        with self.db.user_db() as conn:
+            pending = [r[0] for r in conn.execute(
+                "SELECT job_id FROM local_copy_jobs WHERE state='cancelled' AND failure='cancel_cleanup'"
+            )]
+        for job_id in pending:
+            self._finish_cancel(job_id)
 
     def close(self):
         self._stop.set()
@@ -212,6 +225,9 @@ class LocalCopyService:
                       definition=definition,
                       library_name=_display(src["library_name"]), size_bytes=0 if src["is_strm"] else src["file_size"],
                       available=online, can_save=bool(choices), needs_target=reason == "target",
+                      method=("专用取回" if isinstance(provider, mounted.MountedExport)
+                              else "普通挂载复制" if kind == "mounted" and not (lib and mounted.CONFIG_KEY in lib["config"])
+                              else "完整原片链接" if provider and kind == "link" else ""),
                       reason=ISSUES.get(reason, ""),
                       choice=stamp(_choice(src, lib, provider), sorted(_target_stamp(targets[k]) for k in choices))
                       if choices else "", target_keys=choices, same_cut_ids=[])
@@ -367,7 +383,8 @@ class LocalCopyService:
                     ) if needle else totals.items()
                     for state, n in filtered:
                         counts["all"] += n
-                        counts["active" if state in ACTIVE else "ready" if state == "ready" else "attention"] += n
+                        if state != "cancelled":
+                            counts["active" if state in ACTIVE else "ready" if state == "ready" else "attention"] += n
                 sql += "SELECT * FROM visible"
                 if not item_id:
                     sql += {
@@ -485,7 +502,17 @@ class LocalCopyService:
                 issue += " 继续前会核对来源和断点。超过 24 小时或暂存已满时可能需从头复制。"
             elif state == "paused" and job["failure"] == "interrupted":
                 issue += " 没有可用断点，本次需从头复制。"
+        if state == "cancelled" and linked:
+            issue += " 外部任务可能仍在进行，已保留原回执。"
+        paired = job.get("choice", "").startswith(mounted.CHOICE_PREFIX)
+        if not issue and state in ("checking", "indexing"):
+            issue = "正在核验完整副本，此时不能取消。"
         return {**out, "status_text": LABELS[state], "message": issue, "updated_at": job["updated_at"],
+                "can_cancel": bool(state in ("queued", "planned", "copying", "paused", "failed")
+                                   and not verified and not job["local_source_id"] and job["identity"] != job["job_id"]),
+                "cancel_pending": job["failure"] == "cancel_cleanup",
+                "generation": job.get("generation", 1), "remote_active": paired or linked,
+                "method": job.get("method") or ("专用取回" if paired else ""),
                 "can_pause": state in ("copying", "queued", "planned"), "resume_bytes": offset,
                 "verify_only": (verified or linked) and state in ("paused", "failed"),
                 "can_discard": bool(valid_target and not linked and state in ("paused", "failed") and not verified and not job["local_source_id"]
@@ -537,6 +564,7 @@ class LocalCopyService:
         held = {}
         for sid, identity, choice in conn.execute(
             "SELECT source_id,identity,choice FROM local_copy_jobs WHERE state!='ready' "
+            "AND (state!='cancelled' OR identity!=job_id) "
             "AND source_id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(source_ids)),),
         ):
@@ -567,6 +595,8 @@ class LocalCopyService:
                     ).fetchone()
                 if not exists:
                     raise CopyIssue("missing")
+            if row["state"] == "cancelled":
+                raise CopyIssue("export_review" if _json(row["manifest_json"]).get("mounted_request") else "busy")
             if row["state"] not in ("paused", "failed") or row["choice"] == choice:
                 return self._public(dict(row))
             if _json(row["manifest_json"]).get("mounted_request"):
@@ -580,13 +610,15 @@ class LocalCopyService:
         if number and number.lower() not in title.lower():
             title = " · ".join(filter(None, [number, title]))
         job.update(identity=identity, title=title,
+                   method="专用取回" if choice.startswith(mounted.CHOICE_PREFIX) else
+                   "完整原片链接" if src["is_strm"] else "普通挂载复制",
                    label=_source_label(src), target_name=_display(target["name"]),
                    state=queue, bytes_done=0, bytes_total=0 if src["is_strm"] else src["file_size"],
-                   failure="", manifest_json="{}", created_at=now, updated_at=now)
+                   failure="", manifest_json="{}", created_at=now, updated_at=now, local_source_id=None, generation=1)
         conn.execute("INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,choice,"
-                     "label,title,target_name,state,bytes_total,created_at,updated_at) VALUES"
+                     "label,title,target_name,state,bytes_total,created_at,updated_at,method) VALUES"
                      "(:job_id,:identity,:user_id,:item_id,:source_id,:target_key,:choice,:label,:title,"
-                     ":target_name,:state,:bytes_total,:created_at,:updated_at)", job)
+                     ":target_name,:state,:bytes_total,:created_at,:updated_at,:method)", job)
         return self._public(job)
 
     @staticmethod
@@ -615,11 +647,84 @@ class LocalCopyService:
             if job["state"] in ("queued", "planned"):
                 conn.execute("UPDATE local_copy_jobs SET state='paused',failure='paused',updated_at=?,"
                              "generation=generation+1 WHERE job_id=?", (utc_now_iso(), job_id))
-                job.update(state="paused", failure="paused")
+                job.update(state="paused", failure="paused", generation=job["generation"] + 1)
             elif job["state"] == "copying":
                 self._pausing.add(job_id)
                 return {**self._public(job), "pausing": True, "message": "正在等当前一小段写完。"}
             return self._public(job)
+
+    def cancel(self, owner: int, job_id: str, *, generation: int) -> dict:
+        """Invalidate the writer before acknowledging. Do not wait on a blocked remote read."""
+        self._authorise(owner)
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner)).fetchone()
+            if not row:
+                raise CopyIssue("permission")
+            job = dict(row)
+            if job["state"] == "cancelled":
+                return self._public(job)
+            if job["generation"] != generation:
+                raise CopyIssue("changed")
+            if not self._public(job)["can_cancel"]:
+                raise CopyIssue("busy")
+            running = job["state"] == "copying"
+            # The same conditional write as the writer's transition to checking.
+            # Once cancelled, neither that writer nor a stale retry can publish.
+            updated = conn.execute(
+                "UPDATE local_copy_jobs SET generation=generation+1,state='cancelled',failure='cancel_cleanup',"
+                "updated_at=? WHERE user_id=? AND job_id=? AND generation=? AND state=? RETURNING *",
+                (utc_now_iso(), owner, job_id, generation, job["state"]),
+            ).fetchone()
+            if not updated:
+                raise CopyIssue("changed")
+            if running:
+                self._pausing.discard(job_id)
+                self._cancelling.add(job_id)
+        if not running:
+            self._finish_cancel(job_id)
+        with self.db.user_db() as conn:
+            current = conn.execute("SELECT * FROM local_copy_jobs WHERE user_id=? AND job_id=?", (owner,job_id)).fetchone()
+        return self._public(dict(current or updated))
+
+    def _finish_cancel(self, job_id):
+        """Only after the worker relinquishes its stream. Never touch a remote path or a published directory."""
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND state='cancelled' "
+                               "AND failure='cancel_cleanup' AND local_source_id IS NULL", (job_id,)).fetchone()
+            if not row:
+                return
+            job = dict(row)
+            manifest = _json(job["manifest_json"])
+            try:
+                target = self._targets(self._libraries()).get(job["target_key"])
+                if (not target or manifest.get("verified") or
+                        job["identity"] != stamp(job["item_id"], job["source_id"], _target_stamp(target))):
+                    raise CopyIssue("target")
+                stage, final = _paths(self._root(target), job)
+                if final.exists() or final.is_symlink() or stage.is_symlink():
+                    raise CopyIssue("conflict")
+                if stage.exists():
+                    self._clear_partial(stage, job)
+            except (OSError, ValueError, CopyIssue):
+                conn.execute("UPDATE local_copy_jobs SET failure='cancel_review',updated_at=? WHERE job_id=?",
+                             (utc_now_iso(), job_id))
+                return
+            # An external handoff may already have been accepted. Retain its
+            # job identity permanently instead of allowing a duplicate request.
+            linked = bool(manifest.get("mounted_request"))
+            conn.execute(
+                "UPDATE local_copy_jobs SET identity=?,manifest_json=?,bytes_done=0,failure='cancelled',"
+                "updated_at=? WHERE job_id=?",
+                (job["identity"] if linked else job_id, json.dumps({"mounted_request": True} if linked else {}),
+                 utc_now_iso(), job_id),
+            )
+            conn.execute(
+                "DELETE FROM local_copy_jobs WHERE job_id IN (SELECT job_id FROM local_copy_jobs "
+                "WHERE state='cancelled' AND failure='cancelled' AND identity=job_id AND user_id=? "
+                "ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET ?)", (job["user_id"], MAX_FAILED),
+            )
 
     def discard(self, owner: int, job_id: str) -> dict:
         """Discard only a job's unfinished scratch copy. Published files are never eligible."""
@@ -658,6 +763,8 @@ class LocalCopyService:
             raise CopyIssue("permission")
         job = dict(row)
         if generation is not None and job["generation"] != generation:
+            raise CopyIssue("changed")
+        if job["state"] == "cancelled":
             raise CopyIssue("changed")
         if job["state"] in ACTIVE:
             return self._public(job)
@@ -733,6 +840,10 @@ class LocalCopyService:
             finally:
                 with self._lock:
                     self._pausing.discard(job["job_id"])
+                    cancelled = job["job_id"] in self._cancelling
+                    self._cancelling.discard(job["job_id"])
+                if cancelled:
+                    self._finish_cancel(job["job_id"])
                 with self._sample_lock:
                     self._samples.clear()
                     self._sample_key = None
@@ -773,6 +884,8 @@ class LocalCopyService:
             if self._stop.is_set():
                 raise CopyIssue("interrupted")
             with self._lock:
+                if job["job_id"] in self._cancelling:
+                    raise CopyIssue("cancelled")
                 if job["job_id"] in self._pausing:
                     raise CopyIssue("paused")
             if force or time.monotonic() - last_check > 1:

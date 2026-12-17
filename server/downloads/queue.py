@@ -27,7 +27,7 @@ REASONS = {
     "sending": "正在提交，请勿重复操作",
     "submitted": "接收工具已确认，等待进度",
     "running": "正在下载",
-    "downloaded": "服务端已完成，等待片库确认",
+    "downloaded": "已下载到云盘。等待片库识别目标文件与版本。",
     "needs_review": "结果未确定，请在接收端核对，暂不重发",
     "failed": "接收工具明确未接受，请检查设置",
     "completed": "已确认片库中有可用片源",
@@ -35,7 +35,11 @@ REASONS = {
     "queued": "等待处理",
     "unavailable": "等待原接收服务恢复，其他服务不会自动接手",
     "folder_changed": "原保存目录已变更，请先核对原任务",
-    "already_owned": "片库已有可用片源，未重复提交",
+    "already_owned": "片库已有对应片源，未重复提交",
+    "unmapped": "云端下载完成。可在服务设置里关联对应的网盘库，核对入库。",
+    "check_library": "云端下载完成。等待对应网盘库识别文件与版本。",
+    "match_changed": "绑定的网盘库已有变化，请先核对原位置。",
+    "intent_changed": "原作品或目录已变化，请先核对，不会自动改投",
     "query_later": "已收到回执，等原服务恢复后再核对",
     "access": "下载权限已暂停，保留原选择",
     "selection_permission": "本次手动下载的授权已变化，请核对原选择，未转交其他服务",
@@ -202,11 +206,21 @@ def prerequisite(c, uid, provider, key):
     return row[0] if row[0] in ("waiting_space", "waiting_quota") else "queued"
 
 
+def storage_key(c, task):
+    row = c.execute("SELECT folder_key FROM download_intents WHERE task_id=? AND user_id=?",
+                    (task["task_id"], task["user_id"])).fetchone()
+    return row[0] if row else task["destination_key"]
+
+
 def ready_after_change(c, uid, provider, key=None, *, restricted=False):
     # A settings change never reassigns an accepted task or unlocks a migration.
-    rows = c.execute("SELECT * FROM download_tasks WHERE user_id=? AND provider=? AND migration_hold=0 "
-                     "AND state IN ('queued','waiting_login','waiting_destination','waiting_quota','waiting_space') "
-                     "AND (? IS NULL OR destination_key=?)", (uid, provider, key, key)).fetchall()
+    rows = c.execute(
+        "SELECT t.*,i.folder_key AS chosen_key FROM download_tasks t LEFT JOIN download_intents i "
+        "ON i.task_id=t.task_id AND i.user_id=t.user_id WHERE t.user_id=? AND t.provider=? "
+        "AND t.migration_hold=0 AND t.state IN ('queued','waiting_login','waiting_destination',"
+        "'waiting_quota','waiting_space') AND (? IS NULL OR COALESCE(i.folder_key,t.destination_key)=?)",
+        (uid, provider, key, key),
+    ).fetchall()
     states = {}
     scoped_manual = restricted and c.execute(
         "SELECT 1 FROM download_selection_permissions WHERE user_id=?", (uid,),
@@ -219,12 +233,12 @@ def ready_after_change(c, uid, provider, key=None, *, restricted=False):
                 (uid, r["task_id"]),
             ).fetchone():
                 continue
-        target = r["destination_key"]
+        target = r["chosen_key"] or r["destination_key"]
         if target not in states:
             states[target] = prerequisite(c, uid, provider, target)
         state = states[target]
         binding = {}
-        if scoped_manual and not r["target_mark"] and key is not None:
+        if (r["chosen_key"] or scoped_manual and not r["target_mark"]) and key is not None:
             dest = c.execute(
                 "SELECT account_ref,folder_id FROM download_destinations WHERE user_id=? AND provider=? "
                 "AND destination_key=?", (uid, provider, key),
@@ -236,6 +250,12 @@ def ready_after_change(c, uid, provider, key=None, *, restricted=False):
                     continue
                 if not r["folder_id"]:
                     binding = dict(account_ref=dest[0], folder_id=dest[1])
+                    c.execute(
+                        "UPDATE download_intents SET folder_name=(SELECT name FROM download_destinations "
+                        "WHERE user_id=? AND provider=? AND account_ref=? AND destination_key=?) "
+                        "WHERE user_id=? AND task_id=? AND folder_name=''",
+                        (uid, provider, dest[0], key, uid, r["task_id"]),
+                    )
         elif r["issue"] == "folder_changed":
             continue
         if r["state"] != state or r["issue"] or binding:
@@ -296,7 +316,8 @@ def matches(c, uid, provider, entry):
     return bool(entry and not (pinned(c, uid, provider) - {entry["plugin_id"]}))
 
 
-def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None, confirm_new=False):
+def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", upgrade=None, confirm_new=False,
+            additional_copy=None):
     require_write(c)
     uid = payload["user_id"]
     check_user(c, uid)
@@ -346,12 +367,12 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
         "(work_key=? OR (resource_id<>'' AND resource_id=?) OR (origin=? AND source_ref<>'' AND source_ref=?))",
         (uid, wk, rk, origin, ref),
     ).fetchall()
-    if upgrade:
+    if upgrade or additional_copy:
         # The sole exception to the work lock is a *completed* older copy of
         # this very item. Never relax resource, source, receipt or migration locks.
         matches = [r for r in matches if not (
-            r["state"] == "completed" and r["item_id"] == original and r["work_key"] == wk
-            and r["resource_id"] != rk and r["target_mark"] != mark and not r["migration_hold"]
+            r["state"] == "completed" and r["item_id"] == (original or additional_copy) and r["work_key"] == wk
+            and r["resource_id"] != rk and (not upgrade or r["target_mark"] != mark) and not r["migration_hold"]
             and (r["origin"], r["source_ref"]) != (origin, ref)
         )]
     if len(matches) > 1 or matches and matches[0]["work_key"] != wk:

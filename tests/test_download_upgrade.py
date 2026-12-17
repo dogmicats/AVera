@@ -5,7 +5,7 @@ import json
 import pytest
 
 from server.downloads import action_scope, assistant_scope, queue as q
-from test_download_center import LEFT, RIGHT, ED, attach, connect, now, put, txn
+from test_download_center import LEFT, RIGHT, ED, attach, connect, now, put, txn, pair_library, indexed_file
 from test_source_clues import KEY, HINT
 from test_subscription_inventory import api, _catalog, _source
 
@@ -44,6 +44,7 @@ def env(api):
     _source(ctx, iid, KEY + "-UC", ["破解", "中字", "4K"])
     provider = attach(ctx)
     connect(client)
+    pair_library(client, ctx)
     ctx.downloads.dispatch.enabled = True
     return ctx, entry, provider, iid
 
@@ -95,9 +96,9 @@ def test_upgrade_requires_owner_grant_and_observed_target(env):
     assert now(ctx, task)["state"] == "running"
     provider.query = dict(state="downloaded", progress=100)
     assert now(ctx, task)["state"] == "downloaded"
-    _source(ctx, iid, KEY + "_restored_wm", online=False)
+    indexed_file(ctx, iid, KEY + "_restored_wm", online=False)
     assert now(ctx, task)["state"] == "downloaded"
-    _source(ctx, iid, KEY + "_restored_wm")
+    indexed_file(ctx, iid, KEY + "_restored_wm")
     done = now(ctx, task)
     assert done["state"] == "completed" and done["item_id"] == iid
     assert len(sent(provider)) == 1
@@ -164,7 +165,7 @@ def test_lost_receipt_never_retries_and_old_version_cannot_confirm(env):
     grant(ctx, False)
     task = ctx.downloads.dispatch.step(1, task["task_id"], check_revision=task["revision"])
     assert task["state"] == "needs_review" and len(sent(handler)) == 1
-    _source(ctx, iid, KEY + "_restored")
+    indexed_file(ctx, iid, KEY + "_restored")
     task = ctx.downloads.dispatch.step(1, task["task_id"], check_revision=task["revision"])
     assert task["state"] == "completed" and len(sent(handler)) == 1
 

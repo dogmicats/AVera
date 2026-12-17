@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from server.db.canonical import is_junk_ad_video, parse_media_identity
+from server.db.canonical import is_domain_companion, is_junk_ad_video, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_enrichment import resolve_cn_studio_by_code
 from server.domains.local_metadata import match_creator_folder, parse_local_metadata, register_local_creators, rekey_local_item
@@ -800,6 +800,12 @@ class LocalDirProvider:
                 except OSError:
                     file_stat = None
                     file_size = 0
+                if is_domain_companion(file_path, file_size):
+                    # The parent number identifies the package, not this clip.
+                    # Decide from the existing stat before opening any video.
+                    skipped_sidecar_files += 1
+                    seen_paths.add(norm_path)
+                    continue
                 media_info = {"container": ext.lstrip(".")}
                 if file_stat and is_cloud_mount:
                     media_info["mount_stamp_ns"] = file_stat.st_mtime_ns

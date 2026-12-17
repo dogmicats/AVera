@@ -1,7 +1,7 @@
 """Session-only download controls, never an arbitrary provider RPC relay."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
+from server.downloads import inboxes
 from server.downloads.providers import Unavailable
 from server.rbac import assert_can_download
 
@@ -80,12 +81,64 @@ class RoutePreference(_Payload):
     previous: str = Field(max_length=49)
 
 
-class PoolPick(_Payload):
-    item_id: int = Field(ge=1, le=2**53 - 1)
+class LinkInput(_Payload):
     selected_uri: str = Field(min_length=1, max_length=8192)
+    item_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
+    catalog_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
+    canonical_key: str = Field(default="", max_length=180)
+    origin: Literal["manual", "sniff", "discovery"] = "manual"
+    title: str = Field(default="", max_length=240)
+
+
+class LinkIDs(_Payload):
+    ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(min_length=1, max_length=50)
+
+
+class LinkQuery(_Payload):
+    q: str = Field(default="", max_length=128)
+    limit: int = Field(default=30, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=2**31 - 1)
+
+
+class SelectionDraft(_Payload):
+    item_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
+    selected_uri: str = Field(default="", max_length=8192)
+    link_id: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+    folder_key: str = Field(default="", max_length=120)
     provider: str = Field(min_length=1, max_length=49)
     use_route: bool = False
     selection_revision: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+
+
+class PoolPick(SelectionDraft):
+    plan_revision: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+
+
+class PreviewList(_Payload):
+    picks: list[SelectionDraft] = Field(min_length=1, max_length=50)
+
+
+class DirectoryRule(_Payload):
+    source: str = Field(default="", max_length=30)
+    decision: str = Field(default="", max_length=30)
+    purpose: str = Field(default="", max_length=30)
+    marks: list[Annotated[str, Field(max_length=20)]] = Field(default_factory=list, max_length=12)
+    key: str = Field(min_length=1, max_length=120)
+
+
+class LibraryPair(_Payload):
+    revision: str = Field(pattern=r"^[a-f0-9]{32}$")
+    key: str = Field(min_length=1, max_length=120)
+    library_id: int | None = Field(ge=1, le=2**53 - 1)
+
+
+class FolderSettings(_Payload):
+    revision: str = Field(pattern=r"^[a-f0-9]{32}$")
+    action: Literal["rules", "add", "remove"]
+    key: str = Field(default="", max_length=120)
+    folder_id: str = Field(default="", max_length=120)
+    label: str = Field(default="", max_length=36)
+    rules: list[DirectoryRule] = Field(default_factory=list, max_length=25)
 
 
 def build_downloads_router():
@@ -106,14 +159,50 @@ def build_downloads_router():
     def download_choices(me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.choices(me.user_id)
 
+    @router.post("/links/save")
+    def save_link(data: LinkInput, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.links.save(me.user_id, **data.model_dump())
+
+    @router.post("/links/list")
+    def saved_links(data: LinkQuery, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.links.listing(me.user_id, data.q, data.offset, data.limit)
+
+    @router.post("/links/copy")
+    def copy_links(data: LinkIDs, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.links.copy(me.user_id, data.ids)
+
+    @router.post("/links/remove")
+    def remove_links(data: LinkIDs, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.links.remove(me.user_id, data.ids)
+
     @router.post("/routes")
     def update_download_route(data: RoutePreference, me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.route(me.user_id, data.protocol, data.provider, data.previous)
 
+    @router.post("/preview")
+    def preview_selection(data: PreviewList, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.planning.preview(me.user_id, [item.model_dump() for item in data.picks])
+
+    @router.get("/providers/{provider}/inboxes")
+    def incoming_folders(provider: str, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return inboxes.manage(ctx.downloads, me.user_id, provider)
+
+    @router.post("/providers/{provider}/inboxes")
+    def pair_library(provider: str, data: LibraryPair, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return inboxes.manage(ctx.downloads, me.user_id, provider, data.model_dump())
+
+    @router.get("/providers/{provider}/places")
+    def list_places(provider: str, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.directories.preferences(me.user_id, provider)
+
+    @router.post("/providers/{provider}/places")
+    def edit_places(provider: str, data: FolderSettings, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.directories.preferences(me.user_id, provider, operation=data.model_dump(),
+                                                     session=me.session_id)
+
     @router.post("/selections")
     def select_download(data: PoolPick, me=Depends(_writer), ctx=Depends(get_ctx)):
-        return ctx.downloads.from_pool(me.user_id, data.item_id, data.selected_uri, data.provider,
-                                       use_route=data.use_route, selection_revision=data.selection_revision)
+        return ctx.downloads.planning.select(me.user_id, **data.model_dump())
 
     @router.post("/tasks/{task_id}")
     def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):

@@ -16,10 +16,12 @@ import {
   Search,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import {
+  cancelLocalCopy,
   controlLocalCopies,
   discardLocalCopy,
   fetchBatchCopyPreview,
@@ -34,15 +36,21 @@ import {
   type LocalCopyJob,
 } from '@/api/localCopies';
 import {
+  canCancelLocalCopy,
   computeCopyPercent,
   COPY_SOURCE_KIND_LABEL,
   formatCopyEta,
   formatCopyRate,
+  formatLocalCopyDirection,
   formatLocalCopyError,
   formatSafeFileName,
   getLocalCopiesUserScope,
+  getLocalCopyCheckingNote,
   isActiveLocalCopyState,
+  isCancelPendingLocalCopy,
+  isPausingLocalCopy,
   LOCAL_COPY_STATE_LABEL,
+  LocalCopyCancelConfirm,
   LocalCopyJobCard,
   sanitizeCopyMessage,
   usePageVisible,
@@ -198,7 +206,7 @@ export const LocalCopyManager: React.FC<{ onGoSources: () => void }> = ({ onGoSo
 const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, authUser, capabilities, transportCfg, captureSession } = useApp();
+  const { pushToast, authUser, capabilities, transportCfg, captureSession, bossMode } = useApp();
   const pageVisible = usePageVisible();
 
   const isAdmin =
@@ -214,7 +222,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const [selectedJobIds, setSelectedJobIds] = useState<Set<string>>(() => new Set());
   const [pausingMap, setPausingMap] = useState<Record<string, boolean>>({});
   const [retryingMap, setRetryingMap] = useState<Record<string, boolean>>({});
+  const [cancellingMap, setCancellingMap] = useState<Record<string, boolean>>({});
   const [discardingMap, setDiscardingMap] = useState<Record<string, boolean>>({});
+  const [confirmCancelCurrent, setConfirmCancelCurrent] = useState(false);
   const [batchControlling, setBatchControlling] = useState<'pause' | 'retry' | null>(null);
   const [controlReceipt, setControlReceipt] = useState<ControlReceiptState | null>(null);
 
@@ -237,7 +247,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
 
   const pausingRef = useRef<Set<string>>(new Set());
   const retryingRef = useRef<Set<string>>(new Set());
+  const cancellingRef = useRef<Set<string>>(new Set());
   const discardingRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const bossModeRef = useRef(Boolean(bossMode));
+  bossModeRef.current = Boolean(bossMode);
   const batchControlLockRef = useRef(false);
   const batchSubmitLockRef = useRef(false);
   const batchReqSeqRef = useRef(0);
@@ -252,7 +266,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       abortBatchRequest();
     };
   }, []);
@@ -285,10 +301,13 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       if (!data?.can_manage) return false;
       const activeByQueue = Boolean(data.queue?.current || (data.queue?.waiting ?? 0) > 0);
       const activeByCount = (data.counts?.active ?? 0) > 0;
-      const activeByJobs = Boolean(
-        data.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing)),
+      const hasCancelPending = Boolean(
+        data.queue?.current?.cancel_pending || data.jobs?.some((j) => Boolean(j.cancel_pending)),
       );
-      if (data.queue?.current?.pausing) return 900;
+      const activeByJobs = Boolean(
+        data.jobs?.some((j) => isActiveLocalCopyState(j.state) || Boolean(j.pausing) || Boolean(j.cancel_pending)),
+      );
+      if (data.queue?.current?.pausing || hasCancelPending) return 900;
       if (activeByQueue || activeByCount || activeByJobs) return 2500;
       // A different client can resume this account's jobs while this tab stays open.
       return data.queue ? 12_000 : false;
@@ -304,8 +323,23 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const jobs = useMemo(() => (Array.isArray(listData?.jobs) ? listData.jobs : []), [listData?.jobs]);
   const counts = listData?.counts;
   const queue = listData?.queue;
-  const currentJob = queue?.current && ['copying', 'checking', 'indexing'].includes(queue.current.state) ? queue.current : null;
+  const currentJob =
+    queue?.current && queue.current.state !== 'ready' && queue.current.state !== 'cancelled'
+      ? queue.current
+      : null;
   const hasMoreList = Boolean(listData?.has_more);
+
+  useEffect(() => {
+    setConfirmCancelCurrent(false);
+  }, [
+    currentJob?.job_id,
+    currentJob?.generation,
+    currentJob?.can_cancel,
+    currentJob?.cancel_pending,
+    currentJob?.state,
+    canManage,
+    bossMode,
+  ]);
 
   // Auto-select target ONLY when there is exactly one configured target; invalidate if current target disappears
   useEffect(() => {
@@ -340,6 +374,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       if (prev.size === 0) return prev;
       const controllable = new Set<string>();
       for (const j of jobs) {
+        if (j.state === 'cancelled' || j.cancel_pending) continue;
         if ((j.can_pause && !j.pausing) || j.can_retry) {
           controllable.add(j.job_id);
         }
@@ -392,11 +427,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   }, [jobs, currentJob, qc]);
 
   const pausableOnPage = useMemo(
-    () => jobs.filter((j) => Boolean(j.can_pause && !j.pausing)),
+    () => jobs.filter((j) => Boolean(j.can_pause && !j.pausing && !j.cancel_pending && j.state !== 'cancelled')),
     [jobs],
   );
   const retryableOnPage = useMemo(
-    () => jobs.filter((j) => Boolean(j.can_retry)),
+    () => jobs.filter((j) => Boolean(j.can_retry && !j.cancel_pending && j.state !== 'cancelled')),
     [jobs],
   );
   const selectedPausableIds = useMemo(
@@ -797,7 +832,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
 
   // Single-job handlers
   const handlePauseJob = async (job: LocalCopyJob) => {
-    if (!canManage || !job.can_pause || job.pausing || pausingRef.current.has(job.job_id)) return;
+    if (!canManage || !job.can_pause || job.pausing || job.cancel_pending || job.state === 'cancelled' || pausingRef.current.has(job.job_id)) return;
     const isSameSession = captureSession();
     pausingRef.current.add(job.job_id);
     setPausingMap((prev) => ({ ...prev, [job.job_id]: true }));
@@ -832,7 +867,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   };
 
   const handleRetryJob = async (job: LocalCopyJob) => {
-    if (!canManage || !job.can_retry || retryingRef.current.has(job.job_id)) return;
+    if (!canManage || !job.can_retry || job.cancel_pending || job.state === 'cancelled' || retryingRef.current.has(job.job_id)) return;
     const isSameSession = captureSession();
     retryingRef.current.add(job.job_id);
     setRetryingMap((prev) => ({ ...prev, [job.job_id]: true }));
@@ -857,6 +892,61 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         delete next[job.job_id];
         return next;
       });
+    }
+  };
+
+  const handleCancelJob = async (job: LocalCopyJob): Promise<boolean> => {
+    if (!canManage || bossModeRef.current || !canCancelLocalCopy(job) || cancellingRef.current.has(job.job_id)) {
+      return false;
+    }
+    const isSameSession = captureSession();
+    cancellingRef.current.add(job.job_id);
+    setCancellingMap((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      const updated = await cancelLocalCopy(job);
+      if (!mountedRef.current || !isSameSession() || bossModeRef.current) return false;
+      setSelectedJobIds((prev) => {
+        if (!prev.has(job.job_id)) return prev;
+        const next = new Set(prev);
+        next.delete(job.job_id);
+        return next;
+      });
+      if (updated?.state === 'cancelled') {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已取消本地保存并清理暂存，云端原件不受影响'),
+          'accent',
+        );
+      } else if (updated?.cancel_pending) {
+        pushToast(
+          sanitizeCopyMessage(updated.message, '已阻止入库，等待读取退出后清理暂存'),
+          'info',
+        );
+      } else {
+        pushToast(sanitizeCopyMessage(updated?.message, '已提交取消请求，正在同步状态'), 'info');
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
+        job.item_id > 0
+          ? qc.invalidateQueries({ queryKey: ['local-copies', 'item', job.item_id, userScope] })
+          : Promise.resolve(),
+      ]);
+      return true;
+    } catch (e) {
+      if (!mountedRef.current || !isSameSession() || bossModeRef.current) return false;
+      pushToast(formatLocalCopyError(e, '取消保存失败，请刷新任务状态后重试'), 'danger');
+      if (e instanceof TransportError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] });
+      }
+      return false;
+    } finally {
+      cancellingRef.current.delete(job.job_id);
+      if (mountedRef.current) {
+        setCancellingMap((prev) => {
+          const next = { ...prev };
+          delete next[job.job_id];
+          return next;
+        });
+      }
     }
   };
 
@@ -980,25 +1070,57 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const savableFilms = typeof batchPreview?.total === 'number' ? batchPreview.total : 0;
   const skippedFilms = Math.max(0, matchedFilms - savableFilms);
   const currentPageNum = Math.floor(listOffset / LIST_PAGE_SIZE) + 1;
-  const controllableOnPageCount = jobs.filter((j) => Boolean((j.can_pause && !j.pausing) || j.can_retry)).length;
+  const controllableOnPageCount = jobs.filter((j) =>
+    Boolean(j.state !== 'cancelled' && !j.cancel_pending && ((j.can_pause && !j.pausing) || j.can_retry)),
+  ).length;
 
+  const currentCancelPending = isCancelPendingLocalCopy(currentJob);
+  const currentPausing = isPausingLocalCopy(currentJob);
+  const currentActive = Boolean(currentJob && isActiveLocalCopyState(currentJob.state));
   const currentJobPct = currentJob ? computeCopyPercent(currentJob.bytes_done, currentJob.bytes_total) : null;
-  const currentJobRate = currentJob?.state === 'copying' && !currentJob.pausing ? formatCopyRate(currentJob.rate_bps) : '';
-  const currentJobEta = currentJob?.state === 'copying' && !currentJob.pausing ? formatCopyEta(currentJob.eta_seconds) : '';
+  const currentJobRate =
+    currentJob?.state === 'copying' && !currentPausing && !currentCancelPending
+      ? formatCopyRate(currentJob.rate_bps)
+      : '';
+  const currentJobEta =
+    currentJob?.state === 'copying' && !currentPausing && !currentCancelPending
+      ? formatCopyEta(currentJob.eta_seconds)
+      : '';
   const currentJobStateLabel = currentJob
-    ? currentJob.pausing
-      ? '正在暂停'
-      : (LOCAL_COPY_STATE_LABEL[currentJob.state] ?? '处理中')
+    ? currentCancelPending
+      ? '正在取消'
+      : currentPausing
+        ? '正在暂停'
+        : (LOCAL_COPY_STATE_LABEL[currentJob.state] ?? '处理中')
     : '';
   const currentJobTitle = currentJob
     ? sanitizeCopyMessage(currentJob.title, currentJob.item_id > 0 ? `影片 #${currentJob.item_id}` : '本地保存任务')
     : '';
   const currentJobLabel = currentJob ? sanitizeCopyMessage(currentJob.label, '') : '';
-  const currentJobTarget = currentJob ? sanitizeCopyMessage(currentJob.target_name, '') : '';
-  const currentCanPause = Boolean(canManage && currentJob && currentJob.can_pause && !currentJob.pausing);
-  const currentBusy = Boolean(
-    currentJob && (pausingMap[currentJob.job_id] || retryingMap[currentJob.job_id] || discardingMap[currentJob.job_id]),
+  const currentJobDirection = currentJob ? formatLocalCopyDirection(currentJob.method, currentJob.target_name) : '';
+  const currentJobRawMessage = currentJob ? sanitizeCopyMessage(currentJob.message, '') : '';
+  const currentCanPause = Boolean(
+    canManage && currentJob && currentJob.can_pause && !currentPausing && !currentCancelPending,
   );
+  const currentCanRetry = Boolean(
+    canManage && currentJob && currentJob.can_retry && !currentCancelPending,
+  );
+  const currentCanCancel = Boolean(canManage && !bossMode && canCancelLocalCopy(currentJob));
+  const currentBusy = Boolean(
+    currentJob &&
+      (pausingMap[currentJob.job_id] ||
+        retryingMap[currentJob.job_id] ||
+        cancellingMap[currentJob.job_id] ||
+        discardingMap[currentJob.job_id]),
+  );
+  const currentCheckingNote =
+    currentJob &&
+    (currentJob.state === 'checking' || currentJob.state === 'indexing') &&
+    !currentCancelPending &&
+    !currentCanPause &&
+    !currentCanCancel
+      ? currentJobRawMessage || getLocalCopyCheckingNote(currentJob)
+      : '';
   const queueNextTitles = Array.isArray(queue?.next_titles)
     ? queue.next_titles
         .slice(0, 3)
@@ -1024,7 +1146,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       {/* 顶部紧凑队列总览与「批量保存」入口 */}
       <section className="glass-card p-4 sm:p-5 space-y-3 border-[var(--stroke-hi)]">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="min-w-0 basis-full sm:flex-1 space-y-0.5">
             <h2 className="text-base font-bold text-white">本地保存</h2>
             <p className="text-[11px] text-[var(--text-dim)]">
               网盘存到运行 AVera 的电脑或 NAS，保留网盘原件。
@@ -1056,17 +1178,21 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
             {currentJob ? (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="min-w-0 basis-full md:flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span
                         className={[
                           'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0',
-                          currentJob.pausing
-                            ? 'bg-white/[0.08] text-[var(--gold)]'
-                            : 'bg-[var(--soft)] text-[var(--ink)]',
+                          currentJob.state === 'failed'
+                            ? 'bg-white/[0.08] text-[var(--danger)]'
+                            : currentCancelPending || currentPausing || currentJob.state === 'paused'
+                              ? 'bg-white/[0.08] text-[var(--gold)]'
+                              : 'bg-[var(--soft)] text-[var(--ink)]',
                         ].join(' ')}
                       >
-                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        {currentActive || currentPausing || currentCancelPending ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : null}
                         {currentJobStateLabel}
                       </span>
                       {currentJob.item_id > 0 ? (
@@ -1083,8 +1209,8 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                       {currentJobLabel ? (
                         <span className="text-[11px] text-[var(--text-dim)] break-words">· {currentJobLabel}</span>
                       ) : null}
-                      {currentJobTarget ? (
-                        <span className="text-[11px] text-[var(--text-dim)]">· 目标：{currentJobTarget}</span>
+                      {currentJobDirection ? (
+                        <span className="text-[11px] text-[var(--text-dim)] break-words">· {currentJobDirection}</span>
                       ) : null}
                     </div>
 
@@ -1093,7 +1219,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                         <span className="text-[var(--ink)] font-medium">
                           {formatBytes(currentJob.bytes_done) || '0 B'} / {formatBytes(currentJob.bytes_total)}
                           {currentJobPct !== null ? ` (${currentJobPct}%)` : ''}
-                          {currentJobPct === 100 && currentJob.state === 'copying'
+                          {currentJobPct === 100 && currentJob.state === 'copying' && !currentCancelPending
                             ? ' · 待校验入库'
                             : currentJob.state === 'checking'
                               ? ' · 校验后入库'
@@ -1115,7 +1241,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 max-w-full">
                     {currentCanPause ? (
                       <GlassCapsule
                         size="sm"
@@ -1128,6 +1254,41 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                           <PauseCircle className="w-3 h-3" />
                         )}
                         {pausingMap[currentJob.job_id] ? '暂停中…' : '暂停'}
+                      </GlassCapsule>
+                    ) : null}
+                    {currentCanRetry ? (
+                      <GlassCapsule
+                        size="sm"
+                        disabled={currentBusy}
+                        onClick={() => void handleRetryJob(currentJob)}
+                      >
+                        {retryingMap[currentJob.job_id] ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <PlayCircle className="w-3 h-3 text-[var(--ink)]" />
+                        )}
+                        {retryingMap[currentJob.job_id]
+                          ? '提交中…'
+                          : currentJob.verify_only
+                            ? '重新核对'
+                            : (currentJob.resume_bytes ?? 0) > 0
+                              ? '继续复制'
+                              : '重新复制'}
+                      </GlassCapsule>
+                    ) : null}
+                    {currentCanCancel ? (
+                      <GlassCapsule
+                        size="sm"
+                        active={confirmCancelCurrent}
+                        disabled={currentBusy}
+                        onClick={() => setConfirmCancelCurrent((v) => !v)}
+                      >
+                        {cancellingMap[currentJob.job_id] ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <XCircle className="w-3 h-3" />
+                        )}
+                        {cancellingMap[currentJob.job_id] ? '取消中…' : '取消保存'}
                       </GlassCapsule>
                     ) : null}
                     {currentJob.item_id > 0 ? (
@@ -1144,10 +1305,37 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 {currentJobPct !== null ? (
                   <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                      className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-300 ${currentJob.state === 'paused' || currentCancelPending ? 'opacity-55' : ''}`}
                       style={{ width: `${currentJobPct}%` }}
                     />
                   </div>
+                ) : null}
+
+                {currentCancelPending ? (
+                  <div className="text-[11px] text-[var(--gold)] leading-relaxed break-words">
+                    {currentJobRawMessage || '已阻止入库，等待读取退出后清理暂存'}
+                  </div>
+                ) : currentJob.state === 'failed' && currentJobRawMessage ? (
+                  <div className="text-[11px] text-[var(--danger)] leading-relaxed break-words">
+                    {currentJobRawMessage}
+                  </div>
+                ) : currentCheckingNote ? (
+                  <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
+                    {currentCheckingNote}
+                  </div>
+                ) : currentJobRawMessage && currentJobRawMessage !== currentJobStateLabel ? (
+                  <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
+                    {currentJobRawMessage}
+                  </div>
+                ) : null}
+
+                {confirmCancelCurrent && currentCanCancel && !bossMode ? (
+                  <LocalCopyCancelConfirm
+                    job={currentJob}
+                    cancelling={Boolean(cancellingMap[currentJob.job_id])}
+                    onConfirm={() => handleCancelJob(currentJob)}
+                    onClose={() => setConfirmCancelCurrent(false)}
+                  />
                 ) : null}
 
               </div>
@@ -1867,7 +2055,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
               </div>
             ) : (
               <span className="text-[11px] text-[var(--text-faint)]">
-                可批量暂停和继续，清理暂存需要逐项确认。
+                可批量暂停和继续，取消保存与清理暂存需要逐项确认。
               </span>
             )}
           </div>
@@ -1951,7 +2139,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         ) : (
           <div className="space-y-2.5">
             {jobs.map((job) => {
-              const controllable = Boolean((job.can_pause && !job.pausing) || job.can_retry);
+              const controllable = Boolean(
+                job.state !== 'cancelled' && !job.cancel_pending && ((job.can_pause && !job.pausing) || job.can_retry),
+              );
               if (currentJob && job.job_id === currentJob.job_id) {
                 return (
                   <div
@@ -1974,7 +2164,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                           className="w-3.5 h-3.5 accent-[var(--accent)] cursor-pointer shrink-0"
                         />
                       ) : null}
-                      <span className="text-[var(--ink)] font-medium">当前处理中</span>
+                      <span className={currentCancelPending ? 'text-[var(--gold)] font-medium' : 'text-[var(--ink)] font-medium'}>
+                        {currentCancelPending ? '正在取消' : '当前处理中'}
+                      </span>
                       <span className="text-[var(--text-dim)]">进度与快捷操作见上方队列总览</span>
                     </div>
                   </div>
@@ -1986,14 +2178,17 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                   job={job}
                   showTitle
                   canManage={canManage}
+                  bossMode={Boolean(bossMode)}
                   selectable={controllable}
                   selected={selectedJobIds.has(job.job_id)}
                   onToggleSelect={toggleJobSelected}
                   pausingAction={Boolean(pausingMap[job.job_id])}
                   retrying={Boolean(retryingMap[job.job_id])}
+                  cancelling={Boolean(cancellingMap[job.job_id])}
                   discarding={Boolean(discardingMap[job.job_id])}
                   onPause={(j) => void handlePauseJob(j)}
                   onRetry={(j) => void handleRetryJob(j)}
+                  onCancel={(j) => handleCancelJob(j)}
                   onDiscard={(j) => handleDiscardJob(j)}
                   onOpenItem={(iid) => navigate(`/item/${iid}?tab=files`)}
                   onPlayReady={(j) => {

@@ -196,6 +196,33 @@ def test_session_bound_login_directory_tokens_no_secrets_and_owner_lock(api):
     assert "original-" not in out.text and "not-for-browser" not in out.text and "login_id" not in out.text
 
 
+def pair_library(client, ctx, *, provider=LEFT, key="default", library="sample", root="/sample"):
+    from server.db.connection import utc_now_iso
+    with ctx.db.catalog_db() as c:
+        iid = c.execute(
+            "INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at)"
+            " VALUES(?,?,'local',?,?,?,?)",
+            (library, "云端样例", root, '{"is_cloud_mount":true}', utc_now_iso(), utc_now_iso()),
+        ).lastrowid
+    url = BASE + "/providers/" + provider + "/inboxes"
+    initial = client.get(url)
+    assert initial.is_success
+    data = dict(revision=initial.json()["revision"], key=key, library_id=iid)
+    response = client.post(url, json=data)
+    assert response.is_success, response.text
+    assert client.post(url, json=data).status_code == 409
+    return iid
+
+
+def indexed_file(ctx, iid, name, *, online=True, library="sample", size=620):
+    from server.providers.base import upsert_catalog_source
+    with ctx.db.catalog_db() as c:
+        return upsert_catalog_source(
+            c, item_id=iid, provider="local", library_key=library, file_path=f"/{library}/{name}.mp4",
+            file_size=size, is_online=online,
+        )
+
+
 def test_dispatch_receipt_owner_restrictions_and_real_source_required(api):
     client, ctx = api
     service = attach(ctx)
@@ -218,10 +245,18 @@ def test_dispatch_receipt_owner_restrictions_and_real_source_required(api):
     assert now(ctx, item)["state"] == "downloaded"
     _source(ctx, iid, "missing", online=False)
     assert now(ctx, item)["state"] == "downloaded"
-    _source(ctx, iid, "here")
+    indexed_file(ctx, iid, "elsewhere", library="other")
+    assert now(ctx, item)["state"] == "downloaded"
+    item_data = client.get(BASE).json()["items"][0]
+    assert item_data["match_state"] == "mapping" and "不触发扫描" in item_data["check_hint"]
+    pair_library(client, ctx)
+    assert now(ctx, item)["state"] == "downloaded"
+    assert client.get(BASE).json()["items"][0]["match_state"] == "indexed"
+    indexed_file(ctx, iid, "here")
     assert now(ctx, item)["state"] == "completed"
     reply = client.get(BASE + "?tab=completed")
     assert reply.json()["total"] == 1 and "magnet" not in reply.text and "receipt" not in reply.text
+    assert reply.json()["items"][0]["matched_item_id"] == iid
     assert [op for op, _ in service.calls].count("submit") == 2
 
 
