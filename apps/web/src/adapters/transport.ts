@@ -475,6 +475,9 @@ class TransportAdapterImpl {
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const abort = () => controller.abort();
+    if (rest.signal?.aborted) abort();
+    else rest.signal?.addEventListener('abort', abort, { once: true });
     try {
       const resp = await fetch(url, {
         ...rest,
@@ -520,6 +523,7 @@ class TransportAdapterImpl {
       }
       throw new TransportError(0, err instanceof Error ? err.message : '无法连接到 AVera 服务');
     } finally {
+      rest.signal?.removeEventListener('abort', abort);
       window.clearTimeout(timer);
     }
   }

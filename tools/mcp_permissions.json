@@ -597,6 +597,8 @@
       "POST /api/v1/downloads/preview",
       "POST /api/v1/downloads/providers/{provider}/inboxes",
       "POST /api/v1/downloads/providers/{provider}/places",
+      "POST /api/v1/downloads/receivers/{provider}/enable",
+      "POST /api/v1/downloads/providers/{provider}/connect",
       "POST /api/v1/downloads/providers/{provider}/destination",
       "POST /api/v1/downloads/providers/{provider}/folders",
       "POST /api/v1/downloads/providers/{provider}/login",

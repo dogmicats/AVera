@@ -546,6 +546,31 @@ class AveraApiClient {
   bool get isConfigured => lanUrl.isNotEmpty || wanUrl.isNotEmpty;
   bool get hasAuth => token.isNotEmpty;
 
+  /// Verified HTTPS is required for credentialed receiver connect;
+  /// plain HTTP is exempted strictly for local loopback addresses.
+  static bool isTrustedConnectTransportUri(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty || uri.userInfo.isNotEmpty) return false;
+    if (scheme == 'https') return true;
+    if (scheme == 'http') {
+      return host == 'localhost' ||
+          host == '127.0.0.1' ||
+          host == '::1' ||
+          host == '[::1]';
+    }
+    return false;
+  }
+
+  bool get isSecureConnectTransport {
+    if (!isConfigured) return false;
+    try {
+      return isTrustedConnectTransportUri(_uri('/api/v1/health'));
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Stable server + auth session fingerprint for stale-response & cross-account guards.
   String get sessionKey {
     final hasPair = lanUrl.isNotEmpty || wanUrl.isNotEmpty;
@@ -1417,5 +1442,68 @@ class AveraApiClient {
       },
     );
     return DownloadSelectionResult.fromJson(res);
+  }
+
+  /// Dedicated current-session request for connecting an account-auth download
+  /// provider: requires verified HTTPS (or loopback), disables redirects,
+  /// disables caching, never retries on timeout, and never echoes inputs.
+  Future<Map<String, dynamic>> connectDownloadProvider({
+    required String providerId,
+    required String expectedSessionKey,
+    required String driver,
+    required String endpoint,
+    required String username,
+    required String password,
+    required String otp,
+    required String revision,
+    required bool confirm,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    if (!hasAuth || sessionKey != expectedSessionKey) {
+      throw ApiException(401, '');
+    }
+    final cleanId = providerId.trim();
+    if (cleanId.isEmpty || !confirm) {
+      throw ApiException(400, '');
+    }
+    final uri = _uri(
+      '/api/v1/downloads/providers/${Uri.encodeComponent(cleanId)}/connect',
+    );
+    if (!isTrustedConnectTransportUri(uri)) {
+      throw ApiException(400, '');
+    }
+    final req = http.Request('POST', uri)
+      ..followRedirects = false
+      ..maxRedirects = 0
+      ..headers.addAll({
+        ..._headers(jsonBody: true),
+        'Cache-Control': 'no-store',
+        'Pragma': 'no-cache',
+      })
+      ..body = jsonEncode(<String, dynamic>{
+        'endpoint': endpoint,
+        'username': username,
+        'password': password,
+        'otp': otp,
+        'driver': driver,
+        'revision': revision,
+        'confirm': true,
+      });
+    final streamed = await _client.send(req).timeout(timeout);
+    final resp = await http.Response.fromStream(streamed).timeout(timeout);
+    if (!hasAuth || sessionKey != expectedSessionKey) {
+      throw ApiException(401, '');
+    }
+    if (resp.statusCode >= 300 && resp.statusCode < 400) {
+      throw ApiException(resp.statusCode, '');
+    }
+    if (resp.statusCode >= 400) {
+      throw ApiException(resp.statusCode, '');
+    }
+    final text = utf8.decode(resp.bodyBytes);
+    if (text.trim().isEmpty) return const <String, dynamic>{};
+    final decoded = jsonDecode(text);
+    if (decoded is Map<String, dynamic>) return decoded;
+    return const <String, dynamic>{};
   }
 }

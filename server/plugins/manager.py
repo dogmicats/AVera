@@ -76,6 +76,7 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
         "actions": [a for a in data["actions"] if isinstance(a, dict)] if isinstance(data.get("actions"), list) else [],
         "purposes": purposes.normalized(data.get("purposes")),
         "hooks": data.get("hooks") if isinstance(data.get("hooks"), list) else [],
+        **({"download_adapter": True} if data.get("download_adapter") is True else {}),
         "default_enabled": bool(data.get("default_enabled", True)),
     }
 
@@ -152,7 +153,7 @@ class PluginManager:
 
     def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "", version: str = "",
                   declarations: list[dict] | None = None,
-                  registrations: set[str] | None = None, code_digest: str = "") -> SimpleNamespace:
+                  registrations: set[str] | None = None, code_digest: str = "", bundled_receiver: bool = False) -> SimpleNamespace:
         labels = registrations if registrations is not None else set()
 
         def ingest_creator_trends(items: list[dict], *, source_name: str = "",
@@ -225,8 +226,15 @@ class PluginManager:
             return self._upgrade_center.enqueue(conn, payload, plugin_id=plugin_id, mark=target_mark,
                                                 registration=declared_upgrades.get(key))
 
-        def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr") -> None:
-            if authorization not in ("qr", "external"):
+        def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr",
+                                       drivers=(), instructions="") -> None:
+            # An external plugin can never solicit credentials through the host.
+            if authorization == "account":
+                if not bundled_receiver or provider_id != plugin_id:
+                    raise PermissionError("仅随应用提供的受信接收器支持账号连接。")
+                if not (1 <= len(drivers) <= 20 and all(isinstance(s, str) and 0 < len(s) <= 40 for s in drivers)):
+                    raise ValueError("请检查云盘驱动列表。")
+            elif authorization not in ("qr", "external"):
                 raise ValueError("请选择扫码或在外部完成授权。")
             if not isinstance(provider_id, str) or not _SLUG_RE.fullmatch(provider_id) or not callable(handler):
                 raise ValueError("下载服务需要有效标识和处理函数。")
@@ -237,6 +245,7 @@ class PluginManager:
                 "revision": stamp(plugin_id, provider_id, version, config, code_digest, authorization),
                 "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
                 "authorization": authorization,
+                **({"drivers": list(drivers), "instructions": str(instructions)[:300]} if authorization == "account" else {}),
             }
 
         def register_action(action_id: str, fn: Any) -> None:
@@ -541,6 +550,49 @@ class PluginManager:
             register_wash_filter=register_wash_filter,
         )
 
+    @staticmethod
+    def _is_bundled_receiver(pid, folder, entry):
+        base = Path(__file__).resolve().parent / "available" / pid
+        return bool(_SLUG_RE.fullmatch(pid) and Path(folder).absolute() == base and
+                    Path(entry).resolve() == base / "plugin.py" and
+                    (base / "manifest.json").resolve() == base / "manifest.json")
+
+    @staticmethod
+    def available_receivers(c):
+        # Return installed, disabled adapters only. Do not enumerate external
+        # plugin names, optional packages that were removed, paths or configs.
+        options = []
+        for row in c.execute(
+                "SELECT plugin_id,source_path,manifest_json FROM plugin_registry "
+                "WHERE source_type='builtin_example' AND status='disabled' AND enabled=0 "
+                "AND json_valid(manifest_json) AND json_extract(manifest_json,'$.download_adapter')=1"):
+            manifest = json.loads(row["manifest_json"])
+            pid, directory = row["plugin_id"], Path(row["source_path"])
+            if directory.absolute() == Path(__file__).resolve().parent / "available" / pid:
+                options.append(dict(id=pid, name=manifest["name"], description=manifest["description"]))
+        return options
+
+    @_installation_change
+    def enable_receiver(self, pid):
+        with self.db.user_db() as c:
+            if not any(d["id"] == pid for d in self.available_receivers(c)):
+                raise PermissionError
+        # Re-check the actual installation before enabling. A separately
+        # installed extension with a matching identifier is not a substitute.
+        for kind, folder in self._discover_dirs():
+            if folder.name != pid:
+                continue
+            if kind != "builtin_example" or not self._is_bundled_receiver(pid, folder, folder / "plugin.py"):
+                raise PermissionError
+            manifest = validate_plugin_manifest(json.loads((folder / "manifest.json").read_text("utf-8")))
+            if manifest["id"] != pid or not manifest.get("download_adapter") or manifest["entry"] != "plugin.py":
+                raise PermissionError
+            self.update_plugin(pid, enabled=True)
+            if self._download_providers.get(pid, {}).get("authorization") != "account":
+                raise ValueError("接收插件未能正常启用。")
+            return {"ok": True}
+        raise PermissionError
+
     def _discover_dirs(self) -> list[tuple[str, Path]]:
         dirs: list[tuple[str, Path]] = []
         seen_ids: set[str] = set()
@@ -629,7 +681,9 @@ class PluginManager:
                     if callable(setup_fn):
                         setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"], version=manifest["version"],
                                                 declarations=manifest["actions"], registrations=labels,
-                                                code_digest=hashlib.sha256(entry_file.read_bytes()).hexdigest()))
+                                                code_digest=hashlib.sha256(entry_file.read_bytes()).hexdigest(),
+                                                bundled_receiver=bool(manifest.get("download_adapter")
+                                                    and self._is_bundled_receiver(pid, pdir, entry_file))))
                     if labels:
                         manifest["_registered_purposes"] = sorted(labels)
                     self._loaded_modules[pid] = mod

@@ -21,6 +21,7 @@ import {
   startLogin,
 } from '@/api/downloads';
 import type { Destination, DownloadProvider, LoginStatus } from '@/api/downloads';
+import { AccountConnect } from './AccountConnect';
 import { FolderRules } from './FolderRules';
 import { InboxPair } from './InboxPair';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
@@ -647,7 +648,7 @@ export function ProviderAccess({
   const handleStartLogin = useCallback(
     async (provider: DownloadProvider) => {
       if (disabled || isBossMode || actionLockRef.current) return;
-      if (provider.authorization === 'external') return;
+      if (provider.authorization === 'external' || provider.authorization === 'account') return;
       if (provider.state.trim().toLowerCase() === 'unavailable') return;
       const isSameSession = captureSession();
       const displayName = formatProviderName(provider);
@@ -929,7 +930,9 @@ export function ProviderAccess({
       {providers.map((provider) => {
         const displayName = formatProviderName(provider);
         const external = provider.authorization === 'external';
+        const accountAuth = provider.authorization === 'account';
         const externalWaiting = external && provider.state === 'waiting_login';
+        const accountWaiting = accountAuth && provider.state === 'waiting_login';
         const externalChecked =
           provider.connection_checked === true ||
           (provider.connection_checked === undefined &&
@@ -942,14 +945,22 @@ export function ProviderAccess({
                 ? '尚未检测到外部服务登录状态。请检查外部服务是否已完成授权，完成后返回再点击「检查连接」。'
                 : '如果已在外部服务登录，先检查连接。连接后在这里选保存目录。',
             }
-          : formatProviderState(provider.state);
+          : accountWaiting
+            ? {
+                ...formatProviderState(provider.state),
+                label: '待连接账号',
+                hint: provider.account_setup
+                  ? '请点击「连接账号」按提示验证本人服务信息，连接后在这里选保存目录。'
+                  : '当前服务尚未下发账号连接配置。',
+              }
+            : formatProviderState(provider.state);
         const isRefreshing =
           busyAction?.kind === 'refresh' && busyAction.providerId === provider.id;
         const isStartingLogin =
           busyAction?.kind === 'login' && busyAction.providerId === provider.id;
         const isAnyBusy = busyAction !== null || disabled || isBossMode;
         const activeQr =
-          !external && !isBossMode && loginSession && loginSession.providerId === provider.id
+          !external && !accountAuth && !isBossMode && loginSession && loginSession.providerId === provider.id
             ? loginSession
             : null;
         const feedback =
@@ -1050,7 +1061,16 @@ export function ProviderAccess({
                   </span>
                 </button>
 
-                {!external && !stateMeta.unavailable && (
+                {accountAuth && provider.account_setup && !stateMeta.unavailable && (
+                  <AccountConnect
+                    provider={provider}
+                    setup={provider.account_setup}
+                    disabled={isAnyBusy}
+                    onProviderUpdated={onProviderUpdated}
+                  />
+                )}
+
+                {!external && !accountAuth && !stateMeta.unavailable && (
                   <button
                     type="button"
                     disabled={isAnyBusy}
@@ -1072,7 +1092,7 @@ export function ProviderAccess({
               </div>
             </div>
 
-            {stateMeta.hint && (external || provider.state !== 'waiting_login') && (
+            {stateMeta.hint && (external || accountAuth || provider.state !== 'waiting_login') && (
               <p
                 className="rounded-lg border px-3 py-2 text-xs"
                 style={

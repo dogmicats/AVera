@@ -31,11 +31,35 @@ export interface DownloadTask {
 }
 export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'prioritize' | 'normalize' | 'check';
 export type DownloadTab = 'active' | 'review' | 'completed' | 'all';
+export interface AccountSetup {
+  revision: string;
+  drivers: string[];
+  instructions: string;
+}
+export interface InstallableReceiver {
+  id: string;
+  name: string;
+  description: string;
+}
+export interface AccountConnectPayload {
+  endpoint: string;
+  username: string;
+  password: string;
+  otp: string;
+  driver: string;
+  revision: string;
+  confirm: true;
+}
+export interface AccountConnectResult {
+  connected: boolean;
+  provider?: DownloadProvider;
+  reason?: string;
+}
 export interface DownloadProvider {
   id: string;
   name: string;
   state: string;
-  authorization?: 'qr' | 'external';
+  authorization?: 'qr' | 'external' | 'account';
   connection_checked?: boolean;
   account_label?: string;
   quota_total?: number;
@@ -44,6 +68,7 @@ export interface DownloadProvider {
   destinations: { key: string; label: string; name: string; description?: string; custom?: boolean }[];
   place_rules?: boolean;
   inbox_mapping?: boolean;
+  account_setup?: AccountSetup;
 }
 export type DownloadProtocol = 'magnet' | 'ed2k';
 export type Routing = Partial<Record<DownloadProtocol, string>>;
@@ -73,6 +98,7 @@ export interface DownloadList {
   counts: Record<DownloadTab, number>;
   total: number;
   providers: DownloadProvider[];
+  installable?: InstallableReceiver[];
   dispatch_enabled: boolean;
   edition_check_in?: number | null;
   edition_dispatch?: { target_mark: string; delayed: boolean }[];
@@ -100,6 +126,19 @@ export const pollLogin = (provider: string, loginId: string) =>
   send<LoginStatus>(providerPath(provider) + '/login/poll', { login_id: loginId });
 export const refreshDownloadProvider = (provider: string) =>
   send<DownloadProvider>(providerPath(provider) + '/status', {});
+export const enableDownloadReceiver = (id: string) =>
+  send<Record<string, unknown>>('/receivers/' + encodeURIComponent(id) + '/enable', {});
+export function connectDownloadProvider(
+  provider: string,
+  payload: AccountConnectPayload,
+  signal?: AbortSignal,
+): Promise<AccountConnectResult> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return transport.request<AccountConnectResult>(
+    base + providerPath(provider) + '/connect',
+    { method: 'POST', body: JSON.stringify(payload), redirect: 'error', signal, timeoutMs: 38000 },
+  );
+}
 export interface Destination { id: string; name: string }
 export const listDownloadFolders = (provider: string, parent: string) =>
   send<{ items: Destination[] }>(providerPath(provider) + '/folders', { parent_id: parent || '0' });

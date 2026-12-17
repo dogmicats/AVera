@@ -1,0 +1,14 @@
+{
+  "id": "openlist_cloud",
+  "name": "OpenList 云下载",
+  "version": "1.0.0",
+  "slot": "actions",
+  "default_enabled": false,
+  "download_adapter": true,
+  "purposes": ["transfer"],
+  "description": "供已有 OpenList 4.2.10 服务和云盘挂载的用户使用。将本人确认的链接交给云盘，在下载中心核对进度。普通挂载保存不需要此插件。",
+  "author": "AVera",
+  "entry": "plugin.py",
+  "actions": [],
+  "hooks": []
+}

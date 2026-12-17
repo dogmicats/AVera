@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
@@ -60,6 +60,16 @@ class _Payload(BaseModel):
 class TaskAction(_Payload):
     action: Literal["pause", "resume", "cancel", "prioritize", "normalize", "check"]
     revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class AccountConnection(_Payload):
+    endpoint: str = Field(min_length=1, max_length=320)
+    username: str = Field(min_length=1, max_length=96)
+    password: SecretStr = Field(min_length=1, max_length=512)
+    otp: SecretStr = Field(default=SecretStr(""), max_length=16)
+    driver: str = Field(min_length=1, max_length=40)
+    confirm: bool
+    revision: str = Field(min_length=1, max_length=100)
 
 
 class LoginPoll(_Payload):
@@ -213,6 +223,25 @@ def build_downloads_router():
     @router.post("/tasks/{task_id}")
     def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.change(me.user_id, task_id, data.action, data.revision)
+
+    @router.post("/receivers/{provider}/enable")
+    def enable_adapter(provider: str, data: _Payload, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.upgrades import _operator
+        _operator()
+        if not me.is_admin or ctx.downloads.dispatch.upgrades_only:
+            raise PermissionError
+        return ctx.plugins.enable_receiver(provider)
+
+    @router.post("/providers/{provider}/connect")
+    def connect_account(provider: str, data: AccountConnection, request: Request,
+                        me=Depends(_writer), ctx=Depends(get_ctx)):
+        if not me.is_admin or not data.confirm or ctx.downloads.dispatch.upgrades_only:
+            raise PermissionError
+        loopback = ("127.0.0.1", "::1", "localhost")
+        if request.url.scheme != "https" and not (request.client and request.client.host in loopback
+                                                  and request.url.hostname in loopback):
+            raise PermissionError
+        return ctx.downloads.access.connect(me.user_id, provider, data)
 
     @router.post("/providers/{provider}/login")
     def provider_login(provider: str, data: _Payload, me=Depends(_writer), ctx=Depends(get_ctx)):

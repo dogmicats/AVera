@@ -21,6 +21,17 @@ DEFAULT_DIRECTORY = "default"
 PROTOCOLS = ("magnet", "ed2k")
 
 
+CONNECTION_HINT = {
+    "endpoint": "请填写服务的 HTTPS 地址，去掉登录信息、参数与页面路径。",
+    "auth": "未能登录。请核对普通账号、密码和本次验证码。",
+    "permission": "请使用单独的普通账号，限定在对应云盘目录，只授予写入和离线下载权限。",
+    "driver": "该目录没有启用所选云盘的离线下载，请在服务中检查挂载和离线下载工具。",
+    "account_mismatch": "原任务仍属于先前的账号和目录。请使用原连接，不能用新账号接管。",
+    "unsupported": "服务未返回可识别的连接信息，请检查版本和授权。",
+    "offline": "服务暂不可达。请检查地址、证书和网络。原账号未改动。",
+}
+
+
 class Unavailable(Exception):
     """A provider could not give a verifiable reply."""
 
@@ -114,6 +125,9 @@ class InteractiveServices:
             if self.upgrades and self.upgrades.center.dispatch.upgrades_only:
                 if not self._destinations(c, uid, provider):
                     raise Unavailable
+            if entry.get("authorization") == "account":
+                from server.downloads.upgrades import _admin
+                _admin(c, uid)
             bound = account(c, uid, provider)
         return entry, bound
 
@@ -140,6 +154,9 @@ class InteractiveServices:
             out["place_rules"] = True
             if private and c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin":
                 out["inbox_mapping"] = True
+                if entry.get("authorization") == "account" and not scoped:
+                    out["account_setup"] = dict(revision=entry["revision"], drivers=entry["drivers"],
+                                                instructions=entry["instructions"])
         if not private:
             return out
         if bound:
@@ -245,6 +262,24 @@ class InteractiveServices:
             )
             q.ready_after_change(c, uid, provider, restricted=bool(self.upgrades and self.upgrades.center.dispatch.upgrades_only))
             return self.describe(c, uid, provider, entry, private=True)
+
+    def connect(self, uid, provider, data):
+        from server.downloads.upgrades import _operator
+        _operator()
+        with self.guard(uid, provider):
+            entry, bound = self._entry(uid, provider)
+            if (entry.get("authorization") != "account" or entry.get("revision") != data.revision
+                    or data.driver not in entry["drivers"]):
+                raise PermissionError
+            result = call(entry, "connect", uid, account_ref=bound.get("account_ref", ""),
+                          endpoint=data.endpoint.strip(), username=data.username.strip(), driver=data.driver,
+                          password=data.password.get_secret_value(), otp=data.otp.get_secret_value())
+            self._unchanged(provider, entry)
+            if result["state"] not in BOUND:
+                reason = CONNECTION_HINT.get(result.get("code"), CONNECTION_HINT["unsupported"])
+                return dict(connected=False, reason=reason)
+            account_info = self._remember(uid, provider, entry, result, interactive=True)
+            return dict(connected=True, provider=account_info)
 
     def status(self, uid, provider, *, interactive=True):
         with self.guard(uid, provider):

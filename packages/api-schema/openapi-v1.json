@@ -29606,6 +29606,106 @@
         }
       }
     },
+    "/api/v1/downloads/receivers/{provider}/enable": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Enable Adapter",
+        "operationId": "enable_adapter_api_v1_downloads_receivers__provider__enable_post",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/providers/{provider}/connect": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Connect Account",
+        "operationId": "connect_account_api_v1_downloads_providers__provider__connect_post",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountConnection"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/downloads/providers/{provider}/login": {
       "post": {
         "tags": [
@@ -35019,6 +35119,65 @@
           "target_library_key"
         ],
         "title": "SpaceTarget"
+      },
+      "AccountConnection": {
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "maxLength": 320,
+            "minLength": 1,
+            "title": "Endpoint"
+          },
+          "username": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "format": "password",
+            "title": "Password",
+            "writeOnly": true
+          },
+          "otp": {
+            "type": "string",
+            "maxLength": 16,
+            "format": "password",
+            "title": "Otp",
+            "default": "",
+            "writeOnly": true
+          },
+          "driver": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Driver"
+          },
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm"
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "endpoint",
+          "username",
+          "password",
+          "driver",
+          "confirm",
+          "revision"
+        ],
+        "title": "AccountConnection"
       }
     }
   }

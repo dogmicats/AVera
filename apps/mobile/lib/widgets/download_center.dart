@@ -5,6 +5,7 @@ import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import 'download_arrivals.dart';
+import 'download_connect.dart';
 import 'download_services.dart';
 import 'local_copies.dart';
 import 'stored_links.dart';
@@ -109,6 +110,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   String _editionNotice = '';
   List<_Task> _items = const [];
   List<DownloadProviderInfo> _providers = const [];
+  List<DownloadInstallableReceiver> _installable = const [];
+  String? _enablingReceiverId;
   Map<String, int> _counts = const {};
   Map<String, String> _routes = const {};
   DownloadSelectionPolicy? _selection;
@@ -124,7 +127,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (key == _sessionKey) return;
     _sessionKey = key; _seq++; _tab = 'active'; _offset = 0; _total = 0; _savedCount = 0;
     _dispatchEnabled = true; _restricted = false; _hasSelection = false; _linkShelf = false; _intentPreview = false; _completedView = false;
-    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _counts = const {};
+    _editionNotice = ''; _canDownload = true; _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {};
     _routes = const {}; _selection = null; _busy.clear();
     _err = authed ? null : _Err.unauth; _loading = authed;
     if (authed) _load(fromLifecycle: true);
@@ -137,7 +140,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     if (!app.isLoggedIn || !app.api.hasAuth) {
       if (!fromLifecycle && mounted) {
         setState(() {
-          _items = const []; _providers = const []; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
           _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = ''; _loading = false; _err = _Err.unauth;
         });
@@ -151,7 +154,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final rawItems = data['items'];
       if (rawItems is! List) {
         setState(() {
-          _items = const []; _providers = const []; _routes = const {}; _selection = null;
+          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _routes = const {}; _selection = null;
           _savedCount = 0; _linkShelf = false; _intentPreview = false; _completedView = false; _loading = false; _err = _Err.unsupported;
         });
         return;
@@ -174,13 +177,14 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final restricted = data['restricted'] == true;
       final selection = restricted ? DownloadSelectionPolicy.fromJson(data['selection']) : null;
       final providers = parseDownloadProviders(data['providers']);
+      final installable = parseInstallableReceivers(data['installable']);
       final linkShelf = data['link_shelf'] == true;
       final intentPreview = data['intent_preview'] == true;
       final completedView = data['completed_view'] == true;
       final rawSaved = data['saved_count'];
       final savedCount = rawSaved is num && rawSaved > 0 ? rawSaved.toInt() : 0;
       setState(() {
-        _items = parsed; _providers = providers; _counts = counts; _routes = routes; _total = total;
+        _items = parsed; _providers = providers; _installable = installable; _counts = counts; _routes = routes; _total = total;
         _dispatchEnabled = data['dispatch_enabled'] is bool ? data['dispatch_enabled'] as bool : true;
         _restricted = restricted;
         _selection = selection;
@@ -203,7 +207,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
       final err = _classify(e);
       setState(() {
         if (err == _Err.unauth || err == _Err.forbidden) {
-          _items = const []; _providers = const []; _counts = const {}; _routes = const {};
+          _items = const []; _providers = const []; _installable = const []; _enablingReceiverId = null; _counts = const {}; _routes = const {};
           _selection = null; _total = 0; _savedCount = 0; _restricted = false; _hasSelection = false;
           _linkShelf = false; _intentPreview = false; _completedView = false; _editionNotice = '';
         }
@@ -346,7 +350,8 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
   }
 
   Future<void> _showConnectToolGuide(AveraPalette pal) async {
-    if (_providers.isNotEmpty) {
+    final app = AveraAppScope.of(context);
+    if (_providers.isNotEmpty || (app.isAdmin && _installable.isNotEmpty)) {
       await _openServices();
       return;
     }
@@ -386,14 +391,52 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     }
   }
 
-  Future<void> _openServices() async {
+  Future<void> _enableReceiver(DownloadInstallableReceiver receiver) async {
+    final app = AveraAppScope.of(context);
     final session = _sessionKey;
-    if (session == null || !_canDownload || _providers.isEmpty) return;
+    if (session == null ||
+        !app.isLoggedIn ||
+        !app.api.hasAuth ||
+        !app.isAdmin ||
+        _enablingReceiverId != null) {
+      return;
+    }
+    try {
+      final outcome = await confirmAndEnableReceiver(
+        context: context,
+        receiver: receiver,
+        beforeSend: () {
+          if (!mounted || session != _sessionKey || _enablingReceiverId != null) return false;
+          setState(() => _enablingReceiverId = receiver.id);
+          return true;
+        },
+      );
+      if (!mounted || session != _sessionKey) return;
+      if (outcome.enabled) {
+        _toast('已启用「${receiver.displayName}」，请进入下载服务连接账号并选择目录');
+        await _load(silent: true);
+      } else if (outcome.error != null) {
+        _toast(outcome.error!);
+      }
+    } finally {
+      if (mounted && session == _sessionKey) {
+        setState(() => _enablingReceiverId = null);
+      }
+    }
+  }
+
+  Future<void> _openServices() async {
+    final app = AveraAppScope.of(context);
+    final session = _sessionKey;
+    final canOpen =
+        _providers.isNotEmpty || (app.isAdmin && _installable.isNotEmpty);
+    if (session == null || !_canDownload || !canOpen) return;
     var changed = false;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => DownloadServicesPage(
           initialProviders: _providers,
+          initialInstallable: app.isAdmin ? _installable : const [],
           onChanged: (updated) {
             changed = true;
             if (!mounted || session != _sessionKey) return;
@@ -515,7 +558,7 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             ]),
           ),
           if (_err == null && _canDownload && _providers.isNotEmpty) _servicesEntry(pal),
-          if (_err == null && _canDownload && _providers.isEmpty && _items.isNotEmpty) _noServiceEntry(pal),
+          if (_err == null && _canDownload && _providers.isEmpty && _items.isNotEmpty) _noServiceEntry(pal, app),
           if (_loading && _items.isNotEmpty)
             LinearProgressIndicator(minHeight: 2, backgroundColor: pal.cardHi, valueColor: AlwaysStoppedAnimation<Color>(pal.accent)),
           Expanded(child: RefreshIndicator(color: pal.accent, onRefresh: () => _load(silent: true), child: _body(pal, app))),
@@ -564,7 +607,9 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
     );
   }
 
-  Widget _noServiceEntry(AveraPalette pal) => Padding(
+  Widget _noServiceEntry(AveraPalette pal, AveraAppState app) {
+    final hasInstallable = app.isAdmin && _installable.isNotEmpty;
+    return Padding(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
         child: InkWell(
           onTap: () => _showConnectToolGuide(pal),
@@ -577,15 +622,15 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: AveraTokens.stroke, width: 0.75),
             ),
-            child: const Row(
+            child: Row(
               children: [
-                Icon(Icons.extension_outlined, size: 18, color: AveraTokens.textDim),
-                SizedBox(width: 10),
+                const Icon(Icons.extension_outlined, size: 18, color: AveraTokens.textDim),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
+                      const Text(
                         '连接云下载服务',
                         style: TextStyle(
                           color: AveraTokens.textPrimary,
@@ -593,23 +638,26 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      SizedBox(height: 3),
+                      const SizedBox(height: 3),
                       Text(
-                        '当前未附网盘下载器，可由管理员通过 MCP 安装兼容插件',
+                        hasInstallable
+                            ? '当前有可选接收插件，可进入启用并连接本人账号'
+                            : '当前未附网盘下载器，可由管理员通过 MCP 安装兼容插件',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: AveraTokens.textDim, fontSize: 12),
+                        style: const TextStyle(color: AveraTokens.textDim, fontSize: 12),
                       ),
                     ],
                   ),
                 ),
-                SizedBox(width: 6),
-                Icon(Icons.chevron_right, size: 18, color: AveraTokens.textDim),
+                const SizedBox(width: 6),
+                const Icon(Icons.chevron_right, size: 18, color: AveraTokens.textDim),
               ],
             ),
           ),
         ),
       );
+  }
 
   Widget _servicesEntry(AveraPalette pal) {
     final attention = _providers.where((p) => p.needsAttention).length;
@@ -759,6 +807,15 @@ class _DownloadCenterPageState extends State<DownloadCenterPage> {
             ),
           ],
         ),
+        if (noService && isAdmin && _installable.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          InstallableReceiversSection(
+            receivers: _installable,
+            busyId: _enablingReceiverId,
+            disabled: _loading,
+            onEnable: _enableReceiver,
+          ),
+        ],
       ],
     );
   }

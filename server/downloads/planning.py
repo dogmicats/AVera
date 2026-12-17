@@ -93,6 +93,9 @@ class Planning:
                 raise Unavailable
         if not q.matches(c, uid, pid, entry):
             raise Unavailable
+        if entry.get("authorization") == "account":
+            from server.downloads.upgrades import _admin
+            _admin(c, uid)
         return proof, slot, entry
 
     def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="",

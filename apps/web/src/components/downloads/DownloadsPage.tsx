@@ -26,7 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
-import { changeDownload, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
+import { changeDownload, enableDownloadReceiver, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
 import type {
   DownloadAction,
   DownloadList,
@@ -34,6 +34,7 @@ import type {
   DownloadState,
   DownloadTab,
   DownloadTask,
+  InstallableReceiver,
 } from '@/api/downloads';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { RoutePreferences } from './RoutePreferences';
@@ -607,10 +608,38 @@ function CloudDownloads({
   }, []);
 
   const [focusProvider, setFocusProvider] = useState<{ id: string; token: number } | null>(null);
+  const [confirmEnable, setConfirmEnable] = useState<InstallableReceiver | null>(null);
+  const [enablingId, setEnablingId] = useState<string | null>(null);
 
   useEffect(() => {
     setFocusProvider(null);
+    setConfirmEnable(null);
   }, [sessionKey, isBossMode]);
+
+  const handleConfirmEnableReceiver = useCallback(async () => {
+    if (!isAdmin || !authUser || !confirmEnable || actionLockRef.current || enablingId) return;
+    const target = confirmEnable;
+    const isSameSession = captureSession();
+    actionLockRef.current = true;
+    setEnablingId(target.id);
+    try {
+      await enableDownloadReceiver(target.id);
+      if (!mountedRef.current || !isSameSession()) return;
+      setConfirmEnable(null);
+      pushToast(`已启用「${target.name}」，请继续连接本人账号并选择保存目录`, 'accent');
+      transfersChanged();
+      await fetchList(tabRef.current, offsetRef.current, {
+        allowRewind: true,
+        showToastOnError: false,
+      });
+    } catch {
+      if (!mountedRef.current || !isSameSession()) return;
+      pushToast('启用接收插件失败，请刷新后重试', 'danger');
+    } finally {
+      actionLockRef.current = false;
+      if (mountedRef.current) setEnablingId(null);
+    }
+  }, [isAdmin, authUser, confirmEnable, enablingId, captureSession, pushToast, fetchList]);
 
   const handleOpenSettingsPanel = useCallback(() => {
     setSettingsOpen(true);
@@ -1074,13 +1103,13 @@ function CloudDownloads({
                       <ProviderAccess
                         providers={data.providers}
                         onProviderUpdated={handleProviderUpdated}
-                        disabled={busyAction !== null}
+                        disabled={busyAction !== null || enablingId !== null}
                         focusProviderId={focusProvider?.id ?? null}
                         focusToken={focusProvider?.token ?? 0}
                       />
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[var(--text-dim)]">
                         <span>
-                          扫码或检查连接 → 选择云端文件夹
+                          连接账号或检查连接 → 选择云端文件夹
                           {linkShelfEnabled ? ' → 从链接收藏确认下载' : ''}
                         </span>
                         <div className="flex flex-wrap items-center gap-2">
@@ -1105,7 +1134,7 @@ function CloudDownloads({
                         </div>
                       </div>
                     </>
-                  ) : (
+                  ) : !(isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode) ? (
                     <div className="flex flex-col gap-3 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
                       <p className="text-xs text-[var(--text-dim)] leading-relaxed">
                         当前没有可用的云下载插件。可请管理员安装兼容插件，也可以先收藏链接，复制到常用软件里下载。
@@ -1119,6 +1148,85 @@ function CloudDownloads({
                           <span>查看可用插件</span>
                         </Link>
                       )}
+                    </div>
+                  ) : null}
+
+                  {isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode && (
+                    <div className={`space-y-2.5 ${data.providers.length > 0 ? 'border-t border-[var(--stroke)] pt-2.5' : ''}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[var(--ink)]">可启用的本机接收插件</span>
+                        {data.providers.length === 0 && (
+                          <Link
+                            to="/admin?tab=plugins&sub=downloads"
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-dim)] hover:underline"
+                          >
+                            <Settings className="h-3 w-3 text-[var(--gold)]" />
+                            <span>查看可用插件</span>
+                          </Link>
+                        )}
+                      </div>
+                      <div className="space-y-2">
+                        {data.installable.map((item) => (
+                          <div key={item.id} className="flex flex-col gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-xs font-semibold text-[var(--ink)] break-words">{item.name}</div>
+                              {item.description && <p className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{item.description}</p>}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || enablingId !== null}
+                              onClick={() => setConfirmEnable(item)}
+                              className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-lg border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
+                              style={{ borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)', backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)' }}
+                            >
+                              启用
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {isAdmin && confirmEnable && !isBossMode && (
+                    <div
+                      role="region"
+                      aria-label="确认启用接收插件"
+                      className="space-y-2 rounded-xl border p-3 text-xs"
+                      style={{
+                        borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                        backgroundColor: 'color-mix(in srgb, var(--gold) 9%, transparent)',
+                      }}
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
+                        <div className="min-w-0 space-y-1">
+                          <p className="font-semibold text-[var(--ink)] break-words">
+                            确认启用「{confirmEnable.name}」？
+                          </p>
+                          <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                            启用后将对本机所有账号开启该接收插件；各账号本人仍需连接账号并选定目录，不会自动发送任何下载任务。
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={enablingId !== null}
+                          onClick={() => setConfirmEnable(null)}
+                          className="min-h-[32px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={enablingId !== null}
+                          onClick={() => void handleConfirmEnableReceiver()}
+                          className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                        >
+                          {enablingId !== null && <Loader2 className="h-3 w-3 animate-spin" />}
+                          <span>{enablingId !== null ? '启用中' : '确认启用'}</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -9,6 +9,7 @@ import '../core/app_state.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import 'download_arrivals.dart';
+import 'download_connect.dart';
 import 'folder_rules.dart';
 
 AveraPalette _servicesPaletteOf(BuildContext context) =>
@@ -113,6 +114,7 @@ class DownloadProviderInfo {
     this.destinations = const [],
     this.placeRules = false,
     this.inboxMapping = false,
+    this.accountSetup,
   });
 
   final String id, name, state, authorization, accountLabel;
@@ -121,9 +123,12 @@ class DownloadProviderInfo {
   final List<DownloadDestinationInfo> destinations;
   final bool placeRules;
   final bool inboxMapping;
+  final DownloadAccountSetup? accountSetup;
 
   String get normalizedState => state.trim().toLowerCase();
   bool get isExternal => authorization == 'external';
+  bool get isAccount => authorization == 'account';
+  bool get canConnectAccount => isAccount && accountSetup != null && !isUnavailable;
   bool get isUnavailable => normalizedState == 'unavailable';
   bool get isWaitingLogin => normalizedState == 'waiting_login';
   bool get isWaitingDestination =>
@@ -151,6 +156,7 @@ class DownloadProviderInfo {
         destinations: List<DownloadDestinationInfo>.unmodifiable(next),
         placeRules: placeRules,
         inboxMapping: inboxMapping,
+        accountSetup: accountSetup,
       );
 
   String get displayName {
@@ -168,6 +174,9 @@ class DownloadProviderInfo {
     final id = '${raw['id'] ?? ''}'.trim();
     if (id.isEmpty) return null;
     final auth = '${raw['authorization'] ?? ''}'.trim().toLowerCase();
+    final normalizedAuth = auth == 'external'
+        ? 'external'
+        : (auth == 'qr' ? 'qr' : (auth == 'account' ? 'account' : ''));
     final dests = <DownloadDestinationInfo>[];
     if (raw['destinations'] is List) {
       for (final item in raw['destinations'] as List) {
@@ -179,7 +188,7 @@ class DownloadProviderInfo {
       id: id,
       name: '${raw['name'] ?? ''}'.trim(),
       state: '${raw['state'] ?? ''}'.trim(),
-      authorization: auth == 'external' ? 'external' : (auth == 'qr' ? 'qr' : ''),
+      authorization: normalizedAuth,
       accountLabel: '${raw['account_label'] ?? ''}'.trim(),
       connectionChecked: raw['connection_checked'] is bool ? raw['connection_checked'] as bool : null,
       quotaTotal: _optNonNegInt(raw['quota_total']),
@@ -188,6 +197,9 @@ class DownloadProviderInfo {
       destinations: List<DownloadDestinationInfo>.unmodifiable(dests),
       placeRules: raw['place_rules'] == true,
       inboxMapping: raw['inbox_mapping'] == true,
+      accountSetup: normalizedAuth == 'account'
+          ? DownloadAccountSetup.fromJson(raw['account_setup'])
+          : null,
     );
   }
 }
@@ -210,6 +222,13 @@ enum _Tone { neutral, gold, danger }
     return p.connectionChecked == true
         ? (label: '待授权', hint: '请在接收工具中完成本人授权，再点「检查连接」。', tone: _Tone.gold)
         : (label: '待检查连接', hint: '工具可能已经配好。先点「检查连接」，连接后再选云端目录。', tone: _Tone.gold);
+  }
+  if (p.isAccount && p.isWaitingLogin) {
+    return (
+      label: '待连接',
+      hint: '请由管理员点击「连接账号」完成本人连接，连接后再手动选择保存目录。',
+      tone: _Tone.gold,
+    );
   }
   return switch (p.normalizedState) {
     'ready' => (label: '已就绪', hint: '', tone: _Tone.neutral),
@@ -286,10 +305,12 @@ class DownloadServicesPage extends StatefulWidget {
     super.key,
     required this.initialProviders,
     required this.onChanged,
+    this.initialInstallable = const [],
   });
 
   final List<DownloadProviderInfo> initialProviders;
   final ValueChanged<DownloadProviderInfo?> onChanged;
+  final List<DownloadInstallableReceiver> initialInstallable;
 
   @override
   State<DownloadServicesPage> createState() => _DownloadServicesPageState();
@@ -299,6 +320,8 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
   String _sessionKey = '';
   bool _appResumed = true;
   late List<DownloadProviderInfo> _providers;
+  late List<DownloadInstallableReceiver> _installable;
+  String? _enablingReceiverId;
 
   bool _actionLocked = false;
   String? _busyKind, _busyProviderId, _busyDestKey;
@@ -316,6 +339,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
   void initState() {
     super.initState();
     _providers = List<DownloadProviderInfo>.from(widget.initialProviders);
+    _installable = List<DownloadInstallableReceiver>.from(widget.initialInstallable);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -338,7 +362,10 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     final authed = app.isLoggedIn && app.api.hasAuth;
     if (_sessionKey.isEmpty) {
       _sessionKey = nextKey;
-      if (!authed) _providers = const [];
+      if (!authed) {
+        _providers = const [];
+        _installable = const [];
+      }
       return;
     }
     if (nextKey != _sessionKey || !authed) {
@@ -404,16 +431,23 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     }
     _actionLocked = false;
     _busyKind = _busyProviderId = _busyDestKey = null;
+    _enablingReceiverId = null;
     if (mounted) {
       setState(() {
         _qrSession = null;
         if (clearFeedback) _feedback = null;
-        if (clearProviders) _providers = const [];
+        if (clearProviders) {
+          _providers = const [];
+          _installable = const [];
+        }
       });
     } else {
       _qrSession = null;
       if (clearFeedback) _feedback = null;
-      if (clearProviders) _providers = const [];
+      if (clearProviders) {
+        _providers = const [];
+        _installable = const [];
+      }
     }
   }
 
@@ -516,8 +550,8 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
   }
 
   Future<void> _startLogin(DownloadProviderInfo provider) async {
-    // Hard guard: never invoke login or poll for external-auth or unavailable providers.
-    if (provider.isExternal || provider.isUnavailable) return;
+    // Hard guard: never invoke login or poll for external-auth, account-auth, or unavailable providers.
+    if (provider.isExternal || provider.isAccount || provider.isUnavailable) return;
     if (_actionLocked || !_sameSession(_sessionKey) || !_appResumed) return;
 
     final app = AveraAppScope.of(context);
@@ -596,7 +630,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     int seq,
     String capturedSession,
   ) {
-    if (provider.isExternal) return;
+    if (provider.isExternal || provider.isAccount) return;
     _stopPolling();
     if (expiresAtMs - DateTime.now().millisecondsSinceEpoch <= 500) {
       if (mounted && seq == _loginSeq) _endQrWithFeedback(provider.id, _Tone.gold, _kExpiredMsg);
@@ -698,6 +732,101 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     _stopCountdown();
     _loginSeq++;
     setState(() => _qrSession = null);
+  }
+
+  Future<void> _reloadFromDownloads(String captured) async {
+    if (!mounted || !_sameSession(captured) || !_appResumed) return;
+    final app = AveraAppScope.of(context);
+    try {
+      final data = await app.api.getJson(
+        '/api/v1/downloads',
+        query: const {'tab': 'active', 'offset': '0', 'limit': '1'},
+      );
+      if (!mounted || !_sameSession(captured) || !_appResumed) return;
+      final nextProviders = parseDownloadProviders(data['providers']);
+      final nextInstallable = parseInstallableReceivers(data['installable']);
+      setState(() {
+        _providers = nextProviders;
+        _installable = nextInstallable;
+      });
+    } catch (_) {
+      // Keep current list on transient reload failure; parent refreshes on return.
+    }
+  }
+
+  Future<void> _enableReceiver(DownloadInstallableReceiver receiver) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isAdmin ||
+        _actionLocked ||
+        _enablingReceiverId != null ||
+        !_sameSession(_sessionKey) ||
+        !_appResumed) {
+      return;
+    }
+    final captured = _sessionKey;
+    final seq = ++_actionSeq;
+    try {
+      final outcome = await confirmAndEnableReceiver(
+        context: context,
+        receiver: receiver,
+        beforeSend: () {
+          if (!mounted || seq != _actionSeq || !_appResumed || !_sameSession(captured)) return false;
+          _enablingReceiverId = receiver.id;
+          _setBusy('enable', providerId: receiver.id);
+          return true;
+        },
+      );
+      if (!mounted || seq != _actionSeq || !_sameSession(captured)) return;
+      if (outcome.enabled) {
+        widget.onChanged(null);
+        await _reloadFromDownloads(captured);
+        if (!mounted || seq != _actionSeq || !_sameSession(captured)) return;
+        _toast('已启用「${receiver.displayName}」，每位管理员需单独连接并手动选目录');
+      } else if (outcome.error != null) {
+        _toast(outcome.error!);
+      }
+    } finally {
+      if (seq == _actionSeq) {
+        _enablingReceiverId = null;
+        _setBusy(null);
+      }
+    }
+  }
+
+  Future<void> _openAccountConnect(DownloadProviderInfo provider) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isAdmin ||
+        !provider.canConnectAccount ||
+        _actionLocked ||
+        !_sameSession(_sessionKey) ||
+        !_appResumed) {
+      return;
+    }
+    final captured = _sessionKey;
+    final result = await Navigator.of(context).push<DownloadConnectResult>(
+      MaterialPageRoute<DownloadConnectResult>(
+        builder: (_) => DownloadConnectPage(provider: provider),
+      ),
+    );
+    if (result == null || !result.connected || !mounted || !_sameSession(captured)) {
+      return;
+    }
+    final updated = result.provider;
+    if (updated != null && updated.id == provider.id) {
+      _applyProviderUpdate(updated);
+    } else {
+      widget.onChanged(null);
+    }
+    await _reloadFromDownloads(captured);
+    if (!mounted || !_sameSession(captured)) return;
+    setState(() {
+      _feedback = _ProviderFeedback(
+        provider.id,
+        _Tone.neutral,
+        '账号已连接，请在下方手动选择保存目录；已收藏的链接不会自动发送。',
+      );
+    });
+    _toast('${provider.displayName} 已连接，请手动选择保存目录');
   }
 
   Future<void> _openInboxMapping(DownloadProviderInfo provider) async {
@@ -1244,30 +1373,64 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                 ),
               )
             : _providers.isEmpty
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
+                ? (app.isAdmin && _installable.isNotEmpty
+                    ? ListView(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
                         children: [
-                          Text(
-                            '当前未附网盘下载器',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AveraTokens.textPrimary, fontSize: 15, fontWeight: FontWeight.w600),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: pal.card,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                            ),
+                            child: const Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(padding: EdgeInsets.only(top: 1), child: Icon(Icons.info_outline, size: 15, color: AveraTokens.textDim)),
+                                SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    '当前尚未启用接收服务。管理员可在下方按需启用可选插件，启用后需各自连接并手动选目录。',
+                                    style: TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                          SizedBox(height: 8),
-                          Text(
-                            '可向可信开发者取得兼容插件，交由管理员从 MCP 安装；脚本属于高级自建方式，未装下载器也可先在下载中心保存链接。',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
+                          const SizedBox(height: 12),
+                          InstallableReceiversSection(
+                            receivers: _installable,
+                            busyId: _enablingReceiverId,
+                            disabled: _actionLocked,
+                            onEnable: _enableReceiver,
                           ),
                         ],
-                      ),
-                    ),
-                  )
+                      )
+                    : const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '当前未附网盘下载器',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: AveraTokens.textPrimary, fontSize: 15, fontWeight: FontWeight.w600),
+                              ),
+                              SizedBox(height: 8),
+                              Text(
+                                '可向可信开发者取得兼容插件，交由管理员从 MCP 安装；脚本属于高级自建方式，未装下载器也可先在下载中心保存链接。',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ))
                 : ListView.separated(
                     padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
-                    itemCount: _providers.length + 1,
+                    itemCount: _providers.length + 1 + (app.isAdmin && _installable.isNotEmpty ? 1 : 0),
                     separatorBuilder: (_, __) => const SizedBox(height: 10),
                     itemBuilder: (_, idx) {
                       if (idx == 0) {
@@ -1293,7 +1456,15 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                           ),
                         );
                       }
-                      return _providerCard(pal, _providers[idx - 1]);
+                      if (idx <= _providers.length) {
+                        return _providerCard(pal, _providers[idx - 1]);
+                      }
+                      return InstallableReceiversSection(
+                        receivers: _installable,
+                        busyId: _enablingReceiverId,
+                        disabled: _actionLocked,
+                        onEnable: _enableReceiver,
+                      );
                     },
                   ),
       ),
@@ -1304,7 +1475,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
     final meta = _stateMetaOf(provider);
     final isRefreshing = _busyKind == 'refresh' && _busyProviderId == provider.id;
     final isStartingLogin = _busyKind == 'login' && _busyProviderId == provider.id;
-    final activeQr = !provider.isExternal && _qrSession?.providerId == provider.id ? _qrSession : null;
+    final activeQr = !provider.isExternal && !provider.isAccount && _qrSession?.providerId == provider.id ? _qrSession : null;
     final feedback = _feedback?.providerId == provider.id ? _feedback : null;
     final accountText = provider.accountLabel.isNotEmpty
         ? provider.accountLabel
@@ -1357,7 +1528,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                       : (isRefreshing ? '刷新中' : '刷新状态'),
                 ),
               ),
-              if (!provider.isExternal && !provider.isUnavailable)
+              if (!provider.isExternal && !provider.isAccount && !provider.isUnavailable)
                 FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
@@ -1370,6 +1541,18 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                       ? SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: pal.ink))
                       : const Icon(Icons.qr_code_2, size: 16),
                   label: Text(isStartingLogin ? '获取中' : (activeQr != null ? '重新扫码' : '扫码登录')),
+                ),
+              if (AveraAppScope.of(context).isAdmin && provider.canConnectAccount)
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: pal.soft,
+                    foregroundColor: pal.ink,
+                    side: BorderSide(color: pal.ink.withValues(alpha: 0.35), width: 0.75),
+                  ),
+                  onPressed: _actionLocked ? null : () => _openAccountConnect(provider),
+                  icon: const Icon(Icons.vpn_key_outlined, size: 16),
+                  label: Text(provider.isWaitingLogin ? '连接账号' : '重新连接'),
                 ),
               if (provider.canManagePlaceRules)
                 OutlinedButton.icon(
@@ -1397,7 +1580,7 @@ class _DownloadServicesPageState extends State<DownloadServicesPage> with Widget
                 ),
             ],
           ),
-          if (meta.hint.isNotEmpty && (provider.isExternal || !provider.isWaitingLogin)) ...[
+          if (meta.hint.isNotEmpty && (provider.isExternal || provider.isAccount || !provider.isWaitingLogin)) ...[
             const SizedBox(height: 10),
             _toneNotice(pal, meta.hint, meta.tone),
           ] else if (provider.connectionChecked == false && !provider.isUnavailable && !provider.isWaitingLogin) ...[

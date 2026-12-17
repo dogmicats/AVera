@@ -15,16 +15,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const _fixture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAE0lEQVR4nGNgGAWjYBSMAoYhCwAExAABw3kGQwAAAABJRU5ErkJggg==";
 void main() {
-  for (final mode in ['external','account','background','qr','invalid','expired','unauthorized','closed']) {
+  for (final mode in ['connect','blocked','lock','retarget','redirect','external','account','background','qr','invalid','expired','unauthorized','closed']) {
     testWidgets('download provider binding · $mode', (tester) async {
       const root = '/api/v1/downloads';
       const providerPath = '$root/providers/dock';
+      final credential = ['connect','blocked','lock','retarget','redirect'].contains(mode);
+      var installed = mode != 'connect';
+      final url = credential && mode != 'blocked' ? 'https://fixture.invalid' : 'http://fixture.invalid';
       final qr = ['qr','invalid','expired','closed'].contains(mode);
       final posts = <String>[];
       var connected = false, bound = false;
       var polls = 0;
       Map<String, dynamic> provider() => {
-        'id': 'dock', 'name': '海岸', 'authorization': qr ? 'qr' : 'external',
+        'id': 'dock', 'name': '海岸', 'authorization': credential ? 'account' : qr ? 'qr' : 'external',
+        if (credential) 'account_setup': {'drivers':['Test drive'],'revision':'r2','instructions':'只允许连接本人账号'},
         'state': connected ? 'ready' : 'waiting_login',
         'destinations': [
           {'key': 'manual', 'label': '手动下载', 'name': bound ? '原片' : ''},
@@ -36,11 +40,34 @@ void main() {
           expect(req.url.path,root);
           reply = {
             'items': [], 'total': 0, 'counts': <String,int>{},
-            'providers':[provider()], 'restricted':true,
+            'providers':[if(installed) provider()], 'restricted':!credential,
+            if (!installed) 'installable':[{'id':'dock','name':'海岸','description':'可选接收器'}],
             'selection': {'revision': '0123456789abcdef0123456789abcdef',
               'routes':{'magnet':{'provider':'dock','name':'海岸','available':true,'key':'manual'}}},
             'can_download': mode != 'unauthorized', 'dispatch_enabled': false,
           };
+        } else if(credential) {
+          expect(req.method,'POST');
+          if(req.url.path == '$root/receivers/dock/enable'){
+            expect(installed,isFalse);
+            installed = true;
+            posts.add('enable');
+            reply = {'ok':true};
+          } else {
+            expect(req.url.path,'$providerPath/connect');
+            expect(req.followRedirects,isFalse);
+            expect(req.headers['Cache-Control'],'no-store');
+            final body = jsonDecode(req.body);
+            expect(body['confirm'],isTrue);
+            expect(body['driver'],'Test drive');
+            expect(body['revision'],'r2');
+            posts.add('connect');
+            if(mode=='redirect'){
+              return http.Response('',307,headers:{'location':'https://elsewhere.invalid'});
+            }
+            connected = true;
+            reply={'connected':true,'provider':provider()};
+          }
         } else {
           final body = jsonDecode(req.body);
           expect(req.method,'POST');
@@ -86,8 +113,8 @@ void main() {
       await storage.init();
       final api =
           AveraApiClient(httpClient: c)
-            ..lanUrl = 'http://fixture.invalid'
-            ..activeBase = 'http://fixture.invalid'
+            ..lanUrl = url
+            ..activeBase = url
             ..token = 'fixture';
       final theme = AveraThemeController(initialKey: 'rose');
       final app =
@@ -138,9 +165,59 @@ void main() {
         expect(find.text('下载服务'), findsNothing);
         return;
       }
-      await tap(find.text('下载服务'));
+      if (installed) await tap(find.text('下载服务'));
       expect(posts,isEmpty);
-      if(qr) {
+      if(credential) {
+        if(!installed) {
+          await tap(find.text('启用').last);
+          expect(posts,isEmpty);
+          await tap(find.text('确认启用'));
+          expect(posts,['enable']);
+          if (find.text('连接账号').evaluate().isEmpty) await tap(find.text('下载服务'));
+        }
+        expect(find.text('扫码登录'), findsNothing);
+        await tap(find.text('连接账号').last);
+        if(mode=='blocked') {
+          expect(find.textContaining('请先用 HTTPS'), findsOneWidget);
+          expect(find.byType(TextField),findsNothing);
+          expect(posts,isEmpty);
+        } else {
+          await tap(find.text('Test drive'));
+          for (var i=0;i<3;i++) {
+            final field=find.byType(TextField).at(i);
+            await tester.ensureVisible(field);
+            await tester.enterText(field,['https://tool.invalid','demo','transient-input'][i]);
+            await tester.pumpAndSettle();
+          }
+          if(mode=='lock') {
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+            await tester.pumpAndSettle();
+            tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+            await tester.pumpAndSettle();
+            for(final field in tester.widgetList<TextField>(find.byType(TextField))) {
+              expect(field.controller!.text,isEmpty);
+            }
+            expect(posts,isEmpty);
+          } else if(mode=='retarget') {
+            app.username='other';
+            api.token='other-test';
+            app.notifyListeners();
+            await tester.pumpAndSettle();
+            expect(find.text('选择驱动'),findsNothing);
+            expect(posts,isEmpty);
+          } else {
+            await tap(find.byType(Checkbox));
+            await tap(find.text('确认连接账号'));
+            if(mode=='redirect') {
+              expect(posts,['connect']);
+              expect(find.textContaining('重定向'),findsWidgets);
+            } else {
+              expect(posts,['enable','connect']);
+              expect(find.text('选择目录'),findsWidgets);
+            }
+          }
+        }
+      } else if(qr) {
         await tap(find.text('扫码登录'));
         expect(posts,['login']);
         expect(find.textContaining('only-this-check'),findsNothing);

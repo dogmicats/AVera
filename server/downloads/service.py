@@ -48,6 +48,7 @@ class DownloadCenter:
         entries = {} if self.dispatch.upgrades_only else self.plugins.download_providers()
         with self.db.user_db() as c:
             q.check_user(c, uid)
+            admin = c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin"
             assigned = c.execute("SELECT protocol,provider,plugin_id FROM download_routes WHERE user_id=?", (uid,))
             # A disabled service remains the preference. Do not fall through
             # to an unrelated service with the same name or a lone old bridge.
@@ -61,7 +62,7 @@ class DownloadCenter:
                     "restricted": scoped, "selection": self.selections.options(c, uid),
                     "attention": attention, "services": [
                 {"id": pid, "name": q.safe_text(entry["name"], 48) or pid} for pid, entry in entries.items()
-                if q.matches(c, uid, pid, entry)
+                if q.matches(c, uid, pid, entry) and (admin or entry.get("authorization") != "account")
             ]}
 
     def listing(self, uid, *, tab="active", limit=30, offset=0):
@@ -74,7 +75,7 @@ class DownloadCenter:
                 q.check_user(c, uid)
             except PermissionError:
                 can = False
-            providers, routes = [], {}
+            providers, routes, installable = [], {}, []
             selection = self.selections.options(c, uid) if can else None
             if can:
                 routes = dict(c.execute("SELECT protocol,provider FROM download_routes WHERE user_id=?", (uid,)))
@@ -82,6 +83,11 @@ class DownloadCenter:
                     "SELECT DISTINCT provider FROM download_tasks WHERE user_id=? AND state NOT IN ('cancelled','completed') "
                     "UNION SELECT provider FROM download_accounts WHERE user_id=?", (uid, uid),
                 )}) - {"pending", "bridge"}
+                admin = c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin"
+                if not admin:
+                    names -= {pid for pid, entry in entries.items() if entry.get("authorization") == "account"}
+                elif not self.dispatch.upgrades_only:
+                    installable = self.plugins.available_receivers(c)
                 if self.dispatch.upgrades_only:
                     names = self.upgrades.providers(c, uid)
                     routes = {}
@@ -101,7 +107,7 @@ class DownloadCenter:
                         item["reason"] = q.REASONS[state]
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
-                        link_shelf=can, intent_preview=can, completed_view=can,
+                        link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
                         restricted=self.dispatch.upgrades_only, selection=selection,
                         edition_dispatch=editions, edition_check_in=next_check,

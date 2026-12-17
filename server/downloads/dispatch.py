@@ -304,6 +304,9 @@ class Dispatch:
                 bound = account(c, uid, provider)
                 if not q.matches(c, uid, provider, entry):
                     return _delay(c, task, 300, issue="unavailable")
+                if entry.get("authorization") == "account" and not c.execute(
+                        "SELECT 1 FROM users WHERE id=? AND role='admin' AND is_disabled=0", (uid,)).fetchone():
+                    return _delay(c, task, 300, issue="access")
                 if q.receiver_changed(c, task, entry):
                     return _delay(c, task, 300, issue="receiver_changed")
                 ref = bound.get("account_ref")
