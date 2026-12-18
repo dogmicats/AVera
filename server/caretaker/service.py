@@ -23,71 +23,150 @@ from server.scraper.translator import MetadataTranslator
 BUILTIN_CARETAKER_JOBS: list[dict[str, Any]] = [
     {
         "job_id": "subtitle_backfill",
-        "name": "字幕自动补全",
-        "description": "巡检本地同目录外挂字幕与缓存字幕，自动区分硬字幕分析模式，不改动原盘文件。",
+        "name": "查找字幕",
+        "description": "检查本地影片的字幕，尝试提取内嵌字幕或在线查找。跳过网盘。",
         "schedule_mode": "night_only",
         "sla_minutes": 1440,
-        "fix_hint": "检查媒体目录只读权限或上传对应外挂字幕。",
+        "fix_hint": "检查影片文件夹能否读取，或在播放器中添加字幕。",
     },
     {
         "job_id": "metadata_enrich",
-        "name": "元数据闲时丰满与补译",
-        "description": "清点完整度账本中的 Tier 1/2 缺口与待补译日文标题，遵守每日预算天花板。",
+        "name": "补全影片资料",
+        "description": "查找缺少的影片资料。开启自动翻译后，也会按预算翻译资料。",
         "schedule_mode": "night_only",
         "sla_minutes": 1440,
-        "fix_hint": "在「网络与路径」测通刮削代理，或在「洗版与补译」检查 AI 预算与密钥。",
+        "fix_hint": "检查资料来源能否连接。翻译失败时，查看模型设置与预算。",
     },
     {
         "job_id": "cover_polish",
-        "name": "视觉封面精修",
-        "description": "检出缺失本地竖版裁图或占位图的影片并保护所有已加锁封面不被覆盖。",
+        "name": "补齐竖版封面",
+        "description": "先找本地封面，再查找竖版图。没有合适图片时会尝试裁剪横图。",
         "schedule_mode": "manual",
         "sla_minutes": 2880,
-        "fix_hint": "检查本地原图是否存在，或使用「立即刮削」重新拉取高清封面。",
+        "fix_hint": "检查原图能否打开，或在影片详情更换封面。",
     },
     {
         "job_id": "actor_dedupe",
-        "name": "演员实体无损归并",
-        "description": "按最新规则包别名表扫描疑似简繁/日文分裂的同人异名演员，生成可逆合并预览。",
+        "name": "查找重复演员",
+        "description": "找出可能属于同一人的不同名字，是否合并由你决定。",
         "schedule_mode": "manual",
         "sla_minutes": 2880,
-        "fix_hint": "在管家次级页面一键审批合并即可，过程完全可逆。",
+        "fix_hint": "检查演员名字和别名。",
     },
     {
         "job_id": "quality_scan",
-        "name": "库内洗版与冗余评估",
-        "description": "自动识别同片低画质旧版并估算可释放空间（仅扫描评估，删旧版强制二次确认）。",
+        "name": "对比影片版本",
+        "description": "比较同一部影片的不同版本，估算占用空间。不会删除文件。",
         "schedule_mode": "night_only",
         "sla_minutes": 1440,
-        "fix_hint": "前往「洗版与补译」确认后移入同卷原子回收站，或一键导出待删清单。",
+        "fix_hint": "先确认片源可用，再对比版本。",
     },
     {
         "job_id": "ai_warmup",
-        "name": "AI 体验资产预热",
-        "description": "按克制策略为影片预提取 OKLCH 动态氛围色卡、剧照视觉特征，并在夜间闲时为有字幕的历史老片补齐剧情章节（严禁预跑视觉轻小说故事模式）。",
+        "name": "准备图片和章节",
+        "description": "为封面取色，让剧照可用于找相似影片，并按设置生成剧情章节。",
         "schedule_mode": "immediate",
         "sla_minutes": 1440,
-        "fix_hint": "检查本地封面文件可读性，按需手动触发一次预热。",
+        "fix_hint": "图片处理失败时检查原图。生成章节需要可用的字幕和模型。",
         "default_enabled": True,
     },
     {
         "job_id": "creator_trends_refresh",
-        "name": "创作者热榜同步",
-        "description": "每十二小时同步已启用的外部榜单，后台补齐创作者预览图。",
+        "name": "更新创作者榜单",
+        "description": "从已开启的来源更新榜单，并为创作者补图。",
         "schedule_mode": "immediate",
         "sla_minutes": 720,
-        "fix_hint": "在「管理 → 插件」检查热榜来源和网络设置，然后重新同步。",
+        "fix_hint": "在插件管理中检查榜单来源和网络。",
     },
     {
         "job_id": "file_organizer",
-        "name": "本地文件规范整理（可选）",
-        "description": "按媒体库命名模板执行刮削后目录移动/硬链、伴生字幕联动搬迁与 NFO/图片写回（默认关闭，强制干跑预览并支持一键撤销）。",
+        "name": "预览文件整理",
+        "description": "查看哪些文件可以整理、哪些文件名有冲突。预览不会移动文件。",
         "schedule_mode": "manual",
         "sla_minutes": 2880,
-        "fix_hint": "在下方「本地文件规范整理」中先开启目标库总闸并执行干跑预览。",
+        "fix_hint": "请先在本地文件整理中选择允许整理的片库。",
         "default_enabled": False,
     },
 ]
+
+
+_BUILTINS = {job["job_id"]: job for job in BUILTIN_CARETAKER_JOBS}
+_RUN_LABELS = {
+    "subtitle_backfill": "查字幕",
+    "metadata_enrich": "补资料",
+    "cover_polish": "补封面",
+    "actor_dedupe": "查重",
+    "quality_scan": "对比版本",
+    "ai_warmup": "开始处理",
+    "creator_trends_refresh": "更新榜单",
+    "file_organizer": "预览整理",
+}
+
+
+def _schedule_label(job: dict) -> str:
+    if job["schedule_mode"] == "manual":
+        return "仅手动"
+    external = job["category"] == "external"
+    minutes = max(1 if external else 15, int(job["sla_minutes"] or 1440))
+    if minutes % 1440 == 0:
+        interval = "每天" if minutes == 1440 else f"每 {minutes // 1440} 天"
+    elif minutes % 60 == 0:
+        interval = f"每 {minutes // 60} 小时"
+    else:
+        interval = f"每 {minutes} 分钟"
+    if external:
+        return f"外部任务 · {interval}报告一次" if job["enabled"] else "外部任务 · 提醒已关"
+    if not job["enabled"]:
+        return "自动运行已关"
+    if job["schedule_mode"] == "night_only":
+        return f"{interval} · 凌晨 0–7 点运行"
+    return interval
+
+
+def _result(job_id: str, stats: dict, fallback: str = "") -> str:
+    # Reuse the saved counts on older installations without rewriting run history.
+    if not stats:
+        return fallback
+    if job_id == "subtitle_backfill" and "checked" in stats:
+        parts = [f"检查了 {stats['checked']} 部"]
+        if stats.get("extracted_soft_sub"):
+            parts.append(f"提取字幕 {stats['extracted_soft_sub']} 部")
+        if stats.get("online_matched"):
+            parts.append(f"在线找到 {stats['online_matched']} 部")
+        if len(parts) == 1:
+            parts.append("没有新增字幕")
+        if stats.get("skipped_cloud_libraries"):
+            parts.append("已跳过网盘")
+        return " · ".join(parts)
+    if job_id == "metadata_enrich":
+        return _changes(stats, (("enriched", "补全资料", "部"), ("translated", "翻译", "项")), "没有新增资料")
+    if job_id == "cover_polish":
+        return _changes(stats, (("polished", "更新", "张"), ("needs_polish", "还缺", "张")), "没有更新封面")
+    if job_id == "actor_dedupe" and "candidate_groups" in stats:
+        n = stats["candidate_groups"]
+        return f"有 {n} 组名字可能属于同一人" if n else "没发现重复演员"
+    if job_id == "quality_scan" and "duplicate_groups" in stats:
+        n = stats["duplicate_groups"]
+        return f"{n} 部影片有多个版本" if n else "没发现重复版本"
+    if job_id == "ai_warmup":
+        return _changes(stats, (("palettes_warmed", "提取配色", "部"), ("stills_indexed", "处理剧照", "张"),
+                                ("chapters_analyzed", "生成章节", "部")), "没有新增图片或章节")
+    if job_id == "file_organizer" and "enabled_libraries" in stats:
+        if not stats["enabled_libraries"]:
+            return "还没有可整理的片库"
+        return _changes(stats, (("ready_files", "可整理", "项"), ("conflicts", "有冲突", "项")), "没有待整理文件")
+    if job_id == "creator_trends_refresh" and "plugins_run" in stats:
+        if not stats["plugins_run"]:
+            return "没有可用的榜单来源"
+        failed = sum(not x.get("ok") for x in stats.get("source_reports", []))
+        if failed or stats.get("ok") is False:
+            return (f"{failed} 个来源更新失败" if failed else "榜单更新失败") + "，请检查来源设置"
+        return _changes(stats, (("ingested", "更新", "位创作者"), ("visuals_queued", "待补图", "位")), "榜单没有更新")
+    return fallback
+
+
+def _changes(stats, fields, empty):
+    return " · ".join(f"{label} {stats[key]} {unit}" for key, label, unit in fields if stats.get(key)) or empty
 
 
 def _parse_iso(ts: str) -> dt.datetime | None:
@@ -261,6 +340,15 @@ class CaretakerService:
             d = dict(r)
             d["enabled"] = bool(d["enabled"])
             d["stats"] = json.loads(d.pop("stats_json", "{}") or "{}")
+            spec = _BUILTINS.get(d["job_id"]) if d["category"] == "builtin" else None
+            if spec:
+                d.update({key: spec[key] for key in ("name", "description", "fix_hint")})
+                d["last_summary"] = _result(d["job_id"], d["stats"], d["last_summary"])
+            if d["category"] == "external":
+                d["description"] = "由其他程序运行。关闭提醒不会停止该程序。"
+            d["schedule_label"] = _schedule_label(d)
+            d["can_run"] = d["category"] in ("builtin", "plugin")
+            d["run_label"] = _RUN_LABELS.get(d["job_id"], "运行一次") if d["can_run"] else ""
             out.append(d)
         return out
 
@@ -559,11 +647,6 @@ class CaretakerService:
             if stop_event is not None and stop_event.is_set():
                 return interrupted
             affected = extracted_n + online_matched_n
-            cloud_note = f"（已自动跳过 {len(cloud_keys)} 个网盘挂载库防触发风控）" if cloud_keys else ""
-            summary = (
-                f"巡检 {len(rows)} 部：现有字幕 {found_n} 部 · 新提取内嵌 {extracted_n} 部 · "
-                f"在线补全 {online_matched_n} 部{cloud_note}"
-            )
             stats = {
                 "checked": len(rows),
                 "with_subtitles": found_n,
@@ -628,10 +711,6 @@ class CaretakerService:
                 except Exception:
                     pass
             affected = enriched_n + translated_n
-            summary = (
-                f"实执行补齐元数据 {enriched_n} 部 · 补译落库 {translated_n} 项"
-                f"（剩余待补缺口 {max(0, pending_t1 - enriched_n)} / 待译 {max(0, len(cands) - translated_n)}）"
-            )
             stats = {
                 "enriched": enriched_n,
                 "translated": translated_n,
@@ -833,10 +912,6 @@ class CaretakerService:
                     needs_polish += 1
                     details.append({"canonical_key": ck, "status": "missing_local_crop"})
             affected = polished_n
-            summary = (
-                f"本批巡检 {len(rows)} 部：本地回绑 {rebound_local_n} 张 · 远程转本地 {localized_remote_n} 张 · "
-                f"刮削补官方竖版 {scraped_official_n} 张 · 临时横图裁剪 {temp_cropped_n} 张 · 本地就绪 {local_ok} 张 · 待补 {needs_polish} 张"
-            )
             stats = {
                 "polished": polished_n,
                 "rebound_local_posters": rebound_local_n,
@@ -852,18 +927,12 @@ class CaretakerService:
         elif job_id == "actor_dedupe":
             cands = self.scan_actor_dedupe_candidates()
             affected = len(cands)
-            summary = f"扫描演员库：发现 {len(cands)} 组可一键归并的异名演员" if cands else "演员实体整洁，暂未发现分裂异名"
             stats = {"candidate_groups": len(cands)}
             details = cands[:10]
 
         elif job_id == "quality_scan":
             scan = self.quality.scan_redundant_versions()
             affected = int(scan["duplicate_groups"])
-            summary = (
-                f"发现 {scan['duplicate_groups']} 组冗余旧版，可安全释放 {scan['reclaimable_gb']} GB"
-                if scan["duplicate_groups"]
-                else "片库版本整洁，暂无冗余旧版"
-            )
             stats = {"duplicate_groups": scan["duplicate_groups"], "reclaimable_gb": scan["reclaimable_gb"]}
             details = [{"canonical_key": g["canonical_key"], "reclaimable_bytes": g["reclaimable_bytes"]} for g in scan["groups"][:10]]
 
@@ -916,7 +985,6 @@ class CaretakerService:
                     except Exception:
                         pass
             affected = int(w_pal["warmed"]) + stills_n + chapters_n
-            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 游标索引 {stills_n} 张剧照视觉特征 · 补齐 {chapters_n} 部历史剧情章节"
             stats = {
                 "palettes_warmed": w_pal["warmed"],
                 "stills_indexed": stills_n,
@@ -926,11 +994,11 @@ class CaretakerService:
 
         elif job_id == "file_organizer":
             if not self.organizer:
-                summary = "本地文件整理服务未初始化"
+                summary = "文件整理暂时不可用"
             else:
                 enabled_libs = [p for p in self.organizer.list_policies() if p["enabled"] and p["eligible"]]
                 if not enabled_libs:
-                    summary = "暂无开启本地整理的媒体库（严格遵循默认只读托管安全总闸）"
+                    summary = "还没有可整理的片库"
                     stats = {"enabled_libraries": 0, "ready_files": 0}
                 else:
                     ready_total = 0
@@ -948,17 +1016,15 @@ class CaretakerService:
                             "can_execute": prev["can_execute"],
                         })
                     affected = ready_total
-                    summary = f"已干跑预检 {len(enabled_libs)} 个已授权库：待规范整理 {ready_total} 部，冲突跳过 {conflicts_total} 部（需人工确认后执行）"
                     stats = {"enabled_libraries": len(enabled_libs), "ready_files": ready_total, "conflicts": conflicts_total}
 
         elif job_id == "creator_trends_refresh":
             stats = self.refresh_creator_trends()
             affected = stats["ingested"]
             details = stats["source_reports"]
-            summary = f"同步 {stats['plugins_run']} 个热榜来源，更新 {affected} 位创作者，后台补图 {stats['visuals_queued']} 位"
+            summary = _result(job_id, stats)
             if not stats["ok"]:
                 failed = [r["plugin_id"] for r in details if not r["ok"]]
-                summary += f"。{len(failed)} 个来源失败，请检查插件配置后重试"
                 with self.db.user_db() as conn:
                     conn.execute(
                         "UPDATE caretaker_jobs SET state='degraded',consecutive_failures=consecutive_failures+1,"
@@ -977,7 +1043,7 @@ class CaretakerService:
                 if pres.get("ok") is False or pres.get("status") in ("failed", "error"):
                     return self._plugin_failed(job_id, started)
                 affected = int(pres.get("affected") or pres.get("inserted_new") or 0)
-                summary = str(pres.get("summary") or f"插件任务 {job_id} 执行完成（处理 {affected} 项）")
+                summary = str(pres.get("summary") or f"已处理 {affected} 项")
                 stats = {k: v for k, v in pres.items() if k not in ("summary", "details")}
                 if isinstance(pres.get("details"), list):
                     details = pres["details"][:20]
@@ -987,6 +1053,7 @@ class CaretakerService:
         else:
             raise FileNotFoundError(f"不支持立即运行未知任务：{job_id}")
 
+        summary = _result(job_id, stats, summary)
         finished = utc_now_iso()
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -1042,7 +1109,7 @@ class CaretakerService:
                 "INSERT INTO caretaker_jobs("
                 "job_id, name, category, description, enabled, schedule_mode, sla_minutes, "
                 "state, consecutive_failures, last_run_at, last_ok_at, last_summary, last_error, fix_hint, updated_at"
-                ") VALUES(?, ?, 'external', '外部接入脚本心跳任务', 1, 'immediate', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                ") VALUES(?, ?, 'external', '由其他程序运行，管家只接收结果。', 1, 'immediate', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(job_id) DO UPDATE SET "
                 "name=CASE WHEN excluded.name != '' THEN excluded.name ELSE caretaker_jobs.name END, "
                 "sla_minutes=excluded.sla_minutes, state=excluded.state, "
@@ -1087,7 +1154,7 @@ class CaretakerService:
                     severity=state,
                     title=f"外部任务「{name or jid}」异常（连续失败 {fails} 次）",
                     reason_human=error or summary or "外部脚本上报执行失败",
-                    impact_scope="仅影响该外部自动化链路，不影响 AVera 核心片库与播片。",
+                    impact_scope="上次之后的变化可能还没显示。",
                     fix_hint=fix_hint or "检查外部脚本凭据或通过 MCP 交由 AI 排查。",
                     diagnostics={"job_id": jid, "status": status, "error": error, "consecutive_failures": fails},
                 )
@@ -1209,8 +1276,8 @@ class CaretakerService:
                     (ref_iso, j["job_id"]),
                 )
                 if external:
-                    title = f"「{j['name']}」超过约定时间未报到"
-                    reason = f"已 {int(age_min)} 分钟未收到外部脚本的成功报告，约定间隔 {sla} 分钟。"
+                    title = f"「{j['name']}」未按时返回结果"
+                    reason = f"已 {int(age_min)} 分钟没收到成功通知，通常每 {sla} 分钟一次。"
                 else:
                     title = f"「{j['name']}」错过了计划检查"
                     due_text = due.astimezone().strftime("%m-%d %H:%M")
@@ -1223,7 +1290,7 @@ class CaretakerService:
                     severity="stalled",
                     title=title,
                     reason_human=reason,
-                    impact_scope="这项任务的更新可能延迟，已保存的结果仍可使用。",
+                    impact_scope="上次之后的变化可能还没显示。",
                     fix_hint=j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
                     diagnostics={"job_id": j["job_id"], "last_ok_at": j["last_ok_at"], "age_minutes": round(age_min, 1), "sla_minutes": sla},
                 )
@@ -1350,9 +1417,29 @@ class CaretakerService:
                     "SELECT * FROM caretaker_incidents WHERE status = 'open' ORDER BY id DESC LIMIT 20"
                 ).fetchall()
             ]
+        by_key = {job["job_id"]: job for job in jobs}
         for inc in incidents:
             inc["actionable_fixes"] = json.loads(inc.pop("actionable_fixes", "[]") or "[]")
             inc["diagnostics"] = json.loads(inc.pop("diagnostics_json", "{}") or "{}")
+
+            job = by_key.get(inc["job_id"])
+            inc["can_run"] = bool(job and job["can_run"])
+            inc["reason"] = sanitize_diagnostics(inc["reason_human"] or "")
+            inc["impact"] = sanitize_diagnostics(inc["impact_scope"] or "")
+            hint = next((x.get("label") for x in inc["actionable_fixes"] if x.get("action") == "fix_hint"), "")
+            inc["fix_hint"] = sanitize_diagnostics(hint or "")
+            if job and job["category"] == "builtin":
+                inc["fix_hint"] = job["fix_hint"]
+                if inc["severity"] == "stalled":
+                    inc["title"] = f"{job['name']}未按时完成"
+            if job and inc["severity"] == "stalled" and "已超时未报心跳" in inc["title"]:
+                inc["title"] = f"{job['name']}未按时返回结果"
+                inc["reason"] = "已过预计时间，尚未收到结果。"
+            if not inc["can_run"]:
+                if not job:
+                    inc["fix_hint"] = "请检查对应的插件是否已启用。"
+                elif not inc["fix_hint"] or any(word in inc["fix_hint"] for word in ("MCP", "网络出口", "手动触发")):
+                    inc["fix_hint"] = "请在运行该任务的设备上检查。"
 
         with self.db.catalog_db() as cconn:
             open_triage = int(
@@ -1373,37 +1460,23 @@ class CaretakerService:
             "open_triage_count": open_triage,
         }
         flywheel_queue: dict[str, Any] = {"pending": 0, "running": 0, "deferred_night": 0, "done": 0, "failed": 0}
+        metrics_ready = False
         if self.ingest_pipeline is not None:
             try:
                 flywheel_today = {**self.ingest_pipeline.today_metrics(), "open_triage_count": open_triage}
+                metrics_ready = True
                 flywheel_queue = self.ingest_pipeline.get_status().get("queue") or flywheel_queue
             except Exception:
                 pass
 
-        fw_parts: list[str] = []
-        if flywheel_today.get("new_ingested"):
-            fw_parts.append(f"新入库 {flywheel_today['new_ingested']} 部")
-        if flywheel_today.get("auto_scraped"):
-            fw_parts.append(f"自动刮削 {flywheel_today['auto_scraped']} 部")
-        if flywheel_today.get("auto_subtitled"):
-            fw_parts.append(f"自动补中字 {flywheel_today['auto_subtitled']} 部")
-        if flywheel_today.get("auto_chapters"):
-            fw_parts.append(f"剧情分章节 {flywheel_today['auto_chapters']} 部")
-        if flywheel_today.get("upgrade_candidates"):
-            fw_parts.append(f"新发现可洗版 {flywheel_today['upgrade_candidates']} 组")
-
-        highlights = [j["last_summary"] for j in jobs if j["last_summary"] and j["state"] == "healthy"][:3]
-        attention_n = len(incidents) + open_triage
-        if fw_parts:
-            headline = f"今日自动飞轮：{' · '.join(fw_parts)}"
-            if highlights:
-                headline += f"；近期巡检：{' · '.join(highlights[:2])}"
-        elif highlights:
-            headline = f"最近自治成果：{' · '.join(highlights)}"
-        else:
-            headline = "片库自治管家已就位，点下方任意服务即可立即巡检或按夜间时间窗自动守护。"
-        if attention_n > 0:
-            headline += f"；另有 {attention_n} 项存疑待你确认 ›"
+        headline = "今日统计暂不可用"
+        if metrics_ready:
+            today = _changes(flywheel_today, (
+                ("new_ingested", "加入处理队列", "项"), ("auto_scraped", "补全资料", "部"),
+                ("auto_subtitled", "找到字幕", "部"), ("auto_chapters", "生成章节", "部"),
+                ("auto_translated", "翻译资料", "项"), ("auto_organized", "整理文件", "项"),
+            ), "")
+            headline = f"今天 · {today}" if today else "今天暂无新增处理记录"
 
         return {
             "ok": True,

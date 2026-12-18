@@ -341,12 +341,12 @@ class _ProfilePageState extends State<ProfilePage> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               const Text(
-                                '片库自治管家战报',
+                                '片库管家',
                                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${_digest['headline'] ?? "所有后台任务运行健康 · 点击进入次级处理页"}',
+                                '${_digest['headline'] ?? "查看后台任务"}',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
@@ -626,6 +626,13 @@ class CaretakerDetailPage extends StatefulWidget {
 
 class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
   bool _loading = true;
+  bool _failed = false;
+  String? _running;
+  String _account = '';
+  List<Map<String, dynamic>> _incidents = const [];
+
+  String _scope(AveraAppState app) =>
+      '${app.isLoggedIn}|${app.currentUser.id}|${app.api.sessionKey}';
   List<Map<String, dynamic>> _jobs = const [];
   List<Map<String, dynamic>> _triage = const [];
 
@@ -636,23 +643,53 @@ class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     final app = AveraAppScope.of(context);
-    setState(() => _loading = true);
+    final scope = _scope(app);
+    setState(() {
+      _loading = true;
+      _account = scope;
+      _jobs = _incidents = _triage = const [];
+    });
     try {
       final res = await Future.wait([
         app.api.getJson('/api/v1/caretaker/digest').catchError((_) => <String, dynamic>{}),
         app.api.getJson('/api/v1/triage/inbox').catchError((_) => <String, dynamic>{}),
       ]);
-      if (mounted) {
+      if (mounted && _scope(AveraAppScope.of(context)) == scope) {
         setState(() {
+          _failed = res[0]['jobs'] is! List || res[1]['items'] is! List;
+          _incidents = ((res[0]['open_incidents'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
           _jobs = ((res[0]['jobs'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
           _triage = ((res[1]['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
           _loading = false;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() {
+          _failed = true;
+          _loading = false;
+        });
+      }
     }
+  }
+
+  Future<void> _run(String id) async {
+    final app = AveraAppScope.of(context);
+    if (_running != null || _account != _scope(app) || !app.isAdmin) return;
+    setState(() => _running = id);
+    String result;
+    try {
+      final reply = await app.api.postJson('/api/v1/caretaker/jobs/${Uri.encodeComponent(id)}/run');
+      result = '${reply['summary'] ?? (reply['ok'] == false ? '任务未完成' : '任务已完成')}';
+    } catch (_) {
+      result = '没收到结果，请先刷新查看';
+    }
+    if (!mounted || _account != _scope(AveraAppScope.of(context))) return;
+    setState(() => _running = null);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result)));
+    await _load();
   }
 
   @override
@@ -664,14 +701,27 @@ class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
       body: DynamicAmbientBackdrop(
         child: Column(
           children: [
-            const NavHeader(title: '自治管家与异常处理', subtitle: 'SLA 看门狗 · 可行动解法四元组'),
+            const NavHeader(title: '片库管家'),
             Expanded(
-              child: _loading
+              child: !app.isAdmin || (_account.isNotEmpty && _account != _scope(app))
+                  ? const Center(child: Text('请用管理员账号重新打开管家'))
+                  : _loading
                   ? Center(child: CircularProgressIndicator(color: pal.accent))
                   : ListView(
                       padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
                       children: [
-                        SectionHead(title: '内置自治服务', count: '${_jobs.length} 项'),
+                        if (_failed)
+                          TextButton(onPressed: _load, child: const Text('部分内容未能加载，点此重试')),
+                        for (final issue in _incidents)
+                          ListTile(
+                            title: Text('${issue['title'] ?? '需要处理'}'),
+                            subtitle: Text([issue['reason'] ?? issue['reason_human'], issue['impact'] ?? issue['impact_scope'], issue['fix_hint']]
+                                .whereType<String>().where((line) => line.isNotEmpty).join('\n')),
+                          ),
+                        if (_jobs.isNotEmpty)
+                          SectionHead(title: '后台任务', count: '${_jobs.length} 项'),
+                        if (!_failed && _jobs.isEmpty && _incidents.isEmpty && _triage.isEmpty)
+                          const Center(child: Text('暂无后台任务')),
                         const SizedBox(height: 8),
                         for (final j in _jobs)
                           Container(
@@ -693,36 +743,34 @@ class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
                                         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
                                       ),
                                     ),
-                                    GlassCapsule(
-                                      label: '立即巡检',
-                                      fontSize: 11,
-                                      padH: 9,
-                                      padV: 4,
-                                      onTap: () async {
-                                        await app.api.postJson('/api/v1/caretaker/jobs/${j['job_id']}/run');
-                                        _load();
-                                      },
-                                    ),
+                                    if (j['can_run'] != false && j['category'] != 'external')
+                                      GlassCapsule(
+                                        label: _running == j['job_id'] ? '运行中' : '${j['run_label'] ?? '运行一次'}',
+                                        fontSize: 11,
+                                        padH: 9,
+                                        padV: 4,
+                                        onTap: _running == null ? () => _run('${j['job_id']}') : null,
+                                      ),
                                   ],
                                 ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '状态：${j['state'] ?? 'healthy'} · ${j['description'] ?? ''}',
-                                  style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
-                                ),
-                                if ('${j['fix_hint'] ?? ''}'.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '建议解法：${j['fix_hint']}',
-                                    style: TextStyle(fontSize: 11, color: pal.ink),
+                                for (final line in [j['schedule_label'], j['last_summary']].whereType<String>().where((s) => s.isNotEmpty))
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Text(line, style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
                                   ),
-                                ],
+                                if ('${j['description'] ?? ''}'.isNotEmpty)
+                                  ExpansionTile(
+                                    tilePadding: EdgeInsets.zero,
+                                    dense: true,
+                                    title: const Text('查看用途', style: TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+                                    children: [Text('${j['description']}', style: const TextStyle(fontSize: 12, color: AveraTokens.textDim))],
+                                  ),
                               ],
                             ),
                           ),
                         if (_triage.isNotEmpty) ...[
                           const SizedBox(height: 14),
-                          SectionHead(title: '刮削异常收件箱', count: '${_triage.length} 条'),
+                          SectionHead(title: '待确认文件', count: '${_triage.length} 条'),
                           const SizedBox(height: 8),
                           for (final t in _triage.take(20))
                             ListTile(

@@ -132,7 +132,7 @@ const WORKBENCH_GROUPS: Array<{
     group: '总览与后台',
     tabs: [
       { key: 'overview', label: '总览', icon: Activity },
-      { key: 'warmup', label: '预热管理', icon: Zap },
+      { key: 'warmup', label: '图片与章节', icon: Zap },
       { key: 'logs', label: '任务日志', icon: ScrollText },
     ],
   },
@@ -182,8 +182,8 @@ interface SettingSearchEntry {
 }
 
 const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
-  { id: 'overview', title: '运行总览与后台自动维护', desc: '查看片库健康状态、待拍板事项与夜间定时任务开关', section: '总览与后台', keywords: ['总览', '自治', '管家', '夜间', '定时', '自动维护', '健康', 'overview', 'caretaker'], action: { kind: 'tab', tab: 'overview' } },
-  { id: 'warmup', title: '预热管理（封面 / 雪碧图 / 动态肖像）', desc: '单独控制五条后台预热轨道与定时开关', section: '总览与后台 · 预热', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
+  { id: 'overview', title: '片库管家', desc: '查看今天的变化和需要处理的问题', section: '总览与后台', keywords: ['总览', '自治', '管家', '夜间', '定时', '自动维护', '健康', 'overview', 'caretaker'], action: { kind: 'tab', tab: 'overview' } },
+  { id: 'warmup', title: '图片与章节', desc: '设置哪些图片和章节需要提前生成', section: '总览与后台 · 预热', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
   { id: 'logs', title: '任务日志与排障记录', desc: '查看最近扫描、刮削、字幕与后台执行流水', section: '总览与后台 · 日志', keywords: ['日志', '报错', '排障', '错误', '记录', '流水', 'log', 'task', 'error'], action: { kind: 'tab', tab: 'logs' } },
   { id: 'sources', title: '片源文件夹与大类接入', desc: '添加本地硬盘或网盘挂载目录，分配影片分类与只读策略', section: '片库与文件 · 片源', keywords: ['片源', '文件夹', '目录', '路径', '网盘', '挂载', 'strm', '扫码', '扫描', '入库', 'folder', 'source', 'nas', 'docker'], action: { kind: 'tab', tab: 'sources' } },
   { id: 'copies', title: '本地保存与离线副本', desc: '管理按片或按演员保存到本地硬盘的离线副本队列', section: '片库与文件 · 本地保存', keywords: ['本地保存', '离线', '下载', '副本', '转存', '网盘保存', 'copy', 'local'], action: { kind: 'tab', tab: 'copies' } },
@@ -567,67 +567,66 @@ const OverviewTab: React.FC<{
   onGoWarmup,
   onOpenMigration,
 }) => {
-  const qc = useQueryClient();
   const { pushToast } = useApp();
   const serverEnv = useServerEnvironment();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
   const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
 
-  const { data: digest, refetch, isLoading } = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
-  const { data: inbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
-  const { data: redundant } = useQuery({ queryKey: ['v1-quality-red'], queryFn: () => fetchQualityRedundant(false) });
-  const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
-
-  const jobs = Array.isArray(digest?.jobs) ? digest.jobs : [];
-  const incidents = Array.isArray(digest?.open_incidents) ? digest.open_incidents : [];
-  const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
-  const dupGroups = redundant?.duplicate_groups ?? 0;
-  const todoCount = incidents.length + inboxItems.length + (dupGroups > 0 ? 1 : 0);
+  const overview = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
+  const inbox = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
+  const versions = useQuery({ queryKey: ['v1-quality-red'], queryFn: () => fetchQualityRedundant(false) });
+  const libs = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
+  const sections = [overview, inbox, versions, libs];
+  const refreshing = sections.some(query => query.isFetching);
+  const refresh = () => Promise.all(sections.map(query => query.refetch()));
+  const failed = ['后台任务', '待确认文件', '重复版本', '片库'].filter((_, i) => sections[i].isError);
+  const digest = overview.data;
+  const jobs = digest?.jobs ?? [];
+  const incidents = digest?.open_incidents ?? [];
+  const inboxCount = inbox.data?.total ?? inbox.data?.items?.length ?? 0;
+  const dupGroups = versions.data?.duplicate_groups ?? 0;
+  const [changing, setChanging] = useState('');
 
   const handleRun = async (jobId: string, name: string) => {
     setRunningJob(jobId);
     try {
       const res = await runCaretakerJob(jobId);
-      pushToast(`「${name}」已完成：${String(res.summary || '成功')}`, 'accent');
-      await refetch();
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : `执行失败`, 'danger');
+      pushToast(String(res.summary || (res.ok === false ? name + '未完成' : name + '已完成')), res.ok === false ? 'danger' : 'accent');
+    } catch {
+      pushToast(`没收到「${name}」的结果，请先刷新查看`, 'danger');
     } finally {
+      await refresh();
       setRunningJob('');
     }
   };
 
   return (
     <div className="space-y-6">
-      {/* 顶部健康战报卡 */}
-      <div className="glass-card p-6 flex flex-wrap items-center justify-between gap-4 border-[var(--stroke-hi)]">
-        <div className="space-y-1.5">
-          <div className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
-            <span className={`w-2 h-2 rounded-full ${incidents.length > 0 ? 'bg-[var(--danger)]' : 'bg-emerald-400'}`} />
-            片库自治管家
+      <div className="glass-card p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <h2 className="inline-flex items-center gap-2 text-base font-bold text-white">
+            <Activity className="w-4 h-4 text-[var(--ink)]" /> 片库管家
+          </h2>
+          <div className="text-sm text-[var(--text-dim)]" aria-live="polite">
+            {overview.isLoading ? '正在加载…' : overview.isError ? null : digest?.headline}
           </div>
-          <div className="text-lg font-bold text-white">
-            {isLoading ? '正在汇总片库健康状态…' : digest?.headline || '一切运转平稳，后台自动维护中'}
-          </div>
-          <div className="text-xs text-[var(--text-dim)]">
-            {todoCount === 0
-              ? '当前无待你拍板的事项，放心看片即可'
-              : `有 ${todoCount} 类待办建议处理（下方一键直达）`}
-          </div>
+          {failed.length > 0 && <p role="alert" className="text-xs text-[var(--danger)]">
+            {failed.join('、')}未能更新，请刷新重试。
+          </p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <GlassCapsule size="sm" onClick={onGoWarmup}>
-            <Zap className="w-3.5 h-3.5 text-[var(--ink)]" /> 预热管理
+            <Zap className="w-3.5 h-3.5 text-[var(--ink)]" /> 图片与章节
           </GlassCapsule>
-          <GlassCapsule size="sm" onClick={() => void refetch()}>
-            <RefreshCw className="w-3.5 h-3.5" /> 刷新状态
+          <GlassCapsule size="sm" disabled={refreshing} onClick={() => void refresh()}>
+            <RefreshCw className="w-3.5 h-3.5" /> {refreshing ? '刷新中' : '刷新'}
           </GlassCapsule>
         </div>
       </div>
 
       {/* 首次空片库引导：按服务端环境给出准确引导 */}
-      {libs.length === 0 ? (
+      {libs.isSuccess && libs.data.length === 0 ? (
         <div className="glass-card p-5 border-[var(--stroke-hi)] bg-[var(--soft)] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0 flex-1 space-y-1">
@@ -647,117 +646,119 @@ const OverviewTab: React.FC<{
         </div>
       ) : null}
 
-      {/* 行动待办卡（洗版 / 异常纠偏 / 管家告警） */}
-      {dupGroups > 0 ? (
-        <div className="glass-card p-5 border-amber-400/30 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-sm font-bold text-amber-200">
-              发现 {dupGroups} 组同号重复低配版，预计可释放 {(redundant?.reclaimable_gb ?? 0).toFixed(2)} GB
-            </div>
-            <div className="text-xs text-[var(--text-dim)]">
-              系统已自动比对清晰度、破解与中字，移入同卷回收站后随时可还原。
-            </div>
-          </div>
-          <PrimaryCta size="sm" onClick={onGoCleanup}>
-            前往洗版对比 <ArrowRight className="w-3.5 h-3.5" />
-          </PrimaryCta>
+      {inboxCount > 0 && (
+        <div className="glass-card p-5 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-sm font-semibold text-white">{inboxCount} 个文件需要确认片名或分类</span>
+          <PrimaryCta size="sm" onClick={onGoScraper}>核对文件 <ArrowRight className="w-3.5 h-3.5" /></PrimaryCta>
         </div>
-      ) : null}
-
-      {inboxItems.length > 0 ? (
-        <div className="glass-card p-5 border-amber-400/30 flex flex-wrap items-center justify-between gap-4">
+      )}
+      {dupGroups > 0 && (
+        <div className="glass-card p-5 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
-            <div className="text-sm font-bold text-amber-200">
-              有 {inboxItems.length} 个文件待确认番号或归类
-            </div>
-            <div className="text-xs text-[var(--text-dim)]">
-              支持按文件夹扎堆忽略、一键清理误扫花絮或批量重刮，修正一次后自动记住规则。
-            </div>
+            <div className="text-sm font-semibold text-white">{dupGroups} 部影片有多个版本</div>
+            {!!versions.data?.reclaimable_gb && <p className="text-xs text-[var(--text-dim)]">
+              旧版本约占 {versions.data.reclaimable_gb.toFixed(2)} GB
+            </p>}
           </div>
-          <PrimaryCta size="sm" onClick={onGoScraper}>
-            前往刮削收件箱处理 <ArrowRight className="w-3.5 h-3.5" />
-          </PrimaryCta>
+          <PrimaryCta size="sm" onClick={onGoCleanup}>对比版本 <ArrowRight className="w-3.5 h-3.5" /></PrimaryCta>
         </div>
-      ) : null}
+      )}
 
       {incidents.length > 0 ? (
         <div className="glass-card p-6 space-y-3 border-[rgba(255,90,90,0.35)]">
-          <SectionHeader title="需要关注的异常" badge={`${incidents.length} 条`} />
+          <SectionHeader title="需要处理" badge={`${incidents.length} 条`} />
           {incidents.map((inc) => (
             <div key={inc.id} className="p-4 rounded-2xl bg-[rgba(255,90,90,0.08)] border border-[rgba(255,90,90,0.28)] space-y-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-bold text-white flex items-center gap-2">
+                <div className="font-bold text-white flex items-center gap-2 break-words">
                   <AlertTriangle className="w-4 h-4 text-[var(--danger)]" /> {inc.title}
                 </div>
                 <div className="flex gap-1.5">
-                  <GlassCapsule size="sm" onClick={() => void handleRun(inc.job_id, inc.title)}>立即重试</GlassCapsule>
+                  {inc.can_run && <GlassCapsule size="sm" disabled={!!runningJob} onClick={() => void handleRun(inc.job_id, inc.title)}>
+                    {runningJob === inc.job_id ? '重试中' : '重试'}
+                  </GlassCapsule>}
                   <GlassCapsule
                     size="sm"
                     onClick={async () => {
-                      const d = await fetchIncidentDiagnostics(inc.id);
-                      setDiagModal({ title: inc.title, json: JSON.stringify(d, null, 2) });
+                      try {
+                        const d = await fetchIncidentDiagnostics(inc.id);
+                        setDiagModal({ title: inc.title, json: JSON.stringify(d, null, 2) });
+                      } catch {
+                        pushToast('无法读取错误详情，请刷新重试', 'danger');
+                      }
                     }}
                   >
-                    <ClipboardCopy className="w-3 h-3" /> 诊断交接
+                    <ClipboardCopy className="w-3 h-3" /> 错误详情
                   </GlassCapsule>
                 </div>
               </div>
-              <div className="text-[var(--text-dim)]">
-                原因：{inc.reason || '任务超时'} · 建议：<span className="text-[var(--ink)]">{inc.fix_hint || '重试或检查网络'}</span>
+              <div className="text-[var(--text-dim)] space-y-1 break-words">
+                <p>{inc.reason || inc.reason_human || '还没收到具体原因'}</p>
+                {(inc.impact || inc.impact_scope) && <p>{inc.impact || inc.impact_scope}</p>}
+                {inc.fix_hint && <p className="text-[var(--ink)]">{inc.fix_hint}</p>}
               </div>
             </div>
           ))}
         </div>
       ) : null}
 
-      {/* 7 项后台自治开关（极简清晰列表） */}
-      <section className="glass-card p-6 space-y-3">
-        <SectionHeader title="后台自动维护" subtitle="开启后在夜间闲时静默运行，也可随时点右侧手动触发一次" />
+      {jobs.length > 0 && <section className="glass-card p-4 sm:p-6 space-y-2">
+        <SectionHeader title="后台任务" />
         <div className="divide-y divide-[var(--stroke)]">
           {jobs.map((j) => {
             const on = Boolean(j.enabled);
+            const external = j.category === 'external';
+            const canRun = j.can_run ?? !external;
+            const manual = !external && j.schedule_mode === 'manual';
+            const when = j.last_run_at && new Date(j.last_run_at);
+            const time = when && Number.isFinite(when.getTime()) ? when.toLocaleString('zh-CN', {
+              month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+            }) : '';
+            const toggle = external ? (on ? '关闭提醒' : '开启提醒') : (on ? '暂停自动运行' : '开启自动运行');
             return (
-              <div key={j.job_id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${on ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
-                    <span className="text-sm font-semibold text-white">{j.name}</span>
-                  </div>
-                  <div className="text-xs text-[var(--text-faint)] mt-0.5 truncate">
-                    {j.last_summary || '待首次运行'}
-                  </div>
+              <div key={j.job_id} className="py-3 flex flex-wrap items-center gap-2 sm:gap-4">
+                <div className="min-w-0 basis-full sm:basis-56 grow space-y-1">
+                  <details>
+                    <summary className="cursor-pointer text-sm font-semibold text-white break-words">
+                      {j.name}
+                      <span className="ml-3 font-normal text-xs text-[var(--text-dim)]">{j.schedule_label || (manual ? '仅手动' : '')}</span>
+                    </summary>
+                    {j.description && <p className="mt-1 text-xs leading-relaxed text-[var(--text-dim)] break-words">{j.description}</p>}
+                  </details>
+                  {!!j.last_summary && <p className="text-xs text-[var(--text-dim)] break-words">
+                    {time && <time className="mr-2" dateTime={j.last_run_at}>{time}</time>}
+                    {j.last_summary}
+                  </p>}
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <GlassCapsule
-                    size="sm"
-                    active={on}
-                    onClick={async () => {
+                <div className="flex flex-wrap items-center gap-2 ml-auto">
+                  {!manual && <GlassCapsule size="sm" disabled={!!changing} onClick={async () => {
+                    setChanging(j.job_id);
+                    try {
                       await updateCaretakerJob(j.job_id, { enabled: !on });
-                      pushToast(`「${j.name}」已${on ? '关闭' : '开启'}`, 'accent');
-                      void qc.invalidateQueries({ queryKey: ['v1-caretaker-digest'] });
-                    }}
-                  >
-                    {on ? '自动开' : '已暂停'}
-                  </GlassCapsule>
-                  <GlassCapsule
-                    size="sm"
-                    disabled={runningJob === j.job_id}
-                    onClick={() => void handleRun(j.job_id, j.name)}
-                  >
-                    <Play className="w-3 h-3 fill-current" /> {runningJob === j.job_id ? '运行中' : '运行'}
-                  </GlassCapsule>
+                      pushToast(`${j.name} · 已${toggle}`, 'accent');
+                    } catch {
+                      pushToast('无法确认设置是否生效，请刷新查看', 'danger');
+                    } finally {
+                      await overview.refetch();
+                      setChanging('');
+                    }
+                  }}>{changing === j.job_id ? '保存中' : toggle}</GlassCapsule>}
+                  {canRun && <GlassCapsule size="sm" disabled={!!runningJob} onClick={() => void handleRun(j.job_id, j.name)}>
+                    {runningJob === j.job_id ? '运行中' : j.run_label || '运行一次'}
+                  </GlassCapsule>}
                 </div>
               </div>
             );
           })}
         </div>
-      </section>
+      </section>}
+      {overview.isSuccess && jobs.length === 0 && <p className="text-sm text-[var(--text-dim)]">暂无后台任务</p>}
 
       {diagModal ? (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDiagModal(null)}>
           <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-sm font-bold text-white">故障诊断信息 · {diagModal.title}</div>
+              <div className="text-sm font-bold text-white">错误详情 · {diagModal.title}</div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <select
                   value={harnessCfg.preset}
@@ -789,9 +790,9 @@ const OverviewTab: React.FC<{
                       harnessCfg,
                     );
                     if (res.launched) {
-                      pushToast(`已复制脱敏诊断并唤起 ${res.label}`, 'accent');
+                      pushToast(`已复制错误信息并打开 ${res.label}`, 'accent');
                     } else if (res.copied) {
-                      pushToast('已复制脱敏诊断提示词，粘贴给 AI 助手即可继续', 'accent');
+                      pushToast('已复制错误信息，可粘贴给 AI 助手', 'accent');
                     } else {
                       pushToast('复制失败，请手动选中复制', 'danger');
                     }

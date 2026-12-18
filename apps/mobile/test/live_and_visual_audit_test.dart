@@ -205,9 +205,14 @@ MockClient _buildFixtureClient() {
     } else if (p == '/api/v1/caretaker/digest') {
       body = {
         'ok': true,
-        'headline': '7 项自治服务全部健康 · 昨晚自动补全 6 份外挂字幕、预热 18 张色卡',
-        'jobs': [],
+        'headline': '今天 · 找到字幕 6 部',
+        'jobs': [
+          {'job_id': 'sample', 'name': '同步清单', 'category': 'external', 'can_run': false, 'schedule_label': '外部任务', 'last_summary': '已更新清单'},
+          {'job_id': 'actor_dedupe', 'name': '查找重复演员', 'can_run': true, 'run_label': '查重', 'schedule_label': '仅手动'},
+        ],
       };
+    } else if (p == '/api/v1/triage/inbox') {
+      body = {'items': []};
     } else if (p == '/api/v1/update/manifest') {
       body = {'changelog_user': '**AVera 移动端初版上线**：120Hz 原生渲染 + libmpv 硬解 + 8 套宝石色同步。'};
     } else if (p == '/api/v1/discover') {
@@ -685,7 +690,11 @@ void main() {
 
     // 7. Profile + Caretaker Digest + Bento Tiles
     await pumpScreen(const ProfilePage(), '07_profile_caretaker_bento.png');
-    expect(find.text('片库自治管家战报'), findsOneWidget);
+    expect(find.text('片库管家'), findsOneWidget);
+    await pumpScreen(const CaretakerDetailPage(), '07b_caretaker.png');
+    expect(find.text('查重'), findsOneWidget);
+    expect(find.text('已更新清单'), findsOneWidget);
+    expect(find.text('运行一次'), findsNothing);
 
     // 8. Settings in AMBER theme (bright accent -> dark onAccent check!)
     await pumpScreen(
@@ -725,7 +734,7 @@ void main() {
       '11_pool_buckets_triage.png',
     );
     expect(find.textContaining('演员雷达'), findsWidgets);
-    expect(find.text('墓碑台账'), findsOneWidget);
+    expect(find.text('已跳过记录'), findsOneWidget);
     expect(find.text('AVERA-501'), findsOneWidget);
 
     // 12. Admin Multi-User & LAN Discovery Workbench (Users Tab + Security/Discovery Tab)

@@ -841,6 +841,11 @@ export async function resolveTriageCluster(payload: {
 
 // --- 4. Caretaker Autonomous Steward (Digest + Jobs + SLA Watchdog + Incidents + Actor Merge) ---
 export interface CaretakerJob {
+  category?: string;
+  state?: string;
+  schedule_label?: string;
+  can_run?: boolean;
+  run_label?: string;
   job_id: string;
   name: string;
   description?: string;
@@ -855,6 +860,9 @@ export interface CaretakerJob {
 }
 
 export interface CaretakerIncident {
+  reason_human?: string;
+  impact_scope?: string;
+  can_run?: boolean;
   id: number;
   job_id: string;
   severity: string;

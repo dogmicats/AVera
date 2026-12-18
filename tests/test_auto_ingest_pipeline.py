@@ -413,7 +413,7 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
         assert fw["upgrade_candidates"] >= 1
         assert fw["triage_routed"] >= 1
         assert fw["open_triage_count"] >= 1
-        assert "今日自动飞轮" in ddata["headline"]
+        assert "今天" in ddata["headline"] and "找到字幕" in ddata["headline"]
 
         # Pipeline status endpoint reflects completed queue
         st_resp = client.get("/api/v1/ingest/pipeline/status", headers=hdrs)

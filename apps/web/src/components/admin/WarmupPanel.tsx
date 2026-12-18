@@ -51,8 +51,8 @@ const LANE_META: Record<WarmupLaneKey, { title: string; desc: string }> = {
 
 const CHAPTER_MODE_LABELS: Record<ChapterWarmMode, { title: string; hint: string }> = {
   on_demand: { title: '按需生成', hint: '在影片详情主动拆解时才生成章节' },
-  new_only: { title: '仅新入库自动预热', hint: '仅对后续新增入库的影片自动生成章节' },
-  backfill: { title: '全库后台回填', hint: '按限额逐步补齐片库已有影片的章节信息' },
+  new_only: { title: '仅处理新入库影片', hint: '仅对后续新增入库的影片自动生成章节' },
+  backfill: { title: '补齐全库章节', hint: '按限额逐步补齐片库已有影片的章节信息' },
 };
 
 const PORTRAIT_STATE_META: Record<PortraitTaskState, { label: string; tone: BadgeTone; fallback: string }> = {
@@ -125,7 +125,7 @@ function resolveStandardBadge(
   paused: boolean,
   running: boolean,
   scheduled: boolean,
-  runningLabel = '预热中',
+  runningLabel = '处理中',
 ): { text: string; tone: BadgeTone } {
   if (paused && running) return { text: '本条后暂停', tone: 'paused' };
   if (paused) return { text: '自动已暂停', tone: 'paused' };
@@ -374,7 +374,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
         setStatus(next);
         setLoadError('');
       }
-      pushToast(`${name}自动预热已${paused ? '暂停' : '开启'}`, 'accent');
+      pushToast(`${name}自动处理已${paused ? '暂停' : '开启'}`, 'accent');
     } catch (err) {
       if (mounted.current) {
         const message = toFriendlyError(err, `无法确认${name}的设置，请刷新查看。`);
@@ -490,8 +490,8 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
   if (isForbidden) {
     return (
       <div className="glass-card p-8 text-center space-y-3">
-        <div className="text-base font-bold text-[var(--text-primary)]">预热管理仅限管理员访问</div>
-        <p className="text-xs text-[var(--text-dim)]">当前账号没有管理权限，无法查看或调整后台预热开关。</p>
+        <div className="text-base font-bold text-[var(--text-primary)]">只有管理员可以设置图片与章节</div>
+        <p className="text-xs text-[var(--text-dim)]">当前账号没有管理权限，无法查看或调整自动生成设置。</p>
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
           {onBack ? (
             <GlassCapsule size="sm" onClick={onBack}>
@@ -508,7 +508,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
     return (
       <div className="glass-card p-8 text-center space-y-3">
         <div className="text-sm font-semibold text-[var(--text-primary)]">正在确认管理员权限…</div>
-        <p className="text-xs text-[var(--text-dim)]">权限确认前不会读取或修改任何后台预热任务。</p>
+        <p className="text-xs text-[var(--text-dim)]">权限确认前不会读取或修改任何后台处理任务。</p>
       </div>
     );
   }
@@ -617,7 +617,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
         <div className="min-w-0 basis-full md:flex-1 space-y-1.5">
           <div className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
             <Zap className="w-3.5 h-3.5" />
-            预热管理
+            图片与章节
             {status ? (
               <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${badgeClass(status.scheduled ? 'done' : 'paused')}`}>
                 {status.scheduled ? '定时处理已开启' : '定时处理已关闭'}
@@ -650,7 +650,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
 
       {status && !status.scheduled ? (
         <div className="glass-card p-4 sm:p-5 border-[var(--stroke-hi)] space-y-1">
-          <div className="text-xs sm:text-sm font-semibold text-[var(--gold)]">定期自动预热当前已关闭</div>
+          <div className="text-xs sm:text-sm font-semibold text-[var(--gold)]">已关闭定时处理</div>
           <div className="text-xs text-[var(--text-dim)] leading-relaxed">
             定时任务暂不运行，仍可手动制作。
           </div>
@@ -668,14 +668,14 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
       ) : null}
 
       {refreshing && !status ? (
-        <div className="glass-card p-8 text-center text-xs text-[var(--text-dim)]">正在读取后台预热状态…</div>
+        <div className="glass-card p-8 text-center text-xs text-[var(--text-dim)]">正在读取后台处理状态…</div>
       ) : null}
 
       {status ? (
         <>
           <section className="glass-card p-5 sm:p-6 space-y-4">
             <SectionHeader
-              title="自动预热开关与进度"
+              title="自动生成"
               subtitle="前五项无需大模型。部分图片来自已启用的站点。"
             />
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -728,7 +728,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                           </div>
                           <div
                             role="progressbar"
-                            aria-label={`${meta.title}预热进度`}
+                            aria-label={`${meta.title}处理进度`}
                             aria-valuenow={pct}
                             aria-valuetext={view.detail}
                             className="h-1.5 rounded-full overflow-hidden bg-[var(--stroke)]"
