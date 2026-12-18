@@ -10,6 +10,7 @@ export interface ExploreProvider {
   name: string;
   state: string;
   message?: string;
+  retry_after?: number;
   counts?: Record<string, number>;
 }
 
@@ -61,6 +62,18 @@ export interface SubtitleFinderProps {
 }
 
 type Tone = 'neutral' | 'active' | 'ok' | 'warn' | 'danger';
+
+interface ProviderCooldownEntry {
+  untilMs: number;
+  serverRetryAfter: number;
+}
+
+interface ProviderLimitInfo {
+  isLimited: boolean;
+  isLocked: boolean;
+  remainingSec: number | null;
+  cooldownElapsed: boolean;
+}
 
 const REQUEST_TIMEOUT_MS = 15000;
 const POLL_INTERVAL_MS = 1500;
@@ -156,6 +169,10 @@ function normalizeSession(raw: ExploreSession): ExploreSession {
         name: String(p.name ?? p.id ?? ''),
         state: String(p.state ?? 'waiting'),
         message: typeof p.message === 'string' ? p.message : undefined,
+        retry_after:
+          typeof p.retry_after === 'number' && Number.isFinite(p.retry_after) && p.retry_after >= 0
+            ? p.retry_after
+            : undefined,
         counts: p.counts && typeof p.counts === 'object' ? p.counts : undefined,
       }))
     : [];
@@ -243,6 +260,80 @@ function formatTimestamp(seconds: number): string {
   const mm = String(mins).padStart(2, '0');
   const ss = String(secs).padStart(2, '0');
   return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatCooldownWait(seconds: number): string {
+  const s = Math.max(1, Math.ceil(seconds));
+  if (s < 60) {
+    return `${s} 秒`;
+  }
+  const mins = Math.ceil(s / 60);
+  if (mins < 60) {
+    return `约 ${mins} 分钟`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `约 ${hrs} 小时 ${remMins} 分钟` : `约 ${hrs} 小时`;
+}
+
+function reconcileProviderCooldowns(
+  prev: Record<string, ProviderCooldownEntry>,
+  providers: ExploreProvider[],
+  nowMs: number,
+  fromPoll: boolean
+): Record<string, ProviderCooldownEntry> {
+  const next: Record<string, ProviderCooldownEntry> = {};
+  for (const p of providers) {
+    if (p.state !== 'limited') continue;
+    if (typeof p.retry_after !== 'number' || !Number.isFinite(p.retry_after) || p.retry_after <= 0) {
+      continue;
+    }
+    const existing = prev[p.id];
+    if (fromPoll && existing && existing.serverRetryAfter === p.retry_after) {
+      next[p.id] = existing;
+    } else {
+      next[p.id] = {
+        untilMs: nowMs + Math.ceil(p.retry_after) * 1000,
+        serverRetryAfter: p.retry_after,
+      };
+    }
+  }
+  return next;
+}
+
+function getProviderLimitInfo(
+  provider: ExploreProvider | undefined,
+  cooldowns: Record<string, ProviderCooldownEntry>,
+  nowMs: number
+): ProviderLimitInfo {
+  if (!provider || provider.state !== 'limited') {
+    return { isLimited: false, isLocked: false, remainingSec: null, cooldownElapsed: false };
+  }
+  if (provider.retry_after === 0) {
+    return { isLimited: true, isLocked: false, remainingSec: 0, cooldownElapsed: true };
+  }
+  const entry = cooldowns[provider.id];
+  if (entry) {
+    const remainingMs = entry.untilMs - nowMs;
+    if (remainingMs > 0) {
+      return {
+        isLimited: true,
+        isLocked: true,
+        remainingSec: Math.ceil(remainingMs / 1000),
+        cooldownElapsed: false,
+      };
+    }
+    return { isLimited: true, isLocked: false, remainingSec: 0, cooldownElapsed: true };
+  }
+  if (typeof provider.retry_after === 'number' && provider.retry_after > 0) {
+    return {
+      isLimited: true,
+      isLocked: true,
+      remainingSec: Math.ceil(provider.retry_after),
+      cooldownElapsed: false,
+    };
+  }
+  return { isLimited: true, isLocked: false, remainingSec: null, cooldownElapsed: false };
 }
 
 function formatProviderCounts(counts?: Record<string, number>): string {
@@ -652,6 +743,8 @@ export function SubtitleFinder({
   const [session, setSession] = useState<ExploreSession | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [providerCooldowns, setProviderCooldowns] = useState<Record<string, ProviderCooldownEntry>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [isStarting, setIsStarting] = useState<boolean>(false);
   const [isResuming, setIsResuming] = useState<boolean>(false);
@@ -714,6 +807,9 @@ export function SubtitleFinder({
           if (next.lab !== Boolean(lab)) {
             return;
           }
+          const receivedAt = Date.now();
+          setNowMs(receivedAt);
+          setProviderCooldowns((prev) => reconcileProviderCooldowns(prev, next.providers, receivedAt, true));
           setSession(next);
           setPollPausedByError(false);
 
@@ -757,7 +853,10 @@ export function SubtitleFinder({
       if (next.lab !== Boolean(lab)) {
         return;
       }
+      const receivedAt = Date.now();
       activeSessionIdRef.current = next.id;
+      setNowMs(receivedAt);
+      setProviderCooldowns((prev) => reconcileProviderCooldowns(prev, next.providers, receivedAt, false));
       setSession(next);
       setErrorText(null);
       setPollPausedByError(false);
@@ -807,6 +906,7 @@ export function SubtitleFinder({
 
       activeSessionIdRef.current = null;
       setSession(null);
+      setProviderCooldowns({});
       savingTargetIdRef.current = null;
       setIsStarting(true);
       setIsResuming(false);
@@ -938,6 +1038,7 @@ export function SubtitleFinder({
       setQuery(initialQuery);
       setSearchLang('all');
       setSession(null);
+      setProviderCooldowns({});
       setSelectedId(null);
       setExpandedIds(new Set());
       setLocalLangFilter('all');
@@ -982,9 +1083,49 @@ export function SubtitleFinder({
       setExpandedIds(new Set());
       setProviderFilter(null);
       setLocalLangFilter('all');
+      setProviderCooldowns({});
       void loadExistingSession(resumeId, true);
     }
   }, [loadExistingSession, resumeId]);
+
+  const providerMap = useMemo(() => {
+    const map = new Map<string, ExploreProvider>();
+    for (const p of session?.providers ?? []) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [session?.providers]);
+
+  const providerLimitMap = useMemo(() => {
+    const map = new Map<string, ProviderLimitInfo>();
+    for (const p of session?.providers ?? []) {
+      map.set(p.id, getProviderLimitInfo(p, providerCooldowns, nowMs));
+    }
+    return map;
+  }, [nowMs, providerCooldowns, session?.providers]);
+
+  useEffect(() => {
+    let earliestUntil = Infinity;
+    for (const p of session?.providers ?? []) {
+      if (p.state !== 'limited') continue;
+      const entry = providerCooldowns[p.id];
+      if (entry && entry.untilMs > nowMs && entry.untilMs < earliestUntil) {
+        earliestUntil = entry.untilMs;
+      }
+    }
+    if (!Number.isFinite(earliestUntil)) {
+      return;
+    }
+    const remainingMs = earliestUntil - nowMs;
+    const delayMs =
+      remainingMs <= 60000
+        ? Math.min(1000, remainingMs + 50)
+        : ((remainingMs % 60000) || 60000) + 50;
+    const timer = setTimeout(() => {
+      setNowMs(Date.now());
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [nowMs, providerCooldowns, session?.providers]);
 
   const activeCheckItemId = useMemo(() => {
     if (pendingCheckId) return pendingCheckId;
@@ -997,9 +1138,36 @@ export function SubtitleFinder({
       const currentSessionId = session?.id;
       if (!currentSessionId) return;
 
-      if (op === 'check' && activeCheckItemId !== null) {
-        setLiveNotice('一次仅核验一条候选字幕，请等这次核对结束。');
-        return;
+      const currentNow = Date.now();
+      if (op === 'retry') {
+        const provider = providerMap.get(key);
+        const limitInfo = getProviderLimitInfo(provider, providerCooldowns, currentNow);
+        if (limitInfo.isLocked) {
+          setLiveNotice(
+            limitInfo.remainingSec !== null
+              ? `该来源当前受限，请至少等待 ${formatCooldownWait(limitInfo.remainingSec)} 后再手动重试。`
+              : '该来源当前受限，暂不可重试，请先换其他可用来源。'
+          );
+          return;
+        }
+      }
+
+      if (op === 'check') {
+        const targetItem = session?.items.find((it) => it.id === key);
+        const provider = targetItem ? providerMap.get(targetItem.provider) : undefined;
+        const limitInfo = getProviderLimitInfo(provider, providerCooldowns, currentNow);
+        if (limitInfo.isLocked) {
+          setLiveNotice(
+            limitInfo.remainingSec !== null
+              ? `该来源当前受限，暂不可核对，请等待 ${formatCooldownWait(limitInfo.remainingSec)} 后手动重试或换其他可用来源。`
+              : '该来源当前受限，暂不可核对，请先换其他可用来源。'
+          );
+          return;
+        }
+        if (activeCheckItemId !== null) {
+          setLiveNotice('一次仅核验一条候选字幕，请等这次核对结束。');
+          return;
+        }
       }
 
       clearPollTimer();
@@ -1082,7 +1250,7 @@ export function SubtitleFinder({
         }
       }
     },
-    [activeCheckItemId, applySessionResponse, clearPollTimer, lab, session?.id, session?.running]
+    [activeCheckItemId, applySessionResponse, clearPollTimer, lab, providerCooldowns, providerMap, session?.id, session?.items, session?.running]
   );
 
   const lastCaptcha = useRef(captchaRevision);
@@ -1165,6 +1333,11 @@ export function SubtitleFinder({
     return true;
   }, [session, searchLang]);
 
+  const hasOtherResult = !!providerFilter && session?.items.some((it) =>
+    it.provider !== providerFilter && matchesLocalLang(it.lang_tag, localLangFilter) &&
+    (it.state === 'verified' || (it.state === 'found' && !providerLimitMap.get(it.provider)?.isLocked))
+  );
+
   const sanitizedHint = useMemo(() => sanitizeUserMessage(session?.hint), [session?.hint]);
 
   return (
@@ -1193,6 +1366,7 @@ export function SubtitleFinder({
                 setIsStarting(false);
                 setIsResuming(false);
                 setSession(null);
+                setProviderCooldowns({});
                 setLiveNotice('');
               }
               setQuery(e.target.value);
@@ -1302,8 +1476,27 @@ export function SubtitleFinder({
                   const countLabel = formatProviderCounts(provider.counts);
                   const providerMsg = sanitizeUserMessage(provider.message);
                   const isRetrying = retryingProviders.has(provider.id);
-                  const canRetry = !NON_RETRYABLE_PROVIDER_STATES.has(provider.state) && !isRetrying;
+                  const limitInfo = providerLimitMap.get(provider.id) ?? {
+                    isLimited: false,
+                    isLocked: false,
+                    remainingSec: null,
+                    cooldownElapsed: false,
+                  };
+                  const canRetry =
+                    !NON_RETRYABLE_PROVIDER_STATES.has(provider.state) &&
+                    !isRetrying &&
+                    !limitInfo.isLocked;
                   const isFiltered = providerFilter === provider.id;
+                  const hasVerifiedForProvider =
+                    limitInfo.isLocked &&
+                    session.items.some((it) => it.provider === provider.id && it.state === 'verified');
+                  const badgeLabel =
+                    limitInfo.isLimited && limitInfo.isLocked && limitInfo.remainingSec !== null
+                      ? `受限 · ${formatCooldownWait(limitInfo.remainingSec)}`
+                      : limitInfo.cooldownElapsed
+                        ? '可手动重试'
+                        : meta.label;
+                  const retryBtnLabel = isRetrying ? '重试中…' : limitInfo.isLocked ? '暂时受限' : '单站重试';
 
                   return (
                     <div
@@ -1327,7 +1520,7 @@ export function SubtitleFinder({
                             {provider.name || provider.id}
                           </button>
                           <span style={{ ...STYLES.badge, ...getToneStyle(meta.tone) }}>
-                            {meta.label}
+                            {badgeLabel}
                           </span>
                           {countLabel ? <span style={STYLES.mutedText}>{countLabel}</span> : null}
                         </div>
@@ -1346,18 +1539,31 @@ export function SubtitleFinder({
                             <button
                               type="button"
                               disabled={!canRetry}
+                              title={
+                                limitInfo.isLocked
+                                  ? limitInfo.remainingSec !== null
+                                    ? `该来源受限，至少还需等待 ${formatCooldownWait(limitInfo.remainingSec)}`
+                                    : '该来源当前受限，暂不可重试'
+                                  : '仅重新查询该来源'
+                              }
                               onClick={() => void sendAction('retry', provider.id)}
                               style={{
                                 ...STYLES.buttonSecondary,
                                 ...(!canRetry ? STYLES.disabled : {}),
                               }}
                             >
-                              {isRetrying ? '重试中…' : '单站重试'}
+                              {retryBtnLabel}
                             </button>
                           ) : null}
                         </div>
                       </div>
-                      {providerMsg ? <div style={STYLES.mutedText}>{providerMsg}</div> : null}
+                      {limitInfo.cooldownElapsed ? (
+                        <div style={STYLES.mutedText}>可以重新核对了。</div>
+                      ) : providerMsg ? (
+                        <div style={STYLES.mutedText} role="status">
+                          {providerMsg}{hasVerifiedForProvider && ' 已核对的字幕仍可保存。'}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1418,6 +1624,12 @@ export function SubtitleFinder({
               </div>
             ) : null}
 
+            {providerFilter && providerLimitMap.get(providerFilter)?.isLocked && hasOtherResult ? (
+              <button type="button" onClick={() => setProviderFilter(null)} style={STYLES.buttonSecondary}>
+                查看其他可用来源
+              </button>
+            ) : null}
+
             {filteredItems.length === 0 ? (
               <div style={STYLES.emptyBox}>
                 {session.running
@@ -1433,7 +1645,10 @@ export function SubtitleFinder({
                   const isExpanded = expandedIds.has(item.id);
                   const detailId = `${detailPrefix}-${item.id}`;
                   const stateMeta = formatItemStateLabel(item, lab);
+                  const providerObj = providerMap.get(item.provider);
                   const providerLabel = providerNameMap.get(item.provider) ?? item.provider;
+                  const providerMsg = sanitizeUserMessage(providerObj?.message);
+                  const providerLimitInfo = providerLimitMap.get(item.provider);
                   const itemMsg = sanitizeUserMessage(item.message);
                   const isThisChecking =
                     pendingCheckId === item.id || ACTIVE_CHECK_STATES.has(item.state);
@@ -1441,7 +1656,11 @@ export function SubtitleFinder({
                     activeCheckItemId !== null && activeCheckItemId !== item.id;
                   const isThisSaving = pendingSaveId === item.id || item.state === 'saving';
                   const canTriggerCheck = item.state === 'found' || item.state === 'failed';
+                  const checkLockedByLimit = Boolean(canTriggerCheck && providerLimitInfo?.isLocked);
                   const canSave = item.state === 'verified';
+                  const limitCardHint = providerMsg || '这个来源暂时受限。';
+                  const compactLimitLine = checkLockedByLimit && item.state === 'failed'
+                    ? limitCardHint : providerLimitInfo?.cooldownElapsed ? '' : itemMsg;
 
                   const hasValidFirst =
                     typeof item.detail?.first === 'number' &&
@@ -1514,19 +1733,27 @@ export function SubtitleFinder({
                           {canTriggerCheck ? (
                             <button
                               type="button"
-                              disabled={isThisChecking || checkLockedByOther}
+                              disabled={isThisChecking || checkLockedByOther || checkLockedByLimit}
                               title={
-                                checkLockedByOther
-                                  ? '当前已有候选正在核验，请等待完成'
-                                  : '按需获取并核验该候选正文'
+                                checkLockedByLimit
+                                  ? limitCardHint
+                                  : checkLockedByOther
+                                    ? '当前已有候选正在核验，请等待完成'
+                                    : '按需获取并核验该候选正文'
                               }
                               onClick={() => void sendAction('check', item.id)}
                               style={{
                                 ...STYLES.buttonCompactPrimary,
-                                ...(isThisChecking || checkLockedByOther ? STYLES.disabled : {}),
+                                ...(isThisChecking || checkLockedByOther || checkLockedByLimit
+                                  ? STYLES.disabled
+                                  : {}),
                               }}
                             >
-                              {item.state === 'failed' ? '重新核验' : '下载并核对'}
+                              {checkLockedByLimit
+                                ? '来源受限'
+                                : item.state === 'failed'
+                                  ? '重新核验'
+                                  : '下载并核对'}
                             </button>
                           ) : null}
 
@@ -1562,8 +1789,8 @@ export function SubtitleFinder({
                         </div>
                       </div>
 
-                      {!isExpanded && item.state !== 'saved' && itemMsg ? (
-                        <div style={STYLES.mutedText}>{itemMsg}</div>
+                      {!isExpanded && item.state !== 'saved' && compactLimitLine ? (
+                        <div style={STYLES.mutedText}>{compactLimitLine}</div>
                       ) : null}
 
                       {isExpanded ? (
@@ -1571,7 +1798,7 @@ export function SubtitleFinder({
                           <div>
                             {formatScoreKindDetail(item.score_kind)}
                           </div>
-                          {itemMsg ? <div>{itemMsg}</div> : null}
+                          {compactLimitLine ? <div>{compactLimitLine}</div> : null}
                           {item.state === 'waiting' &&
                           typeof item.wait_seconds === 'number' &&
                           item.wait_seconds > 0 ? (

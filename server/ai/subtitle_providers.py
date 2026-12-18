@@ -658,19 +658,62 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
         super().__init__(*args, **kwargs)
         self._slot = threading.BoundedSemaphore(1)
         self._limited_until = 0.0
+        self._daily = False
+        self._limit_store = None
+
+    def bind_limits(self, db):
+        # A single non-secret timestamp per origin, shared by manual and background work.
+        self._limit_store = db
+        with db.user_db() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key='avsubtitles_pause_v1'"
+            ).fetchone()
+        if row is not None:
+            try:
+                record = json.loads(row[0])
+                if (type(record.get("until")) is int and record["until"] > time.time()
+                        and type(record.get("daily")) is bool):
+                    self._daily = record["daily"]
+                    self._limited_until = time.monotonic() + record["until"] - time.time()
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                return
+
+    def _pause(self, exc):
+        import math
+        import sqlite3
+        delay = getattr(exc, "retry_after", 90)
+        self._daily = bool(getattr(exc, "daily", False))
+        self._limited_until = time.monotonic() + delay
+        if self._limit_store is not None:
+            record = json.dumps(dict(until=math.ceil(time.time() + delay), daily=self._daily))
+            try:
+                with self._limit_store.user_db() as conn:
+                    conn.execute(
+                        "INSERT INTO app_settings(key,value_json,updated_at) "
+                        "VALUES('avsubtitles_pause_v1',?,strftime('%Y-%m-%dT%H:%M:%SZ','now')) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                        "updated_at=excluded.updated_at WHERE json_extract(value_json,'$.until') IS NULL "
+                        "OR json_extract(value_json,'$.until') < json_extract(excluded.value_json,'$.until')",
+                        (record,))
+            except sqlite3.Error:
+                # Keep the original response and in-memory wait even if the database is busy.
+                pass
 
     def _call(self, fn, *args):
-        from server.ai.avsubtitles_site import SiteIssue
+        import math
+        from server.ai.avsubtitles_site import SiteIssue, _limited
         if not self._slot.acquire(timeout=0.5):
             raise SiteIssue("busy", "这个来源正在处理另一份字幕，请稍后单独重试。")
         try:
-            if self._limited_until > time.monotonic():
-                raise SiteIssue("limited", "该站暂时限制了请求，请稍后重试。")
-            return fn(self, *args)
-        except SiteIssue as exc:
-            if exc.state == "limited":
-                self._limited_until = time.monotonic() + max(90, getattr(exc, "retry_after", 0))
-            raise
+            left = self._limited_until - time.monotonic()
+            if left > 0:
+                raise _limited(daily=self._daily, delay=math.ceil(left))
+            try:
+                return fn(self, *args)
+            except SiteIssue as exc:
+                if exc.state == "limited":
+                    self._pause(exc)
+                raise
         finally:
             self._slot.release()
 

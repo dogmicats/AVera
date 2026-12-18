@@ -358,3 +358,94 @@ def test_batch_and_single_choose_chinese_across_sites_before_japanese(flow, monk
     assert result["state"] == "done" and result["results"][0]["provider"] == "avsubtitles", result
     assert result["results"][0]["subtitle_id"] == first["subtitle_id"]
     assert ws.receipts == {"12": 2, "17": 2}
+
+
+def test_download_daily_notice_stops_same_site_across_reviews_and_restart(flow):
+    from server.ai.subtitle_providers import AvsubtitlesSubtitleProvider
+
+    c, ctx, ws = flow
+    sid = start(c)
+    cards = poll(c, sid)["items"]
+    assert action(c, sid, cards[0]["id"]).is_success
+    assert poll(c, sid)["items"][0]["state"] == "verified"
+    ws.issues["/download_sub.php"] = httpx.Response(
+        200, text="<html><h1>You have reached the <b>download limit</b> for today.</h1></html>")
+    assert action(c, sid, cards[1]["id"]).is_success
+    result = poll(c, sid)
+    status = result["providers"][0]
+    assert status["state"] == "limited" and status["retry_after"] >= 86390
+    assert status["counts"] == {"zh": 2, "ja": 1, "en": 1}
+    assert "次数" in status["message"] and "_until" not in status
+    assert [x["state"] for x in result["items"]].count("failed") == 1
+    counts = ws.counts.copy()
+    assert action(c, sid, cards[2]["id"]).status_code == 409
+    assert action(c, sid, "avsubtitles", "retry").status_code == 409
+    assert action(c, sid, cards[0]["id"], "save").is_success
+    sid2 = start(c, q=NUMBER, lab=True, lang="ja")
+    assert poll(c, sid2)["providers"][0]["state"] == "limited"
+    other = AvsubtitlesSubtitleProvider(transport=httpx.MockTransport(ws))
+    other.bind_limits(ctx.subtitles.db)
+    deadline = other._limited_until
+    for _ in range(2):
+        with pytest.raises(site.SiteIssue, match="次数") as hold:
+            other.search(NUMBER)
+        assert hold.value.retry_after >= 86390 and other._limited_until == deadline
+    assert ws.counts == counts
+    other._limited_until = time.monotonic() - 1
+    assert len(other.search(NUMBER)) == 4
+
+
+def test_local_wait_does_not_extend_or_shorten_source_delay():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    from server.ai.subtitle_providers import AvsubtitlesSubtitleProvider
+
+    ws = Website()
+    future = format_datetime(datetime.now(timezone.utc) + timedelta(hours=2), usegmt=True)
+    ws.issues["/search_results.php"] = httpx.Response(429, headers={"Retry-After": future})
+    provider = AvsubtitlesSubtitleProvider(transport=httpx.MockTransport(ws))
+    with pytest.raises(site.SiteIssue) as original:
+        provider.search(NUMBER)
+    assert 7190 <= original.value.retry_after <= 7201
+    deadline = provider._limited_until
+    for _ in range(2):
+        with pytest.raises(site.SiteIssue) as wait:
+            provider.search(NUMBER)
+        assert wait.value.retry_after >= 7190 and provider._limited_until == deadline
+    assert ws.counts["/search_results.php"] == 1
+    for raw in ("", "??", "-3"):
+        assert site._delay(raw) == 0
+    assert site._delay("72") == 72
+
+
+@pytest.mark.parametrize("body,state", [
+    ("<span>The daily download limit was reached.</span>", "limited"),
+    ("<h1>Too many requests</h1>", "limited"),
+    ("<p>Verify you are human</p>", "captcha"),
+    ("<script>const day='daily subtitle limit'</script><h1>Ad</h1>", "changed"),
+    ("<title>A day without limits</title>", "changed"),
+    ("<h1>File not found</h1>", "changed"),
+])
+def test_html_download_is_not_a_subtitle(body, state):
+    base = "https://example.org/"
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, html=body))) as client:
+        with pytest.raises(site.SiteIssue) as err:
+            site._read(client, base[:-1], base + "subtitle", base, limit=4096, binary=True)
+        assert err.value.state == state
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("はい、ありがとうございます。", None),
+    ("我们马上去那边看看吧", "chs"),
+    ("The sky is clear, let us go", "eng"),
+    ("我们马上去那边看看吧\nLet's go", "chs&eng"),
+])
+def test_bilingual_label_needs_actual_evidence(line, expected):
+    from server.ai import subtitle_evidence
+    evidence = subtitle_evidence.facts([SimpleNamespace(start_ms=i*2000, end_ms=i*2000+650, text=line)
+                                        for i in range(6)])
+    if expected is None:
+        with pytest.raises(ValueError, match="正文语言"):
+            subtitle_evidence.check(evidence, "chs&eng")
+    else:
+        assert subtitle_evidence.check(evidence, "chs&eng") == expected

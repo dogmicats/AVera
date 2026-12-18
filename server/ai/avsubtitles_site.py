@@ -1,8 +1,11 @@
 """AVSubtitles public form flow. Verify each relationship before requesting the next page."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 import io
+import math
 from pathlib import PurePosixPath
 import re
 import stat
@@ -28,6 +31,39 @@ class SiteIssue(ValueError):
     def __init__(self, state, message):
         super().__init__(message)
         self.state = state
+
+
+def _delay(value):
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,9}", value):
+        return int(value)
+    try:
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is not None:
+            return max(0, math.ceil((until - datetime.now(timezone.utc)).total_seconds()))
+    except (ValueError, OverflowError, TypeError, IndexError):
+        pass
+    return 0
+
+
+def _limited(*, daily=False, delay=0):
+    # The site may not say when its daily allowance resets. No scheduled retries.
+    issue = SiteIssue("limited", "该站今天的字幕下载次数已用完。可以换个来源，或稍后再试。"
+                      if daily else "该站暂时限制了请求，可以换个来源或稍后再试。")
+    issue.daily = daily
+    issue.retry_after = max(delay, 0 if delay else (86400 if daily else 90))
+    return issue
+
+
+def _download_notice(text, delay=0):
+    """Only interpret a failed download, not a title, advert or a normal countdown page."""
+    text = " ".join(text.casefold().split())[:16384]
+    daily = re.search(r"\b(?:daily|today|day|24 hours?)\b|每天|每日|当天|今天|今日", text)
+    capped = re.search(r"\b(?:limit|quota|exceeded|maximum|too many|no more|only \d+)\b|上限|限制|用完", text)
+    if daily and capped and re.search(r"\b(?:downloads?|downloaded|subtitles?|quota)\b|下载|字幕", text):
+        raise _limited(daily=True, delay=delay)
+    if re.search(r"\btoo many (?:downloads|requests)\b|\brate limit exceeded\b|下载过于频繁", text):
+        raise _limited(delay=delay)
 
 
 def _changed():
@@ -134,12 +170,9 @@ def _read(client, origin, address, referrer, *, limit, binary=False):
                     raise _changed()
                 referrer, current = current, location
                 continue
-            if response.status_code == 429:
-                issue = SiteIssue("limited", "该站暂时限制了请求，请稍后再试。")
-                delay = response.headers.get("retry-after", "").strip()
-                if re.fullmatch(r"[0-9]{1,9}", delay):
-                    issue.retry_after = int(delay)
-                raise issue
+            delay = _delay(response.headers.get("retry-after", ""))
+            if response.status_code == 429 or (response.status_code == 503 and delay):
+                raise _limited(delay=delay)
             if response.status_code in (401, 403):
                 raise SiteIssue("captcha", "该站要求验证或登录，暂时无法读取。")
             if response.status_code == 404:
@@ -153,8 +186,11 @@ def _read(client, origin, address, referrer, *, limit, binary=False):
                 data.extend(chunk)
             mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if binary:
-                if not data or "html" in mime or bytes(data[:512]).lstrip().lower().startswith((b"<html", b"<!doctype", b"<script")):
+                if not data or "html" in mime or bytes(data[:512]).lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):
+                    _download_notice(Page(data[:65536].decode("utf-8", "replace")).text, delay)
                     raise SiteIssue("changed", "下载返回的是网页或空文件，未保存。")
+                if mime == "text/plain" and not data.startswith(b"PK") and len(data) < 2048 and b"-->" not in data:
+                    _download_notice(data.decode("utf-8", "replace"), delay)
                 return bytes(data)
             if mime and mime not in {"text/html", "application/xhtml+xml", "text/plain"}:
                 raise _changed()
@@ -317,12 +353,15 @@ def download(provider, ref, limit, timeout, progress=None):
         forms = [pairs for action, method, pairs in page.forms if method == "get"
                  and _own_path(base, action) == "/download_page.php"]
         if len(forms) != 1:
+            _download_notice(page.text)
             raise _changed()
         pair = _args(forms[0], track)
         intermediate = _address(base, "/download_page.php?" + urlencode(pair))
         source = _read(client, base, intermediate, url, limit=1024 * 1024)
-        buttons = [href for href, name in Page(source).links if name == "bigbutton"]
+        page = Page(source)
+        buttons = [href for href, name in page.links if name == "bigbutton"]
         if len(buttons) != 1:
+            _download_notice(page.text)
             raise _changed()
         target = _address(base, buttons[0], intermediate)
         parsed = _path_safe(base, target)

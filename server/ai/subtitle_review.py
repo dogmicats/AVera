@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import math
 import threading
 import time
 import uuid
@@ -60,8 +61,15 @@ class Review:
             hint += "没有可核对的本片实测时长。"
         items = sorted((dict(x) for x in self.rows.values()),
                        key=lambda x: (x["score_kind"] != "full", -x["score"], x["name"]))
+        providers = []
+        for site in self.sites.values():
+            public = dict(site)
+            until = public.pop("_until", None)
+            if until is not None:
+                public["retry_after"] = max(0, math.ceil(until - time.monotonic()))
+            providers.append(public)
         return dict(id=self.key, q=self.q, lab=self.lab, running=self.running(), hint=hint,
-                    providers=[dict(x) for x in self.sites.values()], items=items)
+                    providers=providers, items=items)
 
 
 class SubtitleReview:
@@ -220,12 +228,25 @@ class SubtitleReview:
                     if ref not in previous:
                         r.rows[row["id"]] = row
                         r.candidates[row["id"]] = data
+                site.pop("_until", None)
                 site.update(state="ready" if items else "empty", counts=dict(counts),
                             message="这个来源有其他语言的字幕。" if counts and not items else "")
         except Exception as exc:
             state, message = _failure(exc)
             with self.lock:
-                site.update(state="error" if state == "busy" else state, message=message)
+                if state == "limited":
+                    self._hold(r, pid, exc)
+                else:
+                    site.update(state="error" if state == "busy" else state, message=message)
+
+    def _hold(self, source, pid, exc):
+        """Propagate the site wait across open reviews without invalidating already verified bytes."""
+        until = time.monotonic() + getattr(exc, "retry_after", 90)
+        for session in self.sessions.values():
+            site = session.sites.get(pid)
+            if site and (session is source or site["state"] in ("empty", "ready", "limited")):
+                site.update(state="limited", message=_failure(exc)[1],
+                            _until=max(until, site.get("_until", 0)))
 
     def _check(self, r, key):
         row = r.rows[key]
@@ -249,11 +270,18 @@ class SubtitleReview:
                 r.checked[key] = raw
         except Exception as exc:
             with self.lock:
-                row.update(state="failed", wait_seconds=0, message=_failure(exc)[1])
+                state, reason = _failure(exc)
+                row.update(state="failed", wait_seconds=0, message=reason)
+                if state == "limited":
+                    self._hold(r, row["provider"], exc)
 
     def action(self, user, session, op, key, authorize):
         with self.lock:
             r = self._find(user, session)
+            if op in ("retry", "check"):
+                pid = key if op == "retry" else r.rows.get(key, {}).get("provider")
+                if r.sites.get(pid, {}).get("_until", 0) > time.monotonic():
+                    raise ValueError(r.sites[pid]["message"])
             if op == "retry":
                 site = r.sites.get(key)
                 if not site or site["state"] in ("disabled", "unsupported", "ready"):
@@ -261,6 +289,7 @@ class SubtitleReview:
                 if site["state"] not in ("waiting", "searching"):
                     if self.active >= 12:
                         raise ValueError("请求较多，请稍后再试。")
+                    site.pop("_until", None)
                     site.update(state="waiting", message="")
                     self._spawn(self._search, r, key)
                 return r.public()

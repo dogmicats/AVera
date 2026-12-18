@@ -831,6 +831,7 @@ class SubtitlePlotService:
         self._clear_interrupted_writes()
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
+        self.providers.get("avsubtitles").bind_limits(db)
         from server.ai.subtitle_review import SubtitleReview
         self.review = SubtitleReview(self)
         self._estimate_cache = TTLCache(60, 32)

@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 16:36:10 香港 · 字幕来源限额
+
+> 影响前序版本：在线字幕核对时，收到明确下载限额或等待期限会暂停该站，其他站、已核对结果和已有字幕继续可用。日限额未给期限时，本机保守等待一天，之后也不自动重试。正文与双语标注不符时依据真实内容处理。
+
+- server/ai/avsubtitles_site.py:58、159 原来只识别特定状态码。现在从失败的下载页可见文本识别每日上限、人工验证，支持数字与日期型等待期限。正常首页及倒计时未被当成用尽。server/ai/subtitle_providers.py:664 阻止本机拦下的第二次点击覆盖真实期限，重启继续遵守同一条等待记录。server/ai/subtitle_review.py:242 同来源多语言暂缓，其余来源独立。
+- apps/web/src/components/SubtitleFinder.tsx:265 前端复核给出站点级等待、按时恢复手动操作、保留已核对结果的候选。主线合并，删去每张结果重复的多行提示。server/ai/subtitle_evidence.py:72 修正单语被文件名当成双语的情况。
+- 已做真实服务搭配受控站点的窄屏与桌面操作，正式安装另核入口、静态资源、本人权限与记录。存量测试的最后一份英语仍受限，没有重放。日常服务不创建测试会话。详见[逐项台账](docs/ai-context/acks/subtitle-sources.md)。
+
 ## 开发中 · 2026-12-18 15:51:11 香港 · 字幕来源与工作台
 
 > 影响前序版本：详情和工作台的在线字幕重用同一套来源进度。AVSubtitles 改按站点真实表单和语言选版本，已有批量匹配也一起评估可用中文，不把英文当成中文计分。重复保存复用原轨，在线手选保存在受管字幕库。原字幕、上传、选择、播放器和翻译权限保留。

@@ -36,7 +36,9 @@ def facts(cues):
             languages["zh"] += 1
             spelling["chs"] += len(set(text) & _SIMPLIFIED)
             spelling["cht"] += len(set(text) & _TRADITIONAL)
-        if latin >= 2 and latin >= (han + kana) * 2:
+        english_line = any(len(_LATIN.findall(line)) >= 2 and not _HAN.search(line)
+                           and not _KANA.search(line) for line in text.splitlines())
+        if latin >= 2 and (latin >= (han + kana) * 2 or english_line):
             languages["en"] += 1
             tokens = re.findall("[a-z']+", text.lower())
             words += len(tokens)
@@ -72,6 +74,14 @@ def check(evidence, tag, *, require_language=False):
         raise ValueError("没有可核对的有效对白，或正文有较多乱码。")
     expected = family(tag)
     actual = evidence["language"]
+    if tag == "chs&eng":
+        # A bilingual filename alone is not evidence of either language.
+        if actual == "ja" and evidence["ratios"]["zh"] < .12:
+            raise ValueError("正文语言与标注不符，未保存。请换一份字幕。")
+        if actual == "zh" and evidence["ratios"]["en"] < .12:
+            return evidence["script"] or "chs"
+        if actual == "en" and evidence["ratios"]["zh"] < .12:
+            return "eng"
     if expected and expected != actual and tag != "chs&eng":
         if actual and evidence["ratios"].get(expected, 0) < .12:
             raise ValueError("正文语言与标注不符，未保存。请换一份字幕。")
