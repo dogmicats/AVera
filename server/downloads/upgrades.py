@@ -379,7 +379,7 @@ class Upgrades:
             batches.record(c, uid, grant, context[2], q.safe_text(entry.get("name"), 48))
         return result
 
-    def check(self, c, task):
+    def check(self, c, task, *, before_reservation=False):
         """Run after the task revision check and before reserving an external request."""
         key = key_for(task["user_id"], task["origin"], task["target_mark"])
         try:
@@ -388,10 +388,21 @@ class Upgrades:
             if self.center.dispatch.upgrades_only:
                 last, error = c.execute("SELECT last_success,refresh_error FROM download_upgrade_permissions "
                                         "WHERE grant_id=?", (grant,)).fetchone()
+                if task["issue"] == "upgrade_recheck" and (
+                        error or last <= task["checked_at"] or not 0 <= int(time.time()) - last <= 360):
+                    return "upgrade_recheck"
                 if error or not 0 <= int(time.time()) - last <= 360:
                     return "upgrade_wait"
         except PermissionError:
             return "upgrade_permission"
         if not self._proof(entry, task):
+            # A source can publish its next snapshot before the scheduled refresh
+            # observes it. A negative proof never permits sending. An unsubmitted
+            # capacity wait gets one confirmation against a *new* successful cycle.
+            if (before_reservation and self.center.dispatch.upgrades_only
+                    and task["state"] in ("waiting_quota", "waiting_space")
+                    and task["issue"] != "upgrade_recheck" and not task["request_id"]
+                    and not task["remote_id"] and not task["migration_hold"]):
+                return "upgrade_recheck"
             return "upgrade_unverified"
         return ""

@@ -318,3 +318,100 @@ def test_scoped_center_reports_delayed_and_detached_sources_without_spilling_rul
     assert view["edition_dispatch"][0]["delayed"]
     assert view["edition_routes"] == [] and view["providers"] == [] and view["edition_check_in"] is None
     assert not sent(provider)
+
+
+@pytest.mark.parametrize("outcome", ["healthy", "lost", "revoked", "cancelled", "pause", "still_full"])
+def test_capacity_wait_rechecks_only_after_a_new_successful_source_cycle(env, outcome):
+    ctx, source, service, _ = env
+    scope(ctx, service, destination_key="default")
+    job = run(ctx)
+    job_id = job["task_id"]
+
+    def due():
+        with txn(ctx) as c:
+            c.execute("UPDATE download_tasks SET not_before=0 WHERE task_id=?", (job_id,))
+        return ctx.downloads.dispatch.step(1, job_id)
+
+    with txn(ctx) as c:
+        c.execute("UPDATE download_tasks SET state='waiting_quota' WHERE task_id=?", (job_id,))
+    source.valid = False
+    stale = due()
+    assert (stale["issue"], stale["request_id"], stale["remote_id"]) == ("upgrade_recheck", "", "")
+    assert stale["state"] == "waiting_quota" and not sent(service)
+    seen = len(source.evidence)
+    with txn(ctx) as c:
+        c.execute("UPDATE download_upgrade_permissions SET refresh_error=1")
+        # A change in account availability is not proof that the source is back.
+        q.ready_after_change(c, 1, LEFT, restricted=True)
+    source.valid = True
+    assert due()["issue"] == "upgrade_recheck" and not sent(service)
+    with txn(ctx) as c:
+        c.execute("UPDATE download_upgrade_permissions SET refresh_error=0,last_success=?",
+                  (stale["checked_at"],))
+    assert due()["issue"] == "upgrade_recheck" and len(source.evidence) == seen and not sent(service)
+    with txn(ctx) as c:
+        old = q.get_task(c, 1, job_id)
+        assert old["checked_at"] == stale["checked_at"] and not old["request_id"]
+        c.execute("UPDATE download_tasks SET checked_at=checked_at-1 WHERE task_id=?", (job_id,))
+        if outcome == "still_full":
+            c.execute("UPDATE download_accounts SET state='waiting_quota' WHERE user_id=1")
+            service.state = "waiting_quota"
+        if outcome in ("cancelled", "pause"):
+            q.mutate(c, user_id=1, task_id=job_id, action="pause" if outcome == "pause" else "cancel")
+    if outcome == "revoked":
+        grant(ctx, False)
+    source.valid = outcome != "lost"
+    end = due()
+    assert end["task_id"] == job_id and end["resource_id"] == stale["resource_id"]
+    if outcome == "healthy":
+        assert end["state"] == "submitted" and len(sent(service)) == 1
+        due()
+        assert len(sent(service)) == 1
+    else:
+        assert not sent(service)
+        if outcome == "lost":
+            assert end["state"] == "failed" and end["issue"] == "upgrade_unverified"
+        if outcome == "revoked":
+            assert end["issue"] == "upgrade_permission"
+        if outcome == "still_full":
+            assert end["state"] == "waiting_quota"
+
+
+@pytest.mark.parametrize("case", ["lost_pin", "changed_pair", "foreign", "original", "offline", "two", "history", "valid"])
+def test_manual_target_check_is_not_a_remote_receipt_or_automatic_recovery(env, case):
+    ctx, _, provider, iid = env
+    grant(ctx)
+    task = run(ctx)
+    provider.result = {"state": "uncertain"}
+    task = now(ctx, task)
+    assert task["state"] == "needs_review" and task["request_id"] and not task["remote_id"]
+    indexed_file(ctx, iid, KEY + ("-UC" if case == "original" else "_restored"),
+                 online=case != "offline", library="other" if case == "foreign" else "sample")
+    if case == "two":
+        indexed_file(ctx, iid, KEY + ".HD_restored")
+    with txn(ctx) as c:
+        if case == "lost_pin":
+            c.execute("DELETE FROM download_matches")
+        if case == "changed_pair":
+            c.execute("UPDATE download_matches SET root_digest='changed'")
+        if case == "history":
+            c.execute("DELETE FROM download_receipts WHERE event='reserve'")
+    calls = list(provider.calls)
+    assert ctx.downloads.dispatch.reconcile_indexed() == 0
+    verified = ctx.downloads.dispatch.step(1, task["task_id"], check_revision=task["revision"])
+    assert not verified["remote_id"] and verified["request_id"] == task["request_id"]
+    assert provider.calls == calls and len(sent(provider)) == 1
+    with txn(ctx) as c:
+        assert c.execute("SELECT count(*) FROM download_receipts WHERE state='downloaded'").fetchone()[0] == 0
+        assigned = c.execute("SELECT count(source_id) FROM download_matches").fetchone()[0]
+    if case == "valid":
+        assert verified["state"] == "completed" and verified["issue"] == "owned_unconfirmed"
+        assert verified["item_id"] == iid and assigned == 0
+        assert "回执仍未知" in q.reason(verified) and "其他渠道" in q.reason(verified)
+        assert not ctx.downloads.listing(1, tab="active")["items"]
+        item, = ctx.downloads.listing(1, tab="completed")["items"]
+        assert "matched_source_id" not in item and "回执仍未知" in item["reason"]
+        with txn(ctx) as c:
+            assert c.execute("SELECT count(confirmed_at) FROM download_matches").fetchone()[0] == 0
+    else:
+        assert verified["state"] == "needs_review" and assigned == 0

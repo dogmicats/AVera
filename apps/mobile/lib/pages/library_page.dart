@@ -74,7 +74,6 @@ class _LibraryPageState extends State<LibraryPage> {
   String _fMyRating = '';
   String _fScore = '';
   String _fYear = '';
-  String _fMood = '';
   String _fAge = '';
   FileFilterState _fileFilter = const FileFilterState();
 
@@ -279,7 +278,6 @@ class _LibraryPageState extends State<LibraryPage> {
       _fMyRating,
       _fScore,
       _fYear,
-      _fMood,
       _fAge,
     ]) {
       if (v.isNotEmpty) n++;
@@ -381,7 +379,6 @@ class _LibraryPageState extends State<LibraryPage> {
         if (_fMyRating.isNotEmpty) 'myrating': _fMyRating,
         if (_fScore.isNotEmpty) 'score': _fScore,
         if (_fYear.isNotEmpty) 'year': _fYear,
-        if (_fMood.isNotEmpty) 'mood': _fMood,
         if (_fAge.isNotEmpty) 'age': _fAge,
         if (_stock != 'missing') ..._fileFilter.toQueryParams(),
       };
@@ -613,7 +610,7 @@ class _LibraryPageState extends State<LibraryPage> {
       title: '片库筛选',
       onReset: () {
         setState(() {
-          _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+          _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fAge = '';
           _fileFilter = const FileFilterState();
         });
         Navigator.of(context).pop();
@@ -753,17 +750,6 @@ class _LibraryPageState extends State<LibraryPage> {
               options: kYearOptions,
               onPick: (k) {
                 setModal(() => _fYear = k);
-                setState(() {});
-                _load(reset: true);
-              },
-            ),
-            const SizedBox(height: 14),
-            ChipGroup(
-              title: '色卡氛围（OKLCH）',
-              current: _fMood,
-              options: kMoodOptions,
-              onPick: (k) {
-                setModal(() => _fMood = k);
                 setState(() {});
                 _load(reset: true);
               },
@@ -1372,7 +1358,7 @@ class _LibraryPageState extends State<LibraryPage> {
         onAction: () {
           if (_filterCount > 0) {
             setState(() {
-              _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+              _stock = _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fAge = '';
               _fileFilter = const FileFilterState();
             });
           }

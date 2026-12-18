@@ -23,7 +23,7 @@ _CLOUD = """WITH jobs AS (
         WHEN paused OR migration_hold THEN 3
         WHEN state IN ('waiting_login','waiting_destination','waiting_resource',
                        'waiting_space','waiting_quota','needs_review','failed')
-             OR issue IN ('waiting_login','unavailable','folder_changed','selection_wait','upgrade_wait') THEN 1
+             OR issue IN ('waiting_login','unavailable','folder_changed','selection_wait','upgrade_wait','upgrade_recheck') THEN 1
         WHEN state IN ('sending','submitted','running') THEN 0
         ELSE 2 END AS rank
     FROM download_tasks WHERE user_id=? AND state!='cancelled'

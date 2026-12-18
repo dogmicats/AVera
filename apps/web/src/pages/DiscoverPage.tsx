@@ -350,7 +350,8 @@ export const DiscoverPage: React.FC = () => {
   }, [catalogPool]);
 
   const channels = channelsRes?.items ?? [];
-  const hasContent = (ch: typeof channels[number]) => !ch.is_builtin || !!ch.count || !!ch.cover || !!ch.covers?.length;
+  const isCompat = (ch: typeof channels[number]) => Boolean((ch as typeof ch & { compatibility_only?: boolean }).compatibility_only) && ch.is_builtin !== 0;
+  const hasContent = (ch: typeof channels[number]) => !ch.is_builtin || (!isCompat(ch) && (!!ch.count || !!ch.cover || !!ch.covers?.length));
   const populated = channels.filter(hasContent);
   const templateCount = channels.length - populated.length;
   const visualChannels = view === 'gallery' && showTemplates ? channels : populated;
@@ -750,7 +751,7 @@ export const DiscoverPage: React.FC = () => {
                       <Layers className="w-4 h-4 text-[var(--ink)]" /> 视觉画廊
                     </h3>
                     <p className="text-xs text-white/70 mt-0.5">
-                      按画面题材、穿搭造型与场景氛围逛剧照，也支持一句话自建专属频道
+                      按场景、穿搭造型与画面状态逛剧照，也支持一句话自建专属频道
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1412,7 +1413,7 @@ export const DiscoverPage: React.FC = () => {
           {view === 'gallery' ? (
             <div className="space-y-5">
               {templateCount > 0 && <GlassCapsule size="sm" active={showTemplates} onClick={() => setShowTemplates(v => !v)}>
-                {showTemplates ? '收起空白模板' : `浏览频道模板 (${templateCount})`}
+                {showTemplates ? '收起以往频道与模板' : `以往频道与模板 (${templateCount})`}
               </GlassCapsule>}
               {visualChannels.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2">
@@ -1454,21 +1455,33 @@ export const DiscoverPage: React.FC = () => {
                         className="glass-card overflow-hidden cursor-pointer group relative"
                       >
                         <div className="grid grid-cols-2 gap-0.5 aspect-[16/10] bg-black/40 overflow-hidden">
-                          {(ch.covers || (ch.cover ? [ch.cover] : [])).filter((c) => firstArt(c)).slice(0, 2).map((c, idx) => (
-                            <img
-                              key={idx}
-                              src={transport.resolveMediaUrl(c)}
-                              onError={() => rejectArt(c)}
-                              alt={ch.name}
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                            />
-                          ))}
+                          {(() => {
+                            const arts = Array.from(new Set([...(ch.covers ?? []), ...(ch.cover ? [ch.cover] : [])])).filter((c) => firstArt(c)).slice(0, 2);
+                            return arts.length > 0 ? arts.map((c, idx) => (
+                              <img
+                                key={idx}
+                                src={transport.resolveMediaUrl(c)}
+                                onError={() => rejectArt(c)}
+                                alt={ch.name}
+                                className={`w-full h-full min-h-0 object-cover group-hover:scale-105 transition-transform duration-500 ${arts.length === 1 ? 'col-span-2' : ''}`}
+                              />
+                            )) : (
+                              <div className="col-span-2 flex items-center justify-center px-3 text-center text-xs text-[var(--text-dim)]">
+                                {ch.is_builtin === 2 ? '此前解锁的旧主题，当前暂无可展示封面' : '暂无可展示封面'}
+                              </div>
+                            );
+                          })()}
                         </div>
                         <div className="p-3.5">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-bold text-white truncate">{ch.name}</span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-sm font-bold text-white truncate">{ch.name}</span>
+                              {ch.is_builtin === 2 ? (
+                                <span className="shrink-0 rounded-full bg-[var(--soft)] px-1.5 py-0.5 text-[10px] text-[var(--ink)]">此前解锁</span>
+                              ) : null}
+                            </div>
                             <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="text-[11px] text-[var(--ink)] tabular-nums">{ch.count || 0} 张</span>
+                              <span className="text-[11px] text-[var(--ink)] tabular-nums">{ch.count ? `约 ${ch.count} 部` : '待匹配'}</span>
                               {ch.is_builtin === 0 ? (
                                 <button
                                   type="button"

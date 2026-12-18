@@ -330,7 +330,15 @@ class Dispatch:
                                       issue="" if query else "upgrade_owned")
                     if not query:
                         issue = ("upgrade_changed" if not seen else "upgrade_offline" if seen.present
-                                 else self.center.upgrades.check(c, task))
+                                 else self.center.upgrades.check(c, task, before_reservation=True))
+                        if issue == "upgrade_recheck":
+                            if task["issue"] != issue:
+                                return _delay(c, task, 90, issue=issue)
+                            # Keep the first missed proof's timestamp. Revisiting this
+                            # row while a refresh is unavailable cannot make it newer.
+                            c.execute("UPDATE download_tasks SET not_before=? WHERE task_id=? AND revision=?",
+                                      (int(time.time()) + 90, task_id, task["revision"]))
+                            return task
                         if issue == "upgrade_wait":
                             return _delay(c, task, 90, issue=issue)
                         if issue:
@@ -345,6 +353,11 @@ class Dispatch:
                 if iid and not query:
                     return _delay(c, task, 0, state="needs_review", issue="already_owned")
                 if query and not task["remote_id"]:
+                    if manual and upgrade:
+                        linked, _ = inboxes.match(self.center, c, task, entry, manual_target=True)
+                        if linked:
+                            return q.update(c, task, "checked_inventory", item_id=linked, state="completed",
+                                            checked_at=int(time.time()), issue="owned_unconfirmed", not_before=0)
                     return _delay(c, task, 300)
                 bound = account(c, uid, provider)
                 if not q.matches(c, uid, provider, entry):

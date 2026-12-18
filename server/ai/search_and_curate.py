@@ -263,9 +263,10 @@ class SearchAndCurateService:
                 "GROUP BY a.id ORDER BY COUNT(*) DESC LIMIT 4"
             ).fetchall():
                 _add(f"{r['canonical_name']} 中字", "actor", "片库常驻演员")
-        for ch in self.vision.list_visual_channels()[:4]:
-            _add(str(ch.get("name") or ""), "visual_channel", "视觉氛围频道")
-        for default_q in ("2024年后 未看过 中字", "4K 破解", "暖光 职场"):
+        channels = self.vision.list_visual_channels(with_previews=False)
+        for ch in [ch for ch in channels if not ch.get("compatibility_only")][:4]:
+            _add(str(ch.get("name") or ""), "visual_channel", "视觉频道")
+        for default_q in ("2024年后 未看过 中字", "4K 破解", "职场 白衬衫"):
             _add(default_q, "preset", "三维组合示例")
         return {"ok": True, "items": chips[:limit]}
 

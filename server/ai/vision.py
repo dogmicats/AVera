@@ -694,6 +694,7 @@ class VisionIntelligenceService:
         self._auto_backfill_kicked = False
         self._vision_start_lock = threading.Lock()
         self.browse_priority = lambda: ([], [])
+        self.hidden_gallery_items = lambda uid: set()
         self.yield_to_playback = lambda: None
         self._seed_visual_channels()
 
@@ -1091,15 +1092,19 @@ class VisionIntelligenceService:
     def _channel_scope(user_id):
         # Original custom-* inserts omitted user_id, whose SQL default was 1.
         # They have no ownership proof. Leave the rows intact for later reconciliation.
-        return ("(is_preset=1 OR (user_id=? AND is_preset=0 AND "
-                "(slug GLOB 'personal-*' OR slug GLOB 'legacy-vc-*' OR user_id<>1)))",
+        # Migrated templates and unlocked channels belong to the importing
+        # account. A historical identifier is still safe as a deep link for it.
+        legacy = "(slug GLOB 'legacy-vc-[1-9]*' AND substr(slug,11) NOT GLOB '*[^0-9]*')"
+        return ("((is_preset=1 AND slug NOT GLOB 'legacy-vc-*') OR (user_id=? AND "
+                f"((is_preset IN (1,2) AND {legacy}) OR (is_preset=0 AND "
+                "(slug GLOB 'personal-*' OR slug GLOB 'legacy-vc-*' OR user_id<>1)))))",
                 (user_id,))
 
     def list_visual_channels(self, *, user_id: int | None = None, with_previews: bool = True,
                              allowed_library_keys: set[str] | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
         cache = self._vc_summary_cache
-        if allowed_library_keys is None and with_previews and cache and cache[0] > now and cache[1] == user_id:
+        if user_id is None and allowed_library_keys is None and with_previews and cache and cache[0] > now and cache[1] is None:
             return cache[2]
 
         scope, owner = self._channel_scope(user_id)
@@ -1122,14 +1127,29 @@ class VisionIntelligenceService:
 
         out: list[dict[str, Any]] = []
         used_covers: set[str] = set()
+        imported = set()
         for r in rows:
             d = dict(r)
             slug = str(d.get("slug") or "")
             preset = preset_by_slug.get(slug)
+            if not preset and slug.startswith("legacy-vc-") and d["is_preset"] in (1, 2):
+                # Migration omits hidden entries. Imported rows without built-in
+                # rules match by their exact prompt and fallback name only.
+                identity = (d["is_preset"], d["name"], d["prompt"])
+                if identity in imported:
+                    continue
+                imported.add(identity)
             color_hint = (preset or {}).get("color") or "#D95382"
             d["prompt_text"] = str(d.get("prompt") or "")
             d["color_hint"] = color_hint
             d["is_builtin"] = int(d.get("is_preset") or 0)
+            # The original definitions remain reachable from an explicit
+            # archive or deep link. Never promote lighting as a default taste.
+            d["compatibility_only"] = bool(d["is_builtin"] and (
+                slug in {"neon_night", "warm_home", "rain_wet", "jp_softlight", "dark_cinema"}
+                or re.search(r"逆光|雨夜|暖[灯光]|红光|蓝光|冷光|暗调|霓虹|日光|朦胧|暗夜|电影感|胶片|复古|冷色调|黄昏|氛围|暮紫|柔光",
+                             d.get("name") or "")
+            ))
             d["count"] = 0
             d["cover"] = ""
             d["covers"] = []
@@ -1144,7 +1164,12 @@ class VisionIntelligenceService:
                     where = ("AND EXISTS(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND "
                              "cs.library_key IN (SELECT value FROM json_each(?))) ")
                     args = (json.dumps(list(allowed_library_keys)),)
-                with self.db.catalog_db() as cconn:
+                if user_id is not None:
+                    hidden = self.hidden_gallery_items(user_id)
+                    if hidden:
+                        where += "AND ci.id NOT IN (SELECT value FROM json_each(?)) "
+                        args = (*args, json.dumps(list(hidden)))
+                with (self.db.catalog_for_user(user_id) if user_id is not None else self.db.catalog_db()) as cconn:
                     cat_rows = cconn.execute(
                         "SELECT canonical_key, title, tags_json, actors_json, fanart_path, poster_path, extrafanart_json "
                         "FROM catalog_items ci WHERE extrafanart_json NOT IN ('[]','') "
@@ -1217,7 +1242,7 @@ class VisionIntelligenceService:
                     d["cover"] = chosen[0] if chosen else ""
             except Exception:
                 pass
-            if allowed_library_keys is None:
+            if user_id is None and allowed_library_keys is None:
                 self._vc_summary_cache = (now + 300.0, user_id, out)
         return out
 
@@ -1334,7 +1359,7 @@ class VisionIntelligenceService:
                         attrs_by_ck.setdefault(str(ar["canonical_key"]), []).append((str(ar["still_ref"]), att))
                 except Exception:
                     continue
-        with self.db.catalog_db() as cconn:
+        with (self.db.catalog_for_user(user_id) if user_id is not None else self.db.catalog_db()) as cconn:
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, fanart_path, extrafanart_json "
                 "FROM catalog_items ORDER BY updated_at DESC"
@@ -1346,6 +1371,9 @@ class VisionIntelligenceService:
                 }
                 items = [r for r in items if int(r["id"]) in allowed_ids]
 
+        if user_id is not None:
+            hidden = self.hidden_gallery_items(user_id)
+            items = [r for r in items if r["id"] not in hidden]
         scored: list[tuple[float, dict[str, Any]]] = []
         norm_kws = [norm_query(kw) for kw in keywords if kw.strip()]
         low_kws = tuple(dict.fromkeys(kw.strip().lower() for kw in keywords if kw.strip()))

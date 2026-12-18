@@ -221,11 +221,34 @@ def _current_inbox(c, task):
     ).fetchone()
 
 
-def match(center, c, task, entry, *, fresh=False):
+def _manual_target(c, task):
+    """An explicit target check may find an owned edition without proving a cloud receipt."""
+    if (task["state"] != "needs_review" or task["remote_id"] or not task["request_id"]
+            or not task["original_item_id"] or not task["target_mark"] or task["legacy_order"] is not None):
+        return False
+    history = c.execute(
+        "SELECT revision,state,event FROM download_receipts WHERE user_id=? AND task_id=? "
+        "ORDER BY revision DESC LIMIT 2", (task["user_id"], task["task_id"]),
+    ).fetchall()
+    rev = task["revision"]
+    if list(map(tuple, history)) != [(rev, "needs_review", "refresh"), (rev - 1, "sending", "reserve")]:
+        return False
+    pin = c.execute("SELECT library_id,root_digest FROM download_matches WHERE user_id=? AND task_id=? "
+                    "AND source_id IS NULL AND confirmed_at IS NULL", (task["user_id"], task["task_id"])).fetchone()
+    pair = _current_inbox(c, task)
+    return bool(pair and pin and tuple(pair) == tuple(pin))
+
+
+def match(center, c, task, entry, *, fresh=False, manual_target=False):
     """Read only this account's indexed evidence. Never move a confirmed match."""
     uid, tid = task["user_id"], task["task_id"]
-    if (task["state"] != "downloaded" or task["migration_hold"] or task["paused"]
-            or not all(task[key] for key in ("request_id", "remote_id", "account_ref", "folder_id"))):
+    if (task["migration_hold"] or task["paused"] or
+            not all(task[key] for key in ("request_id", "account_ref", "folder_id"))):
+        return None, "check_library"
+    if manual_target:
+        if fresh or not _manual_target(c, task):
+            return None, "check_library"
+    elif task["state"] != "downloaded" or not task["remote_id"]:
         return None, "check_library"
     if not q.matches(c, uid, task["provider"], entry) or q.receiver_changed(c, task, entry):
         return None, "receiver_changed"
@@ -235,7 +258,7 @@ def match(center, c, task, entry, *, fresh=False):
     bound = account(c, uid, task["provider"])
     if bound.get("account_ref") != task["account_ref"] or bound.get("state") not in BOUND:
         return None, "waiting_login"
-    if not fresh and not c.execute(
+    if not manual_target and not fresh and not c.execute(
             "SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? AND revision=? AND state='downloaded'",
             (uid, tid, task["revision"])).fetchone():
         return None, "check_library"
@@ -304,6 +327,10 @@ def match(center, c, task, entry, *, fresh=False):
     if c.execute("SELECT 1 FROM download_matches WHERE user_id=? AND source_id=? AND task_id!=?",
                  (uid, found[0], tid)).fetchone():
         return None, "check_library"
+    if manual_target:
+        # The goal can be met by an independent import. Without an acceptance
+        # receipt, do not claim its file or publish it as a proven delivery.
+        return iid, "owned_unconfirmed"
     saved = c.execute(
         "INSERT INTO download_matches(task_id,user_id,library_id,root_digest,source_id,confirmed_at) "
         "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET library_id=excluded.library_id,"

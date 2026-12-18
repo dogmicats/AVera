@@ -229,6 +229,8 @@ class AppContext:
 
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
         self.smart_groups = SmartGroupService(self.db)
+        self.vision.hidden_gallery_items = lambda uid: self.smart_groups.get_hidden_item_ids(
+            scope="catalog", user_id=uid)
         self.downloads = DownloadCenter(self.db, self.plugins, self.smart_groups,
                                         dispatch=settings.download_dispatch_enabled,
                                         upgrade_dispatch=settings.upgrade_dispatch_enabled)

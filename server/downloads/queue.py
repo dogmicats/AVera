@@ -53,6 +53,8 @@ REASONS = {
     "upgrade_offline": "已收录目标版本，暂时离线。请检查原片源",
     "upgrade_wait": "版本来源暂不可用，恢复后会重新核对，未提交",
     "upgrade_unverified": "无法确认这份资源的版本，未提交。请核对来源",
+    "owned_unconfirmed": "目标片库已有所需版本，可能来自其他渠道。本次网盘回执仍未知，未重新提交",
+    "upgrade_recheck": "暂时无法确认这份资源的版本，等来源刷新后再次核对。尚未提交",
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}\Z")
 _SOURCE_NAMES = {"companion": "浏览器伴侣", "creator": "创作者", "drama": "短剧", "pool": "订阅池",
@@ -284,9 +286,10 @@ def ready_after_change(c, uid, provider, key=None, *, restricted=False):
                     )
         elif r["issue"] == "folder_changed":
             continue
-        if r["state"] != state or r["issue"] or binding:
-            # Never shorten the user's original undo window.
-            update(c, dict(r), "settings", state=state, issue="", **binding)
+        issue = r["issue"] if r["issue"] == "upgrade_recheck" else ""
+        if r["state"] != state or r["issue"] != issue or binding:
+            # Never shorten the user's original undo window or release a pending proof.
+            update(c, dict(r), "settings", state=state, issue=issue, **binding)
 
 
 def old_receipt(c, uid, wk, rk):

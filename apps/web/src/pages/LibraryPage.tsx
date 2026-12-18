@@ -25,13 +25,11 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
-import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
 import { FILE_CRITERIA_KEYS, MaterialFilters, StockFilter, describeCriterion, type Criteria } from '@/components/LibraryFilters';
 import { FileFacts } from '@/components/FileFacts';
@@ -354,7 +352,6 @@ export const LibraryPage: React.FC = () => {
   const [savePrivate, setSavePrivate] = useState(false);
   const [saving, setSaving] = useState(false);
   const savePopoverRef = useRef<HTMLDivElement | null>(null);
-  const [colorMood, setColorMood] = useState('');
   const [manualLayout, setManualLayoutState] = useState<LayoutMode | undefined>(() => {
     try {
       const saved = localStorage.getItem('avera_lib_layout');
@@ -424,7 +421,6 @@ export const LibraryPage: React.FC = () => {
       setOrder(sv.order || 'desc');
       setMarks(sv.marks || []);
       setMinRating(sv.minRating || 0);
-      setColorMood(sv.colorMood || '');
       setQ(sv.q || '');
       setCollectionId(sv.collectionId || 0);
       setFacetKind(sv.facetKind || '');
@@ -540,9 +536,8 @@ export const LibraryPage: React.FC = () => {
   );
   const hotTagsTotal = hotTagsPages?.pages?.[0]?.total ?? hotTags.length;
 
-  const activeSwatch = COLOR_MOOD_SWATCHES.find((s) => s.id === colorMood);
   const activeAge = AGE_BANDS.find((a) => a.key === ageBand);
-  const effectiveQuery = [q.trim(), activeSwatch?.keywords[0]].filter(Boolean).join(' ');
+  const effectiveQuery = q.trim();
   const previousChannel = useRef(contentType);
   useEffect(() => {
     if (!cfg || previousChannel.current === contentType) return;
@@ -676,7 +671,6 @@ export const LibraryPage: React.FC = () => {
     libraryIds.length > 0 ||
     marks.length > 0 ||
     minRating > 0 ||
-    colorMood ||
     watchState ||
     watchLaterOnly ||
     multiOnly ||
@@ -1066,7 +1060,6 @@ export const LibraryPage: React.FC = () => {
     setTagNames((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
 
   const advancedFilters: Array<{ label: string; remove: () => void }> = [];
-  if (colorMood) advancedFilters.push({ label: activeSwatch?.label || colorMood, remove: () => setColorMood('') });
   if (watchState) advancedFilters.push({ label: WATCH_STATES.find((w) => w.key === watchState)?.label || watchState, remove: () => setWatchState('') });
   if (watchLaterOnly) advancedFilters.push({ label: '稍后再看', remove: () => setWatchLaterOnly(false) });
   if (multiOnly) advancedFilters.push({ label: '仅多版本', remove: () => setMultiOnly(false) });
@@ -1168,7 +1161,7 @@ export const LibraryPage: React.FC = () => {
     order,
     marks,
     minRating,
-    colorMood,
+    colorMood: '',
     q,
     collectionId: collectionId || undefined,
     facetKind: facetKind || undefined,
@@ -1198,7 +1191,7 @@ export const LibraryPage: React.FC = () => {
     if (memoryAccess.scope) qc.setQueryData(historyKey, {
       filters: currentFilters, advanced: showAdvanced, open: showFilters,
     });
-  }, [qc, historyKey, memoryAccess.scope, browseSignature, showFilters, showAdvanced, colorMood, q]);
+  }, [qc, historyKey, memoryAccess.scope, browseSignature, showFilters, showAdvanced, q]);
 
   const confirmSaveView = async () => {
     if (saving || (canGroup && previewFetching)) return;
@@ -1238,7 +1231,6 @@ export const LibraryPage: React.FC = () => {
 
   function resetAdvancedOnly() {
     setCriteria({});
-    setColorMood('');
     setWatchState('');
     setWatchLaterOnly(false);
     setMultiOnly(false);
@@ -1280,7 +1272,7 @@ export const LibraryPage: React.FC = () => {
 
   return (
     <div className="space-y-3">
-      <AmbientBackdrop dominant={activeSwatch?.hex} />
+      <AmbientBackdrop />
 
       {/* 顶部控制条 */}
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1966,19 +1958,6 @@ export const LibraryPage: React.FC = () => {
                 ) : null}
               </div>
             ) : null}
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[var(--text-dim)] inline-flex items-center gap-1 mr-1">
-                <Sparkles className="w-3 h-3 text-[var(--ink)]" /> 色彩情绪
-              </span>
-              {COLOR_MOOD_SWATCHES.map((sw) => (
-                <GlassCapsule key={sw.id} size="sm" active={colorMood === sw.id}
-                  onClick={() => setColorMood(colorMood === sw.id ? '' : sw.id)}>
-                  <span className="w-3 h-3 rounded-full border border-[var(--stroke-hi)]" style={{ backgroundColor: sw.hex }} />
-                  {sw.label}
-                </GlassCapsule>
-              ))}
-            </div>
 
             {/* 底部汇总操作条 */}
             <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]">
