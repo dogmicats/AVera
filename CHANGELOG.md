@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 21:47:04 香港 · 更新失败后保留原版，重试只由本人决定
+
+> 影响前序版本：版本更新页和移动端更新卡区分上次未成功的安装包与同名新包。旧页撤销新预约会提示刷新。原有权限、备份、回退和手动维护入口不变。
+
+- server/api/v1/server_update.py:62 同号不等于同一发行物，按验签后的完整目标给出类型。deploy/upgrade/control.py:167 在校验管理员后区分过时任务号和权限撤销。真实本机连接的并发操作与过期取消都保留最新预约。
+- apps/web/src/components/admin/ServerUpdatePanel.tsx:163 与 apps/mobile/lib/widgets/server_update_card.dart:524 消费同一判断，保留旧协议显示方式。无效目标、救援中和待完成任务不开放重试。客户端不决定签名或执行许可。
+- 临时签名安装程序实际成功及故障恢复，浏览器和移动测试引擎复看后没有写请求。网页确认后只出现一个新预约，可主动取消。日常实例未接管。
+
 ## 开发中 · 2026-12-18 21:32:18 香港 · 网盘视频预览按片库授权，播放或取回优先
 
 > 影响前序版本：管理与设置的预热页、片源设置和文件信息新增网盘预览状态。升级与重绑不继承读取权限。播放、普通保存和已有手选封面保持原样。

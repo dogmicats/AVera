@@ -165,7 +165,9 @@ class Controls:
                                 expected=(job_id, rev))
             return
         latest = self.engine.status()
-        if not latest or latest["target"] != target or not job_id:
+        # A second administrator may have retried the same build while a tab
+        # was open. A stale job id is a conflict, not a lost login.
+        if not latest or latest["target"] != target or not job_id or latest["id"] != job_id:
             raise ValueError("changed")
         if verb == "cancel":
             self.engine.cancel(instance, owner, job_id, revision=rev)

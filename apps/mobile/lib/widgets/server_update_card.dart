@@ -49,6 +49,7 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
     'upload': '上传',
   };
   static final _cnRe = RegExp(r'[\u4e00-\u9fff]');
+  static final _digestRe = RegExp(r'^[0-9a-f]{64}$');
 
   Timer? _timer;
   Timer? _expiryTimer;
@@ -362,6 +363,10 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
     if ((action == 'now' || action == 'tonight') &&
         job?['can_reschedule'] != true)
       return;
+    final availKind = _availableKind(d);
+    if ((action == 'upgrade' || action == 'schedule') &&
+        (availKind.isEmpty || availKind == 'invalid'))
+      return;
     final target = switch (action) {
       'upgrade' || 'schedule' => _str(avail?['target']),
       'rollback' => _str(rb?['target']),
@@ -506,14 +511,38 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
     ),
   );
 
+  bool _isDigest(dynamic v) =>
+      v is String && v.length == 64 && _digestRe.hasMatch(v);
+
   bool _sameFailedTarget(
     Map<String, dynamic>? job,
     Map<String, dynamic>? offer,
   ) {
     final target = _str(offer?['target']);
     return (job?['state'] == 'failed' || job?['state'] == 'restored') &&
-        RegExp(r'^[0-9a-f]{64}$').hasMatch(target) &&
+        _isDigest(target) &&
         job?['target'] == target;
+  }
+
+  String _availableKind(Map<String, dynamic>? d) {
+    if (d == null || d['paired'] != true) return '';
+    final offer = _map(d['available']);
+    if (offer == null) return '';
+    final job = _map(d['job']);
+    final jobSt = _str(job?['state']);
+    final failedOrRestored = jobSt == 'failed' || jobSt == 'restored';
+    final hasKind = offer.containsKey('kind');
+    if (hasKind) {
+      if (!_isDigest(offer['target'])) return 'invalid';
+      final raw = offer['kind'];
+      if (raw == 'new') return 'new';
+      if (failedOrRestored && raw == 'replacement') return 'replacement';
+      if (failedOrRestored && raw == 'retry') return 'retry';
+      return 'invalid';
+    }
+    if (_str(offer['target']).isEmpty) return '';
+    if (_sameFailedTarget(job, offer)) return 'retry';
+    return 'new';
   }
 
   (String, Color) _subtitle(Color ink) {
@@ -543,14 +572,21 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
         '${_jobLabel(job)} · ${_str(job['version']).isNotEmpty ? '目标 ${_str(job['version'])}' : '请稍候'}',
         ink,
       );
-    final avail = _map(d['available']), avVer = _str(avail?['version']);
-    if (_sameFailedTarget(job, avail)) {
+    final avail = _map(d['available']),
+        avVer = _str(avail?['version']),
+        avKind = _availableKind(d);
+    if (avKind == 'invalid') {
+      return ('${pre}更新包待核对 · 请刷新状态', AveraTokens.gold);
+    }
+    if (avKind == 'retry') {
       return (
-        st == 'restored' ? '已恢复原版本 · 当前 $cur' : '上次升级未完成 · 当前 $cur',
+        st == 'restored'
+            ? (cur.isNotEmpty ? '已恢复原版本 · 当前 $cur' : '已恢复原版本')
+            : (cur.isNotEmpty ? '上次升级未完成 · 当前 $cur' : '上次升级未完成'),
         AveraTokens.gold,
       );
     }
-    if (avail != null && _str(avail['target']).isNotEmpty)
+    if (avKind.isNotEmpty)
       return ('${pre}可更新至 ${avVer.isNotEmpty ? avVer : '新版本'}', ink);
     if (job != null && st.isNotEmpty)
       return (
@@ -580,8 +616,10 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
         isRescue = st == 'rescue',
         isSched = job?['scheduled'] == true;
     final avail = paired ? _map(d?['available']) : null,
-        hasAvail = avail != null && _str(avail['target']).isNotEmpty;
-    final retry = _sameFailedTarget(job, avail);
+        availKind = _availableKind(d),
+        hasAvail = availKind.isNotEmpty && availKind != 'invalid',
+        retry = availKind == 'retry',
+        replacement = availKind == 'replacement';
     final rb = paired ? _map(d?['rollback']) : null,
         hasRb = rb != null && _str(rb['target']).isNotEmpty;
     final enroll = _enrollment(d),
@@ -870,6 +908,10 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
                     ),
                 ],
               ),
+            if (canCreate && availKind == 'invalid')
+              _box(pal.cardHi, AveraTokens.stroke, [
+                _txt('还不能确认更新包，请刷新状态再试。当前版本可以继续使用。', sz: 12),
+              ]),
             if (hasAvail)
               _box(pal.cardHi, AveraTokens.stroke, [
                 Row(
@@ -894,6 +936,12 @@ class _ServerUpdateState extends State<_SessionServerUpdate>
                 if (retry)
                   _txt(
                     '可以等待修复，也可以在排除原因后重试。不会自动重试。',
+                    sz: 12,
+                    c: AveraTokens.textPrimary,
+                  )
+                else if (replacement)
+                  _txt(
+                    '版本号与上次相同，但安装包已换。请先查看更新说明。',
                     sz: 12,
                     c: AveraTokens.textPrimary,
                   )

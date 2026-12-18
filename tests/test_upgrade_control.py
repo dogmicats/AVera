@@ -146,3 +146,57 @@ def test_installer_can_rebind_after_its_reply_but_not_while_a_writer_listens(tmp
                     assert len(reader.read(32)) == 32
                 peer.sendall(bytes(4))
                 assert peer.recv(1) == b""
+
+@pytest.mark.parametrize("bad", ["", "A" * 64, "e" * 63, "e" * 64 + "\n", "sha256:" + "e" * 64, None, 4])
+def test_bad_offer_cannot_be_presented_as_an_update(bad):
+    from server.api.v1.server_update import _describe_offer
+
+    for previous, target in [(bad, "b"*64), ("b"*64, bad)]:
+        row = dict(job=dict(state="failed", target=previous, version="B"),
+                   available=dict(target=target, version="B"))
+        assert _describe_offer(row)["available"] == dict(kind="invalid", target="", version="", notes="")
+
+
+def test_same_name_is_not_a_retry():
+    from server.api.v1.server_update import _describe_offer
+
+    offer = dict(target="b" * 64, version="B")
+    for state in ("restored", "failed"):
+        job = dict(state=state, version="B", target="a"*64)
+        assert _describe_offer(dict(job=job, available=offer))["available"]["kind"] == "replacement"
+        assert _describe_offer(dict(job=job, available=dict(offer, version="C")))["available"]["kind"] == "new"
+        assert _describe_offer(dict(job=job, available=dict(offer, target="a"*64)))["available"]["kind"] == "retry"
+        assert "kind" not in offer
+    assert _describe_offer(dict(job=None, available=None))["available"] is None
+
+
+@pytest.mark.parametrize("step,expected", [("rehearse", "failed"), ("trial", "restored")])
+def test_failed_offer_is_read_only_until_an_explicit_fresh_retry(api, update, tmp_path, monkeypatch, step, expected):
+    client, _ = api
+    with installation(api, update, tmp_path, monkeypatch) as (engine, target, _):
+        engine.runtime.failure = step
+        assert client.get(URL).json()["available"]["kind"] == "new"
+        assert client.post(URL, json=command(target)).is_success
+        engine.tick()
+        result = client.get(URL).json()
+        assert result["job"]["state"] == expected
+        assert result["available"]["kind"] == "retry"
+        before = engine.runtime.events[:]
+        engine.tick()
+        assert client.get(URL).json()["job"] == result["job"] and engine.runtime.events == before
+        assert client.post(URL, json=command(target)).status_code == 409
+        job = result["job"]
+        approved = dict(job_id=job["id"], revision=job["revision"])
+        assert client.post(URL, json=command(target, "schedule", **approved, kind="new")).status_code == 422
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(pool.map(lambda _: client.post(URL, json=command(target, "schedule", **approved)), range(2)))
+        assert all(response.is_success for response in responses)
+        assert len({response.json()["job"]["id"] for response in responses}) == 1
+        current = client.get(URL).json()["job"]
+        assert current["id"] != job["id"] and current["scheduled"]
+        for action in ("cancel", "tonight", "now"):
+            assert client.post(URL, json=command(target, action, **approved)).status_code == 409
+        assert client.get(URL).json()["job"] == current
+        assert client.post(URL, json=command(target, "cancel", job_id=current["id"],
+                                           revision=current["revision"])).is_success
+        assert engine.runtime.events == before

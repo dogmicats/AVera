@@ -35,12 +35,19 @@ void main() {
     'broken-time',
     'restored',
     'new-build',
+    'kind-retry',
+    'kind-replacement',
+    'kind-invalid',
+    'kind-unknown',
+    'kind-null',
+    'kind-bad-target',
   ]) {
     testWidgets('server update card · $mode', (tester) async {
       final posts = <Map<String, dynamic>>[];
       int requests = 0;
       final delayed = Completer<void>();
       final shared =
+          !mode.startsWith('kind-') &&
           ![
             'viewer',
             'scheduled',
@@ -154,11 +161,27 @@ void main() {
                   }
                   : null,
         };
-        if (posts.isEmpty && ['restored', 'new-build'].contains(mode)) {
+        if (mode.startsWith('kind-')) {
+          state['available'] = {
+            'version': 'B',
+            'notes': '新增功能',
+            'target': mode == 'kind-bad-target' ? 'b' * 63 : 'b' * 64,
+            'kind':
+                mode == 'kind-null'
+                    ? null
+                    : mode == 'kind-bad-target'
+                    ? 'new'
+                    : mode.substring(5),
+          };
+        }
+        if (posts.isEmpty &&
+            (['restored', 'new-build'].contains(mode) ||
+                mode.startsWith('kind-'))) {
           state['job'] = {
             'id': '1' * 32,
             'revision': 12,
-            'target': (mode == 'restored' ? 'b' : 'a') * 64,
+            'target':
+                (mode == 'restored' || mode == 'kind-retry' ? 'b' : 'a') * 64,
             'version': 'B',
             'state': 'restored',
             'message': '已恢复原版本。',
@@ -338,6 +361,24 @@ void main() {
       } else if (mode == 'disabled' || mode == 'old') {
         expect(find.text('立即升级'), findsNothing);
         expect(posts, isEmpty);
+      } else if (mode.startsWith('kind-')) {
+        expect(posts, isEmpty);
+        if (mode == 'kind-retry') {
+          expect(find.text('立即升级'), findsNothing);
+          await tap(find.text('今晚空闲时重试'));
+          expect(posts.single['job_id'], '1' * 32);
+          expect(posts.single['revision'], 12);
+          expect(posts.single['action'], 'schedule');
+        } else if (mode == 'kind-replacement') {
+          expect(find.textContaining('安装包已换'), findsOneWidget);
+          expect(find.text('重试此版本'), findsNothing);
+          expect(find.text('立即升级'), findsOneWidget);
+        } else {
+          expect(find.text('立即升级'), findsNothing);
+          expect(find.text('重试此版本'), findsNothing);
+          expect(find.text('今晚空闲时升级'), findsNothing);
+          expect(find.textContaining('还不能确认更新包'), findsOneWidget);
+        }
       } else if (mode == 'restored' || mode == 'new-build') {
         expect(find.text('已恢复原版本。'), findsOneWidget);
         expect(posts, isEmpty);

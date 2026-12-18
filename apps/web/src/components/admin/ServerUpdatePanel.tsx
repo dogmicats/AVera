@@ -9,10 +9,13 @@ const POST_TIMEOUT_MS = 15000;
 const POLL_INTERVAL_MS = 5000;
 const VERIFY_INITIAL_DELAY_MS = 1500;
 
+type AvailableKind = 'new' | 'retry' | 'replacement' | 'invalid';
+
 interface UpdateTargetInfo {
   target: string;
   version: string;
   notes: string;
+  kind?: string;
 }
 
 interface ServerUpdateJob {
@@ -87,6 +90,9 @@ const TERMINAL_JOB_STATES = new Set([
   'failed',
 ]);
 
+const FAILED_RETRY_STATES = new Set(['restored', 'failed']);
+const COMPLETE_DIGEST_RE = /^[a-f0-9]{64}$/;
+
 const WAITING_JOB_STATES = new Set(['scheduled', 'waiting']);
 const RESTORING_JOB_STATES = new Set(['restoring']);
 const ENROLLMENT_STATES = new Set<ServerEnrollmentState>([
@@ -133,6 +139,56 @@ function getJobStatusLabel(job: ServerUpdateJob): string {
   }
   if (RESTORING_JOB_STATES.has(state)) return '恢复中';
   return '进行中';
+}
+
+function isCompleteDigestTarget(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 64 && COMPLETE_DIGEST_RE.test(value);
+}
+
+function isSameFailedTarget(
+  job: ServerUpdateJob | null,
+  available: UpdateTargetInfo | null,
+): boolean {
+  if (!job || !available) return false;
+  const state = getNormalizedJobState(job);
+  if (!FAILED_RETRY_STATES.has(state)) return false;
+  if (
+    !isCompleteDigestTarget(job.target) ||
+    !isCompleteDigestTarget(available.target)
+  ) {
+    return false;
+  }
+  return job.target === available.target;
+}
+
+function resolveAvailableKind(
+  job: ServerUpdateJob | null,
+  available: UpdateTargetInfo | null,
+): AvailableKind | null {
+  if (!available) return null;
+  if (!isCompleteDigestTarget(available.target)) return 'invalid';
+
+  const rawKind = available.kind;
+  const hasKind = Object.prototype.hasOwnProperty.call(available, 'kind');
+  const isFailedOrRestored =
+    job !== null && FAILED_RETRY_STATES.has(getNormalizedJobState(job));
+
+  if (hasKind) {
+    if (rawKind === 'new') return 'new';
+    if (isFailedOrRestored && (rawKind === 'replacement' || rawKind === 'retry')) return rawKind;
+    return 'invalid';
+  }
+
+  if (isSameFailedTarget(job, available)) return 'retry';
+  if (
+    isFailedOrRestored &&
+    isCompleteDigestTarget(job?.target) &&
+    job?.version?.trim() &&
+    job.version.trim() === available.version?.trim()
+  ) {
+    return 'replacement';
+  }
+  return 'new';
 }
 
 function getValidEnrollment(
@@ -381,9 +437,17 @@ export const ServerUpdatePanel: React.FC = () => {
   const currentJob = snapshot?.job ?? null;
   const currentJobState = getNormalizedJobState(currentJob);
   const isTerminalJob = currentJob !== null && TERMINAL_JOB_STATES.has(currentJobState);
+  const isRestoredOrFailedJob =
+    currentJob !== null && FAILED_RETRY_STATES.has(currentJobState);
   const isRescueJob = currentJob !== null && currentJobState === 'rescue';
   const isActiveJob = currentJob !== null && !isTerminalJob && !isRescueJob;
   const canCreateJob = Boolean(snapshot?.paired) && !isActiveJob && !isRescueJob;
+  const availableKind = resolveAvailableKind(
+    currentJob,
+    snapshot?.available ?? null,
+  );
+  const isRetryFailedTarget = availableKind === 'retry';
+  const changedPackageSameVersion = availableKind === 'replacement';
   const shouldPollJob = Boolean(snapshot?.paired) && isActiveJob;
 
   const isSubmitting =
@@ -441,7 +505,15 @@ export const ServerUpdatePanel: React.FC = () => {
       let revision = 0;
 
       if (action === 'upgrade' || action === 'schedule') {
-        if (!existingAllowsCreate || !current.available) return;
+        const targetKind = resolveAvailableKind(existingJob, current.available);
+        if (
+          !existingAllowsCreate ||
+          !current.available ||
+          !targetKind ||
+          targetKind === 'invalid'
+        ) {
+          return;
+        }
         target = current.available.target;
         jobId = existingJob ? existingJob.id : '';
         revision = existingJob ? existingJob.revision : 0;
@@ -926,6 +998,18 @@ export const ServerUpdatePanel: React.FC = () => {
                     </p>
                   ) : null}
 
+                  {isRestoredOrFailedJob ? (
+                    <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                      {jobMessage ? null : '仍在使用原版本。'}系统不会自动重试。
+                    </p>
+                  ) : null}
+
+                  {isRescueJob ? (
+                    <p className="text-xs text-[var(--ink)] leading-relaxed break-words">
+                      请先按上方提示恢复服务器，再点「刷新状态」。恢复前不能发起新的更新。
+                    </p>
+                  ) : null}
+
                   {currentJob.start_at?.trim() || currentJob.stop_at?.trim() ? (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-dim)] min-w-0">
                       {currentJob.start_at?.trim() ? (
@@ -987,16 +1071,34 @@ export const ServerUpdatePanel: React.FC = () => {
                 </div>
               ) : null}
 
-              {canCreateJob && snapshot.available ? (
+              {canCreateJob && availableKind === 'invalid' ? (
+                <p className="text-xs text-[var(--text-dim)]" role="status">
+                  还不能确认更新包，请刷新状态再试。当前版本可以继续使用。
+                </p>
+              ) : null}
+
+              {canCreateJob && snapshot.available && availableKind !== null && availableKind !== 'invalid' ? (
                 <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.18)] flex flex-col gap-2 min-w-0">
                   <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                     <span className="text-xs font-semibold text-[var(--text-primary)] break-words">
-                      发现可用新版本
+                      {isRetryFailedTarget
+                        ? '上次未成功的版本'
+                        : '发现可用新版本'}
                     </span>
                     <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] break-words">
                       {snapshot.available.version}
                     </span>
                   </div>
+
+                  {isRetryFailedTarget ? (
+                    <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                      可以等修复版发布，也可以在解决上次的问题后重试。
+                    </p>
+                  ) : changedPackageSameVersion ? (
+                    <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                      版本号与上次相同，但安装包已换。请先查看更新说明。
+                    </p>
+                  ) : null}
 
                   {snapshot.available.notes?.trim() ? (
                     <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words whitespace-pre-line">
@@ -1005,32 +1107,66 @@ export const ServerUpdatePanel: React.FC = () => {
                   ) : null}
 
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    <PrimaryCta
-                      size="sm"
-                      disabled={actionLocked}
-                      onClick={() => {
-                        void submitAction('upgrade');
-                      }}
-                      className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {submittingAction === 'upgrade'
-                        ? '正在提交…'
-                        : '立即升级'}
-                    </PrimaryCta>
+                    {isRetryFailedTarget ? (
+                      <>
+                        <GlassCapsule
+                          size="sm"
+                          edgeLight
+                          disabled={actionLocked}
+                          onClick={() => {
+                            void submitAction('upgrade');
+                          }}
+                          className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {submittingAction === 'upgrade'
+                            ? '正在提交…'
+                            : '重试此版本'}
+                        </GlassCapsule>
 
-                    <GlassCapsule
-                      size="sm"
-                      edgeLight
-                      disabled={actionLocked}
-                      onClick={() => {
-                        void submitAction('schedule');
-                      }}
-                      className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {submittingAction === 'schedule'
-                        ? '正在提交…'
-                        : '今晚空闲时升级'}
-                    </GlassCapsule>
+                        <GlassCapsule
+                          size="sm"
+                          dim
+                          disabled={actionLocked}
+                          onClick={() => {
+                            void submitAction('schedule');
+                          }}
+                          className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {submittingAction === 'schedule'
+                            ? '正在提交…'
+                            : '今晚空闲时重试'}
+                        </GlassCapsule>
+                      </>
+                    ) : (
+                      <>
+                        <PrimaryCta
+                          size="sm"
+                          disabled={actionLocked}
+                          onClick={() => {
+                            void submitAction('upgrade');
+                          }}
+                          className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {submittingAction === 'upgrade'
+                            ? '正在提交…'
+                            : '立即升级'}
+                        </PrimaryCta>
+
+                        <GlassCapsule
+                          size="sm"
+                          edgeLight
+                          disabled={actionLocked}
+                          onClick={() => {
+                            void submitAction('schedule');
+                          }}
+                          className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {submittingAction === 'schedule'
+                            ? '正在提交…'
+                            : '今晚空闲时升级'}
+                        </GlassCapsule>
+                      </>
+                    )}
                   </div>
                 </div>
               ) : null}

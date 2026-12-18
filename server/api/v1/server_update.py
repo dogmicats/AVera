@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -58,6 +59,31 @@ def _principal(request: Request, user: AuthPrincipal = Depends(require_admin)):
     return user
 
 
+def _describe_offer(result: dict) -> dict:
+    """Same release label does not imply the same bytes. Never grant an operation here."""
+    offer, job = result.get("available"), result.get("job")
+    if offer is None:
+        return result
+    if not isinstance(offer, dict) or job is not None and not isinstance(job, dict):
+        raise ValueError("update response")
+
+    def valid(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    previous = (job or {}).get("state") in ("failed", "restored")
+    if not valid(offer.get("target")) or previous and not valid(job.get("target")):
+        # Old clients also require a usable target to initiate a change.
+        offer = {"target": "", "version": "", "notes": ""}
+        kind = "invalid"
+    elif previous and job["target"] == offer["target"]:
+        kind = "retry"
+    elif previous and offer.get("version") and job.get("version") == offer["version"]:
+        kind = "replacement"
+    else:
+        kind = "new"
+    return {**result, "available": {**offer, "kind": kind}}
+
+
 def _request(principal: AuthPrincipal, ctx, change: Change | None = None):
     location = os.environ.get("AVERA_UPGRADE_CONNECTION", "").strip()
     if not location:
@@ -83,7 +109,7 @@ def _request(principal: AuthPrincipal, ctx, change: Change | None = None):
             raise HTTPException(409, "当前任务或目标版本已变化。请先核对最新进度。")
         if result.get("instance") != pair.instance or result.get("paired") is not True:
             raise ValueError("identity")
-        return result
+        return _describe_offer(result)
     except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError):
         # A lost reply can follow a committed request. Never retry the write here.
         raise HTTPException(503, "暂时无法确认升级进度。请稍后刷新查看，先不要重复提交。") from None
