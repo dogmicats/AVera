@@ -333,6 +333,10 @@ class AveraSettings:
         db_dir = Path(os.environ.get("AVERA_DB_DIR", str(data_root / "db")))
         assets_dir = Path(os.environ.get("AVERA_ASSETS_DIR", str(data_root / "assets")))
         plugins_dir = Path(os.environ.get("AVERA_PLUGINS_DIR", "./plugins"))
+        if db_dir.name == "db":
+            # Also guard non-HTTP launchers, before creating a signing key or directory.
+            from server.upgrade_enrollment import check_legacy_start
+            check_legacy_start(db_dir.absolute().parent)
         signing_secret = os.environ.get("AVERA_SIGNING_SECRET", "").strip()
         if not signing_secret:
             secret_file = db_dir / ".signing_key"

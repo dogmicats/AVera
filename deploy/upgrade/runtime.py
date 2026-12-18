@@ -21,6 +21,7 @@ from .control import administrator
 from .packages import atomic, digest, prepare_tree, regular, sync_dir
 from .recovery import assert_private_tree, clone_live, seal, size, verify
 from .locks import writer_active
+from .locations import live_data, enrolled_environment
 from .slots import Slots
 from .supervisor import Deferred
 from .snapshot import DATABASES
@@ -93,12 +94,13 @@ class ManagedRuntime:
 
     def __init__(self, root, editions, releases, *, executable=sys.executable):
         self.root = root
-        self.live = root / "live"
         self.slots = root / "recovery"
         self.versions = root / "versions"
         self.internal = Pair.load(root / "internal")
         self.storage = Slots(root, self.internal)
         self.conf = _data(root / "installation.json")
+        self.live = live_data(root, self.conf)
+        enrolled_environment(self.conf)
         self.editions = {e.target: e for e in editions}
         self.releases = releases
         self.executable = Path(executable).resolve(strict=True)
@@ -173,6 +175,8 @@ class ManagedRuntime:
         assert_private_tree(self.live)
         dbs = [self.live / "db" / name for name in DATABASES]
         first = self.root / "first-boot.json"
+        if "enrolled" in self.conf and (first.exists() or first.is_symlink()):
+            raise ValueError("refuse reinitialization")
         if first.exists():
             if _data(first) != {"instance": self.internal.instance, "target": target}:
                 raise ValueError("first boot")
@@ -182,12 +186,33 @@ class ManagedRuntime:
             raise ValueError("missing database")
         _schema(self.live)
 
+    def _verify_enrollment(self, target):
+        marker = self.root / "enrollment-pending"
+        if not marker.exists() and not marker.is_symlink():
+            return
+        from .adopt import _source_signature, _reserve
+        regular(marker, 64)
+        expected = self.conf["enrollment_proof"]
+        if marker.read_bytes() != expected.encode():
+            raise ValueError("enrollment record")
+        checkpoint = self.root / "enrollment"
+        saved = verify(checkpoint, checkpoint / "original", expected)
+        with _reserve(self.live):
+            if (saved["previous"] != target or saved["settings"]["instance"] != self.internal.instance
+                    or saved["settings"]["source"] != _source_signature(self.live)):
+                raise ValueError("enrollment changed")
+            # Verify exactly once before handing the original to its first managed
+            # writer. Never restore the enrollment copy over later user changes.
+            marker.unlink()
+            sync_dir(self.root)
+
     def _launch(self, target, *, rehearsal=False):
         tree = self._tree(target)
         data = self.root / "rehearsal" if rehearsal else self.live
         if not rehearsal:
             self._check_boot(target)
             self._check_port()
+            self._verify_enrollment(target)
         args = [str(self.executable), "-I", "-B", str(Path(__file__).with_name("child.py").resolve()),
                 str(self.root), str(tree), str(data), "rehearse" if rehearsal else "live"]
         run = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tree,

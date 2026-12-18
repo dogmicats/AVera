@@ -26,6 +26,11 @@ class Change(BaseModel):
     revision: int = Field(ge=0, le=2**53 - 1)
 
 
+class Enrollment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["prepare", "cancel"]
+
+
 class UpdateRoute(APIRoute):
     def get_route_handler(self):
         original = super().get_route_handler()
@@ -58,7 +63,9 @@ def _request(principal: AuthPrincipal, ctx, change: Change | None = None):
     if not location:
         if change:
             raise HTTPException(409, "这台服务器还没有接入升级服务。")
+        from server.upgrade_enrollment import handover
         return {
+            "enrollment": handover(ctx.settings, VERSION, principal),
             "paired": False, "instance": "", "current": VERSION,
             "server_name": ctx.settings.server_name or "当前服务器",
             "reason": "not_installed", "zone": "", "night": "",
@@ -87,6 +94,19 @@ def build_server_update_router():
 
     @router.get("/server")
     def status(user=Depends(_principal), ctx=Depends(get_ctx)):
+        return _request(user, ctx)
+
+    @router.post("/enrollment")
+    def prepare_enrollment(payload: Enrollment, user=Depends(_principal), ctx=Depends(get_ctx)):
+        from server.upgrade_enrollment import handover
+        if os.getenv("AVERA_UPGRADE_CONNECTION"):
+            raise HTTPException(409, "这台服务器已有更新服务，请检查连接。")
+        try:
+            result = handover(ctx.settings, VERSION, user, payload.action)
+        except (PermissionError, ValueError, OSError):
+            raise HTTPException(409, "当前无法更改接入许可，请重新检查安装状态。") from None
+        if result["state"] in {"unsupported", "busy"}:
+            raise HTTPException(409, result["message"])
         return _request(user, ctx)
 
     @router.post("/server")

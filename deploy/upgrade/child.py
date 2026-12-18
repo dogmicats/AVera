@@ -21,8 +21,11 @@ def main():
         return 2
     conf = json.loads((install / "installation.json").read_bytes())
     probe = mode == "rehearse"
+    parent = Path(__file__).resolve().parents[2]
+    sys.path.append(str(parent))
+    from deploy.upgrade.locations import live_data, enrolled_environment
     if (tree.parent != install / "versions" or
-            db_root != install / ("rehearsal" if probe else "live")):
+            db_root != (install / "rehearsal" if probe else live_data(install, conf))):
         return 2
     for key in list(os.environ):
         if key.startswith("AVERA_"):
@@ -33,9 +36,8 @@ def main():
                       AVERA_HOST=conf["host"], AVERA_PORT=str(conf["port"]),
                       AVERA_DISCOVERY_ENABLED="0", AVERA_DISCOVERY_MDNS="0")
     # Do not expose the checkout's server modules in a candidate process.
-    parent = Path(__file__).resolve().parents[2]
+    os.environ.update(enrolled_environment(conf))
     sys.path.insert(0, str(tree))
-    sys.path.append(str(parent))
     vendor = parent / "runtime/vendor"
     if vendor.is_dir():
         sys.path.append(str(vendor))
@@ -67,6 +69,9 @@ def main():
     from server.upgrade_wire import Pair
     channel = Pair.load(install / "channel")
     with nullcontext() if probe else exclusive(install, writer=True):
+        if not probe and "enrolled" in conf:
+            from server.upgrade_enrollment import bind_writer
+            bind_writer(db_root, install, tree.name)
         return _serve(runner, install, tree, db_root, conf, probe, admitted, offline)
 
 

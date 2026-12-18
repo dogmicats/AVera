@@ -3,6 +3,7 @@ import { transport } from '@/adapters/transport';
 import { GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
 
 const SERVER_UPDATE_PATH = '/api/v1/update/server';
+const SERVER_ENROLLMENT_PATH = '/api/v1/update/enrollment';
 const GET_TIMEOUT_MS = 10000;
 const POST_TIMEOUT_MS = 15000;
 const POLL_INTERVAL_MS = 5000;
@@ -30,6 +31,17 @@ interface ServerUpdateJob {
   backup_verified: boolean;
 }
 
+type ServerEnrollmentState = 'ready' | 'prepared' | 'unsupported' | 'busy';
+
+interface ServerEnrollmentInfo {
+  state: ServerEnrollmentState;
+  message: string;
+  expires?: number;
+  remaining_seconds?: number;
+}
+
+type ServerEnrollmentAction = 'prepare' | 'cancel';
+
 interface ServerUpdateSnapshot {
   paired: boolean;
   instance: string;
@@ -42,6 +54,7 @@ interface ServerUpdateSnapshot {
   available: UpdateTargetInfo | null;
   rollback: UpdateTargetInfo | null;
   job: ServerUpdateJob | null;
+  enrollment?: ServerEnrollmentInfo | null;
 }
 
 type ServerUpdateAction =
@@ -76,6 +89,12 @@ const TERMINAL_JOB_STATES = new Set([
 
 const WAITING_JOB_STATES = new Set(['scheduled', 'waiting']);
 const RESTORING_JOB_STATES = new Set(['restoring']);
+const ENROLLMENT_STATES = new Set<ServerEnrollmentState>([
+  'ready',
+  'prepared',
+  'unsupported',
+  'busy',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -116,11 +135,78 @@ function getJobStatusLabel(job: ServerUpdateJob): string {
   return '进行中';
 }
 
+function getValidEnrollment(
+  snapshot: ServerUpdateSnapshot | null,
+): ServerEnrollmentInfo | null {
+  if (!snapshot || snapshot.paired) return null;
+  const raw = snapshot.enrollment;
+  if (!isRecord(raw) || typeof raw.state !== 'string') return null;
+  const state = raw.state.trim().toLowerCase() as ServerEnrollmentState;
+  if (!ENROLLMENT_STATES.has(state)) return null;
+  const message = typeof raw.message === 'string' ? raw.message : '';
+  const expires =
+    typeof raw.expires === 'number' &&
+    Number.isFinite(raw.expires) &&
+    raw.expires > 0
+      ? raw.expires
+      : undefined;
+  return { state, message, expires };
+}
+
+function formatEnrollmentExpiry(
+  expiresSec: number | undefined,
+  zone?: string,
+): string {
+  if (
+    typeof expiresSec !== 'number' ||
+    !Number.isFinite(expiresSec) ||
+    expiresSec <= 0
+  ) {
+    return '';
+  }
+  const date = new Date(expiresSec * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const trimmedZone = typeof zone === 'string' ? zone.trim() : '';
+  if (trimmedZone) {
+    try {
+      const formatted = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: trimmedZone,
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(date);
+      return `${formatted}（${trimmedZone}）`;
+    } catch {
+      // Fallback to browser local timezone when zone is not an IANA identifier.
+    }
+  }
+
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(date) + '（本机时间）';
+  } catch {
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const dd = String(date.getDate()).padStart(2, '0');
+    const hh = String(date.getHours()).padStart(2, '0');
+    const min = String(date.getMinutes()).padStart(2, '0');
+    return `${mm}/${dd} ${hh}:${min}（本机时间）`;
+  }
+}
+
 export const ServerUpdatePanel: React.FC = () => {
   const [viewMode, setViewMode] = useState<ViewMode>('loading');
   const [snapshot, setSnapshot] = useState<ServerUpdateSnapshot | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<ServerUpdateAction | null>(null);
+  const [submittingEnrollment, setSubmittingEnrollment] = useState<ServerEnrollmentAction | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [notice, setNotice] = useState<PanelNotice | null>(null);
   const [pollCycle, setPollCycle] = useState(0);
@@ -300,11 +386,14 @@ export const ServerUpdatePanel: React.FC = () => {
   const canCreateJob = Boolean(snapshot?.paired) && !isActiveJob && !isRescueJob;
   const shouldPollJob = Boolean(snapshot?.paired) && isActiveJob;
 
+  const isSubmitting =
+    submittingAction !== null || submittingEnrollment !== null;
+
   const shouldPoll =
     viewMode !== 'hidden' &&
     viewMode !== 'unsupported' &&
     viewMode !== 'loading' &&
-    submittingAction === null &&
+    !isSubmitting &&
     (shouldPollJob || notice !== null);
 
   useEffect(() => {
@@ -322,6 +411,20 @@ export const ServerUpdatePanel: React.FC = () => {
 
     return clearPollTimer;
   }, [clearPollTimer, fetchSnapshot, notice, pollCycle, shouldPoll]);
+
+  // The remaining lifetime is server-relative. A client clock skew must not
+  // prematurely expire the grant, and expiry is only ever rechecked via GET.
+  useEffect(() => {
+    const grant = snapshot?.enrollment;
+    const remaining = grant?.remaining_seconds;
+    if (shouldPoll || isSubmitting || viewMode !== 'ready' || snapshot?.paired ||
+        grant?.state !== 'prepared' || typeof remaining !== 'number' ||
+        !Number.isFinite(remaining) || remaining < 0 || remaining > 1800) return;
+    const timer = setTimeout(() => {
+      void fetchSnapshot({ manual: false });
+    }, (remaining + 1) * 1000);
+    return () => clearTimeout(timer);
+  }, [fetchSnapshot, isSubmitting, shouldPoll, snapshot, viewMode]);
 
   const submitAction = useCallback(
     async (action: ServerUpdateAction) => {
@@ -456,6 +559,95 @@ export const ServerUpdatePanel: React.FC = () => {
     [applySnapshot, clearPollTimer],
   );
 
+  const submitEnrollmentAction = useCallback(
+    async (action: ServerEnrollmentAction) => {
+      const current = snapshotRef.current;
+      if (submittingRef.current || !current || current.paired) return;
+
+      const currentEnrollment = getValidEnrollment(current);
+      if (!currentEnrollment) return;
+      if (action === 'prepare' && currentEnrollment.state !== 'ready') return;
+      if (action === 'cancel' && currentEnrollment.state !== 'prepared') return;
+
+      submittingRef.current = true;
+      setSubmittingEnrollment(action);
+      setRefreshing(false);
+      clearPollTimer();
+      getAbortRef.current?.abort();
+      getAbortRef.current = null;
+      postAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      postAbortRef.current = controller;
+      const myGen = ++requestGenRef.current;
+
+      try {
+        const data = await transport.request<ServerUpdateSnapshot>(
+          SERVER_ENROLLMENT_PATH,
+          {
+            method: 'POST',
+            body: JSON.stringify({ action }),
+            signal: controller.signal,
+            timeoutMs: POST_TIMEOUT_MS,
+          },
+        );
+
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          myGen !== requestGenRef.current
+        ) {
+          return;
+        }
+
+        if (isServerUpdateSnapshot(data)) {
+          applySnapshot(data);
+        } else {
+          verifyFastCheckRef.current = true;
+          setNotice({
+            kind: 'verifying',
+            text: '正在核对接入准备状态，不会重复提交。',
+          });
+        }
+        setPollCycle((c) => c + 1);
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          myGen !== requestGenRef.current
+        ) {
+          return;
+        }
+
+        const status = extractHttpStatus(err);
+        if (status === 401 || status === 403) {
+          snapshotRef.current = null;
+          setSnapshot(null);
+          setNotice(null);
+          setConfirmRollback(false);
+          setViewMode('hidden');
+          return;
+        }
+
+        verifyFastCheckRef.current = true;
+        setNotice({
+          kind: 'verifying',
+          text: '正在核对接入准备状态，不会重复提交。',
+        });
+        setPollCycle((c) => c + 1);
+      } finally {
+        if (postAbortRef.current === controller) {
+          postAbortRef.current = null;
+        }
+        submittingRef.current = false;
+        if (mountedRef.current && myGen === requestGenRef.current) {
+          setSubmittingEnrollment(null);
+        }
+      }
+    },
+    [applySnapshot, clearPollTimer],
+  );
+
   if (viewMode === 'hidden') {
     return null;
   }
@@ -511,12 +703,18 @@ export const ServerUpdatePanel: React.FC = () => {
     );
   }
 
-  const actionLocked = submittingAction !== null || notice !== null;
+  const actionLocked = isSubmitting || notice !== null;
   const zoneText = snapshot?.zone?.trim() ?? '';
   const nightText = snapshot?.night?.trim() ?? '';
   const currentVersion = snapshot?.current?.trim() ?? '';
   const topMessage = snapshot?.message?.trim() ?? '';
   const jobMessage = currentJob?.message?.trim() ?? '';
+  const enrollment = getValidEnrollment(snapshot);
+  const enrollmentMessage = enrollment?.message.trim() ?? '';
+  const enrollmentExpiryText = formatEnrollmentExpiry(
+    enrollment?.expires,
+    zoneText,
+  );
   const showTopMessage =
     Boolean(snapshot?.paired) && !isActiveJob && !isRescueJob &&
     Boolean(topMessage) &&
@@ -535,7 +733,7 @@ export const ServerUpdatePanel: React.FC = () => {
             </h3>
             {snapshot && !snapshot.paired ? (
               <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] break-words">
-                尚未接入
+                {enrollment?.state === 'prepared' ? '已准备接入' : '尚未接入'}
               </span>
             ) : null}
           </div>
@@ -547,7 +745,7 @@ export const ServerUpdatePanel: React.FC = () => {
         <GlassCapsule
           size="sm"
           dim
-          disabled={refreshing || submittingAction !== null}
+          disabled={refreshing || isSubmitting}
           onClick={() => {
             void fetchSnapshot({ manual: true });
           }}
@@ -590,15 +788,106 @@ export const ServerUpdatePanel: React.FC = () => {
           </div>
 
           {!snapshot.paired ? (
-            <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.18)] flex flex-col gap-1.5 min-w-0">
-              <div className="text-xs font-semibold text-[var(--text-primary)] break-words">
-                自动更新尚未启用
+            enrollment ? (
+              enrollment.state === 'ready' ? (
+                <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.18)] flex flex-col gap-2 min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)] break-words">
+                    接入这台服务器
+                  </div>
+                  {enrollmentMessage || topMessage ? (
+                    <p className="text-xs text-[var(--text-primary)] leading-relaxed break-words whitespace-pre-line">
+                      {enrollmentMessage || topMessage}
+                    </p>
+                  ) : null}
+                  <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                    先准备一份有效期 30 分钟的许可。这一步不会重启或升级。随后在运行服务器的设备上，用同版本安装器接入一次。
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <PrimaryCta
+                      size="sm"
+                      disabled={actionLocked}
+                      onClick={() => {
+                        void submitEnrollmentAction('prepare');
+                      }}
+                      className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {submittingEnrollment === 'prepare'
+                        ? '正在准备…'
+                        : '准备接入'}
+                    </PrimaryCta>
+                  </div>
+                </div>
+              ) : enrollment.state === 'prepared' ? (
+                <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.22)] flex flex-col gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <span className="text-xs font-semibold text-[var(--text-primary)] break-words">
+                      等待本机安装器
+                    </span>
+                    {enrollmentExpiryText ? (
+                      <span className="text-[11px] text-[var(--text-dim)] break-words">
+                        截止时间{' '}
+                        <strong className="font-semibold text-[var(--text-primary)]">
+                          {enrollmentExpiryText}
+                        </strong>
+                      </span>
+                    ) : null}
+                  </div>
+                  {enrollmentMessage ? (
+                    <p className="text-xs text-[var(--text-primary)] leading-relaxed break-words whitespace-pre-line">
+                      {enrollmentMessage}
+                    </p>
+                  ) : null}
+                  <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                    等播放和任务结束后，正常退出原服务。用服务器上与当前版本
+                    {currentVersion ? `（${currentVersion}）` : ''}
+                    相同的安装器接入已有安装。安装器会检查签名、自动备份并试运行。
+                  </p>
+                  <p className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
+                    接入后用安装器启动服务。许可过期可重新准备。没有配套安装器时请保留原启动和备份方式。
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <GlassCapsule
+                      size="sm"
+                      dim
+                      disabled={actionLocked}
+                      onClick={() => {
+                        void submitEnrollmentAction('cancel');
+                      }}
+                      className="max-w-full text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {submittingEnrollment === 'cancel'
+                        ? '正在撤销…'
+                        : '撤销准备'}
+                    </GlassCapsule>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.18)] flex flex-col gap-1.5 min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)] break-words">
+                    {enrollment.state === 'busy'
+                      ? '稍后再接入'
+                      : '当前安装仍需手动更新'}
+                  </div>
+                  <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words whitespace-pre-line">
+                    {enrollmentMessage ||
+                      topMessage ||
+                      (enrollment.state === 'busy'
+                        ? '当前有进行中的任务，请稍后刷新查看。'
+                        : '当前安装方式暂不支持自动接入，请保持现有维护方式。')}
+                  </p>
+                </div>
+              )
+            ) : (
+              <div className="rounded-xl p-3 bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.18)] flex flex-col gap-1.5 min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-primary)] break-words">
+                  自动更新尚未启用
+                </div>
+                <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words whitespace-pre-line">
+                  {topMessage ||
+                    '当前服务器的更新配对已中断或尚未接入，请先在服务端完成接入或恢复配对后再重新检查。'}
+                </p>
               </div>
-              <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words whitespace-pre-line">
-                {topMessage ||
-                  '当前服务器的更新配对已中断或尚未接入，请先在服务端完成接入或恢复配对后再重新检查。'}
-              </p>
-            </div>
+            )
           ) : (
             <>
               {showTopMessage ? (

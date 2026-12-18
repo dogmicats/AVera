@@ -63,6 +63,9 @@ def _web_entry(dist: Path) -> str:
 
 
 def create_app(settings: AveraSettings | None = None) -> FastAPI:
+    if settings is not None and settings.db_dir.name == "db":
+        from server.upgrade_enrollment import check_legacy_start
+        check_legacy_start(settings.db_dir.absolute().parent)
     cfg = settings or AveraSettings.from_env()
     ctx = AppContext(cfg)
     ctx.caretaker.watchdog_interval_sec = max(0.1, float(cfg.watchdog_interval_sec or 60.0))

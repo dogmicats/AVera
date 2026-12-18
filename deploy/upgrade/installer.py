@@ -202,7 +202,7 @@ class Installation:
 
 def main():
     parser = argparse.ArgumentParser(description="AVera managed installation")
-    parser.add_argument("action", choices=("init", "run", "status"))
+    parser.add_argument("action", choices=("init", "run", "status", "inspect", "adopt"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--edition")
     parser.add_argument("--repository", type=Path)
@@ -214,6 +214,20 @@ def main():
     parser.add_argument("--listen-lan", action="store_true")
     args = parser.parse_args()
     root = args.root.absolute()
+    if args.action in {"inspect", "adopt"}:
+        from .adopt import Ineligible, adopt
+        if not (args.repository and args.public_key and args.edition):
+            parser.error("请用配套安装器选择已签名的当前版本。")
+        try:
+            report = adopt(root, args.public_key.read_bytes(), args.repository.absolute(), args.edition,
+                           apply=args.action == "adopt", zone=args.zone, feed=args.feed)
+        except Ineligible as exc:
+            parser.exit(2, f"{exc}\n")
+        except Exception:
+            parser.exit(2, "接入检查未通过。请确认许可仍然有效，程序签名、原安装目录和资料完整。\n")
+        print("已接入，保留原资料和恢复点。请用配套安装器的 run 命令指定原资料目录启动。" if report["installed"]
+              else "初步检查通过。接入时还会用副本验证启动和权限。")
+        return
     if args.action == "init":
         if not (args.repository and args.public_key and args.edition):
             parser.error("installation requires a trusted release, repository and public key")
@@ -221,6 +235,12 @@ def main():
                    host="0.0.0.0" if args.listen_lan else "127.0.0.1", port=args.port,
                    name=args.name, zone=args.zone, feed=args.feed)
         return
+    # An enrolled operator uses the original data location for every action.
+    from server.upgrade_enrollment import companion
+    if root.name and not (root / "installation.json").exists():
+        adjacent = companion(root)
+        if (adjacent / "installation.json").is_file():
+            root = adjacent
     if args.action == "status":
         # Offline inspection never starts or switches a server.
         with contextlib.closing(sqlite3.connect((root / "upgrade.sqlite").as_uri() + "?mode=ro", uri=True)) as conn:

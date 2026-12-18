@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 21:22:52 香港 · 已有安装的更新接入与外部接单核对
+
+> 影响前序版本：系统更新页新增接入条件、短时许可和撤销。未接入的部署继续沿用原有维护方式，不替换安装和备份指引。
+
+- server/upgrade_enrollment.py:198、288 和 deploy/upgrade/adopt.py:169 避免旧启动器与独立执行方并发写库。仅同版签名、位置匹配且满足任务和权限检查的兼容安装可接入。先核对副本，再带着最新写入交接。
+- apps/web/src/components/admin/ServerUpdatePanel.tsx:795 显示准备、到期、撤销、检查和不适用状态，保留原入口与独立备份。Windows 和 Linux 隔离安装验过成功、失败恢复及恢复后再看旧数据。
+- deploy/upgrade/remote_orders.py:122 把独立受理证明与本机传输分开。只有受信的独立账本与现有接收器、目录和单据全部吻合才能比较交接点。未接入这项核对的自动更新仍等待。隔离旧新旧与接收端替身覆盖回执错位、丢失及迟到，只有首次操作创建任务。日常切换前有本机工作则等待。本批不是全端自动更新放行。
+
 ## 开发中 · 2026-12-18 21:07:23 香港 · 小屏大字下保留首页常用入口
 
 > 影响前序版本：移动首页顶栏在可用宽度不足时优先缩短品牌文字，保留图标和完整读屏名称。搜索触控宽度调为至少 44。常规布局及所有操作保留。
