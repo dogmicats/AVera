@@ -14,6 +14,40 @@ export type PortraitTaskState =
 
 export type PortraitTaskAction = 'pause' | 'resume' | 'stop';
 
+export type PortraitTaskReason =
+  | 'cached'
+  | 'generated'
+  | 'changed'
+  | 'permission'
+  | 'storage'
+  | 'no_reference'
+  | 'no_files'
+  | 'no_motion'
+  | 'no_frames'
+  | 'no_match'
+  | 'exhausted'
+  | 'ffmpeg_missing'
+  | 'detector_unavailable'
+  | 'gone'
+  | '';
+
+export interface PortraitTaskAnalysis {
+  frame_new?: number;
+  frame_reused?: number;
+  preview_new?: number;
+  preview_reused?: number;
+  stills?: number;
+  sheets?: number;
+  prioritized?: number;
+  uncached?: number;
+  preview_missing?: number;
+  absent?: number;
+  unclear?: number;
+  identity?: number;
+  group?: number;
+  unstable?: number;
+}
+
 export interface PortraitTask {
   ok: boolean;
   state: PortraitTaskState;
@@ -23,6 +57,8 @@ export interface PortraitTask {
   auto?: boolean;
   checked?: number;
   frames?: number;
+  reason?: PortraitTaskReason;
+  analysis?: PortraitTaskAnalysis;
 }
 
 export async function getPortraitTask(id: number): Promise<PortraitTask> {

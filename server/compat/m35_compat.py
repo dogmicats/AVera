@@ -1260,9 +1260,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 ctx.discovery._actor_row(aid)
             except FileNotFoundError:
                 raise HTTPException(404, "演员资料已变动，请刷新演员列表。") from None
-            job = ctx.discovery.warmup.enqueue(aid, regenerate=bool(body.get("regenerate")))
+            job = ctx.discovery.warmup.enqueue(aid, regenerate=bool(body.get("regenerate")), requester=_user.user_id)
             return {"ok": job["state"] not in ("full", "error"), **job}
-        return ctx.discovery.generate_live_portrait(aid, regenerate=bool(body.get("regenerate")))
+        return ctx.discovery.generate_live_portrait(aid, regenerate=bool(body.get("regenerate")), requester=_user.user_id)
 
     @router.get("/actors/{aid}/live-portrait/task")
     def actor_portrait_task(
@@ -1280,7 +1280,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         action = payload.get("action")
         if action not in ("pause", "resume", "stop"):
             raise HTTPException(400, "请选择暂停、继续或停止本次制作。")
-        return {"ok": True, **ctx.discovery.warmup.control(aid, action)}
+        return {"ok": True, **ctx.discovery.warmup.control(aid, action, requester=principal.user_id)}
 
     def portrait_capacity(ctx, principal, payload=None):
         from server.media import portrait_storage

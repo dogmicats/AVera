@@ -2012,7 +2012,10 @@ class DiscoveryDomainService:
                 continue
             if len(paths) == 2 + bool(avatar):
                 break
-        signature = (avatar, actor["updated_at"], *paths)
+        from server.media.portrait_verify import component_revision, _MODEL, YUNET_MODEL_PATH
+        # A replaced portrait can keep its URL and the actor's metadata timestamp.
+        sources = (*paths, self.assets_dir / "models" / _MODEL, Path(YUNET_MODEL_PATH))
+        signature = (avatar, actor["updated_at"], tuple((p, component_revision(p)) for p in sources))
         with self._ref_lock:
             cached = self._ref_cache.get(actor_id)
             if cached and cached[0] == signature and cached[1] > time.monotonic():
@@ -2029,6 +2032,11 @@ class DiscoveryDomainService:
                     ))
             except (OSError, ValueError):
                 continue
+        after = tuple((p, component_revision(p)) for p in sources)
+        if any(a != b for a, b in zip(signature[2], after)
+               if a[0] in paths or a[1] is not None):
+            return []
+        signature = (avatar, actor["updated_at"], after)
         with self._ref_lock:
             if len(self._ref_cache) >= 512:
                 self._ref_cache.pop(next(iter(self._ref_cache)))
@@ -2472,6 +2480,9 @@ class DiscoveryDomainService:
         self._save_live_rotation_entry(actor_id, old.get("seed", 0), made=False, protect=True)
 
     def generate_live_portrait(self, actor_id: int, regenerate: bool = False, **sampling) -> dict[str, Any]:
+        from server.media.live_portrait import requester_allowed
+        if not requester_allowed(self.db, actor_id, sampling.get("requester")):
+            return {"ok": False, "reason": "permission", "error": "片库权限有变化，已保留原头像。"}
         try:
             actor = self._actor_row(actor_id)
         except FileNotFoundError:
@@ -2488,9 +2499,28 @@ class DiscoveryDomainService:
                 saved = self._load_live_rotation_state().get(str(actor_id)) or {}
                 # Store the last actual attempt, not the moment of a busy/failed request.
                 self._live_seeds[actor_id] = int(saved["seed"]) + 1 if "seed" in saved else int(regenerate)
+            refs = self._get_actor_ref_features(actor, actor_id)
+            with self._ref_lock:
+                cached = self._ref_cache.get(actor_id)
+
+            def reference_check():
+                from server.media.portrait_verify import component_revision
+                if not cached or cached[2] is not refs:
+                    return False
+                signature = cached[0]
+                try:
+                    current = self._actor_row(actor_id)
+                except FileNotFoundError:
+                    return False
+                return (str(current["avatar_path"] or "") == signature[0] and
+                        current["updated_at"] == signature[1] and
+                        all(component_revision(p) == rev for p, rev in signature[2]))
+
             result = generate_actor_live_portrait(
-                self.db, self.assets_dir, actor_id, ref_features=self._get_actor_ref_features(actor, actor_id),
-                seed_offset=self._live_seeds[actor_id], **sampling,
+                self.db, self.assets_dir, actor_id, ref_features=refs,
+                seed_offset=self._live_seeds[actor_id], reference_check=reference_check,
+                reference_revision=hashlib.sha256(repr(cached[0]).encode()).hexdigest() if cached else "",
+                **sampling,
             )
             result.pop("path", None)  # Never expose server disk paths.
             made = bool(result.get("ok"))

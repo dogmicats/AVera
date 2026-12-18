@@ -47,8 +47,17 @@ def is_flat_graphic(bgr, face_count: int) -> bool:
     return bool(np.sort(counts)[-3:].sum() > 4096 * (.74 if face_count else .62))
 
 
+def component_revision(path):
+    """Refresh cached detector/recognizer when the local model is replaced."""
+    try:
+        entry = Path(path).stat()
+    except OSError:
+        return None
+    return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
+
+
 @lru_cache(maxsize=1)
-def _detector():
+def _detector(revision):
     import cv2
 
     return cv2.FaceDetectorYN.create(str(YUNET_MODEL_PATH), "", (320, 320), score_threshold=.62)
@@ -62,7 +71,7 @@ def _detect(bgr) -> list[Any]:
     size = (max(1, round(w * scale)), max(1, round(h * scale)))
     small = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA) if scale < 1 else bgr
     with _detector_lock:
-        detector = _detector()
+        detector = _detector(component_revision(YUNET_MODEL_PATH))
         detector.setInputSize(size)
         _, faces = detector.detect(small)
         if faces is None:
@@ -171,7 +180,7 @@ def ensure_sface_model(assets_dir: Path, proxy_router: Any = None, allow_downloa
 
 
 @lru_cache(maxsize=1)
-def _recognizer(path: Path):
+def _recognizer(path: Path, revision):
     import cv2
 
     return cv2.FaceRecognizerSF.create(str(path), "")
@@ -184,7 +193,7 @@ def extract_face_features(bgr, faces, assets_dir, proxy_router=None, allow_downl
     try:
         import cv2
         with _recognizer_lock:
-            sf = _recognizer(path)
+            sf = _recognizer(path, component_revision(path))
             return [sf.feature(sf.alignCrop(bgr, f)).copy() for f in faces]
     except (ImportError, AttributeError, OSError):
         return []
@@ -197,13 +206,20 @@ def verify_actor_identity(ref_features: list[Any], bgr, faces, assets_dir, *,
     if not ref_features:
         return True, -1.
     candidates = extract_face_features(bgr, faces, assets_dir)
-    if not candidates:
+    return verify_vectors(ref_features, candidates, assets_dir,
+                          min_cos=two_face_min_cos if len(faces) == 2 else min_cos)
+
+
+def verify_vectors(ref_features, candidates, assets_dir, *, min_cos):
+    """Compare observations with the current reference only, never store identity decisions."""
+    if not ref_features or not candidates:
         return True, -1.
     import cv2
 
     with _recognizer_lock:
-        sf = _recognizer(assets_dir / "models" / _MODEL)
+        path = assets_dir / "models" / _MODEL
+        sf = _recognizer(path, component_revision(path))
         # Some OpenCV builds normalize match inputs in place.
         sim = max(float(sf.match(ref.copy(), cand.copy(), cv2.FaceRecognizerSF_FR_COSINE))
                   for ref in ref_features for cand in candidates)
-    return sim >= (two_face_min_cos if len(faces) == 2 else min_cos), sim
+    return sim >= min_cos, sim

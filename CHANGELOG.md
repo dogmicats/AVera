@@ -3,6 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 19:46:54 香港 · 多人作品共用已检查的画面，肖像任务显示保留原图的原因
+
+> 影响前序版本：演员动态肖像先按本地文件版本复用已有预览，检查结果可在同片演员间沿用。自动选取没有可靠参考时保留原图。管理页把新查、沿用与优先查看分开，沿用原有手选和暂停操作。
+
+- server/media/live_portrait.py:490、portrait_hints.py:111、portrait_evidence.py:251。以往同一时段按人重复寻址。现在只对授权本地源按文件修订、模型和时间共用检查。同图中候选逐人独立比对，保留同框和成品连续核对。低分辨率仅用于定位，未生成新的预览或发起媒体回源。
+- server/domains/actor_warmup.py:371、apps/web/src/components/admin/WarmupPanel.tsx:915。中断前保存已选位置，文件、模型或参考更新后重新判断。管理明细不显示标识、时间点和路径。打开人物详情再返回时恢复展开和滚动。
+- server/media/portrait_evidence.py:138、292。重新读取本人权限、片库归属与有效修订，拒绝不明链接及跨卷路径。共享分析经认证加密，仅本地缓存，设有大小、余量和保留期。撤销账号权限与移除库时分别清理对应结果。使用匿名样例检验权限、损坏、保留文件时间的替换、容量和暂停恢复。
+- 同片实际选镜达到同规格每位置一次，缓存重开零额外解码。此次不以查找效率代替产出率与完整质量验收。
+
 ## 开发中 · 2026-12-18 19:11:17 香港 · 画廊按同图条件挑选，返回保留原图和位置
 
 > 影响前序版本：发现中的画廊优先展示有依据的代表图。旧频道、旧链接和剧照收藏保留。冷启动只用已有索引，空闲补齐只查缺项，不由打开画廊触发远程取图。

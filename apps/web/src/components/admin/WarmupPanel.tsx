@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   PauseCircle,
   PlayCircle,
   RefreshCw,
@@ -21,13 +23,14 @@ import {
   startPortraitTask,
   type ChapterWarmMode,
   type PortraitTaskAction,
+  type PortraitTaskReason,
   type PortraitTaskState,
   type WarmupLaneKey,
   type WarmupPortraitJob,
   type WarmupStatus,
 } from '@/api/warmup';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { PortraitStorage } from './PortraitStorage';
 
 export interface WarmupPanelProps {
@@ -57,20 +60,293 @@ const CHAPTER_MODE_LABELS: Record<ChapterWarmMode, { title: string; hint: string
 };
 
 const PORTRAIT_STATE_META: Record<PortraitTaskState, { label: string; tone: BadgeTone; fallback: string }> = {
-  running: { label: '制作中', tone: 'active', fallback: '正在筛选合适片段并制作动态肖像' },
-  pending: { label: '排队中', tone: 'active', fallback: '已加入队列，等待开始制作' },
-  paused: { label: '已暂停', tone: 'paused', fallback: '任务已暂停，可随时继续或停止' },
-  ready: { label: '已完成', tone: 'done', fallback: '动态肖像已准备就绪' },
-  stopped: { label: '已停止', tone: 'muted', fallback: '任务已手动停止' },
-  changed: { label: '已改为手选', tone: 'muted', fallback: '制作期间已手动选定肖像，本次任务结束' },
-  miss: { label: '未找到合适画面', tone: 'warn', fallback: '遍历多轮后暂未找到合适的人物镜头' },
-  full: { label: '队列已满未入队', tone: 'warn', fallback: '当前任务队列已满，未能加入执行' },
-  error: { label: '制作失败', tone: 'error', fallback: '制作出现异常，可稍后到演员页重试' },
-  idle: { label: '暂无任务', tone: 'muted', fallback: '当前没有制作任务' },
+  running: { label: '制作中', tone: 'active', fallback: '正在从本地作品找清晰的本人片段，可以离开。' },
+  pending: { label: '排队中', tone: 'active', fallback: '已加入队列，等待空闲时开始，可以离开。' },
+  paused: { label: '已暂停', tone: 'paused', fallback: '已暂停，恢复后会从当前位置继续。' },
+  ready: { label: '已完成', tone: 'done', fallback: '动态肖像已就绪，可到演员详情查看。' },
+  stopped: { label: '已停止', tone: 'muted', fallback: '已手动停止，已保留原有肖像。' },
+  changed: { label: '保留原图', tone: 'muted', fallback: '肖像或参考资料有变化，这次没有替换。' },
+  miss: { label: '未找到合适画面', tone: 'warn', fallback: '暂未找到合适的本人镜头，已保留原头像。可再找一批或在播放影片时手选。' },
+  full: { label: '队列已满未入队', tone: 'warn', fallback: '当前任务队列已满，已保留原头像，可稍后再试。' },
+  error: { label: '处理未完成', tone: 'error', fallback: '本次处理未完成，已保留原头像。请稍后查看状态或到演员详情确认。' },
+  idle: { label: '暂无任务', tone: 'muted', fallback: '当前没有制作任务。' },
+};
+
+type KnownPortraitReason = Exclude<PortraitTaskReason, ''>;
+
+const PORTRAIT_REASON_META: Record<
+  KnownPortraitReason,
+  { label: string; tone: BadgeTone; message: string; retryable: boolean }
+> = {
+  cached: {
+    label: '沿用现图',
+    tone: 'done',
+    message: '已有合格动态肖像，继续沿用现图。',
+    retryable: false,
+  },
+  generated: {
+    label: '已生成',
+    tone: 'done',
+    message: '动态肖像已就绪，可到演员详情查看。',
+    retryable: false,
+  },
+  changed: {
+    label: '保留原图',
+    tone: 'muted',
+    message: '肖像或参考资料有变化，这次没有替换。',
+    retryable: false,
+  },
+  no_reference: {
+    label: '缺参考照',
+    tone: 'warn',
+    message: '缺少可靠的本人参考照，已保留原头像。可到演员详情补充照片。',
+    retryable: false,
+  },
+  storage: {
+    label: '空间不足',
+    tone: 'warn',
+    message: '肖像空间不足，已保留原头像。可在上方查看空间或调高上限。',
+    retryable: false,
+  },
+  permission: {
+    label: '权限有变化',
+    tone: 'warn',
+    message: '发起任务的账号已无法访问本地影片，已保留原头像。',
+    retryable: false,
+  },
+  no_files: {
+    label: '无本地影片',
+    tone: 'warn',
+    message: '暂未找到可用的本地影片，已保留原头像。确认本地影片可用后再查。',
+    retryable: true,
+  },
+  gone: {
+    label: '资料已变动',
+    tone: 'muted',
+    message: '演员资料已移除或变动，本次任务已结束。',
+    retryable: false,
+  },
+  exhausted: {
+    label: '这批没选到',
+    tone: 'warn',
+    message: '这批画面里没找到合适的片段，已保留原头像。也可以播放时手选。',
+    retryable: true,
+  },
+  no_match: {
+    label: '没选到合适片段',
+    tone: 'warn',
+    message: '这批画面里没找到合适的本人镜头，已保留原头像。可以播放时手选。',
+    retryable: true,
+  },
+  no_motion: {
+    label: '片段不合适',
+    tone: 'warn',
+    message: '没能在整段画面里持续看清本人，已保留原头像。可以播放时手选。',
+    retryable: true,
+  },
+  no_frames: {
+    label: '未读到可用画面',
+    tone: 'warn',
+    message: '暂未从本地影片读出可用画面，已保留原头像。确认影片文件可读后再试。',
+    retryable: true,
+  },
+  ffmpeg_missing: {
+    label: '缺少视频工具',
+    tone: 'error',
+    message: '服务器缺少视频处理工具，无法制作动态肖像，已保留原头像。修复环境后再试。',
+    retryable: false,
+  },
+  detector_unavailable: {
+    label: '识别暂不可用',
+    tone: 'error',
+    message: '人脸识别服务暂不可用，无法核对本人，已保留原头像。服务恢复后再试。',
+    retryable: false,
+  },
 };
 
 const ACTIVE_STATES = new Set<PortraitTaskState>(['running', 'pending', 'paused']);
 const HISTORY_STATES = new Set<PortraitTaskState>(['ready', 'stopped', 'changed', 'miss', 'error', 'full']);
+
+function getKnownReason(reason?: string): KnownPortraitReason | null {
+  if (!reason) return null;
+  return Object.prototype.hasOwnProperty.call(PORTRAIT_REASON_META, reason)
+    ? (reason as KnownPortraitReason)
+    : null;
+}
+
+function canRetryJob(job: Pick<WarmupPortraitJob, 'state' | 'reason'>): boolean {
+  if (job.state !== 'miss') return false;
+  const known = getKnownReason(job.reason);
+  return known ? PORTRAIT_REASON_META[known].retryable : true;
+}
+
+function sanitizeServerMessage(raw?: string): string {
+  const msg = typeof raw === 'string' ? raw.trim() : '';
+  if (!msg) return '';
+  if (
+    /[a-zA-Z]:[\\/]/.test(msg) ||
+    /\\\\[^\s\\]+\\/.test(msg) ||
+    /(?:^|[\s(])\/(?:mnt|var|tmp|home|root|etc|usr|opt|data|media|volume\d*|srv|Users|Volumes|app|storage)\b/i.test(msg) ||
+    /\b(?:traceback|exception|errno|stderr|stdout|http\s*\d{3})\b/i.test(msg) ||
+    /\b[a-z]{2,}_[a-z]{2,}\b/.test(msg)
+  ) {
+    return '';
+  }
+  return msg;
+}
+
+function resolveJobDisplay(job: Pick<WarmupPortraitJob, 'state' | 'reason' | 'message'>): {
+  label: string;
+  tone: BadgeTone;
+  message: string;
+} {
+  const stateMeta = PORTRAIT_STATE_META[job.state] ?? PORTRAIT_STATE_META.idle;
+  const knownReason = getKnownReason(job.reason);
+  if (knownReason && !ACTIVE_STATES.has(job.state)) {
+    const reasonMeta = PORTRAIT_REASON_META[knownReason];
+    return {
+      label: reasonMeta.label,
+      tone: reasonMeta.tone,
+      message: reasonMeta.message,
+    };
+  }
+
+  const cleanMsg = sanitizeServerMessage(job.message);
+  if (ACTIVE_STATES.has(job.state)) {
+    const isYielding = Boolean(cleanMsg && /播放|让路|忙/.test(cleanMsg));
+    if (job.state === 'pending' && isYielding) {
+      return { label: '等空闲', tone: 'paused', message: '正在播放或处理其他任务，空闲后会继续。' };
+    }
+    const displayMsg = job.state === 'pending' && /接着看|换一批/.test(cleanMsg)
+      ? '还会继续找其他画面，可以离开。' : stateMeta.fallback;
+    return {
+      label: stateMeta.label,
+      tone: stateMeta.tone,
+      message: displayMsg,
+    };
+  }
+
+  if (job.state === 'error' || job.state === 'miss') {
+    return {
+      label: stateMeta.label,
+      tone: stateMeta.tone,
+      message: stateMeta.fallback,
+    };
+  }
+
+  return {
+    label: stateMeta.label,
+    tone: stateMeta.tone,
+    message: cleanMsg && !/^已抽看\s*\d+\s*部/.test(cleanMsg) ? cleanMsg : stateMeta.fallback,
+  };
+}
+
+interface AnalysisDetailItem {
+  label: string;
+  value: string;
+}
+
+interface AnalysisDetails {
+  items: AnalysisDetailItem[];
+  notes: string[];
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
+}
+
+function buildAnalysisDetails(job: WarmupPortraitJob): AnalysisDetails | null {
+  const a = job.analysis && typeof job.analysis === 'object' ? job.analysis : undefined;
+  const checked = nonNegInt(job.checked);
+  const frames = nonNegInt(job.frames);
+  const frameNew = nonNegInt(a?.frame_new);
+  const frameReused = nonNegInt(a?.frame_reused);
+  const previewNew = nonNegInt(a?.preview_new);
+  const previewReused = nonNegInt(a?.preview_reused);
+  const stills = nonNegInt(a?.stills);
+  const sheets = nonNegInt(a?.sheets);
+  const prioritized = nonNegInt(a?.prioritized);
+  const uncached = nonNegInt(a?.uncached);
+  const previewMissing = nonNegInt(a?.preview_missing);
+
+  const hasPositiveWork =
+    (checked !== null && checked > 0) ||
+    (frames !== null && frames > 0) ||
+    (frameNew !== null && frameNew > 0) ||
+    (frameReused !== null && frameReused > 0) ||
+    (previewNew !== null && previewNew > 0) ||
+    (previewReused !== null && previewReused > 0) ||
+    (stills !== null && stills > 0) ||
+    (sheets !== null && sheets > 0) ||
+    (prioritized !== null && prioritized > 0) ||
+    (uncached !== null && uncached > 0) ||
+    (previewMissing !== null && previewMissing > 0);
+
+  if (!hasPositiveWork) return null;
+
+  const items: AnalysisDetailItem[] = [];
+  if (checked !== null && checked > 0) {
+    items.push({ label: '本地作品', value: `${checked.toLocaleString()} 部` });
+  }
+  if (frames !== null && frames > 0) {
+    items.push({ label: '为这位演员检查', value: `${frames.toLocaleString()} 次` });
+  }
+  if (frameReused !== null && (frameReused > 0 || frameNew !== null)) {
+    items.push({ label: '沿用已查画面', value: `${frameReused.toLocaleString()} 次` });
+  }
+  if (frameNew !== null && (frameNew > 0 || frameReused !== null)) {
+    items.push({ label: '新查原片位置', value: `${frameNew.toLocaleString()} 次` });
+  }
+  if (prioritized !== null && prioritized > 0) {
+    items.push({ label: '按预览优先查看', value: `${prioritized.toLocaleString()} 次` });
+  }
+  if (previewReused !== null && previewReused > 0) {
+    items.push({ label: '沿用已有预览', value: `${previewReused.toLocaleString()} 项` });
+  }
+  if (previewNew !== null && previewNew > 0) {
+    items.push({ label: '查看已有预览', value: `${previewNew.toLocaleString()} 项` });
+  }
+  if (stills !== null && stills > 0) {
+    items.push({ label: '参考片段截图', value: `${stills.toLocaleString()} 张` });
+  }
+  if (sheets !== null && sheets > 0) {
+    items.push({ label: '参考进度条预览', value: `${sheets.toLocaleString()} 组` });
+  }
+  if (uncached !== null && uncached > 0) {
+    items.push({ label: '检查结果未能保存', value: `${uncached.toLocaleString()} 处` });
+  }
+  if (previewMissing !== null && previewMissing > 0) {
+    items.push({ label: '预览未能读取', value: `${previewMissing.toLocaleString()} 次` });
+  }
+
+  if (items.length === 0) return null;
+
+  const notes: string[] = [];
+  if (frameNew !== null && (frameNew > 0 || frameReused !== null)) {
+    notes.push('新查原片位置包含读取失败的尝试。');
+  }
+  if (
+    (prioritized !== null && prioritized > 0) ||
+    (previewReused !== null && previewReused > 0) ||
+    (previewNew !== null && previewNew > 0) ||
+    (stills !== null && stills > 0) ||
+    (sheets !== null && sheets > 0)
+  ) {
+    notes.push('预览用来找位置，确认本人时会核对原片。');
+  }
+
+  const why = [
+    ['没看到人脸', a?.absent], ['不够清晰或完整', a?.unclear], ['与参考照不符', a?.identity],
+    ['多人同框，无法确认', a?.group], ['片段不稳定', a?.unstable],
+  ] as const;
+  for (const [label, amount] of why) {
+    const count = nonNegInt(amount);
+    if (count) items.push({ label, value: `${count.toLocaleString()} 次` });
+  }
+  return { items, notes };
+}
 
 function validActorId(id?: number): number | null {
   return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -134,13 +410,20 @@ function resolveStandardBadge(
   return scheduled ? { text: '自动已开启', tone: 'done' } : { text: '定期调度关闭', tone: 'muted' };
 }
 
-function describeJobMessage(job: WarmupPortraitJob): string {
-  const msg = (job.message || '').trim();
-  if (msg) return msg;
+interface PortraitActiveCounts {
+  total: number;
+  manual: number;
+  auto: number;
+  paused: number;
+}
+
+function formatPortraitLaneDetail(counts: PortraitActiveCounts): string {
+  if (counts.total <= 0) return '当前没有待制作的肖像';
   const parts: string[] = [];
-  if (typeof job.checked === 'number' && job.checked > 0) parts.push(`已检查 ${job.checked} 部`);
-  if (typeof job.frames === 'number' && job.frames > 0) parts.push(`候选 ${job.frames} 帧`);
-  return parts.length > 0 ? parts.join(' · ') : (PORTRAIT_STATE_META[job.state]?.fallback ?? '状态已更新');
+  if (counts.manual > 0) parts.push(`手动 ${counts.manual}`);
+  if (counts.auto > 0) parts.push(`自动 ${counts.auto}`);
+  const summary = parts.length > 0 ? `排队和制作中共 ${counts.total} 项 · ${parts.join(' · ')}` : `共 ${counts.total} 个任务`;
+  return counts.paused > 0 ? `${summary}（含暂停 ${counts.paused}）` : summary;
 }
 
 interface LaneDisplay {
@@ -157,7 +440,7 @@ interface LaneDisplay {
 function buildLaneDisplay(
   lane: WarmupLaneKey,
   status: WarmupStatus,
-  activeJobCount: number,
+  activeCounts: PortraitActiveCounts,
   portraitAutoRunning: boolean,
 ): LaneDisplay {
   if (lane === 'covers') {
@@ -181,7 +464,7 @@ function buildLaneDisplay(
       paused: d.paused,
       badgeText: b.text,
       badgeTone: b.tone,
-      detail: activeJobCount > 0 ? `共 ${activeJobCount} 个任务，含已暂停的任务` : '当前没有待制作的肖像',
+      detail: formatPortraitLaneDetail(activeCounts),
       failed: Boolean(d.failed),
       updated: d.updated,
       progress: null,
@@ -247,8 +530,17 @@ function buildLaneDisplay(
 export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }) => {
   const navigate = useNavigate();
   const tasksRef = useRef<HTMLElement>(null);
+  const portraitLaneRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
-  const { capabilities, openConnectModal, pushToast } = useApp();
+  const { capabilities, openConnectModal, pushToast, authUser, transportCfg } = useApp();
+  const entry = useLocation();
+  const nav = useNavigationType();
+  const account = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  const returnKey = useMemo(() => ['portrait-return', account, entry.key], [account, entry.key]);
+  type Bookmark = { id: number; offset: number; all: boolean; expanded: Record<string, boolean> };
+  const [back] = useState(() => nav === 'POP' && account
+    ? queryClient.getQueryData<Bookmark>(returnKey) : undefined);
+  const settled = useRef(false);
   const { data: expCap } = useExperienceCapabilities();
 
   const isAdmin = capabilities?.role === 'admin';
@@ -262,7 +554,32 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
   const [laneErrors, setLaneErrors] = useState<Partial<Record<WarmupLaneKey, string>>>({});
   const [pendingActors, setPendingActors] = useState<Partial<Record<number, PendingActorAction>>>({});
   const [jobErrors, setJobErrors] = useState<Partial<Record<number, string>>>({});
-  const [showAllHistory, setShowAllHistory] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(back?.all ?? false);
+  const [expandedJobs, setExpandedJobs] = useState<Record<string, boolean>>(back?.expanded ?? {});
+
+  function openActor(id: number) {
+    const row = document.querySelector<HTMLElement>(`[data-portrait="${id}"]`);
+    if (row && account) {
+      queryClient.setQueryData<Bookmark>(returnKey, {
+        id, offset: row.getBoundingClientRect().top, all: showAllHistory, expanded: expandedJobs,
+      });
+    }
+    navigate(`/actors/${id}`);
+  }
+
+  useEffect(() => {
+    if (!back || !isAdmin || !status || settled.current) return;
+    const el = document.querySelector<HTMLElement>(`[data-portrait="${back.id}"]`);
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      settled.current = true;
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const offset = Math.max(80, Math.min(back.offset, window.innerHeight - 160));
+      window.scrollBy({ top: el.getBoundingClientRect().top - offset, behavior: 'instant' });
+      el.querySelector('button')?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [back, status, isAdmin]);
   const [storageRefreshSignal, setStorageRefreshSignal] = useState(0);
   // Reads may arrive after a write. Only the latest read with no intervening
   // control can replace the board. Concurrent writes own only their own row.
@@ -293,7 +610,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
           if (!keys.length) return prev;
           const missIds = new Set(
             next.jobs
-              .filter(j => j.state === 'miss')
+              .filter(j => canRetryJob(j))
               .map(j => validActorId(j.actor_id))
               .filter((id): id is number => id !== null),
           );
@@ -327,6 +644,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
     setPendingLanes({});
     setPendingActors({});
     setShowAllHistory(false);
+    setExpandedJobs({});
   }, [isAdmin]);
 
   const handleManualRefresh = () => {
@@ -421,7 +739,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
           ? prev.jobs.filter(j => j.actor_id !== id)
           : prev.jobs.map(j => j.actor_id === id ? { ...j, ...task } : j),
       }));
-      const label = task.state === 'idle' ? '任务已移除' : PORTRAIT_STATE_META[task.state].label;
+      const label = task.state === 'idle' ? '任务已移除' : resolveJobDisplay(task).label;
       pushToast(`${job.name} · ${label}`, 'accent');
     } catch (err) {
       if (mounted.current) {
@@ -436,7 +754,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
 
   async function handleRetryJob(job: WarmupPortraitJob) {
     const id = validActorId(job.actor_id);
-    if (id === null || job.state !== 'miss' || !begin(id)) return;
+    if (id === null || !canRetryJob(job) || !begin(id)) return;
     setPendingActors(prev => ({ ...prev, [id]: 'retry' }));
     setJobErrors(prev => omitKey(prev, id));
     try {
@@ -450,7 +768,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
         return;
       }
       if (task.state === 'error') {
-        setJobErrors(prev => ({ ...prev, [id]: '未能重新开始查找，请稍后重试。' }));
+        setJobErrors(prev => ({ ...prev, [id]: resolveJobDisplay(task).message }));
         return;
       }
       if (!task.ok || task.state === 'idle') {
@@ -466,12 +784,14 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
         ...(typeof task.updated === 'number' ? { updated: task.updated } : {}),
         ...(typeof task.checked === 'number' ? { checked: task.checked } : {}),
         ...(typeof task.frames === 'number' ? { frames: task.frames } : {}),
+        ...(typeof task.reason === 'string' ? { reason: task.reason } : {}),
+        ...(task.analysis && typeof task.analysis === 'object' ? { analysis: task.analysis } : {}),
       };
       setStatus(prev => prev && ({
         ...prev,
         jobs: [nextJob, ...prev.jobs.filter(j => j.actor_id !== id)],
       }));
-      pushToast(`${actorName} · ${PORTRAIT_STATE_META[task.state].label}`, 'accent');
+      pushToast(`${actorName} · ${resolveJobDisplay(task).label}`, 'accent');
     } catch (err) {
       if (mounted.current) {
         const message = err instanceof TransportError && err.status === 404
@@ -485,24 +805,64 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
     }
   }
 
-  const { activeJobs, historyJobs, portraitAutoRunning } = useMemo(() => {
+  const { activeJobs, historyJobs, portraitAutoRunning, portraitActiveCounts, historySubtitle } = useMemo(() => {
     const active: WarmupPortraitJob[] = [];
     const history: WarmupPortraitJob[] = [];
     let autoRunning = false;
+    let manualActive = 0;
+    let autoActive = 0;
+    let pausedActive = 0;
+    let manualHistory = 0;
+    let autoHistory = 0;
+    let generatedHistory = 0;
+    let cachedHistory = 0;
 
     for (const job of status?.jobs ?? []) {
       if (ACTIVE_STATES.has(job.state)) {
         active.push(job);
-        if (job.auto && job.state === 'running') autoRunning = true;
+        if (job.auto) {
+          autoActive += 1;
+          if (job.state === 'running') autoRunning = true;
+        } else {
+          manualActive += 1;
+        }
+        if (job.state === 'paused') pausedActive += 1;
       } else if (HISTORY_STATES.has(job.state)) {
         history.push(job);
+        if (job.auto) autoHistory += 1;
+        else manualHistory += 1;
+        if (job.state === 'ready' && job.reason === 'generated') generatedHistory += 1;
+        if (job.state === 'ready' && job.reason === 'cached') cachedHistory += 1;
       }
     }
 
     const rank: Record<string, number> = { running: 0, pending: 1, paused: 2 };
-    active.sort((a, b) => (rank[a.state] ?? 9) - (rank[b.state] ?? 9) || (b.updated ?? 0) - (a.updated ?? 0));
+    active.sort(
+      (a, b) =>
+        (rank[a.state] ?? 9) - (rank[b.state] ?? 9) ||
+        Number(Boolean(a.auto)) - Number(Boolean(b.auto)) ||
+        (b.updated ?? 0) - (a.updated ?? 0),
+    );
     history.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
-    return { activeJobs: active, historyJobs: history, portraitAutoRunning: autoRunning };
+
+    const summaryParts: string[] = [];
+    if (manualHistory > 0) summaryParts.push(`手动 ${manualHistory}`);
+    if (autoHistory > 0) summaryParts.push(`自动 ${autoHistory}`);
+    if (generatedHistory > 0) summaryParts.push(`新生成 ${generatedHistory}`);
+    if (cachedHistory > 0) summaryParts.push(`沿用现图 ${cachedHistory}`);
+
+    return {
+      activeJobs: active,
+      historyJobs: history,
+      portraitAutoRunning: autoRunning,
+      portraitActiveCounts: {
+        total: active.length,
+        manual: manualActive,
+        auto: autoActive,
+        paused: pausedActive,
+      },
+      historySubtitle: summaryParts.join(' · '),
+    };
   }, [status]);
 
   if (isForbidden) {
@@ -538,49 +898,117 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
     hint: '按当前片库规则自动处理影片章节',
   };
 
-  const renderJobRow = (job: WarmupPortraitJob, index: number, interactive: boolean) => {
+  const buildStableRowKeys = (jobs: WarmupPortraitJob[], prefix: string): string[] => {
+    const seen = new Map<string, number>();
+    return jobs.map((job) => {
+      const id = validActorId(job.actor_id);
+      const base = id !== null ? `${prefix}-${id}` : `${prefix}-name-${job.name?.trim() || 'unnamed'}`;
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      return count === 0 ? base : `${base}-${count}`;
+    });
+  };
+
+  const activeRowKeys = buildStableRowKeys(activeJobs, 'active');
+  const historyRowKeys = buildStableRowKeys(visibleHistory, 'hist');
+
+  const renderJobRow = (job: WarmupPortraitJob, rowKey: string, interactive: boolean) => {
     const actorId = validActorId(job.actor_id);
     const actorName = job.name?.trim() || (actorId ? `演员 #${actorId}` : '未命名演员');
-    const stateMeta = PORTRAIT_STATE_META[job.state] ?? PORTRAIT_STATE_META.idle;
+    const display = resolveJobDisplay(job);
+    const knownReason = getKnownReason(job.reason);
+    const canOpenActor = actorId !== null && knownReason !== 'gone';
     const busyAction = actorId !== null ? pendingActors[actorId] : undefined;
     const busy = Boolean(busyAction);
     const errText = actorId !== null ? jobErrors[actorId] : '';
     const updatedText = formatUpdatedTime(job.updated);
-    const key =
-      actorId !== null
-        ? interactive
-          ? `active-${actorId}`
-          : `hist-${actorId}-${index}`
-        : `job-${actorName}-${index}`;
+    const details = buildAnalysisDetails(job);
+    const expandKey = actorId !== null ? `actor:${actorId}` : `name:${actorName}`;
+    const isDetailsOpen = Boolean(expandedJobs[expandKey]);
+    const analysisPanelId = `portrait-analysis-${rowKey}`;
 
     return (
-      <div key={key} data-portrait={actorId} className="py-3.5 space-y-2">
+      <div key={rowKey} data-portrait={actorId} className="py-3.5 space-y-2">
         <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 space-y-1">
+          <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              {actorId !== null ? (
+              {canOpenActor ? (
                 <button
                   type="button"
-                  onClick={() => navigate(`/actors/${actorId}`)}
-                  className="text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--ink)] hover:underline cursor-pointer text-left truncate max-w-full"
+                  onClick={() => openActor(actorId)}
+                  className="text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--ink)] hover:underline cursor-pointer text-left truncate max-w-full rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
                 >
                   {actorName}
                 </button>
               ) : (
                 <span className="text-sm font-semibold text-[var(--text-primary)] truncate max-w-full">{actorName}</span>
               )}
-              <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${badgeClass(stateMeta.tone)}`}>
-                {stateMeta.label}
+              <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${badgeClass(display.tone)}`}>
+                {display.label}
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--card-hi)] border border-[var(--stroke)] text-[var(--text-dim)]">
+              <span
+                className={
+                  job.auto
+                    ? 'px-2 py-0.5 rounded-full text-[11px] bg-[var(--card-hi)] border border-[var(--stroke)] text-[var(--text-dim)]'
+                    : 'px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] border border-[var(--stroke-hi)] text-[var(--ink)]'
+                }
+              >
                 {job.auto ? '自动任务' : '手动任务'}
               </span>
               {updatedText ? <span className="text-[11px] text-[var(--text-dim)] tabular-nums">{updatedText}</span> : null}
             </div>
-            <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">{describeJobMessage(job)}</div>
+            <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">{display.message}</div>
             {interactive && job.auto && job.state === 'paused' ? (
               <div className="text-[11px] text-[var(--text-dim)]">
                 继续这次制作，不会开启其他自动任务。
+              </div>
+            ) : null}
+            {details ? (
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  aria-expanded={isDetailsOpen}
+                  aria-controls={analysisPanelId}
+                  onClick={() =>
+                    setExpandedJobs((prev) => ({
+                      ...prev,
+                      [expandKey]: !prev[expandKey],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink)] hover:underline cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
+                >
+                  <span>检查了哪些画面</span>
+                  {isDetailsOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                </button>
+                {isDetailsOpen ? (
+                  <div
+                    id={analysisPanelId}
+                    className="mt-2 rounded-xl bg-[var(--card-hi)] border border-[var(--stroke)] px-3 py-2.5 space-y-1.5 text-xs min-w-0"
+                  >
+                    <div className="space-y-1">
+                      {details.items.map((item) => (
+                        <div
+                          key={item.label}
+                          className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 tabular-nums"
+                        >
+                          <span className="text-[var(--text-dim)]">{item.label}</span>
+                          <span className="text-[var(--text-primary)]">{item.value}</span>
+                        </div>
+                      ))}
+                    </div>
+                    {details.notes.length > 0 ? (
+                      <div className="border-t border-[var(--stroke)] pt-1.5 space-y-0.5 text-[11px] text-[var(--text-dim)] leading-relaxed">
+                        {details.notes.map((note) => (
+                          <p key={note}>{note}</p>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -605,15 +1033,30 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                 </GlassCapsule>
               </>
             ) : null}
-            {!interactive && isAdmin && actorId !== null && job.state === 'miss' ? (
+            {!interactive && isAdmin && actorId !== null && canRetryJob(job) ? (
               <GlassCapsule size="sm" disabled={busy} onClick={() => void handleRetryJob(job)}>
                 <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'retry' ? 'animate-spin' : ''}`} />
                 {busyAction === 'retry' ? '排队中…' : '再找一批'}
               </GlassCapsule>
             ) : null}
-            {actorId !== null ? (
-              <GlassCapsule size="sm" onClick={() => navigate(`/actors/${actorId}`)}>
-                演员详情 <ArrowRight className="w-3 h-3" />
+            {!interactive && knownReason === 'storage' ? (
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  const panel = portraitLaneRef.current;
+                  panel?.scrollIntoView({ block: 'center' });
+                  const button = panel?.querySelector<HTMLButtonElement>('button[aria-expanded]');
+                  if (button?.getAttribute('aria-expanded') === 'false') button.click();
+                  button?.focus({ preventScroll: true });
+                }}
+              >
+                查看空间
+              </GlassCapsule>
+            ) : null}
+            {canOpenActor ? (
+              <GlassCapsule size="sm" onClick={() => openActor(actorId)}>
+                {!interactive && knownReason === 'no_reference' ? '去补照片' : '演员详情'}{' '}
+                <ArrowRight className="w-3 h-3" />
               </GlassCapsule>
             ) : null}
           </div>
@@ -699,7 +1142,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {LANE_ORDER.map((lane) => {
                 const meta = LANE_META[lane];
-                const view = buildLaneDisplay(lane, status, activeJobs.length, portraitAutoRunning);
+                const view = buildLaneDisplay(lane, status, portraitActiveCounts, portraitAutoRunning);
                 const busy = Boolean(pendingLanes[lane]);
                 const laneErr = laneErrors[lane];
                 const updatedText = formatUpdatedTime(view.updated);
@@ -711,9 +1154,10 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                 return (
                   <div
                     key={lane}
+                    ref={lane === 'portraits' ? portraitLaneRef : undefined}
                     role="group"
                     aria-label={meta.title}
-                    className="rounded-2xl bg-[var(--bg-raised)] border border-[var(--stroke)] p-4 sm:p-5 flex flex-col justify-between gap-3.5"
+                    className={`rounded-2xl bg-[var(--bg-raised)] border border-[var(--stroke)] p-4 sm:p-5 flex flex-col justify-between gap-3.5${lane === 'portraits' ? ' scroll-mt-20' : ''}`}
                   >
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -815,7 +1259,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
               />
               {activeJobs.length > 0 ? (
                 <div className="divide-y divide-[var(--stroke)]">
-                  {activeJobs.map((job, idx) => renderJobRow(job, idx, true))}
+                  {activeJobs.map((job, idx) => renderJobRow(job, activeRowKeys[idx], true))}
                 </div>
               ) : (
                 <div className="rounded-2xl bg-[var(--bg-raised)] border border-[var(--stroke)] px-4 py-5 text-xs text-[var(--text-dim)] flex items-center gap-2">
@@ -829,6 +1273,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <SectionHeader
                   title="最近肖像任务记录"
+                  subtitle={historySubtitle || undefined}
                   badge={`${historyJobs.length} 条`}
                 />
                 {historyJobs.length > DEFAULT_HISTORY_LIMIT ? (
@@ -844,7 +1289,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
 
               {visibleHistory.length > 0 ? (
                 <div className="divide-y divide-[var(--stroke)]">
-                  {visibleHistory.map((job, idx) => renderJobRow(job, idx, false))}
+                  {visibleHistory.map((job, idx) => renderJobRow(job, historyRowKeys[idx], false))}
                 </div>
               ) : (
                 <div className="rounded-2xl bg-[var(--bg-raised)] border border-[var(--stroke)] px-4 py-4 text-xs text-[var(--text-dim)]">

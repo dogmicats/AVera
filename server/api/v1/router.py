@@ -698,6 +698,9 @@ def build_v1_router() -> APIRouter:
     ) -> dict[str, Any]:
         patch = {k: getattr(payload, k) for k in payload.model_fields_set}
         user = ctx.auth.update_user(user_id, patch)
+        if {"allowed_library_ids", "is_disabled", "role"}.intersection(patch):
+            from server.media import portrait_evidence
+            portrait_evidence.purge(ctx.settings.assets_dir, ctx.db, owner=user_id)
         return {"ok": True, "user": user}
 
     @router.delete("/users/{user_id}")
@@ -706,7 +709,10 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.auth.delete_user(user_id)
+        result = ctx.auth.delete_user(user_id)
+        from server.media import portrait_evidence
+        portrait_evidence.purge(ctx.settings.assets_dir, ctx.db, owner=user_id)
+        return result
 
     @router.post("/users/{user_id}/reset-password")
     def admin_reset_user_password(
@@ -1431,6 +1437,8 @@ def build_v1_router() -> APIRouter:
                         conn.execute(f"DELETE FROM item_actors WHERE item_id IN ({oph})", tuple(orphans))
                         conn.execute(f"DELETE FROM catalog_items WHERE id IN ({oph})", tuple(orphans))
                         removed_orphans += len(orphans)
+        from server.media import portrait_evidence
+        portrait_evidence.purge(ctx.settings.assets_dir, ctx.db, library=library_key)
         # Clear cached directory mtimes for removed library
         try:
             with ctx.db.user_db() as uconn:

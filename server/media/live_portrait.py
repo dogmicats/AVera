@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from server.media import cover_focus, portrait_storage
+from server.media import cover_focus, portrait_evidence, portrait_hints, portrait_storage
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import (
     FFmpegBusyError,
@@ -24,7 +24,7 @@ from server.media.ffmpeg_guard import (
     limit_cv2_threads,
     run_ffmpeg_guarded,
 )
-from server.media.portrait_verify import inspect_portrait_bytes, verify_actor_identity
+from server.media.portrait_verify import inspect_portrait_bytes, verify_actor_identity, verify_vectors
 from server.providers.local_dir import VIDEO_EXTS
 
 LIVE_PORTRAIT_VERSION = 1
@@ -175,6 +175,26 @@ def allowed_portrait_ids(db, actor_ids: list[int], libraries: set[str] | None) -
     return allowed - hidden
 
 
+def requester_allowed(db, aid, requester):
+    """Re-resolve a person's scope on resume and before using any shared observation."""
+    if requester is None:
+        return True  # scheduled system job
+    from server.auth import parse_allowed_library_ids
+    from server.rbac import library_keys_for_ids
+
+    if type(requester) is not int or requester < 1:
+        return False
+    with db.user_db() as c:
+        user = c.execute("SELECT role,allowed_library_ids_json,is_disabled FROM users WHERE id=?",
+                         (requester,)).fetchone()
+    if not user or user["is_disabled"]:
+        return False
+    ids = parse_allowed_library_ids(user["allowed_library_ids_json"])
+    if user["role"] == "admin" or ids is None:
+        return True
+    return aid in allowed_portrait_ids(db, [aid], library_keys_for_ids(db, ids))
+
+
 def enforce_live_portrait_budget(lp_dir: Path, *, keep: set[Path] | None = None, db=None) -> int:
     # Without the user database an old clip could be a manual selection.
     if db is None:
@@ -193,6 +213,13 @@ def delete_actor_live_portrait(assets_dir: Path, actor_id: int, *, db=None) -> b
             return False
 
 
+class _LocalFilms(list):
+    """Keep the public (work, path, duration) tuples, plus their checked source IDs."""
+    def __init__(self):
+        super().__init__()
+        self.sources = {}
+
+
 def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
                       *, exclude: set[int] | None = None, solo_only: bool = False,
                       cast_sizes: dict[int, int] | None = None) -> list[tuple[int, Path, int]]:
@@ -204,7 +231,7 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
     with db.catalog_db() as conn:
         rows = conn.execute(
             "SELECT ia.item_id, s.file_path, s.duration_sec, l.library_key, l.root_path, "
-            "(SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id) AS cast_size "
+            "(SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id) AS cast_size,s.id "
             "FROM item_actors ia JOIN catalog_sources s ON s.item_id=ia.item_id "
             "JOIN libraries l ON l.library_key=s.library_key "
             "WHERE ia.actor_id=? AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
@@ -227,9 +254,9 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
             grouped = list(works.values())
             start = batch * limit % len(grouped)
             rows = [r for group in grouped[start:] + grouped[:start] for r in group]
-    films = []
+    films = _LocalFilms()
     seen = set()
-    for iid, raw, duration, key, root, size in rows:
+    for iid, raw, duration, key, root, size, fid in rows:
         if len(films) >= limit:
             break
         if key in cloud_keys or iid in seen or raw.startswith(("//", "\\\\")):
@@ -240,6 +267,8 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
         if ".." in path.parts or is_path_on_cloud_mount(path, cloud_roots):
             continue
         try:
+            if not portrait_evidence.unambiguous_file(path, root):
+                continue
             path = path.resolve()
             if root and not path.is_relative_to(Path(root).resolve()):
                 continue
@@ -250,6 +279,10 @@ def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0,
             continue
         if cast_sizes is not None:
             cast_sizes[iid] = size
+        try:
+            films.sources[iid] = portrait_evidence.Source.bind(fid, iid, key, path)
+        except OSError:
+            continue
         films.append((iid, path, int(duration or 0)))
         seen.add(iid)
     return films
@@ -280,11 +313,11 @@ def _local_duration(path: Path, duration: int) -> int:
         return duration
     from server.media.fingerprint import probe_video_meta
     # Only called for files already validated by local_actor_films / resolve_local_item_video.
-    return int(probe_video_meta(path, timeout=1.5).get("duration_sec") or 0)
+    return int(probe_video_meta(path, timeout=1.5, file_only=True).get("duration_sec") or 0)
 
 
 @lru_cache(maxsize=256)
-def _portrait_length(path: Path, size: int, mtime_ns: int) -> int:
+def _portrait_length(path: Path, size: int, mtime_ns: int, identity=None) -> int:
     # Called only after local_actor_films checked library and mount boundaries.
     # Revalidate the file signature on each visit. Never cache a probe timeout.
     length = _local_duration(path, 0)
@@ -298,7 +331,8 @@ def _sample_length(path: Path, known: int) -> int:
         return known
     try:
         stat = path.stat()
-        return _portrait_length(path, stat.st_size, stat.st_mtime_ns)
+        return _portrait_length(path, stat.st_size, stat.st_mtime_ns,
+                                (stat.st_dev, stat.st_ino, stat.st_ctime_ns))
     except (OSError, ValueError):
         return 0
 
@@ -336,13 +370,16 @@ def _portrait_detail(bgr, rect, bounds) -> float:
     return float(cv2.Laplacian(face, cv2.CV_64F).var())
 
 
-def _group_target(refs, bgr, faces, assets_dir):
+def _group_target(refs, bgr, faces, assets_dir, *, observations=None, shape=None):
     """Verify each box independently. The most prominent person can be somebody else."""
     if not refs or not 2 <= len(faces) <= 4:
         return None
     scores = []
     for i, face in enumerate(faces):
-        ok, sim = verify_actor_identity(refs, bgr, [face], assets_dir, min_cos=.36)
+        if observations is None:
+            ok, sim = verify_actor_identity(refs, bgr, [face], assets_dir, min_cos=.36)
+        else:
+            ok, sim = verify_vectors(refs, [observations[i]], assets_dir, min_cos=.36)
         if (ok and sim < 0) or not -1 <= sim <= 1.00001:
             return None  # identity model unavailable or invalid observation
         scores.append((sim, i, ok))
@@ -350,7 +387,8 @@ def _group_target(refs, bgr, faces, assets_dir):
     best, idx, matched = scores[0]
     if not matched or best < .36 or best - scores[1][0] < .06:
         return None
-    cw, ch, left, top = _portrait_rect(faces[idx], bgr.shape[1], bgr.shape[0])
+    height, width = shape if shape is not None else bgr.shape[:2]
+    cw, ch, left, top = _portrait_rect(faces[idx], width, height)
     for i, other in enumerate(faces):
         x, y, w, h = other[:4]
         if (i != idx and x < left + cw and x + w > left and y < top + ch and y + h > top):
@@ -361,6 +399,9 @@ def _group_target(refs, bgr, faces, assets_dir):
 def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
     limit_cv2_threads()
     info = info if info is not None else inspect_portrait_bytes(jpg, video_frame=True)
+    if info.get("reject_reason") == "excess_faces":
+        info["skip"] = "group"
+        return None
     if not info["ok"] and info.get("reject_reason") not in ("face_too_small", "too_many_faces"):
         return None
     count = info["face_count"]
@@ -369,9 +410,11 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
         info["skip"] = "unclear"
         return None
     bgr = info["best_bgr"]
-    h, w = bgr.shape[:2]
+    measurements = info.get("measurements")
+    h, w = info["shape"] if measurements is not None else bgr.shape[:2]
     if count > 1:
-        target = _group_target(ref_features, bgr, faces, assets_dir)
+        target = _group_target(ref_features, bgr, faces, assets_dir,
+                               observations=measurements, shape=(h, w))
         if target is None:
             info["skip"] = "group"
             return None
@@ -385,12 +428,18 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
             (confidence < .80 or bounds[2] < 105 or bounds[3] < 144))):
         info["skip"] = "unclear"
         return None
-    detail = _portrait_detail(bgr, _portrait_rect(face, w, h), bounds)
+    if measurements is not None:
+        detail = info["sharpness"][next(i for i, f in enumerate(faces) if f is face)]
+    else:
+        detail = _portrait_detail(bgr, _portrait_rect(face, w, h), bounds)
     if detail < 30:
         info["skip"] = "unclear"
         return None
     if count == 1:
-        match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=.28)
+        if measurements is None:
+            match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=.28)
+        else:
+            match, sim = verify_vectors(ref_features or [], list(measurements), assets_dir, min_cos=.28)
         if not match or (ref_features and sim < 0):
             info["skip"] = "identity"
             return None
@@ -443,7 +492,11 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  max_films: int = 12, exclude: set[int] | None = None,
                                  sampled=None, stop: threading.Event | None = None,
                                  expected: int | None = None, yielding=None,
-                                 sample_window: dict | None = None, checkpoint=None, automatic=False) -> dict[str, Any]:
+                                 sample_window: dict | None = None, checkpoint=None, automatic=False,
+                                 analysis=None, requester=None, reference_check=None, reference_revision="") -> dict[str, Any]:
+    denied = {"ok": False, "reason": "permission", "error": "片库权限有变化，已停止制作并保留原头像。"}
+    if not requester_allowed(db, actor_id, requester):
+        return denied
     cast_sizes: dict[int, int] = {}
     options = {"cast_sizes": cast_sizes} if ref_features else {}
     films = (local_actor_films(db, actor_id, max_films, 0, exclude=exclude,
@@ -458,18 +511,57 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     # A retry should sample other moments, not re-sort the same first five shots.
     # Bound the read budget independently of the number of local works.
     deadline = time.monotonic() + 14
+    sources = getattr(films, "sources", {})
+    if sources and not ref_features:
+        return {"ok": False, "reason": "no_reference",
+                "error": "缺少可靠的本人照片，先保留原头像。也可以在播放时手选。"}
+    evidence = portrait_evidence.Store(assets_dir, db, requester) if sources else None
+    if evidence and analysis is not None:
+        evidence.counter = analysis
+
+    def cancelled():
+        return bool((stop is not None and stop.is_set()) or (yielding is not None and yielding())
+                    or time.monotonic() >= deadline)
+
+    def interrupted():
+        return ({"ok": False, "reason": "stopped"} if stop is not None and stop.is_set()
+                else {"ok": False, "busy": True, "reason": "busy"})
+
     # Open the next title only when we actually need a frame. In particular, never
     # spend the whole deadline probing unknown durations before looking at film one.
     # Keep the 24-shot budget across short queue slices. A slow source can use
     # the next idle turn without marking all its remaining moments as visited.
     ids = [iid for iid, _, _ in films]
     order = _portrait_order(ids, cast_sizes)
-    resumed = sample_window and sample_window["ids"] == ids
+    basis = portrait_evidence.digest([
+        seed_offset, [(iid, source.revision, source.library) for iid, source in sources.items()],
+        getattr(evidence, "model", ""), order, reference_revision,
+    ]) if sources else None
+    resumed = (sample_window and sample_window["ids"] == ids
+               and sample_window.get("basis") == basis)
     start = sample_window["offset"] if resumed else 0
-    turns = sample_window["turns"] if sample_window else 0
-    encoded = sample_window.get("encoded", 0) if sample_window else 0
+    turns = sample_window["turns"] if resumed else 0
+    encoded = sample_window.get("encoded", 0) if resumed else 0
     slot = start
     moments: dict[int, list[float]] = {}
+    if resumed and basis:
+        for iid, offsets in zip(ids, sample_window.get("points", [])):
+            if offsets:
+                moments[iid] = [v / 1000 for v in offsets]
+
+    def cursor(at, pass_number):
+        window = {"ids": ids, "offset": at, "turns": pass_number, "encoded": encoded}
+        if basis:
+            window.update(basis=basis, points=[
+                [round(t*1000) for t in moments.get(iid, [])] for iid in ids])
+        return window
+
+    def authorized():
+        if not requester_allowed(db, actor_id, requester):
+            raise portrait_evidence.Denied
+        if reference_check and not reference_check():
+            raise portrait_evidence.Changed
+
     candidates = []
     skips = Counter()
     attempted = decoded = busy = 0
@@ -486,13 +578,35 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         if checkpoint is not None and not candidates and not busy:
             # Keep the first unencoded candidate eligible if the queue is
             # paused between finding a face and validating the whole clip.
-            checkpoint({"ids": ids, "offset": slot, "turns": turns, "encoded": encoded})
+            checkpoint(cursor(slot, turns))
         nth, index = order[slot]
         iid, path, length = films[index]
+        source = sources.get(iid)
+
+        def verify():
+            if source:
+                authorized()
+                source.verify(db, actor_id)
+
         if iid not in moments:
             if length <= 0 and remaining < 1.7:
                 break
-            moments[iid] = _timestamps(_sample_length(path, length), seed_offset)
+            try:
+                verify()
+                duration = _sample_length(path, length)
+                points = _timestamps(duration, seed_offset)
+                if source and not seed_offset:
+                    points = portrait_hints.priorities(
+                        evidence, assets_dir, source, duration, points, cancelled=cancelled, verify=verify)
+                moments[iid] = points
+                if checkpoint is not None and not candidates and not busy and basis:
+                    checkpoint(cursor(slot, turns))
+            except portrait_evidence.Denied:
+                return denied
+            except portrait_evidence.Interrupted:
+                return interrupted()
+            except portrait_evidence.Changed:
+                return {"ok": False, "reason": "changed"}
             remaining = deadline - time.monotonic()
             if remaining < .2:
                 break
@@ -501,13 +615,37 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             continue
         ts = moments[iid][nth]
         attempted += 1
-        try:
-            jpg = run_ffmpeg_guarded(
+
+        def capture():
+            left = deadline - time.monotonic()
+            if left < .2 or cancelled():
+                raise portrait_evidence.Interrupted
+            return run_ffmpeg_guarded(
                 [*_ffmpeg, "-ss", str(ts), "-i", str(path), "-frames:v", "1", "-q:v", "4",
                  "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
                 mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=min(remaining, 4.), wait_timeout=min(remaining, .65), check=True,
+                timeout=min(left, 4.), wait_timeout=min(left, .65), check=True,
             ).stdout
+
+        info = None
+        try:
+            if source:
+                jpg, info = portrait_evidence.read_moment(
+                    evidence, source, ts, capture, inspect=inspect_portrait_bytes,
+                    rectangle=_portrait_rect, detail=_portrait_detail, assets=assets_dir,
+                    cancelled=cancelled, verify=verify)
+            else:
+                jpg = capture()
+        except portrait_evidence.Denied:
+            return denied
+        except portrait_evidence.Interrupted:
+            if ((stop is None or not stop.is_set()) and not (yielding and yielding())
+                    and time.monotonic() >= deadline - .2 and decoded):
+                slot -= 1
+                break
+            return interrupted()
+        except portrait_evidence.Changed:
+            return {"ok": False, "reason": "changed"}
         except FileNotFoundError:
             return {"ok": False, "reason": "ffmpeg_missing", "error": "服务器未安装 FFmpeg，请安装后重试。"}
         except FFmpegBusyError:
@@ -517,11 +655,12 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             if sampled:
                 sampled(iid, False)
             continue
-        if not jpg:
-            if sampled:
-                sampled(iid, False)
-            continue
-        info = inspect_portrait_bytes(jpg, video_frame=True)
+        if info is None:
+            if not jpg:
+                if sampled:
+                    sampled(iid, False)
+                continue
+            info = inspect_portrait_bytes(jpg, video_frame=True)
         if info["reject_reason"] == "detector_unavailable":
             return {"ok": False, "reason": "detector_unavailable",
                     "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
@@ -543,7 +682,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                 or turns >= 2 or encoded >= 3):
             return None
         return {"ok": False, "reason": "more_samples", "skips": dict(skips),
-                "window": {"ids": ids, "offset": slot, "turns": turns + 1, "encoded": encoded}}
+                "window": cursor(slot, turns + 1)}
 
     if not candidates:
         if busy:
@@ -577,6 +716,9 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                     remaining = encode_deadline - time.monotonic()
                     if remaining < .2:
                         return {"ok": False, "busy": True, "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
+                    if iid in sources:
+                        authorized()
+                        sources[iid].verify(db, actor_id)
                     run_ffmpeg_guarded(
                         [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
                          f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
@@ -611,6 +753,9 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                     if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
                         stamp = int(dest.stat().st_mtime) + 1
                         os.utime(tmp, (stamp, stamp))
+                    if iid in sources:
+                        authorized()
+                        sources[iid].verify(db, actor_id)
                     portrait_storage.publish(
                         db, tmp, dest, quality=score, expected=expected, automatic=automatic,
                         stopped=lambda: (stop is not None and stop.is_set()) or (yielding is not None and yielding()),
@@ -619,7 +764,9 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                 tmp.unlink(missing_ok=True)
     except portrait_storage.NoSpace:
         return {"ok": False, "reason": "storage", "error": "肖像空间不足，原头像已保留。可在图片与章节查看容量。"}
-    except portrait_storage.Conflict:
+    except portrait_evidence.Denied:
+        return denied
+    except (portrait_storage.Conflict, portrait_evidence.Changed):
         if stop is not None and stop.is_set():
             return {"ok": False, "reason": "stopped"}
         if yielding is not None and yielding():

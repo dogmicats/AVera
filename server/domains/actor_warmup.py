@@ -5,7 +5,9 @@ each work against the current local library and the cloud guard on every turn.
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
+import re
 import logging
 import threading
 import time
@@ -48,7 +50,26 @@ def _window(raw):
     encoded = raw.get("encoded", 0)
     if type(encoded) is not int or not 0 <= encoded < 3:
         return None
-    return {"ids": ids, "offset": raw["offset"], "turns": raw["turns"], "encoded": encoded}
+    window = {"ids": ids, "offset": raw["offset"], "turns": raw["turns"], "encoded": encoded}
+    if "basis" in raw:
+        points = raw.get("points")
+        if (not isinstance(raw["basis"], str) or not re.fullmatch(r"[0-9a-f]{64}", raw["basis"])
+                or not isinstance(points, list) or len(points) != len(ids)):
+            return None
+        for row in points:
+            if not isinstance(row, list) or len(row) > 12 or any(
+                    type(t) is not int or not 0 <= t <= 7*86400*1000 for t in row):
+                return None
+        window.update(basis=raw["basis"], points=points)
+    return window
+
+
+def _analysis(raw):
+    allowed = ("frame_new", "frame_reused", "preview_new", "preview_reused",
+               "stills", "sheets", "prioritized", "uncached", "preview_missing")
+    if not isinstance(raw, dict):
+        return {}
+    return {k: min(raw[k], 1_000_000) for k in allowed if type(raw.get(k)) is int and raw[k] > 0}
 
 
 def _counts(raw):
@@ -146,6 +167,7 @@ class ActorWarmup:
                     j["tried"] = j["tried"][:500]
                     j["skips"] = _counts(j.get("skips"))
                     j["window"] = _window(j.get("window"))
+                    j["analysis"] = _analysis(j.get("analysis"))
                     self._jobs[j["actor_id"]] = j
             except (TypeError, ValueError, AttributeError, KeyError):
                 _LOG.warning("无法完整读取肖像制作进度，已保留原头像。")
@@ -187,7 +209,7 @@ class ActorWarmup:
         with self._gate:
             self._activity[lane] = dict(state, updated=int(time.time()))
 
-    def _public(self, job):
+    def _public(self, job, *, details=False):
         if not job:
             return {"state": "idle", "message": ""}
         data = {k: job[k] for k in ("actor_id", "state", "updated", "auto", "frames")}
@@ -195,6 +217,23 @@ class ActorWarmup:
             return {"state": "idle", "message": ""}
         if data["auto"] and (self.paused("portraits") or self._disabled) and data["state"] in OPEN:
             data["state"] = "paused"
+        if details:
+            data["analysis"] = {**_analysis(job.get("analysis")), **_counts(job.get("skips"))}
+            reason = job.get("reason", "")
+            if data["state"] == "error" and not reason:
+                # Old jobs recorded the human-facing reason only.
+                text = job.get("error") or ""
+                if text.startswith("缺少可核对身份的头像"):
+                    reason = "no_reference"
+                elif text.startswith("肖像空间不足"):
+                    reason = "storage"
+            if data["state"] == "miss" and job.get("still_only"):
+                reason = "no_motion"
+            data["reason"] = reason if data["state"] not in OPEN | {"stopped"} and reason in {
+                "cached", "generated", "changed", "gone", "permission", "storage", "no_reference",
+                "ffmpeg_missing", "detector_unavailable", "no_files", "no_match", "no_motion",
+                "exhausted", "no_frames",
+            } else ""
         return dict(data, checked=len(job["visited"]), message=message({**job, **data}))
 
     def get(self, aid: int):
@@ -216,16 +255,18 @@ class ActorWarmup:
         with self._gate:
             jobs = sorted(self._jobs.values(), key=lambda j: (j["state"] not in OPEN, j["auto"], -j["updated"]))
             return dict(lanes={lane: dict(**self._activity.get(lane, {}), paused=self.paused(lane))
-                               for lane in LANES}, jobs=[p for j in jobs if (p := self._public(j))["state"] != "idle"],
+                               for lane in LANES}, jobs=[p for j in jobs if (p := self._public(j, details=True))["state"] != "idle"],
                         scheduled=not self._disabled)
 
-    def enqueue(self, aid: int, *, regenerate=False, automatic=False):
+    def enqueue(self, aid: int, *, regenerate=False, automatic=False, requester=None):
         with self._gate:
             if self._closed:
                 return dict(state="error", message="服务正在重启，原头像已保留，请稍后重试。")
             job = self._jobs.get(aid)
             if job and job["state"] in OPEN:
                 if not automatic:
+                    if job["auto"] and requester is not None:
+                        job["requester"] = requester
                     job.update(auto=False, ready_at=time.time(), busy=False, regenerate=bool(regenerate or job["regenerate"]))
                     if job["state"] == "paused":
                         job["state"] = "pending"
@@ -241,12 +282,14 @@ class ActorWarmup:
             job = dict(actor_id=aid, state="pending", auto=automatic, updated=now, ready_at=now,
                        regenerate=bool(regenerate), before=revision(self.assets, aid), frames=0, visited=[],
                        tried=[], round=0, busy=False, errors=0)
+            if requester is not None:
+                job["requester"] = requester
             self._jobs[aid] = job
             self._save()
             self.start()
             return self._public(job)
 
-    def control(self, aid: int, action: str):
+    def control(self, aid: int, action: str, *, requester=None):
         with self._gate:
             job = self._jobs.get(aid)
             if job and job["state"] in OPEN:
@@ -255,6 +298,8 @@ class ActorWarmup:
                     if self._active == aid:
                         self._cancel.set()
                 elif action == "resume" and job["state"] != "running":
+                    if job["auto"] and requester is not None:
+                        job["requester"] = requester
                     job.update(state="pending", ready_at=time.time(), auto=False, busy=False)
                 job["updated"] = time.time()
                 self._save()
@@ -324,10 +369,13 @@ class ActorWarmup:
                         self._gate.wait(timeout=self.interval)
 
     def _step(self, aid, job, cancel):
+        usage = Counter(_analysis(job.get("analysis")))
+
         def sampled(iid, decoded):
             with self._gate:
                 if self._jobs.get(aid) is not job or cancel.is_set():
                     return
+                job["analysis"] = _analysis(usage)
                 fresh = iid not in job["tried"]
                 if fresh and len(job["tried"]) < 500:
                     job["tried"].append(iid)
@@ -358,11 +406,12 @@ class ActorWarmup:
             result = self.generate(aid, regenerate=job["regenerate"], exclude=exclude, automatic=job["auto"],
                                    **({"sample_window": window} if window else {}),
                                    sampled=sampled, checkpoint=checkpoint, stop=cancel, expected=job["before"],
-                                   yielding=self.is_playing)
+                                   yielding=self.is_playing, analysis=usage, requester=job.get("requester"))
         with self._gate:
             if self._jobs.get(aid) is not job:
                 return
             why = result.get("reason")
+            job["analysis"] = _analysis(usage)
             if job["state"] != "running":
                 return
             if not cancel.is_set():
@@ -370,7 +419,12 @@ class ActorWarmup:
                 for key, value in _counts(result.get("skips")).items():
                     counts[key] = min(counts.get(key, 0) + value, 24000)
                 job["skips"] = counts
+            job["reason"] = why if why in {
+                "changed", "storage", "no_files", "ffmpeg_missing", "detector_unavailable",
+                "no_reference", "permission", "no_frames", "no_match", "no_motion", "exhausted", "gone",
+            } else ""
             if result.get("ok"):
+                job["reason"] = "cached" if result.get("cached") else "generated"
                 job["state"] = "ready"
             elif cancel.is_set():
                 return
@@ -402,6 +456,7 @@ class ActorWarmup:
                 job["ready_at"] = time.time()+self.interval
             else:
                 reason = {
+                    "permission": "片库权限有变化，已停止制作并保留原头像。请确认有权查看本地作品。",
                     "storage": "肖像空间不足，已保留原头像。可请管理员在“图片与章节”检查容量。",
                     "ffmpeg_missing": "服务器缺少视频工具。请在管理页检查安装，原头像已保留。",
                     "detector_unavailable": "人脸检测暂不可用。请在管理页检查安装，原头像已保留。",
