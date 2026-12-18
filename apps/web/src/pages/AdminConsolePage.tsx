@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -7,9 +7,9 @@ import {
   ArrowRight,
   ArrowRightLeft,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   Cpu,
-  Download,
   Eye,
   EyeOff,
   FolderOpen,
@@ -19,15 +19,11 @@ import {
   Play,
   PlayCircle,
   Plus,
-  Puzzle,
   RefreshCw,
-  ScrollText,
   Search,
   Server,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Subtitles,
   Trash2,
   Users,
   X,
@@ -90,84 +86,14 @@ import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel'
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import { WarmupPanel } from '@/components/admin/WarmupPanel';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
-import { normalizePreferenceSub, PersonalPreferences } from '@/pages/MinePage';
-
-type AdminTab = 'overview' | 'sources' | 'copies' | 'cleanup' | 'scraper' | 'logs' | 'warmup' | 'ai' | 'subtitles' | 'plugins' | 'system' | 'preferences';
-
-const TAB_ALIASES: Record<string, AdminTab> = {
-  overview: 'overview',
-  caretaker: 'overview',
-  migration: 'system',
-  sources: 'sources',
-  library: 'sources',
-  libraries: 'sources',
-  copies: 'copies',
-  cleanup: 'cleanup',
-  quality: 'cleanup',
-  scraper: 'scraper',
-  logs: 'logs',
-  tasks: 'logs',
-  warmup: 'warmup',
-  triage: 'scraper',
-  ingest: 'scraper',
-  ai: 'ai',
-  llm: 'ai',
-  subtitles: 'subtitles',
-  plugins: 'plugins',
-  mcp: 'plugins',
-  system: 'system',
-  users: 'system',
-  backup: 'system',
-  preferences: 'preferences',
-  prefs: 'preferences',
-  personal: 'preferences',
-  appearance: 'preferences',
-  settings: 'preferences',
-};
-
-const WORKBENCH_GROUPS: Array<{
-  group: string;
-  tabs: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }>;
-}> = [
-  {
-    group: '总览与后台',
-    tabs: [
-      { key: 'overview', label: '总览', icon: Activity },
-      { key: 'warmup', label: '图片与章节', icon: Zap },
-      { key: 'logs', label: '任务日志', icon: ScrollText },
-    ],
-  },
-  {
-    group: '片库与文件',
-    tabs: [
-      { key: 'sources', label: '片源', icon: FolderOpen },
-      { key: 'copies', label: '本地保存', icon: Download },
-      { key: 'cleanup', label: '洗版清理', icon: HardDrive },
-    ],
-  },
-  {
-    group: '刮削与字幕',
-    tabs: [
-      { key: 'scraper', label: '刮削', icon: Sparkles },
-      { key: 'subtitles', label: '字幕', icon: Subtitles },
-    ],
-  },
-  {
-    group: 'AI 与扩展',
-    tabs: [
-      { key: 'ai', label: 'AI 模型', icon: Cpu },
-      { key: 'plugins', label: '插件与连接', icon: Puzzle },
-    ],
-  },
-  {
-    group: '系统',
-    tabs: [{ key: 'system', label: '成员与系统', icon: ShieldCheck }],
-  },
-  {
-    group: '个人',
-    tabs: [{ key: 'preferences', label: '个人偏好', icon: SlidersHorizontal }],
-  },
-];
+import { PersonalPreferences } from '@/pages/MinePage';
+import {
+  PREF_TAB_TO_SUB,
+  resolveAdminTab,
+  TAB_META_MAP,
+  WORKBENCH_GROUPS,
+  type AdminTab,
+} from '@/components/admin/settingsNav';
 
 interface SettingSearchEntry {
   id: string;
@@ -183,36 +109,36 @@ interface SettingSearchEntry {
 }
 
 const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
-  { id: 'overview', title: '片库管家', desc: '查看今天的变化和需要处理的问题', section: '总览与后台', keywords: ['总览', '自治', '管家', '夜间', '定时', '自动维护', '健康', 'overview', 'caretaker'], action: { kind: 'tab', tab: 'overview' } },
-  { id: 'warmup', title: '图片与章节', desc: '设置哪些图片和章节需要提前生成', section: '总览与后台 · 预热', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
-  { id: 'logs', title: '任务日志与排障记录', desc: '查看最近扫描、刮削、字幕与后台执行流水', section: '总览与后台 · 日志', keywords: ['日志', '报错', '排障', '错误', '记录', '流水', 'log', 'task', 'error'], action: { kind: 'tab', tab: 'logs' } },
-  { id: 'sources', title: '片源文件夹与大类接入', desc: '添加本地硬盘或网盘挂载目录，分配影片分类与只读策略', section: '片库与文件 · 片源', keywords: ['片源', '文件夹', '目录', '路径', '网盘', '挂载', 'strm', '扫码', '扫描', '入库', 'folder', 'source', 'nas', 'docker'], action: { kind: 'tab', tab: 'sources' } },
-  { id: 'copies', title: '本地保存与离线副本', desc: '管理按片或按演员保存到本地硬盘的离线副本队列', section: '片库与文件 · 本地保存', keywords: ['本地保存', '离线', '下载', '副本', '转存', '网盘保存', 'copy', 'local'], action: { kind: 'tab', tab: 'copies' } },
-  { id: 'cleanup', title: '洗版清理与文件整理', desc: '排查同号多版本冗余文件、低画质旧版与整理写回规则', section: '片库与文件 · 洗版清理', keywords: ['洗版', '清理', '去重', '重复', '多版本', '删除', '整理', '命名', '重命名', 'cleanup', 'quality', 'organizer'], action: { kind: 'tab', tab: 'cleanup' } },
-  { id: 'migration', title: '旧片库三步数据搬家向导', desc: '从旧版 Amane / Emby / Jvedio 只读迁入收藏、评分与进度', section: '快捷工具 · 搬家', keywords: ['搬家', '迁移', '导入', '旧库', 'amane', 'emby', 'jvedio', 'migration'], action: { kind: 'migration' } },
-  { id: 'scraper-timeline', title: '刮削入库实况与单号试刮', desc: '查看最近刮削流水，输入单个番号立即测试拉取资料', section: '刮削与字幕 · 刮削', keywords: ['刮削', '试刮', '番号', '元数据', '入库', 'scrape', 'metadata'], action: { kind: 'tab', tab: 'scraper', sub: 'timeline' } },
-  { id: 'scraper-triage', title: '待确认收件箱（刮削异常）', desc: '集中处理未识别番号、线上未收录与异常待确认影片', section: '刮削与字幕 · 收件箱', keywords: ['异常', '收件箱', '待确认', '未识别', '失败', 'triage', 'inbox'], action: { kind: 'tab', tab: 'scraper', sub: 'triage' } },
-  { id: 'scraper-sources', title: '刮削数据源与 R18 离线库', desc: '开关和排序 18 个数据源，导入或更新公开 R18 离线索引包', section: '刮削与字幕 · 数据源', keywords: ['数据源', '源', 'r18', '离线', 'javdb', 'javbus', 'dmm', 'fanza', 'stash', 'tpdb', 'source'], action: { kind: 'tab', tab: 'scraper', sub: 'sources' } },
-  { id: 'scraper-mirrors', title: '刮削镜像站与代理池', desc: '配置数据源备用域名、镜像站地址与连接测速', section: '刮削与字幕 · 镜像代理', keywords: ['镜像', '域名', '备用', '代理', 'proxy', 'mirror', '超时', '连接'], action: { kind: 'tab', tab: 'scraper', sub: 'mirrors' } },
-  { id: 'scraper-automation', title: '自动入库与轮巡策略', desc: '控制新片监听、定时巡检频率与自动刮削开关', section: '刮削与字幕 · 自动入库', keywords: ['自动入库', '轮巡', '监听', '飞轮', '定时扫描', 'auto', 'watch'], action: { kind: 'tab', tab: 'scraper', sub: 'automation' } },
-  { id: 'scraper-fields', title: '字段优先级与广告词清洗规则', desc: '设置标题/封面/演员来源优先级，过滤文件名推广前后缀', section: '刮削与字幕 · 清洗规则', keywords: ['清洗', '广告', '前缀', '后缀', '字段', '优先级', '规则', 'clean', 'field'], action: { kind: 'tab', tab: 'scraper', sub: 'fields' } },
-  { id: 'subtitles', title: '字幕自动寻字与 AI 翻译', desc: '管理字幕来源优先级、自动匹配评分、日语原轴与中字翻译', section: '刮削与字幕 · 字幕', keywords: ['字幕', '寻字', '翻译', '中字', '日语', '双语', 'ass', 'srt', 'subtitle'], action: { kind: 'tab', tab: 'subtitles' } },
-  { id: 'ai-models', title: 'AI 模型与多方案路由', desc: '配置 OpenAI / Gemini / DeepSeek / Ollama 等接口与分场景模型', section: 'AI 与扩展 · AI 模型', keywords: ['ai', 'llm', '模型', 'api', 'key', 'apikey', 'openai', 'gemini', 'deepseek', 'claude', 'ollama', '翻译模型', '小说模型'], action: { kind: 'tab', tab: 'ai' } },
-  { id: 'ai-backfill', title: 'AI 批量剧情拆解与视觉索引', desc: '批量分析影片剧情章节、提取桥段标签与剧照视觉特征', section: 'AI 与扩展 · AI 模型', keywords: ['剧情', '拆解', '章节', '视觉', '向量', '以图搜图', '衣橱', '批量', 'backfill'], action: { kind: 'tab', tab: 'ai' } },
-  { id: 'plugins-ext', title: '插件管理与卸载', desc: '启用、停用、配置或卸载已安装的功能插件与内容来源', section: 'AI 与扩展 · 插件', keywords: ['插件', '扩展', '卸载', '删除插件', '安装', 'plugin', 'extension'], action: { kind: 'tab', tab: 'plugins', sub: 'extensions' } },
-  { id: 'plugins-sites', title: '站点适配与规则修复', desc: '检查各站点连通性、更换有效域名与维护创作者/短剧来源', section: 'AI 与扩展 · 站点规则', keywords: ['站点', '规则', '适配', '短剧', '网黄', '创作者', '换址', '修复', 'site', 'rule'], action: { kind: 'tab', tab: 'plugins', sub: 'sites' } },
-  { id: 'plugins-dl', title: '下载中心与接收服务', desc: '查看任务、连接账号、选择保存目录。自建脚本在更多方式里。', section: 'AI 与扩展 · 下载服务', keywords: ['脚本', '下载', '磁力', '115', 'pikpak', 'qb', 'aria2', '下载器', '接收端', 'download', 'magnet'], action: { kind: 'tab', tab: 'plugins', sub: 'downloads' } },
-  { id: 'plugins-mcp', title: '连接外部 AI 助手（MCP 授权）', desc: '配置只读 / 整理 / 插件写入三级授权，生成 MCP 接入地址与令牌', section: 'AI 与扩展 · MCP', keywords: ['mcp', 'token', '令牌', 'claude', 'cursor', '助手', '授权', '分级'], action: { kind: 'tab', tab: 'plugins', sub: 'mcp' } },
-  { id: 'plugins-userscript', title: '浏览器油猴伴侣脚本', desc: '安装油猴脚本，在浏览网页时一键查库、标记想看与推送编号', section: 'AI 与扩展 · 油猴伴侣', keywords: ['油猴', '脚本', '浏览器', '伴侣', 'tampermonkey', 'userscript'], action: { kind: 'tab', tab: 'plugins', sub: 'userscript' } },
-  { id: 'system-users', title: '成员账号、分库权限与在线设备', desc: '新建/停用成员、分配可见片库、查看在线设备并踢下线', section: '系统 · 成员与设备', keywords: ['成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'system' } },
-  { id: 'system-proxy', title: '全局网络代理与外网连接', desc: '配置 HTTP / SOCKS5 代理地址与局域网/公网访问设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口'], action: { kind: 'tab', tab: 'system' } },
-  { id: 'system-updates', title: '服务器版本与更新', desc: '查看新版、安排升级或恢复上一版本', section: '系统 · 版本与更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'system' } },
-  { id: 'system-backup', title: '数据备份、恢复与存储占用', desc: '手动/自动备份个人数据库、导出恢复包与查看缓存体积', section: '系统 · 备份与存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', 'backup', 'storage'], action: { kind: 'tab', tab: 'system' } },
-  { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '快捷工具 · 连接', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
-  { id: 'personal-appearance', title: '个人偏好 · 外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人偏好 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'preferences', sub: 'layout' } },
-  { id: 'personal-account', title: '个人偏好 · 账号安全与在线设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人偏好 · 账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'preferences', sub: 'account' } },
-  { id: 'personal-cast', title: '个人偏好 · 投屏临时口令', desc: '查看或停用已签发的投屏直链临时口令', section: '个人偏好 · 投屏', keywords: ['个人偏好', '偏好', '投屏', '口令', '直链', 'cast', 'token'], action: { kind: 'tab', tab: 'preferences', sub: 'cast' } },
-  { id: 'personal-about', title: '个人偏好 · 关于与版本信息', desc: '检查服务端与客户端版本及更新说明', section: '个人偏好 · 关于', keywords: ['个人偏好', '偏好', '关于', '版本', '更新', '升级', 'about', 'version', 'update'], action: { kind: 'tab', tab: 'preferences', sub: 'about' } },
+  { id: 'overview', title: '片库管家', desc: '查看今天的变化和需要处理的问题', section: '概览 · 片库管家', keywords: ['总览', '自治', '管家', '夜间', '定时', '自动维护', '健康', 'overview', 'caretaker'], action: { kind: 'tab', tab: 'overview' } },
+  { id: 'logs', title: '任务日志与排障记录', desc: '查看最近扫描、刮削、字幕与后台执行流水', section: '概览 · 任务日志', keywords: ['日志', '报错', '排障', '错误', '记录', '流水', 'log', 'task', 'error'], action: { kind: 'tab', tab: 'logs' } },
+  { id: 'sources', title: '片源目录与大类接入', desc: '添加本地硬盘或网盘挂载目录，分配影片分类与只读策略', section: '片库 · 片源目录', keywords: ['片源', '文件夹', '目录', '路径', '网盘', '挂载', 'strm', '扫码', '扫描', '入库', 'folder', 'source', 'nas', 'docker'], action: { kind: 'tab', tab: 'sources' } },
+  { id: 'cleanup', title: '洗版整理与多版本清理', desc: '排查同号多版本冗余文件、低画质旧版与整理写回规则', section: '片库 · 洗版整理', keywords: ['洗版', '清理', '去重', '重复', '多版本', '删除', '整理', '命名', '重命名', 'cleanup', 'quality', 'organizer'], action: { kind: 'tab', tab: 'cleanup' } },
+  { id: 'copies', title: '本地保存与离线副本', desc: '管理按片或按演员保存到本地硬盘的离线副本队列', section: '片库 · 本地保存', keywords: ['本地保存', '离线', '下载', '副本', '转存', '网盘保存', 'copy', 'local'], action: { kind: 'tab', tab: 'copies' } },
+  { id: 'warmup', title: '图片与章节（预热缓存）', desc: '设置哪些缩略图、动图肖像和章节需要提前生成', section: '片库 · 图片与章节', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', '图片与章节', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
+  { id: 'migration', title: '旧片库三步数据搬家向导', desc: '从旧版 Amane / Emby / Jvedio 只读迁入收藏、评分与进度', section: '片库 · 数据搬家', keywords: ['搬家', '迁移', '导入', '旧库', 'amane', 'emby', 'jvedio', 'migration'], action: { kind: 'migration' } },
+  { id: 'scraper-timeline', title: '刮削入库实况与单号试刮', desc: '查看最近刮削流水，输入单个番号立即测试拉取资料', section: '资料与 AI · 刮削', keywords: ['刮削', '试刮', '番号', '元数据', '入库', 'scrape', 'metadata'], action: { kind: 'tab', tab: 'scraper', sub: 'timeline' } },
+  { id: 'scraper-triage', title: '待确认收件箱（刮削异常）', desc: '集中处理未识别番号、线上未收录与异常待确认影片', section: '资料与 AI · 刮削', keywords: ['异常', '收件箱', '待确认', '未识别', '失败', 'triage', 'inbox'], action: { kind: 'tab', tab: 'scraper', sub: 'triage' } },
+  { id: 'scraper-sources', title: '刮削数据源与 R18 离线库', desc: '开关和排序数据源，导入或更新公开 R18 离线索引包', section: '资料与 AI · 刮削', keywords: ['数据源', '源', 'r18', '离线', 'javdb', 'javbus', 'dmm', 'fanza', 'stash', 'tpdb', 'source'], action: { kind: 'tab', tab: 'scraper', sub: 'sources' } },
+  { id: 'scraper-mirrors', title: '刮削镜像站与测速', desc: '配置数据源备用域名、镜像站地址与连接测速', section: '资料与 AI · 刮削', keywords: ['镜像', '域名', '备用', '代理', 'proxy', 'mirror', '超时', '连接'], action: { kind: 'tab', tab: 'scraper', sub: 'mirrors' } },
+  { id: 'scraper-automation', title: '自动入库与轮巡策略', desc: '控制新片监听、定时巡检频率与自动刮削开关', section: '资料与 AI · 刮削', keywords: ['自动入库', '轮巡', '监听', '飞轮', '定时扫描', 'auto', 'watch'], action: { kind: 'tab', tab: 'scraper', sub: 'automation' } },
+  { id: 'scraper-fields', title: '字段优先级与广告词清洗规则', desc: '设置标题/封面/演员来源优先级，过滤文件名推广前后缀', section: '资料与 AI · 刮削', keywords: ['清洗', '广告', '前缀', '后缀', '字段', '优先级', '规则', 'clean', 'field'], action: { kind: 'tab', tab: 'scraper', sub: 'fields' } },
+  { id: 'subtitles', title: '字幕自动寻字与 AI 翻译', desc: '管理字幕来源优先级、自动匹配评分、日语原轴与中字翻译', section: '资料与 AI · 字幕', keywords: ['字幕', '寻字', '翻译', '中字', '日语', '双语', 'ass', 'srt', 'subtitle'], action: { kind: 'tab', tab: 'subtitles' } },
+  { id: 'ai-models', title: 'AI 模型与多方案路由', desc: '配置 OpenAI / Gemini / DeepSeek / Ollama 等接口与分场景模型', section: '资料与 AI · AI 模型', keywords: ['ai', 'llm', '模型', 'api', 'key', 'apikey', 'openai', 'gemini', 'deepseek', 'claude', 'ollama', '翻译模型', '小说模型'], action: { kind: 'tab', tab: 'ai' } },
+  { id: 'ai-backfill', title: 'AI 批量剧情拆解与视觉索引', desc: '批量分析影片剧情章节、提取桥段标签与剧照视觉特征', section: '资料与 AI · AI 模型', keywords: ['剧情', '拆解', '章节', '视觉', '向量', '以图搜图', '衣橱', '批量', 'backfill'], action: { kind: 'tab', tab: 'ai' } },
+  { id: 'plugins-ext', title: '插件管理与卸载', desc: '启用、停用、配置或卸载已安装的功能插件与内容来源', section: '扩展 · 插件', keywords: ['插件', '扩展', '卸载', '删除插件', '安装', 'plugin', 'extension'], action: { kind: 'tab', tab: 'plugins' } },
+  { id: 'plugins-sites', title: '站点规则与域名修复', desc: '检查各站点连通性、更换有效域名与维护创作者/短剧来源', section: '扩展 · 站点规则', keywords: ['站点', '规则', '适配', '短剧', '网黄', '创作者', '换址', '修复', 'site', 'rule'], action: { kind: 'tab', tab: 'sites' } },
+  { id: 'plugins-dl', title: '下载服务与接收配置', desc: '连接下载工具账号、选择保存目录与可选自建脚本', section: '扩展 · 下载服务', keywords: ['脚本', '下载', '磁力', '115', 'pikpak', 'qb', 'aria2', '下载器', '接收端', 'download', 'magnet'], action: { kind: 'tab', tab: 'downloads' } },
+  { id: 'plugins-mcp', title: 'MCP 助手授权与接入', desc: '配置只读 / 整理 / 插件写入三级授权，生成 MCP 地址与令牌', section: '扩展 · MCP 助手', keywords: ['mcp', 'token', '令牌', 'claude', 'cursor', '助手', '授权', '分级'], action: { kind: 'tab', tab: 'mcp' } },
+  { id: 'plugins-userscript', title: '油猴浏览器伴侣脚本', desc: '安装油猴脚本，在浏览网页时一键查库、标记想看与推送编号', section: '扩展 · 油猴脚本', keywords: ['油猴', '脚本', '浏览器', '伴侣', 'tampermonkey', 'userscript'], action: { kind: 'tab', tab: 'userscript' } },
+  { id: 'system-users', title: '成员权限与在线设备', desc: '新建/停用成员、分配可见片库、查看在线设备并踢下线', section: '系统 · 成员权限', keywords: ['成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'members' } },
+  { id: 'system-proxy', title: '网络代理与局域网发现', desc: '配置 HTTP / SOCKS5 代理地址与局域网自动发现设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口', '局域网'], action: { kind: 'tab', tab: 'network' } },
+  { id: 'system-updates', title: '服务器版本与自动更新', desc: '查看新版、安排空闲升级或恢复上一版本', section: '系统 · 版本更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'updates' } },
+  { id: 'system-backup', title: '备份存储与演员合并', desc: '手动/自动备份数据库、查看缓存空间与合并演员曾用名', section: '系统 · 备份存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', '合并', '演员', 'backup', 'storage'], action: { kind: 'tab', tab: 'backup' } },
+  { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '个人 · 连接切换', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
+  { id: 'personal-appearance', title: '外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'pref-layout' } },
+  { id: 'personal-account', title: '个人资料、改密码与本人设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人 · 账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'pref-account' } },
+  { id: 'personal-cast', title: '投屏临时口令', desc: '查看或停用已签发的投屏直链临时口令', section: '个人 · 投屏', keywords: ['个人偏好', '偏好', '投屏', '口令', '直链', 'cast', 'token'], action: { kind: 'tab', tab: 'pref-cast' } },
+  { id: 'personal-about', title: '关于 AVera 与版本信息', desc: '检查服务端与客户端版本及更新说明', section: '个人 · 关于', keywords: ['个人偏好', '偏好', '关于', '版本', '更新', '升级', 'about', 'version', 'update'], action: { kind: 'tab', tab: 'pref-about' } },
 ];
 
 function fuzzySettingScore(entry: SettingSearchEntry, rawQuery: string): number {
@@ -257,24 +183,19 @@ function fuzzySettingScore(entry: SettingSearchEntry, rawQuery: string): number 
 export const AdminConsolePage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { authUser, connected, capabilities, openConnectModal } = useApp();
+  const { authUser, connected, capabilities, openConnectModal, transportCfg } = useApp();
 
-  const tab = TAB_ALIASES[searchParams.get('tab') ?? ''] ?? 'overview';
+  const tab = resolveAdminTab(searchParams);
+  const activeMeta = TAB_META_MAP[tab] ?? { group: '概览', label: '片库管家' };
   const [migrationDrawerOpen, setMigrationDrawerOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [settingQuery, setSettingQuery] = useState('');
   const [settingSearchOpen, setSettingSearchOpen] = useState(false);
   const [settingActiveIdx, setSettingActiveIdx] = useState(0);
   const settingSearchRef = useRef<HTMLDivElement | null>(null);
-  const workbenchNavRef = useRef<HTMLElement | null>(null);
-
-  useLayoutEffect(() => {
-    const nav = workbenchNavRef.current;
-    const activeEl = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!nav || !activeEl || nav.scrollWidth <= nav.clientWidth) return;
-    nav.scrollLeft = activeEl.offsetLeft - (nav.clientWidth - activeEl.offsetWidth) / 2;
-  }, [tab]);
 
   const switchTab = (next: AdminTab, sub?: string) => {
+    setMobileNavOpen(false);
     setSearchParams(sub ? { tab: next, sub } : { tab: next });
   };
 
@@ -337,166 +258,209 @@ export const AdminConsolePage: React.FC = () => {
     );
   }
 
+  const prefSub = PREF_TAB_TO_SUB[tab];
+
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
+    <div className="space-y-5 max-w-6xl mx-auto">
       <AmbientBackdrop />
 
-      {/* 顶部标题区 + 设置项独立模糊搜索 */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+      {/* 顶部标题区：只留标题与设置项模糊搜索，去掉重复胶囊与跨区杂项 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold text-white tracking-tight">管理与设置</h1>
           <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            {tab === 'preferences' ? '外观、账号、投屏和版本信息' : '搜索设置，或选择下方分区'}
+            {activeMeta.group} · {activeMeta.label}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div ref={settingSearchRef} className="relative flex-1 sm:flex-initial sm:w-64">
-            <Search className="w-3.5 h-3.5 text-[var(--ink)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              value={settingQuery}
-              onFocus={() => setSettingSearchOpen(true)}
-              onChange={(e) => {
-                setSettingQuery(e.target.value);
-                setSettingSearchOpen(true);
+        <div ref={settingSearchRef} className="relative w-full sm:w-72">
+          <Search className="w-3.5 h-3.5 text-[var(--ink)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            value={settingQuery}
+            onFocus={() => setSettingSearchOpen(true)}
+            onChange={(e) => {
+              setSettingQuery(e.target.value);
+              setSettingSearchOpen(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setSettingSearchOpen(false);
+                return;
+              }
+              if (e.key === 'ArrowDown' && settingMatches.length > 0) {
+                e.preventDefault();
+                setSettingActiveIdx((i) => (i + 1) % settingMatches.length);
+              } else if (e.key === 'ArrowUp' && settingMatches.length > 0) {
+                e.preventDefault();
+                setSettingActiveIdx((i) => (i - 1 + settingMatches.length) % settingMatches.length);
+              } else if (e.key === 'Enter' && settingMatches.length > 0) {
+                e.preventDefault();
+                jumpSettingEntry(settingMatches[settingActiveIdx] || settingMatches[0]);
+              }
+            }}
+            placeholder="搜设置项（如：代理、R18、模型、搬家…）"
+            aria-label="搜索设置项"
+            className="w-full pl-8 pr-7 py-2 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+          />
+          {settingQuery ? (
+            <button
+              type="button"
+              aria-label="清空设置搜索"
+              onClick={() => {
+                setSettingQuery('');
+                setSettingSearchOpen(false);
               }}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  setSettingSearchOpen(false);
-                  return;
-                }
-                if (e.key === 'ArrowDown' && settingMatches.length > 0) {
-                  e.preventDefault();
-                  setSettingActiveIdx((i) => (i + 1) % settingMatches.length);
-                } else if (e.key === 'ArrowUp' && settingMatches.length > 0) {
-                  e.preventDefault();
-                  setSettingActiveIdx((i) => (i - 1 + settingMatches.length) % settingMatches.length);
-                } else if (e.key === 'Enter' && settingMatches.length > 0) {
-                  e.preventDefault();
-                  jumpSettingEntry(settingMatches[settingActiveIdx] || settingMatches[0]);
-                }
-              }}
-              placeholder="搜设置项（如：代理、R18、模型、搬家…）"
-              aria-label="搜索设置项"
-              className="w-full pl-8 pr-7 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
-            />
-            {settingQuery ? (
-              <button
-                type="button"
-                aria-label="清空设置搜索"
-                onClick={() => {
-                  setSettingQuery('');
-                  setSettingSearchOpen(false);
-                }}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            ) : null}
-
-            {settingSearchOpen && settingQuery.trim() ? (
-              <div className="absolute right-0 left-0 sm:left-auto sm:w-96 mt-2 p-1.5 rounded-2xl glass-bar edge-light bg-[var(--bg-raised)]/95 border border-[var(--stroke-hi)] shadow-2xl z-50 max-h-80 overflow-y-auto space-y-0.5">
-                {settingMatches.length > 0 ? (
-                  settingMatches.map((entry, idx) => (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      onMouseEnter={() => setSettingActiveIdx(idx)}
-                      onClick={() => jumpSettingEntry(entry)}
-                      className={[
-                        'w-full px-3 py-2 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
-                        idx === settingActiveIdx ? 'bg-[rgba(var(--accent-rgb),0.22)] text-white' : 'hover:bg-white/[0.07] text-white/90',
-                      ].join(' ')}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold truncate">{entry.title}</div>
-                        <div className="text-[11px] text-[var(--text-dim)] truncate mt-0.5">{entry.desc}</div>
-                      </div>
-                      <span className="shrink-0 text-[10px] text-[var(--ink)] bg-[var(--soft)] px-2 py-0.5 rounded-full">
-                        {entry.section}
-                      </span>
-                    </button>
-                  ))
-                ) : (
-                  <div className="px-3 py-4 text-center text-xs text-[var(--text-dim)]">
-                    没有匹配「{settingQuery.trim()}」的设置项，可试试「代理」「字幕」「模型」「搬家」
-                  </div>
-                )}
-              </div>
-            ) : null}
-          </div>
-          {tab !== 'preferences' ? (
-            <GlassCapsule size="sm" onClick={() => switchTab('preferences')}>
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" /> 个人偏好
-            </GlassCapsule>
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           ) : null}
-          <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(true)}>
-            <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--ink)]" /> 数据搬家
-          </GlassCapsule>
-          <GlassCapsule size="sm" onClick={openConnectModal}>
-            <Server className="w-3.5 h-3.5" /> 连接设置
-          </GlassCapsule>
-          <GlassCapsule size="sm" onClick={() => navigate('/radar')}>
-            订阅池 →
-          </GlassCapsule>
+
+          {settingSearchOpen && settingQuery.trim() ? (
+            <div className="absolute right-0 left-0 sm:left-auto sm:w-96 mt-2 p-1.5 rounded-2xl glass-bar edge-light bg-[var(--bg-raised)]/95 border border-[var(--stroke-hi)] shadow-2xl z-50 max-h-80 overflow-y-auto space-y-0.5">
+              {settingMatches.length > 0 ? (
+                settingMatches.map((entry, idx) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onMouseEnter={() => setSettingActiveIdx(idx)}
+                    onClick={() => jumpSettingEntry(entry)}
+                    className={[
+                      'w-full px-3 py-2 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
+                      idx === settingActiveIdx ? 'bg-[rgba(var(--accent-rgb),0.22)] text-white' : 'hover:bg-white/[0.07] text-white/90',
+                    ].join(' ')}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{entry.title}</div>
+                      <div className="text-[11px] text-[var(--text-dim)] truncate mt-0.5">{entry.desc}</div>
+                    </div>
+                    <span className="shrink-0 text-[10px] text-[var(--ink)] bg-[var(--soft)] px-2 py-0.5 rounded-full">
+                      {entry.section}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <div className="px-3 py-4 text-center text-xs text-[var(--text-dim)]">
+                  没有匹配「{settingQuery.trim()}」的设置项，可试试「代理」「字幕」「模型」「搬家」
+                </div>
+              )}
+            </div>
+          ) : null}
         </div>
       </div>
 
-      {/* 分组清晰的导航条（窄屏横向滑轨不折成畸形椭圆，宽屏按工作域直观分隔） */}
-      <nav ref={workbenchNavRef} aria-label="管理工作台分区" className="rounded-2xl glass-bar edge-light-subtle border border-[var(--stroke)] p-1.5 overflow-x-auto no-scrollbar">
-        <div className="flex items-center gap-1 min-w-max">
-          {WORKBENCH_GROUPS.map((g, gi) => (
-            <React.Fragment key={g.group}>
-              {gi > 0 ? <span aria-hidden="true" className="h-5 w-px bg-[var(--stroke)] mx-1 shrink-0" /> : null}
-              {g.tabs.map(({ key, label, icon: Icon }) => (
-                <GlassCapsule
-                  key={key}
-                  size="sm"
-                  active={tab === key}
-                  aria-current={tab === key ? 'page' : undefined}
-                  onClick={() => switchTab(key)}
-                  className="shrink-0 whitespace-nowrap"
-                >
-                  <Icon className="w-3.5 h-3.5" /> {label}
-                </GlassCapsule>
-              ))}
-            </React.Fragment>
-          ))}
-        </div>
-      </nav>
+      {/* 移动端紧凑分组切换器（点击展开分组目录，避免横滑几十颗胶囊） */}
+      <div className="md:hidden">
+        <button
+          type="button"
+          aria-expanded={mobileNavOpen}
+          onClick={() => setMobileNavOpen((v) => !v)}
+          className="w-full px-4 py-2.5 rounded-2xl glass-bar edge-light-subtle border border-[var(--stroke)] flex items-center justify-between gap-2 text-xs text-white cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+            <span className="text-[var(--text-faint)] shrink-0">{activeMeta.group}</span>
+            <span className="text-[var(--text-faint)]">/</span>
+            <span className="font-semibold truncate">{activeMeta.label}</span>
+          </span>
+          <ChevronDown className={`w-4 h-4 text-[var(--text-dim)] shrink-0 transition-transform ${mobileNavOpen ? 'rotate-180' : ''}`} />
+        </button>
+        {mobileNavOpen ? (
+          <nav aria-label="设置分区目录" className="mt-2 max-h-[clamp(11rem,calc(100dvh-19rem),36rem)] overflow-y-auto overscroll-contain p-3 rounded-2xl glass-bar border border-[var(--stroke)] space-y-3">
+            {WORKBENCH_GROUPS.map((g) => (
+              <div key={g.group} className="space-y-1">
+                <div className="px-2 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)]">{g.group}</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {g.tabs.map(({ key, label, icon: Icon }) => {
+                    const active = tab === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => switchTab(key)}
+                        className={[
+                          'flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors text-left cursor-pointer',
+                          active
+                            ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.32)]'
+                            : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                        ].join(' ')}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            <div className="pt-2 border-t border-[var(--stroke)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  openConnectModal();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+              >
+                <Server className="w-3.5 h-3.5 shrink-0" />
+                <span>切换服务器与账号</span>
+              </button>
+            </div>
+          </nav>
+        ) : null}
+      </div>
 
-      {tab === 'overview' ? (
-        <OverviewTab
-          onGoLibrary={() => switchTab('sources')}
-          onGoCleanup={() => switchTab('cleanup')}
-          onGoScraper={() => switchTab('scraper', 'triage')}
-          onGoWarmup={() => switchTab('warmup')}
-          onOpenMigration={() => setMigrationDrawerOpen(true)}
-        />
-      ) : null}
-      {tab === 'sources' || tab === 'cleanup' ? (
-        <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
-      ) : null}
-      {tab === 'copies' ? (
-        <LocalCopyManager onGoSources={() => switchTab('sources')} />
-      ) : null}
-      {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
-      {tab === 'logs' ? <TaskLogsPanel /> : null}
-      {tab === 'warmup' ? (
-        <WarmupPanel
-          onBack={() => switchTab('overview')}
-          onGoChapters={() => switchTab('ai')}
-        />
-      ) : null}
-      {tab === 'ai' ? <AiModelsTab /> : null}
-      {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
-      {tab === 'plugins' ? <PluginsAndMcpPanel /> : null}
-      {tab === 'system' ? <SystemAndSecurityTab /> : null}
-      {tab === 'preferences' ? (
-        <PersonalPreferences
-          active={normalizePreferenceSub(searchParams.get('sub'))}
-          onChange={(sub) => switchTab('preferences', sub)}
-        />
-      ) : null}
+      {/* 满宽内容区（桌面设置目录由左下角向上长出的侧栏承载，彻底杜绝双边栏挤压） */}
+      <div className="min-w-0 space-y-6">
+        {tab === 'overview' ? (
+          <OverviewTab
+            onGoLibrary={() => switchTab('sources')}
+            onGoCleanup={() => switchTab('cleanup')}
+            onGoScraper={() => switchTab('scraper', 'triage')}
+            onGoWarmup={() => switchTab('warmup')}
+            onOpenMigration={() => setMigrationDrawerOpen(true)}
+          />
+        ) : null}
+        {tab === 'logs' ? <TaskLogsPanel /> : null}
+        {tab === 'sources' || tab === 'cleanup' ? (
+          <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
+        ) : null}
+        {tab === 'copies' ? (
+          <LocalCopyManager onGoSources={() => switchTab('sources')} />
+        ) : null}
+        {tab === 'warmup' ? (
+          <WarmupPanel
+            onBack={() => switchTab('overview')}
+            onGoChapters={() => switchTab('ai')}
+          />
+        ) : null}
+        {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
+        {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
+        {tab === 'ai' ? <AiModelsTab /> : null}
+        {tab === 'plugins' ? <PluginsAndMcpPanel section="extensions" /> : null}
+        {tab === 'sites' ? <PluginsAndMcpPanel section="sites" /> : null}
+        {tab === 'downloads' ? <PluginsAndMcpPanel section="downloads" /> : null}
+        {tab === 'mcp' ? <PluginsAndMcpPanel section="mcp" /> : null}
+        {tab === 'userscript' ? <PluginsAndMcpPanel section="userscript" /> : null}
+        {tab === 'members' ? <UsersAndSessionsPanel /> : null}
+        {tab === 'network' ? (
+          <div className="glass-card p-5 space-y-4">
+            <SectionHeader title="网络代理与局域网发现" subtitle="配置全局代理通道与局域网客户端自动发现" />
+            <NetworkAndScraperAdvanced />
+          </div>
+        ) : null}
+        {tab === 'updates' ? (
+          <ServerUpdatePanel key={getAccountSessionKey(authUser, transportCfg)} />
+        ) : null}
+        {tab === 'backup' ? <BackupAndMaintenanceTab /> : null}
+        {prefSub ? (
+          <PersonalPreferences
+            active={prefSub}
+            hideSubPills
+            onChange={(sub) => switchTab(`pref-${sub}` as AdminTab)}
+          />
+        ) : null}
+      </div>
 
       {/* 无痛数据搬家向导弹窗（外层固定玻璃光边，内层独立滚动，杜绝滚动时边框横切内容） */}
       {migrationDrawerOpen ? (
@@ -1773,22 +1737,16 @@ const AiModelsTab: React.FC = () => {
 };
 
 /* =========================================================================
- * 系统
+ * 备份存储与数据维护
  * ========================================================================= */
-const SystemAndSecurityTab: React.FC = () => {
-  const { pushToast, authUser, transportCfg } = useApp();
+const BackupAndMaintenanceTab: React.FC = () => {
+  const { pushToast } = useApp();
   const [mergeSrc, setMergeSrc] = useState('');
   const [mergeDst, setMergeDst] = useState('');
 
   return (
     <div className="space-y-6">
-      <UsersAndSessionsPanel />
-      {authUser?.role === 'admin' && <ServerUpdatePanel key={getAccountSessionKey(authUser, transportCfg)} />}
       <BackupAndStoragePanel />
-
-      <AdvancedFold title="网络代理与局域网发现" subtitle="需要走代理或手动指定局域网地址时展开">
-        <NetworkAndScraperAdvanced />
-      </AdvancedFold>
 
       <AdvancedFold title="合并同一演员的多个名字" subtitle="把演员的曾用名或不同译名合并到同一个名字下">
         <div className="flex flex-wrap items-center gap-2 text-xs">

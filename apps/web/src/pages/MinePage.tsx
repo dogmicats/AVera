@@ -309,14 +309,15 @@ function MyRatings({ onOpenMemories }: { onOpenMemories: () => void }) {
 export const PersonalPreferences: React.FC<{
   active: PreferenceSub;
   onChange: (sub: PreferenceSub) => void;
-}> = ({ active, onChange }) => {
+  hideSubPills?: boolean;
+}> = ({ active, onChange, hideSubPills = false }) => {
   const { authUser, connected, bossMode, transportCfg } = useApp();
   if (!connected || !authUser || bossMode) return null;
   const sessionKey = `${getAccountSessionKey(authUser, transportCfg)}|${transportCfg.serverBase}`;
 
   return (
     <div className="space-y-5">
-      <SubPills label="个人偏好" options={settingsTabs} active={active} onChange={onChange} />
+      {!hideSubPills ? <SubPills label="个人偏好" options={settingsTabs} active={active} onChange={onChange} /> : null}
       {active === 'layout' && <AppearancePrefsPanel key={`layout:${sessionKey}`} />}
       {active === 'account' && <AccountSelfServicePanel key={`account:${sessionKey}`} />}
       {active === 'cast' && <CastLinks key={`cast:${sessionKey}`} sessionKey={sessionKey} />}
@@ -1572,7 +1573,10 @@ function Assets({ active }: { active: AssetTab }) {
           {annotations.data.map((a, idx) => {
             const mid = Number(a.item_id || a.metadata_id || 0);
             const ms = Number(a.t_ms ?? Number(a.time_sec || 0) * 1000);
-            const matchedFk = a.version_status === 'matched' ? String(a.file_key || '') : '';
+            const vStatus = String(a.version_status || (a.file_key ? 'unmatched' : 'unassigned'));
+            const matchedFk = a.file_key && vStatus === 'matched' ? String(a.file_key) : '';
+            const vLabel = String(a.file_label || (vStatus === 'unassigned' ? '历史未分版本' : matchedFk ? '已匹配版本' : '原版本待核对'));
+            const isUnassigned = vStatus === 'unassigned' || vStatus === 'unmatched';
             return (
               <button
                 key={String(a.id ?? idx)}
@@ -1582,8 +1586,23 @@ function Assets({ active }: { active: AssetTab }) {
                 className="glass-card p-4 text-left enabled:cursor-pointer space-y-2 text-sm"
               >
                 <span className="flex items-center justify-between gap-2 text-xs text-[var(--ink)]">
-                  <span className="font-bold truncate">{String(a.number || a.canonical_key || '')}</span>
-                  <span className="px-2 py-0.5 rounded bg-[var(--soft)] tabular-nums">{formatMs(ms)}</span>
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="font-bold truncate">{String(a.number || a.canonical_key || '')}</span>
+                    {vLabel ? (
+                      <span
+                        title={vLabel}
+                        className={[
+                          'px-2 py-0.5 rounded-full text-[10px] border max-w-[58%] truncate',
+                          isUnassigned
+                            ? 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                            : 'bg-white/[0.08] text-white/80 border-white/15',
+                        ].join(' ')}
+                      >
+                        {vLabel}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[var(--soft)] tabular-nums shrink-0">{formatMs(ms)}</span>
                 </span>
                 <span className="block whitespace-pre-wrap break-words">{String(a.body || a.text || '')}</span>
               </button>

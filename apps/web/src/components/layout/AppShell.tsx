@@ -1,15 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import {
-  Bookmark,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Clapperboard,
   Compass,
   EyeOff,
   Film,
   Flame,
   Home,
   Keyboard,
+  Layers,
   LogOut,
   Maximize2,
   Minus,
@@ -17,23 +19,28 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
+  Plus,
+  Radar,
   Search,
+  Server,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Tag,
-  Trash2,
   User,
   Users,
   X as CloseIcon,
 } from 'lucide-react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchSmartGroupsV1 } from '@/api/averaV1';
+import { PREF_TAB_TO_SUB, resolveAdminTab, WORKBENCH_GROUPS, type AdminTab } from '@/components/admin/settingsNav';
 import { THEME_PALETTES } from '@/design/palettes';
 import { DEFAULT_SHORTCUTS, eventMatchesShortcut, formatShortcutLabel } from '@/design/shortcuts';
 import { isTauriRuntime, transport } from '@/adapters/transport';
 import { desktopBridge } from '@/adapters/desktop';
 import { useNavigationWarmup } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
-import { setMyRating, toggleFavorite } from '@/api/client';
+import { fetchClientConfig, setMyRating, toggleFavorite } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
 import { TransferEntry } from '@/components/downloads/TransferEntry';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
@@ -46,28 +53,26 @@ import {
 } from '@/components/WritingActivity';
 
 const NAV_GROUPS: Array<{
-  label: string;
+  key: string;
   items: Array<{ to: string; label: string; icon: React.ComponentType<{ className?: string }>; end?: boolean }>;
 }> = [
   {
-    label: '观影',
+    key: 'browse',
     items: [
       { to: '/', label: '首页', icon: Home, end: true },
       { to: '/library', label: '片库', icon: Film },
-      { to: '/facets', label: '分类', icon: Tag },
       { to: '/discover', label: '发现', icon: Compass },
       { to: '/shorts', label: '刷一刷', icon: Flame },
-    ],
-  },
-  {
-    label: '人脉',
-    items: [
       { to: '/actors', label: '演员', icon: Users },
+      { to: '/facets', label: '分类', icon: Tag },
     ],
   },
   {
-    label: '个人',
-    items: [{ to: '/mine', label: '我的', icon: User }],
+    key: 'personal',
+    items: [
+      { to: '/radar', label: '订阅雷达', icon: Radar },
+      { to: '/mine', label: '我的', icon: User },
+    ],
   },
 ];
 
@@ -97,8 +102,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     updatePrefs,
     railCollapsed,
     toggleRail,
-    savedViews,
-    removeSavedView,
     quickLookItem,
     openQuickLook,
     closeQuickLook,
@@ -125,7 +128,91 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const [writingMenuOpen, setWritingMenuOpen] = useState(false);
+  const [sidebarGroupsExpanded, setSidebarGroupsExpanded] = useState(false);
+  const isSettingsRoute = location.pathname === '/admin' || location.pathname === '/preferences';
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(isSettingsRoute);
+  const settingsList = useRef<HTMLDivElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const prevIsSettingsRouteRef = useRef(isSettingsRoute);
   const [pinnedTop, setPinnedTop] = useState(false);
+  const sidebarReady = Boolean(connected && authUser && !bossMode && !railCollapsed && !transport.isDemoMode()
+    && !location.pathname.startsWith('/play/') && !location.pathname.startsWith('/story/'));
+  const sidebarOwner = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  useEffect(() => setSidebarGroupsExpanded(false), [sidebarOwner]);
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups', sidebarOwner],
+    queryFn: fetchSmartGroupsV1,
+    enabled: sidebarReady,
+  });
+  // The sidebar needs counts only. Do not build a second home feed.
+  const { data: librarySummary } = useQuery({
+    queryKey: ['client-config', sidebarOwner],
+    queryFn: fetchClientConfig,
+    enabled: sidebarReady,
+    staleTime: 300_000,
+  });
+  const sidebarGroups = React.useMemo(
+    () =>
+      smartGroups.filter((g) => g.visibility_mode !== 'private' && g.pinned !== false),
+    [smartGroups],
+  );
+  // 严控侧栏注意力预算：绝不堆砌 8 个大类，仅在有实际内容时放出「我的短剧 / 创作者」两个独立专有入口
+  const sidebarFormatHubs = React.useMemo(() => {
+    const cats = librarySummary?.content_types ?? [];
+    const hubs: Array<{ key: string; label: string; to: string; icon: React.ComponentType<{ className?: string }>; count?: number }> = [];
+    const dramaCount = librarySummary?.owned_counts?.comic_3d ?? 0;
+    if (dramaCount > 0) {
+      hubs.push({ key: 'dramas', label: '我的短剧', to: '/library/dramas', icon: Clapperboard, count: dramaCount });
+    }
+    const creatorCat = cats.find((c) => c.key === 'cn_selfie' && c.count > 0);
+    if (creatorCat) {
+      hubs.push({ key: 'cn_selfie', label: '创作者', to: '/library?ct=cn_selfie', icon: Sparkles, count: creatorCat.count });
+    }
+    return hubs;
+  }, [librarySummary]);
+  const activeGroupKey = React.useMemo(
+    () => (location.pathname === '/library' ? new URLSearchParams(location.search).get('group') || '' : ''),
+    [location.pathname, location.search],
+  );
+  const activeCategoryKey = React.useMemo(
+    () => (location.pathname === '/library' ? new URLSearchParams(location.search).get('ct') || '' : ''),
+    [location.pathname, location.search],
+  );
+  const isAdminUser = Boolean(authUser?.role === 'admin' && (!capabilities || capabilities.role === 'admin'));
+  const activeSettingsTab: AdminTab = React.useMemo(() => {
+    const sp = new URLSearchParams(location.search);
+    if (location.pathname === '/preferences') {
+      const sub = (sp.get('sub') ?? '').trim().toLowerCase();
+      if (sub === 'account') return 'pref-account';
+      if (sub === 'cast') return 'pref-cast';
+      if (sub === 'about') return 'pref-about';
+      return 'pref-layout';
+    }
+    return resolveAdminTab(sp);
+  }, [location.pathname, location.search]);
+  useEffect(() => {
+    const pane = settingsList.current;
+    if (!pane || !settingsDrawerOpen || railCollapsed) return;
+    const current = pane.querySelector<HTMLButtonElement>('[aria-current="page"]');
+    if (current) current.scrollIntoView({ block: 'nearest' });
+    else pane.scrollTop = 0;
+  }, [settingsDrawerOpen, activeSettingsTab, isAdminUser, railCollapsed]);
+  const visibleSettingsGroups = React.useMemo(
+    () => WORKBENCH_GROUPS.filter((g) => !g.adminOnly || isAdminUser),
+    [isAdminUser],
+  );
+  useEffect(() => {
+    const prev = prevIsSettingsRouteRef.current;
+    if (isSettingsRoute && !prev) {
+      setSettingsDrawerOpen(true);
+    } else if (!isSettingsRoute) {
+      setSettingsDrawerOpen(false);
+    }
+    prevIsSettingsRouteRef.current = isSettingsRoute;
+  }, [isSettingsRoute]);
+  useEffect(() => {
+    if (railCollapsed) setSettingsDrawerOpen(false);
+  }, [railCollapsed]);
   const [histState, setHistState] = useState<{ idx: number; maxIdx: number }>(() => {
     const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
     return { idx, maxIdx: idx };
@@ -403,10 +490,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           ].join(' ')}
         >
           {/* 品牌标识 */}
-          <div className="h-16 px-4 flex items-center justify-between gap-2 shrink-0">
+          <div className="h-16 px-4 flex items-center justify-between gap-2 shrink-0 z-20">
             <button
               type="button"
-              onClick={() => navigate('/')}
+              onClick={() => {
+                setSettingsDrawerOpen(false);
+                navigate('/');
+              }}
               className="flex items-center gap-2.5 min-w-0 cursor-pointer"
             >
               <img
@@ -442,101 +532,305 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             ) : null}
           </div>
 
-          {/* 主导航（按观影 / 人脉追更 / 个人分组，消除长列视觉疲劳） */}
-          <nav className="px-2.5 py-2 space-y-3 flex-1 overflow-y-auto no-scrollbar">
-            {NAV_GROUPS.map((group, gi) => (
-              <div key={group.label} className={gi > 0 ? 'pt-2 border-t border-[var(--stroke)]/70 space-y-1' : 'space-y-1'}>
-                {!railCollapsed && gi > 0 ? (
-                  <div className="px-3 pb-1 text-[10px] font-semibold tracking-wider text-[var(--text-faint)]">
-                    {group.label}
-                  </div>
-                ) : null}
-                {group.items.map(({ to, label, icon: Icon, end }) => (
-                  <NavLink
-                    key={to}
-                    to={to}
-                    end={end}
-                    title={railCollapsed ? label : undefined}
-                    className={({ isActive }) => {
-                      const active = isActive || (to === '/library' && location.pathname.startsWith('/radar'));
-                      return [
-                        'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
-                        railCollapsed ? 'justify-center px-0' : '',
-                        active
-                          ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
-                          : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
-                      ].join(' ');
-                    }}
-                  >
-                    <Icon className="w-[18px] h-[18px] shrink-0" />
-                    {!railCollapsed ? <span className="truncate">{label}</span> : null}
-                  </NavLink>
-                ))}
-              </div>
-            ))}
-
-            {/* 常用筛选快捷入口区 */}
-            {connected && authUser && !railCollapsed && savedViews.length > 0 ? (
-              <div className="pt-5 mt-4 border-t border-[var(--stroke)]">
-                <div className="px-3 mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-faint)]">
-                  <span>常用筛选</span>
-                  <span className="text-[10px] font-normal">已保存</span>
-                </div>
-                <div className="space-y-0.5">
-                  {savedViews.map((sv) => (
-                    <div
-                      key={sv.id}
-                      className="group flex items-center justify-between gap-1 px-3 py-2 rounded-xl text-xs text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+          {/* 主导航与左下角从下往上长出的设置抽屉（共享同一根 224px 侧栏，杜绝双边栏） */}
+          <div className="relative flex-1 min-h-0 overflow-hidden">
+            <nav
+              inert={settingsDrawerOpen && !railCollapsed}
+              aria-hidden={settingsDrawerOpen && !railCollapsed ? true : undefined}
+              className={[
+                'h-full px-2.5 py-2 space-y-2.5 overflow-y-auto no-scrollbar transition-opacity duration-200',
+                settingsDrawerOpen && !railCollapsed ? 'opacity-20 pointer-events-none select-none' : 'opacity-100',
+              ].join(' ')}
+            >
+              {NAV_GROUPS.map((group, gi) => (
+                <div key={group.key} className={gi > 0 ? 'pt-2.5 border-t border-[var(--stroke)]/70 space-y-1' : 'space-y-1'}>
+                  {group.items.map(({ to, label, icon: Icon, end }) => (
+                    <NavLink
+                      key={to}
+                      to={to}
+                      end={end}
+                      title={railCollapsed ? label : undefined}
+                      className={({ isActive }) => {
+                        const active =
+                          to === '/library'
+                            ? isActive &&
+                              !activeGroupKey &&
+                              activeCategoryKey !== 'cn_selfie' &&
+                              !location.pathname.startsWith('/library/picks') &&
+                              !location.pathname.startsWith('/library/dramas')
+                            : to === '/radar'
+                              ? isActive || location.pathname.startsWith('/library/picks')
+                              : isActive;
+                        return [
+                          'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
+                          railCollapsed ? 'justify-center px-0' : '',
+                          active
+                            ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
+                            : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
+                        ].join(' ');
+                      }}
                     >
-                      <button type="button" className="flex-1 inline-flex items-center gap-2 min-w-0"
-                        onClick={() => navigate(`/library?sv=${encodeURIComponent(sv.id)}`)}>
-                        <Bookmark className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                        <span className="truncate">{sv.name}</span>
-                      </button>
-                      <button
-                        type="button"
-                        title="删除该常用筛选"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removeSavedView(sv.id);
-                        }}
-                        aria-label={`删除常用筛选 ${sv.name}`}
-                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded hover:text-[var(--danger)] cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                      <Icon className="w-[18px] h-[18px] shrink-0" />
+                      {!railCollapsed ? <span className="truncate">{label}</span> : null}
+                    </NavLink>
                   ))}
                 </div>
-              </div>
-            ) : null}
-          </nav>
+              ))}
 
-          {/* 侧栏底部独立工具停靠区：与观影主列表自然留白隔开，不突兀又一眼找得到 */}
-          <div className="p-2.5 border-t border-[var(--stroke)]/70 space-y-1 shrink-0">
-            {connected && authUser ? (
-              <NavLink
-                to={authUser.role === 'admin' ? '/admin' : '/preferences'}
-                title={authUser.role === 'admin' ? '管理与设置' : '个人偏好'}
-                className={({ isActive }) => {
-                  const active =
-                    authUser.role === 'admin'
-                      ? isActive || location.pathname === '/admin'
-                      : isActive || location.pathname === '/preferences';
-                  return [
-                    'flex items-center gap-3 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all',
-                    railCollapsed ? 'justify-center px-0' : '',
-                    active
-                      ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)]'
-                      : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
-                  ].join(' ');
+              {/* 侧栏黄金位：仅在多类型时放出专有入口（短剧/创作者）+ 已固定的我的分组（最多默认 4 条，严控注意力预算） */}
+              {sidebarReady ? (
+                <div className="pt-3 mt-1 border-t border-[var(--stroke)]/70 space-y-2.5">
+                  {sidebarFormatHubs.length > 0 ? (
+                    <div className="space-y-0.5">
+                      <div className="px-3 mb-1 text-[11px] font-semibold tracking-wider text-[var(--text-faint)]">
+                        专有频道
+                      </div>
+                      {sidebarFormatHubs.map(({ key, label, to, icon: Icon, count }) => {
+                        const active =
+                          key === 'dramas'
+                            ? location.pathname.startsWith('/library/dramas')
+                            : location.pathname === '/library' && activeCategoryKey === 'cn_selfie';
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => navigate(to)}
+                            className={[
+                              'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] transition-colors cursor-pointer text-left',
+                              active
+                                ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] font-medium border border-[rgba(var(--ink-rgb),0.28)]'
+                                : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                            ].join(' ')}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <Icon className="w-3.5 h-3.5 text-[var(--ink)]/85 shrink-0" />
+                              <span className="truncate">{label}</span>
+                            </span>
+                            {typeof count === 'number' ? (
+                              <span className="text-[10.5px] tabular-nums text-[var(--text-faint)] shrink-0">
+                                {count}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  <div>
+                    <div className="px-3 mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold tracking-wider text-[var(--text-faint)]">
+                        我的分组
+                      </span>
+                      <button
+                        type="button"
+                        title="去片库新建或固定分组"
+                        aria-label="新建自定义分组"
+                        onClick={() => navigate('/library')}
+                        className="p-1 rounded-lg text-[var(--text-faint)] hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {sidebarGroups.length > 0 ? (
+                      <div className="space-y-0.5">
+                        {(sidebarGroupsExpanded ? sidebarGroups : sidebarGroups.slice(0, 4)).map((g) => {
+                          const isCurrentGroup = activeGroupKey === g.group_key;
+                          return (
+                            <button
+                              key={g.group_key}
+                              type="button"
+                              onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
+                              className={[
+                                'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] transition-colors cursor-pointer text-left',
+                                isCurrentGroup
+                                  ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] font-medium border border-[rgba(var(--ink-rgb),0.28)]'
+                                  : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                              ].join(' ')}
+                            >
+                              <span className="inline-flex items-center gap-2 min-w-0">
+                                {g.icon ? (
+                                  <span className="text-[13px] leading-none shrink-0" aria-hidden="true">{g.icon}</span>
+                                ) : (
+                                  <Layers className="w-3.5 h-3.5 text-[var(--ink)]/85 shrink-0" />
+                                )}
+                                <span className="truncate">{g.name}</span>
+                              </span>
+                              <span className="text-[10.5px] tabular-nums text-[var(--text-faint)] shrink-0">
+                                {g.item_count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {sidebarGroups.length > 4 ? (
+                          <button
+                            type="button"
+                            onClick={() => setSidebarGroupsExpanded((v) => !v)}
+                            className="w-full px-3 py-1.5 text-left text-[11px] text-[var(--text-faint)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                          >
+                            {sidebarGroupsExpanded ? '收起分组' : `展开全部 ${sidebarGroups.length} 个分组`}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <p className="px-3 py-1.5 text-[11px] leading-relaxed text-[var(--text-faint)]">
+                        在片库保存并固定分组后，会显示在这里一键直达。
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </nav>
+
+            {/* 从左下角向上长出的设置分组抽屉：点击菜单项不自动收起，再点左下角管理按钮收起 */}
+            {connected && authUser && !railCollapsed ? (
+              <nav
+                id="settings-sidebar"
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape' || e.defaultPrevented) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSettingsDrawerOpen(false);
+                  settingsButton.current?.focus({ preventScroll: true });
                 }}
+                aria-label="管理与设置分区"
+                inert={!settingsDrawerOpen}
+                aria-hidden={!settingsDrawerOpen}
+                className={[
+                  'absolute inset-0 z-10 flex flex-col bg-[var(--bg-root)]/96 backdrop-blur-2xl border-t border-[var(--stroke-hi)]/70 transition-all duration-250 ease-out',
+                  settingsDrawerOpen
+                    ? 'translate-y-0 opacity-100 pointer-events-auto'
+                    : 'translate-y-full opacity-0 pointer-events-none',
+                ].join(' ')}
               >
-                <Settings className="w-[17px] h-[17px] shrink-0" />
+                <div ref={settingsList} className="flex-1 overflow-y-auto overscroll-contain px-2.5 py-2.5 space-y-2.5">
+                  {visibleSettingsGroups.map((g, gi) => (
+                    <div
+                      key={g.group}
+                      className={gi > 0 ? 'pt-2 border-t border-[var(--stroke)]/70 space-y-0.5' : 'space-y-0.5'}
+                    >
+                      <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)]">
+                        {g.group}
+                      </div>
+                      {g.tabs.map(({ key, label, icon: Icon }) => {
+                        const active = isSettingsRoute && activeSettingsTab === key;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            tabIndex={settingsDrawerOpen ? 0 : -1}
+                            aria-current={active ? 'page' : undefined}
+                            onClick={() => {
+                              if (isAdminUser) {
+                                navigate(`/admin?tab=${encodeURIComponent(key)}`);
+                              } else {
+                                const sub = PREF_TAB_TO_SUB[key] ?? 'layout';
+                                navigate(`/preferences?sub=${encodeURIComponent(sub)}`);
+                              }
+                            }}
+                            className={[
+                              'w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors text-left cursor-pointer',
+                              active
+                                ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.32)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.14)]'
+                                : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                            ].join(' ')}
+                          >
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                  <div className="pt-2 border-t border-[var(--stroke)]/70">
+                    <button
+                      type="button"
+                      tabIndex={settingsDrawerOpen ? 0 : -1}
+                      onClick={openConnectModal}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12px] text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] transition-colors text-left cursor-pointer"
+                    >
+                      <Server className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">切换服务器与账号</span>
+                    </button>
+                  </div>
+                </div>
+              </nav>
+            ) : null}
+          </div>
+
+          {/* 侧栏底部独立工具停靠区：点击展开/收起上方设置菜单（类 Windows 开始菜单开合逻辑） */}
+          <div className="p-2.5 border-t border-[var(--stroke)]/70 space-y-1 shrink-0 z-20">
+            {connected && authUser ? (
+              <button
+                type="button"
+                ref={settingsButton}
+                aria-expanded={!railCollapsed && settingsDrawerOpen}
+                onKeyDown={(e) => {
+                  if (railCollapsed || !settingsDrawerOpen) return;
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSettingsDrawerOpen(false);
+                  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    const list = settingsList.current;
+                    (list?.querySelector<HTMLButtonElement>('[aria-current="page"]') ??
+                      list?.querySelector('button'))?.focus();
+                  }
+                }}
+                aria-controls={railCollapsed ? undefined : 'settings-sidebar'}
+                title={
+                  railCollapsed
+                    ? isAdminUser
+                      ? '展开管理与设置'
+                      : '展开个人偏好'
+                    : settingsDrawerOpen
+                      ? '收起设置菜单，返回主导航'
+                      : isAdminUser
+                        ? '展开管理与设置菜单'
+                        : '展开个人偏好菜单'
+                }
+                onClick={() => {
+                  if (railCollapsed) {
+                    toggleRail();
+                    setSettingsDrawerOpen(true);
+                    if (!isSettingsRoute) {
+                      navigate(isAdminUser ? '/admin' : '/preferences');
+                    }
+                    return;
+                  }
+                  if (settingsDrawerOpen) {
+                    setSettingsDrawerOpen(false);
+                  } else {
+                    setSettingsDrawerOpen(true);
+                    if (!isSettingsRoute) {
+                      navigate(isAdminUser ? '/admin' : '/preferences');
+                    }
+                  }
+                }}
+                className={[
+                  'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all cursor-pointer',
+                  railCollapsed ? 'justify-center px-0' : '',
+                  settingsDrawerOpen || isSettingsRoute
+                    ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)]'
+                    : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                ].join(' ')}
+              >
+                <span className="inline-flex items-center gap-3 min-w-0">
+                  <Settings className="w-[17px] h-[17px] shrink-0" />
+                  {!railCollapsed ? (
+                    <span className="truncate">{isAdminUser ? '管理与设置' : '个人偏好'}</span>
+                  ) : null}
+                </span>
                 {!railCollapsed ? (
-                  <span className="truncate">{authUser.role === 'admin' ? '管理与设置' : '个人偏好'}</span>
+                  <ChevronUp
+                    className={[
+                      'w-3.5 h-3.5 shrink-0 transition-transform duration-200',
+                      settingsDrawerOpen ? 'rotate-180' : '',
+                    ].join(' ')}
+                  />
                 ) : null}
-              </NavLink>
+              </button>
             ) : null}
             {railCollapsed ? (
               <div className="flex justify-center pt-0.5">

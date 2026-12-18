@@ -78,12 +78,14 @@ import {
 /* =========================================================================
  * 插件市场（按 config_schema 自动渲染设置表单）+ 原生 MCP + 设备会话与作用域令牌
  * ========================================================================= */
-export const PluginsAndMcpPanel: React.FC = () => {
+export type PluginSection = 'extensions' | 'sites' | 'downloads' | 'mcp' | 'userscript';
+
+export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ section }) => {
   const { pushToast, refreshPluginActions } = useApp();
   const { scope } = useMemoryAccess();
   const { data: pluginsRes, refetch: refetchPlugins, isError: pluginError } = useQuery({ queryKey: ['v1-plugins', scope], queryFn: fetchPlugins });
   const [params, setParams] = useSearchParams();
-  const tab = params.get('tab') === 'mcp' ? 'mcp' : (params.get('group') || params.get('site')) ? 'sites' : params.get('sub');
+  const tab = section ?? (params.get('tab') === 'mcp' ? 'mcp' : (params.get('group') || params.get('site')) ? 'sites' : params.get('sub'));
   const access = tab === 'mcp' || tab === 'userscript';
   const download = tab === 'downloads';
   const current = access ? 'mcp' : download ? 'downloads' : tab === 'sites' ? 'sites' : 'extensions';
@@ -515,17 +517,19 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <nav aria-label="插件与连接" className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        {[['extensions', '插件管理', '功能与来源'], ['sites', '站点规则', '检查与修复'],
-          ['downloads', '下载服务', '下载中心 · 账号与目录'], ['mcp', '连接 AI（MCP）', '外部访问与授权']].map(([id, title, desc]) =>
-          <button type="button" key={id} aria-pressed={current === id} onClick={() => {
-            setConfigError('');
-            setParams({ tab: 'plugins', sub: id });
-          }} className={`rounded-2xl border text-left px-3 sm:px-4 py-3 transition-colors ${current === id ? 'border-[var(--accent)] bg-[var(--soft)] text-[var(--ink)]' : 'border-[var(--stroke)] hover:bg-[var(--hover)]'}`}>
-            <span className="block font-semibold text-sm">{title}</span>
-            <span className="block mt-1 text-xs text-[var(--text-dim)]">{desc}</span>
-          </button>)}
-      </nav>
+      {!section ? (
+        <nav aria-label="插件与连接" className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {[['extensions', '插件管理', '功能与来源'], ['sites', '站点规则', '检查与修复'],
+            ['downloads', '下载服务', '下载中心 · 账号与目录'], ['mcp', '连接 AI（MCP）', '外部访问与授权']].map(([id, title, desc]) =>
+            <button type="button" key={id} aria-pressed={current === id} onClick={() => {
+              setConfigError('');
+              setParams({ tab: 'plugins', sub: id });
+            }} className={`rounded-2xl border text-left px-3 sm:px-4 py-3 transition-colors ${current === id ? 'border-[var(--accent)] bg-[var(--soft)] text-[var(--ink)]' : 'border-[var(--stroke)] hover:bg-[var(--hover)]'}`}>
+              <span className="block font-semibold text-sm">{title}</span>
+              <span className="block mt-1 text-xs text-[var(--text-dim)]">{desc}</span>
+            </button>)}
+        </nav>
+      ) : null}
       {current === 'sites' ? <SiteRulesPanel/> : access ? <ExternalAccess key={scope + '-' + tab} script={tab === 'userscript'}/>
         : <div className="glass-card p-4 sm:p-6 space-y-4">
         <SectionHeader
