@@ -181,3 +181,110 @@ def test_cancel_while_rehearsing(update):
         finish.set()
         task.result()
     assert s.status()["state"] == "cancelled" and not engine.events
+
+
+def test_nightly_request_survives_missed_window_and_busy_restart(update, monkeypatch):
+    from deploy.upgrade.windows import NightWindow
+    from datetime import datetime, timezone
+    reopen, engine, target = update
+    now = int(datetime(2024, 12, 10, 16, 30, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(time, "time", lambda: now)
+    nightly = NightWindow("Asia/Shanghai", 23 * 60, 2 * 60)
+    first = reopen().request("local", 1, target, nightly=nightly)
+    assert first["start"] == now - 5400 and first["stop"] == now + 5400
+    engine.busy["playback"] = 1
+    reopen().tick()
+    assert not engine.events
+    now += 3 * 86400 + 7200
+    engine.busy.clear()
+    reopen().tick()
+    later = reopen().status()
+    assert later["id"] == first["id"] and later["target"] == target
+    assert later["start"] == first["start"] + 4 * 86400 and not engine.events
+    assert json.loads(later["reason"]) == {"window": 1}
+    now = later["start"]
+    reopen().tick()
+    assert reopen().status()["state"] == "complete" and engine.events.count("trial") == 1
+
+
+def test_rebook_is_per_instance_and_revision(update):
+    from deploy.upgrade.windows import NightWindow
+    reopen, engine, target = update
+    job = reopen().request("local", 1, target)
+    control = reopen()
+    night = NightWindow("Asia/Shanghai", 1, 60)
+    for endpoint, owner in (("other", 1), ("local", 2)):
+        with pytest.raises(PermissionError):
+            control.reschedule(endpoint, owner, job["id"], job["revision"], night)
+    changed = control.reschedule("local", 1, job["id"], job["revision"], night)
+    assert changed["schedule"] and changed["revision"] > job["revision"]
+    with pytest.raises(ValueError):
+        control.reschedule("local", 1, job["id"], job["revision"], None)
+    assert control.status() == changed
+    immediate = control.reschedule("local", 1, job["id"], changed["revision"], None)
+    assert immediate["id"] == job["id"] and immediate["stop"] == 0
+    control.cancel("local", 1, job["id"])
+    control.tick()
+    assert not engine.events
+
+
+def test_skip_missing_local_time_and_prefer_short_repeated_interval():
+    from deploy.upgrade.windows import NightWindow
+    from datetime import datetime
+    def utc(value):
+        return int(datetime.fromisoformat(value + "+00:00").timestamp())
+    w = NightWindow("America/New_York", 150, 210)
+    assert w.bounds(utc("2025-03-09T05:00")) == (utc("2025-03-10T06:30"), utc("2025-03-10T07:30"))
+    w = NightWindow("America/New_York", 90, 150)
+    assert w.bounds(utc("2025-11-02T04:00")) == (utc("2025-11-02T06:30"), utc("2025-11-02T07:30"))
+
+
+def test_reschedule_wins_over_old_tick_and_keeps_target(update, monkeypatch):
+    from deploy.upgrade.windows import NightWindow
+
+    reopen, engine, target = update
+    now = 1704103200  # 10:00 UTC
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = reopen()
+    old = s.request("local", 1, target)
+    check = engine.activity
+
+    def move():
+        engine.activity = check
+        reopen().reschedule("local", 1, old["id"], old["revision"], NightWindow("UTC", 660, 720))
+        return check()
+
+    engine.activity = move
+    s.tick()
+    assert s.status()["start"] == now + 3600 and not engine.events
+    other = "c" * 64
+    s.releases[other] = s.releases[target]
+    with pytest.raises(ValueError, match="busy"):
+        s.request("local", 1, other)
+    assert reopen().status()["target"] == target
+    now += 3600
+    reopen().tick()
+    assert engine.version == target and engine.events.count("serve") == 1
+
+
+def test_missed_during_rehearsal_does_not_fence_or_update(update, monkeypatch):
+    from deploy.upgrade.windows import NightWindow
+
+    reopen, engine, target = update
+    now = 1704103200
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = reopen()
+    initial = s.request("local", 1, target, nightly=NightWindow("UTC", 600, 601))
+
+    def run_late(*_):
+        nonlocal now
+        now += 60
+
+    engine.rehearse = run_late
+    s.tick()
+    reopen().tick()
+    assert not engine.events and s.status()["start"] == initial["start"] + 86400
+    assert s.status()["state"] == "waiting"
+    with pytest.raises(ValueError, match="window"):
+        s.reschedule("local", 1, initial["id"], s.status()["revision"], NightWindow("Invalid/Zone", 1, 60))
+    assert s.status()["start"] == initial["start"] + 86400

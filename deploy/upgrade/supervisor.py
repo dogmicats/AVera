@@ -14,11 +14,13 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from .windows import NightWindow
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,10 @@ _CANCELLABLE = {"scheduled", "waiting", "preparing"}
 _DIGEST = re.compile("[0-9a-f]{64}")
 
 
+class _StaleJob(RuntimeError):
+    """A different administrator action won the journal transaction."""
+
+
 class Supervisor:
     def __init__(self, state: Path, instance: str, key: Ed25519PublicKey, arch: str,
                  releases: dict[str, Release], runtime: Runtime):
@@ -84,6 +90,12 @@ class Supervisor:
                 id TEXT PRIMARY KEY, previous TEXT NOT NULL, target TEXT NOT NULL, owner INTEGER NOT NULL,
                 state TEXT NOT NULL, reason TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
                 updated INTEGER NOT NULL)""")
+
+            columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "schedule" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN schedule TEXT")
+            if "revision" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def _write(self):
@@ -106,12 +118,16 @@ class Supervisor:
         with self._write() as db:
             return self._last(db)
 
-    def request(self, instance, owner, target, *, start=0, stop=0):
+    def request(self, instance, owner, target, *, start=0, stop=0, nightly: NightWindow | None = None):
         """Authenticated installer adapter supplies principal and the server's approved UTC window."""
         if (instance != self.instance or type(owner) is not int or owner < 1 or not isinstance(target, str)
                 or not _DIGEST.fullmatch(target) or target not in self.releases
                 or not self.runtime.authorized(owner, target)):
             raise PermissionError()
+        if nightly is not None:
+            if not isinstance(nightly, NightWindow) or start or stop:
+                raise ValueError("window")
+            start, stop = nightly.bounds(time.time())
         if (type(start) is not int or type(stop) is not int
                 or (start, stop) != (0, 0) and not (0 < start < stop and stop - start <= 86400)):
             raise ValueError("window")
@@ -124,19 +140,40 @@ class Supervisor:
             before = self.runtime.current()
             if not _DIGEST.fullmatch(before) or before == target:
                 raise ValueError("version")
-            db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
-                       (uuid.uuid4().hex, before, target, owner, "scheduled", "{}", start, stop, int(time.time())))
+            db.execute("INSERT INTO jobs(id,previous,target,owner,state,reason,start,stop,updated,schedule) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (uuid.uuid4().hex, before, target, owner, "scheduled", "{}", start, stop, int(time.time()),
+                        json.dumps(asdict(nightly)) if nightly else None))
             # Only finalized installer receipts can age out. No application data is deleted.
             db.execute("DELETE FROM jobs WHERE rowid NOT IN (SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT 100)")
             return self._last(db)
 
     def _mark(self, job, state, reason=None):
         with self._write() as db:
-            changed = db.execute("UPDATE jobs SET state=?,reason=?,updated=? WHERE id=? AND state=?",
-                                 (state, json.dumps(reason or {}), int(time.time()), job["id"], job["state"]))
+            changed = db.execute("UPDATE jobs SET state=?,reason=?,updated=?,revision=revision+1 WHERE id=? AND state=? AND revision=?",
+                                 (state, json.dumps(reason or {}), int(time.time()), job["id"], job["state"], job["revision"]))
             if not changed.rowcount:
-                raise RuntimeError("state changed")
+                raise _StaleJob("state changed")
         job["state"] = state
+        job["revision"] += 1
+
+    def reschedule(self, instance, owner, job_id, revision, nightly: NightWindow | None):
+        """Replace only this job's window. An explicit None requests the next idle opportunity."""
+        with self._write() as db:
+            job = self._last(db)
+            if (instance != self.instance or not job or job["id"] != job_id or type(owner) is not int or owner < 1
+                    or not self.runtime.authorized(owner, job["target"])):
+                raise PermissionError()
+            if (job["state"] not in {"scheduled", "waiting"} or type(revision) is not int
+                    or job["revision"] != revision):
+                raise ValueError("changed")
+            if nightly is not None and not isinstance(nightly, NightWindow):
+                raise ValueError("window")
+            start, stop = nightly.bounds(time.time()) if nightly else (0, 0)
+            db.execute("UPDATE jobs SET schedule=?,start=?,stop=?,updated=?,state='scheduled',"
+                       "reason='{}',revision=revision+1 WHERE id=?",
+                       (json.dumps(asdict(nightly)) if nightly else None, start, stop, int(time.time()), job_id))
+            return self._last(db)
 
     def cancel(self, instance, owner, job_id):
         job = self.status()
@@ -145,7 +182,10 @@ class Supervisor:
             raise PermissionError()
         if job["state"] not in _CANCELLABLE:
             raise ValueError("handover")
-        self._mark(job, "cancelled")
+        try:
+            self._mark(job, "cancelled")
+        except _StaleJob as exc:
+            raise ValueError("changed") from exc
 
     def _check(self, job):
         target = job["target"]
@@ -190,9 +230,8 @@ class Supervisor:
                 return
             try:
                 self._tick()
-            except RuntimeError:
-                if (self.status() or {}).get("state") != "cancelled":
-                    raise
+            except _StaleJob:
+                return
 
     def _tick(self):
         job = self.status()
@@ -206,11 +245,24 @@ class Supervisor:
             self._restore(job)
             return
         if job["state"] in _CANCELLABLE:
+            if job["schedule"] and time.time() >= job["stop"]:
+                start, stop = NightWindow(**json.loads(job["schedule"])).bounds(time.time())
+                with self._write() as db:
+                    if not db.execute("UPDATE jobs SET start=?,stop=?,updated=?,state='waiting',"
+                                      "reason=?,revision=revision+1 WHERE id=? AND revision=?",
+                                      (start, stop, int(time.time()), json.dumps({"window": 1}),
+                                       uid, job["revision"])).rowcount:
+                        return
+                    job = self._last(db)
             if not window_open():
+                if job["state"] == "waiting" and json.loads(job["reason"]) == {"window": 1}:
+                    return
                 self._mark(job, "waiting", {"window": 1})
                 return
             busy = self._busy()
             if busy:
+                if job["state"] == "waiting" and json.loads(job["reason"]) == busy:
+                    return
                 self._mark(job, "waiting", busy)
                 return
             self._mark(job, "preparing")
