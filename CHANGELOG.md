@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 18:06:19 香港 · 下载中心区分片库已有和网盘确认
+
+> 影响前序版本：下载中心、已完成分组和顶部进度现在分开说明片库已有但回执行踪未明，以及正在等待版本核对。原来的确认、去向、派发权限、入库依据不变。
+
+- server/downloads/queue.py:196、completed.py:77、activity.py:63 原来只给完成状态或缺目录的泛化提示，容易把片库中已有版本错当作本单下载成功。现在对两类证据分别给出可选标志，并保留旧端可读的原因。
+- apps/web/src/components/downloads/DownloadsPage.tsx:802、1596 与 CompletedTransfers.tsx:58 复用前端主责返回的实现。原请求不明时不再显示推测的云端百分比，也不会发起第二笔。版本来源短暂不可查时明确等待复核。
+- 合成隔离队列及权限回归 44 项，浏览器 320 像素与宽屏实走核对、已完成、返回、刷新及外部接收次数。隔离服务用真实页面读取历史任务，无写入。日常环境遇来源状态变化和旧版正常刷新产生新收据后弃用过期副本，用新副本重新做旧、新、旧三次演练。切换前后受保护记录一致，联网资源与匿名访问核对 27 项。没有操作正式任务。
+
 ## 开发中 · 2026-12-18 17:47:29 香港 · 合入独立网页导航与个人标注优化
 
 > 影响前序版本：管理分区在桌面左下角展开，窄屏改用当前分区按钮。原个人偏好、常用设置和已保存的旧链接仍可访问。时间轴批注标出适用版本。

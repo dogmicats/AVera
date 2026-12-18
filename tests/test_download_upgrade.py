@@ -338,6 +338,10 @@ def test_capacity_wait_rechecks_only_after_a_new_successful_source_cycle(env, ou
     stale = due()
     assert (stale["issue"], stale["request_id"], stale["remote_id"]) == ("upgrade_recheck", "", "")
     assert stale["state"] == "waiting_quota" and not sent(service)
+    from server.downloads.activity import snapshot
+    header, = snapshot(ctx, 1, details=True)["items"]
+    assert "等待版本核对" in header["status"] and "尚未提交" in header["detail"]
+    assert ctx.downloads.listing(1, tab="active")["items"][0]["awaiting_version_check"]
     seen = len(source.evidence)
     with txn(ctx) as c:
         c.execute("UPDATE download_upgrade_permissions SET refresh_error=1")
@@ -411,6 +415,15 @@ def test_manual_target_check_is_not_a_remote_receipt_or_automatic_recovery(env, 
         assert not ctx.downloads.listing(1, tab="active")["items"]
         item, = ctx.downloads.listing(1, tab="completed")["items"]
         assert "matched_source_id" not in item and "回执仍未知" in item["reason"]
+        assert item["receipt_uncertain"] is True
+        from server.downloads.completed import listing
+        group, = listing(ctx, 1)["items"]
+        card, = group["cloud"]
+        assert card["receipt_uncertain"] and card["already_present"]
+        assert card["reason"] == item["reason"] and "matched_source_id" not in card
+        from server.downloads.activity import snapshot
+        header, = snapshot(ctx, 1, details=True)["items"]
+        assert "网盘回执未知" in header["status"] and header["progress"] is None and not header["actions"]
         with txn(ctx) as c:
             assert c.execute("SELECT count(confirmed_at) FROM download_matches").fetchone()[0] == 0
     else:

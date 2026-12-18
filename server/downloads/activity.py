@@ -59,6 +59,10 @@ def _cloud(row, can, providers):
         status, reason, setup = "已暂停", "继续后按原选择排队。", False
     elif key in q.WAIT and key != "waiting_resource" and provider and provider["state"] == "unavailable":
         status, reason, setup = "等待服务恢复", q.REASONS["unavailable"], True
+    elif row["issue"] == "owned_unconfirmed":
+        status, setup = "片库已有 · 网盘回执未知", False
+    elif row["issue"] == "upgrade_recheck":
+        status, setup = "等待版本核对", False
     if provider:
         name = q.safe_text(provider["name"], 48)
         if name:
@@ -66,7 +70,8 @@ def _cloud(row, can, providers):
     title = q.safe_text(row["title"], 160) or q.safe_text(row["canonical_key"]) or "下载任务"
     mark = q.safe_text(row["target_mark"], 24)
     return dict(kind="cloud", id=row["task_id"], title=(title + " · " + mark if mark else title),
-                status=status, detail=reason, progress=row["progress"], bytes_done=0, bytes_total=0, rate_bps=None,
+                status=status, detail=reason, bytes_done=0, bytes_total=0, rate_bps=None,
+                progress=None if row["issue"] in ("owned_unconfirmed", "upgrade_recheck") else row["progress"],
                 actions=[a for a in q.actions(row) if a != "cancel"] if can else [], revision=row["revision"],
                 needs_setup=setup, problem=row["rank"] == 1 and key in ("needs_review", "failed"),
                 bucket=_bucket(row["rank"]))

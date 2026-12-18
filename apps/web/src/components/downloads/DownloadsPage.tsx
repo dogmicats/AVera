@@ -798,7 +798,11 @@ function CloudDownloads({
         }
 
         const meta = getActionMeta(action);
-        pushToast(meta.toastSuccess, action === 'cancel' ? 'info' : 'accent');
+        const toastMsg =
+          action === 'check' && updated.state === 'completed' && updated.receipt_uncertain === true
+            ? '片库已有 · 网盘回执未知，未重发'
+            : meta.toastSuccess;
+        pushToast(toastMsg, action === 'cancel' ? 'info' : 'accent');
       } catch {
         if (!mountedRef.current || !isSameSession()) return;
         pushToast('操作未完成，请刷新列表核对最新状态', 'danger');
@@ -916,7 +920,13 @@ function CloudDownloads({
     const list: DownloadTask[] = [];
     for (const t of data.items) {
       const id = t.task_id.trim();
-      if ((t.state === 'needs_review' && t.can_recover === true) || !t.can_retarget || !id || seen.has(id)) continue;
+      if (
+        (t.state === 'completed' && t.receipt_uncertain === true) ||
+        (t.state === 'needs_review' && t.can_recover === true) ||
+        !t.can_retarget ||
+        !id ||
+        seen.has(id)
+      ) continue;
       seen.add(id);
       list.push(t);
       if (list.length >= MAX_RETARGET_SELECT) break;
@@ -1582,13 +1592,22 @@ function CloudDownloads({
                       task.title,
                       task.canonical_key,
                     );
-                    const stateMeta = getStateMeta(task.state);
-                    const progressPct = normalizeProgress(task.progress);
+                    const isReceiptUncertain =
+                      task.state === 'completed' && task.receipt_uncertain === true;
+                    const isAwaitingVersionCheck =
+                      !isReceiptUncertain && task.awaiting_version_check === true;
+                    const stateMeta: ReturnType<typeof getStateMeta> = isReceiptUncertain
+                      ? { label: '片库已有 · 网盘回执未知', tone: 'gold' }
+                      : isAwaitingVersionCheck
+                        ? { label: '等待版本核对', tone: 'gold' }
+                        : getStateMeta(task.state);
+                    const progressPct = isReceiptUncertain || isAwaitingVersionCheck ? null : normalizeProgress(task.progress);
                     const provider = providerMap.get(task.provider);
                     const providerLabel = formatTaskProviderLabel(task.provider, provider);
                     const normalizedProviderId = task.provider.trim().toLowerCase();
                     const isPendingProvider = normalizedProviderId === 'pending';
                     const isProviderUnavailable =
+                      !isReceiptUncertain &&
                       Boolean(normalizedProviderId) &&
                       !isPendingProvider && normalizedProviderId !== 'bridge' &&
                       (!provider || provider.state.trim().toLowerCase() === 'unavailable');
@@ -1598,13 +1617,16 @@ function CloudDownloads({
                     const uniqueSources = Array.from(
                       new Set(task.sources.map((s) => s.trim()).filter(Boolean)),
                     );
-                    const allowedActions = ACTION_ORDER.filter(
-                      (act) => KNOWN_ACTIONS.has(act) && task.actions.includes(act),
-                    );
+                    const allowedActions: DownloadAction[] = isReceiptUncertain
+                      ? []
+                      : ACTION_ORDER.filter(
+                          (act) => KNOWN_ACTIONS.has(act) && task.actions.includes(act),
+                        );
                     const updatedLabel = formatUpdatedAt(task.updated_at);
                     const isTaskBusy = busyAction?.taskId === task.task_id;
                     const anyActionBusy = busyAction !== null;
                     const needsProviderSetup =
+                      !isReceiptUncertain &&
                       !isProviderUnavailable &&
                       (task.state === 'waiting_login' || task.state === 'waiting_destination');
                     const isDemoMode = transportCfg.mode === 'demo';
@@ -1624,14 +1646,20 @@ function CloudDownloads({
                       task.match_state === 'mapping' &&
                       task.can_pair_arrival === undefined;
                     const isIndexedWaiting = !isBossMode && isDownloaded && task.match_state === 'indexed';
-                    const reasonText = isBossMode ? '' : task.reason.trim();
-                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
-                    const checkHintText = isBossMode
+                    const reasonText = isBossMode
                       ? ''
-                      : task.check_hint?.trim() ||
-                        (isDownloaded && !isIndexedWaiting && allowedActions.includes('check')
-                          ? '核对只复查已有索引，不重下，不触发扫描'
+                      : task.reason.trim() ||
+                        (isAwaitingVersionCheck
+                          ? '暂时无法确认这份资源的版本，等来源刷新后再次核对。尚未提交'
                           : '');
+                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
+                    const checkHintText =
+                      isBossMode || isReceiptUncertain
+                        ? ''
+                        : task.check_hint?.trim() ||
+                          (isDownloaded && !isIndexedWaiting && allowedActions.includes('check')
+                            ? '核对只复查已有索引，不重下，不触发扫描'
+                            : '');
                     const canOpenMatchedFile =
                       !isBossMode &&
                       task.state === 'completed' &&
@@ -1646,11 +1674,17 @@ function CloudDownloads({
                     const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
                     const canRecoverTask =
                       !isBossMode &&
+                      !isReceiptUncertain &&
                       canDownload &&
                       task.state === 'needs_review' &&
                       task.can_recover === true;
                     const canRetargetTask =
-                      !canRecoverTask && retargetEnabled && Boolean(task.can_retarget);
+                      !isReceiptUncertain && !canRecoverTask && retargetEnabled && Boolean(task.can_retarget);
+                    const canChooseFolder =
+                      !isReceiptUncertain &&
+                      Boolean(task.can_choose_folder) &&
+                      !isBossMode &&
+                      Boolean(task.provider.trim());
 
                     return (
                       <article
@@ -1727,11 +1761,17 @@ function CloudDownloads({
                                           }
                                 }
                               >
-                                {task.state === 'completed' && (
-                                  <CheckCircle2 className="h-3 w-3 text-[var(--gold)]" />
+                                {task.state === 'completed' && !isReceiptUncertain && (
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--gold)]" />
                                 )}
-                                {task.state === 'needs_review' && (
-                                  <AlertTriangle className="h-3 w-3" />
+                                {isReceiptUncertain && (
+                                  <Info className="h-3 w-3 shrink-0" />
+                                )}
+                                {isAwaitingVersionCheck && (
+                                  <Clock className="h-3 w-3 shrink-0" />
+                                )}
+                                {!isAwaitingVersionCheck && task.state === 'needs_review' && (
+                                  <AlertTriangle className="h-3 w-3 shrink-0" />
                                 )}
                                 <span>{stateMeta.label}</span>
                               </span>
@@ -1788,7 +1828,7 @@ function CloudDownloads({
                         </div>
 
                         {/* Progress */}
-                        {(progressPct !== null || task.state === 'running') && (
+                        {!isReceiptUncertain && (progressPct !== null || task.state === 'running') && (
                           <div className="space-y-1">
                             <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
                               <span>
@@ -1805,7 +1845,8 @@ function CloudDownloads({
                                   style={{
                                     width: `${progressPct}%`,
                                     backgroundColor:
-                                      task.state === 'failed' || task.state === 'needs_review'
+                                      !isAwaitingVersionCheck &&
+                                      (task.state === 'failed' || task.state === 'needs_review')
                                         ? 'var(--danger)'
                                         : task.paused || task.state === 'cancelled'
                                           ? 'var(--text-dim)'
@@ -1869,8 +1910,8 @@ function CloudDownloads({
                             className="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                             style={
                               isProviderUnavailable ||
-                              task.state === 'failed' ||
-                              task.state === 'needs_review'
+                              (!isAwaitingVersionCheck &&
+                                (task.state === 'failed' || task.state === 'needs_review'))
                                 ? {
                                     borderColor:
                                       'color-mix(in srgb, var(--danger) 35%, transparent)',
@@ -1878,7 +1919,7 @@ function CloudDownloads({
                                       'color-mix(in srgb, var(--danger) 8%, transparent)',
                                     color: 'var(--text-primary)',
                                   }
-                                : isDownloaded
+                                : isDownloaded || isReceiptUncertain || isAwaitingVersionCheck
                                   ? {
                                       borderColor:
                                         'color-mix(in srgb, var(--gold) 35%, transparent)',
@@ -1899,7 +1940,7 @@ function CloudDownloads({
                                   原服务暂不可用，恢复后可继续。
                                 </p>
                               )}
-                              {reasonText && <p className="break-words">{reasonText}</p>}
+                              {reasonText && <p className="break-words leading-relaxed">{reasonText}</p>}
                               {!reasonText && stateMeta.actionHint && (
                                 <p>{stateMeta.actionHint}</p>
                               )}
@@ -1963,7 +2004,7 @@ function CloudDownloads({
                           canOpenMatchedFile ||
                           canRecoverTask ||
                           canRetargetTask ||
-                          (Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()))) && (
+                          canChooseFolder) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
                             {canRecoverTask && (
                               <button
@@ -1997,7 +2038,7 @@ function CloudDownloads({
                                 <span>更换网盘或目录</span>
                               </button>
                             )}
-                            {Boolean(task.can_choose_folder) && !isBossMode && Boolean(task.provider.trim()) && (
+                            {canChooseFolder && (
                               <button
                                 type="button"
                                 disabled={anyActionBusy}
@@ -2024,7 +2065,7 @@ function CloudDownloads({
                                 }}
                               >
                                 <HardDrive className="h-3.5 w-3.5" />
-                                <span>查看文件 / 存到本地</span>
+                                <span>{isReceiptUncertain ? '查看片库文件' : '查看文件 / 存到本地'}</span>
                               </Link>
                             )}
                             {allowedActions.map((action) => {

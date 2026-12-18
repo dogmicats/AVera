@@ -73,7 +73,9 @@ def listing(ctx, uid, *, offset=0, limit=30):
         for group in items:
             for task in group["cloud"]:
                 task.pop("item_id", None)
-                task["already_present"] = task.pop("issue", "") == "upgrade_owned"
+                if task["issue"] == "owned_unconfirmed":
+                    task.update(receipt_uncertain=True, reason=q.reason(task))
+                task["already_present"] = task.pop("issue", "") in ("upgrade_owned", "owned_unconfirmed")
                 task.pop("work_key", None)
             group["local"].sort(key=lambda v: v["updated_at"], reverse=True)
             group["cloud"].sort(key=lambda v: v["updated_at"], reverse=True)

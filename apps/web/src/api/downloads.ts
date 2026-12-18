@@ -33,6 +33,8 @@ export interface DownloadTask {
   matched_item_id?: number;
   matched_source_id?: number;
   check_hint?: string;
+  receipt_uncertain?: boolean;
+  awaiting_version_check?: boolean;
 }
 export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'prioritize' | 'normalize' | 'check';
 export type DownloadTab = 'active' | 'review' | 'completed' | 'all';
@@ -322,7 +324,8 @@ export async function controlTransfer(row: TransferRow, action: TransferAction) 
   if (row.kind === 'cloud' && action !== 'retry') {
     const result = await send<DownloadTask>('/tasks/' + encodeURIComponent(row.id), { action, revision: row.revision });
     if (action === 'check') {
-      if (result.state === 'completed') return '已确认入库';
+      if (result.state === 'completed') return result.receipt_uncertain ? '片库已有 · 网盘回执未知' : '已确认入库';
+      if (result.awaiting_version_check) return '暂时无法确认版本，等来源刷新后再次核对。未重新发送。';
       if (result.state === 'needs_review') return '结果仍未确定，请在接收端核对。未重新发送。';
       return '已核对原任务，未重新发送。';
     }
@@ -416,7 +419,7 @@ export interface CompletedWork {
   title: string;
   updated_at: string;
   cloud: (Pick<DownloadTask,'task_id'|'provider'|'intent'|'matched_item_id'|'matched_source_id'|'match_library'> & {
-    state: 'downloaded' | 'completed'; already_present: boolean; reason?: string;
+    state: 'downloaded' | 'completed'; already_present: boolean; receipt_uncertain?: boolean; reason?: string;
   })[];
   local: { item_id: number; local_source_id: number; target_name: string }[];
 }

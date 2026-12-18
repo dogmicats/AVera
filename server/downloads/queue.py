@@ -192,6 +192,10 @@ def present(row, *, internal=False):
                                "priority", "progress", "legacy_order", "revision", "created_at", "updated_at")}
     out.update(paused=bool(row["paused"]), migration_hold=bool(row["migration_hold"]),
                actions=actions(row), reason=reason(row), sources=json.loads(row["sources_json"]))
+    if row["issue"] == "owned_unconfirmed":
+        out["receipt_uncertain"] = True
+    if row["issue"] == "upgrade_recheck":
+        out["awaiting_version_check"] = True
     if row["target_mark"]:
         out["target_mark"] = row["target_mark"]
     if internal:

@@ -54,17 +54,22 @@ export function CompletedTransfers() {
       {page?.items.map(work => (
         <article key={work.number} className="space-y-1 border-t border-[var(--stroke)] p-4 [overflow-wrap:anywhere]">
           <h3 className="mb-2 font-medium">{work.title.toUpperCase().includes(work.number.toUpperCase()) ? work.title : work.number + ' · ' + work.title}</h3>
-          {work.cloud.map(row => (
-            <div key={row.task_id} className="flex flex-wrap items-center gap-x-2 text-xs leading-5">
-              <Cloud className="size-4 text-[var(--gold)]" />
-              <span>{row.already_present ? '原片库已有' : row.state === 'downloaded' ? '云端下载完成' : '云端已入库'}</span>
-              <span className="text-[var(--text-dim)]">{[row.intent?.service || row.provider, row.intent?.folder, ...(row.intent?.marks || [])].filter(Boolean).join(' · ')}</span>
-              {row.matched_item_id && row.matched_source_id ?
-                <Link className={link} to={file(row.matched_item_id, row.matched_source_id)}>查看云端文件</Link> :
-                row.state === 'downloaded' && <Link className={link} to="/downloads">回到队列核对</Link>}
-              {row.reason && <p className="w-full text-[var(--text-dim)]">{row.reason}</p>}
-            </div>
-          ))}
+          {work.cloud.map(row => {
+            const receiptUncertain = row.state === 'completed' && row.receipt_uncertain === true;
+            return (
+              <div key={row.task_id} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5">
+                <Cloud className="size-4 shrink-0 text-[var(--gold)]" />
+                <span className={receiptUncertain ? 'font-medium text-[var(--gold)]' : undefined}>
+                  {receiptUncertain ? '片库已有 · 网盘回执未知' : row.already_present ? '原片库已有' : row.state === 'downloaded' ? '云端下载完成' : '云端已入库'}
+                </span>
+                <span className="text-[var(--text-dim)]">{[row.intent?.service || row.provider, row.intent?.folder, ...(row.intent?.marks || [])].filter(Boolean).join(' · ')}</span>
+                {row.matched_item_id && row.matched_source_id ?
+                  <Link className={link} to={file(row.matched_item_id, row.matched_source_id)}>{receiptUncertain ? '查看片库文件' : '查看云端文件'}</Link> :
+                  !receiptUncertain && row.state === 'downloaded' && <Link className={link} to="/downloads">回到队列核对</Link>}
+                {row.reason && <p className="w-full text-[var(--text-dim)]">{row.reason}</p>}
+              </div>
+            );
+          })}
           {work.local.map(row => (
             <div key={row.local_source_id} className="flex flex-wrap items-center gap-x-2 text-xs leading-5">
               <HardDrive className="size-4 text-[var(--gold)]" />
