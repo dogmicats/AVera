@@ -3,6 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 19:11:17 香港 · 画廊按同图条件挑选，返回保留原图和位置
+
+> 影响前序版本：发现中的画廊优先展示有依据的代表图。旧频道、旧链接和剧照收藏保留。冷启动只用已有索引，空闲补齐只查缺项，不由打开画廊触发远程取图。
+
+- server/ai/gallery/library.py:138、291 对照已有图片登记与所属作品，读取前后检查可见范围。旧标记可能来自作品标题，不足以代表画面，穿搭与状态只在同人同图范围组合。
+- server/ai/vision.py:955、2581 先前某一张缺项就重做整部已有剧照。现在保留已完成的同片记录，新观察关联原图与特征摘要。
+- apps/web/src/components/gallery/VisualExplorer.tsx:998、1593 在进入详情前留原图位置，页面恢复后先校验当前结果。低权限成员不可借收藏或图片地址越过限制。
+- 隔离网页走完辅图到保存、加图、第二端、纠错撤销及撤权；旧新旧隔离演练后更新。真实图片内容识别率、原生客户端、后续个性排序与旧向量增量另验。
+
 ## 开发中 · 2026-12-18 18:21:07 香港 · 演员动态肖像按容量保留
 
 > 影响前序版本：动态肖像的保存与列表不再受 400 张限制。默认成品总容量仍为 200 MiB，手选及保护保留，管理员可在图片与章节预览影响后更改。无新增视频来源或播放参数变化。

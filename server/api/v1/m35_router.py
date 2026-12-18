@@ -665,7 +665,10 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/stills/liked")
     def v1_liked_stills(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.list_liked_stills(limit=limit, offset=offset, order=order, user_id=principal.user_id)
+        return ctx.media_exp.list_liked_stills(
+            limit=limit, offset=offset, order=order, user_id=principal.user_id,
+            hidden_items=ctx.vision.hidden_gallery_items(principal.user_id),
+        )
 
     @router.post("/stills/like")
     async def v1_like_still(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

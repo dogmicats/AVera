@@ -23,6 +23,7 @@ from server.api.v1.groups_router import build_groups_router
 from server.api.v1.local_copies import build_local_copies_router
 from server.api.v1.personal_memory import build_personal_memory_router
 from server.api.v1.personal_updates import build_personal_updates_router
+from server.api.v1.gallery import build_gallery_router
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
 from server.api.v1.m35_router import build_m35_router
@@ -172,6 +173,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_subtitle_review_router())
     app.include_router(build_local_copies_router())
     app.include_router(build_personal_updates_router())
+    app.include_router(build_gallery_router())
     app.include_router(build_personal_memory_router())
     app.include_router(build_short_drama_router())
     app.include_router(build_source_review_router())

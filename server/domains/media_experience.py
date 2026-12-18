@@ -1562,6 +1562,7 @@ class MediaExperienceDomainService:
         offset: int = 0,
         order: str = "recent",
         user_id: int = 1,
+        hidden_items=(),
     ) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 200)))
         off = max(0, int(offset or 0))
@@ -1571,6 +1572,14 @@ class MediaExperienceDomainService:
         allowed = inventory_scope(self.db, user_id)
         filters = "user_id=? AND url NOT LIKE 'legacy:pick:%'"
         args = (user_id,)
+        if hidden_items:
+            with self.db.catalog_for_user(user_id) as conn:
+                hidden_keys = [row[0] for row in conn.execute(
+                    "SELECT canonical_key FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(hidden_items)),),
+                )]
+            filters += " AND canonical_key NOT IN (SELECT value FROM json_each(?))"
+            args += (json.dumps(hidden_keys),)
         if allowed is not None:
             where, params = owned_condition(allowed)
             with self.db.catalog_db() as conn:

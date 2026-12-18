@@ -1,0 +1,385 @@
+"""Permission-scoped gallery of local, managed stills.
+
+No player, remote fetcher, frame extractor or image encoder runs here. The
+database supplies candidate references. A local image is required as well.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from datetime import datetime
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import threading
+import time
+
+from fastapi import HTTPException
+
+from server.ai import still_index
+from server.ingest.inventory import owned_condition
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media.scene_art import still_refs
+from server.auth import parse_allowed_library_ids
+from server.rbac import resolve_allowed_library_keys, library_keys_for_ids
+
+from . import archive
+from .match import Hit, Observation
+from .terms import ALL_PICTURES
+
+ART_VERSION = 1
+WALL = re.compile(r"^/api/v1/gallery/images/([1-9]\d{0,15})/([0-9a-f]{32})\?v=1$")
+_MEMBERSHIP = ("catalog_items", "catalog_sources", "libraries", "personal_works")
+_ALBUM = _MEMBERSHIP + ("still_attrs", "still_embeddings", "still_likes")
+_LOCK = threading.RLock()
+_EXT = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
+
+
+def _stamp(info):
+    if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 32 * 1024 * 1024:
+        raise OSError("invalid image")
+    # Windows path stat reports creation time in st_ctime on some Python
+    # versions while fstat reports the change time. Use the explicit birth time.
+    generation = getattr(info, "st_birthtime_ns", 0) if os.name == "nt" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, generation
+
+
+def _picture(root, raw, clouds, folders):
+    if not isinstance(raw, str) or "\0" in raw or len(raw) > 4096 or "://" in raw:
+        return
+    path = Path(raw)
+    if not path.is_absolute() or path.suffix.lower() not in _EXT or ".." in path.parts:
+        return
+    try:
+        rel = path.relative_to(root)
+        if not rel.parts or rel.parts[0] not in {"resources", "stills", "extrafanart", "gallery", "images"}:
+            return
+        if is_path_on_cloud_mount(path, clouds):
+            return
+        if path.parent not in folders:
+            # Check each component before touching its children. Never follow a
+            # link out of managed artwork, including to an offline mount.
+            parent = root
+            for component in rel.parts[:-1]:
+                parent = parent / component
+                if (component.startswith(".") or parent.is_symlink() or
+                        getattr(parent, "is_junction", lambda: False)()):
+                    return
+            if parent.resolve(strict=True) != parent:
+                return
+            folders.add(parent)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                return
+            path = path.with_suffix(".webp")
+            info = path.lstat()
+        return path, _stamp(info)
+    except (OSError, ValueError, RuntimeError):
+        return
+
+
+@lru_cache(maxsize=65536)
+def _sha(p, stamp):
+    with p.open("rb") as source:
+        if _stamp(os.fstat(source.fileno())) != stamp:
+            raise OSError("changed")
+        result = hashlib.file_digest(source, "sha256").hexdigest()
+        if _stamp(os.fstat(source.fileno())) != stamp:
+            raise OSError("changed")
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class Photo:
+    id: str
+    iid: int
+    key: str
+    title: str
+    number: str
+    original: str
+    path: Path
+    stamp: tuple
+    derived: Observation
+    quality: float
+    attributes: str
+    vector_ref: str
+    semantic_proof: dict
+    observed: int
+
+    def current(self):
+        try:
+            return self.path.resolve(strict=True) == self.path and _stamp(self.path.lstat()) == self.stamp
+        except (ValueError, RuntimeError, OSError):
+            return False
+
+    @property
+    def url(self):
+        return f"/api/v1/gallery/images/{self.iid}/{self.id}?v={ART_VERSION}"
+
+    def read(self):
+        if not self.current():
+            raise FileNotFoundError
+        with self.path.open("rb") as source:
+            if _stamp(os.fstat(source.fileno())) != self.stamp:
+                raise FileNotFoundError
+            data = source.read(self.stamp[3] + 1)
+            if _stamp(os.fstat(source.fileno())) != self.stamp or len(data) != self.stamp[3]:
+                raise FileNotFoundError
+        return data
+
+
+def _evidence(data, path, stamp):
+    # Older cues can combine film metadata and pixel colour. They do not
+    # establish an outfit, a setting, a person, an identity or a camera motion.
+    labels, subjects = [ALL_PICTURES], []
+    proof = data.get("gallery_v1")
+    if (isinstance(proof, dict) and proof.get("method") == "verified_still"
+            and isinstance(proof.get("sha256"), str) and proof["sha256"] == _sha(path, stamp)):
+        if isinstance(proof.get("labels"), list):
+            labels.extend(proof["labels"][:40])
+        if isinstance(proof.get("subjects"), list):
+            subjects = [s[:36] for s in proof["subjects"][:12] if isinstance(s, list)]
+    width, height = data.get("w"), data.get("h")
+    if (type(width) is int and type(height) is int and width != height and
+            width >= 148 and height >= 100 and width*height <= 32_000_000 and
+            _current_at(stamp, data.get("_index_time"))):
+        labels.append("portrait" if height > width else "landscape")
+    return Observation.checked(labels, subjects)
+
+
+def _current_at(stamp, when):
+    try:
+        measured = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        return measured.tzinfo is not None and stamp[2] // 1_000_000_000 <= int(measured.timestamp())
+    except (TypeError, ValueError, OSError, AttributeError, OverflowError):
+        return False
+
+
+@lru_cache(maxsize=65536)
+def _dimensions(path, stamp):
+    """Read headers only, including WebP without invoking its whole-stream decoder."""
+    from PIL import Image
+    try:
+        with path.open("rb") as f:
+            if _stamp(os.fstat(f.fileno())) != stamp:
+                return
+            raw = f.read(32)
+            if len(raw) < 25:
+                return
+            def uint(start, length):
+                return int.from_bytes(raw[start:start + length], "little")
+            if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+                if raw[12:16] == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+                    w, h = uint(26, 2) & 16383, uint(28, 2) & 16383
+                elif raw[12:16] == b"VP8L" and raw[20] == 47:
+                    w, h = 1 + (uint(21, 2) & 16383), 1 + ((uint(21, 4) >> 14) & 16383)
+                elif raw[12:16] == b"VP8X" and len(raw) >= 30:
+                    w, h = uint(24, 3) + 1, uint(27, 3) + 1
+                else:
+                    return
+            elif raw[:4] == b"\x89PNG" and raw[12:16] == b"IHDR":
+                w, h = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+            elif raw[:2] == b"\xff\xd8" or raw[4:8] == b"ftyp":
+                with Image.open(io.BytesIO(raw + f.read(32736)), formats=['JPEG', 'AVIF']) as image:
+                    w, h = image.size
+            else:
+                return
+            if _stamp(os.fstat(f.fileno())) == stamp and w >= 148 and h >= 100 and w*h <= 32_000_000:
+                return w, h
+    except (OSError, KeyError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return
+
+
+def _allowed(principal):
+    if principal.auth_mode not in ("cookie", "bearer") or principal.user_id <= 0:
+        raise HTTPException(403, "请用本人账号打开画廊。")
+
+
+def _scope(ctx, user):
+    _allowed(user)
+    allowed = resolve_allowed_library_keys(ctx, user)
+    # A slow catalogue read must not outlive an account restriction.
+    with ctx.db.user_db() as c:
+        profile = c.execute("SELECT role,allowed_library_ids_json,is_disabled FROM users WHERE id=?",
+                            (user.user_id,)).fetchone()
+    if not profile or profile["is_disabled"]:
+        raise HTTPException(403, "当前账号暂时无法查看画廊。")
+    grants = parse_allowed_library_ids(profile["allowed_library_ids_json"])
+    if profile["role"] != "admin" and grants is not None:
+        live = library_keys_for_ids(ctx.db, grants)
+        allowed = live if allowed is None else live.intersection(allowed)
+    hidden = ctx.vision.hidden_gallery_items(user.user_id)
+    return user.user_id, None if allowed is None else frozenset(allowed), frozenset(hidden)
+
+
+def _rows(ctx, scope, iid=None):
+    uid, allowed, hidden = scope
+    if iid is not None and iid in hidden:
+        return
+    where, args = ["ci.extrafanart_json NOT IN ('[]','')"], []
+    if iid is not None:
+        where.append("ci.id=?")
+        args.append(iid)
+    if allowed is not None:
+        condition, allow = owned_condition(allowed)
+        where.append(condition)
+        args.extend(allow)
+    if hidden:
+        where.append("ci.id NOT IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(sorted(hidden)))
+    # Keep the album on the same side of the join as the work. Never join a
+    # private subscription picture into another reader's visible catalogue.
+    with ctx.db.catalog_for_user(uid) as db:
+        db.execute("BEGIN")
+        cur = db.execute("SELECT ci.id,ci.canonical_key,ci.title,ci.number,ci.extrafanart_json "
+                         "FROM catalog_items ci WHERE " + " AND ".join(where), args)
+        albums = {key: (mid, title, number, photos)
+                  for mid, key, title, number, photos in cur}
+        originals = {}
+        def refs(key):
+            if key not in originals:
+                originals[key] = set(still_refs(albums[key][3]))
+            return originals[key]
+
+        pending = defaultdict(dict)
+        ignored = set()
+        for key, ref, raw, when in db.execute(
+                "SELECT canonical_key,still_ref,attrs_json,updated_at FROM personal.still_attrs "
+                "WHERE canonical_key IN (SELECT value FROM json_each(?)) ORDER BY canonical_key,still_ref",
+                (json.dumps(list(albums)),)):
+            try:
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    continue
+                original = still_index.resolve(ref, data, refs(key))
+                if not original:
+                    continue
+                if not still_index.usable(data):
+                    ignored.add((key, original))
+                    continue
+                previous = pending[key].get(original)
+                if previous is None or ref == original:
+                    data["_index_time"] = when
+                    pending[key][original] = (ref, data)
+            except (TypeError, ValueError):
+                continue
+        # Existing favourites and libraries without an index remain explorable.
+        # When an index exists, avoid opening every unindexed still in the collection.
+        indexed = bool(pending)
+        for key, url in db.execute(
+                "SELECT canonical_key,url FROM personal.still_likes WHERE user_id=?", (uid,)):
+            if key in albums and url in refs(key):
+                pending[key].setdefault(url, (url, {}))
+        if not indexed or iid is not None:
+            for key in albums:
+                for url in sorted(refs(key)):
+                    pending[key].setdefault(url, (url, {}))
+        for key, entries in pending.items():
+            mid, title, number, _ = albums[key]
+            for raw, (ref, info) in entries.items():
+                if (key, raw) not in ignored:
+                    yield mid, key, title, number, raw, ref, info
+
+
+def _load(ctx, scope, iid=None):
+    root = ctx.settings.assets_dir.absolute()
+    _, clouds = get_cloud_mount_scope(ctx.db)
+    if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
+        return {}
+    folders, seen, photos = set(), set(), {}
+    for mid, key, title, number, raw, ref, attr in _rows(ctx, scope, iid):
+        location = _picture(root, raw, clouds, folders)
+        if not location or (mid, location) in seen:
+            continue
+        path, stamp = location
+        try:
+            # Never open every image to count a shelf. Use indexed geometry
+            # when current and validate headers only when serving a real picture.
+            flags = _evidence(attr, path, stamp)
+            quality = float(attr.get("clean_score", .65))
+        except (ValueError, OSError, TypeError, ArithmeticError):
+            continue
+        proof = attr.get("gallery_v1")
+        observed = (proof.get("first_verified") if isinstance(proof, dict)
+                    and proof.get("method") == "verified_still" and proof.get("sha256") == _sha(path, stamp) else 0)
+        key_material = [scope[0], key, raw, stamp]
+        pid = hashlib.sha256(json.dumps(key_material).encode()).hexdigest()[:32]
+        photos[pid] = Photo(pid, mid, key, str(title or ""), str(number or key), raw, path, stamp,
+                            flags, quality, str(attr.get("content_sha256") or ""), ref,
+                            attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
+                            observed if type(observed) is int else 0)
+        seen.add((mid, location))
+    return photos
+
+
+def check_access(ctx, user, original):
+    if original != (_scope(ctx, user), ctx.db.version(*_MEMBERSHIP)):
+        raise HTTPException(409, "可见画面有变化，请刷新画廊。")
+
+
+def visible(ctx, user, *, membership=None):
+    """Use an exact snapshot per user. Concurrent indexing invalidates the *next*
+    read but cannot revoke an unrelated authorized page halfway through loading.
+    """
+    scope, version = membership or (_scope(ctx, user), ctx.db.version(*_MEMBERSHIP))
+    key = (scope, ctx.db.version(*_ALBUM))
+    index = getattr(ctx.vision, "_picture_observations", None)
+    if not index or index[0] != key or time.monotonic() >= index[1]:
+        with _LOCK:
+            index = getattr(ctx.vision, "_picture_observations", None)
+            if not index or index[0] != key or time.monotonic() >= index[1]:
+                photos = _load(ctx, scope)
+                check_access(ctx, user, (scope, version))
+                index = (key, time.monotonic()+90, photos)
+                ctx.vision._picture_observations = index
+    return index[2]
+
+
+def allowed_picture(ctx, user, iid, pid):
+    membership = _scope(ctx, user), ctx.db.version(*_MEMBERSHIP)
+    p = _load(ctx, membership[0], iid).get(pid)
+    check_access(ctx, user, membership)
+    if not p or not p.current() or not _dimensions(p.path, p.stamp):
+        raise HTTPException(404, "这张图已移除或不在当前可见范围。")
+    return p
+
+
+def hits(photos, marks, corrections):
+    negative = defaultdict(set)
+    for term, decisions in corrections.items():
+        last = {pid: yes for pid, yes in decisions}
+        for pid, yes in last.items():
+            if not yes:
+                negative[pid].add(term)
+    return [Hit(p.id, p.iid, p.derived.amend(marks.get(p.id, {}), frozenset(negative.get(p.id, ()))), p.quality)
+            for p in photos.values()]
+
+
+def vectors(ctx, photos):
+    """Keep model grids separate and ignore embeddings of superseded image contents."""
+    by_ref = {(p.key, p.vector_ref): p for p in photos.values()}
+    with ctx.db.user_db() as c:
+        for key, ref, model, data, when in c.execute(
+                "SELECT canonical_key,still_ref,model,vector_blob,updated_at FROM still_embeddings"):
+            p = by_ref.get((key, ref))
+            if not p or not archive.space(model):
+                continue
+            if p.attributes:
+                proof = p.semantic_proof
+                if (proof.get("model") != model or proof.get("image") != p.attributes
+                        or not isinstance(data, bytes) or proof.get("digest") != hashlib.sha256(data).hexdigest()):
+                    continue
+                if not _current_at(p.stamp, when):
+                    continue
+            elif not _current_at(p.stamp, when):
+                # A legacy vector may be used as a neighbour, never as proof
+                # of an exact tag or a re-import of a more recently written file.
+                continue
+            yield p.id, archive.space(model), data

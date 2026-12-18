@@ -11,6 +11,7 @@ import {
   Clapperboard,
   Layers as TonightIcon,
   Compass,
+  EyeOff,
   Flame,
   FolderPlus,
   Hash,
@@ -63,6 +64,8 @@ import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
 import { ShortDramaView } from '@/components/media/ShortDramaView';
+import { VisualExplorer } from '@/components/gallery/VisualExplorer';
+import type { Photo as GalleryPhoto } from '@/components/gallery/gallery';
 import type { MediaItem, StillItem } from '@/types/amane';
 
 type DiscoverView =
@@ -105,6 +108,13 @@ const VALID_VIEWS = new Set<string>([
   'dramas',
 ]);
 
+const parseGalleryImageMid = (url: string): number => {
+  const m = url.match(/^\/api\/v1\/gallery\/images\/(\d+)\/[^/?#]+(?:\?[^#]*)?$/);
+  if (!m) return 0;
+  const id = Number(m[1]);
+  return id > 0 && Number.isSafeInteger(id) ? id : 0;
+};
+
 import { useTonight } from '@/components/Tonight';
 
 export const DiscoverPage: React.FC = () => {
@@ -113,7 +123,7 @@ export const DiscoverPage: React.FC = () => {
   const jumpChapter = useChapterJump("discovery");
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast, openLightbox, cloudPrefs, authUser } = useApp();
+  const { pushToast, openLightbox, cloudPrefs, authUser, connected, bossMode } = useApp();
   const isAdmin = authUser?.role === 'admin';
   const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
@@ -126,6 +136,7 @@ export const DiscoverPage: React.FC = () => {
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab') || searchParams.get('view')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
+  const classicGallery = searchParams.get('classic') === '1';
   const setActivePlotTagId = (id: number) => {
     const next = new URLSearchParams(searchParams);
     if (id > 0) next.set('tag', String(id));
@@ -159,7 +170,52 @@ export const DiscoverPage: React.FC = () => {
   const loc = useLocation();
   const nav = useNavigationType();
   const session = authUser?.local_scope ?? authUser?.id ?? authUser?.user_id;
+  const gallerySession = session ? String(session) : '';
   const entry = loc.state?.underlayKey ?? loc.key;
+  const galleryConnected = Boolean(authUser) && !transport.isDemoMode() && connected !== false;
+  const galleryPrivacyKey = useMemo(
+    () => ['visual-gallery-privacy', gallerySession, entry] as const,
+    [gallerySession, entry],
+  );
+  const galleryScopeKey = `${gallerySession}:${entry}`;
+  const cachedGalleryPrivacy =
+    nav === 'POP' && gallerySession
+      ? qc.getQueryData<{ sessionIncognito: boolean; effectiveIncognito: boolean }>(galleryPrivacyKey)
+      : undefined;
+  const [incognitoOverride, setIncognitoOverride] = useState<{ scope: string; value: boolean } | null>(null);
+  const hasLocalIncognitoToggle = Boolean(incognitoOverride && incognitoOverride.scope === galleryScopeKey);
+  const sessionIncognito =
+    incognitoOverride && incognitoOverride.scope === galleryScopeKey
+      ? incognitoOverride.value
+      : Boolean(cachedGalleryPrivacy?.sessionIncognito);
+  const effectiveIncognito = Boolean(bossMode || sessionIncognito);
+  useEffect(() => {
+    if (!gallerySession || view !== 'gallery') return;
+    qc.setQueryData(galleryPrivacyKey, { sessionIncognito, effectiveIncognito });
+  }, [qc, galleryPrivacyKey, gallerySession, view, sessionIncognito, effectiveIncognito]);
+  const toggleSessionIncognito = () => {
+    if (bossMode) return;
+    setIncognitoOverride({ scope: galleryScopeKey, value: !sessionIncognito });
+  };
+  const galleryRestore =
+    nav === 'POP' &&
+    !hasLocalIncognitoToggle &&
+    (cachedGalleryPrivacy === undefined || cachedGalleryPrivacy.effectiveIncognito === effectiveIncognito);
+  const returnToFeaturedGallery = () => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'gallery');
+    next.delete('classic');
+    next.delete('ch');
+    next.delete('view');
+    setSearchParams(next);
+  };
+  const openLegacyGallery = () => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'gallery');
+    next.set('classic', '1');
+    next.delete('view');
+    setSearchParams(next);
+  };
   const similarKey = ['similar-results', session, entry];
   const [history] = useState(() => nav === 'POP' && session && view === 'gallery'
     ? qc.getQueryData<Match[]>(similarKey) : undefined);
@@ -215,16 +271,29 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub' || view === 'gacha',
   });
 
+  const shouldProbeGallery =
+    view === 'gallery' && !classicGallery && activeChannelId === 0 && galleryConnected && Boolean(gallerySession);
+  const galleryStatus = useQuery({
+    queryKey: ['gallery-status', gallerySession],
+    queryFn: () => transport.request<{ available?: boolean }>('/api/v1/gallery/status'),
+    enabled: shouldProbeGallery,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const galleryStatusPending = shouldProbeGallery && galleryStatus.isPending;
+  const useNewGallery = shouldProbeGallery && galleryStatus.data?.available === true;
+  const useClassicGallery = view === 'gallery' && !useNewGallery && !galleryStatusPending;
+
   const { data: channelsRes } = useQuery({
     queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id],
     queryFn: fetchVisualChannels,
-    enabled: view === 'hub' || view === 'gallery',
+    enabled: view === 'hub' || useClassicGallery,
   });
 
   const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
     queryKey: ['visual-channel-stills', authUser?.id ?? authUser?.user_id, activeChannelId],
     queryFn: () => fetchVisualChannelStills(activeChannelId),
-    enabled: view === 'gallery' && activeChannelId > 0,
+    enabled: useClassicGallery && activeChannelId > 0,
   });
 
   const viewer = authUser?.id ?? authUser?.user_id;
@@ -388,7 +457,10 @@ export const DiscoverPage: React.FC = () => {
     next.set('tab', 'gallery');
     for (const key of ['similar', 'mid', 'view']) next.delete(key);
     setSearchParams(next, { replace: true });
-    if (id > 0 && Number.isSafeInteger(id) && /^\/(?:api\/v1\/media\/(?:asset|proxy)|api\/user\/(?:img|vision\/portrait|res\/[a-f0-9]+)|img)\?/.test(url)) {
+    if (id > 0 && Number.isSafeInteger(id) && (
+      /^\/(?:api\/v1\/media\/(?:asset|proxy)|api\/user\/(?:img|vision\/portrait|res\/[a-f0-9]+)|img)\?/.test(url)
+      || parseGalleryImageMid(url) === id
+    )) {
       void openFindSimilar({ url, metadata_id: id });
     }
   }, [view, searchParams, setSearchParams, openFindSimilar]);
@@ -1238,8 +1310,24 @@ export const DiscoverPage: React.FC = () => {
                   <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批
                 </GlassCapsule>
               ) : null}
-              {view === 'gallery' ? (
+              {view === 'gallery' && useNewGallery ? (
+                <GlassCapsule
+                  size="sm"
+                  active={effectiveIncognito}
+                  disabled={Boolean(bossMode)}
+                  title={bossMode ? '全局遮罩已开启，当前处于无痕保护' : '开启后本次探索不记录偏好与最近浏览，返回该次探索保持'}
+                  onClick={toggleSessionIncognito}
+                >
+                  <EyeOff className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  {bossMode ? '全局无痕中' : sessionIncognito ? '本次无痕：已开' : '本次无痕'}
+                </GlassCapsule>
+              ) : view === 'gallery' && useClassicGallery ? (
                 <>
+                  {classicGallery && galleryConnected ? (
+                    <GlassCapsule size="sm" onClick={returnToFeaturedGallery}>
+                      返回精选画廊
+                    </GlassCapsule>
+                  ) : null}
                   {activeChannelId > 0 ? (
                     <GlassCapsule size="sm" onClick={() => setActiveChannelId(0)}>
                       全部频道
@@ -1411,6 +1499,42 @@ export const DiscoverPage: React.FC = () => {
 
           {/* Sub 2: 视觉画廊 */}
           {view === 'gallery' ? (
+            galleryStatusPending ? (
+              <div className="glass-card rounded-2xl p-8 text-center text-xs text-[var(--text-dim)]" role="status">
+                正在连接视觉画廊…
+              </div>
+            ) : useNewGallery ? (
+              <VisualExplorer
+                key={`${gallerySession}:${entry}:${effectiveIncognito ? 'priv' : 'std'}`}
+                session={gallerySession}
+                entry={entry}
+                restore={galleryRestore}
+                columns={Math.max(2, Math.min(6, Number(cloudPrefs.still_columns || 3)))}
+                incognito={effectiveIncognito}
+                onDetail={(metadataId) => navigate(`/item/${metadataId}`)}
+                onViewer={(viewerPhotos: GalleryPhoto[], index: number) =>
+                  openLightbox(
+                    viewerPhotos.map((p) => ({
+                      url: p.url,
+                      title: p.number,
+                      subtitle: p.title,
+                      metadataId: p.metadata_id,
+                    })),
+                    index,
+                  )
+                }
+                onSimilar={(url) => {
+                  const mid = parseGalleryImageMid(url);
+                  if (mid > 0) {
+                    void openFindSimilar({ url, metadata_id: mid });
+                  } else {
+                    pushToast('无法识别该画面的作品编号，暂时不能找相似。', 'info');
+                  }
+                }}
+                onLegacy={openLegacyGallery}
+                onSavedStills={() => navigate('/mine?tab=favorites&sub=stills')}
+              />
+            ) : (
             <div className="space-y-5">
               {templateCount > 0 && <GlassCapsule size="sm" active={showTemplates} onClick={() => setShowTemplates(v => !v)}>
                 {showTemplates ? '收起以往频道与模板' : `以往频道与模板 (${templateCount})`}
@@ -1560,6 +1684,7 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               )}
             </div>
+            )
           ) : null}
 
           {/* Sub 3: 沉浸式剧照抽卡墙（纯图零番号文字，点击直达详情） */}

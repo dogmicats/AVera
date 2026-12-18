@@ -1982,7 +1982,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/stills/liked")
     def compat_stills_liked(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.list_liked_stills(limit=limit, offset=offset, order=order, user_id=principal.user_id)
+        return ctx.media_exp.list_liked_stills(
+            limit=limit, offset=offset, order=order, user_id=principal.user_id,
+            hidden_items=ctx.vision.hidden_gallery_items(principal.user_id),
+        )
 
     @router.post("/stills/like")
     async def compat_stills_like(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -3154,6 +3157,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/stills/similar")
     async def compat_stills_similar(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
+        url = str((body or {}).get("still_url") or (body or {}).get("url") or "").strip()
+        if url.startswith("/api/v1/gallery/"):
+            from starlette.concurrency import run_in_threadpool
+            from server.ai.gallery.explorer import similar
+            try:
+                mid, limit = int(body.get("metadata_id") or 0), int(body.get("limit") or 24)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(400, "请重新选择图片。") from exc
+            return await run_in_threadpool(similar, ctx, _u, url, mid, limit)
         return ctx.vision.search_similar_stills(
             allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
             still_url=str((body or {}).get("still_url") or (body or {}).get("url") or "").strip(),

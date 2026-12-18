@@ -1,0 +1,378 @@
+"""Queries over permitted stills. A card and its detail share exactly the same predicate."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import replace
+import hashlib
+from itertools import islice
+import time
+
+from fastapi import HTTPException
+
+from . import library, personal
+from .match import Query, aggregate, order, refine, select, term_info
+from .similarity import Neighbours
+from .terms import ACTIVE_ONLY, ALL_PICTURES, CLASSICS, FIXED, GROUPS, PARENTS, TERMS
+
+_LAYOUT = frozenset(("landscape", "portrait"))
+_MIN_WORKS = 2
+
+
+def _profile(ctx, user):
+    with ctx.db.user_db() as c:
+        state = personal.read(c, user.user_id)
+        favourites = {(key, url): created for key, url, created in c.execute(
+            "SELECT canonical_key,url,created_at FROM still_likes WHERE user_id=?", (user.user_id,))}
+    return state, favourites
+
+
+def _photo_row(p, hit, q, marks, likes):
+    # Show the evidence for a *single* satisfying subject, not everybody's outfit.
+    labels = hit.tags.witness(q.groups, q.exclude)
+    if labels is None:
+        labels = frozenset()
+    mine = [{"id": word, "subject": int(slot[5:])} for slot, words in marks.get(p.id, {}).items()
+            if slot.startswith("mine-") and slot[5:].isdecimal() for word in words if word in TERMS]
+    return dict(id=p.id, metadata_id=p.iid, number=p.number, title=p.title,
+                url=p.url, tags=sorted(labels - (ACTIVE_ONLY - q.words)), marks=mine,
+                liked=(p.key, p.original) in likes)
+
+
+def _term(t, singles):
+    return dict(**term_info(t, len(singles.get(t, ()))), person=TERMS[t].person,
+                aliases=list(TERMS[t].aliases), markable=t not in FIXED)
+
+
+def _tab_names(singles):
+    counts = defaultdict(set)
+    for label, ids in singles.items():
+        counts[TERMS[label].group].update(ids)
+    tabs = [{"id": "featured", "name": "精选"}]
+    for group, name in GROUPS.items():
+        if len(counts[group]) >= (_MIN_WORKS if group == "state" else 1):
+            tabs.append({"id": group, "name": name})
+    return tabs + [{"id": "mine", "name": "我的"}]
+
+
+def _channel_name(q):
+    if q.included == {"wet-hair", "bathrobe", "towel"} and len(q.groups) == 2:
+        return "浴后湿发"
+    if not q.groups and q.refs:
+        return "相似画面"
+    return q.name or "已有画面"
+
+
+def _allowed_query(q, photos):
+    return q.words <= TERMS.keys() and not q.included & q.exclude and all(
+        pid in photos and photos[pid].current() for pid in q.refs)
+
+
+class Gallery:
+    def __init__(self, ctx, user, *, incognito):
+        self.ctx = ctx
+        self.user = user
+        self.incognito = incognito
+        self.membership = library._scope(ctx, user), ctx.db.version(*library._MEMBERSHIP)
+        self.photos = library.visible(ctx, user, membership=self.membership)
+        self.state, self.likes = _profile(ctx, user)
+        self.hits = library.hits(self.photos, self.state["marks"], self.state["corrections"])
+        self.by_id = {h.id: h for h in self.hits}
+        self.neighbours = Neighbours(ctx, self.photos, self.hits)
+        self.singles, self.pairs = aggregate(self.hits, Query())
+        self.postings = defaultdict(list)
+        for hit in self.hits:
+            for t in frozenset().union(*hit.tags.bundles()):
+                self.postings[t].append(hit)
+        self.personalized = self.state["prefs"]["personalized"] and not incognito
+        self.reduced = frozenset(self.state["reduced"]) if self.personalized else frozenset()
+        self.exposed = set()
+        self.declared = {}
+        self._matches = {}
+        self._selected = set()
+
+    def revision(self):
+        stamp = hashlib.sha256()
+        for pid in sorted(self.photos):
+            stamp.update(pid.encode("ascii"))
+        stamp.update(str(self.membership[1]).encode("ascii"))
+        stamp.update(str(self.ctx.db.version("still_attrs","still_embeddings")).encode("ascii"))
+        for key in ("marks", "corrections"):
+            stamp.update(str(self.state[key]).encode())
+        return stamp.hexdigest()[:24]
+
+    def photo(self, hit, q):
+        p = self.photos[hit.id]
+        if not p.current():
+            # Invalidate before a reply can show stale labels or the wrong reference.
+            self.ctx.vision._picture_observations = None
+            raise HTTPException(409, "画面已变化，请刷新再看。")
+        return _photo_row(p, hit, q, self.state["marks"], self.likes)
+
+    def matches(self, q):
+        if q in self._matches:
+            return self._matches[q]
+        query, rest = q.expand()
+        if not _allowed_query(query, self.photos):
+            return [], "参考图已移除，或你已无权查看。请更换参考图。"
+        if rest:
+            return [], "还有词语无法从画面确认。可以改用标签或选一张参考图。"
+        if query.included & query.exclude:
+            return [], "有个条件也在排除项中，请去掉其中一个。"
+        key = min((next(iter(g)) for g in query.groups if len(g) == 1),
+                  key=lambda s: len(self.postings[s]), default=None)
+        pool = self.postings[key] if key else self.hits
+        similarity, explanation = self.neighbours.rank(query.refs)
+        if query.refs:
+            pool = [h for h in pool if h.id in similarity]
+        found = select(pool, query) if query.words else pool
+        if len(self._matches) < 120:
+            self._matches[q] = found, explanation
+        return found, explanation
+
+    def ranking(self, q, hits, focus=""):
+        effective, _ = q.expand()
+        preferences = self.neighbours.feedback(effective, self.state["corrections"])
+        if q.refs:
+            similarity, _ = self.neighbours.rank(q.refs)
+            for pid, val in similarity.items():
+                preferences[pid] += val
+        return order(hits, focus=focus, affinity=preferences)
+
+    def card(self, query, *, cid=None, name="", keep=False, hidden=False):
+        cid = cid or personal.card_id(query)
+        saved = self.state["saved"].get(cid)
+        if cid in self.exposed or (not hidden and cid in self.state["hidden"]):
+            return
+        q, _ = query.expand()
+        allowed = _allowed_query(q, self.photos)
+        matches, msg = self.matches(query)
+        if not matches and not keep:
+            return
+        if not allowed:
+            # Keep an opaque handle so that the owner can remove it, but no old
+            # picture, prompt, name, counts or reference is returned.
+            title = "需要重新选图"
+        else:
+            title = (saved or {}).get("name") or name or _channel_name(query)
+        best = self.ranking(query, matches, query.refs[0] if query.refs else "")[:3]
+        covers = [self.photo(p, q) for p in best]
+        self.exposed.add(cid)
+        self._selected.add(q)
+        return dict(id=cid, name=title, works=len({p.iid for p in matches}), photos=covers,
+                    query=(query if allowed else Query()).data(), pinned=cid in self.state["pins"],
+                    personal=bool(saved), hidden=cid in self.state["hidden"],
+                    fresh=self._is_new(matches, cid), message=msg if not matches else "")
+
+    def _is_new(self, hits, cid):
+        if cid in self.state["visits"] or len(hits) < _MIN_WORKS:
+            return False
+        # Use only first verifications, never file mtime or last rescan as a discovery date.
+        dates = {}
+        for hit in hits:
+            observed = self.photos[hit.id].observed
+            dates[hit.iid] = min(dates.get(hit.iid, observed), observed)
+        now = int(time.time())
+        return len(dates) >= _MIN_WORKS and now - 7*86400 <= sorted(dates.values())[_MIN_WORKS-1] <= now
+
+    def _records(self, category, *, keep=False, include_hidden=False):
+        records = self.state[category]
+        for cid, row in sorted(records.items(), key=lambda x: -int(x[1].get("at", 0))):
+            if category == "visits" and row.get("times", 0) < 2:
+                continue
+            q = Query.read(row.get("query") or self.state["saved"].get(cid, {}).get("query"))
+            if not q.words and not q.refs and not q.text:
+                q = self.declared.get(cid)
+            if not q:
+                continue
+            if category in ("visits", "saved") and not keep and q.expand()[0].words & (self.reduced | ACTIVE_ONLY):
+                continue
+            card = self.card(q, cid=cid, keep=keep, hidden=include_hidden)
+            if card:
+                yield card
+
+    def _themes(self):
+        eligible = {t: works for t, works in self.singles.items()
+                    if len(works) >= _MIN_WORKS and t not in _LAYOUT}
+        # Use per-picture postings rather than intersecting film-level tags.
+        groups = []
+        if "wet-hair" in eligible:
+            groups.append(Query((frozenset({"wet-hair"}), frozenset({"bathrobe", "towel"}))))
+        for (a, b), keys in sorted(self.pairs.items(), key=lambda pair: (-len(pair[1]), pair[0])):
+            if len(keys) < _MIN_WORKS:
+                break
+            if a in PARENTS.values() or b in PARENTS.values():
+                continue
+            groups.append(Query.all_of(a, b))
+        singles = [Query.all_of(t) for t in sorted(
+            eligible, key=lambda t: (t not in CLASSICS, -len(eligible[t]), t))]
+        return groups, singles
+
+    def _featured(self, combos, single):
+        # Reject redundant combinations by comparing their actual photo sets.
+        # The category tabs always retain their independent, rare entries.
+        shown = []
+        candidates = [q for pair in zip(combos, single) for q in pair]
+        candidates += combos[len(single):] + single[len(combos):]
+        if len(candidates) < 4:
+            candidates.extend(Query(refs=(pid,)) for pid in self.neighbours.starters())
+        candidates += [Query.all_of(t) for t in sorted(_LAYOUT & self.singles.keys())]
+        if not candidates:
+            candidates = [Query.all_of(t) for t in sorted(self.singles)]
+        if self.hits and not any(len(h.tags.common) > 1 or h.tags.subjects for h in self.hits):
+            candidates.insert(0, Query.all_of(ALL_PICTURES))
+        elif self.hits:
+            candidates.append(Query.all_of(ALL_PICTURES))
+        for q in sorted(candidates, key=lambda q: bool(q.words & self.reduced)):
+            if q in self._selected:
+                continue
+            hits, _ = self.matches(q)
+            if not hits or (len(q.groups) > 1 and len({p.iid for p in hits}) < _MIN_WORKS):
+                continue
+            content = {p.id for p in hits}
+            if (len(q.groups) > 1 or q.refs) and any(
+                    len(content & old) > .90 * len(content | old) for old in shown):
+                continue
+            title = "相似画面 · " + self.photos[q.refs[0]].number if q.refs else ""
+            card = self.card(q, name=title)
+            if card:
+                yield card
+                shown.append(content)
+                if len(shown) >= 15:
+                    return
+
+    def _common(self):
+        liked = []
+        since = self.state.get("cleared_at", "")
+        for hit in self.hits:
+            p = self.photos[hit.id]
+            if self.likes.get((p.key, p.original), "") > since:
+                liked.append(hit)
+        if len(liked) < 2:
+            return
+        counts, _ = aggregate(liked, Query())
+        for t in sorted(counts, key=lambda key: (-len(counts[key]), key)):
+            if len(counts[t]) >= 2 and t not in _LAYOUT | self.reduced:
+                q = Query.all_of(t)
+                if q not in self._selected:
+                    card = self.card(q)
+                    if card:
+                        yield card
+
+    def _alternatives(self, frequent):
+        for source in frequent:
+            original, rest = Query.read(source["query"]).expand()
+            if (rest or len(original.groups) < 2 or original.refs or original.words & ACTIVE_ONLY
+                    or not _allowed_query(original, self.photos)):
+                continue
+            # Preserve every other required and excluded term. The proposed
+            # replacement must have independent evidence without the removed one.
+            for i, group in enumerate(original.groups):
+                if len(group) != 1:
+                    continue
+                without = replace(original, groups=original.groups[:i] + original.groups[i+1:])
+                remaining, _ = self.matches(without)
+                remainder = [p for p in remaining if not p.tags.witness(original.groups, original.exclude)]
+                singles, _ = aggregate(remainder, without)
+                for label in sorted(singles, key=lambda t: (-len(singles[t]), t)):
+                    if (label in original.words | self.reduced | ACTIVE_ONLY | _LAYOUT
+                            or TERMS[label].group != TERMS[next(iter(group))].group):
+                        continue
+                    changed = replace(original, groups=without.groups + (frozenset({label}),))
+                    if changed not in self._selected:
+                        card = self.card(changed)
+                        if card:
+                            yield card
+                            break
+
+    def sections(self, view):
+        rows = []
+        def add(name, title, cards):
+            if group := list(cards):
+                rows.append(dict(id=name, title=title, cards=group))
+
+        if view in GROUPS:
+            labels = [t for t in self.singles if TERMS[t].group == view]
+            labels.sort(key=lambda t: (-len(self.singles[t]), t))
+            add(view, GROUPS[view], filter(None, (self.card(Query.all_of(t)) for t in labels)))
+            return rows
+
+        combos, single = self._themes()
+        if view == "mine":
+            for q in combos + single + [Query.all_of(t) for t in (*self.singles, ALL_PICTURES)]:
+                self.declared[personal.card_id(q)] = q
+            add("pins", "已固定", self._records("pins", keep=True))
+            add("saved", "我的标签与频道", self._records("saved", keep=True))
+            if not self.incognito and self.state["prefs"]["recent"]:
+                add("recent", "最近浏览", self._records("recent"))
+            add("hidden", "已隐藏", self._records("hidden", keep=True, include_hidden=True))
+            return rows
+
+        # Explicit pins take priority even with personalization disabled.
+        frequent = list(self._records("pins"))
+        if self.personalized:
+            for record in ("saved", "visits"):
+                frequent.extend(islice(self._records(record), 6))
+            frequent.extend(islice(self._common(), 3))
+        add("featured", "精选画面", self._featured(combos, single))
+        add("frequent", "你常看的方向" if self.personalized else "已固定", frequent)
+        if self.personalized:
+            add("alternate", "换个口味", islice(self._alternatives(frequent), 6))
+        return rows
+
+    def browse(self, options):
+        result = self._page(options)
+        library.check_access(self.ctx, self.user, self.membership)
+        return result
+
+    def _page(self, options):
+        q = Query.read(options.query.model_dump())
+        effective, rest = q.expand()
+        exploring = bool(q.words or q.refs or q.text or options.focus)
+        has_refs = _allowed_query(effective, self.photos)
+        conflict = bool(effective.included & effective.exclude)
+        if conflict:
+            results, message = [], "同一条件也在排除项中，请先去掉其中一个。"
+        elif exploring:
+            results, message = self.matches(q)
+        else:
+            results, message = [], ""
+        if not message and exploring and not results:
+            message = "目前没有经核实同时符合这些条件的画面。可以去掉一项再看。"
+        if effective.included == {ALL_PICTURES} and results:
+            message = "展示已整理的剧照。尚未分析的图片也可以手动标记。"
+        if not self.photos:
+            message = "还没有可用的剧照。已有剧照可在作品详情查看，分析完成后会出现在这里。"
+        if not exploring and options.view == "mine":
+            message = "你固定、创建和最近打开的主题会显示在这里。"
+        if options.focus and not any(h.id == options.focus for h in results) and not message:
+            message = "原图已变化或不再符合这些条件。"
+        ranked = self.ranking(q, results, options.focus) if results else []
+        limit = options.offset + options.limit
+        terms = [_term(k, self.singles) for k in TERMS if k not in ACTIVE_ONLY - effective.words]
+        return dict(
+            revision=self.revision(), preferences=self.state["prefs"], tabs=_tab_names(self.singles),
+            terms=terms, sections=[] if exploring else self.sections(options.view),
+            photos=[self.photo(p, effective) for p in ranked[options.offset:limit]],
+            total=len(ranked), works=len({p.iid for p in ranked}), more=limit < len(ranked),
+            suggestions=refine(ranked, effective) if ranked else [],
+            message=message, suggested_name=q.name if q.text else effective.name,
+            references=[self.photo(self.by_id[ref], Query()) for ref in q.refs] if has_refs else [],
+            reduced=[_term(k, self.singles) for k in self.state["reduced"] if k in TERMS],
+            edited=[label for label, rows in self.state["corrections"].items()
+                    if label in TERMS and any(pid in self.photos for pid, _ in rows)])
+
+
+def similar(ctx, user, raw, iid, limit):
+    match = library.WALL.fullmatch(raw)
+    if not match or int(match[1]) != iid:
+        raise HTTPException(404, "请重新选一张有权查看的剧照。")
+    gallery = Gallery(ctx, user, incognito=True)
+    pid = match[2]
+    if pid not in gallery.photos or gallery.photos[pid].iid != iid or not gallery.photos[pid].current():
+        raise HTTPException(404, "这张剧照已不可用。")
+    scores, reason = gallery.neighbours.rank((pid,))
+    matches = [h for h in gallery.hits if h.id in scores and h.id != pid]
+    result = [dict(**gallery.photo(hit, Query()), score=round(scores[hit.id], 4))
+              for hit in order(matches, affinity=scores)[:max(1, min(limit, 100))]]
+    library.check_access(ctx, user, gallery.membership)
+    return dict(ok=True, items=result, total=len(matches), message=reason)

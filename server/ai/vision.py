@@ -953,7 +953,7 @@ class VisionIntelligenceService:
         return None
 
     def index_item_stills(self, canonical_key: str, *, allow_remote: bool = False,
-                          cancel: threading.Event | None = None) -> dict[str, Any]:
+                          cancel: threading.Event | None = None, pending: set[str] | None = None) -> dict[str, Any]:
         """Index official stills. Prefer the configured encoder, then local SigLIP, then HSV."""
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
@@ -986,6 +986,8 @@ class VisionIntelligenceService:
         embeddings = []
         attributes = []
         for idx, url in enumerate(stills[:20]):
+            if pending is not None and url not in pending:
+                continue
             if cancel is not None and cancel.is_set():
                 break
             sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
@@ -996,6 +998,7 @@ class VisionIntelligenceService:
             model = ""
             attrs: dict[str, Any] = {
                 "still_key": _still_key(mid, url),
+                "content_sha256": hashlib.sha256(raw_bytes).hexdigest(),
                 "mood": mood,
                 "dup_of": None,  # clear a stale relation when the other image has changed
                 "tags": tags[:10],
@@ -1031,6 +1034,13 @@ class VisionIntelligenceService:
                         prior.append((url, vector))
                         actual_model = model if vec else siglip.LIGHT
                         blob = siglip.pack_sem_vec(vector) if still_index.family(actual_model) == siglip.MODEL else pack_embedding(vector)
+                        if vec:
+                            # Bind fresh semantics to both the bytes and the actual vector. A later
+                            # light-only refresh must not certify a vector of an older still.
+                            attrs["semantic_proof"] = {
+                                "image": attrs["content_sha256"], "model": actual_model,
+                                "digest": hashlib.sha256(blob).hexdigest(),
+                            }
                         embeddings.append((canonical_key, url, actual_model, blob, now))
                         embedded += 1
                 box, person, feats = _detect_person_and_garment(raw_bytes)
@@ -2442,7 +2452,9 @@ class VisionIntelligenceService:
                 "SELECT a.canonical_key,a.still_ref, CASE WHEN json_valid(a.attrs_json) THEN "
                 "CASE WHEN json_extract(a.attrs_json, '$.clean_score')<=0.1 OR "
                 "length(json_extract(a.attrs_json, '$.dup_of'))>0 THEN 2 "
-                "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 THEN 1 ELSE 0 END ELSE 0 END, "
+                "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 "
+                "OR (json_extract(a.attrs_json, '$.gallery_v1.method')='verified_still' "
+                "AND length(json_extract(a.attrs_json, '$.gallery_v1.sha256'))=64) THEN 1 ELSE 0 END ELSE 0 END, "
                 "e.model FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
                 "WHERE a.canonical_key!='_dims'" + match, keys or (),
             ):
@@ -2481,8 +2493,9 @@ class VisionIntelligenceService:
                 stills = _usable_stills(refs, cloud_roots)[:20]
                 if refs and not stills:
                     skipped_cloud += 1
-                if stills and not all((ck, ref) in done for ref in stills):
-                    selected[ck] = (str(row["number"] or ck), stills[:6])
+                pending = [ref for ref in stills if (ck, ref) not in done]
+                if pending:
+                    selected[ck] = (str(row["number"] or ck), pending)
         return selected, reserve, skipped_cloud
 
     def _start_vision_batch(self, limit: int, *, automatic: bool = False) -> dict[str, Any]:
@@ -2544,13 +2557,14 @@ class VisionIntelligenceService:
                         break
                     self._vision_bf_state["current_number"] = num
                     try:
-                        for su in stills:
+                        for su in stills[:6]:
                             if self._vision_bf_stop.is_set():
                                 break
-                            self.probe_image_dims(su, allow_remote=su.lower().startswith(("http://", "https://")))
+                            self.probe_image_dims(su, allow_remote=not automatic and su.lower().startswith(("http://", "https://")))
                         if self._vision_bf_stop.is_set():
                             break
-                        res = self.index_item_stills(ck, allow_remote=True, cancel=self._vision_bf_stop)
+                        res = self.index_item_stills(ck, allow_remote=not automatic,
+                                                     cancel=self._vision_bf_stop, pending=set(stills))
                         if res.get("ok"):
                             self._vision_bf_state["indexed"] += int(res.get("indexed") or 0)
                     except Exception:
