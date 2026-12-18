@@ -14,9 +14,9 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { compareSubtitleScores } from '@/api/client';
+import { SubtitleFinder } from '@/components/SubtitleFinder';
 import { transport } from '@/adapters/transport';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 
 interface HealthFilmItem {
@@ -63,23 +63,6 @@ interface OwnedSubItem {
   lang: string;
 }
 
-interface OnlineSubCandidate {
-  provider: string;
-  name: string;
-  lang?: string;
-  lang_tag?: string;
-  score: number;
-  score_kind?: string;
-  reasons?: string[];
-  ref: string;
-}
-
-interface SubProviderError {
-  provider: string;
-  error: string;
-  captcha?: boolean;
-}
-
 const TASK_STATE_LABEL: Record<string, { label: string; cls: string }> = {
   running: { label: '寻字中…', cls: 'text-[var(--ink)]' },
   queued: { label: '排队中', cls: 'text-sky-300' },
@@ -90,7 +73,8 @@ const TASK_STATE_LABEL: Record<string, { label: string; cls: string }> = {
 
 export const SubtitleWorkbenchPanel: React.FC = () => {
   const navigate = useNavigate();
-  const { pushToast } = useApp();
+  const { pushToast, authUser, transportCfg } = useApp();
+  const scope = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
 
   const [tab, setTab] = useState<'none' | 'missing' | 'tasks' | 'owned' | 'sources'>('none');
   const [searchQ, setSearchQ] = useState('');
@@ -102,13 +86,27 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
 
   // 单部在线搜字幕弹层状态
   const [searchModal, setSearchModal] = useState<{
-    ck: string;
+    ck?: string;
     number: string;
-    loading: boolean;
-    scoring: boolean;
-    items: OnlineSubCandidate[];
-    errors: SubProviderError[];
+    lab?: boolean;
+    resumeId?: string;
+    scope: string;
   } | null>(null);
+
+  const { data: trials, refetch: reloadTrials } = useQuery({
+    queryKey: ['subtitle-trials', scope],
+    enabled: authUser?.role === 'admin',
+    queryFn: () => transport.request<{ items: Array<{ id: string; q: string; saved: number }> }>(
+      '/api/v1/subtitles/explore/trials', { cache: 'no-store' },
+    ),
+    retry: false,
+    gcTime: 0,
+  });
+
+  const closePicker = () => {
+    if (searchModal?.lab) void reloadTrials();
+    setSearchModal(null);
+  };
 
   // JavZimu 验证码状态
   const [captchaId, setCaptchaId] = useState('');
@@ -205,44 +203,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     }
   };
 
-  const openSingleSearch = async (ck: string, num: string) => {
-    setSearchModal({ ck, number: num, loading: true, scoring: false, items: [], errors: [] });
-    try {
-      const res = await transport.request<{ items?: OnlineSubCandidate[]; errors?: SubProviderError[] }>(
-        `/api/v1/subtitles/search?canonical_key=${encodeURIComponent(ck)}&q=${encodeURIComponent(num)}`,
-        { timeoutMs: 30000 },
-      );
-      const list = Array.isArray(res.items) ? res.items : [];
-      const errs = Array.isArray(res.errors) ? res.errors : [];
-      setSearchModal({ ck, number: num, loading: false, scoring: list.length > 0, items: list, errors: errs });
-      if (list.length > 0) {
-        try {
-          const scRes = await transport.request<{
-            scores?: Record<string, { score: number; score_kind?: string; reasons?: string[] }>;
-          }>('/api/v1/subtitles/score', {
-            method: 'POST',
-            body: JSON.stringify({ canonical_key: ck, items: list.slice(0, 14) }),
-            timeoutMs: 40000,
-          });
-          const scores = scRes.scores || {};
-          setSearchModal((prev) => {
-            if (!prev || prev.ck !== ck) return prev;
-            const merged = prev.items
-              .map((it) => {
-                const hit = scores[it.ref];
-                return hit ? { ...it, score: hit.score, score_kind: hit.score_kind || 'meta', reasons: hit.reasons || it.reasons } : it;
-              })
-              .sort(compareSubtitleScores);
-            return { ...prev, scoring: false, items: merged };
-          });
-        } catch {
-          setSearchModal((prev) => (prev && prev.ck === ck ? { ...prev, scoring: false } : prev));
-        }
-      }
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : '在线搜索字幕失败', 'danger');
-      setSearchModal({ ck, number: num, loading: false, scoring: false, items: [], errors: [] });
-    }
+  const openSingleSearch = (ck: string, num: string) => {
+    setSearchModal({ ck, number: num, scope });
   };
 
   return (
@@ -255,11 +217,16 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             {activeTasks > 0 && <span className="text-xs text-[var(--ink)]">寻字中 {activeTasks}</span>}
           </div>
           <div className="text-[11px] text-[var(--text-faint)]">
-            在线下载的中文字幕全部独立托管，绝不改动原盘文件；支持批量寻字、单部挑字与已存字幕管理。
+            可按影片挑选中、日、英字幕。也能只查编号，不添加影片。
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {authUser?.role === 'admin' ? (
+            <GlassCapsule size="sm" onClick={() => setSearchModal({ number: '', lab: true, scope })}>
+              试查字幕
+            </GlassCapsule>
+          ) : null}
           <PrimaryCta
             size="sm"
             disabled={busy || missingItems.length === 0}
@@ -629,103 +596,56 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
       ) : null}
 
       {/* 单部在线搜字幕挑选弹窗 */}
-      {searchModal ? (
+      {authUser?.role === 'admin' && trials?.items?.length ? (
+        <div className="mt-3 space-y-2 text-xs" aria-label="最近试查">
+          <p className="text-[var(--text-dim)]">最近试查 · 仅本人可见，20 分钟后清空</p>
+          {trials.items.map((trial) => (
+            <div key={trial.id} className="flex flex-wrap items-center gap-2">
+              <GlassCapsule size="sm" onClick={() => setSearchModal({
+                number: trial.q, lab: true, resumeId: trial.id, scope,
+              })}>{trial.q} · 暂存 {trial.saved} 份</GlassCapsule>
+              <GlassCapsule size="sm" aria-label={'清理这次试查 ' + trial.q} onClick={async () => {
+                try {
+                  await transport.request('/api/v1/subtitles/explore/' + encodeURIComponent(trial.id), { method: 'DELETE' });
+                } catch {
+                  pushToast('未清理。请等正在进行的试查结束后重试', 'danger');
+                }
+                void reloadTrials();
+              }}>清理试查</GlassCapsule>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {searchModal && searchModal.scope === scope ? (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setSearchModal(null)}
+          onClick={closePicker}
         >
           <div
             className="w-full max-w-2xl max-h-[82vh] rounded-3xl glass-bar edge-light flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-[var(--stroke)] flex items-center justify-between shrink-0">
-              <div className="text-sm font-bold text-white">在线挑选字幕 · {searchModal.number}</div>
-              <GlassCapsule size="sm" onClick={() => setSearchModal(null)}>关闭</GlassCapsule>
+              <div className="text-sm font-bold text-white">{searchModal.lab ? '试查字幕' : '挑选字幕 · ' + searchModal.number}</div>
+              <GlassCapsule size="sm" onClick={closePicker}>关闭</GlassCapsule>
             </div>
             <div className="flex-1 overflow-y-auto p-5 space-y-2.5 text-xs">
-              {searchModal.errors.length > 0 ? (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5">
-                  {searchModal.errors.some(err => !err.captcha) && <SiteRepairLink group="字幕"/>}
-                  {searchModal.errors.map((err, ei) => (
-                    <div key={`${err.provider}-${ei}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
-                      <span>
-                        <strong className="uppercase">{err.provider}</strong>：{err.error}
-                      </span>
-                      {err.captcha ? (
-                        <GlassCapsule
-                          size="sm"
-                          onClick={() => {
-                            setSearchModal(null);
-                            setTab('sources');
-                          }}
-                        >
-                          去完成验证
-                        </GlassCapsule>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {searchModal.scoring ? (
-                <div className="text-[11px] text-[var(--ink)]">正在核验前 {Math.min(searchModal.items.length, 14)} 条字幕正文，核验后将自动排序…</div>
-              ) : null}
-              {searchModal.loading ? (
-                <div className="py-8 text-center text-[var(--text-dim)]">正在全网检索匹配字幕…</div>
-              ) : searchModal.items.length === 0 ? (
-                <div className="py-8 text-center text-[var(--text-dim)]">暂未搜到可用在线字幕，可去影片详情页手动上传本地 .srt / .ass 字幕。</div>
-              ) : (
-                searchModal.items.map((c, i) => (
-                  <div
-                    key={`${c.provider}-${c.ref}-${i}`}
-                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="text-white font-medium truncate">{c.name}</div>
-                      <div className="text-[11px] text-[var(--text-faint)] flex flex-wrap items-center gap-2">
-                        <span>来源：{c.provider}</span>
-                        <span>· 语言：{c.lang_tag || c.lang || '中文'}</span>
-                        <span className="text-[var(--ink)] font-semibold tabular-nums">
-                          {c.score} 分 <span className={`rounded-full px-1.5 py-0.5 font-normal text-[10px] ${c.score_kind === 'full' ? 'bg-emerald-400/10 text-emerald-300' : 'bg-white/5 text-[var(--text-dim)]'}`}>
-                              {c.score_kind === 'full' ? '正文已验' : '仅标题初筛'}
-                            </span>
-                        </span>
-                      </div>
-                      {Array.isArray(c.reasons) && c.reasons.length > 0 ? (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
-                          {c.reasons.map((rs, ri) => (
-                            <span
-                              key={ri}
-                              className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)]"
-                            >
-                              {rs}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                    <PrimaryCta
-                      size="sm"
-                      onClick={async () => {
-                        await transport.request('/api/v1/subtitles/save', {
-                          method: 'POST',
-                          body: JSON.stringify({
-                            canonical_key: searchModal.ck,
-                            provider: c.provider,
-                            ref: c.ref,
-                            lang: c.lang_tag || c.lang || 'chs',
-                            name: c.name,
-                          }),
-                        });
-                        pushToast(`已保存字幕并挂载到 ${searchModal.number}`, 'accent');
-                        setSearchModal(null);
-                        await refetchHealth();
-                      }}
-                    >
-                      保存使用
-                    </PrimaryCta>
-                  </div>
-                ))
-              )}
+              <SubtitleFinder
+                key={scope}
+                canonicalKey={searchModal.ck}
+                initialQuery={searchModal.number}
+                autoSearch={!searchModal.lab}
+                lab={searchModal.lab}
+                resumeId={searchModal.resumeId}
+                onSaved={() => {
+                  if (searchModal.lab) { void reloadTrials(); return; }
+                  pushToast('已加入影片字幕，原选择已保留', 'accent');
+                  void refetchOwned();
+                  void refetchHealth();
+                }}
+                onCaptcha={() => { closePicker(); setTab('sources'); }}
+              />
+              {!searchModal.lab ? <SiteRepairLink group="字幕" /> : null}
             </div>
           </div>
         </div>

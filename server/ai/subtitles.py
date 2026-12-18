@@ -831,6 +831,8 @@ class SubtitlePlotService:
         self._clear_interrupted_writes()
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
+        from server.ai.subtitle_review import SubtitleReview
+        self.review = SubtitleReview(self)
         self._estimate_cache = TTLCache(60, 32)
         self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
         self.story_jobs = StoryJobs()
@@ -1378,7 +1380,7 @@ class SubtitlePlotService:
             check_active()
             sr = (self.search_online(canonical_key=canonical_key, stop_event=stop_event)
                   if stop_event is not None else self.search_online(canonical_key=canonical_key))
-            match = self._best_verified(sr["items"], self._item_meta(canonical_key), min_score, check_active)
+            match = self._verified_language(sr["items"], self._item_meta(canonical_key), min_score, check_active, lang)
             if not match:
                 return {"ok": False, "saved": False, "reason": f"没有正文可核对且综合分达到 {min_score} 的字幕，可在字幕管理中另选。"}
             best, raw = match
@@ -2994,7 +2996,7 @@ class SubtitlePlotService:
 
     @contextmanager
     def _cached_write(
-        self, dst: Path, data: bytes, check_active: Callable[[], Any] | None,
+        self, dst: Path, data: bytes, check_active: Callable[[], Any] | None, *, preserve=False,
     ) -> Iterator[sqlite3.Connection]:
         """Keep uncommitted cache files out of the next retry without deleting a shared track."""
         with self._cache_write_lock:
@@ -3008,6 +3010,8 @@ class SubtitlePlotService:
                         check_active()
                     exists = dst.is_file()
                     if not exists or dst.read_bytes() != data:
+                        if preserve and exists:
+                            raise ValueError("同名字幕已有其他内容，原件保留。请检查字幕库。")
                         info = self._publish_track(dst, data, check_active)
                         if not exists:
                             created = info
@@ -3045,23 +3049,32 @@ class SubtitlePlotService:
         # P1-4: Auto-mark analysis_only=1 when item has Chinese hardsub (-C / 中字 with no external sub)
         eff_analysis_only = self._item_has_hardsub_zh(canonical_key) if analysis_only is None else bool(analysis_only)
         now = utc_now_iso()
-        with self._cached_write(dst, text.encode("utf-8"), check_active) as uconn:
+        with self._cached_write(dst, text.encode("utf-8"), check_active, preserve=source == "online") as uconn:
             if canonical_key:
                 uconn.execute(
                     "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
                     (sid, canonical_key, now),
                 )
-                uconn.execute(
-                    "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
-                    "VALUES(?,?,?,?,?,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
-                    "source=excluded.source, provider=excluded.provider, analysis_only=excluded.analysis_only",
-                    (canonical_key, stored_name, source, provider, 1 if eff_analysis_only else 0, now),
-                )
-                uconn.execute(
-                    "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (canonical_key, filename, source, provider, sid, "save", now),
-                )
+                # Re-saving an identical online track must not rewrite an import, a selection,
+                # or a later manual analysis-only change. Reuse the receipt in this transaction.
+                existing = uconn.execute(
+                    "SELECT source,provider,analysis_only FROM subtitle_owned WHERE canonical_key=? AND filename=?",
+                    (canonical_key, stored_name),
+                ).fetchone() if source == "online" else None
+                if existing:
+                    source, provider, eff_analysis_only = existing[0], existing[1], bool(existing[2])
+                else:
+                    uconn.execute(
+                        "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
+                        "source=excluded.source, provider=excluded.provider, analysis_only=excluded.analysis_only",
+                        (canonical_key, stored_name, source, provider, 1 if eff_analysis_only else 0, now),
+                    )
+                    uconn.execute(
+                        "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (canonical_key, filename, source, provider, sid, "save", now),
+                    )
                 if on_cached:
                     # Both the saved track and the item's progress must survive a power loss together.
                     on_cached(uconn, sid)
@@ -3088,7 +3101,7 @@ class SubtitlePlotService:
         return {
             "providers": desc,
             "items": desc,
-            "note": "默认启用内置迅雷、Javzimu（中字）与 avsubtitles.com（日语原轴）三源，支持插件扩展更多来源。",
+            "note": "默认启用内置迅雷、Javzimu（中字）与 AVSubtitles（中、日、英）三源，支持插件扩展更多来源。",
         }
 
     def search_online(
@@ -3132,11 +3145,11 @@ class SubtitlePlotService:
                 for c in cands:
                     items.append(c.to_dict(number=str(meta.get("number") or q), title=str(meta.get("title") or "")))
             except Exception as exc:
-                msg = str(exc)
+                from server.ai.subtitle_review import _failure
+                state, message = _failure(exc)
                 errors.append({
                     "provider": prov.provider_id,
-                    "error": msg,
-                    "captcha": "captcha" in msg.lower() or "验证码" in msg,
+                    "error": message, "state": state, "captcha": state == "captcha",
                 })
         items.sort(key=lambda x: (-int(x["score"]), int(x["rank"]), x["name"]))
         return {
@@ -3149,7 +3162,7 @@ class SubtitlePlotService:
         }
 
     def _measure_candidate(
-        self, cand: dict[str, Any], meta: dict[str, Any],
+        self, cand: dict[str, Any], meta: dict[str, Any], *, progress=None,
     ) -> tuple[dict[str, Any], bytes]:
         """One signed download, one score. Only an automatic winner keeps its bytes until save."""
         prov_id = str(cand.get("provider") or "")
@@ -3157,7 +3170,13 @@ class SubtitlePlotService:
         if not prov:
             raise ValueError("来源不可用")
         ref = decode_candidate_ref(prov_id, str(cand.get("ref") or ""), require_sig=True)
-        raw = prov.download(ref)
+        from server.ai import subtitle_evidence as language
+        signed = prov_id == "avsubtitles" and "movie" in ref
+        if signed:
+            from server.ai.avsubtitles_site import _id
+            if _id(ref["number"]) != _id(str(meta.get("number") or ref["number"])):
+                raise ValueError("这份字幕与当前影片编号不符。")
+        raw = prov.download(ref, progress=progress) if signed and progress else prov.download(ref)
         if not raw or len(raw) > MAX_SUB_BYTES:
             raise ValueError("没有可读取的字幕文件")
         text, enc = decode_subtitle_bytes(raw)
@@ -3166,9 +3185,13 @@ class SubtitlePlotService:
             raise ValueError("没有可读取的时间轴")
         meta_sc, reasons = match_confidence(str(meta.get("number") or ""), str(meta.get("title") or ""), cand)
         ltag = str(cand.get("lang_tag") or lang_tag_of(str(cand.get("lang") or ""), str(cand.get("name") or "")))
+        if signed:
+            ltag = {"zh": "chs", "zh-cn": "chs", "zh-tw": "cht", "ja": "jpn", "en": "eng"}[ref["language"]]
+        evidence = language.facts(cues)
+        ltag = language.check(evidence, ltag, require_language=signed)
         cs = content_score(
             cues, _score_decoded_text(text), film_sec=float(meta.get("runtime_sec") or 0),
-            site_duration=float(cand.get("site_duration") or 0), lang_tag=ltag,
+            site_duration=float(cand.get("site_duration") or 0), lang_tag=ltag, evidence=evidence,
         )
         return {
             "score": int(round(meta_sc * 0.4 + cs["content"] * 0.6)),
@@ -3177,7 +3200,10 @@ class SubtitlePlotService:
             "detail": {
                 "cues": cs["cues"], "seg_hits": cs["seg_hits"],
                 "seg_empty_run": cs.get("seg_empty_run", 0), "cn_cue_ratio": cs["cn_cue_ratio"],
-                "encoding": enc,
+                "encoding": enc, "language_ratio": cs["language_ratio"], "dialogue": evidence["dialogue"],
+                "first": evidence["first"], "last": evidence["last"], "shown": evidence["shown"],
+                "longest_gap": evidence["longest_gap"], "script": evidence["script"],
+                "duration_known": bool(meta.get("runtime_sec")),
             },
         }, raw
 
@@ -3197,12 +3223,35 @@ class SubtitlePlotService:
         return (0 if cand.get("score_kind") == "full" else 1,
                 -int(cand.get("score") or 0), -float(cand.get("match_confidence") or 0))
 
+    def _verified_language(self, items, meta, min_score, check_active, lang):
+        """Compare the requested language across sites, then try the established Japanese fallback."""
+        from server.ai.subtitle_evidence import family
+        preferred = family(lang) or family(lang_tag_of(lang)) or "zh"
+        by_family = {"": [], "zh": [], "ja": [], "en": []}
+        for item in items:
+            tag = item.get("lang_tag") or lang_tag_of(item.get("lang", ""), item.get("name", ""))
+            by_family[family(tag)].append(item)
+        # Existing saved plans use lang as a naming fallback, not as an exclusive filter.
+        if not by_family[preferred]:
+            preferred = "zh"
+        primary = by_family[preferred] + by_family[""]
+        primary.sort(key=self._candidate_order)
+        # Respect the existing per-film limit, even after adding a fallback.
+        first = self._score_window(primary)
+        result = self._best_verified(first, meta, min_score, check_active)
+        if result or preferred != "zh" or len(first) >= 14:
+            return result
+        seen = {it["ref"] for it in first}
+        fallback = [it for it in by_family["ja"] if it.get("ref") not in seen]
+        return self._best_verified(fallback[:14-len(first)], meta, min_score, check_active)
+
     def _best_verified(
         self, candidates: list[dict[str, Any]], meta: dict[str, Any], min_score: int,
         check_active: Callable[[], Any],
     ) -> tuple[dict[str, Any], bytes] | None:
         # As in the original automatic matcher, sample serially and keep only the leader in memory.
         # Never turn a metadata-only result or a different film into a successful match.
+        from server.ai.avsubtitles_site import SiteIssue
         winner = None
         unavailable: set[str] = set()
         film = parse_media_identity(str(meta.get("number") or "") + ".mp4")
@@ -3217,6 +3266,10 @@ class SubtitlePlotService:
                     continue
             try:
                 scores, raw = self._measure_candidate(cand, meta)
+            except SiteIssue as exc:
+                if exc.state in ("captcha", "limited", "busy", "changed"):
+                    unavailable.add(provider)
+                continue
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (401, 403, 429):
                     unavailable.add(provider)
@@ -3232,7 +3285,7 @@ class SubtitlePlotService:
         check_active()
         return winner
 
-    def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "") -> dict[str, Any]:
+    def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "", owner: int = 0) -> dict[str, Any]:
         """Full content scoring (1:1 legacy parity: 0.4 * meta + 0.6 * content, parallel top-14)."""
         meta = self._item_meta(canonical_key) if canonical_key else {"number": "", "title": "", "runtime_sec": 0}
         cands = self._score_window(candidates)
@@ -3242,7 +3295,10 @@ class SubtitlePlotService:
             if not self.providers.get(str(cand.get("provider") or "")):
                 return ref_tok, None
             try:
-                return ref_tok, self._measure_candidate(cand, meta)[0]
+                score, raw = self._measure_candidate(cand, meta)
+                if owner and canonical_key:
+                    self.review.remember(owner, canonical_key, cand["provider"], ref_tok, raw, score["lang_tag"])
+                return ref_tok, score
             except Exception:
                 return ref_tok, {"score": 0, "meta": 0, "content": 0, "score_kind": "error",
                                  "reasons": ["暂时读不到字幕正文，可稍后重试或选择其他版本。"], "detail": {}}
@@ -3254,10 +3310,16 @@ class SubtitlePlotService:
                 if rv is not None:
                     scores[rk] = rv
         else:
+            # A site may serialize its form sessions. Parallelize across, never within, that site.
+            groups: dict[str, list] = {}
+            for c in cands:
+                groups.setdefault(str(c.get("provider") or ""), []).append(c)
+
             with ThreadPoolExecutor(max_workers=3) as pool:
-                for rk, rv in pool.map(_eval_one, cands):
-                    if rv is not None:
-                        scores[rk] = rv
+                for entries in pool.map(lambda batch: [_eval_one(c) for c in batch], groups.values()):
+                    for rk, rv in entries:
+                        if rv is not None:
+                            scores[rk] = rv
         items = []
         for cand in candidates or []:
             if not isinstance(cand, dict):
@@ -3366,13 +3428,31 @@ class SubtitlePlotService:
         name: str = "",
         _batch_commit: Callable[[sqlite3.Connection, str], None] | None = None,
         _checked_raw: bytes | None = None,
+        _managed_only: bool = False,
+        _owner: int = 0,
         _checked_lang: str = "",
         _check_active: Callable[[], Any] | None = None,
     ) -> dict[str, Any]:
         prov = self.providers.get(provider)
         if not prov:
             raise ValueError(f"未知字幕来源：{provider}")
-        ref_obj = decode_candidate_ref(provider, ref, require_sig=_checked_raw is not None)
+        ref_obj = decode_candidate_ref(provider, ref, require_sig=_checked_raw is not None or provider == "avsubtitles")
+        if provider == "avsubtitles" and "movie" in ref_obj:
+            from server.ai.avsubtitles_site import _id, _origin
+            from server.plugins.site_adapters import sites
+            if ref_obj.get("origin") != _origin(sites(prov.proxy_router)):
+                raise ValueError("字幕来源已改变，请重新查找。")
+            identity = self._item_meta(canonical_key)
+            if canonical_key and (not identity["id"] or _id(identity["number"] or canonical_key) != _id(ref_obj["number"])):
+                raise ValueError("这份字幕与当前影片编号不符。")
+        if _owner and canonical_key and _checked_raw is None:
+            cached = self.review.recalled(_owner, canonical_key, provider, ref)
+            if cached:
+                _checked_raw, _checked_lang = cached
+        if provider == "avsubtitles" and "movie" in ref_obj and _checked_raw is None:
+            result, _checked_raw = self._measure_candidate(
+                {"ref": ref, "provider": provider, "name": name, "lang": lang}, self._item_meta(canonical_key))
+            _checked_lang = result["lang_tag"]
         raw = _checked_raw if _checked_raw is not None else prov.download(ref_obj)
         text, _enc = decode_subtitle_bytes(raw)
         raw_ext = Path((name or "").strip()).suffix.lower()
@@ -3396,7 +3476,7 @@ class SubtitlePlotService:
             on_cached=_batch_commit, check_active=_check_active,
         )
         # Background matching writes only managed tracks, even when the host media mount is writable.
-        if _batch_commit:
+        if _batch_commit or _managed_only:
             return {"ok": True, "kind": "cache", **stored}
         written = self._try_write_local_sidecar(
             canonical_key,
@@ -4017,17 +4097,22 @@ class SubtitlePlotService:
             task = active(progress=True)
             results = json.loads(task["results_json"])
             try:
-                # Keep the existing provider priority, minimum score and fallback language.
+                # Include Chinese tracks from the multilingual site before choosing a winner.
+                # A Japanese track is not downloaded unless no eligible Chinese track was found.
                 meta = self._item_meta(ck)
                 foreign_title = catalog_content_type(meta.get("content_type")) in ("anime", "western")
-                primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id not in ("avsubtitles", "subtitlecat")]
+                primary_ids = [p.provider_id for p in self.providers.all() if p.enabled_by_default
+                               and p.provider_id not in ("avsubtitles", "subtitlecat")]
                 sr = self.search_online(canonical_key=ck, provider_ids=None if foreign_title else primary_ids,
                                         stop_event=self._batch_stop)
-                match = self._best_verified(sr["items"], meta, min_score, active)
-                if not match and not foreign_title and self.providers.get("avsubtitles") is not None:
+                items = list(sr["items"])
+                multilingual = self.providers.get("avsubtitles")
+                if not foreign_title and multilingual and multilingual.enabled_by_default:
                     active()
-                    sr_jp = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"], stop_event=self._batch_stop)
-                    match = self._best_verified(sr_jp["items"], meta, min_score, active)
+                    results_av = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"],
+                                                    stop_event=self._batch_stop)
+                    items.extend(results_av["items"])
+                match = self._verified_language(items, meta, min_score, active, lang)
                 if match:
                     best, raw = match
                     active()

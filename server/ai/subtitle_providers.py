@@ -3,7 +3,7 @@
 Pre-installed & enabled by default:
   - `xunlei`: Xunlei Oracle subtitle API (`api-shoulei-ssl.xunlei.com`)
   - `javzimu`: Javzimu API (`javzimu.com`) with shared cookie-jar captcha challenge/verify flow
-  - `avsubtitles`: avsubtitles.com Japanese original-timeline subtitle source (`lang_tag="jpn"`, scored via `_jp_ratio`)
+  - `avsubtitles`: AVSubtitles movie pages, language-specific tracks and timed download forms
 
 Inherits exact metadata confidence (0..82) + 10-segment timeline content scoring (0..100),
 HMAC-signed candidate refs, and WebVTT conversion from legacy `extensions/public/subtitles/server_ext.py`.
@@ -19,6 +19,8 @@ import hmac
 import json
 import os
 import re
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +29,7 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 
 from server.plugins.site_adapters import sites
+from server.ai import subtitle_evidence as language
 
 from server.config import ProxyRouter
 from server.db.connection import utc_now_iso
@@ -72,6 +75,12 @@ def lang_rank(lang: str) -> int:
 
 
 def lang_tag_of(lang: str, name: str = "") -> str:
+    explicit = (lang or "").strip().casefold()
+    known = {"en": "eng", "eng": "eng", "english": "eng", "英语": "eng", "英文": "eng",
+             "ja": "jpn", "jp": "jpn", "jpn": "jpn", "japanese": "jpn", "日语": "jpn", "日文": "jpn",
+             "zh": "chs", "zh-hans": "chs", "zh-hant": "cht", "chinese": "chs"}
+    if explicit in known:
+        return known[explicit]
     blob = f"{lang} {name}".lower()
     if any(k in blob for k in ("双语", "chs&eng")):
         return "chs&eng"
@@ -81,7 +90,7 @@ def lang_tag_of(lang: str, name: str = "") -> str:
         return "chs"
     if any(k in blob for k in ("英", "eng", ".en.")):
         return "eng"
-    if any(k in blob for k in ("日", "jpn", ".jp.")):
+    if any(k in blob for k in ("日", "jpn", ".jp.", ".ja.")):
         return "jpn"
     return "und"
 
@@ -169,16 +178,18 @@ def content_score(
     film_sec: float = 0.0,
     site_duration: float = 0.0,
     lang_tag: str = "",
+    evidence: dict | None = None,
 ) -> dict[str, Any]:
     """Inherited legacy full content score (0..100):
       - 10-segment coverage: max 40 (+6 / -8 site_duration cross-check)
-      - Chinese cue density: max 25
+      - Target language dialogue evidence: max 25
       - Cue density per min: max 20
       - Decode health: max 15
     """
     score = 0
     reasons: list[str] = []
     n_cues = len(cues)
+    evidence = evidence or language.facts(cues)
 
     # 1. 10-segment coverage & consecutive empty run detection (1:1 legacy parity)
     seg_hits = 0
@@ -188,6 +199,8 @@ def content_score(
         for c in cues:
             s_sec = max(0.0, c.start_ms / 1000.0)
             e_sec = max(s_sec, c.end_ms / 1000.0)
+            if s_sec >= film_sec or e_sec <= s_sec:
+                continue
             b0 = max(0, min(9, int(s_sec / film_sec * 10)))
             b1 = max(0, min(9, int(e_sec / film_sec * 10)))
             for bi in range(b0, b1 + 1):
@@ -201,7 +214,7 @@ def content_score(
         seg_ratio = seg_hits / 10.0
         if seg_ratio >= 0.8:
             score += 40
-            reasons.append(f"贯穿全片（{seg_hits}/10 时间段有字幕）")
+            reasons.append(f"{seg_hits}/10 段有字幕，未逐句核对同步")
         elif seg_ratio >= 0.6:
             score += 32
             reasons.append(f"覆盖较广（{seg_hits}/10 时间段）")
@@ -224,22 +237,26 @@ def content_score(
                 reasons.append("站点片长与本地不符")
     elif n_cues > 0:
         score += 20
-        reasons.append("缺片长数据，未按时长判分")
+        reasons.append("片长未知，无法判断全片覆盖和同步")
     else:
         score -= 10
         reasons.append("解析不出字幕条目")
 
-    # 2. Language-appropriate dialogue density (`_jp_ratio` for jpn original timelines, `_cn_ratio` otherwise)
-    is_jp_track = (lang_tag or "").strip().lower() == "jpn"
-    if is_jp_track:
-        jp_cues = sum(1 for c in cues if _jp_ratio(getattr(c, "text", "")) >= 0.20)
-        cue_lang = (jp_cues / float(n_cues)) if n_cues > 0 else 0.0
+    # 2. Score the actual dialogue, keeping the old response key for existing clients.
+    ratios = evidence.get("ratios", {})
+    cue_cn = ratios.get("zh", 0)
+    if lang_tag == "eng":
+        ratio = ratios.get("en", 0) if evidence.get("language") == "en" else 0
+        score += 25 if ratio >= .8 else 20 if ratio >= .6 else 12 if ratio >= .4 else 0
+        reasons.append(f"英文对白约 {ratio:.0%}" if ratio else "没有足够的英文对白证据")
+    elif lang_tag == "jpn":
+        cue_lang = ratios.get("ja", 0)
         if cue_lang >= 0.80:
             score += 25
-            reasons.append(f"日文原轴对白完整（{int(cue_lang * 100)}%）")
+            reasons.append(f"日文原轴候选，含假名 {int(cue_lang * 100)}%，制作者和同步情况待核对")
         elif cue_lang >= 0.60:
             score += 20
-            reasons.append(f"日文原轴为主（{int(cue_lang * 100)}%）")
+            reasons.append(f"日文对白为主（{int(cue_lang * 100)}%）")
         elif cue_lang >= 0.40:
             score += 12
             reasons.append(f"部分日文对白（{int(cue_lang * 100)}%）")
@@ -248,10 +265,7 @@ def content_score(
             reasons.append(f"少量日文对白（{int(cue_lang * 100)}%）")
         else:
             reasons.append("绝大多数条目非日文")
-        cue_cn = cue_lang
     else:
-        cn_cues = sum(1 for c in cues if _cn_ratio(getattr(c, "text", "")) >= 0.15)
-        cue_cn = (cn_cues / float(n_cues)) if n_cues > 0 else 0.0
         if cue_cn >= 0.80:
             score += 25
             reasons.append(f"几乎每条都是中文（{int(cue_cn * 100)}% 条含中文）")
@@ -268,9 +282,13 @@ def content_score(
             reasons.append("绝大多数条目无中文")
 
     # 3. Cue density
-    if n_cues > 0:
-        per_min = n_cues / max(1.0, film_sec / 60.0) if film_sec > 0 else 5.0
-        if per_min >= 2.0 or film_sec <= 0:
+    count = int(evidence["dialogue"])
+    if count > 0:
+        per_min = count / max(1.0, film_sec / 60.0)
+        if film_sec <= 0:
+            score += 12
+            reasons.append(f"{count} 条有效对白，未按每分钟密度计分")
+        elif per_min >= 2.0:
             score += 20
             reasons.append(f"字幕条目充足（{n_cues} 条）")
         elif per_min >= 0.5:
@@ -282,6 +300,11 @@ def content_score(
     else:
         score -= 10
 
+    if evidence.get("longest_gap", 0) >= 180:
+        reasons.append(f"字幕中间最长约 {round(evidence['longest_gap'] / 60)} 分钟留空，请比对片源")
+    if film_sec > 0 and evidence.get("last", 0) > film_sec * 1.06 + 10:
+        reasons.append("字幕时间超出影片时长，可能属于其他剪辑")
+        score = min(score, 25)
     # 4. Decode health
     if decode_quality >= 0.5:
         score += 15
@@ -299,7 +322,7 @@ def content_score(
     if film_sec > 0 and seg_empty_run >= 3:
         if score > 45:
             score = 45
-        reasons.append(f"连续 {seg_empty_run} 个时间段无字幕，判为缺漏字幕")
+        reasons.append(f"连续 {seg_empty_run} 个时间段无字幕，请核对是否缺漏")
 
     clamped = max(0, min(100, score))
     return {
@@ -308,6 +331,7 @@ def content_score(
         "seg_hits": seg_hits,
         "seg_empty_run": seg_empty_run,
         "cn_cue_ratio": round(cue_cn, 3),
+        "language_ratio": ratios.get(language.family(lang_tag), 0),
         "reasons": reasons,
     }
 
@@ -622,18 +646,33 @@ class JavzimuSubtitleProvider(SubtitleProvider):
 
 
 class AvsubtitlesSubtitleProvider(SubtitleProvider):
-    """Built-in 3rd default subtitle provider: avsubtitles.com Japanese original-timeline source.
-
-    Used automatically as a clean fallback when Chinese sources (`xunlei`/`javzimu`) have no high-score
-    match; Japanese original timelines directly feed `analyze_chapters` (1-step Chinese chapters) and
-    support on-demand AI zh / bilingual translation.
-    """
+    """Language-specific, signed tracks. Follow the public site form in a single session."""
 
     provider_id = "avsubtitles"
-    display_name = "avsubtitles.com 日语原轴（内置）"
-    note = "日语原轴专库：无中字时自动补齐日字，支持一步拆中文章节与按需 AI 精译"
+    display_name = "AVSubtitles"
+    note = "按影片编号查找中文、日语及英语字幕。同一种语言可有多个版本。"
     enabled_by_default = True
     BASE_URL = "https://avsubtitles.com"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slot = threading.BoundedSemaphore(1)
+        self._limited_until = 0.0
+
+    def _call(self, fn, *args):
+        from server.ai.avsubtitles_site import SiteIssue
+        if not self._slot.acquire(timeout=0.5):
+            raise SiteIssue("busy", "这个来源正在处理另一份字幕，请稍后单独重试。")
+        try:
+            if self._limited_until > time.monotonic():
+                raise SiteIssue("limited", "该站暂时限制了请求，请稍后重试。")
+            return fn(self, *args)
+        except SiteIssue as exc:
+            if exc.state == "limited":
+                self._limited_until = time.monotonic() + max(90, getattr(exc, "retry_after", 0))
+            raise
+        finally:
+            self._slot.release()
 
     def _client(self, url: str, timeout: float = SEARCH_TIMEOUT) -> httpx.Client:
         kw: dict[str, Any] = {
@@ -689,9 +728,10 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                 SubtitleCandidate(
                     provider=cls.provider_id,
                     name=fname,
-                    lang="日语",
+                    lang={"jpn": "日语", "eng": "英语", "chs": "简体中文", "cht": "繁体中文"}.get(
+                        lang_tag_of("", fname), "未知"),
                     ext=ext,
-                    note="avsubtitles.com 日语原轴",
+                    note="已配置的站点直链",
                     ref_payload={"url": full},
                 )
             )
@@ -700,79 +740,13 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
         return out
 
     def search(self, query: str) -> list[SubtitleCandidate]:
+        from server.ai.avsubtitles_site import search
         q = (query or "").strip()
-        if not q:
-            return []
-        out: list[SubtitleCandidate] = []
-        view = sites(self.proxy_router)
-        base = view.origin("avsubtitles")
-        urls = [
-            view.url("avsubtitles", f"{base}/search?q={quote(q)}"),
-            view.url("avsubtitles", f"{base}/?s={quote(q)}"),
-            view.url("avsubtitles", f"{base}/{quote(q.lower())}"),
-        ]
-        saw_ok = False
-        last_err = ""
-        for u in urls:
-            try:
-                with self._client(u, timeout=SEARCH_TIMEOUT) as client:
-                    resp = client.get(u, headers={"Referer": base + "/"})
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}"
-                    continue
-                saw_ok = True
-                ctype = str(resp.headers.get("content-type") or "").lower()
-                if "json" in ctype:
-                    data = resp.json()
-                    rows = data.get("items") or data.get("data") or (data if isinstance(data, list) else [])
-                    for it in rows[:12]:
-                        if not isinstance(it, dict):
-                            continue
-                        dl = str(it.get("download_url") or it.get("url") or "").strip()
-                        if dl.startswith("/"):
-                            dl = base + dl
-                        if not dl.startswith("http"):
-                            continue
-                        ext = str(it.get("ext") or "srt").lower().lstrip(".")
-                        if ext not in ("srt", "vtt", "ass", "ssa"):
-                            ext = "srt"
-                        nm = str(it.get("name") or it.get("filename") or f"{q}.jpn.{ext}")
-                        lang = str(it.get("lang") or it.get("language") or "日语")
-                        out.append(
-                            SubtitleCandidate(
-                                provider=self.provider_id,
-                                name=nm,
-                                lang=lang,
-                                ext=ext,
-                                note="avsubtitles.com 日语原轴",
-                                site_duration=_parse_site_duration(it),
-                                ref_payload={"url": dl},
-                            )
-                        )
-                else:
-                    out.extend(self._extract_links_from_html(resp.text, q, base=base))
-                if out:
-                    break
-            except Exception as exc:
-                last_err = str(exc)[:140]
-                continue
-        if not out and not saw_ok and last_err:
-            raise RuntimeError(f"avsubtitles.com 连接受阻（{last_err}），可在「系统 → 代理通道」配置刮削代理")
-        return out
+        return self._call(search, q, SubtitleCandidate, SEARCH_TIMEOUT) if q else []
 
-    def download(self, ref_payload: dict[str, Any]) -> bytes:
-        link = str(ref_payload.get("url") or "")
-        if not link.startswith("http"):
-            raise ValueError("缺少有效 avsubtitles 字幕下载链接")
-        view = sites(self.proxy_router)
-        if "?" not in link and "#" not in link:
-            link = view.url("avsubtitles", link)
-        with self._client(link, timeout=FETCH_TIMEOUT) as client:
-            resp = client.get(link, headers={"Referer": view.origin("avsubtitles") + "/"})
-            resp.raise_for_status()
-            if len(resp.content) > MAX_SUB_BYTES:
-                raise ValueError("字幕文件超过 2 MiB 上限")
-            return resp.content
+    def download(self, ref_payload: dict[str, Any], *, progress=None) -> bytes:
+        from server.ai.avsubtitles_site import download
+        return self._call(download, ref_payload, MAX_SUB_BYTES, FETCH_TIMEOUT, progress)
 
 
 class SubtitleCatProvider(SubtitleProvider):

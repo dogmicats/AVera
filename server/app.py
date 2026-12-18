@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.creators_router import build_creators_router
 from server.api.v1.downloads import build_downloads_router
+from server.api.v1.subtitle_review import build_subtitle_review_router
 from server.api.v1.server_update import build_server_update_router
 from server.api.v1.groups_router import build_groups_router
 from server.api.v1.local_copies import build_local_copies_router
@@ -121,6 +122,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             stop_evt.set()
             # Cancelling to_thread alone still leaves the executor running a full batch.
             finish_jobs.set()
+            await asyncio.to_thread(ctx.subtitles.review.close)
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
             await asyncio.to_thread(ctx.drama_tracker.close)
             await asyncio.to_thread(ctx.pool.reviews.close)
@@ -167,6 +169,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_v1_router())
     app.include_router(build_downloads_router())
     app.include_router(build_server_update_router())
+    app.include_router(build_subtitle_review_router())
     app.include_router(build_local_copies_router())
     app.include_router(build_personal_updates_router())
     app.include_router(build_personal_memory_router())

@@ -783,19 +783,28 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/subtitles/search")
     def v1_sub_search(q: str = "", canonical_key: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if canonical_key:
+            assert_item_allowed(ctx, _user, canonical_key=canonical_key)
         return ctx.subtitles.search_online(query=q, canonical_key=canonical_key)
 
     @router.post("/subtitles/score")
     async def v1_sub_score(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        return ctx.subtitles.score_candidates(list(body.get("items") or []), canonical_key=str(body.get("canonical_key") or ""))
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.score_candidates, list(body.get("items") or []),
+                                       canonical_key=ck, owner=_user.user_id)
 
     @router.post("/subtitles/save")
     async def v1_sub_save(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
         try:
-            return ctx.subtitles.save_online_subtitle(
-                canonical_key=str(body.get("canonical_key") or ""),
+            return await asyncio.to_thread(
+                ctx.subtitles.save_online_subtitle, canonical_key=ck, _owner=_user.user_id,
                 provider=str(body.get("provider") or ""),
                 ref=str(body.get("ref") or ""),
                 lang=str(body.get("lang") or ""),
@@ -1355,9 +1364,11 @@ def build_m35_router() -> APIRouter:
     async def v1_sub_q_match(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         ck = str(body.get("canonical_key") or "")
+        assert_item_allowed(ctx, _u, canonical_key=ck)
         items = body.get("items")
         if not isinstance(items, list):
-            items = ctx.subtitles.search_online(canonical_key=ck, query=str(body.get("q") or "")).get("items", [])
+            search = await asyncio.to_thread(ctx.subtitles.search_online, canonical_key=ck, query=str(body.get("q") or ""))
+            items = search.get("items", [])
         return ctx.subtitles.queue_match(ck, items)
 
     @router.post("/subtitles/queue/confirm")

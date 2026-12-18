@@ -115,7 +115,7 @@ def test_02_avsubtitles_jp_scoring_ai_translate_and_ltx_ladder(tmp_path: Path):
     # 5. On-demand AI subtitle translation + permanent sha256 cache
     sub_dir = ctx.subtitles.subtitles_dir
     sub_dir.mkdir(parents=True, exist_ok=True)
-    ctx.subtitles._store_cached_subtitle(
+    source_track = ctx.subtitles._store_cached_subtitle(
         jp_srt.encode("utf-8"),
         canonical_key="SSIS-406",
         filename="SSIS-406.jpn.srt",
@@ -137,14 +137,21 @@ def test_02_avsubtitles_jp_scoring_ai_translate_and_ltx_ladder(tmp_path: Path):
             return True
 
         def chat_complete(self, sys_p: str, user_p: str, **kw):
+            assert kw["task_type"] == "subtitle_translate"
+            requested = json.loads(user_p)
+            assert set(requested) == {str(i) for i in range(20)}
             calls["n"] += 1
             return {"text": json.dumps({str(i): f"今天非常开心，谢谢你({i})。" for i in range(20)}, ensure_ascii=False)}
 
     ctx.subtitles.llm = _StubLLM()
+    # The public request must pin the actual source before any model invocation.
+    missing = client.post("/api/v1/subtitles/translate", headers=headers,
+                          json={"canonical_key": "SSIS-406", "mode": "bilingual"})
+    assert missing.status_code == 400 and not calls["n"]
     r1 = client.post(
         "/api/v1/subtitles/translate",
         headers=headers,
-        json={"canonical_key": "SSIS-406", "mode": "bilingual"},
+        json={"canonical_key": "SSIS-406", "source_sid": source_track["id"], "mode": "bilingual"},
     )
     assert r1.status_code == 200
     d1 = r1.json()
@@ -155,7 +162,7 @@ def test_02_avsubtitles_jp_scoring_ai_translate_and_ltx_ladder(tmp_path: Path):
     r2 = client.post(
         "/api/v1/subtitles/translate",
         headers=headers,
-        json={"canonical_key": "SSIS-406", "mode": "bilingual"},
+        json={"canonical_key": "SSIS-406", "source_sid": source_track["id"], "mode": "bilingual"},
     )
     assert r2.status_code == 200
     assert r2.json()["cached"] is True

@@ -1,3 +1,4 @@
+import { SubtitleFinder } from '@/components/SubtitleFinder';
 import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
 import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
@@ -92,7 +93,6 @@ import { MarkBadges } from '@/components/media/MarkBadges';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   clearMetaOverride,
-  compareSubtitleScores,
   createCompatCastLink,
   deleteAnnotation,
   deleteHighlightSnap,
@@ -109,11 +109,8 @@ import {
   importSubtitleUrl,
   postItemComment,
   saveMetaOverride,
-  saveOnlineSubtitle,
   saveStreamChoice,
   saveSubtitleChoice,
-  scoreOnlineSubtitles,
-  searchOnlineSubtitlesWithMeta,
   setMyRating,
   toggleFavorite,
   toggleLikeStill,
@@ -122,7 +119,7 @@ import {
   updateItemComment,
   type CompatCastLinkData,
 } from '@/api/client';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
   EmptyGlassState,
@@ -135,7 +132,7 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import { LocalPreview } from '@/components/LocalPreview';
 import { useTonight } from '@/components/Tonight';
-import type { ItemDetail, MediaFile, MediaSourceItem, StreamItem, SubtitleSearchResult } from '@/types/amane';
+import type { ItemDetail, MediaFile, MediaSourceItem, StreamItem } from '@/types/amane';
 
 const detailTabs = ['overview', 'chapters', 'stills', 'highlights', 'files', 'reviews'] as const;
 type DetailTab = typeof detailTabs[number];
@@ -3821,14 +3818,9 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
   number,
   onClose,
 }) => {
-  const navigate = useNavigate();
-  const { pushToast } = useApp();
-  const [q, setQ] = useState(number);
+  const { pushToast, authUser, transportCfg } = useApp();
   const [urlInput, setUrlInput] = useState('');
-  const [searching, setSearching] = useState(false);
-  const [scoring, setScoring] = useState(false);
-  const [results, setResults] = useState<SubtitleSearchResult[]>([]);
-  const [searchErrors, setSearchErrors] = useState<Array<{ provider: string; error: string; captcha?: boolean }>>([]);
+  const [captchaRevision, setCaptchaRevision] = useState(0);
   const [captchaId, setCaptchaId] = useState('');
   const [captchaImg, setCaptchaImg] = useState('');
   const [captchaLoading, setCaptchaLoading] = useState(false);
@@ -3860,7 +3852,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
 
   const submitInlineCaptcha = async () => {
     const answer = captchaCode.trim();
-    if (!answer || !captchaImg || captchaSubmitting || captchaLoading || searching) return;
+    if (!answer || !captchaImg || captchaSubmitting || captchaLoading) return;
     setCaptchaSubmitting(true);
     try {
       const res = await transport.request<{ ok?: boolean }>('/api/user/subtitles/captcha', {
@@ -3872,7 +3864,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
       setCaptchaImg('');
       setCaptchaCode('');
       pushToast('验证通过，正在重新搜索字幕…', 'accent');
-      await doSearch();
+      setCaptchaRevision((n) => n + 1);
     } catch {
       pushToast('验证码校验失败，请输入新验证码', 'danger');
       await loadInlineCaptcha();
@@ -3893,50 +3885,6 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
     queryKey: ['subtitles', itemId],
     queryFn: () => fetchSubtitles(itemId),
   });
-
-  const doSearch = async () => {
-    setSearching(true);
-    setScoring(false);
-    setSearchErrors([]);
-    try {
-      const res = await searchOnlineSubtitlesWithMeta(itemId, q);
-      setResults(res.items);
-      setSearchErrors(res.errors);
-      if (res.errors.some((err) => err.captcha)) await loadInlineCaptcha();
-      if (res.items.length > 0) {
-        setScoring(true);
-        try {
-          const scores = await scoreOnlineSubtitles(itemId, res.items);
-          setResults((prev) =>
-            prev
-              .map((it) => {
-                const hit = scores[it.ref];
-                return hit
-                  ? {
-                      ...it,
-                      score: hit.score,
-                      meta: hit.meta,
-                      content: hit.content,
-                      score_kind: hit.score_kind || 'meta',
-                      reasons: hit.reasons || it.reasons,
-                      detail: hit.detail,
-                    }
-                  : it;
-              })
-              .sort(compareSubtitleScores),
-          );
-        } catch {
-          // 保留元数据预估分
-        } finally {
-          setScoring(false);
-        }
-      }
-    } catch {
-      pushToast('在线搜索字幕失败', 'danger');
-    } finally {
-      setSearching(false);
-    }
-  };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4" onClick={onClose}>
@@ -4029,32 +3977,16 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
           {/* 在线搜索字幕 */}
           <div className="space-y-2.5 pt-3 border-t border-[var(--stroke)]">
             <div className="font-semibold text-[var(--text-dim)]">多源在线搜索</div>
-            <div className="flex gap-2">
-              <input
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                placeholder="输入番号搜索字幕站…"
-                className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-              />
-              <PrimaryCta size="sm" onClick={() => void doSearch()} disabled={searching || captchaLoading || captchaSubmitting}>
-                <Search className="w-3.5 h-3.5" /> {searching ? '搜索中…' : '搜字幕'}
-              </PrimaryCta>
-            </div>
-            {searchErrors.length > 0 ? (
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5">
-                {searchErrors.map((err, idx) => (
-                  <div key={`${err.provider}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
-                    <span>
-                      <strong className="uppercase">{err.provider}</strong>：{err.error}
-                    </span>
-                    {err.captcha && !captchaImg ? (
-                      <GlassCapsule size="sm" disabled={captchaLoading} onClick={() => void loadInlineCaptcha()}>
-                        {captchaLoading ? '获取中…' : '当页输入验证码'}
-                      </GlassCapsule>
-                    ) : null}
-                  </div>
-                ))}
-                {captchaImg ? (
+            <SubtitleFinder
+              key={(authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon') + '-' + itemId}
+              itemId={itemId}
+              initialQuery={number}
+              captchaRevision={captchaRevision}
+              onCaptcha={() => void loadInlineCaptcha()}
+              onSaved={() => { pushToast('已加入影片字幕，原选择已保留', 'accent'); void refetch(); }}
+            />
+            {captchaLoading ? <p role="status">正在获取验证码…</p> : null}
+            {captchaImg ? (
                   <div className="pt-2 border-t border-amber-400/20 flex flex-wrap items-center gap-2">
                     <button type="button" aria-label="点击刷新验证码" title="点击刷新验证码"
                       disabled={captchaSubmitting} onClick={() => void loadInlineCaptcha()}>
@@ -4077,63 +4009,11 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                       placeholder="输入图中验证码"
                       className="w-32 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs text-white"
                     />
-                    <PrimaryCta size="sm" disabled={!captchaCode.trim() || captchaSubmitting || searching} onClick={() => void submitInlineCaptcha()}>
+                    <PrimaryCta size="sm" disabled={!captchaCode.trim() || captchaSubmitting} onClick={() => void submitInlineCaptcha()}>
                       {captchaSubmitting ? '校验中…' : '验证并重搜'}
                     </PrimaryCta>
                   </div>
                 ) : null}
-              </div>
-            ) : null}
-            {scoring ? (
-              <div className="text-[11px] text-[var(--ink)]">正在核验前 {Math.min(results.length, 14)} 条字幕正文，核验后将自动排序…</div>
-            ) : null}
-            {results.length > 0 ? (
-              <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                {results.map((r, i) => (
-                  <div
-                    key={`${r.provider}-${r.ref}-${i}`}
-                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="text-white font-medium truncate">{r.name}</div>
-                      <div className="text-[11px] text-[var(--text-dim)] flex flex-wrap items-center gap-1.5">
-                        <span>{r.provider}</span>
-                        {r.lang ? <span>· {r.lang}</span> : null}
-                        {typeof r.score === 'number' ? (
-                          <span className="text-[var(--ink)] font-semibold tabular-nums">
-                            {r.score} 分 <span className={`rounded-full px-1.5 py-0.5 font-normal text-[10px] ${r.score_kind === 'full' ? 'bg-emerald-400/10 text-emerald-300' : 'bg-white/5 text-[var(--text-dim)]'}`}>
-                              {r.score_kind === 'full' ? '正文已验' : '仅标题初筛'}
-                            </span>
-                          </span>
-                        ) : null}
-                      </div>
-                      {Array.isArray(r.reasons) && r.reasons.length > 0 ? (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
-                          {r.reasons.map((rs, ri) => (
-                            <span
-                              key={ri}
-                              className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)]"
-                            >
-                              {rs}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                    <GlassCapsule
-                      size="sm"
-                      onClick={async () => {
-                        await saveOnlineSubtitle(itemId, r);
-                        pushToast(`已保存字幕：${r.name}`, 'accent');
-                        await refetch();
-                      }}
-                    >
-                      <Download className="w-3 h-3" /> 保存入库
-                    </GlassCapsule>
-                  </div>
-                ))}
-              </div>
-            ) : null}
           </div>
 
           {/* URL 导入 */}

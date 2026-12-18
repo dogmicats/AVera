@@ -960,7 +960,7 @@ class AuthService:
     def verify_csrf_and_origin(self, request: Request, expected_csrf: str) -> None:
         self._verify_csrf_and_origin(request, expected_csrf)
 
-    def _resolve_session(self, session_id: str, auth_mode: str) -> AuthPrincipal | None:
+    def _resolve_session(self, session_id: str, auth_mode: str, *, touch: bool = True) -> AuthPrincipal | None:
         now_iso = utc_now_iso()
         with self.db.user_db() as conn:
             row = conn.execute(
@@ -976,10 +976,11 @@ class AuthService:
                 return None
             if row["revoked_at"] or row["expires_at"] < now_iso or bool(row["is_disabled"]):
                 return None
-            conn.execute(
-                "UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ?",
-                (now_iso, session_id),
-            )
+            if touch:
+                conn.execute(
+                    "UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ?",
+                    (now_iso, session_id),
+                )
         return self._row_to_principal(
             row,
             auth_mode=auth_mode,

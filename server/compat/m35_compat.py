@@ -9,6 +9,8 @@ Security invariants enforced:
 
 from __future__ import annotations
 
+import asyncio
+
 import datetime as dt
 import json as _json
 import mimetypes
@@ -2139,6 +2141,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/subtitles/search")
     def compat_sub_search(q: str = "", item_id: int = 0, sources: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         ck = resolve_ck_by_id(ctx, item_id)[1] if item_id > 0 else ""
+        if item_id > 0:
+            assert_item_allowed(ctx, _user, item_id=item_id)
         return ctx.subtitles.search_online(query=q, canonical_key=ck, sources=[s.strip() for s in sources.split(",") if s.strip()] or None)
 
     @router.post("/subtitles/score")
@@ -2146,7 +2150,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = await request.json()
         iid = int(body.get("item_id") or 0)
         ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
-        return ctx.subtitles.score_candidates(list(body.get("items") or []), canonical_key=ck)
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.score_candidates, list(body.get("items") or []),
+                                       canonical_key=ck, owner=_user.user_id)
 
     @router.get("/subtitles/captcha")
     def compat_sub_captcha_get(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2177,9 +2184,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         if iid <= 0:
             raise HTTPException(status_code=422, detail="item_id 必填")
         _, ck = resolve_ck_by_id(ctx, iid)
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
         try:
-            return ctx.subtitles.save_online_subtitle(
-                canonical_key=ck,
+            return await asyncio.to_thread(
+                ctx.subtitles.save_online_subtitle, canonical_key=ck, _owner=_user.user_id,
                 provider=str(body.get("provider") or ""),
                 ref=str(body.get("ref") or ""),
                 lang=str(body.get("lang") or ""),
