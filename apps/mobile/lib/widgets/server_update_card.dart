@@ -22,10 +22,13 @@ class _SessionServerUpdate extends StatefulWidget {
   State<_SessionServerUpdate> createState() => _ServerUpdateState();
 }
 
-class _ServerUpdateState extends State<_SessionServerUpdate> {
+class _ServerUpdateState extends State<_SessionServerUpdate>
+    with WidgetsBindingObserver {
   static const _path = '/api/v1/update/server';
+  static const _enrollPath = '/api/v1/update/enrollment';
   static const _poll = Duration(seconds: 5);
   static const _terminal = {'complete', 'cancelled', 'restored', 'failed'};
+  static const _enrollStates = {'ready', 'prepared', 'busy', 'unsupported'};
   static const _busyMap = {
     'transfer': '取回或入库',
     'generation': '内容生成',
@@ -48,6 +51,8 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
   static final _cnRe = RegExp(r'[\u4e00-\u9fff]');
 
   Timer? _timer;
+  Timer? _expiryTimer;
+  bool _background = false;
   Map<String, dynamic>? _data;
   bool _loaded = false, _loading = false, _submitting = false, _hidden = false;
   bool _unsupported = false,
@@ -56,19 +61,53 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
       _offline = false;
   bool _confirmRb = false, _showNotes = false;
   int _seq = 0, _retry = 0;
-  String _notice = '';
+  String _notice = '', _enrollAction = '', _lastInstance = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_valid()) _load();
+      if (_valid() && !_background) _load();
     });
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_valid()) {
+      _timer?.cancel();
+      _expiryTimer?.cancel();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _background =
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden;
+    if (_background) {
+      _timer?.cancel();
+      _expiryTimer?.cancel();
+      return;
+    }
+    if (state == AppLifecycleState.resumed &&
+        _valid() &&
+        !_hidden &&
+        !_unsupported &&
+        !_authLost &&
+        !_submitting) {
+      // Another device can also schedule or cancel while this client is away.
+      _load(silent: true);
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _expiryTimer?.cancel();
     super.dispose();
   }
 
@@ -94,10 +133,31 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
   bool _canCreate(Map<String, dynamic>? d) =>
       d?['paired'] == true &&
       (_jobState(d).isEmpty || _terminal.contains(_jobState(d)));
+  Map<String, dynamic>? _enrollment(Map<String, dynamic>? d) {
+    if (d == null || d['paired'] != false) return null;
+    final e = _map(d['enrollment']);
+    if (e == null) return null;
+    final st = _str(e['state']).toLowerCase();
+    return _enrollStates.contains(st) ? e : null;
+  }
+
+  String _enrollState(Map<String, dynamic>? d) =>
+      _str(_enrollment(d)?['state']).toLowerCase();
+  bool _isPrepared(Map<String, dynamic>? d) => _enrollState(d) == 'prepared';
+
+  String _formatExpiry(Map<String, dynamic> e) {
+    final sec = _int(e['expires']);
+    if (sec <= 0 || sec > 253402300799) return '';
+    final dt =
+        DateTime.fromMillisecondsSinceEpoch(sec * 1000, isUtc: true).toLocal();
+    String p2(int n) => n.toString().padLeft(2, '0');
+    return '${p2(dt.month)}/${p2(dt.day)} ${p2(dt.hour)}:${p2(dt.minute)}（本机时间）';
+  }
+
   String _jobLabel(Map<String, dynamic> job) => switch (_str(job['state'])) {
     'complete' => '已完成',
     'cancelled' => '已取消',
-    'restored' => '已回退',
+    'restored' => '已恢复',
     'failed' => '未完成',
     'rescue' => '需人工处理',
     _ => job['scheduled'] == true ? '已预约' : '进行中',
@@ -134,40 +194,81 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
 
   void _schedule() {
     _timer?.cancel();
-    if (_valid() && !_hidden && !_unsupported && !_authLost)
+    if (!_background && _valid() && !_hidden && !_unsupported && !_authLost)
       _timer = Timer(_poll, () {
         if (_valid()) _load(silent: true);
       });
   }
 
+  void _scheduleExpiry(Map<String, dynamic>? d) {
+    _expiryTimer?.cancel();
+    if (_background ||
+        !_valid() ||
+        _hidden ||
+        _unsupported ||
+        _authLost ||
+        _submitting ||
+        _verifying ||
+        _offline ||
+        _isActive(d) ||
+        !_isPrepared(d)) {
+      return;
+    }
+    final raw = _enrollment(d)?['remaining_seconds'];
+    if (raw is! num || !raw.isFinite) return;
+    final remaining = raw.toInt();
+    if (remaining < 0 || remaining > 1800) return;
+    _expiryTimer = Timer(Duration(seconds: remaining + 1), () {
+      if (_valid() && !_submitting && _isPrepared(_data)) {
+        _load(silent: true);
+      }
+    });
+  }
+
   void _apply(Map<String, dynamic> res) {
     final copy = Map<String, dynamic>.from(res);
+    final nextInst = _str(copy['instance']);
+    final switched =
+        _lastInstance.isNotEmpty &&
+        nextInst.isNotEmpty &&
+        _lastInstance != nextInst;
+    _lastInstance = nextInst;
     setState(() {
       _data = copy;
       _loaded = true;
+      _submitting = false;
+      _enrollAction = '';
       _retry = 0;
       _notice = '';
       _unsupported = _authLost = _verifying = _offline = false;
-      if (!_canCreate(copy) || _map(copy['rollback']) == null)
+      if (switched) _showNotes = false;
+      if (switched || !_canCreate(copy) || _map(copy['rollback']) == null)
         _confirmRb = false;
     });
-    if (_isActive(copy))
+    if (_isActive(copy)) {
+      _expiryTimer?.cancel();
       _schedule();
-    else
+    } else {
       _timer?.cancel();
+      _scheduleExpiry(copy);
+    }
   }
 
-  void _onError(Object err, {required bool write}) {
+  void _onError(Object err, {required bool write, bool enrollment = false}) {
     final code = err is ApiException ? err.statusCode : 0;
     if (code == 403) {
       _timer?.cancel();
+      _expiryTimer?.cancel();
       setState(() => _hidden = true);
       return;
     }
     if (code == 401) {
       _timer?.cancel();
+      _expiryTimer?.cancel();
       setState(() {
         _authLost = true;
+        _data = null;
+        _showNotes = _confirmRb = false;
         _verifying = false;
         _notice = '登录状态已失效，请重新登录后查看。';
       });
@@ -177,6 +278,7 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
         _data == null &&
         (code == 404 || code == 405 || code == 501)) {
       _timer?.cancel();
+      _expiryTimer?.cancel();
       setState(() {
         _unsupported = true;
         _verifying = false;
@@ -185,13 +287,15 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
       return;
     }
     if (write) {
+      _expiryTimer?.cancel();
       setState(() {
         _verifying = true;
-        _notice = '正在核对是否已受理，不会重复提交。';
+        _notice = enrollment ? '正在核对接入准备状态，不会重复提交。' : '正在核对是否已受理，不会重复提交。';
       });
       _schedule();
       return;
     }
+    _expiryTimer?.cancel();
     final keep = _verifying || _isActive(_data) || _retry < 6;
     setState(() {
       _offline = true;
@@ -208,10 +312,11 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
     if (!_valid() ||
         _submitting ||
         _hidden ||
-        (silent && (_loading || _unsupported || _authLost)))
+        (silent && (_background || _loading || _unsupported || _authLost)))
       return;
     final seq = ++_seq;
     _timer?.cancel();
+    _expiryTimer?.cancel();
     final api = AveraAppScope.of(context).api;
     if (!silent) setState(() => _loading = true);
     try {
@@ -238,8 +343,11 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
   Future<void> _submit(String action) async {
     final d = _data;
     if (!_valid() ||
+        _authLost ||
+        _background ||
         _submitting ||
         _verifying ||
+        _offline ||
         d == null ||
         d['paired'] != true)
       return;
@@ -264,9 +372,11 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
     if ((isNew && target.isEmpty) || (!isNew && jobId.isEmpty)) return;
     final seq = ++_seq;
     _timer?.cancel();
+    _expiryTimer?.cancel();
     final api = AveraAppScope.of(context).api;
     setState(() {
       _submitting = true;
+      _loading = false;
       _confirmRb = false;
       _notice = '';
     });
@@ -294,7 +404,63 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
     } catch (e) {
       if (_valid() && seq == _seq) _onError(e, write: true);
     } finally {
-      if (_valid() && seq == _seq) setState(() => _submitting = false);
+      if (_valid() && seq == _seq && _submitting) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  Future<void> _submitEnrollment(String action) async {
+    final d = _data;
+    if (!_valid() ||
+        _authLost ||
+        _background ||
+        _submitting ||
+        _verifying ||
+        _offline ||
+        d == null ||
+        d['paired'] == true) {
+      return;
+    }
+    final st = _enrollState(d);
+    if (action == 'prepare' && st != 'ready') return;
+    if (action == 'cancel' && st != 'prepared') return;
+    final seq = ++_seq;
+    _timer?.cancel();
+    _expiryTimer?.cancel();
+    final api = AveraAppScope.of(context).api;
+    setState(() {
+      _submitting = true;
+      _loading = false;
+      _enrollAction = action;
+      _notice = '';
+    });
+    try {
+      final res = await api.postJson(
+        _enrollPath,
+        body: <String, dynamic>{'action': action},
+      );
+      if (!_valid() || seq != _seq) return;
+      if (res['paired'] is bool) {
+        _apply(res);
+      } else {
+        setState(() {
+          _verifying = true;
+          _notice = '正在核对接入准备状态，不会重复提交。';
+        });
+        _schedule();
+      }
+    } catch (e) {
+      if (_valid() && seq == _seq) _onError(e, write: true, enrollment: true);
+    } finally {
+      if (_valid() &&
+          seq == _seq &&
+          (_submitting || _enrollAction.isNotEmpty)) {
+        setState(() {
+          _submitting = false;
+          _enrollAction = '';
+        });
+      }
     }
   }
 
@@ -340,6 +506,16 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
     ),
   );
 
+  bool _sameFailedTarget(
+    Map<String, dynamic>? job,
+    Map<String, dynamic>? offer,
+  ) {
+    final target = _str(offer?['target']);
+    return (job?['state'] == 'failed' || job?['state'] == 'restored') &&
+        RegExp(r'^[0-9a-f]{64}$').hasMatch(target) &&
+        job?['target'] == target;
+  }
+
   (String, Color) _subtitle(Color ink) {
     if (_unsupported) return ('当前服务器暂不支持在线更新', AveraTokens.textFaint);
     if (_authLost) return ('登录状态已失效', AveraTokens.danger);
@@ -350,17 +526,30 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
         AveraTokens.textFaint,
       );
     final cur = _str(d['current']), pre = cur.isNotEmpty ? '当前 $cur · ' : '';
-    if (d['paired'] != true)
-      return ('未接入更新服务或配对已中断 · 展开查看指引', AveraTokens.danger);
+    if (_verifying || _offline) return ('正在重新连接并核对进度…', AveraTokens.gold);
+    if (d['paired'] != true) {
+      return switch (_enrollState(d)) {
+        'prepared' => ('${pre}等待本机安装器接入', ink),
+        'ready' => ('${pre}尚未接入 · 可准备一次接入', ink),
+        'busy' => ('${pre}当前繁忙 · 稍后再接入', AveraTokens.gold),
+        'unsupported' => ('${pre}当前安装需手动更新', AveraTokens.textFaint),
+        _ => ('未接入更新服务或配对已中断 · 展开查看指引', AveraTokens.danger),
+      };
+    }
     final job = _map(d['job']), st = _str(job?['state']);
     if (st == 'rescue') return ('需人工处理 · 展开查看下一步', AveraTokens.danger);
-    if (_verifying || _offline) return ('正在核对或只读重连服务器…', AveraTokens.gold);
     if (job != null && _isActive(d))
       return (
         '${_jobLabel(job)} · ${_str(job['version']).isNotEmpty ? '目标 ${_str(job['version'])}' : '请稍候'}',
         ink,
       );
     final avail = _map(d['available']), avVer = _str(avail?['version']);
+    if (_sameFailedTarget(job, avail)) {
+      return (
+        st == 'restored' ? '已恢复原版本 · 当前 $cur' : '上次升级未完成 · 当前 $cur',
+        AveraTokens.gold,
+      );
+    }
     if (avail != null && _str(avail['target']).isNotEmpty)
       return ('${pre}可更新至 ${avVer.isNotEmpty ? avVer : '新版本'}', ink);
     if (job != null && st.isNotEmpty)
@@ -392,11 +581,16 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
         isSched = job?['scheduled'] == true;
     final avail = paired ? _map(d?['available']) : null,
         hasAvail = avail != null && _str(avail['target']).isNotEmpty;
+    final retry = _sameFailedTarget(job, avail);
     final rb = paired ? _map(d?['rollback']) : null,
         hasRb = rb != null && _str(rb['target']).isNotEmpty;
+    final enroll = _enrollment(d),
+        enrollSt = _enrollState(d),
+        enrollMsg = _str(enroll?['message']),
+        enrollExpiry = enroll != null ? _formatExpiry(enroll) : '';
     final canCreate = _canCreate(d),
         busy = _loading || _submitting,
-        locked = busy || _verifying;
+        locked = busy || _verifying || _offline || _authLost;
     final (subText, subColor) = _subtitle(pal.ink);
     final head = [
       if (srv.isNotEmpty) srv,
@@ -492,7 +686,7 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
                   c: AveraTokens.textFaint,
                 ),
               ),
-            if (!paired)
+            if (!paired && enroll == null)
               _box(pal.cardHi, AveraTokens.danger, [
                 _txt(
                   '未接入更新服务或配对已中断',
@@ -501,6 +695,114 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
                   w: FontWeight.w600,
                 ),
                 _txt(_pairHint(d), sz: 12),
+              ]),
+            if (!paired && enrollSt == 'ready')
+              _box(pal.cardHi, AveraTokens.stroke, [
+                _txt(
+                  srv.isNotEmpty ? '接入「$srv」' : '接入这台服务器',
+                  sz: 12.5,
+                  c: AveraTokens.textPrimary,
+                  w: FontWeight.w600,
+                ),
+                if (enrollMsg.isNotEmpty || topMsg.isNotEmpty)
+                  _txt(
+                    enrollMsg.isNotEmpty ? enrollMsg : topMsg,
+                    sz: 12,
+                    c: AveraTokens.textPrimary,
+                  ),
+                _txt('先准备一份有效期 30 分钟的许可，仅用于当前这台服务器，不会重启、下载或升级。', sz: 11.5),
+                _txt('首次接入需要在运行服务器的设备上使用同版本安装器。没有安装器时，仍可手动更新和备份。', sz: 11.5),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _act(
+                      _enrollAction == 'prepare' ? '正在准备…' : '准备接入',
+                      pal.ink,
+                      locked ? null : () => _submitEnrollment('prepare'),
+                    ),
+                  ],
+                ),
+              ]),
+            if (!paired && enrollSt == 'prepared')
+              _box(pal.cardHi, AveraTokens.stroke, [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _txt(
+                      srv.isNotEmpty ? '等待「$srv」本机安装器' : '等待本机安装器',
+                      sz: 12.5,
+                      c: AveraTokens.textPrimary,
+                      w: FontWeight.w600,
+                    ),
+                    _txt('已准备', sz: 11.5, c: pal.ink, w: FontWeight.w600),
+                  ],
+                ),
+                if (enrollExpiry.isNotEmpty)
+                  _txt(
+                    '有效期至 $enrollExpiry',
+                    sz: 11.5,
+                    c: pal.ink,
+                    w: FontWeight.w600,
+                  ),
+                if (enrollMsg.isNotEmpty)
+                  _txt(enrollMsg, sz: 12, c: AveraTokens.textPrimary),
+                _txt(
+                  '等播放和后台任务结束，在服务器本机正常退出原服务。使用同版本安装器接入已有安装，安装器会验证签名、自动备份并试运行。',
+                  sz: 11.5,
+                ),
+                _txt(
+                  '许可过期可以重新准备。没有配套安装器时，保留原有的启动与备份方式。',
+                  sz: 11,
+                  c: AveraTokens.textFaint,
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _act(
+                      _enrollAction == 'cancel' ? '正在撤销…' : '撤销准备',
+                      AveraTokens.danger,
+                      locked ? null : () => _submitEnrollment('cancel'),
+                    ),
+                  ],
+                ),
+              ]),
+            if (!paired && enrollSt == 'busy')
+              _box(pal.cardHi, AveraTokens.gold, [
+                _txt(
+                  '稍后再接入',
+                  sz: 12.5,
+                  c: AveraTokens.gold,
+                  w: FontWeight.w600,
+                ),
+                _txt(
+                  enrollMsg.isNotEmpty
+                      ? enrollMsg
+                      : (topMsg.isNotEmpty
+                          ? topMsg
+                          : '当前服务器有任务正在进行，请等待任务结束后刷新再试。'),
+                  sz: 12,
+                ),
+              ]),
+            if (!paired && enrollSt == 'unsupported')
+              _box(pal.cardHi, AveraTokens.stroke, [
+                _txt(
+                  '当前安装仍需手动更新',
+                  sz: 12.5,
+                  c: AveraTokens.textPrimary,
+                  w: FontWeight.w600,
+                ),
+                _txt(
+                  enrollMsg.isNotEmpty
+                      ? enrollMsg
+                      : (topMsg.isNotEmpty
+                          ? topMsg
+                          : '当前安装方式暂不支持自动接入，请保留原有更新与手动备份方式。'),
+                  sz: 12,
+                ),
               ]),
             if (paired && topMsg.isNotEmpty && topMsg != jobMsg)
               _box(pal.cardHi, AveraTokens.stroke, [_txt(topMsg, sz: 12)]),
@@ -574,7 +876,7 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
                   children: [
                     Expanded(
                       child: _txt(
-                        '可更新至 $avVer',
+                        retry ? '上次未成功的版本 $avVer' : '可更新至 $avVer',
                         sz: 13,
                         c: AveraTokens.textPrimary,
                         w: FontWeight.w600,
@@ -589,19 +891,26 @@ class _ServerUpdateState extends State<_SessionServerUpdate> {
                   ],
                 ),
                 if (_showNotes && avNotes.isNotEmpty) _txt(avNotes),
-                _txt('立即升级仍会等待服务器安全空闲后执行。', sz: 11, c: AveraTokens.textFaint),
+                if (retry)
+                  _txt(
+                    '可以等待修复，也可以在排除原因后重试。不会自动重试。',
+                    sz: 12,
+                    c: AveraTokens.textPrimary,
+                  )
+                else if (canCreate)
+                  _txt('播放和后台任务结束后才会切换版本。', sz: 11, c: AveraTokens.textFaint),
                 if (canCreate)
                   Wrap(
                     spacing: 6,
                     runSpacing: 4,
                     children: [
                       _act(
-                        '立即升级',
+                        retry ? '重试此版本' : '立即升级',
                         pal.ink,
                         locked ? null : () => _submit('upgrade'),
                       ),
                       _act(
-                        '今晚空闲时升级',
+                        retry ? '今晚空闲时重试' : '今晚空闲时升级',
                         pal.ink,
                         locked ? null : () => _submit('schedule'),
                       ),
