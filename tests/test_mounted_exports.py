@@ -73,6 +73,8 @@ def test_single_paired_copy(api, tmp_path, sample, monkeypatch, outcome):
         assert not out["can_discard"] and c.post(f"{BASE}/{job['job_id']}/discard").status_code == 409
         return
     assert out["state"] == "ready", out
+    assert out["timing"]["elapsed_ms"] > 0 and "observed_bytes" not in out["timing"]
+    assert out["timing"] == info(c, iid)["jobs"][0]["timing"]
     movies = list(dest.rglob("*.mp4"))
     assert len(movies) == 1 and movies[0].read_bytes() == sample and not list(dest.rglob("*.srt"))
     assert len(info(c, iid)["sources"]) == 2

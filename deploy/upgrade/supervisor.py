@@ -29,13 +29,14 @@ class Release:
     manifest: bytes
     signature: bytes
 
-    def check(self, key: Ed25519PublicKey, arch: str, target: str, current: str) -> None:
+    def check(self, key: Ed25519PublicKey, arch: str, target: str, current: str, *, rollback=False) -> None:
         key.verify(self.signature, self.manifest)
         desc = json.loads(self.manifest)
-        if (set(desc) != {"product", "arch", "target", "from", "expires"}
+        required = {"product", "arch", "target", "from", "expires"}
+        if (set(desc) not in (required, required | {"version", "notes", "format", "schema"})
                 or desc["product"] != "AVera" or desc["arch"] != arch
                 or desc["target"] != target or type(desc["from"]) is not list
-                or current not in desc["from"] or type(desc["expires"]) is not int
+                or not rollback and current not in desc["from"] or type(desc["expires"]) is not int
                 or desc["expires"] <= time.time()):
             raise ValueError("incompatible")
         if not self.artifact.is_file() or self.artifact.resolve() != self.artifact:
@@ -55,7 +56,7 @@ class Runtime(Protocol):
     def current(self) -> str: ...
     def rehearse(self, job: str, target: str) -> None: ...
     def activity(self) -> dict[str, int]: ...
-    def fence(self, job: str) -> None: ...
+    def fence(self, job: str) -> bool | None: ...
     def snapshot(self, job: str, current: str) -> None: ...
     def trial(self, job: str, target: str) -> None: ...
     def validate(self, job: str, version: str) -> None: ...
@@ -118,7 +119,8 @@ class Supervisor:
         with self._write() as db:
             return self._last(db)
 
-    def request(self, instance, owner, target, *, start=0, stop=0, nightly: NightWindow | None = None):
+    def request(self, instance, owner, target, *, start=0, stop=0, nightly: NightWindow | None = None,
+                expected: tuple[str, int] | None = None):
         """Authenticated installer adapter supplies principal and the server's approved UTC window."""
         if (instance != self.instance or type(owner) is not int or owner < 1 or not isinstance(target, str)
                 or not _DIGEST.fullmatch(target) or target not in self.releases
@@ -137,6 +139,8 @@ class Supervisor:
                 if last["target"] == target:
                     return last
                 raise ValueError("busy")
+            if expected is not None and expected != ((last["id"], last["revision"]) if last else ("", 0)):
+                raise ValueError("changed")
             before = self.runtime.current()
             if not _DIGEST.fullmatch(before) or before == target:
                 raise ValueError("version")
@@ -175,11 +179,13 @@ class Supervisor:
                        (json.dumps(asdict(nightly)) if nightly else None, start, stop, int(time.time()), job_id))
             return self._last(db)
 
-    def cancel(self, instance, owner, job_id):
+    def cancel(self, instance, owner, job_id, *, revision=None):
         job = self.status()
         if (instance != self.instance or not job or job["id"] != job_id
                 or type(owner) is not int or not self.runtime.authorized(owner, job["target"])):
             raise PermissionError()
+        if revision is not None and (type(revision) is not int or revision != job["revision"]):
+            raise ValueError("changed")
         if job["state"] not in _CANCELLABLE:
             raise ValueError("handover")
         try:
@@ -192,7 +198,11 @@ class Supervisor:
         if (not self.runtime.authorized(job["owner"], target)
                 or self.runtime.current() != job["previous"]):
             raise ValueError("changed")
-        self.releases[target].check(self.key, self.arch, target, job["previous"])
+        # An older release cannot have predicted a future package digest. A rollback uses
+        # the signed forward edge, the exact local checkpoint and equal schema versions.
+        reverse = getattr(self.runtime, "reverse_edge", None)
+        self.releases[target].check(self.key, self.arch, target, job["previous"],
+                                    rollback=bool(reverse and reverse(job["previous"], target)))
 
     def _busy(self):
         try:
@@ -279,7 +289,9 @@ class Supervisor:
                 return
             self._mark(job, "fencing")
             try:
-                self.runtime.fence(uid)
+                if self.runtime.fence(uid) is False:
+                    self._mark(job, "waiting", {"handover": 1})
+                    return
                 self._check(job)
                 if self._busy() or not window_open():
                     self.runtime.serve(uid, job["previous"])

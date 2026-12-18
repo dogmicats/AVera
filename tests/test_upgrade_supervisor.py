@@ -67,8 +67,8 @@ class Engine:
 
 @pytest.fixture
 def update(tmp_path):
-    path = tmp_path.resolve()
-    (path / "db").mkdir()
+    path = tmp_path.resolve() / "installer"
+    (path / "db").mkdir(parents=True)
     for name in DATABASES:
         with closing(sqlite3.connect(path / "db" / name)) as db:
             db.execute("CREATE TABLE edits(v TEXT)")

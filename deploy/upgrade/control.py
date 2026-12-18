@@ -1,0 +1,192 @@
+"""Installer-side, instance-bound update controls. This module does not run in AVera."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import socketserver
+import sqlite3
+import threading
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from server.upgrade_wire import Pair, session_digest
+
+from .supervisor import Supervisor
+from .windows import NightWindow
+
+_MESSAGES = {
+    "scheduled": "已安排升级，将在空闲时继续。可以离开此页。",
+    "waiting": "已有任务正在进行，结束后会自动继续。",
+    "preparing": "正在检查新版和恢复条件，原服务仍可使用。",
+    "fencing": "正在做最后核对，连接可能短暂中断。",
+    "snapshot": "正在自动备份并检查恢复点。",
+    "trial": "正在验证新版能否启动和读取原有资料。",
+    "committed": "检查通过，正在恢复连接。",
+    "complete": "已完成切换，可以继续使用。",
+    "cancelled": "已取消本次安排，原服务保持不变。",
+    "restored": "新版未通过检查，已恢复原版本。",
+    "failed": "准备未通过，原服务保持不变。请检查安装包、权限和可用空间。",
+    "restoring": "本次切换未通过核对，正在恢复原版本。",
+    "rescue": "无法确认服务已恢复。请在安装设备上打开升级服务的恢复检查，保留现有数据。",
+}
+_BUSY = {"playback": "播放或投屏", "transfer": "传输或入库", "receipt": "等待核对的回执",
+         "generation": "内容生成", "maintenance": "片库维护", "unknown": "尚未确认的活动"}
+
+
+@dataclass(frozen=True)
+class Edition:
+    target: str
+    version: str
+    notes: str = ""
+
+    def public(self):
+        return {"target": self.target, "version": self.version, "notes": self.notes}
+
+
+def administrator(user_db: Path, owner: int, session: str | None = None) -> bool:
+    """Check current role and an optional opaque login proof. Do not renew the session."""
+    if not user_db.is_file() or user_db.resolve() != user_db or type(owner) is not int or owner < 1:
+        return False
+    query = "SELECT 1 FROM users u WHERE u.id=? AND u.role='admin' AND u.is_disabled=0"
+    values = [owner]
+    if session is not None:
+        query += """ AND EXISTS (SELECT 1 FROM device_sessions d WHERE d.user_id=u.id
+                    AND COALESCE(d.revoked_at,'')='' AND julianday(d.expires_at)>julianday('now')
+                    AND session_digest(d.session_id)=?)"""
+        values.append(session)
+    with closing(sqlite3.connect(user_db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.create_function("session_digest", 1, session_digest)
+        return bool(conn.execute(query, values).fetchone())
+
+
+class Controls:
+    """Only locally verified offers can be selected. Public input never becomes an installer path."""
+
+    def __init__(self, engine: Supervisor, name: str, night: NightWindow, editions: list[Edition],
+                 authorize, offers):
+        self.engine, self.name, self.night = engine, name, night
+        self.instance = engine.instance
+        self.by_hash = {r.target: r for r in editions}
+        self.authorize, self.offers = authorize, offers
+        self.lock = threading.Lock()
+        self.night.bounds(time.time())
+
+    def _title(self, target):
+        return self.by_hash[target].version if target in self.by_hash else "已锁定的版本"
+
+    def _window(self, stamp):
+        if not stamp:
+            return ""
+        return datetime.fromtimestamp(stamp, ZoneInfo(self.night.zone)).strftime("%Y-%m-%d %H:%M %z")
+
+    def _job(self, job):
+        if not job:
+            return None
+        state = job["state"]
+        reason = json.loads(job["reason"])
+        busy = {k: n for k, n in reason.items() if k in _BUSY and type(n) is int and n > 0}
+        message = _MESSAGES[state]
+        if state == "waiting":
+            if reason.get("window"):
+                message = "等待预约时段，错过后会顺延到下一晚。" if job["schedule"] else "等待指定时段，请检查预约时间。"
+            elif busy:
+                message = "正在等待" + "、".join(f"{_BUSY[k]} {n} 项" for k, n in busy.items()) + "。安全后自动继续。"
+            else:
+                message = "交接时发现新的活动，将在空闲时继续。"
+        return dict(id=job["id"], target=job["target"], version=self._title(job["target"]),
+                    state=state, revision=job["revision"], scheduled=bool(job["stop"]),
+                    start_at=self._window(job["start"]), stop_at=self._window(job["stop"]),
+                    message=message, busy=busy, can_cancel=state in ("scheduled", "waiting", "preparing"),
+                    can_reschedule=state in ("scheduled", "waiting"),
+                    backup_verified=state in ("trial", "committed", "complete"))
+
+    def _select(self):
+        current = self.engine.runtime.current()
+        upcoming, previous = self.offers(current)
+        def allowed(key):
+            if key and key != current and key in self.engine.releases and key in self.by_hash:
+                return self.by_hash[key].public()
+            return None
+        return current, allowed(upcoming), allowed(previous)
+
+    def status(self):
+        current, upcoming, previous = self._select()
+        def hm(n):
+            return f"{n // 60:02d}:{n % 60:02d}"
+        job = self._job(self.engine.status())
+        return dict(paired=True, instance=self.engine.instance, server_name=self.name,
+                    current=self._title(current), reason="", zone=self.night.zone,
+                    night=hm(self.night.start_minute) + " – " + hm(self.night.end_minute),
+                    message="切换前自动备份。仍有播放或后台任务时会等待。" if upcoming
+                    else "暂时没有可安装的新版。", available=upcoming, rollback=previous, job=job)
+
+    def _change(self, owner, change):
+        if (type(change) is not dict or set(change) != {"action", "instance", "target", "revision", "job_id"}
+                or change["instance"] != self.engine.instance or type(change["revision"]) is not int
+                or change["revision"] < 0 or type(change["job_id"]) is not str
+                or not re.fullmatch("(?:[a-f0-9]{32})?", change["job_id"])
+                or type(change["target"]) is not str or not re.fullmatch("[a-f0-9]{64}", change["target"])):
+            raise ValueError("request")
+        verb, target, job_id, rev = (change[k] for k in ("action", "target", "job_id", "revision"))
+        instance = self.engine.instance
+        if verb in ("upgrade", "schedule", "rollback"):
+            _, upcoming, previous = self._select()
+            choice = previous if verb == "rollback" else upcoming
+            if not choice or choice["target"] != target:
+                raise ValueError("edition")
+            self.engine.request(instance, owner, target, nightly=self.night if verb == "schedule" else None,
+                                expected=(job_id, rev))
+            return
+        latest = self.engine.status()
+        if not latest or latest["target"] != target or not job_id:
+            raise ValueError("changed")
+        if verb == "cancel":
+            self.engine.cancel(instance, owner, job_id, revision=rev)
+        elif verb in ("now", "tonight"):
+            self.engine.reschedule(instance, owner, job_id, rev, self.night if verb == "tonight" else None)
+        else:
+            raise ValueError("command")
+
+    def handle(self, owner, session, change):
+        with self.lock:
+            if not self.authorize(owner, session):
+                raise PermissionError()
+            if change is not None:
+                self._change(owner, change)
+            return self.status()
+
+
+@contextmanager
+def listen(pair: Pair, control):
+    """Start an installer-owned loopback or Unix socket, never an HTTP management port."""
+    if control.instance != pair.instance:
+        raise ValueError("wrong instance")
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                pair.answer(self.request, control.handle)
+            except Exception:
+                # Never log application frames, session proofs, or exception detail.
+                return
+
+    kind = socketserver.TCPServer if pair.port else socketserver.UnixStreamServer
+    with kind(pair.address, Handler) as server:
+        if not pair.port:
+            os.chmod(pair.address, 0o600)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+            if not pair.port:
+                Path(pair.address).unlink(missing_ok=True)

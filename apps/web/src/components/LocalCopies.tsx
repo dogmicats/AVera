@@ -1,3 +1,4 @@
+import { CopyTiming } from './CopyTiming';
 // Shared "手动入库" presentation for the existing detail and organizer entry points.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -889,7 +890,7 @@ export const LocalCopyJobCard: React.FC<{
       ].join(' ')}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+        <div className="flex items-start gap-2.5 min-w-0 flex-[1_1_16rem]">
           {selectable && onToggleSelect ? (
             <label className="pt-0.5 shrink-0 cursor-pointer">
               <input
@@ -963,6 +964,7 @@ export const LocalCopyJobCard: React.FC<{
                 <span className="text-[10px] text-[var(--text-faint)] tabular-nums">· {updatedAtText}</span>
               ) : null}
             </div>
+            <CopyTiming timing={job.timing} />
           </div>
         </div>
 

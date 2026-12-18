@@ -10,6 +10,7 @@ import '../widgets/local_copies.dart';
 import '../widgets/media_warmup.dart';
 import '../widgets/recent_preview.dart';
 import '../widgets/vision_engine.dart';
+import '../widgets/server_update_card.dart';
 import '../widgets/glass_kit.dart';
 import 'player_page.dart';
 
@@ -631,6 +632,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     const MediaWarmupCard(),
                     const SizedBox(height: 12),
                     const LocalCopiesEntryCard(),
+                    const SizedBox(height: 12),
+                    const ServerUpdateCard(),
                   ],
 
                   // 6. Dual-Track User Changelog

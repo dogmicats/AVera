@@ -63,7 +63,8 @@ import {
   fetchSearchAliases,
 } from '@/api/client';
 import { BatchAiBackfillPanels } from '@/components/admin/BatchAiBackfillPanels';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { ServerUpdatePanel } from '@/components/admin/ServerUpdatePanel';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -205,6 +206,7 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'plugins-userscript', title: '浏览器油猴伴侣脚本', desc: '安装油猴脚本，在浏览网页时一键查库、标记想看与推送编号', section: 'AI 与扩展 · 油猴伴侣', keywords: ['油猴', '脚本', '浏览器', '伴侣', 'tampermonkey', 'userscript'], action: { kind: 'tab', tab: 'plugins', sub: 'userscript' } },
   { id: 'system-users', title: '成员账号、分库权限与在线设备', desc: '新建/停用成员、分配可见片库、查看在线设备并踢下线', section: '系统 · 成员与设备', keywords: ['成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'system' } },
   { id: 'system-proxy', title: '全局网络代理与外网连接', desc: '配置 HTTP / SOCKS5 代理地址与局域网/公网访问设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口'], action: { kind: 'tab', tab: 'system' } },
+  { id: 'system-updates', title: '服务器版本与更新', desc: '查看新版、安排升级或恢复上一版本', section: '系统 · 版本与更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'system' } },
   { id: 'system-backup', title: '数据备份、恢复与存储占用', desc: '手动/自动备份个人数据库、导出恢复包与查看缓存体积', section: '系统 · 备份与存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', 'backup', 'storage'], action: { kind: 'tab', tab: 'system' } },
   { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '快捷工具 · 连接', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
   { id: 'personal-appearance', title: '个人偏好 · 外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人偏好 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'preferences', sub: 'layout' } },
@@ -1774,13 +1776,14 @@ const AiModelsTab: React.FC = () => {
  * 系统
  * ========================================================================= */
 const SystemAndSecurityTab: React.FC = () => {
-  const { pushToast } = useApp();
+  const { pushToast, authUser, transportCfg } = useApp();
   const [mergeSrc, setMergeSrc] = useState('');
   const [mergeDst, setMergeDst] = useState('');
 
   return (
     <div className="space-y-6">
       <UsersAndSessionsPanel />
+      {authUser?.role === 'admin' && <ServerUpdatePanel key={getAccountSessionKey(authUser, transportCfg)} />}
       <BackupAndStoragePanel />
 
       <AdvancedFold title="网络代理与局域网发现" subtitle="需要走代理或手动指定局域网地址时展开">

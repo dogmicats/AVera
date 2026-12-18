@@ -24,7 +24,23 @@ export interface CopySource {
   part_count?: number;
   method?: string;
 }
+export interface CopyTimingInfo {
+  elapsed_ms?: number;
+  prepare_ms?: number;
+  receiving_ms?: number;
+  verifying_ms?: number;
+  transferring_ms?: number;
+  checking_ms?: number;
+  indexing_ms?: number;
+  waiting_review_ms?: number;
+  observed_ms?: number;
+  observed_bytes?: number;
+  estimated?: boolean;
+  gaps?: number;
+}
+
 export interface LocalCopyJob {
+  timing?: CopyTimingInfo;
   job_id: string;
   item_id: number;
   source_id: number;

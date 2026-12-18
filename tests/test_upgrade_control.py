@@ -1,0 +1,121 @@
+"""Real session and local installer transport, with a simulated installation backend."""
+import json
+import secrets
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from deploy.upgrade.control import Controls, Edition, administrator, listen
+from deploy.upgrade.windows import NightWindow
+from server.upgrade_wire import Pair
+from test_subscription_inventory import api
+from test_upgrade_supervisor import update
+
+URL = "/api/v1/update/server"
+
+
+@contextmanager
+def installation(api, update, tmp_path, monkeypatch):
+    _, ctx = api
+    reopen, runtime, target = update
+    engine = reopen()
+    folder = tmp_path / "broker"
+    folder.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    data = {"instance": "local", "port": port, "key": secrets.token_hex(32)}
+    (folder / "pair.json").write_text(json.dumps(data), encoding="utf8")
+    (folder / "pair.json").chmod(0o600)
+    current = runtime.current()
+    control = Controls(engine, "Test", NightWindow("UTC", 60, 180),
+                       [Edition(current, "A"), Edition(target, "B")],
+                       lambda owner, proof: administrator(Path(ctx.db.user_path), owner, proof),
+                       lambda version: (target, None))
+    monkeypatch.setenv("AVERA_UPGRADE_CONNECTION", str(folder))
+    pair = Pair.load(folder)
+    with listen(pair, control):
+        yield engine, target, pair
+
+
+def command(target, action="upgrade", **kwargs):
+    return dict(instance="local", action=action, job_id="", target=target, revision=0) | kwargs
+
+
+def test_old_server_manual_update_unchanged_and_no_remote_inputs(api, monkeypatch):
+    client, ctx = api
+    monkeypatch.delenv("AVERA_UPGRADE_CONNECTION", raising=False)
+    before = client.get("/api/v1/update/manifest").json()
+    reply = client.get(URL)
+    assert reply.is_success and not reply.json()["paired"]
+    assert reply.json()["current"] == before["server"]["version"]
+    assert client.post(URL, json=command("b" * 64)).status_code == 409
+    bad = client.post(URL, json=command("b" * 64, path="arbitrary-input-for-test"))
+    assert bad.status_code == 422 and "arbitrary-input" not in bad.text
+    assert "no-store" in bad.headers["cache-control"]
+    client.headers.clear()
+    client.cookies.clear()
+    assert client.get(URL).status_code == 401
+
+
+def test_authenticated_shared_control_and_rollback_protection(api, update, tmp_path, monkeypatch):
+    client, ctx = api
+    with installation(api, update, tmp_path, monkeypatch) as (engine, target, pair):
+        first = client.get(URL).json()
+        assert first["paired"] and first["available"]["target"] == target and not first["job"]
+        assert "key" not in first and "session" not in first
+        assert pair.call(1, "no-session", None) == {"error": "denied"}
+        for cmd in (command("a" * 64), command(target, "rollback"), command(target, instance="foreign")):
+            assert client.post(URL, json=cmd).status_code == 409
+        assert not engine.status()
+        with ThreadPoolExecutor(3) as pool:
+            replies = list(pool.map(lambda _: client.post(URL, json=command(target, "schedule")), range(3)))
+        assert all(reply.is_success for reply in replies)
+        assert len({reply.json()["job"]["id"] for reply in replies}) == 1
+        row = client.get(URL).json()["job"]
+        assert row["scheduled"] and row["can_reschedule"]
+        control = dict(job_id=row["id"], revision=row["revision"])
+        assert client.post(URL, json=command(target, "now", **control)).is_success
+        assert client.post(URL, json=command(target, "cancel", **control)).status_code == 409
+        engine.runtime.busy["transfer"] = 1
+        engine.tick()
+        row = client.get(URL).json()["job"]
+        assert row["busy"] == {"transfer": 1} and not row["scheduled"]
+        assert not engine.runtime.events and "传输" in row["message"]
+        cancel = command(target, "cancel", job_id=row["id"], revision=row["revision"])
+        assert client.post(URL, json=cancel).json()["job"]["state"] == "cancelled"
+        assert client.post(URL, json=command(target)).status_code == 409
+        assert client.post(URL, json=cancel).status_code == 409
+        engine.tick()
+        assert not engine.runtime.events
+        with ctx.db.user_db() as db:
+            db.execute("UPDATE users SET role='viewer' WHERE id=1")
+        assert client.get(URL).status_code == 403
+        assert client.post(URL, json=command(target)).status_code == 403
+
+
+def test_lost_reply_not_replayed_and_unpaired_key_fails(api, update, tmp_path, monkeypatch):
+    client, ctx = api
+    with installation(api, update, tmp_path, monkeypatch) as (engine, target, pair):
+        call = Pair.call
+        def dropped(self, *args):
+            call(self, *args)
+            raise TimeoutError()
+        with monkeypatch.context() as edit:
+            edit.setattr(Pair, "call", dropped)
+            assert client.post(URL, json=command(target)).status_code == 503
+        job = client.get(URL).json()["job"]
+        assert job["id"] == engine.status()["id"]
+        engine.tick()
+        assert client.get(URL).json()["job"]["state"] == "complete"
+        assert client.post(URL, json=command(target)).status_code == 409
+        assert engine.runtime.events.count("serve") == 1
+        assert engine.runtime.events.count("backup") == 1
+        alien = Pair(pair.directory, pair.instance, pair.port, secrets.token_bytes(32))
+        with pytest.raises(ConnectionError):
+            alien.call(1, "unknown", None)
+        assert client.get(URL).is_success
+    assert client.get(URL).status_code == 503

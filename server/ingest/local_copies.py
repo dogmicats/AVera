@@ -16,6 +16,7 @@ from pathlib import Path
 from server.db.connection import utc_now_iso
 from server.ingest import copy_files as files, mounted_exports as mounted
 from server.ingest.copy_files import CopyIssue, stamp
+from server.ingest.copy_timing import TransferTiming, public_timing
 from server.media.cloud_guard import configured_cloud_mount, is_path_on_cloud_mount
 from server.media.fingerprint import compute_oshash
 from server.domains.source_parts import part_fields
@@ -628,6 +629,10 @@ class LocalCopyService:
         manifest = _json(job["manifest_json"])
         verified = bool(manifest.get("verified"))
         linked = bool(manifest.get("mounted_request"))
+        if linked and state in ("ready", "paused", "failed"):
+            timing = public_timing(manifest.get("timing"))
+            if timing:
+                out["timing"] = timing
         prefix = manifest.get("prefix") or {}
         offset = int(prefix.get("bytes", 0)) if state in ("paused", "failed") else 0
         issue = ISSUES.get(job["failure"], "")
@@ -1016,6 +1021,14 @@ class LocalCopyService:
                     self._sample_key = None
 
     def _update(self, job: dict, **changes):
+        timing = job.get("_timing")
+        if timing:
+            if changes.get("state") == "indexing":
+                timing.step("indexing")
+            original = _json(changes.get("manifest_json", job["manifest_json"]))
+            if original.get("mounted_request"):
+                original["timing"] = timing.snapshot()
+                changes["manifest_json"] = json.dumps(original)
         changes["updated_at"] = utc_now_iso()
         sql = ",".join(key + "=?" for key in changes)
         with self.db.user_db() as conn:
@@ -1065,6 +1078,10 @@ class LocalCopyService:
 
         def progress(done, total, **sample):
             nonlocal last_update
+            if "_timing" in job:
+                job["_timing"].step(sample.get("phase", "receiving"), done=done,
+                                    interval=sample.get("interval_seconds", 0),
+                                    precision=sample.get("precision", "percent"))
             if done == 0 or sample.get("phase", "transferring") != self._phase or time.monotonic() - last_update >= .6:
                 self._update(job, bytes_done=done, bytes_total=total)
                 self._sample_copy(job, done, total, **sample)
@@ -1123,6 +1140,7 @@ class LocalCopyService:
                                  bytes_done=prefix["bytes"], bytes_total=prefix["size"])
 
                 if paired:
+                    job["_timing"] = TransferTiming()
                     self._update(job, manifest_json=json.dumps({"mounted_request": True}))
                     stream = mounted.open_stream(provider, src, lib, job, check, progress)
                 elif src["is_strm"]:
@@ -1135,6 +1153,7 @@ class LocalCopyService:
                     stream = files.mounted_file(source)
                 with stream as export:
                     if paired:
+                        job["_timing"].step("transferring")
                         self._update(job, state="checking", bytes_done=src["file_size"], bytes_total=src["file_size"])
                     elif not src["is_strm"]:
                         previous = _json(src["media_info_json"]).get("mount_stamp_ns")
@@ -1151,6 +1170,8 @@ class LocalCopyService:
                         source=source if not paired and not src["is_strm"] else None,
                         resume=resume, checkpoint=checkpoint if not paired and not src["is_strm"] else None,
                     )
+                if paired:
+                    job["_timing"].step("checking")
                 check(True)
                 if not paired:
                     files.copy_companions(source, stage, record, check)
