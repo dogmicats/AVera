@@ -263,8 +263,8 @@ void main() {
           expect(find.textContaining('00:18'), findsOneWidget);
           expect(find.textContaining('共 2 个文件'), findsOneWidget);
           expect(find.text('same.mp4'), findsNWidgets(2));
-          expect(find.textContaining('短版 · 01:04'), findsOneWidget);
-          expect(find.textContaining('加长版 · 01:28'), findsOneWidget);
+          expect(find.textContaining('短版 · 文件 01:04'), findsOneWidget);
+          expect(find.textContaining('加长版 · 文件 01:28'), findsOneWidget);
           nav.currentState!.pop();
           await tester.pumpAndSettle();
         }

@@ -902,7 +902,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final top = MediaQuery.paddingOf(context).top;
-    final headerScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final headerScale = (textScaler.scale(20.0) / 20.0).clamp(1.0, 4.0);
     final compactHeader = MediaQuery.sizeOf(context).width / headerScale < 360;
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final heroActive = !_loading &&
@@ -1044,53 +1045,192 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             left: compactHeader ? 10 : AveraTokens.pagePad,
             right: compactHeader ? 10 : AveraTokens.pagePad,
             height: 46,
-            child: Row(
-              children: [
-                GlassBox(
-                  radius: 23,
-                  padH: compactHeader ? 10 : 14,
-                  padV: 9,
-                  height: 46,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Image.asset(
-                          'assets/icon/avera-icon-1024.png',
-                          width: 22,
-                          height: 22,
-                          errorBuilder: (_, __, ___) =>
-                              Icon(Icons.play_circle_filled_rounded, color: pal.accent, size: 20),
-                        ),
-                      ),
-                      SizedBox(width: compactHeader ? 6 : 8),
-                      PageTitle(text: 'AVera', fs: compactHeader ? 18 : 20),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(horizontal: compactHeader ? 4 : 6),
-                    child: const Align(alignment: Alignment.center, child: TonightLauncher()),
-                  ),
-                ),
-                // Unified 42x42 radius 21 search sphere (1:1 HomeTab.ets:1059)
-                GlassIconButton(
-                  icon: Icons.search_rounded,
-                  size: 42,
-                  iconSize: 18,
-                  radius: 21,
-                  onTap: widget.onOpenSearch,
-                ),
-                SizedBox(width: compactHeader ? 6 : 8),
-                const TransferTrayButton(),
-              ],
+            child: _buildTopHeader(
+              context,
+              pal: pal,
+              compactHeader: compactHeader,
+              textScaler: textScaler,
+              headerScale: headerScale,
             ),
           ),
         ],
       ),
     ),
+    );
+  }
+
+  double _measureBrandTextWidth(
+    BuildContext context, {
+    required double fontSize,
+    required TextScaler textScaler,
+  }) {
+    final style = DefaultTextStyle.of(context).style.copyWith(
+          fontSize: fontSize,
+          fontWeight: FontWeight.w700,
+        );
+    final painter = TextPainter(
+      text: TextSpan(text: 'AVera', style: style),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: textScaler,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+
+  Widget _buildTopHeader(
+    BuildContext context, {
+    required AveraPalette pal,
+    required bool compactHeader,
+    required TextScaler textScaler,
+    required double headerScale,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final inset = compactHeader ? 10.0 : AveraTokens.pagePad;
+        final availW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : (MediaQuery.sizeOf(context).width - inset * 2)
+                .clamp(0.0, double.infinity);
+        final isCompact = compactHeader || availW < 320;
+        final isTight = availW < 310;
+
+        const searchSize = 44.0;
+        final rightGap = availW < 280 ? 4.0 : (isCompact ? 6.0 : 8.0);
+        final centerPadH = isCompact ? 4.0 : 6.0;
+        // Keep room for the active transfer badge and the two-digit queue
+        // maximum even when a late update fills a previously empty launcher.
+        const transferReserve = 42.0;
+        final centerReserve = 60.0 + centerPadH * 2 +
+            textScaler.scale(12.5) * 2 + textScaler.scale(11) * 2;
+        final brandBudget = (availW -
+                searchSize -
+                rightGap -
+                transferReserve -
+                centerReserve)
+            .clamp(44.0, double.infinity);
+
+        final maxVisualFs = isCompact ? 18.0 : 24.0;
+        final baseFs = isCompact ? 18.0 : 20.0;
+        final scaledBase = textScaler.scale(baseFs);
+        double brandFs = scaledBase > maxVisualFs
+            ? (baseFs * (maxVisualFs / scaledBase)).clamp(4.0, baseFs)
+            : baseFs;
+
+        final brandPadH = isTight ? 8.0 : (isCompact ? 10.0 : 14.0);
+        final brandIconSize = isTight ? 20.0 : 22.0;
+        final brandGap = isTight ? 5.0 : (isCompact ? 6.0 : 8.0);
+        final brandChrome = brandPadH * 2 + 1.5 + brandIconSize + brandGap;
+        final safeTextBudget = brandBudget - brandChrome - 1.0;
+
+        bool iconOnlyBrand = safeTextBudget <= 0;
+        if (!iconOnlyBrand) {
+          final measured = _measureBrandTextWidth(
+            context,
+            fontSize: brandFs,
+            textScaler: textScaler,
+          );
+          if (measured > safeTextBudget) {
+            const minVisualFs = 14.0;
+            final minFs = (minVisualFs / headerScale).clamp(4.0, brandFs);
+            final minMeasured = _measureBrandTextWidth(
+              context,
+              fontSize: minFs,
+              textScaler: textScaler,
+            );
+            if (minMeasured > safeTextBudget) {
+              iconOnlyBrand = true;
+            } else {
+              final candidate =
+                  (brandFs * (safeTextBudget / measured)).clamp(minFs, brandFs);
+              final rechecked = _measureBrandTextWidth(
+                context,
+                fontSize: candidate,
+                textScaler: textScaler,
+              );
+              brandFs = rechecked <= safeTextBudget ? candidate : minFs;
+            }
+          }
+        }
+
+        final effectiveIconSize = iconOnlyBrand ? 22.0 : brandIconSize;
+        final brandIcon = ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: Image.asset(
+            'assets/icon/avera-icon-1024.png',
+            width: effectiveIconSize,
+            height: effectiveIconSize,
+            errorBuilder: (_, __, ___) => Icon(
+              Icons.play_circle_filled_rounded,
+              color: pal.accent,
+              size: effectiveIconSize - 2,
+            ),
+          ),
+        );
+
+        final brandBadge = iconOnlyBrand
+            ? Semantics(
+                container: true,
+                label: 'AVera',
+                excludeSemantics: true,
+                child: GlassBox(
+                  radius: 23,
+                  padH: 10,
+                  padV: 9,
+                  height: 46,
+                  child: brandIcon,
+                ),
+              )
+            : ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: brandBudget),
+                child: GlassBox(
+                  radius: 23,
+                  padH: brandPadH,
+                  padV: 9,
+                  height: 46,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      brandIcon,
+                      SizedBox(width: brandGap),
+                      Flexible(
+                        child: PageTitle(text: 'AVera', fs: brandFs),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+
+        return Row(
+          children: [
+            brandBadge,
+            Expanded(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: centerPadH),
+                child: const Align(
+                  alignment: Alignment.center,
+                  child: TonightLauncher(),
+                ),
+              ),
+            ),
+            // Unified circular search sphere with >=44px tap width (1:1 HomeTab.ets:1059)
+            Semantics(
+              button: true,
+              label: '搜索',
+              child: GlassIconButton(
+                icon: Icons.search_rounded,
+                size: searchSize,
+                iconSize: 18,
+                radius: searchSize / 2,
+                onTap: widget.onOpenSearch,
+              ),
+            ),
+            SizedBox(width: rightGap),
+            const TransferTrayButton(),
+          ],
+        );
+      },
     );
   }
 

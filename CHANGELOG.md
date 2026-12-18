@@ -3,6 +3,13 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 21:07:23 香港 · 小屏大字下保留首页常用入口
+
+> 影响前序版本：移动首页顶栏在可用宽度不足时优先缩短品牌文字，保留图标和完整读屏名称。搜索触控宽度调为至少 44。常规布局及所有操作保留。
+
+- apps/mobile/lib/pages/home_page.dart:1048、1105。顶栏未按字体缩放和两位数候选计数预留宽度。旧版在 320 宽、1.8 倍字越界，初版修正后满额计数仍会溢出。改用真实文字宽度、双位数上限和保留的按钮宽度。apps/mobile/test/live_and_visual_audit_test.dart:491 覆盖七种宽度、四档字体和搜索点击。
+- apps/mobile/test/chapter_target_test.dart 逐版保留明确选择与禁止写入断言，核对界面的文件时长前缀。source_finder_test.dart 将无下载权限与获准保存链接的普通账号分开实测，前者不请求下载选项，后者无需接收器也能看到保存入口。
+
 ## 开发中 · 2026-12-18 20:54:19 香港 · 手机查看服务器接入、重连和恢复结果
 
 > 影响前序版本：移动设置增加接入准备与撤销，失败版不再当成新的更新突出显示。旧服务、手动更新和备份入口保留。

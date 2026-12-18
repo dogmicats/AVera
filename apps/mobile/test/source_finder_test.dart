@@ -22,6 +22,7 @@ Future<AveraAppState> mount(
   MockClient fake, {
   bool admin = false,
   bool sniff = false,
+  bool mayDownload = true,
   VoidCallback? changed,
   double scale = 1,
 }) async {
@@ -43,6 +44,10 @@ Future<AveraAppState> mount(
   final app =
       AveraAppState(storage: AveraStorage(), api: api, theme: theme)
         ..role = admin ? 'admin' : 'viewer'
+        ..currentUser = UserAccount(
+          role: admin ? 'admin' : 'viewer',
+          canDownload: mayDownload,
+        )
         ..connected = true
         ..bumpRefresh();
   await t.pumpWidget(
@@ -121,6 +126,30 @@ void main() {
       'cn_selfie',
     );
   });
+  testWidgets('Viewer with permission can save a link without a receiver', (t) async {
+    final calls = <String>[];
+    final app = await mount(t, MockClient((r) async {
+      calls.add('${r.method} ${r.url.path}');
+      if (r.url.path == '/api/v1/downloads/choices') {
+        return payload({'services': [], 'link_shelf': true});
+      }
+      return payload({
+        'items': [
+          {'uri': 'magnet:?xt=urn:btih:${'c' * 40}', 'label': '单一链接'},
+        ],
+      });
+    }), sniff: true, mayDownload: true, scale: 1.6);
+    await t.pumpAndSettle();
+    expect(calls, unorderedEquals([
+      'GET /api/v1/ingest/sniff/AWAIT-135',
+      'GET /api/v1/downloads/choices',
+    ]));
+    expect(find.text('保存链接到下载中心'), findsOneWidget);
+    expect(find.textContaining('magnet:'), findsNothing);
+    expect(find.text('指定库内文件'), findsNothing);
+    await finish(t, app);
+  });
+
   testWidgets(
     'Private items, viewer and explicitly requested single-source repair',
     (t) async {
@@ -147,10 +176,12 @@ void main() {
           });
         }),
         sniff: true,
+        mayDownload: false,
         scale: 1.6,
       );
       await t.pumpAndSettle();
       expect(calls, ['GET /api/v1/ingest/sniff/AWAIT-135']);
+      expect(find.text('保存链接到下载中心'), findsNothing);
       expect(find.textContaining('example.invalid'), findsNothing);
       expect(find.text('不要复制'), findsNothing);
       expect(find.text('指定库内文件'), findsNothing);

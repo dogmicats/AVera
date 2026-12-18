@@ -510,8 +510,14 @@ void main() {
     final effective = auditFont == null
         ? base
         : base.copyWith(textTheme: base.textTheme.apply(fontFamily: auditFont));
+    app.tonight.sync(api.sessionKey);
+    for (var i = 1; i <= 24; i++) {
+      expect(app.tonight.add(i), isTrue);
+    }
+    final topKey = GlobalKey();
+    var searched = 0;
     for (final width in [320, 360, 390, 600, 720, 840, 1024]) {
-      for (final scale in [1.0, 1.35, 1.8]) {
+      for (final scale in [1.0, 1.35, 1.8, 2.0]) {
         tester.view.physicalSize = Size(width.toDouble(), 990);
         await tester.pumpWidget(AveraAppScope(
           state: app,
@@ -524,7 +530,10 @@ void main() {
                   size: Size(width.toDouble(), 990),
                   textScaler: TextScaler.linear(scale),
                 ),
-                child: HomePage(onOpenLibrary: (_) {}, onOpenSearch: () {}, onOpenShorts: () {}),
+                child: RepaintBoundary(
+                  key: topKey,
+                  child: HomePage(onOpenLibrary: (_) {}, onOpenSearch: () => searched++, onOpenShorts: () {}),
+                ),
               ),
             ),
           ),
@@ -534,6 +543,25 @@ void main() {
         final frame = 'width=$width scale=$scale';
         expect(tester.takeException(), isNull, reason: frame);
         expect(find.byType(PageView), findsWidgets, reason: frame);
+        final search = find.bySemanticsLabel('搜索').first;
+        final tonight = find.bySemanticsLabel(RegExp('今晚候选，共 24 部')).first;
+        expect(app.tonight.count, 24, reason: frame);
+        expect(find.bySemanticsLabel(RegExp('今晚候选，共 24 部')), findsWidgets, reason: frame);
+        expect(tester.getSize(search).width, greaterThanOrEqualTo(44), reason: frame);
+        expect(tester.getSize(tonight).width, greaterThanOrEqualTo(44), reason: frame);
+        expect(tester.getRect(search).overlaps(tester.getRect(tonight)), isFalse, reason: frame);
+        if (outDir != null && ((width == 320 && scale == 1.8) || (width == 390 && scale == 1))) {
+          await tester.runAsync(() => precacheImage(
+            const AssetImage('assets/icon/avera-icon-1024.png'),
+            topKey.currentContext!,
+          ));
+          await tester.pump();
+          await _capturePage(tester, topKey, outDir, 'n09-header-$width.png');
+        }
+        final count = searched;
+        await tester.tap(search);
+        await tester.pump();
+        expect(searched, count + 1, reason: frame);
       }
     }
     await tester.pumpWidget(const SizedBox.shrink());
