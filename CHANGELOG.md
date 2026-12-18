@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 16:57:22 香港 · 受管安装的签名续传、交接与启动恢复
+
+> 影响前序版本：受管安装可从安装时指定的固定来源发现已签名版本，管理员接受后才下载。无配对的日常服务器继续原有行为。更新前检查活动，空间不足或外部插件状态无法确认会等待。
+
+- deploy/upgrade/control.py:198 原生套接字在 Linux 快速恢复时仍占用已关闭连接，导致旧进程报地址冲突。仅在 POSIX 复用已结束的连接，不允许多个监听者。Windows 继续排他。实测连续重启、同端口争用和故障恢复。
+- deploy/upgrade/feed.py:179、202 验签下载目录和具体发行物，受理后断点续取。异常长度、跳转和错误范围拒绝。不依赖服务端主进程或第三方容器管理接口。deploy/upgrade/cache.py:104 限制本安装器下载的版本，检查点与活动版本保留，外来件和变更文件不清理。deploy/upgrade/runtime.py:260 在预检时说明空间差额。
+- deploy/upgrade/activity.py:132、runtime.py:346、359 复核活动及候选写入前的签署状态。分别验证准入前、后的断开，不回滚已确认写入。受管安装与公网发布分开，结果见升级验收表。
+
 ## 开发中 · 2026-12-18 16:36:10 香港 · 字幕来源限额
 
 > 影响前序版本：在线字幕核对时，收到明确下载限额或等待期限会暂停该站，其他站、已核对结果和已有字幕继续可用。日限额未给期限时，本机保守等待一天，之后也不自动重试。正文与双语标注不符时依据真实内容处理。

@@ -103,6 +103,17 @@ class Slots:
         if path.parent != self.home or not re.fullmatch("[a-f0-9]{32}", path.name):
             raise ValueError("slot")
         self._owned(path)
+        if (path / "confirmed").exists():
+            # A verified checkpoint may be created just before admitting the release.
+            # This cleanup is safe only after the old data is restored, never for a live slot.
+            if (path / "original").exists() or (path / "next").exists() or not (path / "rejected").is_dir():
+                raise ValueError("protected")
+            regular(path / "expected", 64)
+            stamp = (path / "expected").read_text("ascii")
+            regular(path / "confirmed", 64)
+            if not hmac.compare_digest((path / "confirmed").read_bytes(), self._proof(path.name + "/" + stamp)):
+                raise ValueError("confirmation")
+            (path / "confirmed").unlink()
         if set(p.name for p in path.iterdir()) - {".owned", "next", "rejected", "seal.json", "expected"}:
             raise ValueError("protected")
         discard(path, self.home, frozenset({path.name}))

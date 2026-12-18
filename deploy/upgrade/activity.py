@@ -15,6 +15,22 @@ def counts():
     return dict.fromkeys(_KINDS, 0)
 
 
+_PLAY_PATHS = ("/api/v1/media/play/", "/api/v1/media/download/", "/api/v1/stream/",
+               "/api/user/play/", "/api/user/streams/", "/api/user/cast/", "/api/v1/cast/")
+_WRITERS = ("avera-vision-", "avera-nonjav-enrich-", "avera-mig-", "manual-", "averascan-",
+            "read-", "cast-", "avera-still-webp-", "wd-", "siglip-install", "r18-index",
+            "radar-sync", "gal-fill-", "gf-probe-bg", "gf-idx-bg")
+_PAID = ("avera-chapters-", "subtitle-", "avera-sub-auto-", "story-", "novel-", "avera-translate-")
+
+
+def _request_kind(scope):
+    path = scope["path"]
+    if (path.startswith(_PLAY_PATHS) or
+            scope.get("method") == "POST" and path in ("/api/v1/user/history", "/api/user/history")):
+        return "playback"
+    return "maintenance"
+
+
 def in_flight(root):
     result = counts()
     with closing(sqlite3.connect((root / "db/user.db").as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
@@ -23,6 +39,13 @@ def in_flight(root):
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         def count(source):
             return c.execute("SELECT COUNT(*) FROM " + source).fetchone()[0]
+        # Redirection and a buffered cast can both be quiet between range reads.
+        # Preserve the last confirmed progress even if the launcher itself restarted.
+        result["playback"] = count("cast_tokens WHERE julianday(expires_at)>julianday('now')")
+        if c.execute("""SELECT 1 FROM (SELECT at FROM play_progress WHERE trusted=1
+                       ORDER BY id DESC LIMIT 256) WHERE julianday(at)
+                       BETWEEN julianday('now','-3 minutes') AND julianday('now','+1 minute') LIMIT 1""").fetchone():
+            result["playback"] = max(1, result["playback"])
         result["transfer"] = count("local_copy_jobs WHERE state IN ('planned','queued','copying','checking','indexing')")
         result["transfer"] += count("download_tasks WHERE state IN ('sending','submitted','running') AND migration_hold=0")
         result["receipt"] = count("download_tasks WHERE state='needs_review' AND migration_hold=0")
@@ -50,9 +73,14 @@ class Admission:
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
-        path = scope["path"]
-        kind = "playback" if path.startswith(("/api/v1/media/", "/api/user/play", "/api/v1/cast/",
-                                               "/api/user/cast/", "/api/v1/stream/")) else "maintenance"
+        kind = _request_kind(scope)
+        accepted = False
+
+        async def observe_response(event):
+            nonlocal accepted
+            if event["type"] == "http.response.start":
+                accepted = 200 <= event["status"] < 400
+            await send(event)
         with self.lock:
             admitted = not self.blocked
             if admitted:
@@ -66,11 +94,11 @@ class Admission:
             return await send({"type": "http.response.body",
                                "body": json.dumps({"detail": "服务器正在更新，请稍后重连。"}).encode()})
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, observe_response if kind == "playback" else send)
         finally:
             with self.lock:
                 self.running[kind] -= 1
-                if kind == "playback":
+                if kind == "playback" and accepted:
                     self.recent_media = time.monotonic() + 180
 
     def track(self, service, attr, kind, on_hold=None):
@@ -105,19 +133,27 @@ class Admission:
         with self.lock:
             out = in_flight(self.root)
             for k, v in self.running.items():
-                out[k] += v
+                out[k] = max(v, out[k])
             if time.monotonic() < self.recent_media or self.ctx.ingest_pipeline.playback_active():
-                out["playback"] += 1
+                out["playback"] = max(1, out["playback"])
             # A task may own a file after a database error. Account for the writer independently.
             worker = self.ctx.local_copies._thread
             if worker and worker.is_alive():
                 out["transfer"] = max(1, out["transfer"])
             # Executor threads remain alive when idle. Count work, not the size of the pool.
             out["maintenance"] += self.ctx.creator_visuals.warming_count()
+            tracker = self.ctx.drama_tracker
+            out["maintenance"] += len(tracker._jobs) + int(bool(tracker.art and tracker.art.pending))
+            out["maintenance"] += len(self.ctx.media_exp._sprite_inflight)
+            discovery = self.ctx.discovery
+            out["maintenance"] += len(discovery._gallery_bg_inflight) + int(bool(discovery.warmup._active))
+            paid = 0
             for thread in threading.enumerate():
-                if thread.name.startswith(("avera-chapters-", "avera-vision-", "subtitle-", "avera-sub-auto-", "avera-nonjav-enrich-",
-                                           "manual-", "averascan-", "read-", "story-", "novel-", "cast-")):
+                if thread.name.startswith(_PAID):
+                    paid += 1
+                elif thread.name.startswith(_WRITERS):
                     out["maintenance"] += 1
+            out["generation"] = max(out["generation"], paid)
             if freeze and not any(out.values()):
                 self.blocked = True
             return out

@@ -288,3 +288,41 @@ def test_missed_during_rehearsal_does_not_fence_or_update(update, monkeypatch):
     with pytest.raises(ValueError, match="window"):
         s.reschedule("local", 1, initial["id"], s.status()["revision"], NightWindow("Invalid/Zone", 1, 60))
     assert s.status()["start"] == initial["start"] + 86400
+
+
+@pytest.mark.parametrize("outcome,final", [
+    ("gated", "restored"), ("live", "complete"), ("uncertain", "rescue"), ("unreadable", "rescue"),
+])
+def test_lost_handover_response_after_commit(update, outcome, final):
+    reopen, engine, target = update
+    first = reopen()
+    old = engine.current()
+    job = first.request("local", 1, target)["id"]
+    original = engine.serve
+    attempts = []
+
+    def interrupt(uid, version):
+        assert uid == job
+        attempts.append(version)
+        if version == target:
+            if outcome != "gated":
+                original(uid, version)
+            raise ConnectionError("handover response lost")
+        assert version == old and outcome == "gated"
+        original(uid, version)
+
+    def prove(uid, previous, version):
+        assert (uid, previous, version) == (job, old, target)
+        if outcome == "unreadable":
+            raise ValueError("offline")
+        return outcome == "gated"
+
+    engine.serve = interrupt
+    engine.admitted = lambda uid, version: uid == job and version == target and outcome == "live"
+    engine.unadmitted = prove
+    first.tick()
+    assert reopen().status()["state"] == final
+    reopen().tick()
+    assert engine.events.count("isolate") == (1 if outcome == "gated" else 0)
+    assert attempts == ([target, old] if outcome == "gated" else [target])
+    assert reopen().status()["state"] == final

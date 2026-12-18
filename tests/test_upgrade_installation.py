@@ -185,3 +185,78 @@ def test_scratch_reuse_requires_an_owned_marker(installation):
     with pytest.raises(ValueError):
         rt.storage.clear_scratch()
     assert scratch.exists()
+
+
+def test_proof_of_blocked_requests_is_bound_to_installation_and_checkpoint(installation):
+    from dataclasses import replace
+    from deploy.upgrade import admission
+    app, old, new = installation
+    runtime, job = app.runtime, "a" * 32
+    pair = runtime.internal
+    previous = dict(target=old, previous="", checkpoint="")
+    current = dict(target=new, previous=old, checkpoint=job)
+    assert admission.blocked(app.root, pair) is None
+    admission.arm(app.root, pair, job, new, previous)
+    original = admission.blocked(app.root, pair)
+    assert original == dict(job=job, target=new, active=previous)
+    with pytest.raises(ValueError):
+        admission.arm(app.root, pair, job, new, previous)
+    with pytest.raises(ValueError):
+        admission.blocked(app.root, replace(pair, instance="another"))
+    with pytest.raises(ValueError):
+        admission.blocked(app.root, replace(pair, key=b"z" * 32))
+    with pytest.raises(ValueError):
+        admission.release(app.root, pair, dict(current, checkpoint="b" * 32))
+    assert runtime.unadmitted(job, new, old) is False
+    with pytest.raises(ValueError):
+        runtime.unadmitted("b" * 32, old, new)
+    with exclusive(app.root, writer=True):
+        assert not runtime.unadmitted(job, old, new)
+    atomic(app.root / "active.json", json.dumps(current).encode())
+    assert runtime._pending(job) == original
+    admission.release(app.root, pair, current)
+    with pytest.raises(ValueError):
+        runtime.unadmitted(job, old, new)
+    assert admission.blocked(app.root, pair) is None
+    assert not runtime.admitted(job, new)  # no independent live, validated service
+
+
+def test_corrupt_proof_cannot_claim_a_candidate_never_served(installation):
+    from deploy.upgrade import admission
+
+    app, old, new = installation
+    job = "b" * 32
+    admission.arm(app.root, app.runtime.internal, job, new, dict(target=old, previous="", checkpoint=""))
+    path = app.root / "internal/before-admission.json"
+    info, signature = json.loads(path.read_bytes())
+    info["target"] = old
+    atomic(path, json.dumps([info, signature]).encode())
+    with pytest.raises(ValueError, match="proof"):
+        app.runtime.unadmitted(job, old, old)
+    assert path.exists() and app.runtime.current() == old
+
+
+@pytest.mark.parametrize("condition", ["plugin", "capacity", "space"])
+def test_preflight_explains_blocker_and_preserves_old_system(installation, monkeypatch, condition):
+    from types import SimpleNamespace
+    from deploy.upgrade.supervisor import Deferred
+    app, old, new = installation
+    runtime = app.runtime
+    fill(runtime.live)
+    if condition == "plugin":
+        (runtime.live / "plugins" / "external").mkdir()
+    if condition == "capacity":
+        runtime.conf["slot_limit"] = 1
+    if condition == "space":
+        monkeypatch.setattr("deploy.upgrade.runtime.shutil.disk_usage", lambda p: SimpleNamespace(free=0))
+    before = fingerprint(runtime.live)
+    with pytest.raises(Deferred) as blocked:
+        runtime.rehearse("7" * 32, new)
+    reason = blocked.value.reason
+    assert reason[condition] and int(time.time()) < reason["until"]
+    status = app.controls._job(dict(id="7" * 32, target=new, start=0, stop=0,
+                                    state="waiting", reason=json.dumps(reason), revision=4))
+    assert {"plugin": "插件", "space": "MiB", "capacity": "备份容量"}[condition] in status["message"]
+    assert status["can_cancel"] and status["can_reschedule"]
+    assert runtime.current() == old and fingerprint(runtime.live) == before
+    assert not any(runtime.slots.iterdir()) and not (app.root / "rehearsal").exists()

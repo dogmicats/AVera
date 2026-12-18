@@ -70,6 +70,17 @@ _CANCELLABLE = {"scheduled", "waiting", "preparing"}
 _DIGEST = re.compile("[0-9a-f]{64}")
 
 
+class Deferred(Exception):
+    """Transport is temporarily unavailable or data is still arriving."""
+
+    def __init__(self, reason, *, seconds=0, received=0, total=0, shortfall=0):
+        super().__init__(reason)
+        self.reason = {reason: 1, "received": received, "total": total,
+                       "until": int(time.time()) + seconds if seconds else 0}
+        if shortfall > 0:
+            self.reason["shortfall"] = int(shortfall)
+
+
 class _StaleJob(RuntimeError):
     """A different administrator action won the journal transaction."""
 
@@ -81,6 +92,7 @@ class Supervisor:
             raise ValueError("installation")
         self.instance, self.key, self.arch = instance, key, arch
         self.releases, self.runtime = dict(releases), runtime
+        self.obtain = None
         self.path = state / "upgrade.sqlite"
         with self._write() as db:
             db.execute("CREATE TABLE IF NOT EXISTS installation(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT)")
@@ -269,6 +281,9 @@ class Supervisor:
                     return
                 self._mark(job, "waiting", {"window": 1})
                 return
+            reason = json.loads(job["reason"])
+            if reason.get("until", 0) > time.time():
+                return
             busy = self._busy()
             if busy:
                 if job["state"] == "waiting" and json.loads(job["reason"]) == busy:
@@ -277,9 +292,24 @@ class Supervisor:
                 return
             self._mark(job, "preparing")
             try:
+                if self.obtain and target in self.releases and not self.releases[target].artifact.exists():
+                    if (not self.runtime.authorized(job["owner"], target)
+                            or self.runtime.current() != job["previous"]):
+                        raise ValueError("changed")
+                    def available():
+                        latest = self.status()
+                        return (latest and latest["id"] == uid and latest["revision"] == job["revision"]
+                                and window_open() and not self._busy())
+                    self.obtain(self.releases[target], available=available)
+                    if not available():
+                        self._mark(job, "waiting", self._busy() or {"handover": 1})
+                        return
                 self._check(job)
                 self.runtime.rehearse(uid, target)
                 self._check(job)
+            except Deferred as deferred:
+                self._mark(job, "waiting", deferred.reason)
+                return
             except Exception:
                 self._mark(job, "failed", {"preflight": 1})
                 return
@@ -311,10 +341,27 @@ class Supervisor:
             self._mark(job, "committed")
         if job["state"] != "committed":
             raise RuntimeError("journal")
-        # After commit clients may already have written. Never boot a stale snapshot.
+        # After commit a client may already have written. Restore only when the
+        # independent launcher proves this exact candidate never opened admission.
         try:
             self.runtime.serve(uid, target)
         except Exception:
-            self._mark(job, "rescue")
+            try:
+                live = getattr(self.runtime, "admitted", None)
+                delivered = live is not None and live(uid, target) is True
+            except Exception:
+                delivered = False
+            if delivered:
+                self._mark(job, "complete")
+                return
+            try:
+                proof = getattr(self.runtime, "unadmitted", None)
+                unopened = proof is not None and proof(uid, job["previous"], target) is True
+            except Exception:
+                unopened = False
+            if unopened:
+                self._restore(job)
+            else:
+                self._mark(job, "rescue")
         else:
             self._mark(job, "complete")

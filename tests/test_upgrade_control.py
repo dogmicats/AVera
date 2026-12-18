@@ -119,3 +119,30 @@ def test_lost_reply_not_replayed_and_unpaired_key_fails(api, update, tmp_path, m
             alien.call(1, "unknown", None)
         assert client.get(URL).is_success
     assert client.get(URL).status_code == 503
+
+
+def test_installer_can_rebind_after_its_reply_but_not_while_a_writer_listens(tmp_path):
+    with socket.socket() as route:
+        route.bind(("127.0.0.1", 0))
+        port = route.getsockname()[1]
+    pair = Pair(tmp_path, "lab", port, secrets.token_bytes(32))
+
+    class Local:
+        instance = "lab"
+
+        def handle(self, actor, session, change):
+            return {"current": "lab"}
+
+    for _ in range(4):
+        with listen(pair, Local()):
+            with pytest.raises(OSError):
+                with listen(pair, Local()):
+                    pytest.fail("two processes own the same update port")
+            assert pair.call(1, "local", None) == {"current": "lab"}
+            # Force the listener to close first, leaving the server side in TIME_WAIT.
+            with socket.create_connection(pair.address, timeout=2) as peer:
+                peer.sendall(bytes(32))
+                with peer.makefile("rb") as reader:
+                    assert len(reader.read(32)) == 32
+                peer.sendall(bytes(4))
+                assert peer.recv(1) == b""

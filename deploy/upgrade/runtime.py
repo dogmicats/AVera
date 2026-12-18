@@ -15,12 +15,14 @@ from pathlib import Path
 
 from server.upgrade_wire import Pair
 
+from . import admission
 from .activity import in_flight
 from .control import administrator
 from .packages import atomic, digest, prepare_tree, regular, sync_dir
 from .recovery import assert_private_tree, clone_live, seal, size, verify
 from .locks import writer_active
 from .slots import Slots
+from .supervisor import Deferred
 from .snapshot import DATABASES
 
 
@@ -262,18 +264,20 @@ class ManagedRuntime:
             raise ValueError("downgrade would lose data")
         if any((self.live / "plugins").iterdir()):
             # Unattested plugins can own external work not reflected in the server databases.
-            raise ValueError("unverified external workload")
+            raise Deferred("plugin", seconds=300)
         footprint = size(self.live)
-        if (footprint > self.conf["slot_limit"] or
-                shutil.disk_usage(self.root).free < footprint * 2 + self.conf["reserve"]):
-            raise ValueError("space")
+        if footprint > self.conf["slot_limit"]:
+            raise Deferred("capacity", seconds=300)
+        shortfall = footprint * 2 + self.conf["reserve"] - shutil.disk_usage(self.root).free
+        if shortfall > 0:
+            raise Deferred("space", seconds=300, shortfall=shortfall)
 
     def rehearse(self, job, target):
         latest = _data(self.root / "active.json").get("checkpoint")
         if latest:
             self.storage.collect(latest)
         if len(tuple(self.slots.iterdir())) >= 3:
-            raise ValueError("recovery space")
+            raise Deferred("capacity", seconds=300)
         self._space(target)
         self._tree(self.current())
         self._tree(target)
@@ -310,6 +314,7 @@ class ManagedRuntime:
     def trial(self, job, target):
         slot = self._slot(job)
         self._sealed(slot, self.live)
+        admission.arm(self.root, self.internal, job, target, _data(self.root / "active.json"))
         _swap(self.live, slot / "original")
         _swap(slot / "next", self.live)
         self._launch(target)
@@ -328,6 +333,48 @@ class ManagedRuntime:
                 raise RuntimeError("already live")
             self._sealed(self._slot(job), self._slot(job) / "original")
 
+    def _pending(self, job):
+        proof = admission.blocked(self.root, self.internal)
+        if not proof or proof["job"] != job:
+            raise ValueError("no proof of blocked writes")
+        old = proof["active"]
+        state = _data(self.root / "active.json")
+        if state not in (old, dict(target=proof["target"], previous=old["target"], checkpoint=job)):
+            raise ValueError("wrong installation")
+        return proof
+
+    def admitted(self, job, version):
+        """A missing reply is not evidence of failure. Rejoin only the checked, live candidate."""
+        state = _data(self.root / "active.json")
+        if (state.get("checkpoint") != job or state.get("target") != version
+                or self.running != version or admission.blocked(self.root, self.internal) is not None):
+            return False
+        status = self._control("check")
+        self._check_health(status, version)
+        if not status["live"] or status["blocked"] or status["schema"] != _schema(self.live):
+            return False
+        sealed = self.storage._verified(self._slot(job))
+        return sealed["previous"] == state["previous"] and sealed["settings"] == self._metadata()
+
+    def unadmitted(self, job, previous, target):
+        # The 'committed' journal entry alone cannot say whether any requests were accepted.
+        # Stop only the blocked candidate, then inspect the durable marker a second time.
+        pending = self._pending(job)
+        if pending["active"]["target"] != previous or pending["target"] != target:
+            return False
+        if self.child is not None and self.child.poll() is not None:
+            self.child = self.running = None
+        if self.running:
+            if self.running != target:
+                return False
+            status = self._control("check")
+            if status["live"] or not status["blocked"] or not self._stop_idle():
+                return False
+        if writer_active(self.root) or self._pending(job) != pending:
+            return False
+        self._check_port()
+        return True
+
     def discard_candidate(self, job):
         slot = self._slot(job)
         original = slot / "original"
@@ -338,12 +385,24 @@ class ManagedRuntime:
             if self.running and self.running != self.current():
                 if self._control("check")["live"] or not self._stop_idle():
                     raise RuntimeError("uncertain writes")
+            if _data(self.root / "active.json").get("checkpoint") == job:
+                pending = self._pending(job)
+                if self.running or writer_active(self.root):
+                    raise RuntimeError("candidate has a writer")
+                # Return the launcher pointer before moving files. The restoring journal
+                # makes either ordering recoverable when the supervisor itself is interrupted.
+                atomic(self.root / "active.json", json.dumps(pending["active"]).encode())
             self._sealed(slot, original)
             if self.live.exists():
                 _swap(self.live, slot / "rejected")
             _swap(original, self.live)
         if not self.live.is_dir():
             raise RuntimeError("missing previous data")
+        pending = admission.blocked(self.root, self.internal)
+        if pending:
+            if self._pending(job)["active"] != _data(self.root / "active.json"):
+                raise ValueError("activation mismatch")
+            admission.release(self.root, self.internal, pending["active"])
 
     def serve(self, job, version):
         if not self.running:

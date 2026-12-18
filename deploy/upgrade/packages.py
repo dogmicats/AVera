@@ -130,15 +130,11 @@ def inspect_bundle(package: Path, version: str, *, extract: Path | None = None) 
     return hashes
 
 
-def read_release(repo: Path, target: str, key: Ed25519PublicKey, arch: str, *, installed=False):
-    if not _DIGEST.fullmatch(target) or repo.resolve() != repo:
+def read_description(repo: Path, target: str, key: Ed25519PublicKey, arch: str,
+                     manifest: bytes, signature: bytes, *, installed=False):
+    if not _DIGEST.fullmatch(target) or repo.resolve() != repo or len(manifest) > 16384 or len(signature) != 64:
         raise ValueError("edition")
-    metadata = repo / (target + ".json")
-    signature = repo / (target + ".sig")
-    archive = repo / (target + ".zip")
-    regular(metadata, 16384)
-    regular(signature, 64)
-    release = Release(archive, metadata.read_bytes(), signature.read_bytes())
+    release = Release(repo / (target + ".zip"), manifest, signature)
     key.verify(release.signature, release.manifest)
     info = json.loads(release.manifest)
     if (set(info) != {"product", "arch", "target", "from", "expires", "format", "notes", "schema", "version"}
@@ -151,10 +147,22 @@ def read_release(repo: Path, target: str, key: Ed25519PublicKey, arch: str, *, i
             or type(info["schema"]) is not dict or set(info["schema"]) != {"catalog", "user"}
             or any(type(n) is not int or n < 1 for n in info["schema"].values())):
         raise ValueError("manifest")
-    regular(archive, _MAX_SIZE)
-    if digest(archive) != target:
-        raise ValueError("package")
     return Edition(target, info["version"], info["notes"]), release
+
+
+def read_release(repo: Path, target: str, key: Ed25519PublicKey, arch: str, *, installed=False):
+    if not _DIGEST.fullmatch(target) or repo.resolve() != repo:
+        raise ValueError("edition")
+    metadata = repo / (target + ".json")
+    signature = repo / (target + ".sig")
+    regular(metadata, 16384)
+    regular(signature, 64)
+    edition, release = read_description(repo, target, key, arch, metadata.read_bytes(),
+                                        signature.read_bytes(), installed=installed)
+    regular(release.artifact, _MAX_SIZE)
+    if digest(release.artifact) != target:
+        raise ValueError("package")
+    return edition, release
 
 
 def prepare_tree(root: Path, release: Release, edition: Edition) -> Path:

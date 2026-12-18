@@ -96,6 +96,21 @@ class Controls:
         if state == "waiting":
             if reason.get("window"):
                 message = "等待预约时段，错过后会顺延到下一晚。" if job["schedule"] else "等待指定时段，请检查预约时间。"
+            elif reason.get("network") or reason.get("fetch") or reason.get("space"):
+                got, total = reason.get("received", 0), reason.get("total", 0)
+                progress = f"已下载 {got * 100 // total}%。" if total else ""
+                if reason.get("space"):
+                    need = (reason.get("shortfall", 0) + 2**20 - 1) // 2**20
+                    extra = f"还差约 {need:,} MiB。" if need else ""
+                    message = "安装盘空间不足。" + extra + "请腾出空间，系统会自动重新检查。"
+                elif reason.get("network"):
+                    message = progress + "下载暂时中断。稍后会继续，当前版本照常使用。"
+                else:
+                    message = "正在下载升级包。" + progress
+            elif reason.get("plugin"):
+                message = "有外部插件还不能确认是否可以中断。请在插件管理中检查运行状态和兼容版本。"
+            elif reason.get("capacity"):
+                message = "现有备份或安装包需要核对。已保留原版本，请在安装设备上检查恢复点和备份容量上限。"
             elif busy:
                 message = "正在等待" + "、".join(f"{_BUSY[k]} {n} 项" for k, n in busy.items()) + "。安全后自动继续。"
             else:
@@ -121,11 +136,14 @@ class Controls:
         def hm(n):
             return f"{n // 60:02d}:{n % 60:02d}"
         job = self._job(self.engine.status())
+        notice = {"offline": "暂时连不上更新来源，稍后会再检查。原版本可继续使用。",
+                  "untrusted": "无法核实新版本的来源或有效期。请检查安装时设置的更新来源及时间。"
+                  }.get(getattr(self, "source_issue", ""), "")
         return dict(paired=True, instance=self.engine.instance, server_name=self.name,
                     current=self._title(current), reason="", zone=self.night.zone,
                     night=hm(self.night.start_minute) + " – " + hm(self.night.end_minute),
                     message="切换前自动备份。仍有播放或后台任务时会等待。" if upcoming
-                    else "暂时没有可安装的新版。", available=upcoming, rollback=previous, job=job)
+                    else notice or "暂时没有可安装的新版。", available=upcoming, rollback=previous, job=job)
 
     def _change(self, owner, change):
         if (type(change) is not dict or set(change) != {"action", "instance", "target", "revision", "job_id"}
@@ -177,7 +195,13 @@ def listen(pair: Pair, control):
                 # Never log application frames, session proofs, or exception detail.
                 return
 
-    kind = socketserver.TCPServer if pair.port else socketserver.UnixStreamServer
+    class Loopback(socketserver.TCPServer):
+        # POSIX keeps recently closed TCP pairs in TIME_WAIT across restarts.
+        # Reclaim those only, never share a listening socket with another writer.
+        allow_reuse_address = os.name == "posix"
+        allow_reuse_port = False
+
+    kind = Loopback if pair.port else socketserver.UnixStreamServer
     with kind(pair.address, Handler) as server:
         if not pair.port:
             os.chmod(pair.address, 0o600)

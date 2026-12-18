@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from server.upgrade_wire import Pair
 
 from .control import Controls, administrator, listen
+from .feed import Repository, location
 from .locks import exclusive
 from .packages import atomic, read_release, regular
 from .runtime import ManagedRuntime, _data
@@ -43,12 +44,14 @@ def _port():
 
 
 def initialize(root: Path, pubkey: bytes, origin: Path, target: str, *, host="127.0.0.1", port=8780,
-               name="AVera", zone="UTC", start=60, end=300, reserve=1024**3, slot_limit=32 * 1024**3):
+               name="AVera", zone="UTC", start=60, end=300, reserve=1024**3, slot_limit=32 * 1024**3, feed=None):
     """New installations only. Never adopt an existing data directory implicitly."""
     if (root.resolve() != root or root.exists() or not root.parent.is_dir()
             or host not in ("127.0.0.1", "0.0.0.0") or not 1024 <= port <= 65535
             or not name.strip() or len(name) > 80 or reserve < 0 or slot_limit <= 0):
         raise ValueError("installation")
+    if feed is not None:
+        location(feed)
     NightWindow(zone, start, end).bounds(time.time())
     key = Ed25519PublicKey.from_public_bytes(pubkey)
     read_release(origin, target, key, architecture())
@@ -72,7 +75,7 @@ def initialize(root: Path, pubkey: bytes, origin: Path, target: str, *, host="12
     _write(root / "active.json", dict(target=target, previous="", checkpoint=""))
     _write(root / "first-boot.json", dict(instance=instance, target=target))
     _write(root / "installation.json", dict(instance=instance, host=host, port=port, name=name,
-                                            zone=zone, start=start, end=end, reserve=reserve, slot_limit=slot_limit))
+                                            zone=zone, start=start, end=end, reserve=reserve, slot_limit=slot_limit, feed=feed))
 
 
 class Installation:
@@ -96,6 +99,10 @@ class Installation:
         self.controls = Controls(self.engine, conf["name"], self.night, [edition],
                                  lambda actor, session: administrator(self.runtime.live / "db/user.db", actor, session),
                                  self.offers)
+        self.feed = (Repository(root, conf["feed"], self.key, self.arch, conf["reserve"])
+                     if conf.get("feed") else None)
+        if self.feed:
+            self.engine.obtain = self.feed.obtain
         self.next_target = self.previous = None
         self._seen = None
         self.refresh()
@@ -105,12 +112,12 @@ class Installation:
         self.runtime.releases[target] = self.engine.releases[target] = release
         self.runtime.editions[target] = self.controls.by_hash[target] = edition
 
-    def refresh(self):
+    def refresh(self, *, online=False):
         """Inspect a local, signed channel without holding up status reads during hashing."""
         channel = self.repo / "channel.json"
         state = _data(self.root / "active.json")
         previous, target = state.get("previous"), None
-        if channel.exists():
+        if self.feed is None and channel.exists():
             try:
                 regular(channel, 8192)
                 signature = self.repo / "channel.sig"
@@ -126,11 +133,22 @@ class Installation:
                 target = None
         job = self.engine.status()
         pending = job["target"] if job and job["state"] not in _TERMINAL else None
+        if self.feed:
+            idle = bool(online and self.runtime.running and not pending and not self.engine._busy())
+            remote = self.feed.poll(state["target"], pending=pending, idle=idle)
+            self.controls.source_issue = self.feed.issue
+            if remote and remote[0].target not in (state["target"], previous):
+                edition, release = remote
+                target = edition.target
+                self.runtime.releases[target] = self.engine.releases[target] = release
+                self.runtime.editions[target] = self.controls.by_hash[target] = edition
         stamp = (state["target"], target, previous, pending)
         if self._seen == stamp:
             return
         invalid = set()
         for wanted in {target, previous, pending} - {None, "", state["target"]}:
+            if self.feed and wanted == target and not self.runtime.releases[target].artifact.exists():
+                continue
             try:
                 self._load(wanted, installed=wanted == previous or wanted == pending)
             except Exception:
@@ -172,7 +190,7 @@ class Installation:
             rt.serve("", version)
 
     def tick(self):
-        self.refresh()
+        self.refresh(online=True)
         self.engine.tick()
 
     @contextmanager
@@ -189,6 +207,7 @@ def main():
     parser.add_argument("--edition")
     parser.add_argument("--repository", type=Path)
     parser.add_argument("--public-key", type=Path)
+    parser.add_argument("--feed", help="Trusted HTTPS directory for this installation (init only)")
     parser.add_argument("--zone", default="UTC")
     parser.add_argument("--name", default="AVera")
     parser.add_argument("--port", type=int, default=8780)
@@ -200,7 +219,7 @@ def main():
             parser.error("installation requires a trusted release, repository and public key")
         initialize(root, args.public_key.read_bytes(), args.repository.absolute(), args.edition,
                    host="0.0.0.0" if args.listen_lan else "127.0.0.1", port=args.port,
-                   name=args.name, zone=args.zone)
+                   name=args.name, zone=args.zone, feed=args.feed)
         return
     if args.action == "status":
         # Offline inspection never starts or switches a server.

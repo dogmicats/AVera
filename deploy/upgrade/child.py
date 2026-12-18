@@ -76,6 +76,7 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline):
     from server.app import create_app, REPO_ROOT
     from server.config import VERSION
     from server.upgrade_wire import Pair, session_digest
+    from deploy.upgrade import admission
     from deploy.upgrade.activity import Admission
     from deploy.upgrade.control import listen
 
@@ -120,10 +121,21 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline):
         server = uvicorn.Server(config)
         lifecycle = app.router.lifespan_context(app)
         live = False
+        activation = asyncio.Lock()
 
         async def activate():
             nonlocal live
-            if not live:
+            async with activation:
+                if live:
+                    return True
+                if admitted.is_set() or server.should_exit:
+                    raise RuntimeError("uncertain activation")
+                # No outbound access, task startup or user input before the installation
+                # has consumed the durable marker for this exact checkpoint.
+                state = json.loads((install / "active.json").read_bytes())
+                if state["target"] != tree.name:
+                    raise ValueError("inactive release")
+                admission.release(install, pair, state)
                 admitted.set()
                 if not conf.get("offline"):
                     offline.clear()
