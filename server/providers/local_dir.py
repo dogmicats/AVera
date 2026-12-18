@@ -150,7 +150,7 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     return {"removed_sources": removed_sources, "removed_items": removed_items}
 
 
-def parse_nfo_file(nfo_path: Path) -> dict[str, Any]:
+def parse_nfo_file(nfo_path: Path, *, reference: str = "") -> dict[str, Any]:
     """Parse Kodi/Emby-compatible .nfo XML safely."""
     try:
         raw = nfo_path.read_text(encoding="utf-8", errors="ignore").strip()
@@ -201,7 +201,23 @@ def parse_nfo_file(nfo_path: Path) -> dict[str, Any]:
         name_el = set_el.find("name")
         set_name = (name_el.text if name_el is not None and name_el.text else set_el.text or "").strip()
 
+    target = {}
+    if reference and text_of("filenameandpath") == reference:
+        # Ordinary <runtime>, <id> and the name of a movie never identify a file.
+        videos = root.findall("fileinfo/streamdetails/video")
+        if len(videos) == 1:
+            v = videos[0]
+            from server.providers.source_facts import source_record
+            record = source_record(
+                "sidecar", "local", text_of("fileinfo/fileid"), text_of("fileinfo/revision"),
+                dict(bytes=text_of("fileinfo/size"), seconds=v.findtext("durationinseconds"),
+                     width=v.findtext("width"), height=v.findtext("height"), codec=v.findtext("codec"),
+                     bitrate=v.findtext("bitrate")), parts=text_of("fileinfo/partcount"))
+            if record:
+                target["source_facts"] = record
+
     return {
+        **target,
         "number": text_of("num", "id", "uniqueid"),
         "title": text_of("title"),
         "original_title": text_of("originaltitle"),
@@ -837,7 +853,10 @@ class LocalDirProvider:
 
             parent_snap = _scan_dir_once(file_path.parent, dir_cache)
             nfo_path = _find_companion_nfo(file_path, parent_snap)
-            nfo = parse_nfo_file(nfo_path) if nfo_path else {}
+            exact_nfo = (is_strm and not is_cloud_mount and nfo_path and nfo_path.stem == file_path.stem)
+            nfo = (parse_nfo_file(nfo_path, reference=stream_ref) if exact_nfo else
+                   parse_nfo_file(nfo_path) if nfo_path else {})
+            original_facts = nfo.pop("source_facts", None)
             has_nfo = bool(nfo)
             if has_nfo:
                 media_info["metadata_source"] = "nfo"
@@ -1262,6 +1281,7 @@ class LocalDirProvider:
                     rel_path=rel_path,
                     video_width=video_width,
                     video_height=video_height,
+                    original_facts=original_facts,
                 )
                 evidence.remember(conn, source_id, file_path, file_stat)
                 if probed_duration and file_stat is not None:

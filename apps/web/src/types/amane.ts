@@ -88,12 +88,14 @@ export interface MediaItem {
 }
 
 export interface FileMeasurement {
+  origin?: string; bitrate?: number; played_fields?: string[]; conflict?: boolean;
   source_id: number; label: string; online: boolean; library: string; bytes: number | null;
   seconds: number | null; parts: number; resolution?: string; measured?: boolean; evidence?: string;
   codec?: string; format?: string; added_at?: string; missing?: boolean;
   group_parts?: number; group_bytes?: number | null; group_seconds?: number | null;
 }
 export interface MediaSourceItem {
+  observation_key?: string;
   file_fact?: FileMeasurement;
   id: number;
   library_key: string;

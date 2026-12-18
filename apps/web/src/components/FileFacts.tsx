@@ -1,7 +1,15 @@
 import React from 'react';
 import type { MediaFile, MediaItem, MediaSourceItem } from '@/types/amane';
 
+export function factOrigin(value?: string) {
+  return value === 'directory' ? '网盘提供' : value === 'sidecar' ? '随片资料'
+    : value === 'emby' ? 'Emby 提供' : value === 'jellyfin' ? 'Jellyfin 提供' : '';
+}
+
 export interface FileFactsInfo {
+  origin?: string;
+  conflict?: boolean;
+  evidence?: string;
   bytes: number | null;
   seconds: number | null;
   label: string;
@@ -150,6 +158,7 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
   if (multiPart && fact) tooltipParts.push(`多段：共 ${fact.parts} 段合计`);
   if (offlineReading) tooltipParts.push('状态：离线旧读数');
   if (fact && fact.measured === false) tooltipParts.push('实测：未实测');
+  if (fact?.origin) tooltipParts.push(fact.evidence === 'playback' ? '播放时识别' : factOrigin(fact.origin));
   if (fact?.resolution) tooltipParts.push(`分辨率：${fact.resolution}`);
   if (fact?.library) tooltipParts.push(`片库：${fact.library}`);
   if (fact?.added_at) tooltipParts.push(`片源入库：${formatShortDate(fact.added_at)}`);
@@ -177,6 +186,8 @@ export const FileFacts: React.FC<FileFactsProps> = ({ item, sort, compact = fals
               {compact ? fact.form : fact.label}
             </span>
           ) : null}
+          {fact.origin && !compact && <span>{fact.conflict ? '参数待核实' :
+            fact.evidence === 'playback' ? '播放时识别' : factOrigin(fact.origin)}</span>}
           {multiPart && !catalogTime ? (
             <span className="px-1 rounded bg-[var(--soft)] text-[9.5px] text-[var(--text-dim)]">
               {fact.parts}段合计

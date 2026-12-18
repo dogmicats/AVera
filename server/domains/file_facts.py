@@ -7,6 +7,7 @@ from collections import defaultdict
 
 from server.db.connection import utc_now_iso
 from server.domains.source_parts import part_fields
+from server.providers import source_facts
 from server.providers.base import compute_marks, source_filename
 
 RANGES = ("file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds")
@@ -64,6 +65,8 @@ class Evidence:
         self.observed = {row["source_id"]: row for row in conn.execute("SELECT * FROM source_observations" + src, args)}
         # A completed, verified same-cut export is evidence of the target of a
         # reference. Never use the byte length, clock or duration of the stub.
+        self.roots = {row["library_key"]: source_facts.scope(row) for row in conn.execute(
+            "SELECT library_key,provider,root_path,config_json FROM libraries")}
         self.verified = {}
         for r in conn.execute(
             "SELECT p.origin_source_id,p.origin_revision,p.bytes,s.duration_sec,s.video_width,s.video_height,"
@@ -103,7 +106,24 @@ class Evidence:
         elif obs and obs["replaced_at"]:
             seconds = width = height = 0
             codec = ""
-        if not seconds and reason != "reference":
+        report = source_facts.current(row, info, self.roots.get(row["library_key"]))
+        extra = {}
+        if report and reason == "verified" and report.get("values"):
+            # Same cut does not establish that a local export has the original encoding.
+            size = seconds = width = height = 0
+            codec, reason = "", "reference"
+        if report and reason not in ("verified", "measured"):
+            values, added, conflict = source_facts.combined(report)
+            size = size or values.get("bytes")
+            seconds = seconds or values.get("seconds")
+            width, height = values.get("width"), values.get("height")
+            codec = values.get("codec")
+            if values or conflict:
+                reason = "provided" if report["values"] else "playback"
+                extra = dict(origin=report["origin"], played_fields=added, conflict=conflict,
+                             bitrate=values.get("bitrate"), reported_at=report["collected"],
+                             expected_parts=report.get("parts"))
+        if not seconds and reason not in ("reference", "provided", "playback"):
             reason = "not_read"
         leaf = source_filename(row["file_path"] or "")
         ext = _token(leaf.rpartition(".")[2] if "." in leaf else info.get("container")).upper()
@@ -113,7 +133,7 @@ class Evidence:
         form = _form(leaf)
         if form:
             label = form if not marks else form + " · " + label
-        data = dict(source_id=sid, label=label, form=form, bytes=int(size) if size and size > 0 else None,
+        data = dict(**extra, source_id=sid, label=label, form=form, bytes=int(size) if size and size > 0 else None,
                     seconds=int(seconds) if seconds and seconds > 0 else None, measured=bool(seconds),
                     parts=1, online=bool(row["is_online"]), resolution=f"{width}×{height}" if width and height else "",
                     library=library if library and not any(c in library for c in "/\\") else "",
@@ -143,7 +163,9 @@ def editions(files):
     for group in groups.values():
         group.sort(key=lambda s: s["fact"]["part_number"])
         values = [e["fact"] for e in group]
-        if ([f["part_number"] for f in values] != list(range(1, len(values) + 1))
+        if (any((f["format"] == "STRM" or f.get("origin")) and f.get("expected_parts") != len(values)
+                for f in values)
+                or [f["part_number"] for f in values] != list(range(1, len(values) + 1))
                 or len({(e["provider"], e["kind"], e["tags"], e["fact"]["format"]) for e in group}) != 1
                 or any(len({f.get(k) for f in values if f.get(k)}) > 1 for k in ("resolution", "codec", "form"))):
             result.extend(group)

@@ -31,7 +31,7 @@ export interface LocalCopyJob {
   label: string;
   title: string;
   target_name: string;
-  state: 'queued' | 'copying' | 'checking' | 'indexing' | 'ready' | 'failed' | 'paused' | 'cancelled';
+  state: 'queued' | 'copying' | 'checking' | 'indexing' | 'ready' | 'failed' | 'paused' | 'cancelled' | 'missing';
   generation?: number;
   can_cancel?: boolean;
   cancel_pending?: boolean;
@@ -48,6 +48,9 @@ export interface LocalCopyJob {
   pausing?: boolean;
   resume_bytes?: number;
   can_discard?: boolean;
+  can_forget?: boolean;
+  phase?: string;
+  rate_kind?: 'estimate' | 'measured' | 'waiting' | 'unchanged' | 'stale';
   verify_only?: boolean;
   updated_at?: string;
   local_source_id: number | null;
@@ -193,6 +196,12 @@ export const cancelLocalCopy = (job: LocalCopyJob) => {
   if (!job.can_cancel || !job.generation) throw new Error('保存状态已变化，请刷新任务。');
   return transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job.job_id)
     + '/cancel?generation=' + job.generation, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+};
+
+export const forgetLocalCopy = (job: LocalCopyJob) => {
+  if (!job.can_forget || job.state !== 'missing' || !job.generation) throw new Error('记录已变化，请刷新后核对。');
+  return transport.request<{ ok: boolean }>('/api/v1/local-copies/' + encodeURIComponent(job.job_id)
+    + '/forget?generation=' + job.generation, { method: 'POST', body: JSON.stringify({ confirm: true }) });
 };
 
 export const discardLocalCopy = (job: string) =>

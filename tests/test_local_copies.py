@@ -310,7 +310,7 @@ def test_replacement_or_deletion_of_local_movie_invalidates_only_its_proof(api, 
     saved.write_bytes(b"!" * len(sample))
     ctx.local_provider.scan_library("to", target)
     snapshot = info(c, iid)
-    assert snapshot["jobs"][0]["state"] == "paused"
+    assert snapshot["jobs"][0]["state"] == "missing"
     assert not snapshot["sources"][1]["available"] and not snapshot["sources"][0]["same_cut_ids"]
     assert src.read_bytes() == sample
     saved.write_bytes(sample)
@@ -318,7 +318,7 @@ def test_replacement_or_deletion_of_local_movie_invalidates_only_its_proof(api, 
     assert info(c, iid)["jobs"][0]["state"] == "ready"
     saved.unlink()
     ctx.local_provider.scan_library("to", target)
-    assert info(c, iid)["jobs"][0]["state"] == "paused"
+    assert info(c, iid)["jobs"][0]["state"] == "missing"
 
 
 def test_changed_mounted_clip_same_length_cannot_reuse_old_time(api, tmp_path, sample):
@@ -362,7 +362,7 @@ def test_incremental_removal_never_reports_old_copy_as_complete(api, tmp_path, s
     delta = ctx.local_provider.scan_library("to", target, prev_dir_mtimes=first["dir_mtimes"])
     assert delta["marked_offline"] == 1
     state = info(c, iid)
-    assert state["jobs"][0]["state"] == "paused" and not state["sources"][0]["can_save"]
+    assert state["jobs"][0]["state"] == "missing" and not state["sources"][0]["can_save"]
     assert c.post(BASE, json=old).status_code == 409
     assert src.read_bytes() == sample and not list(target.rglob("*.mp4"))
 

@@ -24,6 +24,7 @@ from server.config import PathMapper, ProxyRouter
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.playback_history import merge_imported_progress
+from server.providers.source_facts import media_record
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 
 _NSFW_LIB_HINT_RE = re.compile(
@@ -420,6 +421,7 @@ class EmbyJellyfinProvider:
                             duration_sec=runtime_sec,
                             version_tags=ident.version_tags,
                             media_info={"emby_raw_path": raw_path},
+                            original_facts=media_record(it, provider_name, base, emby_uid),
                         )
                     items_synced += 1
 

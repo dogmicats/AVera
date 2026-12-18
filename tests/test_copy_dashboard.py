@@ -75,3 +75,65 @@ def test_pace_does_not_count_a_resumed_prefix_or_predict_when_unknown(api, monke
     assert push(2, 6800) == none
     assert push(2, 7800) == (500, None)
     assert push(2, 7800)[1] is None
+
+
+def test_paired_progress_uses_observation_cadence(api, monkeypatch):
+    _, ctx = api
+    svc = ctx.local_copies
+    clock = [0.0]
+    monkeypatch.setattr(local_copies, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    job = dict(job_id="sample", generation=2, state="copying", bytes_total=1000000)
+    def report(at, done, phase="receiving", rate=None, precision="percent"):
+        clock[0] = at
+        job["bytes_done"] = done
+        svc._sample_copy(job, done, job["bytes_total"], precision=precision,
+                         interval_seconds=8, rate_bps=rate, phase=phase)
+        return svc._pace(job)
+    assert report(0, 10000)["rate_kind"] == "waiting"
+    assert report(12, 20000)["rate_bps"] is None
+    assert report(24, 20000)["rate_bps"] is None
+    result = report(40, 30000)
+    assert result["rate_bps"] == 500 and result["eta_seconds"] == 1940 and result["rate_kind"] == "estimate"
+    clock[0] = 49
+    assert svc._pace(job)["rate_bps"] == 500
+    clock[0] = 70
+    assert svc._pace(job)["rate_kind"] == "stale"
+    assert report(72, 30000, "waiting_review")["rate_bps"] is None
+    assert report(84, 40000)["rate_bps"] is None
+    assert report(99, 42000, rate=1250, precision="bytes")["rate_kind"] == "measured"
+    assert report(110, 990000, "verifying")["eta_seconds"] is None
+    assert report(124, 990000, "receiving")["rate_bps"] is None
+    for t in (135, 146, 157):
+        result = report(t, 990000)
+    assert result["rate_kind"] == "unchanged"
+
+
+def test_forget_history_only_when_confirmed_orphaned(api, tmp_path, sample):
+    from test_local_copies import accept, finish, select
+    client, ctx = api
+    original, dest, iid, sid = prepare(api, tmp_path, sample)
+    accept(client, select(client, iid, sid))
+    assert finish(ctx, iid)["state"] == "ready"
+    job = client.get(BASE).json()["jobs"][0]
+    local = job["local_source_id"]
+    url = BASE + "/" + job["job_id"] + "/forget?generation=" + str(job["generation"])
+    def remove():
+        return client.post(url, json={"confirm": True})
+    assert remove().status_code == 409
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_sources SET is_online=0 WHERE id=?", (local,))
+    assert client.get(BASE).json()["jobs"][0]["absence"] == "offline"
+    assert remove().status_code == 409
+    with ctx.db.catalog_db() as c:
+        c.execute("DELETE FROM libraries WHERE library_key='to'")
+    orphan = client.get(BASE).json()["jobs"][0]
+    assert orphan["can_forget"] and orphan["absence"] == "library_removed"
+    assert client.post(url, json={"confirm": False}).status_code == 403
+    assert remove().status_code == 200
+    assert remove().status_code == 409
+    ctx.local_copies.start()
+    assert not client.get(BASE).json()["jobs"]
+    assert client.get(BASE).json()["queue"]["failed"] == 0
+    assert original.read_bytes() == sample and next(dest.rglob("*.mp4")).read_bytes() == sample
+    with ctx.db.user_db() as c:
+        assert c.execute("SELECT state FROM local_copy_jobs WHERE job_id=?", (job["job_id"],)).fetchone()[0] == "ready"

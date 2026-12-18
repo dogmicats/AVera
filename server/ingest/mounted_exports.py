@@ -181,14 +181,27 @@ def open_stream(provider, src, library, job, check, progress):
     size = fields["size_bytes"]
     last = 0
 
-    def report(done, total):
+    def report(done, total, *, precision="percent", interval_seconds=8, rate_bps=None, phase="receiving"):
         nonlocal last
         check()
         if type(done) is not int or type(total) is not int or total != size or not 0 <= done <= total:
             raise CopyIssue("export_review")
-        if done > last:
+        if (precision not in ("percent", "bytes") or phase not in ("receiving", "verifying", "transferring", "waiting_review")
+                or type(interval_seconds) not in (int, float) or not 0 <= interval_seconds <= 180
+                or rate_bps is not None and (type(rate_bps) is not int or not 0 <= rate_bps <= 2**40)):
+            raise CopyIssue("export_review")
+        if phase == "transferring":
+            # Local writing starts a new counter. It cannot authorize a resume.
+            progress(min(done, size - 1), size, precision=precision, interval_seconds=interval_seconds or 1,
+                     phase=phase, rate_bps=rate_bps)
+            return
+        if phase in ("verifying", "waiting_review"):
+            # Data already received remains visible even while the verifier reads from zero.
+            done = max(done, last)
+        if done >= last:
             last = done
-            progress(min(done, size - 1), size)
+            progress(min(done, size - 1), size, precision=precision, interval_seconds=interval_seconds,
+                     phase=phase, rate_bps=rate_bps)
 
     check(True)
     try:

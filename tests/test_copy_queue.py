@@ -254,7 +254,7 @@ def test_queue_filters_follow_verified_local_file_even_for_old_labels(api, tmp_p
     stopped = listing("attention")
     assert stopped["counts"] == {"ready": 0, "attention": 1, "all": 1, "active": 0}
     job, = stopped["jobs"]
-    assert job["state"] == "paused" and job["verify_only"] and not job["can_discard"]
+    assert job["state"] == "missing" and not job["can_retry"] and not job["can_discard"]
     assert next(target.rglob("*.mp4")).read_bytes() == src.read_bytes() == sample
     with ctx.db.catalog_db() as cat:
         cat.execute("UPDATE catalog_sources SET is_online=1 WHERE id=?", (ready["local_source_id"],))

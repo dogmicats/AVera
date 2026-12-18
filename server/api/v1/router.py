@@ -82,6 +82,9 @@ class _RemotePlayback(Response):
                         for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
                         if k in upstream.headers
                     }
+                    observe = getattr(self, "observe_headers", None)
+                    if observe and upstream.status_code in (200, 206):
+                        observe(upstream.headers)
                     if self.attachment:
                         headers["Content-Disposition"] = "attachment"
                     started = True
@@ -176,6 +179,14 @@ def client_ip_of(request: Request) -> str:
 
 
 # --- Pydantic payloads ---
+
+class PlaybackFields(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    ticket: str = Field(pattern=r"^[0-9a-f]{64}$")
+    seconds: int = Field(gt=0, le=604800)
+    width: int = Field(gt=0, le=32768)
+    height: int = Field(gt=0, le=32768)
+
 
 class HiddenMetadataPage(BaseModel):
     expected_user_id: int = Field(gt=0, strict=True)
@@ -1836,7 +1847,7 @@ def build_v1_router() -> APIRouter:
         parts = part_fields(srcs)
         for s in srcs:
             s["file_fact"] = facts[s["id"]]
-            if s["is_strm"]:
+            if s["is_strm"] or s["file_fact"].get("origin"):
                 s["file_size"] = s["file_fact"]["bytes"] or 0
                 s["duration_sec"] = s["file_fact"]["seconds"] or 0
             s.update(parts.get(s["id"], {}))
@@ -1846,6 +1857,11 @@ def build_v1_router() -> APIRouter:
             )
             s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
+            record = s["media_info"].pop("_original", None)
+            if (record and principal.role == "admin" and record.get("original") and s["is_online"]
+                    and not record.get("played") and not record.get("disputed_fields")
+                    and not {"seconds", "width", "height"}.issubset(record["values"])):
+                s["observation_key"] = record["identity"]
             if principal.role == "admin":
                 s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
             s["play_direct"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=direct")
@@ -2192,6 +2208,13 @@ def build_v1_router() -> APIRouter:
             return RedirectResponse(url=link, status_code=302, headers={"Cache-Control": "private, no-store"})
         return None
 
+    @router.post("/media/play/{source_id}/facts")
+    def playback_fields(source_id: int, payload: PlaybackFields, principal: AuthPrincipal = Depends(require_admin),
+                        ctx: AppContext = Depends(get_ctx)):
+        from server.media.playback_facts import accept
+        assert_source_allowed(ctx, principal, source_id)
+        return {"accepted": accept(ctx, principal, source_id, payload.ticket, payload.model_dump(exclude={"ticket"}))}
+
     @router.get("/media/play/{source_id}")
     @router.head("/media/play/{source_id}", include_in_schema=False)
     def play_media(
@@ -2221,6 +2244,8 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
         remote = _remote_media_response(ctx, src, file_path, request, bool(download or dl))
+        from server.media.playback_facts import media_request
+        media_request(ctx, request, src, mode, bool(download or dl), remote)
         if remote is not None:
             return remote
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))

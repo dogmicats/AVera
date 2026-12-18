@@ -85,6 +85,7 @@ def _local(row, service, targets):
                 detail=job["message"] or q.safe_text(job["target_name"], 48),
                 progress=min(100, max(0, done * 100 // total)) if total > 0 else None,
                 bytes_done=done, bytes_total=total, rate_bps=job.get("rate_bps"),
+                rate_kind=job.get("rate_kind"), eta_seconds=job.get("eta_seconds"), phase=job.get("phase"),
                 actions=actions, revision=row["generation"], needs_setup=False, problem=row["rank"] == 1,
                 bucket=_bucket(row["rank"]))
 

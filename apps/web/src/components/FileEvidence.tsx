@@ -1,5 +1,5 @@
 import type { FileMeasurement } from '@/types/amane';
-import { formatFileBytes, formatFileDuration } from './FileFacts';
+import { factOrigin, formatFileBytes, formatFileDuration } from './FileFacts';
 
 export function FileEvidence({ fact }: { fact: FileMeasurement }) {
   const date = fact.added_at ? new Date(fact.added_at) : null;
@@ -13,6 +13,13 @@ export function FileEvidence({ fact }: { fact: FileMeasurement }) {
       </summary>
       <div className="flex gap-x-3 gap-y-1 flex-wrap tabular-nums py-1">
         <span>{fact.bytes ? `${fact.bytes.toLocaleString()} 字节` : '大小未知'}</span>
+        {fact.origin && fact.evidence !== 'playback' && <span>{factOrigin(fact.origin)}</span>}
+        {!!fact.played_fields?.length && <span>播放时识别 · {[
+          fact.played_fields.includes('seconds') && '时长',
+          fact.played_fields.includes('width') && '画面尺寸',
+        ].filter(Boolean).join('、')}</span>}
+        {fact.conflict && <span>来源参数有差异，待核实</span>}
+        {fact.bitrate && <span>{(fact.bitrate / 1000000).toFixed(2)} Mbps</span>}
         {fact.codec && <span>编码 {fact.codec.toUpperCase()}</span>}
         {date && !Number.isNaN(date.getTime()) && <span>片源加入于 {date.toLocaleString()}</span>}
         {fact.evidence === 'reference' && <span>播放引用未记录原片大小和时长，仍可尝试播放。</span>}

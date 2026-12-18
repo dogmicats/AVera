@@ -297,6 +297,9 @@ export interface TransferRow {
   bytes_done: number;
   bytes_total: number;
   rate_bps: number | null;
+  eta_seconds?: number | null;
+  rate_kind?: 'estimate' | 'measured' | 'waiting' | 'unchanged' | 'stale';
+  phase?: string;
   actions: TransferAction[];
   revision: number;
   needs_setup: boolean;

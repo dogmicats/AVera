@@ -280,7 +280,9 @@ export const PlayerPage: React.FC = () => {
   const chapters = chaptersData?.chapters ?? [];
   const caps = getPlayerCapabilities();
   const useNativeMpv = isTauriRuntime() && Boolean(mpvInfo?.available);
+  const observation = useRef({ key: '', seconds: 0, size: '', position: 0, sent: false });
   const v1Sources = (v1Detail?.sources as Array<{
+    observation_key?: string;
     id?: number;
     file_path?: string;
     desktop_smb_path?: string;
@@ -1921,6 +1923,25 @@ export const PlayerPage: React.FC = () => {
                   if (!hasVideoDimensions(v)) {
                     trackNoVideoPlayback(v);
                     return;
+                  }
+                  // Reuse stable metadata from this playing element only. No seek, probe or frame capture.
+                  const ticket = primarySource?.observation_key;
+                  if (ticket && !v.paused && !v.seeking && v.readyState >= 2 && !effectiveRemux &&
+                      signedStreamPath === primarySource.play_direct && v.getAttribute('src') === streamUrl &&
+                      Number.isFinite(v.duration) && v.duration >= 1 && v.duration <= 604800) {
+                    const key = primarySourceId + ':' + ticket;
+                    const seconds = Math.round(v.duration);
+                    const size = v.videoWidth + 'x' + v.videoHeight;
+                    const prior = observation.current;
+                    if (prior.key !== key || (!prior.sent && (prior.seconds !== seconds || prior.size !== size))) {
+                      observation.current = { key, seconds, size, position: v.currentTime, sent: false };
+                    } else if (!prior.sent && v.currentTime > prior.position + 0.25) {
+                      prior.sent = true;
+                      void transport.request('/api/v1/media/play/' + primarySourceId + '/facts', {
+                        method: 'POST',
+                        body: JSON.stringify({ ticket, seconds, width: v.videoWidth, height: v.videoHeight }),
+                      }).catch(() => undefined);
+                    }
                   }
                   resetNoVideoTrackState();
                   const session = playbackSessionRef.current;

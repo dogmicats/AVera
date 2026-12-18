@@ -396,12 +396,21 @@ def upsert_catalog_source(
     rel_path: str = "",
     video_width: int = 0,
     video_height: int = 0,
+    original_facts: dict | None = None,
 ) -> int:
     now = utc_now_iso()
     tags = set(version_tags or [])
     if provider in {"local", "legacy_amane", "strm"}:
         tags.update(ltx_filename_tags(file_path))
     vtags_json = json.dumps(sorted(tags), ensure_ascii=False)
+    previous = None
+    if original_facts:
+        old = conn.execute("SELECT media_info_json FROM catalog_sources WHERE provider=? AND library_key=? "
+                           "AND file_path=? AND external_id=?", (provider, library_key, file_path, external_id)).fetchone()
+        if old:
+            previous = json.loads(old[0] or "{}").get("_original")
+    # Only a provider binding may populate trusted facts, not a raw metadata dictionary.
+    media_info = {k: v for k, v in (media_info or {}).items() if k != "_original"}
     minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
     row = conn.execute(
         f"""
@@ -456,4 +465,7 @@ def upsert_catalog_source(
             now,
         ),
     ).fetchone()
+    if row and original_facts:
+        from .source_facts import attach
+        attach(conn, row["id"], original_facts, previous)
     return int(row["id"]) if row else 0

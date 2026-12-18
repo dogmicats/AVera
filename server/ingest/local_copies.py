@@ -26,7 +26,16 @@ from server.scraper.organizer import SUBTITLE_EXTS
 
 log = logging.getLogger(__name__)
 ACTIVE = ("queued", "copying", "checking", "indexing", "planned")
+UNAVAILABLE = {
+    "library_removed": ("目标片库已移除", "原来保存的文件可能仍在磁盘上。"),
+    "source_removed": ("副本记录已移除", "找不到对应的片源记录，文件是否仍在磁盘上还不能确定。"),
+    "offline": ("本地副本离线", "本地副本暂时不可用，请先检查磁盘连接。"),
+    "not_found": ("原位置未找到", "请确认文件是否搬家，再重新检查对应文件夹。"),
+    "unverified": ("副本待核对", "副本信息不一致，请核对文件大小和所在片库。"),
+    "restricted": ("无法查看副本", "请检查目标片库的访问权限。"),
+}
 LABELS = {
+    "missing": "副本不可用",
     "planned": "分批等待保存", "queued": "等待保存", "copying": "正在复制", "checking": "检查完整文件", "indexing": "确认入库",
     "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停", "cancelled": "已取消保存",
 }
@@ -128,7 +137,11 @@ class LocalCopyService:
         self._cancelling: set[str] = set()
         self._sample_lock = threading.Lock()
         self._sample_key: tuple[str, int, int] | None = None
-        self._samples: deque[tuple[float, int]] = deque(maxlen=18)
+        self._samples: deque[tuple[float, int]] = deque(maxlen=90)
+        self._precision = "bytes"
+        self._interval = 0
+        self._remote_rate = None
+        self._phase = "transferring"
         self._thread: threading.Thread | None = None
 
     def start(self):
@@ -267,46 +280,92 @@ class LocalCopyService:
                 result.update(can_save=False, choice="", reason=ISSUES["export_unavailable"])
         return result, provider
 
-    def _sample_copy(self, job, done: int, total: int) -> None:
-        """Measure only newly transferred bytes of the current worker attempt."""
+    def _sample_copy(self, job, done, total, *, precision="bytes", interval_seconds=0,
+                     rate_bps=None, phase="transferring"):
         now = time.monotonic()
         key = (job["job_id"], job["generation"], total)
         with self._sample_lock:
-            samples = self._samples
-            if (self._sample_key != key or
-                    (samples and (done < samples[-1][1] or now - samples[-1][0] > 6))):
-                self._sample_key = key
-                samples.clear()
-            while samples and now - samples[0][0] > 10:
-                samples.popleft()
-            samples.append((now, done))
+            rows = self._samples
+            if not interval_seconds and (precision == "percent" or phase != "transferring"):
+                rows.clear()
+                interval_seconds = 8
+            if (key != self._sample_key or precision != self._precision or phase != self._phase or
+                    (rows and (done < rows[-1][1] or now - rows[-1][0] > max(6, interval_seconds * 4)))):
+                rows.clear()
+            self._sample_key, self._precision, self._interval = key, precision, interval_seconds
+            self._phase, self._remote_rate = phase, rate_bps
+            window = 10 if not interval_seconds else max(90, 6 * interval_seconds)
+            while rows and now - rows[0][0] > window:
+                rows.popleft()
+            rows.append((now, done))
 
-    def _copy_pace(self, job) -> tuple[int | None, int | None]:
+    def _pace(self, job):
         done, total = job["bytes_done"], job["bytes_total"]
-        if job["state"] != "copying" or not done or (total and done >= total):
-            return None, None
         key = (job["job_id"], job["generation"], total)
+        result = dict(rate_bps=None, eta_seconds=None)
+        if job["state"] not in ("copying", "checking"):
+            return result
         with self._sample_lock:
-            if self._sample_key != key or len(self._samples) < 2:
-                return None, None
+            if key != self._sample_key or not self._samples:
+                return result
+            step, precision, phase = self._interval, self._precision, self._phase
             start, previous = self._samples[0]
             end, recent = self._samples[-1]
-        if time.monotonic() - end > 4 or end - start < 1.2 or recent != done or done <= previous:
-            return None, None
-        rate = int((done - previous) / (end - start))
+            rate = self._remote_rate
+        if job["state"] == "checking" and (phase != "transferring" or not step or done >= total):
+            return result
+        remote = bool(step)
+        if remote:
+            result.update(phase=phase, interval_seconds=step, rate_kind="waiting")
+        if phase in ("verifying", "waiting_review"):
+            return result
+        if time.monotonic() - end > max(4, step * 3):
+            if remote:
+                result["rate_kind"] = "stale"
+            return result
+        if recent != done or (total and done >= total):
+            return result
+        elapsed = end - start
+        estimated = precision == "percent" and rate is None
         if not rate:
-            return None, None
-        return rate, ((total - done + rate - 1) // rate if total > done else None)
+            if elapsed < (20 if estimated else 1.2):
+                return result
+            if done <= previous:
+                if remote and elapsed >= max(30, step * 3):
+                    result["rate_kind"] = "unchanged"
+                return result
+            # Do not turn a single one-percent jump into an instantaneous rate.
+            if estimated and done - previous < max(1, total // 50 - 1):
+                return result
+            rate = int((done - previous) / elapsed)
+        if rate:
+            result.update(rate_bps=rate, rate_kind="estimate" if estimated else "measured",
+                          eta_seconds=((total - done + rate - 1) // rate if total > done else None))
+        return result
+
+    def _copy_pace(self, job):
+        data = self._pace(job)
+        return data["rate_bps"], data["eta_seconds"]
 
     def _snapshot_job(self, row, targets, entries=None) -> dict:
         job = dict(row)
         if job.get("observed") == "missing":
-            job.update(state="paused", failure="missing")
+            job.update(state="missing", failure="missing")
         info = self._public(job, targets, entries)
+        if job["state"] == "missing":
+            why = job.get("absence") or "unverified"
+            label, message = UNAVAILABLE[why]
+            manifest = _json(job["manifest_json"])
+            allow = bool(job["local_source_id"] and (not manifest.get("mounted_request") or manifest.get("verified")))
+            info.update(status_text=label, message=message, absence=why,
+                        can_forget=allow and why in ("library_removed", "source_removed", "not_found"))
         if job["job_id"] in self._pausing and job["state"] == "copying":
             info.update(pausing=True, can_pause=False, message="正在等当前一小段写完。")
-        elif job["state"] == "copying":
-            info["rate_bps"], info["eta_seconds"] = self._copy_pace(job)
+        elif job["state"] in ("copying", "checking"):
+            info.update(self._pace(job))
+            if info.get("phase"):
+                info["status_text"] = {"receiving": "正在取回", "verifying": "正在校验取回文件", "waiting_review": "等待核对原任务",
+                                       "transferring": "正在保存到本地"}[info["phase"]]
         return info
 
     def _queue_snapshot(self, conn, visible, params, targets, totals) -> dict:
@@ -328,37 +387,85 @@ class LocalCopyService:
             "next_titles": [row[0] or f"作品 #{row[1]}" for row in titles],
         }
 
-    def visible_jobs(self, conn, user_id, item_id=0, q=""):
+    @staticmethod
+    def _absence(catalog, checks, allowed=None):
+        # No filesystem access. A missing catalog row does not prove file deletion.
+        keys = {r[0] for r in catalog.execute("SELECT library_key FROM libraries")}
+        known = {r[0]: r for r in catalog.execute(
+            "SELECT s.id,s.item_id,s.library_key,s.is_online,s.file_size,p.bytes,o.missing_at "
+            "FROM catalog_sources s LEFT JOIN local_copy_proofs p ON p.local_source_id=s.id "
+            "LEFT JOIN source_observations o ON o.source_id=s.id "
+            "WHERE s.id IN (SELECT value FROM json_each(?))",
+            (json.dumps([x[1] for x in checks if x[1]]),))}
+        missing = {}
+        for iid, sid, job_id, key in checks:
+            row = known.get(sid)
+            if allowed is not None and key not in allowed:
+                reason = "restricted"
+            elif key not in keys:
+                reason = "library_removed"
+            elif not row:
+                reason = "source_removed"
+            elif row[1] != iid or row[2] != key or row[4] != row[5]:
+                reason = "unverified"
+            elif not row[3]:
+                reason = "not_found" if row[6] else "offline"
+            else:
+                continue
+            missing[job_id] = reason
+        return missing
+
+    def forget(self, owner, job_id, generation, allowed=None):
+        """Dismiss orphaned history while preserving the receipt and destination identity."""
+        self._authorise(owner)
+        with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=? AND generation=? AND state='ready'",
+                (job_id, owner, generation)).fetchone()
+            if not row or row["failure"] or not row["local_source_id"] or _json(row["manifest_json"]).get("history_hidden"):
+                raise CopyIssue("changed")
+            manifest = _json(row["manifest_json"])
+            if manifest.get("mounted_request") and not manifest.get("verified"):
+                raise CopyIssue("export_review")
+            with self.db.catalog_db() as catalog:
+                catalog.execute("BEGIN")
+                cases = [(row["item_id"], row["local_source_id"], job_id, row["target_key"])]
+                if self._absence(catalog, cases, allowed).get(job_id) not in ("library_removed","source_removed","not_found"):
+                    raise CopyIssue("changed")
+                conn.execute("UPDATE local_copy_jobs SET manifest_json=json_set(manifest_json,'$.history_hidden',1),"
+                             "generation=generation+1 WHERE job_id=? AND user_id=? AND generation=? AND state='ready'",
+                             (job_id, owner, generation))
+        return {"ok": True}
+
+    def visible_jobs(self, conn, user_id, item_id=0, q="", allowed=None):
         """The same ownership and on-disk proof for the manager and the small activity view."""
         scope = "user_id=?" + (" AND item_id=?" if item_id else "")
+        scope += " AND NOT (state='ready' AND COALESCE(json_extract(manifest_json,'$.history_hidden'),0)=1)"
         scope_args = [user_id, item_id] if item_id else [user_id]
         needle = "" if item_id else q.strip().lower()
         checks = conn.execute(
-            "SELECT item_id,local_source_id FROM local_copy_jobs WHERE " + scope
+            "SELECT item_id,local_source_id,job_id,target_key FROM local_copy_jobs WHERE " + scope
             + ("" if needle else " AND state='ready'"), scope_args,
         ).fetchall()
-        confirmed = {}
+        missing = {}
         hits = []
         if checks:
             with self.db.catalog_db() as cat:
-                confirmed = dict(cat.execute(
-                    "SELECT s.id,s.item_id FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
-                    "WHERE s.id IN (SELECT value FROM json_each(?)) AND s.is_online=1 AND s.file_size=p.bytes",
-                    (json.dumps([r[1] for r in checks if r[1]]),),
-                ))
+                missing = self._absence(cat, checks, allowed)
                 if needle:
                     hits = [r[0] for r in cat.execute(
                         "SELECT id FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) "
                         "AND (instr(lower(number),?) OR instr(lower(title),?))",
                         (json.dumps(sorted({r[0] for r in checks})), needle, needle),
                     )]
-        present = [sid for iid, sid in checks if sid and confirmed.get(sid) == iid]
         sql = (
-            "WITH visible AS (SELECT rowid AS seq,*,CASE WHEN state='ready' AND "
-            "(local_source_id IS NULL OR local_source_id NOT IN (SELECT value FROM json_each(?))) "
-            "THEN 'missing' ELSE state END AS observed FROM local_copy_jobs WHERE " + scope
+            "WITH absent AS (SELECT key AS ref,value AS absence FROM json_each(?)), "
+            "visible AS (SELECT local_copy_jobs.rowid AS seq,local_copy_jobs.*,absence,"
+            "CASE WHEN state='ready' AND absence IS NOT NULL THEN 'missing' ELSE state END AS observed "
+            "FROM local_copy_jobs LEFT JOIN absent ON job_id=ref WHERE " + scope
         )
-        args = [json.dumps(present), *scope_args]
+        args = [json.dumps(missing), *scope_args]
         return sql, args, hits
 
     def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None, bucket="recent", offset=0, q="") -> dict:
@@ -398,7 +505,7 @@ class LocalCopyService:
                 # Reconcile local availability *before* counts and pagination. Keep a single
                 # read snapshot, and only fetch full manifests for this user's current page.
                 conn.execute("BEGIN")
-                sql, args, hits = self.visible_jobs(conn, user_id, item_id, q)
+                sql, args, hits = self.visible_jobs(conn, user_id, item_id, q, allowed)
                 needle = "" if item_id else q.strip().lower()
                 if not item_id:
                     visible = sql + ") "
@@ -531,9 +638,11 @@ class LocalCopyService:
         if state in ("paused", "failed") and verified and job["failure"] not in ("missing", "index"):
             issue += " 继续只核对已经保存的文件。"
         if state in ("paused", "failed") and not verified:
-            out["bytes_done"] = offset
+            out["bytes_done"] = job["bytes_done"] if linked else offset
+            if linked and job["failure"] in ("export_unavailable", "export_wait"):
+                issue = "暂时无法读取取回进度。外部任务可能仍在继续，保留上次进度。"
             if linked:
-                issue += " 暂停只停止本次接收，外部任务可能仍在进行。继续时沿用原任务号。"
+                issue += " 继续时只核对原任务。" if job["failure"] in ("export_unavailable", "export_wait") else " 暂停只停止本次接收，外部任务可能仍在进行。继续时沿用原任务号。"
             elif offset:
                 issue += " 继续前会核对来源和断点。超过 24 小时或暂存已满时可能需从头复制。"
             elif state == "paused" and job["failure"] == "interrupted":
@@ -637,6 +746,8 @@ class LocalCopyService:
             raise CopyIssue("busy")
         row = conn.execute("SELECT * FROM local_copy_jobs WHERE identity=?", (identity,)).fetchone()
         if row:
+            if _json(row["manifest_json"]).get("history_hidden"):
+                raise CopyIssue("missing")
             if row["user_id"] != owner:
                 raise CopyIssue("busy")
             # Only retry explicitly. An unrecorded publish cannot be replaced by a new source.
@@ -822,6 +933,8 @@ class LocalCopyService:
             raise CopyIssue("changed")
         if job["state"] in ACTIVE:
             return self._public(job)
+        if _json(job["manifest_json"]).get("history_hidden"):
+            raise CopyIssue("changed")
         if job["identity"] == job["job_id"]:
             raise CopyIssue("changed")
         local_only = bool(_json(job["manifest_json"]).get("verified"))
@@ -950,11 +1063,11 @@ class LocalCopyService:
                     raise CopyIssue("provider")
                 last_check = time.monotonic()
 
-        def progress(done, total):
+        def progress(done, total, **sample):
             nonlocal last_update
-            if done == 0 or time.monotonic() - last_update >= .6:
+            if done == 0 or sample.get("phase", "transferring") != self._phase or time.monotonic() - last_update >= .6:
                 self._update(job, bytes_done=done, bytes_total=total)
-                self._sample_copy(job, done, total)
+                self._sample_copy(job, done, total, **sample)
                 last_update = time.monotonic()
 
         check(True)
@@ -1066,7 +1179,7 @@ class LocalCopyService:
                 if not preserve and stage.exists() and not _json(job["manifest_json"]).get("verified"):
                     self._clear_partial(stage, job)
                     marker = '{"mounted_request": true}' if paired else "{}"
-                    self._update(job, manifest_json=marker, bytes_done=0)
+                    self._update(job, manifest_json=marker, bytes_done=job["bytes_done"] if paired else 0)
 
         check(True)
         sid = self._index(src, target, final, record, job)

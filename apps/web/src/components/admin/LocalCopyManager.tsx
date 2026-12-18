@@ -24,6 +24,7 @@ import {
   cancelLocalCopy,
   controlLocalCopies,
   discardLocalCopy,
+  forgetLocalCopy,
   fetchBatchCopyPreview,
   fetchLocalCopyList,
   pauseLocalCopy,
@@ -40,7 +41,7 @@ import {
   computeCopyPercent,
   COPY_SOURCE_KIND_LABEL,
   formatCopyEta,
-  formatCopyRate,
+  formatCopyPace,
   formatLocalCopyDirection,
   formatLocalCopyError,
   formatSafeFileName,
@@ -1156,14 +1157,15 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   };
 
   const handleDiscardJob = async (job: LocalCopyJob): Promise<boolean> => {
-    if (!canManage || !job.can_discard || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
+    if (!canManage || (!job.can_discard && !job.can_forget) || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
       return false;
     }
     const isSameSession = captureSession();
     discardingRef.current.add(job.job_id);
     setDiscardingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
-      await discardLocalCopy(job.job_id);
+      if (job.can_forget) await forgetLocalCopy(job);
+      else await discardLocalCopy(job.job_id);
       if (!isSameSession()) return false;
       setSelectedJobIds((prev) => {
         if (!prev.has(job.job_id)) return prev;
@@ -1171,7 +1173,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         next.delete(job.job_id);
         return next;
       });
-      pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
+      pushToast(job.can_forget ? '已移除记录，文件和观看进度保留' : '已清除暂存，原文件不受影响', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
         job.item_id > 0
@@ -1284,11 +1286,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const currentActive = Boolean(currentJob && isActiveLocalCopyState(currentJob.state));
   const currentJobPct = currentJob ? computeCopyPercent(currentJob.bytes_done, currentJob.bytes_total) : null;
   const currentJobRate =
-    currentJob?.state === 'copying' && !currentPausing && !currentCancelPending
-      ? formatCopyRate(currentJob.rate_bps)
+    (currentJob?.state === 'copying' || currentJob?.phase === 'transferring') && !currentPausing && !currentCancelPending
+      ? formatCopyPace(currentJob)
       : '';
   const currentJobEta =
-    currentJob?.state === 'copying' && !currentPausing && !currentCancelPending
+    (currentJob?.state === 'copying' || currentJob?.phase === 'transferring') && !currentPausing && !currentCancelPending
       ? formatCopyEta(currentJob.eta_seconds)
       : '';
   const currentJobStateLabel = currentJob
@@ -1296,7 +1298,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       ? '正在取消'
       : currentPausing
         ? '正在暂停'
-        : (LOCAL_COPY_STATE_LABEL[currentJob.state] ?? '处理中')
+        : sanitizeCopyMessage(currentJob.status_text, LOCAL_COPY_STATE_LABEL[currentJob.state] ?? '处理中')
     : '';
   const currentJobTitle = currentJob
     ? sanitizeCopyMessage(currentJob.title, currentJob.item_id > 0 ? `影片 #${currentJob.item_id}` : '本地保存任务')
@@ -1600,18 +1602,18 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         {/* 未配置接收目录时明确引导，绝不自动授权，下方任务列表仍可查看 */}
         {canManage && !listQuery.isLoading && targets.length === 0 ? (
           <div className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
+            <div className="min-w-0 basis-60 grow space-y-1">
               <div className="flex items-center gap-1.5 font-semibold text-white">
                 <AlertTriangle className="w-3.5 h-3.5 text-[var(--gold)] shrink-0" />
-                尚未开启可接收副本的本地库目录
+                还没选择本地保存位置
               </div>
               <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                为保证安全，系统不会自动授权任何目录。请前往「片源」管理，为明确的本地片库开启「接收手动保存的副本」（存到 AVera 所在的电脑或 NAS）。开启前仍可在下方查看与处理已有任务。
+                在「片源」里选一个本地片库，开启「接收手动保存的副本」。已有任务仍可在下方管理。
               </p>
             </div>
             <GlassCapsule size="sm" active onClick={onGoSources}>
               <FolderOpen className="w-3.5 h-3.5" />
-              前往片源管理开启
+              去选本地片库
               <ArrowRight className="w-3 h-3" />
             </GlassCapsule>
           </div>

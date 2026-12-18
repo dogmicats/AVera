@@ -24,6 +24,7 @@ import {
   cancelLocalCopy,
   checkLocalCopySpace,
   discardLocalCopy,
+  forgetLocalCopy,
   fetchLocalCopies,
   listCopyCandidates,
   pauseLocalCopy,
@@ -55,6 +56,7 @@ export const LOCAL_COPY_STATE_LABEL: Record<LocalCopyJob['state'], string> = {
   failed: '失败',
   paused: '已暂停',
   cancelled: '已取消',
+  missing: '副本不可用',
 };
 
 const UNSAFE_URL_RE = /\b(?:https?|rtsp|rtmp|ftp|ftps|smb|file|wss?):\/\/|\bmagnet:\?/i;
@@ -168,6 +170,15 @@ export function computeCopyPercent(bytesDone: number, bytesTotal: number): numbe
 export function formatCopyRate(rateBps?: number | null): string {
   if (typeof rateBps !== 'number' || !Number.isFinite(rateBps) || rateBps <= 0) return '';
   return `${formatBytes(rateBps)}/s`;
+}
+
+export function formatCopyPace(job: Pick<LocalCopyJob, 'rate_bps' | 'rate_kind' | 'phase'>): string {
+  if (job.phase === 'waiting_review' || job.phase === 'verifying') return '';
+  if (job.rate_kind === 'stale') return '等待更新';
+  if (job.rate_kind === 'unchanged') return '进度暂未变化';
+  if (job.rate_kind === 'waiting') return '正在估算速度';
+  const text = formatCopyRate(job.rate_bps);
+  return text && job.rate_kind === 'estimate' ? '估算均速 ' + text : text;
 }
 
 export function formatCopyEta(etaSeconds?: number | null): string {
@@ -849,14 +860,14 @@ export const LocalCopyJobCard: React.FC<{
       : rawMessage;
   const hasProgress = job.bytes_total > 0;
   const pct = computeCopyPercent(job.bytes_done, job.bytes_total);
-  const rateText = job.state === 'copying' && !isPausing && !isCancelPending ? formatCopyRate(job.rate_bps) : '';
-  const etaText = job.state === 'copying' && !isPausing && !isCancelPending ? formatCopyEta(job.eta_seconds) : '';
+  const rateText = (job.state === 'copying' || job.phase === 'transferring') && !isPausing && !isCancelPending ? formatCopyPace(job) : '';
+  const etaText = (job.state === 'copying' || job.phase === 'transferring') && !isPausing && !isCancelPending ? formatCopyEta(job.eta_seconds) : '';
   const canPauseNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
   const canRetryNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_retry) && Boolean(onRetry);
   const canCancelNow = canManage && !bossMode && canCancelLocalCopy(job);
   const supportsNewCancel = canCancelNow || isCancelPending || isCancelled;
   const canDiscardNow =
-    canManage && !bossMode && !supportsNewCancel && Boolean(job.can_discard) && job.state !== 'ready' && Boolean(onDiscard);
+    canManage && !bossMode && !supportsNewCancel && Boolean(job.can_discard || job.can_forget) && job.state !== 'ready' && Boolean(onDiscard);
   const isCancellingNow = cancelling || internalCancelling;
   const anyBusy = pausingAction || retrying || discarding || isCancellingNow;
   const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
@@ -999,10 +1010,10 @@ export const LocalCopyJobCard: React.FC<{
               }}
             >
               <Trash2 className="w-3 h-3" />
-              清理暂存
+              {job.can_forget ? '仅移除任务记录' : '清理暂存'}
             </GlassCapsule>
           ) : null}
-          {showTitle && !compact && onOpenItem && job.item_id > 0 ? (
+          {showTitle && !compact && onOpenItem && job.item_id > 0 && job.state !== 'missing' ? (
             <GlassCapsule size="sm" onClick={() => onOpenItem(job.item_id)}>
               查看文件
             </GlassCapsule>
@@ -1066,12 +1077,12 @@ export const LocalCopyJobCard: React.FC<{
       {confirmDiscard && canDiscardNow ? (
         <div
           role="region"
-          aria-label="确认永久清除暂存"
+          aria-label={job.can_forget ? '确认移除任务记录' : '确认永久清除暂存'}
           className="p-3 rounded-xl bg-black/40 border border-[var(--danger)] space-y-2"
         >
-          <div className="text-xs font-semibold text-white">确认永久清除此未完成任务与暂存文件？</div>
+          <div className="text-xs font-semibold text-white">{job.can_forget ? '从保存任务中移除这条记录？' : '确认永久清除此未完成任务与暂存文件？'}</div>
           <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-            只删除这条未完成记录和已复制的部分，无法恢复。原文件和收藏保持不变。
+            {job.can_forget ? '保留云端和本地文件、片库资料及观看进度。不会重新下载。' : '只删除这条未完成记录和已复制的部分，无法恢复。原文件和收藏保持不变。'}
           </p>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             <GlassCapsule size="sm" disabled={discarding} onClick={() => setConfirmDiscard(false)}>
@@ -1088,7 +1099,7 @@ export const LocalCopyJobCard: React.FC<{
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border border-[var(--danger)] bg-black/35 text-[var(--danger)] hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {discarding ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
-              {discarding ? '清除中…' : '确认永久清除'}
+              {discarding ? '处理中…' : job.can_forget ? '确认移除记录' : '确认永久清除'}
             </button>
           </div>
         </div>
@@ -1472,14 +1483,15 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
   };
 
   const handleDiscardJob = async (job: LocalCopyJob): Promise<boolean> => {
-    if (!canManage || !job.can_discard || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
+    if (!canManage || (!job.can_discard && !job.can_forget) || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
       return false;
     }
     discardingRef.current.add(job.job_id);
     setDiscardingMap((prev) => ({ ...prev, [job.job_id]: true }));
     try {
-      await discardLocalCopy(job.job_id);
-      pushToast('已永久清除该未完成任务及暂存文件，原文件不受影响', 'accent');
+      if (job.can_forget) await forgetLocalCopy(job);
+      else await discardLocalCopy(job.job_id);
+      pushToast(job.can_forget ? '已移除记录，文件和观看进度保留' : '已清除暂存，原文件不受影响', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
         job.item_id > 0

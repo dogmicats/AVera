@@ -1,3 +1,4 @@
+import { formatCopyPace, formatCopyEta } from '../LocalCopies';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
@@ -341,10 +342,7 @@ export function TransferPanel({
                 const failed = isFailureRow(row);
                 const hasTotal = Number.isFinite(row.bytes_total) && row.bytes_total > 0;
                 const hasDone = Number.isFinite(row.bytes_done) && row.bytes_done > 0;
-                const rateText =
-                  typeof row.rate_bps === 'number' && Number.isFinite(row.rate_bps) && row.rate_bps > 0
-                    ? `${formatBytes(row.rate_bps)}/s`
-                    : '';
+                const rateText = [formatCopyPace(row), formatCopyEta(row.eta_seconds)].filter(Boolean).join(' · ');
                 const quickActions = QUICK_ACTIONS.filter((a) => row.actions.includes(a));
                 const statusLabel =
                   row.status.trim() ||
