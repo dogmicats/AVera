@@ -28,6 +28,7 @@ import {
 } from '@/api/warmup';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
+import { PortraitStorage } from './PortraitStorage';
 
 export interface WarmupPanelProps {
   onBack?: () => void;
@@ -262,6 +263,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
   const [pendingActors, setPendingActors] = useState<Partial<Record<number, PendingActorAction>>>({});
   const [jobErrors, setJobErrors] = useState<Partial<Record<number, string>>>({});
   const [showAllHistory, setShowAllHistory] = useState(false);
+  const [storageRefreshSignal, setStorageRefreshSignal] = useState(0);
   // Reads may arrive after a write. Only the latest read with no intervening
   // control can replace the board. Concurrent writes own only their own row.
   const writes = useRef(new Set<string | number>());
@@ -315,6 +317,22 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
       }
     }
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (isAdmin) return;
+    setStatus(null);
+    setLoadError('');
+    setLaneErrors({});
+    setJobErrors({});
+    setPendingLanes({});
+    setPendingActors({});
+    setShowAllHistory(false);
+  }, [isAdmin]);
+
+  const handleManualRefresh = () => {
+    setStorageRefreshSignal((n) => n + 1);
+    void loadStatus();
+  };
 
   useEffect(() => {
     mounted.current = true;
@@ -641,7 +659,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
               <ArrowLeft className="w-3.5 h-3.5" /> 返回总览
             </GlassCapsule>
           ) : null}
-          <GlassCapsule size="sm" disabled={refreshing} onClick={() => void loadStatus()}>
+          <GlassCapsule size="sm" disabled={refreshing} onClick={handleManualRefresh}>
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             {refreshing ? '刷新中…' : '刷新状态'}
           </GlassCapsule>
@@ -663,7 +681,7 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span className="break-words">{loadError}</span>
           </div>
-          <GlassCapsule size="sm" disabled={refreshing} onClick={() => void loadStatus()}>重试</GlassCapsule>
+          <GlassCapsule size="sm" disabled={refreshing} onClick={handleManualRefresh}>重试</GlassCapsule>
         </div>
       ) : null}
 
@@ -749,6 +767,10 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                         {view.note ? <span>{view.note}</span> : null}
                       </div>
                     </div>
+
+                    {lane === 'portraits' ? (
+                      <PortraitStorage refreshSignal={storageRefreshSignal} />
+                    ) : null}
 
                     {laneErr ? (
                       <div className="px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-[11px] text-[var(--danger)] flex items-center gap-1.5">

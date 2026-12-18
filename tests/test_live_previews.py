@@ -9,6 +9,7 @@ from PIL import Image
 import pytest
 
 from server.media import live_portrait as live, portrait_verify as portraits
+from test_subscription_inventory import api
 
 
 def test_letterbox_belongs_to_a_movie_not_a_gallery_upload(monkeypatch):
@@ -150,7 +151,9 @@ def test_first_pass_can_reach_more_works_without_spending_more_frames(monkeypatc
     assert max(t for _, t in attempts[:12]) < 3600 < min(t for _, t in attempts[12:])
 
 
-def test_single_frame_never_replaces_a_working_portrait(monkeypatch, tmp_path):
+def test_single_frame_never_replaces_a_working_portrait(api, monkeypatch, tmp_path):
+    _, ctx = api
+
     def still(path, moving):
         image = Image.effect_noise((300, 400), 64).convert("RGB")
         image.save(path, "WEBP", save_all=True,
@@ -173,9 +176,9 @@ def test_single_frame_never_replaces_a_working_portrait(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "run_ffmpeg_guarded", encode)
     monkeypatch.setattr(live, "inspect_portrait_bytes", lambda *_, **kw: {"reject_reason": ""})
     monkeypatch.setattr(live, "_evaluate", lambda *_, **kw: (.9, "crop=300:400:0:0"))
-    result = live.generate_actor_live_portrait(None, tmp_path, 8)
+    result = live.generate_actor_live_portrait(ctx.db, tmp_path, 8)
     assert not result["ok"] and result["reason"] == "no_motion"
     assert len(encoded) == 3 and original == dest.read_bytes()
-    assert live.generate_actor_live_portrait(None, tmp_path, 8)["ok"]
+    assert live.generate_actor_live_portrait(ctx.db, tmp_path, 8)["ok"]
     assert len(encoded) == 5 and dest.read_bytes() != original
     assert list(dest.parent.iterdir()) == [dest]

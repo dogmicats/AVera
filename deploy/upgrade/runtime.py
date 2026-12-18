@@ -51,6 +51,43 @@ def _schema(root):
     return result
 
 
+def _check_portrait_storage(live: Path, candidate: Path) -> None:
+    """Do not hand assets managed by the byte budget to a count-only cleaner.
+
+    Called only with an attested release tree. The second check runs after the
+    writer has stopped, before any candidate has access to the live directory.
+    """
+    spec = candidate / "server/media/portrait_storage.py"
+    if spec.is_file():
+        regular(spec, 512 * 1024)
+        if b"PORTRAIT_BUDGET_FORMAT = 1" in spec.read_bytes().splitlines():
+            return
+    source = live / "db/user.db"
+    regular(source)
+    with contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'").fetchone()
+                and conn.execute("SELECT 1 FROM app_settings WHERE key='actor_portrait_storage_v1'").fetchone()):
+            raise Deferred("portraits_incompatible", seconds=3600)
+    root = live / "assets/live_portraits"
+    if root.is_symlink() or root.resolve() != root:
+        raise ValueError("portrait placement")
+    if not root.exists():
+        return
+    count = size_bytes = 0
+    for item in root.iterdir():
+        if item.name.startswith(".previous-"):
+            raise Deferred("portraits_incompatible", seconds=3600)
+        if item.name.startswith(".") or item.suffix.lower() != ".webp":
+            continue
+        regular(item)
+        count += 1
+        size_bytes += item.stat().st_size
+        # These constants describe the legacy release, not current retention.
+        if count > 400 or size_bytes > 200 * (1 << 20):
+            raise Deferred("portraits_incompatible", seconds=3600)
+
+
 class ManagedRuntime:
     """Only a previously paired installation may own live/, versions/ and recovery/."""
 
@@ -280,7 +317,7 @@ class ManagedRuntime:
             raise Deferred("capacity", seconds=300)
         self._space(target)
         self._tree(self.current())
-        self._tree(target)
+        _check_portrait_storage(self.live, self._tree(target))
         tmp = self.storage.scratch()
         try:
             for k in ("db", "assets", "plugins"):
@@ -314,6 +351,7 @@ class ManagedRuntime:
     def trial(self, job, target):
         slot = self._slot(job)
         self._sealed(slot, self.live)
+        _check_portrait_storage(self.live, self._tree(target))
         admission.arm(self.root, self.internal, job, target, _data(self.root / "active.json"))
         _swap(self.live, slot / "original")
         _swap(slot / "next", self.live)

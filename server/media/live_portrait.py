@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from io import BytesIO
 import json
 import os
@@ -15,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from server.media import cover_focus
+from server.media import cover_focus, portrait_storage
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import (
     FFmpegBusyError,
@@ -28,8 +29,7 @@ from server.providers.local_dir import VIDEO_EXTS
 
 LIVE_PORTRAIT_VERSION = 1
 PORTRAIT_STILL_VERSION = 1
-LIVE_PORTRAIT_MAX_FILES = 400
-LIVE_PORTRAIT_MAX_BYTES = 200 * 1024 * 1024
+LIVE_PORTRAIT_MAX_BYTES = portrait_storage.DEFAULT_LIMIT
 LIVE_COVER_VERSION = 2
 LIVE_WIDE_VERSION = 2
 WIDE_PREVIEW_SECONDS = 8.0
@@ -42,7 +42,7 @@ STORY_CLIP_VERSION = 1
 STORY_CLIP_MAX_FILES = 180
 STORY_CLIP_MAX_BYTES = 96 * 1024 * 1024
 STORY_CLIP_DURATION_SEC = 2.4
-_cache_lock = threading.RLock()
+_cache_lock = portrait_storage.LOCK
 _inflight_lock = threading.Lock()
 _inflight_keys: set[str] = set()
 _ffmpeg = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file"]
@@ -91,6 +91,8 @@ def _destination(assets_dir: Path, actor_id: int) -> Path:
 def get_live_portrait_path(assets_dir: Path, actor_id: int) -> Path | None:
     path = _destination(assets_dir, actor_id)
     try:
+        if path.parent.is_symlink() or path.is_symlink():
+            return None
         if path.is_file() and path.stat().st_size > 4096:
             return path
     except OSError:
@@ -131,6 +133,8 @@ def static_portrait(path: Path) -> bytes | None:
 def portrait_image_ids(assets_dir: Path) -> list[int]:
     """Use only the bounded local cache. Never stat every actor's hypothetical file."""
     ids: list[int] = []
+    if live_portrait_dir(assets_dir).is_symlink():
+        return ids
     suffix = f"_v{LIVE_PORTRAIT_VERSION}.webp"
     try:
         with os.scandir(live_portrait_dir(assets_dir)) as entries:
@@ -147,8 +151,6 @@ def portrait_image_ids(assets_dir: Path) -> list[int]:
                         ids.append(int(digits))
                 except OSError:
                     continue  # Concurrent eviction.
-                if len(ids) >= LIVE_PORTRAIT_MAX_FILES:
-                    break
     except OSError:
         pass
     return ids
@@ -162,66 +164,27 @@ def allowed_portrait_ids(db, actor_ids: list[int], libraries: set[str] | None) -
         return set()
     allowed, hidden = set(), set()
     with db.catalog_db() as conn:
-        args = ",".join("?" for _ in actor_ids)
         rows = conn.execute(
-            f"SELECT DISTINCT ia.actor_id, s.library_key FROM item_actors ia "
-            f"LEFT JOIN catalog_sources s ON s.item_id=ia.item_id WHERE ia.actor_id IN ({args})",
-            actor_ids,
+            "SELECT DISTINCT ia.actor_id, s.library_key FROM item_actors ia "
+            "LEFT JOIN catalog_sources s ON s.item_id=ia.item_id "
+            "WHERE ia.actor_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(actor_ids),),
         )
         for aid, key in rows:
             (allowed if key in libraries else hidden).add(aid)
     return allowed - hidden
 
 
-def _portrait_exclusions(db, dest: Path, size: int) -> set[Path] | None:
-    """Reserve space for the new candidate without evicting handpicked clips."""
-    keep = {dest}
+def enforce_live_portrait_budget(lp_dir: Path, *, keep: set[Path] | None = None, db=None) -> int:
+    # Without the user database an old clip could be a manual selection.
+    if db is None:
+        return 0
+    return portrait_storage.trim(db, lp_dir, LIVE_PORTRAIT_VERSION, LIVE_PORTRAIT_MAX_BYTES, keep or set())
+
+
+def delete_actor_live_portrait(assets_dir: Path, actor_id: int, *, db=None) -> bool:
     if db is not None:
-        with db.user_db() as conn:
-            record = conn.execute(
-                "SELECT value_json FROM app_settings WHERE key='actor_live_portrait_rotation'"
-            ).fetchone()
-        try:
-            choices = json.loads(record[0]) if record else {}
-            for k, v in choices.items():
-                if k.isdigit() and v.get("protected"):
-                    p = _destination(dest.parent.parent, int(k))
-                    if p != dest and p.is_file():
-                        keep.add(p)
-                        size += p.stat().st_size
-        except (AttributeError, ValueError, TypeError, OSError):
-            return None
-    return keep if size <= LIVE_PORTRAIT_MAX_BYTES and len(keep) <= LIVE_PORTRAIT_MAX_FILES else None
-
-
-def enforce_live_portrait_budget(lp_dir: Path, *, keep: set[Path] | None = None) -> int:
-    with _cache_lock:
-        files = []
-        for path in lp_dir.glob("*.webp"):
-            if path.name.startswith("."):
-                continue  # In-progress encodes.
-            try:
-                stat = path.stat()
-                files.append((stat.st_mtime_ns, path, stat.st_size))
-            except OSError:
-                continue
-        total = sum(size for _, _, size in files)
-        removed = 0
-        for _, path, size in sorted(files):
-            if len(files) - removed <= LIVE_PORTRAIT_MAX_FILES and total <= LIVE_PORTRAIT_MAX_BYTES:
-                break
-            if keep and path in keep:
-                continue
-            try:
-                path.unlink()
-            except OSError:
-                continue
-            removed += 1
-            total -= size
-        return removed
-
-
-def delete_actor_live_portrait(assets_dir: Path, actor_id: int) -> bool:
+        return portrait_storage.forget(db, _destination(assets_dir, actor_id))
     with _cache_lock:
         try:
             _destination(assets_dir, actor_id).unlink()
@@ -480,7 +443,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  max_films: int = 12, exclude: set[int] | None = None,
                                  sampled=None, stop: threading.Event | None = None,
                                  expected: int | None = None, yielding=None,
-                                 sample_window: dict | None = None, checkpoint=None) -> dict[str, Any]:
+                                 sample_window: dict | None = None, checkpoint=None, automatic=False) -> dict[str, Any]:
     cast_sizes: dict[int, int] = {}
     options = {"cast_sizes": cast_sizes} if ref_features else {}
     films = (local_actor_films(db, actor_id, max_films, 0, exclude=exclude,
@@ -602,58 +565,66 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     dest = _destination(assets_dir, actor_id)
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
-            tmp = Path(f.name)
-        try:
-            for _, iid, path, ts, crop in candidates[first:] + candidates[:first]:
-                if yielding is not None and yielding():
-                    return {"ok": False, "busy": True, "reason": "busy"}
-                if stop is not None and stop.is_set():
-                    return {"ok": False, "reason": "stopped"}
-                remaining = encode_deadline - time.monotonic()
-                if remaining < .2:
-                    return {"ok": False, "busy": True, "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
-                run_ffmpeg_guarded(
-                    [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
-                     f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
-                     "-loop", "0", "-lossless", "0", "-q:v", "68", "-compression_level", "4", "-y", str(tmp)],
-                    mode="heavy",
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=remaining,
-                    wait_timeout=min(remaining, 3.0),
-                    check=True,
-                )
-                size = tmp.stat().st_size
-                if (4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp)
-                        and (not ref_features or _clip_matches(tmp, ref_features, assets_dir))):
-                    break
-            else:
-                encoded += len(candidates)
-                skips["unstable"] += len(candidates)
-                if more := next_window():
-                    return more
-                return {"ok": False, "reason": "no_motion", "skips": dict(skips),
-                        "error": "这次没选到能稳定看清本人的片段，原图已保留。可以换一批画面再试。"}
-            with _cache_lock:
-                if yielding is not None and yielding():
-                    return {"ok": False, "busy": True, "reason": "busy"}
-                if stop is not None and stop.is_set():
-                    return {"ok": False, "reason": "stopped"}
-                if expected is not None:
-                    old = get_live_portrait_path(assets_dir, actor_id)
-                    if (old.stat().st_mtime_ns if old else 0) != expected:
-                        return {"ok": False, "reason": "changed"}
-                if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
-                    stamp = int(dest.stat().st_mtime) + 1
-                    os.utime(tmp, (stamp, stamp))
-                keep = _portrait_exclusions(db, dest, size)
-                if keep is None:
-                    return {"ok": False, "reason": "storage", "error": "肖像存储空间不足，原头像已保留。"}
-                tmp.replace(dest)
-                enforce_live_portrait_budget(dest.parent, keep=keep)
-        finally:
-            tmp.unlink(missing_ok=True)
+        with portrait_storage.encoding(dest.parent):
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
+                tmp = Path(f.name)
+            try:
+                for score, iid, path, ts, crop in candidates[first:] + candidates[:first]:
+                    if yielding is not None and yielding():
+                        return {"ok": False, "busy": True, "reason": "busy"}
+                    if stop is not None and stop.is_set():
+                        return {"ok": False, "reason": "stopped"}
+                    remaining = encode_deadline - time.monotonic()
+                    if remaining < .2:
+                        return {"ok": False, "busy": True, "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
+                    run_ffmpeg_guarded(
+                        [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
+                         f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
+                         "-loop", "0", "-lossless", "0", "-q:v", "68", "-compression_level", "4", "-y", str(tmp)],
+                        mode="heavy",
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=remaining,
+                        wait_timeout=min(remaining, 3.0),
+                        check=True,
+                    )
+                    size = tmp.stat().st_size
+                    if (4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp)
+                            and (not ref_features or _clip_matches(tmp, ref_features, assets_dir))):
+                        break
+                else:
+                    encoded += len(candidates)
+                    skips["unstable"] += len(candidates)
+                    if more := next_window():
+                        return more
+                    return {"ok": False, "reason": "no_motion", "skips": dict(skips),
+                            "error": "这次没选到能稳定看清本人的片段，原图已保留。可以换一批画面再试。"}
+                with _cache_lock:
+                    if yielding is not None and yielding():
+                        return {"ok": False, "busy": True, "reason": "busy"}
+                    if stop is not None and stop.is_set():
+                        return {"ok": False, "reason": "stopped"}
+                    if expected is not None:
+                        old = get_live_portrait_path(assets_dir, actor_id)
+                        if (old.stat().st_mtime_ns if old else 0) != expected:
+                            return {"ok": False, "reason": "changed"}
+                    if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
+                        stamp = int(dest.stat().st_mtime) + 1
+                        os.utime(tmp, (stamp, stamp))
+                    portrait_storage.publish(
+                        db, tmp, dest, quality=score, expected=expected, automatic=automatic,
+                        stopped=lambda: (stop is not None and stop.is_set()) or (yielding is not None and yielding()),
+                    )
+            finally:
+                tmp.unlink(missing_ok=True)
+    except portrait_storage.NoSpace:
+        return {"ok": False, "reason": "storage", "error": "肖像空间不足，原头像已保留。可在图片与章节查看容量。"}
+    except portrait_storage.Conflict:
+        if stop is not None and stop.is_set():
+            return {"ok": False, "reason": "stopped"}
+        if yielding is not None and yielding():
+            return {"ok": False, "busy": True, "reason": "busy"}
+        return {"ok": False, "reason": "changed"}
     except FFmpegBusyError:
         return {"ok": False, "busy": True, "error": "当前视频编码正忙，请稍后重试。"}
     except (OSError, subprocess.SubprocessError):
@@ -892,68 +863,74 @@ def _encode_webp_atomic(
     start_sec: float,
     duration_sec: float,
     vf: str,
-    max_files: int,
+    max_files: int | None,
     max_bytes: int,
     quality: int = 66,
     single_play: bool = False,
     timeout_sec: int = 25,
     wait_timeout: float = 1.5,
     portrait_db=None,
+    expected_portrait: int | None = None,
 ) -> tuple[bool, int, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
-            tmp = Path(f.name)
-        run_ffmpeg_guarded(
-            [
-                *_ffmpeg,
-                "-ss",
-                f"{max(0.0, float(start_sec)):.2f}",
-                "-t",
-                f"{max(1.2, min(WIDE_PREVIEW_SECONDS if single_play else 6.0, float(duration_sec))):.2f}",
-                "-i",
-                str(video_path),
-                "-vf",
-                vf,
-                "-an",
-                "-c:v",
-                "libwebp_anim",
-                "-loop",
-                "1" if single_play else "0",
-                "-lossless",
-                "0",
-                "-q:v",
-                str(int(quality)),
-                "-compression_level",
-                "4",
-                "-y",
-                str(tmp),
-            ],
-            mode="heavy",
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
-            wait_timeout=wait_timeout,
-            check=True,
-        )
-        size = tmp.stat().st_size
-        if not 4096 < size <= max_bytes:
-            return False, 0, "生成的动图片段过小或超限"
-        with _cache_lock:
-            if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
-                stamp = int(dest.stat().st_mtime) + 1
-                os.utime(tmp, (stamp, stamp))
-            if portrait_db is not None:
-                keep = _portrait_exclusions(portrait_db, dest, size)
-                if keep is None:
-                    return False, 0, "肖像存储空间不足，原头像已保留。"
-                tmp.replace(dest)
-                enforce_live_portrait_budget(dest.parent, keep=keep)
-            else:
-                tmp.replace(dest)
-                _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes)
-        return True, size, ""
+        with portrait_storage.encoding(dest.parent) if portrait_db is not None else nullcontext():
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
+                tmp = Path(f.name)
+            run_ffmpeg_guarded(
+                [
+                    *_ffmpeg,
+                    "-ss",
+                    f"{max(0.0, float(start_sec)):.2f}",
+                    "-t",
+                    f"{max(1.2, min(WIDE_PREVIEW_SECONDS if single_play else 6.0, float(duration_sec))):.2f}",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    vf,
+                    "-an",
+                    "-c:v",
+                    "libwebp_anim",
+                    "-loop",
+                    "1" if single_play else "0",
+                    "-lossless",
+                    "0",
+                    "-q:v",
+                    str(int(quality)),
+                    "-compression_level",
+                    "4",
+                    "-y",
+                    str(tmp),
+                ],
+                mode="heavy",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_sec,
+                wait_timeout=wait_timeout,
+                check=True,
+            )
+            size = tmp.stat().st_size
+            if not 4096 < size <= max_bytes:
+                return False, 0, "生成的动图片段过小或超限"
+            with _cache_lock:
+                if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
+                    stamp = int(dest.stat().st_mtime) + 1
+                    os.utime(tmp, (stamp, stamp))
+                if portrait_db is not None:
+                    if not _playable_portrait(tmp):
+                        return False, 0, "选中的片段没有可播放的动作，原头像已保留。"
+                    portrait_storage.publish(portrait_db, tmp, dest, manual=True, expected=expected_portrait)
+                else:
+                    if max_files is None:
+                        raise ValueError("missing cache policy")
+                    tmp.replace(dest)
+                    _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes)
+            return True, size, ""
+    except portrait_storage.NoSpace:
+        return False, 0, "肖像空间不足，原头像已保留。可在图片与章节查看容量。"
+    except portrait_storage.Conflict:
+        return False, 0, "生成期间肖像已变化。请刷新后再选。"
     except FFmpegBusyError:
         return False, 0, "busy"
     except FileNotFoundError:
@@ -1176,6 +1153,8 @@ def generate_actor_live_portrait_at(
     if not resolved:
         return {"ok": False, "error": "仅支持在线本地影片设为演员动态肖像（网盘片源已自动跳过）。"}
     _sid, video_path, duration = resolved
+    current = get_live_portrait_path(assets_dir, actor_id)
+    expected = current.stat().st_mtime_ns if current else 0
     ts = max(0.0, float(start_sec))
     if duration > 5:
         ts = min(ts, float(duration - 3.5))
@@ -1202,7 +1181,8 @@ def generate_actor_live_portrait_at(
         start_sec=ts,
         duration_sec=duration_sec,
         vf=vf,
-        max_files=LIVE_PORTRAIT_MAX_FILES,
+        max_files=None,
+        expected_portrait=expected,
         max_bytes=LIVE_PORTRAIT_MAX_BYTES,
         portrait_db=db,
         quality=68,

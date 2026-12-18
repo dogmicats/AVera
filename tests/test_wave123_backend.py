@@ -2418,23 +2418,29 @@ def test_portrait_gate_avatar_priority_live_portrait_budget_and_gallery_audit(cl
     assert gfriends_url in rem
     assert bad_flag == 1
 
-    # 4. LRU budget enforcement trims oldest files when exceeding file count limit
+    # 4. Equivalent auto clips are retained by byte value. The oldest
+    # two must fit neither the full nor a partial third allocation.
+    import server.media.live_portrait as lp_mod
+    from server.media import portrait_storage
     budget_dir = tmp_path / "lp_budget"
     budget_dir.mkdir()
-    import server.media.live_portrait as lp_mod
-    old_max = lp_mod.LIVE_PORTRAIT_MAX_FILES
+    old_max = lp_mod.LIVE_PORTRAIT_MAX_BYTES
     try:
-        lp_mod.LIVE_PORTRAIT_MAX_FILES = 2
-        for idx in range(4):
-            f = budget_dir / f"actor_{idx}_v1.webp"
-            f.write_bytes(b"x" * 5000)
-            os.utime(f, (1700000000 + idx * 10, 1700000000 + idx * 10))
-        evicted = enforce_live_portrait_budget(budget_dir)
-        assert evicted == 2
-        left = sorted(p.name for p in budget_dir.glob("*.webp"))
-        assert left == ["actor_2_v1.webp", "actor_3_v1.webp"]
+        lp_mod.LIVE_PORTRAIT_MAX_BYTES = 10000
+        with ctx.db.user_db() as conn:
+            state = portrait_storage._load(conn, portrait_storage._ROTATION)
+            for idx in range(4):
+                actor_id = 5000 + idx
+                f = budget_dir / f"actor_{actor_id}_v1.webp"
+                f.write_bytes(b"x" * 5000)
+                t = 1700000000 + idx * 10
+                os.utime(f, (t, t))
+                state[str(actor_id)] = {"rotated_at": t}
+            portrait_storage._write(conn, portrait_storage._ROTATION, state)
+        assert enforce_live_portrait_budget(budget_dir, db=ctx.db) == 2
+        assert sorted(p.name for p in budget_dir.glob("*.webp")) == ["actor_5002_v1.webp", "actor_5003_v1.webp"]
     finally:
-        lp_mod.LIVE_PORTRAIT_MAX_FILES = old_max
+        lp_mod.LIVE_PORTRAIT_MAX_BYTES = old_max
 
 
 def test_actor_wardrobe_recall_male_costars_single_tags_and_no_gallery_dup(client, tmp_path):

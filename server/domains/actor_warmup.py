@@ -101,6 +101,11 @@ class ActorWarmup:
     def __init__(self, db, assets: Path, generate, *, interval: float = 2.):
         self.db, self.assets, self.generate = db, assets, generate
         self.interval = interval
+        from server.media.portrait_storage import Conflict, recover
+        try:
+            recover(db, assets / "live_portraits")
+        except (OSError, Conflict, ValueError):
+            _LOG.warning("动态肖像的上次保存未能核实，请检查缓存目录。已保留原有文件。")
         cleanup_interrupted_encodes(assets)
         self._gate = threading.Condition()
         self._thread: threading.Thread | None = None
@@ -350,7 +355,7 @@ class ActorWarmup:
         elif revision(self.assets, aid) != job["before"]:
             result = {"reason": "changed"}
         else:
-            result = self.generate(aid, regenerate=job["regenerate"], exclude=exclude,
+            result = self.generate(aid, regenerate=job["regenerate"], exclude=exclude, automatic=job["auto"],
                                    **({"sample_window": window} if window else {}),
                                    sampled=sampled, checkpoint=checkpoint, stop=cancel, expected=job["before"],
                                    yielding=self.is_playing)
@@ -397,7 +402,7 @@ class ActorWarmup:
                 job["ready_at"] = time.time()+self.interval
             else:
                 reason = {
-                    "storage": "自动肖像的空间已满，已保留你手选的片段。可在播放器里手动替换。",
+                    "storage": "肖像空间不足，已保留原头像。可请管理员在“图片与章节”检查容量。",
                     "ffmpeg_missing": "服务器缺少视频工具。请在管理页检查安装，原头像已保留。",
                     "detector_unavailable": "人脸检测暂不可用。请在管理页检查安装，原头像已保留。",
                     "no_files": "暂时读不到本地作品，原头像已保留。可在作品入库后再试。",

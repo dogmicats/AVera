@@ -2440,29 +2440,29 @@ class DiscoveryDomainService:
             self._update_live_rotation(actor_id, seed, made=made, protect=protect)
 
     def _update_live_rotation(self, actor_id: int, seed: int, *, made: bool, protect: bool) -> None:
+        from server.media import portrait_storage
         try:
-            state = self._load_live_rotation_state()
-            previous = state.get(str(actor_id)) or {}
-            state[str(actor_id)] = {
-                "seed": int(seed), "attempted_at": time.time(),
-                "protected": protect or (not made and bool(previous.get("protected"))),
-                "rotated_at": time.time() if made else previous.get("rotated_at", 0.0),
-            }
-            # Explicit choices and opt-outs are user preferences, not cache entries.
-            if len(state) > 1500:
-                pinned = {k: r for k, r in state.items() if r.get("protected")}
-                recent = sorted(
-                    ((k, r) for k, r in state.items() if k not in pinned),
-                    key=lambda pair: float(pair[1].get("attempted_at") or pair[1].get("rotated_at") or 0.),
-                    reverse=True,
-                )
-                state = {**pinned, **dict(recent[:1500])}
-            with self.db.user_db() as conn:
-                conn.execute(
-                    "INSERT INTO app_settings(key, value_json, updated_at) VALUES('actor_live_portrait_rotation', ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-                    (json.dumps(state, ensure_ascii=False), utc_now_iso()),
-                )
+            # Serialize the whole read/modify/write with cache publication. A late
+            # rotation may not clear a manual selection made during encoding.
+            with portrait_storage.LOCK, self.db.user_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                state = portrait_storage._load(conn, portrait_storage._ROTATION)
+                previous = state.get(str(actor_id)) or {}
+                state[str(actor_id)] = {
+                    "seed": int(seed), "attempted_at": time.time(),
+                    "protected": protect or bool(previous.get("protected")),
+                    "rotated_at": time.time() if made else previous.get("rotated_at", 0.0),
+                }
+                # Explicit choices and opt-outs are user preferences, not cache entries.
+                if len(state) > 1500:
+                    pinned = {k: r for k, r in state.items() if r.get("protected")}
+                    recent = sorted(
+                        ((k, r) for k, r in state.items() if k not in pinned),
+                        key=lambda pair: float(pair[1].get("attempted_at") or pair[1].get("rotated_at") or 0.),
+                        reverse=True,
+                    )
+                    state = {**pinned, **dict(recent[:1500])}
+                portrait_storage._write(conn, portrait_storage._ROTATION, state)
         except Exception:
             logging.getLogger(__name__).warning("无法保存肖像轮换记录，保留当前头像。")
 
@@ -2504,10 +2504,11 @@ class DiscoveryDomainService:
             self._live_lock.release()
 
     def delete_live_portrait(self, actor_id: int) -> dict[str, Any]:
+        from server.media.portrait_storage import Conflict
         try:
-            self.protect_portrait(actor_id)
-            removed = delete_actor_live_portrait(self.assets_dir, actor_id)
-        except OSError:
+            self.warmup.forget(actor_id)
+            removed = delete_actor_live_portrait(self.assets_dir, actor_id, db=self.db)
+        except (OSError, Conflict, ValueError):
             return {"ok": False, "error": "肖像暂时无法删除，请稍后重试。"}
         self._live_seeds.pop(actor_id, None)
         return {"ok": True, "deleted": removed}
@@ -2528,13 +2529,15 @@ class DiscoveryDomainService:
         max_age_sec = max(60.0, days * 86400.0)
         now = time.time()
         lp_dir = self.assets_dir / "live_portraits"
-        if not lp_dir.is_dir():
+        if not lp_dir.is_dir() or lp_dir.is_symlink():
             return {"ok": True, "rotated": 0, "checked": 0}
         saved_state = self._load_live_rotation_state()
         stale: list[tuple[float, int]] = []
         checked = 0
-        for p in lp_dir.glob("actor_*_v*.webp"):
-            m = re.match(r"^actor_(\d+)_v\d+\.webp$", p.name)
+        for p in lp_dir.glob(f"actor_*_v{LIVE_PORTRAIT_VERSION}.webp"):
+            if p.is_symlink():
+                continue
+            m = re.match(r"^actor_([1-9]\d{0,17})_v\d+\.webp$", p.name)
             if not m:
                 continue
             checked += 1
@@ -2593,7 +2596,10 @@ class DiscoveryDomainService:
             ).fetchall()
         state = self._load_live_rotation_state()
         now = time.time()
-        active = self.warmup.recent(now-86400)
+        from server.media.portrait_storage import deferred, preflight
+        if not preflight(self.db, self.assets_dir):
+            return
+        active = self.warmup.recent(now-86400) | deferred(self.db, self.assets_dir)
         # Rank all locally eligible actors. A failed start must not consume
         # one of the first slots on every subsequent cycle.
         candidates = []

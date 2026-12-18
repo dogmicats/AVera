@@ -109,6 +109,8 @@ class Controls:
                     message = "正在下载升级包。" + progress
             elif reason.get("plugin"):
                 message = "有外部插件还不能确认是否可以中断。请在插件管理中检查运行状态和兼容版本。"
+            elif reason.get("portraits_incompatible"):
+                message = "目标版本可能清除已保存的动态肖像。仍在使用当前版本，请取消这次安排并选择支持肖像容量管理的版本。"
             elif reason.get("capacity"):
                 message = "现有备份或安装包需要核对。已保留原版本，请在安装设备上检查恢复点和备份容量上限。"
             elif busy:

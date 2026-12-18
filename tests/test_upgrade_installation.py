@@ -260,3 +260,47 @@ def test_preflight_explains_blocker_and_preserves_old_system(installation, monke
     assert status["can_cancel"] and status["can_reschedule"]
     assert runtime.current() == old and fingerprint(runtime.live) == before
     assert not any(runtime.slots.iterdir()) and not (app.root / "rehearsal").exists()
+
+
+def test_old_capacity_cleaner_cannot_receive_an_updated_library(installation, monkeypatch):
+    from deploy.upgrade.runtime import _check_portrait_storage
+    from deploy.upgrade.supervisor import Deferred
+
+    app, old, new = installation
+    rt = app.runtime
+    fill(rt.live)
+    root = rt.live / "assets/live_portraits"
+    root.mkdir()
+    launched = []
+    monkeypatch.setattr(rt, "_launch", lambda target, **kw: launched.append((target, kw)))
+    monkeypatch.setattr(rt, "activity", lambda: {})
+    for i in range(400):
+        (root / f"actor_{i+1}_v1.webp").write_bytes(b"T" * 5000)
+    job = "7" * 32
+    rt.rehearse(job, new)
+    assert launched == [(new, {"rehearsal": True})]
+    last = root / "actor_401_v1.webp"
+    last.write_bytes(b"M" * 5000)
+    # Item 401 arrived after rehearsal. Recheck before first use of the new slot.
+    rt.snapshot(job, old)
+    with pytest.raises(Deferred, match="portraits_incompatible"):
+        rt.trial(job, new)
+    assert len(launched) == 1 and len(list(root.iterdir())) == 401 and rt.current() == old
+    with pytest.raises(Deferred, match="portraits_incompatible"):
+        rt.rehearse("6" * 32, new)
+    assert last.read_bytes() == b"M" * 5000
+    last.unlink()
+    with closing(sqlite3.connect(rt.live / "db/user.db")) as conn:
+        conn.execute("CREATE TABLE app_settings(key TEXT)")
+        conn.execute("INSERT INTO app_settings VALUES ('actor_portrait_storage_v1')")
+        conn.commit()
+    with pytest.raises(Deferred, match="portraits_incompatible"):
+        _check_portrait_storage(rt.live, rt._tree(old))
+    # The signed, verified edition is the sole origin of the capability marker.
+    key = Ed25519PrivateKey.generate()
+    updated = package(app.repo, key, "supported", extra={
+        "server/media/portrait_storage.py": b"PORTRAIT_BUDGET_FORMAT = 1\n"})
+    edition, release = read_release(app.repo, updated, key.public_key(), app.arch)
+    rt.editions[updated], rt.releases[updated] = edition, release
+    _check_portrait_storage(rt.live, rt._tree(updated))
+    assert len(list(root.iterdir())) == 400

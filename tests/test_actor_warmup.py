@@ -337,12 +337,13 @@ def test_encoder_respects_choice_changed_during_render_and_cleans_output(api, tm
     action = "save"
     stop.clear()
     ctx.discovery.protect_portrait(97)
-    monkeypatch.setattr(live, "LIVE_PORTRAIT_MAX_FILES", 1)
+    monkeypatch.setattr(live, "LIVE_PORTRAIT_MAX_BYTES", len(replacement))
     assert encode()["reason"] == "storage"
     assert old.read_bytes() == b"user-selection"*1000
     assert not list(old.parent.glob(".encode-*"))
-    monkeypatch.setattr(live, "LIVE_PORTRAIT_MAX_FILES", 2)
+    monkeypatch.setattr(live, "LIVE_PORTRAIT_MAX_BYTES", 2 * len(replacement))
     extra = clip(ctx, 99)
+    ctx.discovery._save_live_rotation_entry(99, seed=0, made=True)
     assert encode()["ok"] and old.read_bytes() == replacement
     assert not extra.exists() and live.get_live_portrait_path(base, 97).read_bytes() == replacement
     assert not list(old.parent.glob(".encode-*"))

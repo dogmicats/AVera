@@ -1282,6 +1282,35 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(400, "请选择暂停、继续或停止本次制作。")
         return {"ok": True, **ctx.discovery.warmup.control(aid, action)}
 
+    def portrait_capacity(ctx, principal, payload=None):
+        from server.media import portrait_storage
+        if (principal.auth_mode not in ("cookie", "bearer") or
+                resolve_allowed_library_keys(ctx, principal) is not None):
+            raise HTTPException(403, "需要有完整片库权限的管理员才能查看或调整肖像空间。")
+        try:
+            return portrait_storage.capacity(ctx.db, ctx.discovery.assets_dir, payload)
+        except portrait_storage.Conflict:
+            raise HTTPException(409, "肖像或容量有变化，请刷新后重新查看影响。")
+        except TypeError:
+            raise HTTPException(400, "请选择有效的容量再查看影响。")
+        except (OSError, ValueError, AttributeError):
+            raise HTTPException(503, "暂时读不到肖像空间。请检查缓存目录和存储设备后刷新。")
+
+    @router.get("/warmup/portrait-storage")
+    def portrait_storage_status(
+        response: Response, principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ):
+        response.headers["Cache-Control"] = "private, no-store"
+        return portrait_capacity(ctx, principal)
+
+    @router.post("/warmup/portrait-storage")
+    def portrait_storage_setting(
+        payload: dict[str, Any], response: Response,
+        principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ):
+        response.headers["Cache-Control"] = "private, no-store"
+        return portrait_capacity(ctx, principal, payload)
+
     @router.get("/warmup")
     def media_warmup(
         principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
