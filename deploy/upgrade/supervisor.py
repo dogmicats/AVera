@@ -1,0 +1,256 @@
+"""Offline, installer-owned upgrade journal. There is deliberately no shell or HTTP endpoint here.
+
+The **installer** owns a private state directory, immutable releases, and the exclusive
+process lock. Runtime.fence must persist across power loss and exclude all writers.
+A candidate operates only on its own copy until the journal commits its selection.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+@dataclass(frozen=True)
+class Release:
+    artifact: Path
+    manifest: bytes
+    signature: bytes
+
+    def check(self, key: Ed25519PublicKey, arch: str, target: str, current: str) -> None:
+        key.verify(self.signature, self.manifest)
+        desc = json.loads(self.manifest)
+        if (set(desc) != {"product", "arch", "target", "from", "expires"}
+                or desc["product"] != "AVera" or desc["arch"] != arch
+                or desc["target"] != target or type(desc["from"]) is not list
+                or current not in desc["from"] or type(desc["expires"]) is not int
+                or desc["expires"] <= time.time()):
+            raise ValueError("incompatible")
+        if not self.artifact.is_file() or self.artifact.resolve() != self.artifact:
+            raise ValueError("unavailable")
+        digest = hashlib.sha256()
+        with self.artifact.open("rb") as src:
+            for piece in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(piece)
+        if digest.hexdigest() != target:
+            raise ValueError("artifact")
+
+
+class Runtime(Protocol):
+    """No client supplied commands. All operations keyed by installer-owned opaque IDs."""
+
+    def authorized(self, owner: int, target: str) -> bool: ...
+    def current(self) -> str: ...
+    def rehearse(self, job: str, target: str) -> None: ...
+    def activity(self) -> dict[str, int]: ...
+    def fence(self, job: str) -> None: ...
+    def snapshot(self, job: str, current: str) -> None: ...
+    def trial(self, job: str, target: str) -> None: ...
+    def validate(self, job: str, version: str) -> None: ...
+    def discard_candidate(self, job: str) -> None: ...
+    def serve(self, job: str, version: str) -> None: ...
+
+
+_KINDS = {"playback", "transfer", "receipt", "generation", "maintenance", "unknown"}
+_TERMINAL = {"cancelled", "failed", "restored", "complete"}
+_CANCELLABLE = {"scheduled", "waiting", "preparing"}
+_DIGEST = re.compile("[0-9a-f]{64}")
+
+
+class Supervisor:
+    def __init__(self, state: Path, instance: str, key: Ed25519PublicKey, arch: str,
+                 releases: dict[str, Release], runtime: Runtime):
+        if not state.is_dir() or state.resolve() != state or not instance:
+            raise ValueError("installation")
+        self.instance, self.key, self.arch = instance, key, arch
+        self.releases, self.runtime = dict(releases), runtime
+        self.path = state / "upgrade.sqlite"
+        with self._write() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS installation(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT)")
+            db.execute("INSERT OR IGNORE INTO installation VALUES (1,?)", (instance,))
+            if db.execute("SELECT name FROM installation").fetchone()[0] != instance:
+                raise ValueError("instance")
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+                id TEXT PRIMARY KEY, previous TEXT NOT NULL, target TEXT NOT NULL, owner INTEGER NOT NULL,
+                state TEXT NOT NULL, reason TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
+                updated INTEGER NOT NULL)""")
+
+    @contextmanager
+    def _write(self):
+        db = sqlite3.connect(self.path, timeout=3)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def _last(db):
+        row = db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def status(self):
+        with self._write() as db:
+            return self._last(db)
+
+    def request(self, instance, owner, target, *, start=0, stop=0):
+        """Authenticated installer adapter supplies principal and the server's approved UTC window."""
+        if (instance != self.instance or type(owner) is not int or owner < 1 or not isinstance(target, str)
+                or not _DIGEST.fullmatch(target) or target not in self.releases
+                or not self.runtime.authorized(owner, target)):
+            raise PermissionError()
+        if (type(start) is not int or type(stop) is not int
+                or (start, stop) != (0, 0) and not (0 < start < stop and stop - start <= 86400)):
+            raise ValueError("window")
+        with self._write() as db:
+            last = self._last(db)
+            if last and last["state"] not in _TERMINAL:
+                if last["target"] == target:
+                    return last
+                raise ValueError("busy")
+            before = self.runtime.current()
+            if not _DIGEST.fullmatch(before) or before == target:
+                raise ValueError("version")
+            db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                       (uuid.uuid4().hex, before, target, owner, "scheduled", "{}", start, stop, int(time.time())))
+            # Only finalized installer receipts can age out. No application data is deleted.
+            db.execute("DELETE FROM jobs WHERE rowid NOT IN (SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT 100)")
+            return self._last(db)
+
+    def _mark(self, job, state, reason=None):
+        with self._write() as db:
+            changed = db.execute("UPDATE jobs SET state=?,reason=?,updated=? WHERE id=? AND state=?",
+                                 (state, json.dumps(reason or {}), int(time.time()), job["id"], job["state"]))
+            if not changed.rowcount:
+                raise RuntimeError("state changed")
+        job["state"] = state
+
+    def cancel(self, instance, owner, job_id):
+        job = self.status()
+        if (instance != self.instance or not job or job["id"] != job_id
+                or type(owner) is not int or not self.runtime.authorized(owner, job["target"])):
+            raise PermissionError()
+        if job["state"] not in _CANCELLABLE:
+            raise ValueError("handover")
+        self._mark(job, "cancelled")
+
+    def _check(self, job):
+        target = job["target"]
+        if (not self.runtime.authorized(job["owner"], target)
+                or self.runtime.current() != job["previous"]):
+            raise ValueError("changed")
+        self.releases[target].check(self.key, self.arch, target, job["previous"])
+
+    def _busy(self):
+        try:
+            facts = self.runtime.activity()
+            if set(facts) == _KINDS and all(type(v) is int and v >= 0 for v in facts.values()):
+                return {kind: n for kind, n in facts.items() if n}
+        except Exception:
+            pass
+        return {"unknown": 1}
+
+    def _restore(self, job):
+        # Called only before commit. Old data and receipt ledger have never been replaced.
+        self._mark(job, "restoring")
+        try:
+            self.runtime.discard_candidate(job["id"])
+            self.runtime.validate(job["id"], job["previous"])
+            self.runtime.serve(job["id"], job["previous"])
+        except Exception:
+            self._mark(job, "rescue")
+        else:
+            self._mark(job, "restored")
+
+    def tick(self):
+        """An OS lock is released even if the supervisor loses power."""
+        with self.path.with_suffix(".lock").open("a+b") as lease:
+            lease.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
+            try:
+                self._tick()
+            except RuntimeError:
+                if (self.status() or {}).get("state") != "cancelled":
+                    raise
+
+    def _tick(self):
+        job = self.status()
+        if not job or job["state"] in _TERMINAL | {"rescue"}:
+            return
+        uid, target = job["id"], job["target"]
+        def window_open():
+            return not job["stop"] or job["start"] <= time.time() < job["stop"]
+
+        if job["state"] in {"fencing", "snapshot", "trial", "restoring"}:
+            self._restore(job)
+            return
+        if job["state"] in _CANCELLABLE:
+            if not window_open():
+                self._mark(job, "waiting", {"window": 1})
+                return
+            busy = self._busy()
+            if busy:
+                self._mark(job, "waiting", busy)
+                return
+            self._mark(job, "preparing")
+            try:
+                self._check(job)
+                self.runtime.rehearse(uid, target)
+                self._check(job)
+            except Exception:
+                self._mark(job, "failed", {"preflight": 1})
+                return
+            busy = self._busy()
+            if busy or not window_open():
+                self._mark(job, "waiting", busy or {"window": 1})
+                return
+            self._mark(job, "fencing")
+            try:
+                self.runtime.fence(uid)
+                self._check(job)
+                if self._busy() or not window_open():
+                    self.runtime.serve(uid, job["previous"])
+                    self._mark(job, "waiting", {"handover": 1})
+                    return
+                self._mark(job, "snapshot")
+                self.runtime.snapshot(uid, job["previous"])
+                self._mark(job, "trial")
+                self.runtime.trial(uid, target)
+                self.runtime.validate(uid, target)
+                self._check(job)
+                if self._busy() or not window_open():
+                    raise RuntimeError("changed")
+            except Exception:
+                self._restore(job)
+                return
+            self._mark(job, "committed")
+        if job["state"] != "committed":
+            raise RuntimeError("journal")
+        # After commit clients may already have written. Never boot a stale snapshot.
+        try:
+            self.runtime.serve(uid, target)
+        except Exception:
+            self._mark(job, "rescue")
+        else:
+            self._mark(job, "complete")
