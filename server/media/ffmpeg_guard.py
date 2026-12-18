@@ -130,6 +130,7 @@ def run_ffmpeg_guarded(
     stderr: Any = subprocess.DEVNULL,
     nice: bool = True,
     movable_input: str | None = None,
+    preview_fragment: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute `ffmpeg` under the global concurrency semaphore, `-threads` cap, and low CPU priority."""
     global _active_heavy, _active_snap
@@ -155,6 +156,15 @@ def run_ffmpeg_guarded(
             "timeout": timeout,
             "check": check,
         }
+        if preview_fragment is not None:
+            if (movable_input is not None or not isinstance(preview_fragment, bytes)
+                    or not 0 < len(preview_fragment) <= 4 * 1024**2 or safe_cmd.count("-i") != 1
+                    or safe_cmd[safe_cmd.index("-i") + 1] != "pipe:0"
+                    or safe_cmd.count("-protocol_whitelist") != 1
+                    or safe_cmd[safe_cmd.index("-protocol_whitelist") + 1] != "pipe"
+                    or safe_cmd[-1] != "pipe:1"):
+                raise ValueError("预览只能解码限量片段。")
+            kw["input"] = preview_fragment
         preexec = _low_prio_preexec() if nice else None
         if preexec is not None:
             kw["preexec_fn"] = preexec

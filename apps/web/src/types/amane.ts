@@ -88,6 +88,7 @@ export interface MediaItem {
 }
 
 export interface FileMeasurement {
+  preview_ref?: string;
   origin?: string; bitrate?: number; played_fields?: string[]; conflict?: boolean;
   source_id: number; label: string; online: boolean; library: string; bytes: number | null;
   seconds: number | null; parts: number; resolution?: string; measured?: boolean; evidence?: string;
@@ -240,10 +241,32 @@ export interface CommentItem {
 export interface AnnotationItem {
   id: number;
   metadata_id: number;
+  canonical_key?: string;
   file_key?: string;
+  legacy_file_key?: string;
+  file_label?: string;
+  version_status?: 'matched' | 'unassigned' | 'unmatched';
+  t_ms?: number;
   time_sec: number;
+  body?: string;
   text: string;
   created_at?: string;
+  number?: string;
+  title?: string;
+}
+
+export interface AnnotationFileGroup {
+  file_key: string;
+  name: string;
+  version_status?: 'matched' | 'unassigned' | 'unmatched';
+  count: number;
+}
+
+export interface AnnotationsBundle {
+  items: AnnotationItem[];
+  unassigned_items: AnnotationItem[];
+  files: AnnotationFileGroup[];
+  requested_file_key: string;
 }
 
 export interface MetaOverrideFields {

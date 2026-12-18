@@ -137,6 +137,8 @@ class PluginManager:
         from server.ingest.mounted_exports import read_grants
         self.mounted_root_grants = read_grants()
         self._mounted_roots: dict[str, dict[Any, Any]] = {}
+        self._preview_sources: dict[str, dict[tuple[int, str], Any]] = {}
+        self.preview_changed = None
         self.creator_trends_ingestor: Any = None
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
@@ -208,6 +210,16 @@ class PluginManager:
         def register_review_history(lookup, *, owner: int) -> None:
             """Read prior choices separately from metadata and execution permissions."""
             _register_review(self._review_history, lookup, owner)
+
+        def register_bounded_preview(library_key: str, reader: Any, **options) -> None:
+            from server.media.preview_sources import register
+            service = register(plugin_id, version, code_digest, library_key, reader, **options)
+            group = self._preview_sources.setdefault(plugin_id, {})
+            key = (service.owner, library_key)
+            if key in group:
+                raise ValueError("同一账号的同一片库不能重复提供预览。")
+            group[key] = service
+            labels.add("media")
 
         def register_mounted_export(library_key: str, open_export: Any, *, owner: int) -> None:
             from server.ingest.copy_files import stamp
@@ -598,6 +610,7 @@ class PluginManager:
             register_media_export=register_media_export,
             register_mounted_export=register_mounted_export,
             register_mounted_root=register_mounted_root,
+            register_bounded_preview=register_bounded_preview,
             register_review_metadata=register_review_metadata,
             register_review_history=register_review_history,
             ingest_creator_trends=ingest_creator_trends,
@@ -683,6 +696,7 @@ class PluginManager:
         self._media_exports.clear()
         self._mounted_exports.clear()
         self._mounted_roots.clear()
+        self._preview_sources.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
@@ -800,6 +814,8 @@ class PluginManager:
                     row_reg,
                 )
 
+        if self.preview_changed:
+            self.preview_changed()
         return {
             "ok": True,
             "loaded": loaded_n,
@@ -837,6 +853,19 @@ class PluginManager:
                         # No untrusted text or user history in diagnostic logs.
                         continue
         return result
+
+    def active_preview_sources(self):
+        with self._installation_lock:
+            return tuple(source for pid, by_key in self._preview_sources.items()
+                         if pid in self._loaded_modules for source in by_key.values())
+
+    def bounded_previews(self, owner, library):
+        if type(owner) is not int:
+            return ()
+        key = (owner, library)
+        with self._installation_lock:
+            return tuple(by_key[key] for pid, by_key in self._preview_sources.items()
+                         if pid in self._loaded_modules and key in by_key)
 
     def mounted_root_provider(self, grant):
         if grant.plugin_id in self._loaded_modules and grant in (self.mounted_root_grants or ()):
@@ -1010,6 +1039,7 @@ class PluginManager:
             register_media_export=lambda *args, **kw: None,
             register_mounted_export=lambda *args, **kw: None,
             register_mounted_root=lambda *args, **kw: None,
+            register_bounded_preview=lambda *args, **kw: None,
             register_review_metadata=lambda *args, **kw: None,
             register_review_history=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
@@ -1098,6 +1128,7 @@ class PluginManager:
         self._media_exports.pop(pid, None)
         self._mounted_exports.pop(pid, None)
         self._mounted_roots.pop(pid, None)
+        self._preview_sources.pop(pid, None)
         self._review_metadata.pop(pid, None)
         self._review_history.pop(pid, None)
         for key in tuple(self._upgrade_targets):
@@ -1149,6 +1180,8 @@ class PluginManager:
                          "WHERE plugin_id=?", ("disabled" if restore else "removed", utc_now_iso(), plugin_id))
         if not restore:
             self._detach(plugin_id)
+            if self.preview_changed:
+                self.preview_changed()
         return {"ok": True, "id": plugin_id, "restored": restore}
 
     def list_plugins(self, *, for_admin: bool = False) -> list[dict[str, Any]]:

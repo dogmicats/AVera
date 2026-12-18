@@ -1,13 +1,16 @@
+import { useState } from 'react';
 import type { FileMeasurement } from '@/types/amane';
 import { factOrigin, formatFileBytes, formatFileDuration } from './FileFacts';
+import { SavedPreview } from './SavedPreview';
 
 export function FileEvidence({ fact }: { fact: FileMeasurement }) {
+  const [open, setOpen] = useState(false);
   const date = fact.added_at ? new Date(fact.added_at) : null;
   return <div className="space-y-1 text-[11px] text-[var(--text-dim)]">
     {Boolean(fact.group_parts) && <div className="font-medium">
       同版 {fact.group_parts} 段合计 · {formatFileBytes(fact.group_bytes)} · {formatFileDuration(fact.group_seconds)}
     </div>}
-    <details className="group">
+    <details className="group" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer w-fit min-h-6 flex items-center gap-2 hover:text-[var(--ink)]">
         <span className="group-open:rotate-90" aria-hidden>›</span> 文件信息
       </summary>
@@ -25,6 +28,7 @@ export function FileEvidence({ fact }: { fact: FileMeasurement }) {
         {fact.evidence === 'reference' && <span>播放引用未记录原片大小和时长，仍可尝试播放。</span>}
         {fact.evidence === 'verified' && <span>取自已核对的相同版本副本</span>}
       </div>
+      {open ? <SavedPreview fact={fact} /> : null}
     </details>
   </div>;
 }

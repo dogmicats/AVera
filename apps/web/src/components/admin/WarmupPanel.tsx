@@ -31,6 +31,7 @@ import {
 } from '@/api/warmup';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { PreviewScope } from './PreviewScope';
 import { PortraitStorage } from './PortraitStorage';
 
 export interface WarmupPanelProps {
@@ -1108,6 +1109,8 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
           </GlassCapsule>
         </div>
       </div>
+
+      <PreviewScope />
 
       {status && !status.scheduled ? (
         <div className="glass-card p-4 sm:p-5 border-[var(--stroke-hi)] space-y-1">

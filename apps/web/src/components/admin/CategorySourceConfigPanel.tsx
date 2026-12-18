@@ -1,3 +1,4 @@
+import { PreviewScope } from './PreviewScope';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -1058,6 +1059,9 @@ export const CategorySourceConfigPanel: React.FC<{
                       <Trash2 className="w-3.5 h-3.5" /> 安全移除
                     </GlassCapsule>
                   </div>
+                  {activeLibInCat.provider === 'strm' || activeLibInCat.is_cloud_mount ? (
+                    <PreviewScope key={activeLibInCat.library_key} libraryKey={activeLibInCat.library_key} />
+                  ) : null}
                 </div>
               ) : null}
             </div>

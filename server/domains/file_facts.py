@@ -76,7 +76,7 @@ class Evidence:
         ):
             self.verified.setdefault(r[0], []).append(r)
 
-    def measure(self, row, kind, library, relative="", allowed=None):
+    def measure(self, row, kind, library, relative="", allowed=None, *, preview=False):
         sid = row["id"]
         tags = json.loads(row["version_tags_json"] or "[]")
         subtitles = bool(row["has_external_sub"]) or bool({"CHS", "CHT", "SUB", "中字"}.intersection(tags))
@@ -123,6 +123,8 @@ class Evidence:
                 extra = dict(origin=report["origin"], played_fields=added, conflict=conflict,
                              bitrate=values.get("bitrate"), reported_at=report["collected"],
                              expected_parts=report.get("parts"))
+                if preview and report.get("original") and not conflict and report.get("identity"):
+                    extra["preview_ref"] = source_facts.fingerprint("preview-view", report["identity"])
         if not seconds and reason not in ("reference", "provided", "playback"):
             reason = "not_read"
         leaf = source_filename(row["file_path"] or "")
@@ -260,14 +262,14 @@ def choose(info, limits, sort, *, marks=(), sub="", stock="", online=False, libs
     return max(facts, key=rank)
 
 
-def details(conn, item_id, rows, allowed=None):
+def details(conn, item_id, rows, allowed=None, *, preview=False):
     """Both reader APIs must report the same figures as the library."""
     if not rows:
         return {}
     evidence = Evidence(conn, item_id)
     names = dict(conn.execute("SELECT library_key,name FROM libraries"))
     files = [evidence.measure(s, "strm" if s["is_strm"] else "file",
-                              names.get(s["library_key"], ""), allowed=allowed) for s in rows]
+                              names.get(s["library_key"], ""), allowed=allowed, preview=preview) for s in rows]
     editions(files)
     return {s["id"]: s["fact"] for s in files}
 

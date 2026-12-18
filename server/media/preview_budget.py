@@ -9,6 +9,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import math
+import os
+import stat
 from pathlib import Path
 import re
 import sqlite3
@@ -65,7 +67,9 @@ class Budget:
     """Reserve full cost before I/O. An interrupted attempt retains its reservation."""
 
     def __init__(self, path: Path):
-        self.path = path
+        self.path = path.absolute()
+        if path.resolve() != path.absolute() or path.is_symlink() or path.exists() and path.stat().st_nlink != 1:
+            raise Deferred("limits")
         with self._locked() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS charges(
                 id TEXT PRIMARY KEY, pool TEXT, revision TEXT, at_ms INTEGER, started INTEGER,
@@ -74,10 +78,58 @@ class Budget:
             db.execute("""CREATE TABLE IF NOT EXISTS accounts(
                 pool TEXT PRIMARY KEY, budget TEXT, until_sec INTEGER, failures INTEGER, reason TEXT)""")
 
+            interrupted = [row[0] for row in db.execute(
+                "SELECT DISTINCT pool FROM charges WHERE outcome='running'")]
+        for pool in interrupted:
+            try:
+                with self._lease(pool), self._locked() as db:
+                    changed = db.execute("UPDATE charges SET outcome='interrupted' "
+                                         "WHERE pool=? AND outcome='running'", (pool,)).rowcount
+                    if changed:
+                        # The writer exited without accounting for the final bytes.
+                        # Keep the full reservation and require a new provider check.
+                        db.execute("UPDATE accounts SET reason='paused' WHERE pool=?", (pool,))
+            except Deferred:
+                continue
+
+    @contextmanager
+    def _lease(self, pool):
+        # Separate from the SQLite transaction so a pause or a second provider
+        # can proceed while the adapter waits for a bounded read. OS locks die
+        # with the owner; elapsed time is never evidence an old reader stopped.
+        if not re.fullmatch("[a-f0-9]{64}", pool):
+            raise Deferred("limits")
+        home = self.path.with_suffix(".guards")
+        home.mkdir(exist_ok=True, mode=0o700)
+        target = home / pool
+        if home.resolve() != home or home.is_mount() or target.is_symlink() or target.resolve() != target:
+            raise Deferred("limits")
+        with self._locked():
+            if not target.exists() and sum(1 for _ in home.iterdir()) >= 256:
+                raise Deferred("storage")
+            descriptor = os.open(target, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(descriptor, "r+b") as handle:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 1 or info.st_nlink != 1
+                    or not os.path.samestat(target.lstat(), info)):
+                raise Deferred("limits")
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Deferred("busy") from None
+            yield
+
     @contextmanager
     def _locked(self):
         db = sqlite3.connect(self.path, timeout=2)
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA max_page_count=16384")
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -113,7 +165,11 @@ class Budget:
             per_file, same = db.execute(
                 "SELECT count(*),sum(at_ms=? AND outcome='read') FROM charges WHERE pool=? AND revision=?",
                 (f.at_ms, pool, f.revision)).fetchone()
-            if same or per_file >= limits.per_file:
+            # Varying range sizes and multiple libraries must not read a
+            # whole small resource in disjoint segments under different plans.
+            previous = db.execute("SELECT coalesce(sum(reserved),0) FROM charges "
+                                  "WHERE pool=? AND revision=?", (pool, f.revision)).fetchone()[0]
+            if same or per_file >= limits.per_file or previous + f.length >= f.size:
                 raise Deferred("sampled")
             db.execute("INSERT INTO charges VALUES(?,?,?,?,?,?,0,'running')",
                        (token, pool, f.revision, f.at_ms, now, f.length))
@@ -132,14 +188,18 @@ class Budget:
                 wait = min(3600, 60 * 2 ** min(failures, 5))
             db.execute("UPDATE charges SET actual=?,outcome=? WHERE id=? AND outcome='running'",
                        (count, reason, token))
-            db.execute("UPDATE accounts SET until_sec=?,reason=?,failures=? WHERE pool=?",
+            db.execute("UPDATE accounts SET until_sec=max(until_sec,?),reason=?,failures=? WHERE pool=?",
                        (math.ceil(time.time()) + wait, "paused" if failures >= 3 else reason, failures, pool))
 
     def read(self, frame, limits, *, permitted, reader):
         """permitted must recheck the library grant, revision, membership and foreground work."""
         frame.check(limits)
-        if not reader.enforces_bounds or permitted(frame) is not True:
+        if getattr(reader, "enforces_bounds", False) is not True or permitted(frame) is not True:
             raise Deferred("withdrawn")
+        with self._lease(self._pool(frame)):
+            return self._read_locked(frame, limits, permitted, reader)
+
+    def _read_locked(self, frame, limits, permitted, reader):
         token = self._begin(frame, limits)
         deadline = time.monotonic() + limits.timeout
         consumed = bytearray()
@@ -154,6 +214,8 @@ class Budget:
         try:
             guard()
             with reader.once(frame, deadline) as response:
+                # A pause that races the headers does not cancel a provider's
+                # instruction to stop or extend the wait across this account.
                 if response.status in (401, 403):
                     raise Deferred("authorization")
                 if response.status == 429:
@@ -162,6 +224,7 @@ class Budget:
                         wait = 0
                         raise Deferred("paused")
                     raise Deferred("limited")
+                guard()
                 if (response.status != 206 or response.revision != frame.revision
                         or response.extent != (frame.offset, frame.offset + frame.length - 1, frame.size)
                         or response.length != frame.length or response.content_type not in ("video/mp4", "video/mp2t")
@@ -180,6 +243,9 @@ class Budget:
         except Deferred as err:
             outcome = str(err) if str(err) in {
                 "paused", "limited", "authorization", "range", "withdrawn", "timeout"} else "unavailable"
+            raise Deferred(outcome) from None
+        except TimeoutError:
+            outcome = "timeout"
             raise Deferred(outcome) from None
         except Exception:
             raise Deferred("unavailable") from None

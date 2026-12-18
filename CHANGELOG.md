@@ -3,6 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-18 21:32:18 香港 · 网盘视频预览按片库授权，播放或取回优先
+
+> 影响前序版本：管理与设置的预热页、片源设置和文件信息新增网盘预览状态。升级与重绑不继承读取权限。播放、普通保存和已有手选封面保持原样。
+
+- server/media/preview_sources.py:39、preview_control.py:62。只注册绑定到本人当前片源修订且可限量读取的来源。未登记、离线或不能约束上游时均无视频读取。关闭与撤权后禁止晚到结果。
+- server/media/preview_budget.py:144、194 与 preview_frames.py:93 按相同服务账号共用并发、流量、时间和限流。验证响应区间和版本后才消费正文，加锁预留与重启核对，正常观看和保存优先，不让前台等待预算锁。
+- apps/web/src/components/admin/WarmupPanel.tsx:1113 及文件详情保留原入口。可用来源由本人确认轻量、深度，另可暂停或关闭。受控双页、三时点、版本变化和撤权均复核。日常环境保守，未以实体挂载代替真实 STRM 验收。
+
 ## 开发中 · 2026-12-18 21:22:52 香港 · 已有安装的更新接入与外部接单核对
 
 > 影响前序版本：系统更新页新增接入条件、短时许可和撤销。未接入的部署继续沿用原有维护方式，不替换安装和备份指引。

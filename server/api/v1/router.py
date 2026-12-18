@@ -457,6 +457,8 @@ class BackupImportPayload(BaseModel):
 
 def build_v1_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1"])
+    from server.api.v1.preview_limits import preview_router
+    router.include_router(preview_router())
 
     # --- System & Capabilities ---
 
@@ -975,7 +977,8 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, bool]:
-        # Selection only reorders existing work. Never enqueue a task from a client hint.
+        # A hint cannot authorize any work. Optional source previews require
+        # a separate per-library grant and an authenticated, stable viewport.
         ids = set(payload.visible_ids).union(payload.nearby_ids)
         if payload.active_id:
             ids.add(payload.active_id)
@@ -1000,6 +1003,8 @@ def build_v1_router() -> APIRouter:
             nearby=[keys[i] for i in payload.nearby_ids if i in keys], playing=payload.playing,
             sequence=payload.sequence,
         )
+        if hasattr(ctx, "previews"):
+            ctx.previews.observe(principal, payload, keys)
         return {"ok": True}
 
     @router.get("/libraries")
@@ -1295,6 +1300,8 @@ def build_v1_router() -> APIRouter:
                     now,
                 ),
             )
+        if existing:
+            ctx.previews.refresh_registry()
         result = {"ok": True, "library_key": payload.library_key, "is_cloud_mount": bool(cfg_data["is_cloud_mount"])}
         if payload.initial_scan:
             started = first_local and ctx.ingest_pipeline.queue_initial_scan(payload.library_key, cfg_data)
@@ -1387,6 +1394,7 @@ def build_v1_router() -> APIRouter:
                 "UPDATE libraries SET name=?, root_path=?, read_only=?, writeback_enabled=?, config_json=?, updated_at=? WHERE library_key=?",
                 (new_name, new_root, new_ro, new_wb, json.dumps(cfg, ensure_ascii=False), now, library_key),
             )
+        ctx.previews.refresh_registry()
         return {
             "ok": True,
             "library_key": library_key,
@@ -1445,6 +1453,7 @@ def build_v1_router() -> APIRouter:
                 uconn.execute("DELETE FROM app_settings WHERE key = ?", (f"ingest_dir_mtimes:{library_key}",))
         except Exception:
             pass
+        ctx.previews.refresh_registry()
         return {
             "ok": True,
             "library_key": library_key,
@@ -1851,7 +1860,10 @@ def build_v1_router() -> APIRouter:
             ]
 
             from server.domains.file_facts import details as file_details
-            facts = file_details(cconn, int(r["id"]), srcs, allowed_libs)
+            facts = file_details(
+                cconn, int(r["id"]), srcs, allowed_libs,
+                preview=principal.is_admin and principal.auth_mode in ("cookie", "bearer"),
+            )
         parts = part_fields(srcs)
         for s in srcs:
             s["file_fact"] = facts[s["id"]]
@@ -2251,6 +2263,8 @@ def build_v1_router() -> APIRouter:
         if not src["is_online"] and (not src["is_strm"] or src["provider"] in ("emby", "jellyfin")):
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
+        if hasattr(ctx, "previews"):
+            ctx.previews.observe()
         remote = _remote_media_response(ctx, src, file_path, request, bool(download or dl))
         from server.media.playback_facts import media_request
         media_request(ctx, request, src, mode, bool(download or dl), remote)

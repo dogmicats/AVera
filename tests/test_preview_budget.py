@@ -110,3 +110,47 @@ def test_no_whole_file_or_unbounded_adapter(scope):
     with pytest.raises(preview.Deferred):
         budget.read(frame, limits, reader=reader, permitted=lambda _: True)
     assert not reader.requests
+
+
+def test_busy_is_a_real_reader_not_a_timer(scope):
+    now, path, limits, frame, reader = scope
+    book = preview.Budget(path)
+    def permitted(_):
+        if reader.consumed:
+            now[0] += 60
+            peer = preview.Budget(path)
+            with pytest.raises(preview.Deferred, match="busy"):
+                peer.read(replace(frame, revision="e"*64), limits, permitted=lambda f: True, reader=reader)
+            with closing(sqlite3.connect(path)) as db:
+                assert db.execute("SELECT outcome FROM charges").fetchone()[0] == "running"
+        return True
+    assert len(book.read(frame, limits, permitted=permitted, reader=reader)) == frame.length
+    assert reader.requests == 1
+
+
+def test_orphaned_reservation_after_restart_requires_review(scope):
+    now, path, limits, frame, reader = scope
+    warm = preview.Budget(path)
+    with warm._lease(warm._pool(frame)):
+        warm._begin(frame, limits)
+        # Simulate losing the process before it could reconcile a receipt.
+    rebooted = preview.Budget(path)
+    now[0] += 1200
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT reserved,actual,outcome FROM charges").fetchone() == (65536, 0, "interrupted")
+    with pytest.raises(preview.Deferred, match="paused"):
+        rebooted.read(frame, limits, permitted=lambda _: True, reader=reader)
+    assert reader.requests == 0
+
+@pytest.mark.parametrize(("code", "reason"), [(401, "authorization"), (403, "authorization"), (429, "limited")])
+def test_stop_during_headers_still_honors_account_restriction(scope, code, reason):
+    now, path, rules, frame, reader = scope
+    budget = preview.Budget(path)
+    reader.status = code
+    # The device leaves the page after the GET but before reading the response.
+    with pytest.raises(preview.Deferred, match=reason):
+        budget.read(frame, rules, permitted=lambda _: reader.requests == 0, reader=reader)
+    now[0] += 239
+    with pytest.raises(preview.Deferred, match=reason):
+        preview.Budget(path).read(replace(frame, revision="9" * 64), rules, permitted=lambda _: True, reader=reader)
+    assert reader.requests == 1 and reader.consumed == 0

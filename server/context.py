@@ -222,6 +222,10 @@ class AppContext:
             organizer=self.organizer,
             plugins=self.plugins,
         )
+        from server.media.preview_frames import Previews
+        self.previews = Previews(self)
+        self.plugins.preview_changed = self.previews.refresh_registry
+        self.previews.refresh_registry()
         self.vision.browse_priority = self.ingest_pipeline.browse_priority
         self.vision.yield_to_playback = self.ingest_pipeline.yield_to_playback
         self.caretaker.ingest_pipeline = self.ingest_pipeline

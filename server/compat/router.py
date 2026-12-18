@@ -793,7 +793,10 @@ def build_compat_router() -> APIRouter:
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
             from server.domains.file_facts import details as file_details
-            facts = file_details(cconn, int(row["id"]), srcs, allowed_libs)
+            facts = file_details(
+                cconn, int(row["id"]), srcs, allowed_libs,
+                preview=principal.is_admin and principal.auth_mode in ("cookie", "bearer"),
+            )
             paths = [s["file_path"] for s in srcs if s["file_path"]]
             triage_reason = ""
             if paths:
