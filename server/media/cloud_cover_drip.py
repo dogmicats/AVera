@@ -136,6 +136,7 @@ class CloudCoverDripWorker:
 
     def _queue(self, state):
         from collections import Counter
+        from server.domains.cn_discovery import pack_key
         from server.domains.creators import _NOT_PRIVATE
         keys, roots = get_cloud_mount_scope(self.db)
         if not keys and not roots:
@@ -149,19 +150,23 @@ class CloudCoverDripWorker:
             rows = c.execute(
                 "SELECT ci.id item_id,ci.canonical_key,ci.content_type,ci.series,ci.poster_path,ci.fanart_path,"
                 "ci.locked_fields_json,cs.id source_id,cs.file_path,cs.library_key,cs.file_size,cs.updated_at,"
-                "(ci.title LIKE '%合集%' OR ci.title LIKE '%合辑%' OR ci.title LIKE '%合輯%') pack, "
+                "ci.title, "
                 "(SELECT min(actor_id) FROM item_actors WHERE item_id=ci.id) actor "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 "WHERE cs.is_online=1 AND cs.is_strm=0 AND cs.file_path<>'' AND "
                 "ci.content_type IN ('comic_3d','cn_selfie','cn','cn_studio','western','anime','clip') "
                 f"AND {_NOT_PRIVATE} ORDER BY ci.id DESC,cs.id").fetchall()
         covered = Counter()
+        represented = set()
         waiting, reasons, pending, seen = [], Counter(), set(), set()
         for row in rows:
             iid = row["item_id"]
             series = row["series"]
+            pack = pack_key(row) if row["content_type"] == "cn_selfie" else None
             group = ("series", series) if series else ("actor", row["actor"])
             if row["canonical_key"] in ready or row["poster_path"] or row["fanart_path"]:
+                if pack:
+                    represented.add(pack)
                 if iid not in seen:
                     covered[group] += 1
                     seen.add(iid)
@@ -181,10 +186,11 @@ class CloudCoverDripWorker:
             if state.get("cooldowns", {}).get(lib, 0) > time.time():
                 reasons["cooldown"] += 1
                 continue
-            waiting.append(dict(row, group=group, token=token))
+            waiting.append(dict(row, group=group, token=token, pack=pack))
         def priority(r):
-            # Share the existing budget. Uncredited work otherwise sits behind every actor.
-            if state.get("attempts", 0) % 8 == 7 and r["content_type"] == "cn_selfie" and r["pack"]:
+            # Reserve alternating slots for a first image, never a sibling of a covered pack.
+            # A failing member backs off individually. The next member stays eligible.
+            if state.get("attempts", 0) % 2 == 0 and r["pack"] and r["pack"] not in represented:
                 return -2
             if (state.get("attempts", 0) % 4 == 3 and r["content_type"] == "cn_selfie"
                     and not r["actor"] and not r["series"]):
@@ -195,7 +201,10 @@ class CloudCoverDripWorker:
             if r["actor"] and r["content_type"] == "cn_selfie" and n < 3:
                 return 1 + n
             return 4 if r["content_type"] in ("comic_3d", "cn_selfie") else 5
-        waiting.sort(key=priority)
+        def rank(r):
+            score = priority(r)
+            return score, bool(r["pack"] in represented), r["file_size"] if score == -2 else 0
+        waiting.sort(key=rank)
         return waiting, len(pending), dict(reasons)
 
     def pick_next_candidate(self):
