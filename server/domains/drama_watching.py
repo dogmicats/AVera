@@ -8,6 +8,7 @@ import json
 from fastapi import HTTPException
 
 from server.domains import playback_history
+from server.domains.library_art import reader_art
 from server.ingest.drama_library import _files, _missing, _versions, _title
 from server.rbac import resolve_allowed_library_keys
 
@@ -136,7 +137,7 @@ def _numbers(record):
             and 0 < int(ep["number"]) <= 9999}
 
 
-def _describe(ctx, groups, catalog, records):
+def _describe(ctx, groups, catalog, records, user_id=None):
     by_name = defaultdict(list)
     for record in records:
         if not record.get("reference"):
@@ -145,6 +146,14 @@ def _describe(ctx, groups, catalog, records):
         rows = [r for _, _, r in groups[name]]
         image = next((r["item_id"] for r in rows if r["poster_path"]), None)
         item.update(basis="片库分集", listed=0, poster_url=ctx.sign_media_urls(image)["thumb_md"] if image else "")
+        if not item["poster_url"] and user_id:
+            art = reader_art(ctx.db, user_id, [r["canonical_key"] for r in rows])
+            for row in rows:
+                poster_url = (art.get(row["canonical_key"]) or (None,))[0]
+                if poster_url:
+                    item["poster_url"] = (ctx.qb._pub_url(poster_url)
+                                          if hasattr(ctx, "qb") and ctx.qb else poster_url)
+                    break
         # Only present shared metadata as series facts. Episode-specific plots stay on the episode.
         for field, label in (("plot", "plot"), ("release_date", "year"), ("tags_json", "genre")):
             values = {str(row[field] or "").strip() for row in rows}
@@ -247,7 +256,8 @@ def library(ctx, user, *, target="", enabled=None, revision=None, directory=None
                 conn.execute("INSERT OR REPLACE INTO drama_library_follows(user_id,series_key,seen_json) VALUES(?,?,?)",
                              (user.user_id, target, json.dumps(sorted(watches[target]))))
         catalog[name] = _render(name, groups[name], uncertain, history, watches)
-    _describe(ctx, groups, catalog, _directory(ctx, user) if directory is None else directory)
+    _describe(ctx, groups, catalog, _directory(ctx, user) if directory is None else directory,
+              user_id=user.user_id)
     items = [item for _, item, _ in sorted(catalog.values(), key=lambda x: (
         bool(x[1]["resume"]), bool(x[1]["unread"]), x[1]["following"], x[0], x[1]["key"]
     ), reverse=True)]

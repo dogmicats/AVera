@@ -61,6 +61,11 @@ class ToggleInput(BaseModel):
     enabled: StrictBool
 
 
+class DramaSniffInput(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    limit: int = Field(default=16, ge=1, le=50)
+
+
 def build_short_drama_router():
     router = APIRouter(prefix="/api/v1/short-dramas", tags=["short-dramas"])
 
@@ -156,6 +161,23 @@ def build_short_drama_router():
     @router.post("/catalog/setting")
     def toggle(body: ToggleInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return public_action(ctx, user, ctx.drama_tracker.visit, enabled=body.enabled)
+
+    @router.post("/catalog/sniff")
+    def sniff_drama_resources(
+        body: DramaSniffInput,
+        ctx: AppContext = Depends(get_ctx),
+        user: AuthPrincipal = Depends(_private_view),
+    ):
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(422, "请提供短剧名称")
+        return ctx.sniffer.sniff_creator_resources(
+            title,
+            kind="short_drama",
+            limit=body.limit,
+            plugin_manager=ctx.plugins,
+            allow_public_fallback=True,
+        )
 
     @router.post("/catalog/episodes")
     def inspect(body: InspectInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

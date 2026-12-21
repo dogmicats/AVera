@@ -209,11 +209,18 @@ class DramaArt:
                     reason, retry = "network", until
                     return
             try:
+                ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 code, headers, data = public_fetch(
                     self.router, link.geturl(), limit=_LIMIT, timeout=11, follow_redirects=False,
-                    headers={"User-Agent": "AVera/0.3", "Accept": "image/webp,image/jpeg,image/png",
+                    headers={"User-Agent": ua, "Accept": "image/webp,image/jpeg,image/png,*/*;q=0.8",
                              "Referer": origin + "/"},
                 )
+                if code == 403:
+                    # Some image CDNs reject cross-origin Referer headers; retry once cleanly without Referer.
+                    code, headers, data = public_fetch(
+                        self.router, link.geturl(), limit=_LIMIT, timeout=11, follow_redirects=False,
+                        headers={"User-Agent": ua, "Accept": "image/webp,image/jpeg,image/png,*/*;q=0.8"},
+                    )
             except (ValueError, PermissionError):
                 alternate = None
                 return

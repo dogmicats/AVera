@@ -38,10 +38,14 @@ from server.domains.creators import (
     _PURE_DATE_OR_CODE_RE,
     _TOKEN_EXTRACT_RE,
     _parse_aliases_json,
+    load_folder_rules,
+    match_folder_rule,
+    normalize_rel_folder,
 )
 from server.domains.local_metadata import LOCAL_TYPES, apply_local_metadata, migrate_catalog_key_references, parse_local_metadata, refresh_local_fts, rekey_local_item
 from server.media.classifier import normalize_content_type
-from server.media.metadata_common import fingerprint_key
+from server.media.cn_parser import strip_ad_domains, to_simplified_zh
+from server.media.metadata_common import fingerprint_key, is_address_token
 from server.media.classifier import extract_cn_code, parse_episode_details
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.fingerprint import extract_skip_intro_previews
@@ -189,6 +193,41 @@ class MetadataProvidersConfigService:
                 (_PROVIDERS_SETTINGS_KEY, json.dumps(cur, ensure_ascii=False), utc_now_iso()),
             )
         return self.get_public_config()
+
+
+_GENERIC_SELFIE_DIRS: frozenset[str] = _CLUSTER_STOPWORDS | {
+    "", "media", "media2", "local", "国产", "国产自拍", "自拍", "网黄", "网红", "福利姬", "合集",
+    "精选", "最新", "高清", "无水印", "流出", "泄密", "推特", "twitter", "onlyfans", "fansly",
+    "telegram", "tg", "91", "91大神", "探花", "视频", "小视频", "未分类", "杂项", "其他",
+    "cn_selfie", "selfie", "downloads", "download", "video", "videos", "clips", "new", "hot",
+    "4k", "1080p", "720p", "hd", "uhd", "raw", "full", "collection", "pack", "archive",
+}
+
+
+def clean_creator_folder_name(raw_folder: str) -> str:
+    """Clean a meaningful subfolder name into a canonical creator name (zero hardcoded list)."""
+    s = strip_ad_domains(to_simplified_zh(str(raw_folder or "").strip()))
+    s = re.sub(r"[\[\(【（]\s*(?:onlyfans|fansly|twitter|推特|网黄|网红|福利姬|国产|自拍|高清|无水印|合集|全集|资源|20\d{2})\s*[\]\)】）]", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" -_·•|｜:：/\\")
+    # Strip repeated trailing archive/year/quality noise
+    for _ in range(3):
+        next_s = re.sub(
+            r"[\s_\-·•]*(?:(?:19|20)\d{2}(?:[-./年]\d{1,2}月?)?|合集|全集|全套|打包|新作|最新|精选|资源|作品|视频|流出|泄密|无水印|高清|原画|完整版|onlyfans|fansly|twitter|collection|pack|bundle|archive|vip|4k|1080p|720p)+$",
+            "",
+            s,
+            flags=re.I,
+        ).strip(" -_·•|｜:：()（）[]【】")
+        if next_s == s:
+            break
+        s = next_s
+    if len(s) < 2 or len(s) > 40:
+        return ""
+    low = s.casefold()
+    if low in _GENERIC_SELFIE_DIRS or is_address_token(s):
+        return ""
+    if re.fullmatch(r"(?:19|20)\d{2}(?:[-_.]\d{1,2})?|\d{1,6}|(?:vol|part|cd|disc|ep|s)\s*\.?\s*\d+", low):
+        return ""
+    return s
 
 
 def _extract_best_face_avatar(frame_paths: list[Path], out_path: Path) -> bool:
@@ -877,6 +916,135 @@ class AutoCreatorBootstrapService:
             result["provider"] = "local_structured"
         return result
 
+    def auto_bind_creator_folders(self, library_key: str = "") -> dict[str, Any]:
+        """Bind unassigned cn_selfie items via remembered folder rules and folder+prefix consensus.
+
+        Pure DB + string operation: zero network and zero media/disk reads.
+        """
+        rules = load_folder_rules(self.db)
+        directory = Directory.read(self.db)
+        now = utc_now_iso()
+        lkey_filter = str(library_key or "").strip()
+        rule_bound = 0
+        consensus_bound = 0
+        creators_created = 0
+        date_prefix_re = re.compile(
+            r"^(?:(?:19|20)\d{2}[-_.]\d{1,2}[-_.]\d{1,2}|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))[\s_\-]*"
+        )
+
+        def _candidate(file_path: str) -> str:
+            stem = Path(str(file_path or "").replace("\\", "/")).stem
+            cleaned = strip_ad_domains(stem).lstrip()
+            cleaned = date_prefix_re.sub("", cleaned, count=1).lstrip()
+            token = re.split(r"[\s_\-【\[\(（|·]+", cleaned, maxsplit=1)[0].strip(" ._~")
+            return to_simplified_zh(token).strip()
+
+        with self.db.catalog_db() as conn:
+            actor_names = {
+                int(r["id"]): str(r["canonical_name"])
+                for r in conn.execute("SELECT id, canonical_name FROM actors").fetchall()
+            }
+            cache = CreatorMatchIndex(conn)
+            rows = conn.execute(
+                "SELECT ci.id, ci.title, ci.number, cs.library_key, cs.file_path, l.root_path "
+                "FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "LEFT JOIN libraries l ON l.library_key = cs.library_key "
+                "WHERE LOWER(COALESCE(ci.content_type,'')) = 'cn_selfie' "
+                "AND cs.file_path != '' "
+                "AND (? = '' OR cs.library_key = ?) "
+                "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
+                "ORDER BY ci.id, cs.id",
+                (lkey_filter, lkey_filter),
+            ).fetchall()
+            items: dict[int, dict[str, Any]] = {}
+            for r in rows:
+                iid = int(r["id"])
+                rel = normalize_rel_folder(str(r["file_path"] or ""), str(r["root_path"] or ""))
+                existing = items.get(iid)
+                if existing is not None and (existing["folder"] or not rel):
+                    continue
+                items[iid] = {
+                    "id": iid,
+                    "title": str(r["title"] or r["number"] or ""),
+                    "library_key": str(r["library_key"] or ""),
+                    "folder": rel,
+                    "file_path": str(r["file_path"] or ""),
+                }
+
+            remaining: dict[int, dict[str, Any]] = {}
+            for iid, it in items.items():
+                rule = match_folder_rule(rules, it["library_key"], it["folder"])
+                cid = int(rule.get("creator_id") or 0) if rule else 0
+                if cid and cid in actor_names:
+                    if self.creators._bind_creator_to_item(conn, iid, cid, actor_names[cid], now):
+                        rule_bound += 1
+                    continue
+                remaining[iid] = it
+
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+            for it in remaining.values():
+                if it["folder"]:
+                    groups[(it["library_key"], it["folder"])].append(it)
+
+            def _valid_candidate(raw: str) -> str:
+                cand = str(raw or "").strip(" ._-~|()（）【】[]『』")
+                if not (2 <= len(cand) <= 16) or not any(ch.isalpha() for ch in cand):
+                    return ""
+                low = cand.casefold()
+                if low in _CLUSTER_STOPWORDS or _PURE_DATE_OR_CODE_RE.match(low):
+                    return ""
+                if is_address_token(cand) or low in cache.blocked or directory.ambiguous(cand):
+                    return ""
+                return cand
+
+            for (lkey, rel_folder), glist in sorted(groups.items()):
+                if len(glist) < 3:
+                    continue
+                counts: Counter[str] = Counter()
+                display: dict[str, str] = {}
+                for it in glist:
+                    cand = _valid_candidate(_candidate(it["file_path"]))
+                    if not cand:
+                        continue
+                    counts[cand.casefold()] += 1
+                    display.setdefault(cand.casefold(), cand)
+                if not counts:
+                    continue
+                top_key, top_count = counts.most_common(1)[0]
+                if top_count < 3 or top_count / len(glist) < 0.6:
+                    continue
+                cand = display[top_key]
+                if not (cand.casefold() in rel_folder.casefold() or top_count >= 5):
+                    continue
+                existing = cache.lookup(cand, {cand.casefold()})
+                if existing is None:
+                    cur = conn.execute(
+                        "INSERT INTO actors(canonical_name, aliases_json, creator_kind, auto_match_enabled, "
+                        "profile_source, updated_at) VALUES(?, '[]', 'cn_selfie', 1, 'folder_consensus', ?)",
+                        (cand, now),
+                    )
+                    cid = int(cur.lastrowid)
+                    cname = cand
+                    cache.refresh(conn, cand)
+                    creators_created += 1
+                else:
+                    cid = int(existing["id"])
+                    cname = str(existing["canonical_name"])
+                for it in glist:
+                    if self.creators._bind_creator_to_item(conn, it["id"], cid, cname, now):
+                        consensus_bound += 1
+                actor_names[cid] = cname
+                conn.execute("UPDATE actors SET updated_at = ? WHERE id = ?", (now, cid))
+        return {
+            "ok": True,
+            "library_key": lkey_filter,
+            "rule_bound": rule_bound,
+            "consensus_bound": consensus_bound,
+            "creators_created": creators_created,
+            "total_bound": rule_bound + consensus_bound,
+        }
+
     def _parse_local_item(
         self, item_id: int, library_key: str = "", actor_cache: CreatorMatchIndex | None = None,
         *, preserve_existing: bool = False, directory: Directory | None = None,
@@ -902,10 +1070,13 @@ class AutoCreatorBootstrapService:
             if ct not in LOCAL_TYPES:
                 continue
             path = str(source["file_path"])
-            metadata = parse_local_metadata(path, str(source["root_path"] or ""), ct)
+            is_cloud = is_library_cloud_mount(self.db, str(source["library_key"] or ""))
+            metadata = parse_local_metadata(
+                path, str(source["root_path"] or ""), ct, probe_container=not is_cloud
+            )
             # Registry searches must compare against existing metadata. Explicit reparse
             # batches may still replace filename heuristics with newer parser results.
-            preserve = preserve_existing and ct in ("western", "cn_selfie")
+            preserve = preserve_existing and ct in ("western", "cn_selfie", "comic_3d")
             metadata["_credited"] = _parse_json_dict(source["media_info_json"]).get("metadata_source") in {"nfo", "social"}
             metadata["_authoritative"] = preserve or metadata["_credited"]
             if ct == "cn_selfie" and directory is None:
@@ -926,6 +1097,27 @@ class AutoCreatorBootstrapService:
                     conn.execute("UPDATE catalog_items SET number=?, is_non_standard=1 WHERE id=?", (metadata.get("cn_code") or Path(path).stem[:64], item_id))
                 conn.execute("UPDATE item_completeness SET tier0_status='complete' WHERE item_id=?", (item_id,))
                 refresh_local_fts(conn, item_id)
+                if ct == "cn_selfie":
+                    after = conn.execute(
+                        "SELECT actors_json FROM catalog_items WHERE id=?", (item_id,)
+                    ).fetchone()
+                    has_actor = bool(after and json.loads(after["actors_json"] or "[]"))
+                    if not has_actor and not conn.execute(
+                        "SELECT 1 FROM item_actors WHERE item_id=? LIMIT 1", (item_id,)
+                    ).fetchone():
+                        lkey = str(source["library_key"] or "")
+                        rel_folder = normalize_rel_folder(path, str(source["root_path"] or ""))
+                        rule = match_folder_rule(load_folder_rules(self.db), lkey, rel_folder)
+                        cid = int(rule.get("creator_id") or 0) if rule else 0
+                        if cid:
+                            actor_row = conn.execute(
+                                "SELECT id, canonical_name FROM actors WHERE id=?", (cid,)
+                            ).fetchone()
+                            if actor_row:
+                                self.creators._bind_creator_to_item(
+                                    conn, item_id, int(actor_row["id"]),
+                                    str(actor_row["canonical_name"]), utc_now_iso(),
+                                )
             applied = True
         return applied
 
@@ -947,7 +1139,11 @@ class AutoCreatorBootstrapService:
             actor_cache = CreatorMatchIndex(conn)
         directory = Directory.read(self.db)
         reparsed = sum(self._parse_local_item(iid, library_key, actor_cache, directory=directory) for iid in ids)
-        return {"ok": True, "reparsed_items": reparsed, "library_key": library_key}
+        folder_res = self.auto_bind_creator_folders(library_key=library_key)
+        return {
+            "ok": True, "reparsed_items": reparsed, "library_key": library_key,
+            "folder_bound": int(folder_res.get("total_bound") or 0),
+        }
 
     def _enrich_item_non_jav_online(self, item_id: int) -> dict[str, Any]:
         """Auto-enrich one non-JAV item via StashDB/FansDB/TPDB/Bangumi/DLsite/CN-Studio seed."""
@@ -1268,6 +1464,28 @@ class AutoCreatorBootstrapService:
             if "avatar_path" in locks or str(arow["avatar_path"] or "").strip():
                 return {"ok": True, "skipped": "already_has_or_locked"}
 
+            # 0. Zero-cloud-IO fast path: score up to 12 locally cached covers/stills with YuNet face detection!
+            cached_imgs: list[Path] = []
+            seen_img: set[str] = set()
+            for crow in cconn.execute(
+                "SELECT ci.poster_path, ci.fanart_path FROM catalog_items ci "
+                "JOIN item_actors ia ON ia.item_id = ci.id "
+                "WHERE ia.actor_id = ? AND (ci.poster_path != '' OR ci.fanart_path != '') "
+                "ORDER BY ci.updated_at DESC LIMIT 16",
+                (creator_id,),
+            ).fetchall():
+                for p_str in (str(crow["poster_path"] or ""), str(crow["fanart_path"] or "")):
+                    if not p_str or p_str in seen_img or p_str.startswith(("http://", "https://")):
+                        continue
+                    pp = Path(p_str)
+                    if pp.is_file() and pp.stat().st_size >= 1024:
+                        seen_img.add(p_str)
+                        cached_imgs.append(pp)
+                        if len(cached_imgs) >= 12:
+                            break
+                if len(cached_imgs) >= 12:
+                    break
+
             # Find local non-cloud video sources for this creator
             rows = cconn.execute(
                 "SELECT cs.file_path, cs.library_key, cs.duration_sec, vf.preview_frames_json "
@@ -1280,34 +1498,34 @@ class AutoCreatorBootstrapService:
             ).fetchall()
 
             lib_cloud_cache: dict[str, bool] = {}
-            cand_frames: list[Path] = []
+            cand_frames: list[Path] = list(cached_imgs)
             tmp_dir = self.assets_dir / "vhash_previews"
-            for r in rows:
-                lk = str(r["library_key"] or "")
-                fp = Path(str(r["file_path"] or ""))
-                if fp.suffix.lower() == ".strm":
-                    continue
-                if lk not in lib_cloud_cache:
-                    lib_cloud_cache[lk] = is_library_cloud_mount(self.db, lk)
-                if lib_cloud_cache[lk]:
-                    continue  # HARD GUARD: NEVER read cloud-mount videos!
-                # Reuse existing skip-intro preview frames if already computed
-                pv_list = _parse_json_list(r["preview_frames_json"])
-                for p in pv_list:
-                    pp = Path(p)
-                    if pp.is_file():
-                        cand_frames.append(pp)
-                if len(cand_frames) < 4 and fp.is_file():
-                    gen = extract_skip_intro_previews(
-                        fp,
-                        tmp_dir,
-                        key_prefix=f"cr_{creator_id}_{fp.stem[:12]}",
-                        duration_sec=int(r["duration_sec"] or 0),
-                        count=4,
-                    )
-                    cand_frames.extend(Path(g) for g in gen)
-                if len(cand_frames) >= 6:
-                    break
+            if len(cand_frames) < 4:
+                for r in rows:
+                    lk = str(r["library_key"] or "")
+                    fp = Path(str(r["file_path"] or ""))
+                    if fp.suffix.lower() == ".strm":
+                        continue
+                    if lk not in lib_cloud_cache:
+                        lib_cloud_cache[lk] = is_library_cloud_mount(self.db, lk)
+                    if lib_cloud_cache[lk]:
+                        continue  # HARD GUARD: NEVER read cloud-mount videos!
+                    pv_list = _parse_json_list(r["preview_frames_json"])
+                    for p in pv_list:
+                        pp = Path(p)
+                        if pp.is_file():
+                            cand_frames.append(pp)
+                    if len(cand_frames) < 4 and fp.is_file():
+                        gen = extract_skip_intro_previews(
+                            fp,
+                            tmp_dir,
+                            key_prefix=f"cr_{creator_id}_{fp.stem[:12]}",
+                            duration_sec=int(r["duration_sec"] or 0),
+                            count=4,
+                        )
+                        cand_frames.extend(Path(g) for g in gen)
+                    if len(cand_frames) >= 8:
+                        break
 
         if not cand_frames:
             # Fast fallback: smart-crop existing local frame poster/cover using YuNet
@@ -1420,7 +1638,74 @@ class AutoCreatorBootstrapService:
                 auto_created += 1
             auto_claimed += int(res.get("claimed_count") or 0)
 
-        # Promote recurring unclaimed creator tokens (>= 2 items) automatically!
+        # Stage 2A: Universal subfolder-to-creator unification for cn_selfie items still missing a creator
+        # (merges Traditional/Simplified & aliases into existing creators first — never creates duplicate islands!)
+        from server.media.metadata_common import path_context
+
+        folder_groups: dict[str, tuple[str, list[int]]] = {}
+        existing_alias_to_name: dict[str, str] = {}
+        with self.db.catalog_db() as cconn:
+            lib_roots = {
+                str(r["library_key"]): str(r["root_path"] or "")
+                for r in cconn.execute("SELECT library_key, root_path FROM libraries").fetchall()
+            }
+            for arow in cconn.execute(
+                "SELECT canonical_name, aliases_json, social_handle FROM actors WHERE creator_kind != 'jav_actor'"
+            ).fetchall():
+                cname = str(arow["canonical_name"] or "").strip()
+                if not cname:
+                    continue
+                existing_alias_to_name[to_simplified_zh(cname).casefold()] = cname
+                for al in _parse_aliases_json(arow["aliases_json"]):
+                    k = to_simplified_zh(al).casefold().lstrip("@")
+                    if k:
+                        existing_alias_to_name.setdefault(k, cname)
+                sh = str(arow["social_handle"] or "").strip().lstrip("@").casefold()
+                if sh:
+                    existing_alias_to_name.setdefault(sh, cname)
+
+            unclaimed_rows = cconn.execute(
+                "SELECT ci.id, cs.file_path, cs.library_key "
+                "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "WHERE ci.content_type = 'cn_selfie' AND cs.is_online = 1 "
+                "AND COALESCE(ci.actors_json, '[]') IN ('', '[]') "
+                "GROUP BY ci.id"
+            ).fetchall()
+            for r in unclaimed_rows:
+                root = lib_roots.get(str(r["library_key"] or ""), "")
+                _stem, parents = path_context(str(r["file_path"] or ""), root)
+                # Never climb into OS/mount/library-root directories when root_path is unknown
+                scan_parents = parents[:2] if root else parents[:1]
+                picked_name = ""
+                for p in scan_parents:
+                    cand = clean_creator_folder_name(p)
+                    if cand and cand.casefold() not in blocked:
+                        picked_name = cand
+                        break
+                if not picked_name:
+                    continue
+                norm_k = to_simplified_zh(picked_name).casefold()
+                canonical_target = existing_alias_to_name.get(norm_k, picked_name)
+                group_key = to_simplified_zh(canonical_target).casefold()
+                if group_key not in folder_groups:
+                    folder_groups[group_key] = (canonical_target, [])
+                folder_groups[group_key][1].append(int(r["id"]))
+
+        for _gk, (cr_name, iids) in folder_groups.items():
+            if not iids:
+                continue
+            res = self.creators.create_or_update_creator(
+                name=cr_name,
+                creator_kind="cn_selfie",
+                retroactive_claim=False,
+                explicit_item_ids=sorted(set(iids)),
+                profile_source="auto_folder",
+            )
+            if res.get("created"):
+                auto_created += 1
+            auto_claimed += int(res.get("claimed_count") or 0)
+
+        # Stage 2B: Promote recurring unclaimed creator tokens (>= 2 items) automatically!
         sugs = self.creators.suggest_unclaimed_creators(min_count=2, limit=30)
         for s in sugs:
             nm = str(s.get("name") or "").strip()
@@ -1445,13 +1730,13 @@ class AutoCreatorBootstrapService:
             llm_merged = int(lres.get("merged") or 0)
             llm_dropped = int(lres.get("dropped") or 0)
 
-        # Stage 4: Auto YuNet 1:1 face avatar extraction for local creators still lacking an avatar
+        # Stage 4: Auto YuNet 1:1 face avatar extraction (0-cloud-IO cached covers first, then local video frames)
         if run_yunet_avatars and self.providers_cfg.get_raw_config().get("auto_yunet_avatar", True):
             with self.db.catalog_db() as cconn:
                 no_av_ids = [
                     int(r["id"])
                     for r in cconn.execute(
-                        "SELECT id FROM actors WHERE creator_kind != 'jav_actor' AND avatar_path = '' LIMIT 40"
+                        "SELECT id FROM actors WHERE creator_kind != 'jav_actor' AND avatar_path = '' LIMIT 250"
                     ).fetchall()
                 ]
             for cid in no_av_ids:
@@ -1893,6 +2178,84 @@ class AutoCreatorBootstrapService:
             worker = self._sweep_thread
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=timeout)
+
+    def ai_sniff_unparsed_non_jav(self, *, limit: int = 20) -> dict[str, Any]:
+        """Opt-in lightweight LLM batch filename/path structured metadata sniffer for messy non-JAV titles."""
+        from server.ai.llm_core import LLMCore
+
+        llm = getattr(self, "llm", None)
+        if not isinstance(llm, LLMCore) or not llm.is_configured("translate") or getattr(llm.cfg, "paused", False):
+            return {"ok": False, "reason": "llm_not_configured", "updated": 0}
+        lim = max(1, min(50, int(limit or 20)))
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT ci.id, ci.canonical_key, ci.content_type, ci.title, ci.actors_json, ci.studio, ci.series, "
+                "ci.tags_json, ci.locked_fields_json, cs.file_path "
+                "FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "WHERE ci.content_type IN ('cn_selfie', 'cn', 'cn_studio', 'comic_3d', 'western') "
+                "AND (ci.actors_json = '[]' OR ci.actors_json = '') "
+                "AND cs.file_path != '' "
+                "GROUP BY ci.id ORDER BY ci.id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        if not rows:
+            return {"ok": True, "attempted": 0, "updated": 0}
+
+        batch_in = []
+        for r in rows:
+            fp = Path(str(r["file_path"] or ""))
+            batch_in.append({
+                "id": int(r["id"]),
+                "type": str(r["content_type"]),
+                "folder": fp.parent.name[:60],
+                "filename": fp.stem[:120],
+            })
+        sys_prompt = (
+            "You extract clean metadata from messy local video filenames and folder names. "
+            "Input is a JSON array of untrusted filenames. Return ONLY a JSON object mapping string item id "
+            "to {\"title\": str, \"creator\": str, \"studio\": str, \"series\": str, \"tags\": [str]}. "
+            "Leave unknown fields empty string or []. Never invent facts not implied by the path/filename."
+        )
+        raw = llm.chat_text(
+            task="translate",
+            system_prompt=sys_prompt,
+            user_prompt=json.dumps(batch_in, ensure_ascii=False),
+            max_tokens=1600,
+        )
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.I)
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:
+            return {"ok": False, "reason": "invalid_llm_json", "attempted": len(rows), "updated": 0}
+        if not isinstance(parsed, dict):
+            return {"ok": False, "reason": "invalid_llm_json", "attempted": len(rows), "updated": 0}
+
+        updated = 0
+        with self.db.catalog_db() as cconn:
+            actor_cache = CreatorMatchIndex(cconn)
+            for r in rows:
+                entry = parsed.get(str(r["id"]))
+                if not isinstance(entry, dict):
+                    continue
+                meta_patch: dict[str, Any] = {}
+                if str(entry.get("title") or "").strip():
+                    meta_patch["title"] = str(entry["title"]).strip()[:140]
+                if str(entry.get("creator") or "").strip():
+                    meta_patch["actors"] = [str(entry["creator"]).strip()[:60]]
+                if str(entry.get("studio") or "").strip():
+                    meta_patch["studio"] = str(entry["studio"]).strip()[:80]
+                if str(entry.get("series") or "").strip():
+                    meta_patch["series"] = str(entry["series"]).strip()[:100]
+                if isinstance(entry.get("tags"), list):
+                    meta_patch["tags"] = [str(t).strip()[:20] for t in entry["tags"] if str(t).strip()][:8]
+                if meta_patch:
+                    apply_local_metadata(
+                        cconn, int(r["id"]), meta_patch, str(r["content_type"]),
+                        evidence=str(r["file_path"] or ""), actor_cache=actor_cache,
+                    )
+                    updated += 1
+        return {"ok": True, "attempted": len(rows), "updated": updated}
 
     def resume_sweeps(self) -> None:
         """Rearm a reused app without reviving a worker still draining after shutdown."""

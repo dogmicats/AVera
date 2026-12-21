@@ -90,6 +90,15 @@ class ReparseNonJavPayload(BaseModel):
     library_key: str = ""
 
 
+class ClaimFolderPayload(BaseModel):
+    library_key: str = ""
+    folder: str = ""
+    creator_id: int | None = None
+    creator_name: str = ""
+    content_type: str = "cn_selfie"
+    remember: bool = True
+
+
 class MetadataProvidersPatchPayload(BaseModel):
     stashdb_enabled: bool | None = None
     stashdb_url: str | None = None
@@ -267,6 +276,40 @@ def build_creators_router() -> APIRouter:
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
         )
+
+    @router.get("/creators/unassigned-folders")
+    def list_unassigned_creator_folders(
+        content_type: str = Query(default="cn_selfie"),
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.creators.list_unassigned_folders(
+            content_type=content_type,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
+
+    @router.post("/creators/claim-folder")
+    def claim_creator_folder(
+        payload: ClaimFolderPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        if allowed is not None and str(payload.library_key or "") not in allowed:
+            raise HTTPException(status_code=403, detail="当前账号未被授权访问该媒体库。")
+        try:
+            return ctx.creators.claim_folder_to_creator(
+                payload.library_key,
+                payload.folder,
+                creator_id=payload.creator_id,
+                creator_name=payload.creator_name,
+                content_type=payload.content_type,
+                remember=payload.remember,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/creators/studios")
     def list_category_studios(

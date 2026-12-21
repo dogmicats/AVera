@@ -126,6 +126,16 @@ class WritingActivity:
             ).rowcount
         return {"ok": bool(changed)}
 
+    def acknowledge_all(self, ctx, user):
+        if user.auth_mode in ("cast", "scoped_token"):
+            raise HTTPException(403, "请登录本人账号清理写作未读记录。")
+        with self.db.user_db() as c:
+            changed = c.execute(
+                "UPDATE reading_jobs SET seen=1 WHERE user_id=? AND seen=0 AND state!='writing'",
+                (user.user_id,),
+            ).rowcount
+        return {"ok": True, "cleared": int(changed or 0)}
+
     def open(self, ctx, user, ticket, item_id, key, alongside):
         job = self.find(ctx, user, ticket, item_id)
         reader = ctx.subtitles

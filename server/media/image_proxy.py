@@ -24,6 +24,10 @@ ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 MAX_REMOTE_IMAGE_BYTES = 12 * 1024 * 1024  # 12 MiB
 DEFAULT_PROXY_CACHE_MAX_MB = 512
 _CACHE_WRITE_LOCK = threading.Lock()
+_CACHE_WRITE_COUNT = 0
+_REAL_HTTPX_CLIENT = httpx.Client
+_CLIENT_POOL_LOCK = threading.Lock()
+_CLIENT_POOL: dict[str, httpx.Client] = {}
 
 _REFERER_RULES: tuple[tuple[str, str], ...] = (
     ("dmm.co.jp", "https://www.dmm.co.jp/"),
@@ -31,12 +35,33 @@ _REFERER_RULES: tuple[tuple[str, str], ...] = (
     ("javbus", "https://www.javbus.com/"),
     ("javdb", "https://javdb.com/"),
     ("jdbstatic", "https://javdb.com/"),
+    ("javtrailers", "https://javtrailers.com/"),
+    ("jav321", "https://www.jav321.com/"),
     ("giga-web.jp", "https://www.giga-web.jp/"),
     ("mgstage.com", "https://www.mgstage.com/"),
     ("prestige-av.com", "https://www.prestige-av.com/"),
     ("sod.co.jp", "https://ec.sod.co.jp/"),
     ("r18.dev", "https://r18.dev/"),
 )
+
+
+def _pooled_client(proxy: str | None) -> httpx.Client:
+    key = proxy or ""
+    with _CLIENT_POOL_LOCK:
+        client = _CLIENT_POOL.get(key)
+        if client is not None and not client.is_closed:
+            return client
+        kw: dict[str, Any] = {
+            "timeout": httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            "follow_redirects": False,
+            "trust_env": False,
+            "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+        }
+        if proxy:
+            kw["proxy"] = proxy
+        client = _REAL_HTTPX_CLIENT(**kw)
+        _CLIENT_POOL[key] = client
+        return client
 
 
 def b64url_encode(raw: str) -> str:
@@ -265,15 +290,23 @@ def fetch_remote_image_cached(
     cache_dir = ctx.settings.assets_dir / "img_proxy_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-    for ext in (".jpg", ".webp", ".png", ".gif", ".avif"):
-        cand = cache_dir / f"p_{digest}{ext}"
-        if cand.is_file() and cand.stat().st_size > 32:
-            return cand, media_type_for_path(cand)
+
+    def _check_cache() -> tuple[Path, str] | None:
+        for ext in (".jpg", ".webp", ".png", ".gif", ".avif"):
+            cand = cache_dir / f"p_{digest}{ext}"
+            if cand.is_file() and cand.stat().st_size > 32:
+                return cand, media_type_for_path(cand)
+        return None
+
+    cached_hit = _check_cache()
+    if cached_hit is not None:
+        return cached_hit
 
     base_headers: dict[str, str] = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
+    global _CACHE_WRITE_COUNT
     current_url = url
     for _hop in range(4):
         headers = dict(base_headers)
@@ -297,12 +330,21 @@ def fetch_remote_image_cached(
         )
         if not ok:
             raise PermissionError(f"Blocked unsafe remote image URL: {reason}")
+        use_pool = httpx.Client is _REAL_HTTPX_CLIENT
         client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False, "trust_env": False}
         if proxy:
             client_kwargs["proxy"] = proxy
         try:
-            with httpx.Client(**client_kwargs) as client:
-                with client.stream("GET", current_url, headers=headers) as resp:
+            if use_pool:
+                client = _pooled_client(proxy)
+                stream_ctx = client.stream("GET", current_url, headers=headers)
+                own_client = None
+            else:
+                own_client = httpx.Client(**client_kwargs)
+                own_client.__enter__()
+                stream_ctx = own_client.stream("GET", current_url, headers=headers)
+            try:
+                with stream_ctx as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         if public_art_only:
                             return None
@@ -344,10 +386,15 @@ def fetch_remote_image_cached(
                         # Windows cannot replace a destination while another writer/evictor holds it.
                         with _CACHE_WRITE_LOCK:
                             tmp.replace(out_path)
-                            _enforce_proxy_cache_cap(cache_dir, max_mb=cache_max_mb)
+                            _CACHE_WRITE_COUNT += 1
+                            if cache_max_mb != DEFAULT_PROXY_CACHE_MAX_MB or _CACHE_WRITE_COUNT % 32 == 0:
+                                _enforce_proxy_cache_cap(cache_dir, max_mb=cache_max_mb)
                     finally:
                         tmp.unlink(missing_ok=True)
                     return out_path, media_type_for_path(out_path)
+            finally:
+                if own_client is not None:
+                    own_client.__exit__(None, None, None)
         except PermissionError:
             raise
         except Exception:

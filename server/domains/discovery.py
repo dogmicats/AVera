@@ -3304,6 +3304,7 @@ class DiscoveryDomainService:
                 "canonical_key": str(r["canonical_key"]),
                 "number": str(r["number"] or r["canonical_key"]),
                 "title": str(r["title"] or ""),
+                "series": sname,
                 "release": str(r["release_date"] or ""),
                 "poster": sign_fn(int(r["id"])).get("thumb_md", "") if (sign_fn and r["poster_path"]) else "",
                 "score": _best_score_of(str(r["scores_json"] or "{}")),
@@ -3313,8 +3314,34 @@ class DiscoveryDomainService:
             }
             for r in rows
         ]
-        from server.domains.library_art import style_domestic_cards
+        from server.domains.library_art import reader_art, resolve_fallback_covers, style_domestic_cards
         style_domestic_cards(self.db, self.qb, items, user_id=user_id, allowed_library_keys=allowed_library_keys)
+        lacking = [it for it in items if not it.get("poster") and not it.get("fanart")]
+        if lacking:
+            art = reader_art(self.db, user_id, [it["canonical_key"] for it in lacking])
+            for it in lacking:
+                selected = art.get(it["canonical_key"])
+                if selected:
+                    it["poster"] = self.qb._pub_url(selected[0])
+                    it["fanart"] = self.qb._pub_url(selected[1])
+            remaining = [it for it in lacking if not it.get("poster") and not it.get("fanart")]
+            if remaining:
+                fb = resolve_fallback_covers(
+                    self.db,
+                    [{
+                        "canonical_key": str(it.get("canonical_key") or ""),
+                        "series": str(it.get("series") or ""),
+                        "actors": it.get("actors") or [],
+                        "content_type": str(it.get("content_type") or ""),
+                    } for it in remaining],
+                    user_id=user_id,
+                    pub_url_fn=self.qb._pub_url,
+                )
+                for it in remaining:
+                    hit = fb.get(str(it.get("canonical_key") or ""))
+                    if hit:
+                        it["poster"] = it["fanart"] = hit[0]
+                        it["cover_fallback"] = hit[1]
         return {"series_id": stable_facet_id("series", sname), "name": sname, "items": items, "total": len(items)}
 
     def get_item_facets(

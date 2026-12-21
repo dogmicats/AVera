@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from io import BytesIO
 import json
+import math
 import os
 import re
 import subprocess
@@ -16,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from server.media import cover_focus, portrait_evidence, portrait_hints, portrait_storage
+from server.media import cover_focus, portrait_evidence, portrait_hints, portrait_motion, portrait_storage
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import (
     FFmpegBusyError,
@@ -432,7 +433,7 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
         detail = info["sharpness"][next(i for i, f in enumerate(faces) if f is face)]
     else:
         detail = _portrait_detail(bgr, _portrait_rect(face, w, h), bounds)
-    if detail < 30:
+    if not math.isfinite(detail) or detail < 30:
         info["skip"] = "unclear"
         return None
     if count == 1:
@@ -440,11 +441,63 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
             match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=.28)
         else:
             match, sim = verify_vectors(ref_features or [], list(measurements), assets_dir, min_cos=.28)
-        if not match or (ref_features and sim < 0):
+        info["similarity"] = sim
+        if not match or (ref_features and not .28 <= sim <= 1.00001):
             info["skip"] = "identity"
             return None
     score = confidence * min(area, .25) * (1 + max(0., sim))
+    if not math.isfinite(score):
+        return None
+    if ref_features:
+        info["pose"] = portrait_motion.pose(info, face, (w, h), score, detail)
     return score, _crop(face, w, h)
+
+
+def _moment(store, source, ts, assets, cancelled, verify, deadline):
+    """One bounded read shared by first pass, neighbor checks and framing."""
+    def capture():
+        left = deadline - time.monotonic()
+        if left < .2 or cancelled():
+            raise portrait_evidence.Interrupted
+        return run_ffmpeg_guarded(
+            [*_ffmpeg, "-ss", str(ts), "-i", str(source.path), "-frames:v", "1", "-q:v", "4",
+             "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=min(left, 4.), wait_timeout=min(left, .65), check=True,
+        ).stdout
+
+    return portrait_evidence.read_moment(
+        store, source, ts, capture, inspect=inspect_portrait_bytes, rectangle=_portrait_rect,
+        detail=_portrait_detail, assets=assets, cancelled=cancelled, verify=verify)
+
+
+def _lead(info):
+    """Blur or a short turn is a reason to inspect nearby, never a positive match."""
+    if not info or info.get("face_count") != 1 or info.get("max_face_score", 0.) < .70:
+        return False
+    area = info.get("max_face_ratio")
+    if area is None and info.get("shape") and info.get("best_face") is not None:
+        face = info["best_face"]
+        area = float(face[2]*face[3]) / math.prod(info["shape"])
+    return (info.get("skip") == "unclear" and (area or 0.) >= .022
+            or info.get("skip") == "identity" and .20 <= info.get("similarity", -1.) < .28)
+
+
+def _motion_plan(evidence, source, refs, assets, ts, duration, pose, verify, cancelled, deadline):
+    def observe(at):
+        if round(at*1000) == round(ts*1000):
+            return pose
+        evidence.counter["tracking"] += 1
+        jpg, info = _moment(evidence, source, at, assets, cancelled, verify, deadline)
+        if not info:
+            return None
+        if info.get("reject_reason") == "detector_unavailable":
+            raise portrait_motion.Unavailable
+        if _evaluate(jpg, refs, assets, info=info):
+            return info["pose"]
+        return None
+
+    return portrait_motion.choose(ts, duration, observe, remaining=lambda: deadline-time.monotonic()-.2)
 
 
 def _portrait_order(ids: list[int], cast_sizes: dict[int, int]) -> list[tuple[int, int]]:
@@ -544,6 +597,9 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
     encoded = sample_window.get("encoded", 0) if resumed else 0
     slot = start
     moments: dict[int, list[float]] = {}
+    durations: dict[int, int] = {iid: length for iid, _, length in films if length > 0}
+    probed: dict[int, set[int]] = {}
+    nearby_budget = 6
     if resumed and basis:
         for iid, offsets in zip(ids, sample_window.get("points", [])):
             if offsets:
@@ -594,6 +650,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             try:
                 verify()
                 duration = _sample_length(path, length)
+                durations[iid] = duration
                 points = _timestamps(duration, seed_offset)
                 if source and not seed_offset:
                     points = portrait_hints.priorities(
@@ -615,6 +672,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             continue
         ts = moments[iid][nth]
         attempted += 1
+        probed.setdefault(iid, set()).add(round(ts * 1000))
 
         def capture():
             left = deadline - time.monotonic()
@@ -630,10 +688,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         info = None
         try:
             if source:
-                jpg, info = portrait_evidence.read_moment(
-                    evidence, source, ts, capture, inspect=inspect_portrait_bytes,
-                    rectangle=_portrait_rect, detail=_portrait_detail, assets=assets_dir,
-                    cancelled=cancelled, verify=verify)
+                jpg, info = _moment(evidence, source, ts, assets_dir, cancelled, verify, deadline)
             else:
                 jpg = capture()
         except portrait_evidence.Denied:
@@ -671,9 +726,54 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         visited.add(iid)
         decoded += 1
         result = _evaluate(jpg, ref_features, assets_dir, info=info)
+        if (result is None and source and ref_features and nearby_budget > 0 and _lead(info)):
+            dur = durations.get(iid, 0)
+            if dur <= 0 or dur > 3:
+                for delta in (-1.2, 1.2, -2.8, 2.8):
+                    near_ts = round(ts + delta, 2)
+                    if near_ts < 0 or (dur > 0 and near_ts + 2.4 > dur):
+                        continue
+                    ms_key = round(near_ts * 1000)
+                    if ms_key in probed.setdefault(iid, set()):
+                        continue
+                    if nearby_budget <= 0 or deadline - time.monotonic() < .4 or cancelled():
+                        break
+                    probed[iid].add(ms_key)
+                    nearby_budget -= 1
+                    evidence.counter["nearby"] += 1
+                    try:
+                        n_jpg, n_info = _moment(evidence, source, near_ts, assets_dir,
+                                                cancelled, verify, deadline)
+                    except portrait_evidence.Denied:
+                        return denied
+                    except portrait_evidence.Interrupted:
+                        if ((stop is None or not stop.is_set()) and not (yielding and yielding())
+                                and time.monotonic() >= deadline - .2 and decoded):
+                            break
+                        return interrupted()
+                    except portrait_evidence.Changed:
+                        return {"ok": False, "reason": "changed"}
+                    except FileNotFoundError:
+                        return {"ok": False, "reason": "ffmpeg_missing", "error": "服务器未安装 FFmpeg，请安装后重试。"}
+                    except FFmpegBusyError:
+                        busy += 1
+                        break
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if n_info and n_info.get("reject_reason") == "detector_unavailable":
+                        return {"ok": False, "reason": "detector_unavailable",
+                                "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
+                    if not n_info or n_info.get("reject_reason") == "invalid_image":
+                        continue
+                    n_res = _evaluate(n_jpg, ref_features, assets_dir, info=n_info)
+                    if n_res:
+                        result = n_res
+                        ts = near_ts
+                        info = n_info
+                        break
         if result:
             score, crop = result
-            candidates.append((score, iid, path, ts, crop))
+            candidates.append((score, iid, path, ts, crop, info.get("pose")))
         else:
             key = "absent" if info.get("reject_reason") == "no_face" else info.get("skip", "unclear")
             skips[key] += 1
@@ -708,7 +808,28 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
                 tmp = Path(f.name)
             try:
-                for score, iid, path, ts, crop in candidates[first:] + candidates[:first]:
+                for score, iid, path, ts, crop, pose in candidates[first:] + candidates[:first]:
+                    encode_cancelled = lambda: bool(
+                        (stop is not None and stop.is_set())
+                        or (yielding is not None and yielding())
+                        or time.monotonic() >= encode_deadline)
+                    if iid in sources and ref_features and pose is not None:
+                        verify_enc = lambda _iid=iid: (authorized(), sources[_iid].verify(db, actor_id))
+                        try:
+                            plan = _motion_plan(
+                                evidence, sources[iid], ref_features, assets_dir, ts,
+                                durations.get(iid, 0), pose, verify_enc, encode_cancelled, encode_deadline)
+                        except portrait_motion.Unavailable:
+                            return {"ok": False, "reason": "detector_unavailable",
+                                    "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
+                        except portrait_evidence.Interrupted:
+                            if (stop is not None and stop.is_set()) or (yielding is not None and yielding()):
+                                return interrupted()
+                            return {"ok": False, "busy": True,
+                                    "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
+                        if plan is None:
+                            continue
+                        score, _, ts, crop = plan
                     if yielding is not None and yielding():
                         return {"ok": False, "busy": True, "reason": "busy"}
                     if stop is not None and stop.is_set():
@@ -730,9 +851,15 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                         wait_timeout=min(remaining, 3.0),
                         check=True,
                     )
+                    if evidence is not None:
+                        evidence.counter["encoded"] += 1
                     size = tmp.stat().st_size
                     if (4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp)
-                            and (not ref_features or _clip_matches(tmp, ref_features, assets_dir))):
+                            and (portrait_motion.review(
+                                tmp, ref_features, assets_dir, match=verify_actor_identity,
+                                cancelled=encode_cancelled, measure=_portrait_detail)
+                                 if iid in sources and ref_features
+                                 else (not ref_features or _clip_matches(tmp, ref_features, assets_dir)))):
                         break
                 else:
                     encoded += len(candidates)

@@ -83,6 +83,16 @@ def _files(ctx, user, wanted):
                 continue
             ep = short_series_span(path.name, str(path.parent))
             if not ep:
+                if (personal and row["content_type"] == "comic_3d" and row["episode_group_key"]
+                        and title and "series" not in row["locked_fields_json"]):
+                    stored = re.fullmatch(r"(?:S(\d+))?E(\d+)", str(row["episode_no"] or ""), re.I)
+                    if stored:
+                        file_season = int(stored[1]) if stored[1] else season
+                        number = int(stored[2])
+                        display = str(row["series"] or "").strip() or path.parent.name
+                        version = dict(row, span="", display=display, mounted=mounted)
+                        matches[title].append((file_season, number, version))
+                        continue
                 if title and (personal or title in wanted):
                     uncertain.add((title, season))
                 continue
@@ -95,19 +105,26 @@ def _files(ctx, user, wanted):
                 continue
             if stored and stored[1]:
                 file_season = int(stored[1])
+            group_key = parsed
+            display = short_series_parts(raw)[0]
             if title and title != parsed and (personal or title in wanted or "series" in row["locked_fields_json"]):
-                # Never replace a deliberate attribution or use a conflicting file as positive evidence.
-                uncertain.update(((title, season), (parsed, file_season)))
-                continue
+                if (personal and row["content_type"] == "comic_3d" and row["episode_group_key"]
+                        and "series" not in row["locked_fields_json"]):
+                    group_key = title
+                    display = str(row["series"] or "").strip() or short_series_parts(raw)[0]
+                else:
+                    # Never replace a deliberate attribution or use a conflicting file as positive evidence.
+                    uncertain.update(((title, season), (parsed, file_season)))
+                    continue
             if not personal and parsed not in wanted:
                 continue
             if season and file_season and season != file_season:
                 uncertain.add((parsed, file_season))
                 continue
             span = f"{numbers[0]}–{numbers[-1]}" if len(numbers) > 1 else ""
-            version = dict(row, span=span, display=short_series_parts(raw)[0], mounted=mounted)
+            version = dict(row, span=span, display=display, mounted=mounted)
             for number in numbers:
-                matches[parsed].append((file_season or season, number, version))
+                matches[group_key].append((file_season or season, number, version))
     return matches, uncertain, libraries
 
 

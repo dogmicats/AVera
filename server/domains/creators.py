@@ -539,6 +539,107 @@ def _library_scope(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
     return f"library_key IN ({','.join('?' for _ in keys)})", tuple(keys)
 
 
+CREATOR_FOLDER_RULES_KEY = "creator_folder_rules_v1"
+
+
+def _folder_segments(value: str) -> list[str]:
+    return [seg for seg in str(value or "").replace("\\", "/").split("/") if seg not in ("", ".")]
+
+
+def normalize_rel_folder(file_path: str, root_path: str) -> str:
+    """Normalize a file's parent folder relative to the library root (pure string math, no I/O)."""
+    raw = str(file_path or "").replace("\\", "/").strip()
+    if not raw:
+        return ""
+    parts = _folder_segments(raw)
+    if len(parts) < 2:
+        return ""
+    parent_parts = parts[:-1]
+    root_parts = _folder_segments(root_path)
+    if root_parts:
+        if (len(parent_parts) >= len(root_parts)
+                and [s.casefold() for s in parent_parts[: len(root_parts)]]
+                == [s.casefold() for s in root_parts]):
+            return "/".join(parent_parts[len(root_parts):]).strip("/")
+        return ""
+    return parent_parts[-1]
+
+
+def load_folder_rules(db: Any) -> dict[str, dict[str, Any]]:
+    """Read remembered folder -> creator bindings from `user.db:app_settings`."""
+    with db.user_db() as conn:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key=?", (CREATOR_FOLDER_RULES_KEY,)
+        ).fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        data = json.loads(str(row[0]))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def save_folder_rule(
+    db: Any, library_key: str, folder: str, creator_id: int, creator_name: str
+) -> dict[str, Any]:
+    """Persist one remembered folder -> creator binding without any schema migration."""
+    lib = str(library_key or "").strip()
+    norm = str(folder or "").replace("\\", "/").strip("/")
+    if not norm:
+        raise ValueError("文件夹路径不能为空")
+    rule_key = f"{lib}::{norm}"
+    now = utc_now_iso()
+    with db.user_db() as conn:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key=?", (CREATOR_FOLDER_RULES_KEY,)
+        ).fetchone()
+        try:
+            rules = json.loads(str(row[0])) if row and row[0] else {}
+        except Exception:
+            rules = {}
+        if not isinstance(rules, dict):
+            rules = {}
+        rules[rule_key] = {
+            "creator_id": int(creator_id),
+            "creator_name": str(creator_name or "").strip(),
+            "library_key": lib,
+            "folder": norm,
+            "updated_at": now,
+        }
+        conn.execute(
+            "INSERT INTO app_settings(key, value_json, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            (CREATOR_FOLDER_RULES_KEY, json.dumps(rules, ensure_ascii=False), now),
+        )
+    return rules
+
+
+def match_folder_rule(
+    rules: dict[str, dict[str, Any]], library_key: str, rel_folder: str
+) -> dict[str, Any] | None:
+    """Longest remembered folder prefix match for a relative folder in one library."""
+    lib = str(library_key or "").strip()
+    rel = str(rel_folder or "").replace("\\", "/").strip("/")
+    if not rel:
+        return None
+    best: dict[str, Any] | None = None
+    best_len = -1
+    prefix = f"{lib}::"
+    for key, rule in (rules or {}).items():
+        if not isinstance(rule, dict) or not str(key).startswith(prefix):
+            continue
+        folder = str(rule.get("folder") or str(key)[len(prefix):]).replace("\\", "/").strip("/")
+        if not folder:
+            continue
+        if (rel == folder or rel.startswith(folder + "/")) and len(folder) > best_len:
+            best = rule
+            best_len = len(folder)
+    return best
+
+
 def _newest_files(conn, allowed, ids):
     """Use file arrival, never profile refresh or the last library scan."""
     from server.ingest.inventory import source_condition
@@ -572,6 +673,9 @@ class CreatorHubService:
         self.db = db
         self._list_cache = TTLCache(30, 64)
         self.image_url_fn: Callable[[str], str] | None = None
+
+    def _invalidate_cache(self) -> None:
+        self._list_cache.clear()
 
     def _pub_url(self, raw: str) -> str:
         s = str(raw or "").strip()
@@ -1468,6 +1572,152 @@ class CreatorHubService:
                 )
         return {"ok": True, "creator_id": int(creator_id), "item_id": int(item_id), "creator_name": cname}
 
+    def list_unassigned_folders(
+        self,
+        *,
+        content_type: str = "cn_selfie",
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Group still-unassigned items by library + relative folder for one-click claiming."""
+        ct_low = (content_type or "cn_selfie").strip().lower()
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT ci.id, ci.title, ci.number, cs.library_key, l.name AS library_name, "
+                "cs.file_path, l.root_path "
+                "FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "LEFT JOIN libraries l ON l.library_key = cs.library_key "
+                "WHERE LOWER(COALESCE(ci.content_type,'')) = ? "
+                "AND cs.file_path != '' "
+                "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
+                "ORDER BY ci.updated_at DESC, ci.id DESC, cs.id",
+                (ct_low,),
+            ).fetchall()
+        groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for r in rows:
+            lkey = str(r["library_key"] or "")
+            if allowed_library_keys is not None and lkey not in allowed_library_keys:
+                continue
+            rel = normalize_rel_folder(str(r["file_path"] or ""), str(r["root_path"] or ""))
+            if not rel:
+                continue
+            lname = str(r["library_name"] or lkey)
+            g = groups.get((lkey, lname, rel))
+            if g is None:
+                g = {
+                    "library_key": lkey, "library_name": lname, "folder": rel,
+                    "_ids": [], "_seen": set(), "_titles": [],
+                }
+                groups[(lkey, lname, rel)] = g
+            iid = int(r["id"])
+            if iid in g["_seen"]:
+                continue
+            g["_seen"].add(iid)
+            g["_ids"].append(iid)
+            title = str(r["title"] or r["number"] or "").strip()
+            if title and ct_low == "cn_selfie":
+                title = presentation_title(title)
+            if title and len(g["_titles"]) < 3 and title not in g["_titles"]:
+                g["_titles"].append(title)
+        folders = []
+        for g in groups.values():
+            ids = g["_ids"]
+            folders.append({
+                "library_key": g["library_key"],
+                "library_name": g["library_name"],
+                "folder": g["folder"],
+                "item_count": len(ids),
+                "sample_titles": g["_titles"][:3],
+                "item_ids": ids[:5],
+            })
+        folders.sort(key=lambda f: (-int(f["item_count"]), f["folder"], f["library_key"]))
+        return {"ok": True, "folders": folders, "total": len(folders)}
+
+    def claim_folder_to_creator(
+        self,
+        library_key: str,
+        folder: str,
+        *,
+        creator_id: int | None = None,
+        creator_name: str = "",
+        content_type: str = "cn_selfie",
+        remember: bool = True,
+    ) -> dict[str, Any]:
+        """Bind every unassigned item under one folder to a creator; optionally remember the rule."""
+        lkey = str(library_key or "").strip()
+        norm = str(folder or "").replace("\\", "/").strip("/")
+        if not norm:
+            raise ValueError("文件夹路径不能为空")
+        ct_low = (content_type or "cn_selfie").strip().lower()
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            cid = 0
+            cname = ""
+            if creator_id is not None and int(creator_id) > 0:
+                cr = cconn.execute(
+                    "SELECT id, canonical_name FROM actors WHERE id = ?", (int(creator_id),)
+                ).fetchone()
+                if not cr:
+                    raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+                cid, cname = int(cr["id"]), str(cr["canonical_name"])
+            else:
+                name = str(creator_name or "").strip()
+                if not name:
+                    raise ValueError("请选择创作者或填写新名称")
+                cr = cconn.execute(
+                    "SELECT id, canonical_name FROM actors WHERE lower(canonical_name) = lower(?)", (name,)
+                ).fetchone()
+                if cr:
+                    cid, cname = int(cr["id"]), str(cr["canonical_name"])
+                else:
+                    cur = cconn.execute(
+                        "INSERT INTO actors(canonical_name, aliases_json, creator_kind, auto_match_enabled, "
+                        "profile_source, updated_at) VALUES(?, '[]', 'cn_selfie', 1, 'manual', ?)",
+                        (name, now),
+                    )
+                    cid, cname = int(cur.lastrowid), name
+            rows = cconn.execute(
+                "SELECT ci.id, cs.file_path, l.root_path "
+                "FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "LEFT JOIN libraries l ON l.library_key = cs.library_key "
+                "WHERE cs.library_key = ? AND LOWER(COALESCE(ci.content_type,'')) = ? "
+                "AND cs.file_path != '' "
+                "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
+                "ORDER BY ci.id, cs.id",
+                (lkey, ct_low),
+            ).fetchall()
+            item_ids: list[int] = []
+            seen: set[int] = set()
+            for r in rows:
+                iid = int(r["id"])
+                if iid in seen:
+                    continue
+                rel = normalize_rel_folder(str(r["file_path"] or ""), str(r["root_path"] or ""))
+                if rel == norm or rel.startswith(norm + "/"):
+                    seen.add(iid)
+                    item_ids.append(iid)
+            claimed = 0
+            for iid in item_ids:
+                if self._bind_creator_to_item(cconn, iid, cid, cname, now, manual=True):
+                    claimed += 1
+            if claimed:
+                cconn.execute("UPDATE actors SET updated_at = ? WHERE id = ?", (now, cid))
+        remembered = False
+        if remember:
+            save_folder_rule(self.db, lkey, norm, cid, cname)
+            remembered = True
+        self._invalidate_cache()
+        return {
+            "ok": True,
+            "creator_id": int(cid),
+            "creator_name": cname,
+            "library_key": lkey,
+            "folder": norm,
+            "claimed": claimed,
+            "remembered": remembered,
+        }
+
     def list_studios(
         self,
         *,
@@ -1980,9 +2230,13 @@ def ingest_creator_trends(
     db: DatabaseManager, items: list[dict], *, source_name: str = "", source_plugin: str = "",
     source_kind: str = "plugin", llm=None, distill_with_llm: bool = False, visuals=None, user_id: int = 1,
 ) -> dict[str, Any]:
-    if source_kind not in ("plugin", "curated") or not isinstance(items, list):
+    if source_kind not in ("plugin", "curated", "live_trend") or not isinstance(items, list):
         raise ValueError("请检查榜单类型和数据格式")
-    source_name = _clean_text(source_name, 120) or ("站内精选" if source_kind == "curated" else "外部热榜")
+    default_source_name = (
+        "站内精选" if source_kind == "curated"
+        else ("全网实时热度" if source_kind == "live_trend" else "外部热榜")
+    )
+    source_name = _clean_text(source_name, 120) or default_source_name
     source_plugin = _clean_text(source_plugin, 64)
     if source_plugin and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", source_plugin):
         raise ValueError("请检查热榜插件标识")
@@ -2163,13 +2417,13 @@ def _profile_actors(conn: sqlite3.Connection, profiles: list[dict[str, Any]], al
 def _source_options(profiles: list[dict]) -> list[dict]:
     counts = Counter(p["source_kind"] for p in profiles)
     options = [{"key": "all", "label": "全部来源", "count": len(profiles)}]
-    for kind, label in (("curated", "内置资料"), ("plugin", "外部热榜")):
+    for kind, label in (("live_trend", "全网实时热度"), ("plugin", "外部热榜"), ("curated", "基础参考")):
         if counts[kind]:
             options.append({"key": kind, "label": label, "count": counts[kind], "kind": kind})
     plugins = Counter(p["source_plugin"] for p in profiles if p["source_plugin"])
     names = {p["source_plugin"]: p["source_name"] for p in profiles}
     for pid, count in plugins.most_common():
-        if pid not in ("all", "plugin", "curated"):
+        if pid not in ("all", "plugin", "curated", "live_trend", "builtin_live_trends"):
             options.append({"key": pid, "label": names[pid], "count": count, "kind": "plugin"})
     return options
 
@@ -2289,16 +2543,19 @@ def discover_popular_creators(
                 continue
             hits = [s for s in top if s in p["style_tags"]]
             familiar = any(performers[k] for k in _identity_keys(p))
-            bonus = sum(20 - 2 * top.index(s) for s in hits[:3]) + (8 if familiar else 0)
+            live_boost = 18 if p["source_kind"] in ("live_trend", "plugin") else 0
+            bonus = sum(20 - 2 * top.index(s) for s in hits[:3]) + (8 if familiar else 0) + live_boost
             score = p["trend_score"] + bonus + (5 if hits and not count else 0)
-            if hits:
+            if p["source_kind"] in ("live_trend", "plugin") and p.get("trend_badge"):
+                reason = p["trend_badge"]
+            elif hits:
                 reason = f"契合你的「{' · '.join(hits[:2])}」偏好"
             elif familiar:
                 reason = "你看过这位创作者的作品"
-            elif p["source_kind"] == "plugin":
-                reason = p["trend_badge"] or p["source_name"]
+            elif p["source_kind"] in ("live_trend", "plugin"):
+                reason = p["source_name"]
             else:
-                reason = "人气入门推荐" if p["tier"] in ("殿堂级", "顶流热门") else "换个风格试试"
+                reason = "风格参考"
                 if p["style_tags"]:
                     reason += " · " + p["style_tags"][0]
             items.append({
@@ -2335,7 +2592,7 @@ def discover_popular_creators(
     return {
         "ok": True, "items": page, "total": len(items), "has_more": offset + len(page) < len(items),
         "owned_total": owned, "unowned_total": len(selected) - owned,
-        "plugin_total": sum(p["source_kind"] == "plugin" for p in selected),
+        "plugin_total": sum(p["source_kind"] in ("plugin", "live_trend") for p in selected),
         "visuals_warming": bool(visuals and visuals.is_warming()), "sources": sources,
         "styles": styles, "user_taste_tags": top,
         "categories": [{"key": k, "label": label} for k, label in _DISCOVER_CATEGORIES.items()],
@@ -2351,7 +2608,7 @@ def get_creator_discover_sources(db: DatabaseManager, plugin_manager=None, visua
     return {
         "ok": True, "active_sources": sources, "sources": sources, "total_entries": len(rows),
         "registered_plugins": plugin_manager.list_creator_trend_providers() if plugin_manager else [],
-        "last_refresh_at": max((r["last_seen_at"] for r in rows if r["source_kind"] == "plugin"), default=""),
+        "last_refresh_at": max((r["last_seen_at"] for r in rows if r["source_kind"] in ("plugin", "live_trend")), default=""),
         "visuals_cached_count": sum(qualified_image(r["avatar_url"], r["canonical_key"]) and
                                     (not visuals or bool(visuals.cached_path(r["avatar_url"]))) for r in rows),
         "visuals_warming": bool(visuals and visuals.is_warming()),

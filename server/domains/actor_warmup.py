@@ -66,7 +66,8 @@ def _window(raw):
 
 def _analysis(raw):
     allowed = ("frame_new", "frame_reused", "preview_new", "preview_reused",
-               "stills", "sheets", "prioritized", "uncached", "preview_missing")
+               "stills", "sheets", "prioritized", "uncached", "preview_missing",
+               "nearby", "tracking", "encoded")
     if not isinstance(raw, dict):
         return {}
     return {k: min(raw[k], 1_000_000) for k in allowed if type(raw.get(k)) is int and raw[k] > 0}
@@ -449,8 +450,9 @@ class ActorWarmup:
                 else:
                     job["errors"] = 0
                 if why == "exhausted" or len(job["tried"]) >= 500:
-                    if job["round"] == 0 and job["tried"]:
-                        job.update(round=1, tried=[])
+                    max_rounds = 2 if len(job["tried"]) == 1 and job["frames"] < 36 else 1
+                    if job["round"] < max_rounds and job["tried"]:
+                        job.update(round=job["round"] + 1, tried=[])
                     else:
                         job["state"] = "miss"
                 job["ready_at"] = time.time()+self.interval

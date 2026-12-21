@@ -964,8 +964,10 @@ class MediaExperienceDomainService:
     def get_temp_cover_path(self, canonical_key: str, *, user_id: int = 1) -> Path | None:
         with self.db.user_db() as uconn:
             row = uconn.execute(
-                "SELECT file_id, ms, ready FROM temp_cover WHERE user_id = ? AND canonical_key = ?",
-                (user_id, canonical_key),
+                "SELECT user_id, file_id, ms, ready FROM temp_cover "
+                "WHERE user_id IN (?, 1) AND canonical_key = ? "
+                "ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END ASC LIMIT 1",
+                (user_id, canonical_key, user_id),
             ).fetchone()
         if not row or not int(row["ready"]):
             return None
@@ -975,30 +977,179 @@ class MediaExperienceDomainService:
         with self.db.user_db() as uconn:
             uconn.execute(
                 "UPDATE temp_cover SET ready = 0 WHERE user_id = ? AND canonical_key = ?",
-                (user_id, canonical_key),
+                (int(row["user_id"]), canonical_key),
             )
         return None
 
-    def ensure_temp_cover(self, canonical_key: str, *, user_id: int = 1) -> Path | None:
-        ex = self.get_temp_cover_path(canonical_key, user_id=user_id)
-        if ex:
-            return ex
+    @staticmethod
+    def _score_cover_frame(img_path: Path) -> float:
+        """Score a candidate video frame for fallback cover quality (brightness/contrast + sharpness + face bonus)."""
+        if not img_path.is_file():
+            return -1e9
+        try:
+            from PIL import Image, ImageFilter, ImageStat
+
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                if w < 64 or h < 64:
+                    return -1e9
+                gray = rgb.convert("L")
+                stat = ImageStat.Stat(gray)
+                mean_luma = float(stat.mean[0])
+                std_luma = float(stat.stddev[0])
+                # Strongly penalize black fades, overexposed white frames, or flat title cards
+                if mean_luma < 18.0 or mean_luma > 240.0 or std_luma < 12.0:
+                    return -100.0 + std_luma
+                edges = gray.filter(ImageFilter.FIND_EDGES)
+                sharpness = float(ImageStat.Stat(edges).mean[0])
+                luma_bonus = max(0.0, 1.0 - abs(mean_luma - 125.0) / 115.0) * 15.0
+                score = sharpness * 1.2 + std_luma * 0.4 + luma_bonus
+
+                # Face bonus via existing YuNet detector (zero external network, gracefully skipped if unavailable)
+                try:
+                    import numpy as np  # type: ignore
+                    from server.scraper.cropper import _get_yunet_detector
+
+                    det = _get_yunet_detector()
+                    if det is not None:
+                        arr = np.asarray(rgb)
+                        bgr = arr[:, :, ::-1]
+                        det.setInputSize((w, h))
+                        _, faces = det.detect(bgr)
+                        if faces is not None and len(faces) > 0:
+                            best_f = max(
+                                float(f[-1]) if len(f) >= 15 else 0.7
+                                for f in faces
+                            )
+                            score += 45.0 * max(0.3, min(1.0, best_f))
+                except Exception:
+                    pass
+                return score
+        except Exception:
+            return -1e9
+
+    def ensure_temp_cover(
+        self, canonical_key: str, *, user_id: int = 1, force: bool = False
+    ) -> Path | None:
+        if not force:
+            ex = self.get_temp_cover_path(canonical_key, user_id=user_id)
+            if ex:
+                return ex
         src = self._pick_source_for_item(canonical_key, user_id=user_id)
         if not src or src["guarded"]:
             return None
         fid = int(src["id"])
+        video_p = Path(src["file_path"])
+        if not video_p.is_file():
+            return None
         dur = float(src.get("duration_sec") or src.get("runtime_sec") or 60)
-        ms = self._positions(dur, 6, fid)[2]
-        dst = self.frames_dir / str(fid) / f"{ms}.cover.jpg"
-        ok = self._extract_frame(Path(src["file_path"]), ms, dst, width=720)
+        # Sample up to 4 well-spaced candidate frames (15%/30%/50%/70%) and pick the clearest/face-bearing frame
+        fracs = (0.15, 0.30, 0.50, 0.70) if dur >= 12 else (0.25, 0.55)
+        candidates: list[tuple[float, int, Path]] = []
+        for idx, frac in enumerate(fracs):
+            ms = max(1000, int(dur * 1000.0 * frac))
+            cand_p = self.frames_dir / str(fid) / f"{ms}.cand{idx}.cover.jpg"
+            if self._extract_frame(video_p, ms, cand_p, width=720):
+                sc = self._score_cover_frame(cand_p)
+                candidates.append((sc, ms, cand_p))
+
+        best_ms = self._positions(dur, 6, fid)[2]
+        dst = self.frames_dir / str(fid) / f"{best_ms}.cover.jpg"
+        ok = False
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            _best_sc, best_ms, winner_p = candidates[0]
+            dst = self.frames_dir / str(fid) / f"{best_ms}.cover.jpg"
+            try:
+                winner_p.replace(dst)
+                ok = dst.is_file()
+            except OSError:
+                ok = False
+            for _sc, _ms, lose_p in candidates[1:]:
+                try:
+                    lose_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            ok = self._extract_frame(video_p, best_ms, dst, width=720)
+
         with self.db.user_db() as uconn:
             uconn.execute(
                 "INSERT INTO temp_cover(user_id, canonical_key, file_id, ms, ready, updated_at) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(user_id, canonical_key) DO UPDATE SET file_id=excluded.file_id, ms=excluded.ms, "
                 "ready=excluded.ready, updated_at=excluded.updated_at",
-                (user_id, canonical_key, fid, ms, 1 if ok else 0, utc_now_iso()),
+                (user_id, canonical_key, fid, best_ms, 1 if ok else 0, utc_now_iso()),
             )
         return dst if ok else None
+
+    def save_captured_temp_cover(
+        self, canonical_key: str, raw_bytes: bytes, *, user_id: int = 1, overwrite: bool = False
+    ) -> dict[str, Any]:
+        """Persist a zero-extra-cloud-cost video frame captured client-side during playback."""
+        import io
+        from PIL import Image, ImageStat
+
+        ck = str(canonical_key or "").strip()
+        if not ck:
+            return {"ok": False, "reason": "invalid_key"}
+        if not raw_bytes or len(raw_bytes) < 512 or len(raw_bytes) > 600 * 1024:
+            return {"ok": False, "reason": "invalid_size"}
+        if not overwrite:
+            if self.get_temp_cover_path(ck, user_id=1) is not None:
+                return {"ok": True, "skipped": True, "reason": "already_ready"}
+            with self.db.catalog_db() as cconn:
+                row = cconn.execute(
+                    "SELECT id, poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?", (ck,)
+                ).fetchone()
+                if not row:
+                    return {"ok": False, "reason": "not_found"}
+                if str(row["poster_path"] or "").strip() or str(row["fanart_path"] or "").strip():
+                    return {"ok": True, "skipped": True, "reason": "has_poster"}
+                srow = cconn.execute(
+                    "SELECT id FROM catalog_sources WHERE item_id = ? ORDER BY id ASC LIMIT 1",
+                    (int(row["id"]),),
+                ).fetchone()
+                fid = int(srow["id"]) if srow else int(row["id"])
+        else:
+            with self.db.catalog_db() as cconn:
+                row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (ck,)).fetchone()
+                if not row:
+                    return {"ok": False, "reason": "not_found"}
+                srow = cconn.execute(
+                    "SELECT id FROM catalog_sources WHERE item_id = ? ORDER BY id ASC LIMIT 1",
+                    (int(row["id"]),),
+                ).fetchone()
+                fid = int(srow["id"]) if srow else int(row["id"])
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                if w < 120 or h < 80:
+                    return {"ok": False, "reason": "too_small"}
+                gray = rgb.convert("L")
+                stat = ImageStat.Stat(gray)
+                if float(stat.mean[0]) < 16.0 or float(stat.stddev[0]) < 10.0:
+                    return {"ok": False, "reason": "blank_frame"}
+                if w > 720:
+                    nh = max(80, int(round(h * (720.0 / w))))
+                    rgb = rgb.resize((720, nh), Image.Resampling.LANCZOS)
+                dst = self.frames_dir / str(fid) / "0.cover.jpg"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                rgb.save(dst, format="JPEG", quality=84, optimize=True)
+        except Exception:
+            return {"ok": False, "reason": "invalid_image"}
+
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO temp_cover(user_id, canonical_key, file_id, ms, ready, updated_at) VALUES(1,?,?,0,1,?) "
+                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET file_id=excluded.file_id, ms=0, "
+                "ready=1, updated_at=excluded.updated_at",
+                (ck, fid, now),
+            )
+        return {"ok": True, "saved": True, "url": f"/api/v1/media/tempcover/{ck}.jpg"}
 
     @staticmethod
     def _dir_usage(root: Path) -> tuple[int, int]:
