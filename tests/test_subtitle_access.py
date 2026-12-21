@@ -384,3 +384,46 @@ def test_manual_save_and_local_load_on_hardsub_remain_visible_and_selectable(cli
         json={"item_id": iid, "subtitle_id": loc_id},
         headers=admin,
     ).is_success
+
+
+def test_restored_video_and_zero_padded_code_discover_existing_sidecar(client, cuts, tmp_path):
+    """Replacing an original cut with *_restored.mp4 (even on 2-digit codes like SPSF-09 vs SPSF-009) keeps finding sidecars."""
+    from server.providers.local_dir import _has_companion_subtitle, has_zh_companion
+
+    ctx, _, _, admin, _, _, _ = cuts
+    folder = tmp_path / "media_alpha" / "spsf09"
+    folder.mkdir(parents=True, exist_ok=True)
+    old_vid = folder / "SPSF-09-C タイムリープヒロイン2.mp4"
+    new_vid = folder / "SPSF-09-C タイムリープヒロイン2_restored.mp4"
+    new_vid.write_bytes(b"restored video")
+    sub_file = folder / "SPSF-09-C タイムリープヒロイン2.chs.srt"
+    sub_file.write_bytes(srt("破解版沿用原旁挂字幕"))
+    short_sub = folder / "SPSF-09.cht.srt"
+    short_sub.write_bytes(srt("两位番号简称字幕"))
+
+    with ctx.db.catalog_db() as db:
+        cur = db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, created_at, updated_at) VALUES('SPSF-009','SPSF-009','SPSF-009','2026-01-01','2026-01-01')"
+        )
+        new_iid = int(cur.lastrowid)
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, is_strm, has_external_sub, created_at, updated_at) "
+            "VALUES(?, 'lib-alpha', 'local', ?, 0, 0, 1, '2026-01-01', '2026-01-01')",
+            (new_iid, str(old_vid)),
+        )
+        cur2 = db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, is_strm, has_external_sub, created_at, updated_at) "
+            "VALUES(?, 'lib-alpha', 'local', ?, 1, 0, 0, '2026-01-01', '2026-01-01')",
+            (new_iid, str(new_vid)),
+        )
+        new_sid = int(cur2.lastrowid)
+
+    # 1) Runtime subtitle discovery finds both the full-stem sidecar and 2-digit code sidecar
+    resp = client.get(f"/api/user/subtitles?item_id={new_iid}&source_id={new_sid}", headers=admin).json()
+    names = {item["name"] for item in resp["items"]}
+    assert "SPSF-09-C タイムリープヒロイン2.chs.srt" in names
+    assert "SPSF-09.cht.srt" in names
+
+    # 2) Library scanner companion subtitle helper recognizes the sidecar for _restored.mp4 too
+    assert _has_companion_subtitle(new_vid) is True
+    assert has_zh_companion(new_vid.stem, [sub_file.stem.lower()]) is True

@@ -1419,16 +1419,27 @@ class SubtitlePlotService:
                 else []
             )
 
-        # If two cuts share a folder, the longest matching video stem owns the
-        # sidecar. Use only catalog metadata to rule out a hidden sibling.
+        # If two online cuts share a folder, the longest matching video stem owns the
+        # sidecar. Exclude offline/replaced sources so a deleted original file never
+        # blocks its _restored / cracked replacement from matching the sidecar.
         sibling_stems: dict[Path, set[str]] = {}
         for video in srcs:
-            if video["file_path"]:
+            if video["file_path"] and (video["is_online"] or video["is_strm"]):
                 path = Path(video["file_path"])
                 sibling_stems.setdefault(path.parent, set()).add(path.stem.casefold())
         if source_ids is not None:
             srcs = [s for s in srcs if int(s["id"]) in source_ids]
+        visible_stems: dict[Path, set[str]] = {}
+        for video in srcs:
+            if video["file_path"] and (video["is_online"] or video["is_strm"]):
+                path = Path(video["file_path"])
+                visible_stems.setdefault(path.parent, set()).add(path.stem.casefold())
         hardsub = any("中字" in json.loads(s["version_tags_json"] or "[]") for s in srcs)
+        _restore_suffix_re = re.compile(
+            r"(?:[._\- ]+(?:restored?|decensored|uncensored|cracked|ltx))+$",
+            re.I,
+        )
+        code_variants = [v.casefold() for v in code_search_variants(canonical_key, max_variants=3) if v] if canonical_key else []
 
         # A local text sidecar can be used without resolving or opening its STRM target.
         for s in srcs:
@@ -1445,7 +1456,9 @@ class SubtitlePlotService:
             ):
                 continue
             stem_low = vp.stem.casefold()
-            stems = sibling_stems[vp.parent]
+            base_stem_low = _restore_suffix_re.sub("", stem_low).strip()
+            stems = sibling_stems.get(vp.parent) or {stem_low}
+            vis_stems = visible_stems.get(vp.parent) or {stem_low}
             try:
                 parent = vp.parent.resolve()
                 if (not include_cloud or s["is_strm"]) and is_path_on_cloud_mount(parent, cloud_roots):
@@ -1462,10 +1475,17 @@ class SubtitlePlotService:
                         stem = ep.stem.casefold()
                         owner = max((v for v in stems if stem == v or stem.startswith((v + ".", v + "_"))),
                                     default="", key=len)
-                        alternative = not s["is_strm"] and len(stems) == 1 and canonical_key and re.search(
-                            rf"(?<![a-z0-9]){re.escape(canonical_key.casefold())}(?![a-z0-9])", stem
+                        restore_match = (
+                            bool(base_stem_low)
+                            and base_stem_low != stem_low
+                            and (stem == base_stem_low or stem.startswith((base_stem_low + ".", base_stem_low + "_")))
+                            and (not owner or (owner == base_stem_low and base_stem_low in vis_stems))
                         )
-                        if owner == stem_low or (not owner and alternative):
+                        alternative = not s["is_strm"] and len(stems) == 1 and bool(code_variants) and any(
+                            re.search(rf"(?<![a-z0-9]){re.escape(cv)}(?![a-z0-9])", stem)
+                            for cv in code_variants
+                        )
+                        if owner == stem_low or restore_match or (not owner and alternative):
                             if str(ep) not in seen:
                                 seen.add(str(ep))
                                 found.append({
