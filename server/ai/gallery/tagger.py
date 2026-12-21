@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import heapq
 import json
 import math
 import threading
@@ -33,7 +34,7 @@ from server.ai.gallery.terms import ACTIVE_ONLY, CLASSICS, FIXED, GROUPS, TERMS
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.scene_art import still_refs
 
-TAGGER_VER = 2
+TAGGER_VER = 3
 FAMILY_MARGIN = 0.004
 _DEBIAS_MIN_BATCH = 32
 _DEBIAS_Z_POS = 1.65
@@ -143,7 +144,7 @@ CONCEPTS: dict[str, Concept] = {
     "effects": Concept(
         "effects",
         ("a tokusatsu special effects scene with a costumed hero and set", "a japanese special effects superhero costume and miniature set"),
-        ("a plain bedroom portrait with no costume", "a casual street snapshot"),
+        ("a plain bedroom portrait with no costume", "a casual street snapshot", "two people eating at a restaurant table"),
         0.040, 0.022,
     ),
     # outfit --------------------------------------------------------------
@@ -234,7 +235,7 @@ CONCEPTS: dict[str, Concept] = {
     "suit": Concept(
         "suit",
         ("a business suit with blazer and trousers", "a formal suit jacket and dress pants"),
-        ("a bikini swimsuit", "casual sportswear and sneakers"),
+        ("a bikini swimsuit", "casual sportswear and sneakers", "a superhero in rigid armor wearing a helmet"),
         0.068, 0.013,
     ),
     "black-stockings": Concept(
@@ -289,13 +290,13 @@ CONCEPTS: dict[str, Concept] = {
     "short-hair": Concept(
         "short-hair",
         ("short hair cut above the shoulders", "a person with a short bob haircut"),
-        ("long hair flowing past the shoulders", "a ponytail with long hair"),
+        ("long hair flowing past the shoulders", "a ponytail with long hair", "a full helmet hiding the head and hair"),
         0.062, 0.013, "hair_style",
     ),
     "ponytail": Concept(
         "ponytail",
         ("hair tied in a ponytail at the back of the head", "a person with a single ponytail hairstyle"),
-        ("loose hair hanging down", "very short cropped hair"),
+        ("loose hair hanging down", "very short cropped hair", "hair loose on both shoulders with no visible tie"),
         0.066, 0.014, "hair_style",
     ),
     "pigtails": Concept(
@@ -307,13 +308,13 @@ CONCEPTS: dict[str, Concept] = {
     "updo": Concept(
         "updo",
         ("hair styled up in a bun updo", "a person with hair tied up in a bun"),
-        ("long hair hanging loose down the back", "short hair"),
+        ("long hair hanging loose down the back", "short hair", "cropped frame with the head out of view"),
         0.066, 0.014, "hair_style",
     ),
     "red-lips": Concept(
         "red-lips",
         ("bright red lipstick on the lips", "a close up of red painted lips"),
-        ("natural bare lips without lipstick", "pale colorless lips"),
+        ("natural bare lips without lipstick", "pale colorless lips", "red clothing or a red background without visible lipstick"),
         0.062, 0.014,
     ),
     "slim": Concept(
@@ -436,7 +437,7 @@ CONCEPTS: dict[str, Concept] = {
     "close": Concept(
         "close",
         ("a close up portrait showing the face and shoulders", "a tight close shot filling the frame with the subject"),
-        ("a distant full body shot of the whole room", "a wide landscape view with tiny subject"),
+        ("a distant full body shot of the whole room", "a wide landscape view with tiny subject", "a standing person visible from head to knees"),
         0.040, 0.012, "framing",
     ),
     "half-body": Concept(
@@ -625,8 +626,12 @@ def _score(engine: Any, active_space: str, vectors: list[Any]) -> list[list[str]
                     z_pos = (pscore - p_med) / p_std
                     centered_margin = margin - m_med
                     z_margin = centered_margin / m_std
-                    if z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN and centered_margin >= _DEBIAS_MIN_CENTERED_MARGIN:
-                        passing.append((term, group, z_margin, family))
+                    # A relative outlier can still lose against the negative example.
+                    # Compare family members in the same raw units as FAMILY_MARGIN.
+                    if (pscore >= min_pos and margin >= min_margin
+                            and z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN
+                            and centered_margin >= _DEBIAS_MIN_CENTERED_MARGIN):
+                        passing.append((term, group, margin, family))
                 elif pscore >= min_pos and margin >= min_margin:
                     passing.append((term, group, margin, family))
             results.append(_select(passing))
@@ -730,10 +735,20 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
 
     limit = max(0, int(limit))
     scanned = skipped = remaining = 0
-    pending: list[dict[str, Any]] = []
+    # Bound memory by the caller's batch size. New works get a turn before
+    # the next picture of a work already represented in the batch.
+    queue = []
+    depth = {}
+    represented = set()
     folders: set[Any] = set()
     seen: set[tuple[str, str]] = set()
     with db.user_db() as conn:
+        # Distribute the first pass across still-unrepresented works.
+        # This hint affects order only. Every image must pass its own checks.
+        represented.update(key for key, in conn.execute(
+            "SELECT DISTINCT canonical_key FROM still_attrs WHERE "
+            "json_extract(CASE WHEN json_valid(attrs_json) THEN attrs_json ELSE '{}' END,"
+            "'$.gallery_v1.method')='verified_still'"))
         rows = conn.execute(
             "SELECT e.canonical_key, e.still_ref, e.model, e.vector_blob, e.updated_at, a.attrs_json "
             "FROM still_embeddings e LEFT JOIN still_attrs a "
@@ -784,21 +799,34 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                     sha = library._sha(path, stamp)
                 except (OSError, ValueError, RuntimeError):
                     continue
+                if attributes and attributes != sha:
+                    continue
                 seen.add((key, original))
                 scanned += 1
                 previous = attr_data.get("gallery_v1")
-                if (not force and isinstance(previous, dict)
-                        and previous.get("method") == "verified_still"
-                        and previous.get("sha256") == sha
-                        and previous.get("model") == active_space
-                        and previous.get("ver") == TAGGER_VER):
+                valid = (isinstance(previous, dict) and previous.get("method") == "verified_still"
+                         and previous.get("sha256") == sha and previous.get("model") == active_space)
+                # A policy upgrade is not permission to rewrite the previous collection.
+                if valid and not force and previous.get("ver") in (2, TAGGER_VER):
                     skipped += 1
                     continue
-                if len(pending) >= limit:
+                bucket = (key, valid)
+                turn = depth.get(bucket, 0)
+                depth[bucket] = turn + 1
+                priority = (-int(valid), -turn, -int(key in represented), -scanned)
+                item = {"key": key, "ref": ref, "vector": vector, "sha": sha,
+                        "model": model, "blob": blob, "when": emb_updated_at,
+                        "attrs": attrs_raw, "path": path, "stamp": stamp,
+                        "first_verified": _first_verified(previous if valid else None)}
+                if len(queue) < limit:
+                    heapq.heappush(queue, (priority, item))
+                else:
                     remaining += 1
-                    continue
-                pending.append({"key": key, "ref": ref, "vector": vector, "sha": sha,
-                                "first_verified": _first_verified(previous)})
+                    heapq.heappushpop(queue, (priority, item))
+
+    pending = [item for _, item in sorted(queue, reverse=True)]
+    if stop_event is not None and stop_event.is_set():
+        return _result(True, active_space, scanned=scanned, skipped=skipped, remaining=remaining + len(pending))
 
     tagged = labeled = 0
     if pending:
@@ -807,12 +835,17 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
             return _result(False, active_space, scanned=scanned, skipped=skipped,
                            remaining=remaining + len(pending), reason=_NOT_READY)
         updated_at = datetime.now(timezone.utc).isoformat()
-        updates: list[tuple[str, str, str, str]] = []
+        updates = []
         for item, selected in zip(pending, scored):
+            try:
+                if library._stamp(item["path"].lstat()) != item["stamp"]:
+                    skipped += 1
+                    continue
+            except OSError:
+                skipped += 1
+                continue
             labels = sorted(t for t in selected if not TERMS[t].person)
             people = sorted(t for t in selected if TERMS[t].person)
-            if labels or people:
-                labeled += 1
             proof = {
                 "method": "verified_still",
                 "sha256": item["sha"],
@@ -820,20 +853,34 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                 "ver": TAGGER_VER,
                 "labels": labels,
                 "subjects": [people] if people else [],
+                "subject_scope": "frame",
                 "first_verified": item["first_verified"],
             }
             payload = json.dumps({"gallery_v1": proof}, ensure_ascii=False)
-            updates.append((item["key"], item["ref"], payload, updated_at))
+            updates.append((item, payload, bool(labels or people)))
+        if stop_event is not None and stop_event.is_set():
+            return _result(True, active_space, scanned=scanned, skipped=skipped,
+                           remaining=remaining + len(updates))
         with db.user_db() as conn:
-            conn.executemany(
-                "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?, ?, ?, ?) "
-                "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET "
-                "attrs_json=json_patch(CASE WHEN json_valid(still_attrs.attrs_json) "
-                "THEN still_attrs.attrs_json ELSE '{}' END, excluded.attrs_json), "
-                "updated_at=excluded.updated_at",
-                updates,
-            )
-        tagged = len(updates)
+            # Scoring runs outside a write lock. A newer review, a replaced
+            # vector or a removed picture wins over this in-flight batch.
+            for index, (item, payload, has_labels) in enumerate(updates):
+                if stop_event is not None and stop_event.is_set():
+                    remaining += len(updates) - index
+                    break
+                affected = conn.execute(
+                    "UPDATE still_attrs SET attrs_json=json_patch(attrs_json, ?), updated_at=? "
+                    "WHERE canonical_key=? AND still_ref=? AND attrs_json=? "
+                    "AND EXISTS (SELECT 1 FROM still_embeddings e WHERE e.canonical_key=still_attrs.canonical_key "
+                    "AND e.still_ref=still_attrs.still_ref AND e.model=? AND e.updated_at=? AND e.vector_blob=?)",
+                    (payload, updated_at, item["key"], item["ref"], item["attrs"],
+                     item["model"], item["when"], item["blob"]),
+                ).rowcount
+                if affected:
+                    tagged += 1
+                    labeled += int(has_labels)
+                else:
+                    skipped += 1
         if tagged and vision is not None:
             try:
                 vision._picture_observations = None

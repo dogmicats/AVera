@@ -127,6 +127,17 @@ function photoGridClass(columns: number): string {
   return 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6';
 }
 
+const themeGrids = {
+  large: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3',
+  auto: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 min-[100rem]:grid-cols-4 min-[137.5rem]:grid-cols-5',
+  compact: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 min-[100rem]:grid-cols-5 min-[125rem]:grid-cols-6',
+};
+
+const preserveFrame = new Set([
+  'updo', 'ponytail', 'pigtails', 'short-hair', 'long-hair', 'red-lips', 'wet-hair',
+  'close', 'wide', 'half-body', 'full-body', 'portrait', 'landscape',
+]);
+
 interface ThemeCardItemProps {
   card: Card;
   busy: boolean;
@@ -179,6 +190,8 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
 
   const singleTermId = getSingleActiveTermId(card.query);
   const photos = card.photos;
+  const keepFrame = card.query.groups.some(group => group.some(t => preserveFrame.has(t)));
+  const fit = keepFrame ? 'w-full h-full object-contain' : 'w-full h-full object-cover';
 
   const submitRename = () => {
     const trimmed = renameDraft.trim();
@@ -208,7 +221,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                 src={transport.resolveMediaUrl(photos[0].url)}
                 alt={photos[0].title || card.name}
                 loading="lazy"
-                className="w-full h-full object-cover"
+                className={fit}
               />
             </button>
             <button
@@ -221,7 +234,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                 src={transport.resolveMediaUrl(photos[1].url)}
                 alt={photos[1].title || card.name}
                 loading="lazy"
-                className="w-full h-full object-cover"
+                className={fit}
               />
             </button>
             <button
@@ -234,7 +247,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                 src={transport.resolveMediaUrl(photos[2].url)}
                 alt={photos[2].title || card.name}
                 loading="lazy"
-                className="w-full h-full object-cover"
+                className={fit}
               />
             </button>
           </div>
@@ -252,7 +265,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                   src={transport.resolveMediaUrl(photo.url)}
                   alt={photo.title || card.name}
                   loading="lazy"
-                  className="w-full h-full object-cover"
+                  className={fit}
                 />
               </button>
             ))}
@@ -268,7 +281,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               src={transport.resolveMediaUrl(photos[0].url)}
               alt={photos[0].title || card.name}
               loading="lazy"
-              className="w-full h-full object-cover"
+              className={fit}
             />
           </button>
         ) : (
@@ -971,6 +984,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     initialSnapshot?.editingChannelId ?? null,
   );
 
+  const [density, setDensity] = useState<keyof typeof themeGrids>(initialSnapshot?.density ?? 'auto');
   const [response, setResponse] = useState<BrowseResponse | null>(null);
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1047,6 +1061,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const persistSnapshot = useCallback(
     (override?: Partial<ExplorerSnapshot>) => {
       const next: ExplorerSnapshot = {
+        density,
         view: override?.view ?? view,
         query: cloneSelection(override?.query ?? query),
         focus: override && 'focus' in override ? override.focus : focus,
@@ -1066,7 +1081,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       };
       queryClient.setQueryData<ExplorerSnapshot>(stateKey, next);
     },
-    [queryClient, stateKey, view, query, focus, mode, activeCard, editingChannelId],
+    [queryClient, stateKey, view, query, focus, mode, activeCard, editingChannelId, density],
   );
 
   useEffect(() => {
@@ -1744,6 +1759,35 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     () => (response?.sections ?? []).filter((sec) => sec.cards.length > 0),
     [response?.sections],
   );
+  const tabsRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = tabsRef.current;
+    if (!nav) return;
+    const reveal = () => {
+      const selected = nav.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!selected) return;
+      const outer = nav.getBoundingClientRect();
+      const inner = selected.getBoundingClientRect();
+      if (inner.right > outer.right) nav.scrollLeft += inner.right - outer.right;
+      if (inner.left < outer.left) nav.scrollLeft -= outer.left - inner.left;
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [view, mode, response?.tabs]);
+
+  const coverage = response?.coverage;
+  const browsingCollection = (singleActiveTermId === 'without-theme' || singleActiveTermId === 'all-stills')
+    && !query.actor && !query.exclude_actor && !query.text && !query.refs.length && !query.exclude.length;
+  const showCollection = (term: string) => {
+    overviewScrollRef.current = window.scrollY;
+    setActiveCard(null);
+    setEditingChannelId(null);
+    stepHistoryRef.current = [];
+    updateQueryWithHistory(() => ({ ...EMPTY_SELECTION, groups: [[term]] }));
+    window.scrollTo({ top: 0 });
+  };
   const showingResults = mode === 'results' || hasSelection(query);
   const canShowEmpty = Boolean(response) && !errorMessage;
   const suggestedSaveName =
@@ -1872,13 +1916,14 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
 
         {/* 横向滑动一级分类：严格由后端 tabs 驱动，窄屏直接给首屏留图 */}
-        <nav aria-label="视觉画廊分类" className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+        <nav ref={tabsRef} aria-label="视觉画廊分类" className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {response?.tabs && response.tabs.length > 0 ? (
             response.tabs.map((tab) => {
               const active = !showingResults && view === tab.id;
               return (
                 <button
                   key={tab.id}
+                  aria-current={active ? 'page' : undefined}
                   type="button"
                   onClick={() => handleSelectTab(tab.id)}
                   className={`shrink-0 rounded-full px-3 py-1 text-xs border transition-colors cursor-pointer ${
@@ -2145,8 +2190,34 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             </div>
           ) : null}
 
+          {visibleSections.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-xs">
+              {view === 'featured' && coverage && coverage.works > 0 && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-dim)]">
+                  <span>画廊收录 {coverage.works} 部 · {coverage.themed} 部有主题</span>
+                  <button type="button" onClick={() => showCollection('all-stills')}
+                    className="py-1 text-[var(--ink)] hover:underline cursor-pointer">全部剧照</button>
+                  {coverage.unthemed > 0 && (
+                    <button type="button" onClick={() => showCollection('without-theme')}
+                      className="py-1 hover:text-[var(--ink)] hover:underline cursor-pointer">
+                      未归类 {coverage.unthemed} 张
+                    </button>
+                  )}
+                </div>
+              )}
+              <div role="group" aria-label="主题卡片大小"
+                className="hidden lg:flex items-center ml-auto gap-1 rounded-full border border-[var(--stroke)] p-0.5">
+                {([['large', '大图'], ['auto', '自适应'], ['compact', '紧凑']] as const).map(([id, name]) => (
+                  <button key={id} type="button" aria-pressed={density === id} onClick={() => setDensity(id)}
+                    className="px-2.5 py-1 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-[var(--text-primary)] aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)]">
+                    {name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {loading && visibleSections.length === 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className={`grid gap-3 ${themeGrids[density]}`}>
               {[0, 1, 2, 3, 4, 5].map((idx) => (
                 <div
                   key={idx}
@@ -2160,7 +2231,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 {sec.title ? (
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">{sec.title}</h2>
                 ) : null}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div className={`grid gap-3 ${themeGrids[density]}`}>
                   {sec.cards.map((card) => (
                     <ThemeCardItem
                       key={card.id}
@@ -2272,6 +2343,17 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                         ) : null}
                       </button>
 
+                      {browsingCollection && (
+                        <button type="button" aria-label={`从这张图找相似 ${photo.number}`}
+                          className="w-full text-xs text-[var(--ink)] cursor-pointer hover:bg-[var(--soft)] py-2"
+                          onClick={() => {
+                            updateQueryWithHistory(() => ({ ...EMPTY_SELECTION, refs: [photo.id] }));
+                            setFocus(photo.id);
+                            window.scrollTo({ top: 0 });
+                          }}>
+                          找相似画面
+                        </button>
+                      )}
                       <figcaption className="px-2 py-1.5 flex items-center justify-between gap-1 min-w-0 text-xs">
                         <button
                           type="button"

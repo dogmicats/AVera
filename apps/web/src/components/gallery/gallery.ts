@@ -91,6 +91,7 @@ export interface BrowseRequest {
 }
 
 export interface BrowseResponse {
+  coverage?: { works: number; themed: number; unthemed: number } | null;
   revision: string;
   tabs: BrowseTab[];
   terms: Term[];
@@ -157,6 +158,7 @@ export interface ActiveCardMeta {
 }
 
 export interface ExplorerSnapshot {
+  density?: 'large' | 'auto' | 'compact';
   view: GalleryView;
   query: Selection;
   focus?: string;

@@ -115,6 +115,7 @@ class Photo:
     observed: int
     solo_actor: str = ""
     pending_digest: str = ""
+    cover_digest: str = ""
 
     def current(self):
         try:
@@ -148,7 +149,7 @@ def _indexed_proof(data, proof, stamp):
     """
     first = proof.get("first_verified")
     model = proof.get("model")
-    if (not _INODE_CHANGE_TIME or proof.get("ver") != 2 or not isinstance(model, str)
+    if (not _INODE_CHANGE_TIME or proof.get("ver") not in (2, 3) or not isinstance(model, str)
             or not archive.space(model) or type(first) is not int or first <= 0
             or not 0 < stamp[4] < first * 1_000_000_000 or stamp[2] >= first * 1_000_000_000
             or (data.get("content_sha256") and data["content_sha256"] != proof["sha256"])):
@@ -177,6 +178,14 @@ def _evidence(data, path, stamp, *, direct):
                 labels.extend(proof["labels"][:40])
             if isinstance(proof.get("subjects"), list):
                 subjects = [s[:36] for s in proof["subjects"][:12] if isinstance(s, list)]
+                # Whole-frame predictions locate no individual. Keep each
+                # characteristic searchable without inventing a shared subject.
+                if (proof.get("subject_scope") == "frame"
+                        or (proof.get("ver") == 2 and isinstance(proof.get("model"), str)
+                            and archive.space(proof["model"]))):
+                    multiple = ("pair", "crowd", "group", "threesome", "women", "two-shot", "group-shot")
+                    if "alone" not in labels or any(t in labels for t in multiple):
+                        subjects = [[tag] for row in subjects for tag in row]
     width, height = data.get("w"), data.get("h")
     if (type(width) is int and type(height) is int and width != height and
             width >= 148 and height >= 100 and width*height <= 32_000_000 and
@@ -355,7 +364,8 @@ def _load(ctx, scope, iid=None):
         photos[pid] = Photo(pid, mid, key, str(title or ""), str(number or key), raw, path, stamp,
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
-                            observed, solo_actor, pending)
+                            observed, solo_actor, pending,
+                            attr["gallery_v1"]["sha256"] if observed > 0 else "")
         seen.add((mid, location))
     return photos
 
@@ -392,7 +402,7 @@ def confirm(ctx, photos, p):
     with _LOCK:
         index = getattr(ctx.vision, "_picture_observations", None)
         if index and index[2] is photos:
-            clean = replace(p, derived=Observation.checked([ALL_PICTURES], []), observed=0, pending_digest="")
+            clean = replace(p, derived=Observation.checked([ALL_PICTURES], []), observed=0, pending_digest="", cover_digest="")
             ctx.vision._picture_observations = (*index[:2], {**photos, p.id: clean})
     return False
 

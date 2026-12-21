@@ -125,8 +125,9 @@ red-light/红光/紅光 blue-light/蓝光/藍光 dim/昏暗 mono/黑白 contrast
 """, visible=False)
 
 # A direct collection, not a label, for pictures that do not yet have analysis.
+UNTHEMED = "without-theme"
 ALL_PICTURES = "all-stills"
-add("angle", "all-stills/全部剧照/全部劇照", visible=False)
+add("angle", "all-stills/全部剧照/全部劇照 without-theme/未归类剧照/未歸類劇照", visible=False)
 
 PARENTS = {
     "white-shirt": "shirt", "loose-shirt": "shirt", "long-gloves": "gloves",
@@ -140,7 +141,7 @@ ACTIVE_ONLY = frozenset(k for k, t in TERMS.items() if not t.discoverable)
 _KEYWORDS = re.compile("|".join(re.escape(s) for s in sorted(ALIASES, key=len, reverse=True)))
 
 
-FIXED = SEQUENCE | CONTEXT | frozenset({"portrait", "landscape", ALL_PICTURES})
+FIXED = SEQUENCE | CONTEXT | frozenset({"portrait", "landscape", ALL_PICTURES, UNTHEMED})
 
 
 def parse(text: str) -> tuple[tuple[str, ...], str]:

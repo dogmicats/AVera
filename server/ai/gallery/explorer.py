@@ -10,12 +10,12 @@ import time
 
 from fastapi import HTTPException
 
-from . import library, personal
+from . import curation, library, personal
 from .match import Query, aggregate, order, refine, select, term_info
 from .similarity import Neighbours
-from .terms import ACTIVE_ONLY, ALL_PICTURES, CLASSICS, FIXED, GROUPS, PARENTS, TERMS
+from .terms import ACTIVE_ONLY, ALL_PICTURES, CLASSICS, FIXED, GROUPS, PARENTS, TERMS, UNTHEMED
 
-_LAYOUT = frozenset(("landscape", "portrait"))
+_LAYOUT = curation.LAYOUT
 _MIN_WORKS = 2
 
 
@@ -90,6 +90,12 @@ class Gallery:
         self.photos = library.visible(ctx, user, membership=self.membership)
         self.state, self.likes = _profile(ctx, user)
         self.hits = library.hits(self.photos, self.state["marks"], self.state["corrections"])
+        # Count only this account's current, visible observations. A layout
+        # or a missing classifier response is not a semantic theme.
+        self.unthemed = {h.id for h in self.hits if not any(
+            bundle - ACTIVE_ONLY - _LAYOUT for bundle in h.tags.bundles())}
+        self.covers = curation.Covers(self.photos)
+        self.initial_batch = curation.initial_batch(self.photos)
         self.by_id = {h.id: h for h in self.hits}
         self.neighbours = Neighbours(ctx, self.photos, self.hits)
         self.singles, self.pairs = aggregate(self.hits, Query())
@@ -148,6 +154,10 @@ class Gallery:
         key = min((next(iter(g)) for g in query.groups if len(g) == 1),
                   key=lambda s: len(self.postings[s]), default=None)
         pool = self.postings[key] if key else self.hits
+        if UNTHEMED in query.words:
+            # A virtual collection; recompute after marks and corrections.
+            pool = [replace(h, tags=replace(h.tags, common=h.tags.common | {UNTHEMED}))
+                    if h.id in self.unthemed else h for h in self.hits]
         similarity, explanation = self.neighbours.rank(query.refs)
         if query.refs:
             pool = [h for h in pool if h.id in similarity]
@@ -248,7 +258,11 @@ class Gallery:
             title = "需要重新选图"
         else:
             title = (saved or {}).get("name") or name or _channel_name(query)
-        best = self.ranking(query, matches, query.refs[0] if query.refs else "")[:3]
+        focus = query.refs[0] if query.refs else ""
+        ranked = self.ranking(query, matches, focus)
+        rotate = not (focus or q.text or q.words & self.state["corrections"].keys()
+                      or self.reduced or self._affinity_positive_weights())
+        best = self.covers.select(ranked, cid, q.included, focus, rotate=rotate)
         covers = [self.photo(p, q) for p in best]
         self.exposed.add(cid)
         self._selected.add(q)
@@ -266,7 +280,10 @@ class Gallery:
             observed = self.photos[hit.id].observed
             dates[hit.iid] = min(dates.get(hit.iid, observed), observed)
         now = int(time.time())
-        return len(dates) >= _MIN_WORKS and now - 7*86400 <= sorted(dates.values())[_MIN_WORKS-1] <= now
+        if len(dates) < _MIN_WORKS:
+            return False
+        opened = sorted(dates.values())[_MIN_WORKS - 1]
+        return now - 7*86400 <= opened <= now and opened // 86400 != self.initial_batch
 
     def _records(self, category, *, keep=False, include_hidden=False):
         records = self.state[category]
@@ -307,15 +324,15 @@ class Gallery:
         shown = []
         candidates = [q for pair in zip(combos, single) for q in pair]
         candidates += combos[len(single):] + single[len(combos):]
+        candidates = list(curation.spread(candidates))
         if len(candidates) < 4:
             candidates.extend(Query(refs=(pid,)) for pid in self.neighbours.starters())
-        candidates += [Query.all_of(t) for t in sorted(_LAYOUT & self.singles.keys())]
+        if not candidates:
+            candidates += [Query.all_of(t) for t in sorted(_LAYOUT & self.singles.keys())]
         if not candidates:
             candidates = [Query.all_of(t) for t in sorted(self.singles)]
-        if self.hits and not any(len(h.tags.common) > 1 or h.tags.subjects for h in self.hits):
+        if self.hits and len(self.unthemed) == len(self.hits):
             candidates.insert(0, Query.all_of(ALL_PICTURES))
-        elif self.hits:
-            candidates.append(Query.all_of(ALL_PICTURES))
         for q in sorted(candidates, key=lambda q: bool(q.words & self.reduced)):
             if q in self._selected:
                 continue
@@ -323,8 +340,8 @@ class Gallery:
             if not hits or (len(q.groups) > 1 and len({p.iid for p in hits}) < _MIN_WORKS):
                 continue
             content = {p.id for p in hits}
-            if (len(q.groups) > 1 or q.refs) and any(
-                    len(content & old) > .90 * len(content | old) for old in shown):
+            if q.included != {ALL_PICTURES} and any(
+                    len(content & old) > .72 * len(content | old) for old in shown):
                 continue
             title = "相似画面 · " + self.photos[q.refs[0]].number if q.refs else ""
             card = self.card(q, name=title)
@@ -333,6 +350,11 @@ class Gallery:
                 shown.append(content)
                 if len(shown) >= 15:
                     return
+
+        if self.hits and not shown:
+            fallback = self.card(Query.all_of(ALL_PICTURES))
+            if fallback:
+                yield fallback
 
     def _common(self):
         liked = []
@@ -379,6 +401,7 @@ class Gallery:
                             break
 
     def sections(self, view):
+        self.covers.view = view
         rows = []
         def add(name, title, cards):
             if group := list(cards):
@@ -387,7 +410,8 @@ class Gallery:
         if view in GROUPS:
             labels = [t for t in self.singles if TERMS[t].group == view]
             labels.sort(key=lambda t: (-len(self.singles[t]), t))
-            add(view, GROUPS[view], filter(None, (self.card(Query.all_of(t)) for t in labels)))
+            for section, title, part in curation.subsections(view, labels):
+                add(section, title, filter(None, (self.card(Query.all_of(t)) for t in part)))
             return rows
 
         combos, single = self._themes()
@@ -439,6 +463,8 @@ class Gallery:
             message = "目前没有经核实同时符合这些条件的画面。可以去掉一项再看。"
         if effective.included == {ALL_PICTURES} and results:
             message = "展示已整理的剧照。尚未分析的图片也可以手动标记。"
+        if effective.included == {UNTHEMED} and results:
+            message = "这些画面暂时没有主题。可以从一张图找相似画面，也可以自己标记。"
         if not self.photos:
             message = "还没有可用的剧照。已有剧照可在作品详情查看，分析完成后会出现在这里。"
         if not exploring and options.view == "mine":
@@ -449,6 +475,11 @@ class Gallery:
         limit = options.offset + options.limit
         terms = [_term(k, self.singles) for k in TERMS if k not in ACTIVE_ONLY - effective.words]
         return dict(
+            coverage=None if exploring else {
+                "works": len({h.iid for h in self.hits}),
+                "themed": len({h.iid for h in self.hits if h.id not in self.unthemed}),
+                "unthemed": len(self.unthemed),
+            },
             revision=self.revision(), preferences=self.state["prefs"], tabs=_tab_names(self.singles),
             terms=terms, sections=[] if exploring else self.sections(options.view),
             photos=[self.photo(p, effective) for p in ranked[options.offset:limit]],
