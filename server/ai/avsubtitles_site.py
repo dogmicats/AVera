@@ -15,6 +15,7 @@ import zipfile
 
 import httpx
 
+from server.db.canonical import code_search_variants, codes_equivalent
 from server.plugins.site_adapters import sites
 
 
@@ -75,11 +76,14 @@ def _id(value: str):
 
 
 def _match_slug(slug, number):
-    # Match a whole code at the start of the movie path, never a title substring.
-    parts = re.split(r"[-_ ]", number)
-    if len(parts) == 1:
-        parts = re.findall(r"\d+|[a-zA-Z]+", number)
-    return re.match("[-_]?".join(map(re.escape, parts)) + r"(?:--|[._-]|$)", slug, re.I) is not None
+    # Match a whole code (or leading-zero equivalent) at the start of the movie path, never a title substring.
+    for variant in (code_search_variants(number, max_variants=3) or [number]):
+        parts = re.split(r"[-_ ]", variant)
+        if len(parts) == 1:
+            parts = re.findall(r"\d+|[a-zA-Z]+", variant)
+        if re.match("[-_]?".join(map(re.escape, parts)) + r"(?:--|[._-]|$)", slug, re.I) is not None:
+            return True
+    return False
 
 
 class Page(HTMLParser):
@@ -304,7 +308,7 @@ def search(provider, query, candidate, timeout):
         movie = _address(base, film)
         page = Page(_read(client, base, movie, address, limit=1024 * 1024))
         keys = {_id(m[1]) for heading in page.headings for m in [re.match(r"^\[([^\]]+)\]", heading)] if m}
-        if keys != {_id(number)}:
+        if len(keys) != 1 or not codes_equivalent(next(iter(keys)), number):
             raise _changed()
         seen, items = set(), []
         for href, _ in page.links:

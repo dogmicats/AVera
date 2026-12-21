@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,7 +50,7 @@ from server.ai.subtitle_providers import (
     match_confidence,
 )
 from server.config import ProxyRouter
-from server.db.canonical import parse_media_identity
+from server.db.canonical import code_search_variants, codes_equivalent, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.query_builder import visible_categories
 from server.media.classifier import catalog_content_type, content_type_filter
@@ -586,7 +587,12 @@ def _parse_ass_cues(text: str) -> list[SubtitleCue]:
             continue
         s_ms = _hms_to_ms(sm.group(1), sm.group(2), sm.group(3), sm.group(4), centi=(len(sm.group(4)) == 2))
         e_ms = _hms_to_ms(em.group(1), em.group(2), em.group(3), em.group(4), centi=(len(em.group(4)) == 2))
-        clean = re.sub(r"\{[^}]*\}", "", parts[text_idx]).replace("\\N", " ").replace("\\n", " ").strip()
+        ass_lines = [
+            ln.strip()
+            for ln in re.split(r"\\[Nn]", re.sub(r"\{[^}]*\}", "", parts[text_idx]))
+            if ln.strip()
+        ]
+        clean = "\n".join(ass_lines)
         if clean:
             cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), clean))
     return cues
@@ -656,8 +662,8 @@ def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
             continue
         s_ms = _hms_to_ms(tm.group(1), tm.group(2), tm.group(3), tm.group(4))
         e_ms = _hms_to_ms(tm.group(5), tm.group(6), tm.group(7), tm.group(8))
-        body = " ".join(lines[t_idx + 1 :])
-        body = re.sub(r"<[^>]+>", "", body).strip()
+        body_lines = [re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[t_idx + 1 :]]
+        body = "\n".join(ln for ln in body_lines if ln)
         if body:
             cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), body))
     if not cues:
@@ -798,13 +804,144 @@ def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 58000) -> st
             if total + len(marker) + 1 <= max_chars:
                 lines.append(marker)
                 total += len(marker) + 1
-        row = f"#{c.line_no} {c.text}"
+        flat_text = " / ".join(ln.strip() for ln in str(c.text).splitlines() if ln.strip())
+        row = f"#{c.line_no} {flat_text}"
         if total + len(row) + 1 > max_chars:
             break
         lines.append(row)
         total += len(row) + 1
         prev_e = int(c.end_ms)
     return "\n".join(lines)
+
+
+_SUBTITLE_PROVIDER_LABELS = {
+    "xunlei": "迅雷",
+    "javzimu": "JavZimu",
+    "avsubtitles": "AVSubtitles",
+    "subtitlecat": "SubtitleCat",
+}
+_SUBTITLE_ISSUE_LABELS = {
+    "captcha": "需验证",
+    "limited": "限流",
+    "busy": "忙碌",
+    "changed": "页面变动",
+    "error": "异常",
+    "timeout": "超时",
+    "disabled": "已停用",
+    "unsupported": "不支持",
+    "auth": "未授权",
+}
+
+
+def _blocked_provider_labels(
+    provider_errors: list[dict[str, Any]],
+    diag_blocked: list[dict[str, Any]],
+) -> list[str]:
+    """Human-readable, de-duplicated labels for sources that blocked the search."""
+    out: list[str] = []
+
+    def add(provider: Any, state: Any) -> None:
+        pid = str(provider or "").strip()
+        st = str(state or "").strip().lower()
+        if not pid or not st:
+            return
+        label = _SUBTITLE_PROVIDER_LABELS.get(pid.lower(), pid)
+        text = f"{label}({_SUBTITLE_ISSUE_LABELS.get(st, st)})"
+        if text not in out:
+            out.append(text)
+
+    for err in provider_errors or []:
+        if not isinstance(err, dict):
+            continue
+        st = str(err.get("state") or "").strip().lower()
+        if st in ("captcha", "limited", "busy", "error"):
+            add(err.get("provider"), st)
+    for blk in diag_blocked or []:
+        if isinstance(blk, dict):
+            add(blk.get("provider"), blk.get("state"))
+    return out
+
+
+def _classify_subtitle_miss(
+    items: list[Any],
+    diag: dict[str, Any] | None,
+    provider_errors: list[dict[str, Any]] | None,
+    min_score: int,
+) -> dict[str, Any]:
+    """Turn a failed subtitle lookup into a crisp, actionable reason."""
+    d = diag if isinstance(diag, dict) else {}
+    best = d.get("best_below") if isinstance(d.get("best_below"), dict) else None
+    blocked = _blocked_provider_labels(list(provider_errors or []), list(d.get("blocked") or []))
+    cooldown_days = 0
+    if best:
+        if blocked:
+            reason_code = "source_blocked"
+        else:
+            reason_code = "low_score"
+            cooldown_days = 14
+    elif blocked:
+        reason_code = "source_blocked"
+    elif len(items or []) == 0:
+        reason_code = "no_candidates"
+        cooldown_days = 14
+    else:
+        reason_code = "low_score"
+        cooldown_days = 14
+    if reason_code == "source_blocked":
+        error = f"部分字幕源受限未完整检索（{'、'.join(blocked)}）"
+        error += (f"，其余来源最高仅 {best['score']} 分（低于 {min_score} 分线）" if best
+                  else "，其余来源暂无匹配")
+        next_step = "未进入冷却，完成验证或稍后可一键重试"
+    elif reason_code == "low_score":
+        if best:
+            error = f"已有候选但未达 {min_score} 分自动采纳线（最高：{best['name']} · {best['score']} 分）"
+        else:
+            error = f"候选正文未能核对或未达 {min_score} 分线"
+        next_step = "已冷却 14 天不再重复自动抓，可随时点「挑字」手动选用"
+    else:
+        error = "已查询全部可用字幕源，暂未收录该番号字幕"
+        next_step = "已冷却 14 天不再重复自动抓，后续出新字幕会自动再查"
+    return {
+        "reason_code": reason_code,
+        "error": error,
+        "next_step": next_step,
+        "cooldown_days": cooldown_days,
+        "blocked_providers": blocked,
+        "best_candidate": best,
+    }
+
+
+def _summarize_batch_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count batch outcomes, including legacy rows saved before reason_code existed."""
+    summary: dict[str, Any] = {
+        "hit": 0,
+        "no_candidates": 0,
+        "low_score": 0,
+        "source_blocked": 0,
+        "error": 0,
+        "failed_total": 0,
+        "retryable_keys": [],
+        "has_captcha_block": False,
+    }
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("ok"):
+            summary["hit"] += 1
+            continue
+        summary["failed_total"] += 1
+        rc = str(item.get("reason_code") or "").strip()
+        if rc not in ("no_candidates", "low_score", "source_blocked", "error"):
+            err = str(item.get("error") or "")
+            rc = "low_score" if ("综合分" in err or "评分" in err) else "error"
+        summary[rc] += 1
+        ck = str(item.get("canonical_key") or "")
+        if rc in ("source_blocked", "error") and ck:
+            summary["retryable_keys"].append(ck)
+        for bp in item.get("blocked_providers") or []:
+            if isinstance(bp, str) and "验证" in bp:
+                summary["has_captcha_block"] = True
+    return summary
 
 
 class _BatchStopped(Exception):
@@ -1377,19 +1514,28 @@ class SubtitlePlotService:
             if stop_event is not None and stop_event.is_set():
                 raise _BatchStopped
 
+        diag: dict[str, Any] = {"best_below": None, "blocked": []}
         try:
             check_active()
             sr = (self.search_online(canonical_key=canonical_key, stop_event=stop_event)
                   if stop_event is not None else self.search_online(canonical_key=canonical_key))
-            match = self._verified_language(sr["items"], self._item_meta(canonical_key), min_score, check_active, lang)
+            match = self._verified_language(
+                sr["items"], self._item_meta(canonical_key), min_score, check_active, lang, diag=diag)
             if not match:
-                return {"ok": False, "saved": False, "reason": f"没有正文可核对且综合分达到 {min_score} 的字幕，可在字幕管理中另选。"}
+                errors = [e for e in (sr.get("errors") or []) if isinstance(e, dict)]
+                miss = _classify_subtitle_miss(list(sr.get("items") or []), diag, errors, min_score)
+                return {
+                    "ok": False, "saved": False,
+                    "reason": f"没有正文可核对且综合分达到 {min_score} 的字幕，可在字幕管理中另选。",
+                    **miss,
+                }
             best, raw = match
             saved = self.save_online_subtitle(
                 canonical_key=canonical_key, provider=best["provider"], ref=best["ref"],
                 lang=lang, _checked_lang=best["lang_tag"],
                 name=best["name"], _checked_raw=raw, _check_active=check_active,
             )
+            self._clear_subtitle_cooldown_key(canonical_key)
         except _BatchStopped:
             return {"ok": False, "saved": False, "reason": "巡检暂停，稍后重试。"}
         return {
@@ -3138,13 +3284,35 @@ class SubtitlePlotService:
             return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in provs], "hint": hint}
         items: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        queries = code_search_variants(q, max_variants=2) or [q]
+        seen_online: set[tuple[str, str]] = set()
         for prov in provs:
             if stop_event is not None and stop_event.is_set():
                 break
             try:
-                cands = prov.search(q)
+                cands = list(prov.search(queries[0]))
+                if len(queries) > 1:
+                    if prov.provider_id == "avsubtitles":
+                        if not cands:
+                            try:
+                                cands.extend(prov.search(queries[1]))
+                            except Exception:
+                                pass
+                    else:
+                        for alt_q in queries[1:]:
+                            if stop_event is not None and stop_event.is_set():
+                                break
+                            try:
+                                cands.extend(prov.search(alt_q))
+                            except Exception:
+                                pass
                 for c in cands:
-                    items.append(c.to_dict(number=str(meta.get("number") or q), title=str(meta.get("title") or "")))
+                    d = c.to_dict(number=str(meta.get("number") or q), title=str(meta.get("title") or ""))
+                    dedup = (d["provider"], d["ref"])
+                    if dedup in seen_online:
+                        continue
+                    seen_online.add(dedup)
+                    items.append(d)
             except Exception as exc:
                 from server.ai.subtitle_review import _failure
                 state, message = _failure(exc)
@@ -3174,8 +3342,7 @@ class SubtitlePlotService:
         from server.ai import subtitle_evidence as language
         signed = prov_id == "avsubtitles" and "movie" in ref
         if signed:
-            from server.ai.avsubtitles_site import _id
-            if _id(ref["number"]) != _id(str(meta.get("number") or ref["number"])):
+            if not codes_equivalent(ref["number"], str(meta.get("number") or ref["number"])):
                 raise ValueError("这份字幕与当前影片编号不符。")
         raw = prov.download(ref, progress=progress) if signed and progress else prov.download(ref)
         if not raw or len(raw) > MAX_SUB_BYTES:
@@ -3224,7 +3391,7 @@ class SubtitlePlotService:
         return (0 if cand.get("score_kind") == "full" else 1,
                 -int(cand.get("score") or 0), -float(cand.get("match_confidence") or 0))
 
-    def _verified_language(self, items, meta, min_score, check_active, lang):
+    def _verified_language(self, items, meta, min_score, check_active, lang, diag: dict[str, Any] | None = None):
         """Compare the requested language across sites, then try the established Japanese fallback."""
         from server.ai.subtitle_evidence import family
         preferred = family(lang) or family(lang_tag_of(lang)) or "zh"
@@ -3239,22 +3406,27 @@ class SubtitlePlotService:
         primary.sort(key=self._candidate_order)
         # Respect the existing per-film limit, even after adding a fallback.
         first = self._score_window(primary)
-        result = self._best_verified(first, meta, min_score, check_active)
+        result = self._best_verified(first, meta, min_score, check_active, diag=diag)
         if result or preferred != "zh" or len(first) >= 14:
             return result
         seen = {it["ref"] for it in first}
         fallback = [it for it in by_family["ja"] if it.get("ref") not in seen]
-        return self._best_verified(fallback[:14-len(first)], meta, min_score, check_active)
+        return self._best_verified(fallback[:14-len(first)], meta, min_score, check_active, diag=diag)
 
     def _best_verified(
         self, candidates: list[dict[str, Any]], meta: dict[str, Any], min_score: int,
         check_active: Callable[[], Any],
+        diag: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bytes] | None:
         # As in the original automatic matcher, sample serially and keep only the leader in memory.
         # Never turn a metadata-only result or a different film into a successful match.
         from server.ai.avsubtitles_site import SiteIssue
+        if diag is not None:
+            diag.setdefault("best_below", None)
+            diag.setdefault("blocked", [])
         winner = None
         unavailable: set[str] = set()
+        measured: set[tuple[str, str, str]] = set()
         film = parse_media_identity(str(meta.get("number") or "") + ".mp4")
         for cand in self._score_window(candidates):
             check_active()
@@ -3265,22 +3437,51 @@ class SubtitlePlotService:
                 other = parse_media_identity(str(cand.get("name") or ""))
                 if not other.is_non_standard and other.number != film.number:
                     continue
+            basename = str(cand.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1]
+            norm_name = " ".join(basename.strip().casefold().split())
+            lang_tag = str(cand.get("lang_tag") or lang_tag_of(str(cand.get("lang") or ""), str(cand.get("name") or "")))
+            mirror_key = (provider.strip().lower(), norm_name, lang_tag)
+            if mirror_key in measured:
+                continue
             try:
                 scores, raw = self._measure_candidate(cand, meta)
             except SiteIssue as exc:
+                if diag is not None:
+                    diag["blocked"].append({
+                        "provider": provider, "state": str(exc.state or ""), "message": str(exc),
+                    })
                 if exc.state in ("captcha", "limited", "busy", "changed"):
                     unavailable.add(provider)
                 continue
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (401, 403, 429):
                     unavailable.add(provider)
+                    if diag is not None:
+                        diag["blocked"].append({
+                            "provider": provider,
+                            "state": "limited" if exc.response.status_code == 429 else "auth",
+                            "message": f"HTTP {exc.response.status_code}",
+                        })
                 continue
             except Exception:
                 continue
+            measured.add(mirror_key)
             checked = {**cand, **scores}
-            if scores["score"] >= min_score and (
-                winner is None or self._candidate_order(checked) < self._candidate_order(winner[0])
-            ):
+            if scores["score"] < min_score:
+                if diag is not None:
+                    prev = diag.get("best_below")
+                    if not isinstance(prev, dict) or int(scores["score"]) > int(prev.get("score") or 0):
+                        diag["best_below"] = {
+                            "name": str(checked.get("name") or ""),
+                            "provider": provider,
+                            "score": int(scores["score"]),
+                            "lang": str(checked.get("lang") or ""),
+                            "lang_tag": str(checked.get("lang_tag") or lang_tag),
+                            "reasons": list(checked.get("reasons") or []),
+                        }
+                del raw
+                continue
+            if winner is None or self._candidate_order(checked) < self._candidate_order(winner[0]):
                 winner = checked, raw
             del raw
         check_active()
@@ -3760,12 +3961,101 @@ class SubtitlePlotService:
                 rows = uconn.execute("SELECT * FROM subtitle_version ORDER BY id DESC LIMIT 200").fetchall()
         return {"items": [dict(r) for r in rows]}
 
+    def _subtitle_cooldown_map(self, uconn) -> dict[str, dict[str, Any]]:
+        """Active 14-day miss cooldowns stored in subtitle_queue skipped notes."""
+        now = utc_now_iso()
+        out: dict[str, dict[str, Any]] = {}
+        for r in uconn.execute(
+            "SELECT canonical_key, state, note, updated_at FROM subtitle_queue WHERE state = 'skipped'"
+        ).fetchall():
+            raw = str(r["note"] or "").strip()
+            if not raw.startswith("{"):
+                continue
+            try:
+                note = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(note, dict):
+                continue
+            until = str(note.get("cooldown_until") or "")
+            if not until or until <= now:
+                continue
+            best = note.get("best_candidate") if isinstance(note.get("best_candidate"), dict) else {}
+            out[str(r["canonical_key"])] = {
+                "cooldown_until": until,
+                "reason_code": str(note.get("reason_code") or ""),
+                "best_score": note.get("best_score") if note.get("best_score") is not None else best.get("score"),
+                "best_name": note.get("best_name") or best.get("name") or "",
+                "best_provider": note.get("best_provider") or best.get("provider") or "",
+                "error": str(note.get("error") or ""),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+        return out
+
+    def _record_miss_cooldown(
+        self,
+        uconn,
+        canonical_key: str,
+        *,
+        reason_code: str,
+        error: str,
+        best_candidate: dict[str, Any] | None = None,
+        days: int = 14,
+    ) -> str:
+        """Remember a dead subtitle lookup so automatic queues skip it for a while."""
+        if int(days or 0) <= 0:
+            return ""
+        until = (datetime.now(timezone.utc) + timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        note = json.dumps({
+            "reason_code": reason_code,
+            "cooldown_until": until,
+            "error": error,
+            "best_candidate": best_candidate,
+        }, ensure_ascii=False)
+        now = utc_now_iso()
+        uconn.execute(
+            "INSERT INTO subtitle_queue(canonical_key, state, lang, note, created_at, updated_at) "
+            "VALUES(?, 'skipped', 'chs', ?, ?, ?) "
+            "ON CONFLICT(canonical_key) DO UPDATE SET state='skipped', note=excluded.note, updated_at=excluded.updated_at",
+            (canonical_key, note, now, now),
+        )
+        return until
+
+    def _clear_subtitle_cooldown_key(self, canonical_key: str) -> None:
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "DELETE FROM subtitle_queue WHERE canonical_key = ? AND state = 'skipped' "
+                "AND note LIKE '%cooldown_until%'",
+                (canonical_key,),
+            )
+
+    def clear_subtitle_cooldown(self, canonical_keys: list[str] | None = None) -> int:
+        with self.db.user_db() as uconn:
+            if canonical_keys:
+                keys = [str(k).strip() for k in canonical_keys if str(k).strip()]
+                if not keys:
+                    return 0
+                ph = ",".join("?" for _ in keys)
+                cur = uconn.execute(
+                    f"DELETE FROM subtitle_queue WHERE state = 'skipped' AND canonical_key IN ({ph})",
+                    tuple(keys),
+                )
+            else:
+                cur = uconn.execute(
+                    "DELETE FROM subtitle_queue WHERE state = 'skipped' AND note LIKE '%cooldown_until%'"
+                )
+            return max(0, int(cur.rowcount or 0))
+
     def health_scan(self, *, limit: int = 500, offset: int = 0, q: str = "", status: str = "",
-                    content_type: str = "") -> dict[str, Any]:
+                    content_type: str = "", scope: str = "all", include_cooldown: bool = True) -> dict[str, Any]:
         lim = max(1, min(2000, int(limit or 500)))
         off = max(0, int(offset or 0))
         q_low = str(q or "").strip().lower()
         st_filter = str(status or "").strip().lower()
+        scope_norm = str(scope or "all").strip().lower() or "all"
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
+        eligible_keys = auto_queue_eligible_keys(self.db)
         with self.db.catalog_db() as cconn:
             all_rows = cconn.execute(
                 "SELECT id, canonical_key, number, title, content_type FROM catalog_items ORDER BY id DESC"
@@ -3780,12 +4070,15 @@ class SubtitlePlotService:
             item_sub_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_item")}
             analyzed_ch_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM media_chapters WHERE status='ok'")}
             q_states = {str(r["canonical_key"]): str(r["state"]) for r in uconn.execute("SELECT canonical_key, state FROM subtitle_queue")}
+            cooldown_map = self._subtitle_cooldown_map(uconn)
 
-        total = len(all_rows)
         ct_filter = content_type.strip().lower()
         by_ct = {k: {"total": 0, "with_sub": 0, "missing": 0} for k in ("jav", "anime", "western", "native_cn")}
         counts = {"ok": 0, "none": 0, "foreign": 0, "native_cn": 0}
         matched: list[dict[str, Any]] = []
+        excluded_no_source = 0
+        cooldown_count = 0
+        actionable_missing = 0
         now = utc_now_iso()
         for r in all_rows:
             ck = str(r["canonical_key"])
@@ -3794,12 +4087,24 @@ class SubtitlePlotService:
             group = "native_cn" if ct in NATIVE_CN_TYPES else ("jav" if ct in ("jav", "fc2", "") else ct)
             has_cn = ck in owned_cks or ck in item_sub_cks or sub_by_item.get(iid, False) or ck in analyzed_ch_cks
             st = "ok" if has_cn else ("native_cn" if ct in NATIVE_CN_TYPES else "none")
+            if scope_norm == "owned" and ck not in eligible_keys:
+                if not has_cn and ct not in NATIVE_CN_TYPES:
+                    excluded_no_source += 1
+                continue
             counts[st] += 1
             if group in by_ct:
                 by_ct[group]["total"] += 1
                 by_ct[group]["with_sub"] += int(has_cn)
                 by_ct[group]["missing"] += int(st == "none")
+            cd = cooldown_map.get(ck) if st == "none" else None
+            if st == "none" and ck in eligible_keys:
+                if cd:
+                    cooldown_count += 1
+                else:
+                    actionable_missing += 1
             if ct_filter not in ("", "all", group) or (st_filter and st != st_filter):
+                continue
+            if st_filter == "none" and not include_cooldown and cd:
                 continue
             num_s = str(r["number"] or ck)
             title_s = str(r["title"] or "")
@@ -3816,13 +4121,21 @@ class SubtitlePlotService:
                 "detail": {"ok": "已有中文字幕", "native_cn": "原生中文/无须外挂字幕", "none": "缺少外挂/缓存中文字幕"}[st],
                 "checked_at": now,
                 "queue_state": q_states.get(ck, ""),
+                "cooldown_until": str(cd.get("cooldown_until") or "") if cd else "",
+                "last_miss_reason": str(cd.get("reason_code") or "") if cd else "",
+                "last_miss_error": str(cd.get("error") or "") if cd else "",
             })
+        total = sum(counts.values())
         page_items = matched[off : off + lim]
         return {
+            "scope": scope_norm,
             "total": total,
             "with_sub": counts["ok"],
             "missing": counts["none"],
             "native_cn": counts["native_cn"],
+            "excluded_no_source": excluded_no_source,
+            "cooldown_count": cooldown_count,
+            "actionable_missing": actionable_missing,
             "by_content_type": by_ct,
             "matched_total": len(matched),
             "items": page_items,
@@ -4097,30 +4410,48 @@ class SubtitlePlotService:
         for ck in keys[len(results):]:
             task = active(progress=True)
             results = json.loads(task["results_json"])
+            diag: dict[str, Any] = {"best_below": None, "blocked": []}
+            item_number = ck
+            item_title = ""
+            provider_errors: list[dict[str, Any]] = []
             try:
                 # Include Chinese tracks from the multilingual site before choosing a winner.
                 # A Japanese track is not downloaded unless no eligible Chinese track was found.
                 meta = self._item_meta(ck)
+                item_number = str(meta.get("number") or ck)
+                item_title = str(meta.get("title") or "")
                 foreign_title = catalog_content_type(meta.get("content_type")) in ("anime", "western")
                 primary_ids = [p.provider_id for p in self.providers.all() if p.enabled_by_default
                                and p.provider_id not in ("avsubtitles", "subtitlecat")]
                 sr = self.search_online(canonical_key=ck, provider_ids=None if foreign_title else primary_ids,
                                         stop_event=self._batch_stop)
                 items = list(sr["items"])
+                provider_errors.extend(e for e in (sr.get("errors") or []) if isinstance(e, dict))
+                results_av = None
                 multilingual = self.providers.get("avsubtitles")
                 if not foreign_title and multilingual and multilingual.enabled_by_default:
                     active()
                     results_av = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"],
                                                     stop_event=self._batch_stop)
                     items.extend(results_av["items"])
-                match = self._verified_language(items, meta, min_score, active, lang)
+                    provider_errors.extend(e for e in (results_av.get("errors") or []) if isinstance(e, dict))
+                match = self._verified_language(items, meta, min_score, active, lang, diag=diag)
                 if match:
                     best, raw = match
                     active()
 
                     def save_progress(conn: sqlite3.Connection, sid: str) -> None:
-                        record(conn, {"canonical_key": ck, "ok": True, "provider": best["provider"],
-                                      "score": best["score"], "score_kind": best["score_kind"], "subtitle_id": sid})
+                        conn.execute(
+                            "DELETE FROM subtitle_queue WHERE canonical_key = ? AND state = 'skipped' "
+                            "AND note LIKE '%cooldown_until%'",
+                            (ck,),
+                        )
+                        record(conn, {
+                            "canonical_key": ck, "number": item_number, "title": item_title, "ok": True,
+                            "provider": best["provider"], "name": best["name"], "score": best["score"],
+                            "score_kind": best["score_kind"], "lang_tag": best.get("lang_tag", ""),
+                            "subtitle_id": sid,
+                        })
 
                     self.save_online_subtitle(
                         canonical_key=ck, provider=best["provider"], ref=best["ref"],
@@ -4129,24 +4460,55 @@ class SubtitlePlotService:
                     )
                     del raw, match
                     continue
-                error = f"没有正文可核对且综合分达到 {min_score} 的字幕，可在字幕管理中另选。"
+                miss = _classify_subtitle_miss(items, diag, provider_errors, min_score)
+                reason_code = miss["reason_code"]
+                error = miss["error"]
+                next_step = miss["next_step"]
+                cooldown_days = int(miss["cooldown_days"])
+                blocked_providers = miss["blocked_providers"]
+                best_candidate = miss["best_candidate"]
             except (_BatchStopped, sqlite3.Error):
                 raise
             except Exception:
-                error = "这部影片的字幕暂时无法获取，请稍后单独重试。"
+                reason_code = "error"
+                error = "本次检索网络异常，暂未获取到字幕"
+                next_step = "未进入冷却，可稍后重试"
+                cooldown_days = 0
+                blocked_providers = []
+                best_candidate = None
             with self.db.user_db() as conn:
-                record(conn, {"canonical_key": ck, "ok": False, "error": error})
+                if cooldown_days > 0:
+                    self._record_miss_cooldown(
+                        conn, ck, reason_code=reason_code, error=error,
+                        best_candidate=best_candidate, days=cooldown_days,
+                    )
+                record(conn, {
+                    "canonical_key": ck, "number": item_number, "title": item_title, "ok": False,
+                    "reason_code": reason_code, "error": error, "next_step": next_step,
+                    "cooldown_days": cooldown_days, "blocked_providers": blocked_providers,
+                    "best_candidate": best_candidate,
+                })
 
     def auto_list_tasks(self, *, limit: int = 50) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 50)))
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT id, state, scope, total, done, ok_count, note, error, created_at, updated_at, finished_at "
+                "SELECT id, state, scope, total, done, ok_count, note, error, results_json, "
+                "created_at, updated_at, finished_at "
                 "FROM subtitle_auto_tasks ORDER BY id DESC LIMIT ?",
                 (lim,),
             ).fetchall()
             active = int(uconn.execute("SELECT COUNT(*) FROM subtitle_auto_tasks WHERE state IN ('queued','running')").fetchone()[0])
-        return {"items": [dict(r) for r in rows], "active": active}
+        items = []
+        for r in rows:
+            d = dict(r)
+            try:
+                results = json.loads(d.pop("results_json", "[]") or "[]")
+            except (ValueError, TypeError):
+                results = []
+            d["summary"] = _summarize_batch_results(results if isinstance(results, list) else [])
+            items.append(d)
+        return {"items": items, "active": active}
 
     def auto_get_task(self, task_id: int) -> dict[str, Any]:
         with self.db.user_db() as uconn:
@@ -4154,7 +4516,39 @@ class SubtitlePlotService:
         if not row:
             raise FileNotFoundError(f"任务 #{task_id} 不存在")
         d = dict(row)
-        d["results"] = json.loads(d.pop("results_json", "[]") or "[]")
+        raw_results = json.loads(d.pop("results_json", "[]") or "[]")
+        results = raw_results if isinstance(raw_results, list) else []
+        # Legacy rows only stored canonical_key/ok; fill display fields when the catalog knows them.
+        missing_cks = {
+            str(item.get("canonical_key") or "")
+            for item in results
+            if isinstance(item, dict) and item.get("canonical_key") and not item.get("number")
+        }
+        catalogs: dict[str, tuple[str, str]] = {}
+        if missing_cks:
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" for _ in missing_cks)
+                for ck, num, title in cconn.execute(
+                    f"SELECT canonical_key, number, title FROM catalog_items WHERE canonical_key IN ({ph})",
+                    tuple(missing_cks),
+                ):
+                    catalogs[str(ck)] = (str(num or ck), str(title or ""))
+        enriched: list[dict[str, Any]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                enriched.append(item)
+                continue
+            row_item = dict(item)
+            ck = str(row_item.get("canonical_key") or "")
+            known = catalogs.get(ck)
+            if known:
+                if not row_item.get("number"):
+                    row_item["number"] = known[0]
+                if "title" not in row_item or row_item.get("title") is None:
+                    row_item["title"] = known[1]
+            enriched.append(row_item)
+        d["results"] = enriched
+        d["summary"] = _summarize_batch_results(results)
         return d
 
     def auto_cancel_task(self, task_id: int) -> dict[str, Any]:
@@ -4377,14 +4771,37 @@ class SubtitlePlotService:
                 cached = self._plot_tags_summary_cache = (time.monotonic() + 300, summary, version)
 
             ql = (q or "").strip().lower()
-            filtered = [
-                raw_item
-                for raw_item in cached[1]
-                if (include_candidates or raw_item["status"] == "custom" or (
-                    raw_item["status"] in ("seed", "promoted") and not is_noisy_plot_tag(raw_item["tag"])
-                ))
-                and (not ql or ql in str(raw_item.get("tag") or "").lower())
-            ]
+            if ql:
+                # Explicit search: search across ALL non-noisy plot tags (including long-tail candidates)
+                # so zero tags are lost when searching while default browse stays curated.
+                filtered = [
+                    raw_item
+                    for raw_item in cached[1]
+                    if ql in str(raw_item.get("tag") or "").lower()
+                    and (
+                        include_candidates
+                        or raw_item["status"] == "custom"
+                        or not is_noisy_plot_tag(raw_item["tag"])
+                    )
+                ]
+            elif include_candidates:
+                filtered = list(cached[1])
+            else:
+                # Default curated plaza: show custom + seed + high-signal promoted tags (film_count >= 5
+                # when library is rich; falls back gracefully for smaller libraries).
+                base_curated = [
+                    raw_item
+                    for raw_item in cached[1]
+                    if raw_item["status"] == "custom"
+                    or (raw_item["status"] in ("seed", "promoted") and not is_noisy_plot_tag(raw_item["tag"]))
+                ]
+                strict_curated = [
+                    raw_item
+                    for raw_item in base_curated
+                    if raw_item["status"] in ("custom", "seed")
+                    or int(raw_item.get("film_count") or 0) >= 5
+                ]
+                filtered = strict_curated if len(strict_curated) >= 24 else base_curated
             total = len(filtered)
             off = max(0, int(offset or 0))
             lim = max(1, min(500, int(limit or 80)))
@@ -4782,18 +5199,91 @@ class SubtitlePlotService:
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                 (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
             )
-        return {"ok": True, **cur}
+        triggered = False
+        if cur.get("warm_mode") == "backfill" and not getattr(self, "_chap_bf_running", False):
+            llm = getattr(self, "llm", None)
+            llm_ready = bool(
+                llm
+                and llm.is_configured("plot_split")
+                and not getattr(llm.cfg, "paused", False)
+                and not getattr(llm, "_circuit_tripped", False)
+            )
+            window_ok = (not cur.get("offpeak_only")) or (
+                hasattr(llm, "in_offpeak_window") and llm.in_offpeak_window()
+            )
+            if llm_ready and window_ok:
+                try:
+                    est = self._estimate_chapters(10)
+                    if int(est.get("pending_total") or 0) > 0:
+                        self.start_chapters_backfill(limit=10)
+                        triggered = True
+                except Exception:
+                    pass
+        return {"ok": True, **cur, "triggered": triggered}
 
     def estimate_chapters_backfill(self, *, limit: int = 20) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 20)))
         return self._estimate_cache.get_or_create(
             (lim,), lambda: self._estimate_chapters(lim),
-            version=self.db.version("catalog_items", "media_chapters", "plot_tags", "app_settings"),
+            version=self.db.version("catalog_items", "catalog_sources", "watch_later", "media_chapters", "plot_tags", "app_settings"),
         )
 
+    def _chapters_cooldown_keys(self, uconn: Any, *, cooldown_days: int = 7) -> tuple[set[str], set[str], set[str]]:
+        """Return (done_ok_cks, permanent_skip_cks, recent_no_sub_cks)."""
+        import datetime as _dt
+
+        cutoff = (
+            _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=cooldown_days)
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        done_ok: set[str] = set()
+        no_plot: set[str] = set()
+        no_sub_recent: set[str] = set()
+        for ck, st, upd in uconn.execute(
+            "SELECT canonical_key, status, updated_at FROM media_chapters"
+        ).fetchall():
+            k = str(ck or "")
+            if not k:
+                continue
+            status = str(st or "")
+            if status == "ok":
+                done_ok.add(k)
+            elif status == "no_plot":
+                no_plot.add(k)
+            elif status == "no_sub" and str(upd or "") >= cutoff:
+                no_sub_recent.add(k)
+        return done_ok, no_plot, no_sub_recent
+
+    def _keys_with_known_subtitles(self, uconn: Any, cconn: Any) -> set[str]:
+        """Fast DB-only check for items that already have cached or companion subtitles."""
+        known: set[str] = set()
+        for sql in (
+            "SELECT DISTINCT canonical_key FROM subtitle_item",
+            "SELECT DISTINCT canonical_key FROM subtitle_owned",
+        ):
+            try:
+                for (ck,) in uconn.execute(sql).fetchall():
+                    if ck:
+                        known.add(str(ck))
+            except Exception:
+                pass
+        try:
+            for (ck,) in cconn.execute(
+                "SELECT DISTINCT ci.canonical_key FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "WHERE cs.has_external_sub = 1"
+            ).fetchall():
+                if ck:
+                    known.add(str(ck))
+        except Exception:
+            pass
+        return known
+
     def _estimate_chapters(self, lim: int) -> dict[str, Any]:
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
+        eligible_owned = auto_queue_eligible_keys(self.db)
         with self.db.user_db() as uconn:
-            done_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
+            done_cks, no_plot_cks, no_sub_recent = self._chapters_cooldown_keys(uconn)
             active_tags = int(
                 uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status IN ('seed', 'custom', 'promoted')").fetchone()[0]
             )
@@ -4801,12 +5291,24 @@ class SubtitlePlotService:
                 uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status = 'candidate'").fetchone()[0]
             )
         with self.db.catalog_db() as cconn:
-            eligible_total = done_eligible = 0
+            eligible_total = done_eligible = excluded_unowned = no_sub_cooldown = 0
+            pending_total = 0
             for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items"):
-                if is_auto_plot_split_eligible(ct):
-                    eligible_total += 1
-                    done_eligible += ck in done_cks
-        pending_total = eligible_total - done_eligible
+                if not is_auto_plot_split_eligible(ct):
+                    continue
+                k = str(ck)
+                if k not in eligible_owned:
+                    excluded_unowned += 1
+                    continue
+                eligible_total += 1
+                if k in done_cks:
+                    done_eligible += 1
+                elif k in no_plot_cks:
+                    continue
+                elif k in no_sub_recent:
+                    no_sub_cooldown += 1
+                else:
+                    pending_total += 1
         batch_count = min(lim, pending_total)
         # Typical chapter split consumes ~1,600 tokens (~¥0.002 on DeepSeek/Gemini Flash)
         est_tokens = batch_count * 1600
@@ -4816,6 +5318,8 @@ class SubtitlePlotService:
             "eligible_total": eligible_total,
             "done_total": done_eligible,
             "pending_total": pending_total,
+            "excluded_unowned": excluded_unowned,
+            "no_sub_cooldown": no_sub_cooldown,
             "batch_count": batch_count,
             "est_tokens": est_tokens,
             "est_cny": est_cny,
@@ -4824,8 +5328,12 @@ class SubtitlePlotService:
             "policy": self.get_chapters_policy(),
         }
 
-    def start_chapters_backfill(self, *, limit: int = 20, force: bool = False) -> dict[str, Any]:
-        """Background batch chapter analysis with cancel switch, rolling log & live progress."""
+    def start_chapters_backfill(
+        self, *, limit: int = 20, force: bool = False, auto_find_subtitles: bool = True
+    ) -> dict[str, Any]:
+        """Background batch chapter analysis with ownership gate, subtitle-first priority & no_sub cooldown."""
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
         if getattr(self, "_chap_bf_running", False):
             return {"ok": True, "already_running": True, **self.get_chapters_backfill_status()}
         self._chap_bf_stop = threading.Event()
@@ -4837,6 +5345,7 @@ class SubtitlePlotService:
             "ok_count": 0,
             "skipped": 0,
             "errors": 0,
+            "subtitles_found": 0,
             "current_number": "",
             "current_stage": "准备待拆列表",
             "last_error": "",
@@ -4844,16 +5353,29 @@ class SubtitlePlotService:
             "started_at": utc_now_iso(),
         }
         lim = max(1, min(200, int(limit or 20)))
+        eligible_owned = auto_queue_eligible_keys(self.db)
 
         with self.db.user_db() as uconn:
-            done_cks = set() if force else {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
-        with self.db.catalog_db() as cconn:
-            all_rows = [
-                (str(ck), str(num or ck))
-                for ck, num, ct in cconn.execute("SELECT canonical_key, number, content_type FROM catalog_items ORDER BY id DESC")
-                if is_auto_plot_split_eligible(ct)
-            ]
-        targets = [(ck, num) for ck, num in all_rows if ck not in done_cks][:lim]
+            if force:
+                skip_cks: set[str] = set()
+            else:
+                done_cks, no_plot_cks, no_sub_recent = self._chapters_cooldown_keys(uconn)
+                skip_cks = done_cks | no_plot_cks | no_sub_recent
+            with self.db.catalog_db() as cconn:
+                known_subs = self._keys_with_known_subtitles(uconn, cconn)
+                raw_rows = [
+                    (str(ck), str(num or ck))
+                    for ck, num, ct in cconn.execute(
+                        "SELECT canonical_key, number, content_type FROM catalog_items ORDER BY id DESC"
+                    )
+                    if is_auto_plot_split_eligible(ct)
+                    and str(ck) in eligible_owned
+                    and str(ck) not in skip_cks
+                ]
+        # Priority: items that already have subtitles first, then owned items needing subtitle lookup
+        with_sub_rows = [r for r in raw_rows if r[0] in known_subs]
+        without_sub_rows = [r for r in raw_rows if r[0] not in known_subs]
+        targets = (with_sub_rows + without_sub_rows)[:lim]
         self._chap_bf_state["total"] = len(targets)
 
         def _append_log(line: str) -> None:
@@ -4865,6 +5387,8 @@ class SubtitlePlotService:
                 del logs[:-8]
 
         def _run() -> None:
+            online_sub_attempts = 0
+            max_online_sub_attempts = 8
             try:
                 for ck, num in targets:
                     if self._chap_bf_stop.is_set():
@@ -4872,6 +5396,34 @@ class SubtitlePlotService:
                         _append_log("已停止剩余任务")
                         break
                     self._chap_bf_state["current_number"] = num
+                    tried_sub_fetch = False
+                    if auto_find_subtitles and ck not in known_subs:
+                        try:
+                            cues_now, _sha, _ao = self.load_cues(ck)
+                        except Exception:
+                            cues_now = []
+                        if len(cues_now) < MIN_PLOT_LINES:
+                            self._chap_bf_state["current_stage"] = "先查找字幕"
+                            got_sub = False
+                            try:
+                                ext = self.extract_embedded_soft_sub(ck)
+                                if ext and ext.get("ok"):
+                                    got_sub = True
+                                    self._chap_bf_state["subtitles_found"] += 1
+                                    _append_log(f"{num} · 已提取内嵌字幕")
+                            except Exception:
+                                pass
+                            if not got_sub and online_sub_attempts < max_online_sub_attempts and not self._chap_bf_stop.is_set():
+                                online_sub_attempts += 1
+                                tried_sub_fetch = True
+                                try:
+                                    mres = self.auto_match_one(ck, stop_event=self._chap_bf_stop)
+                                    if mres and mres.get("ok") and mres.get("saved"):
+                                        got_sub = True
+                                        self._chap_bf_state["subtitles_found"] += 1
+                                        _append_log(f"{num} · 在线补齐字幕成功")
+                                except Exception:
+                                    pass
                     self._chap_bf_state["current_stage"] = "读取字幕并拆解章节"
                     try:
                         res = self.analyze_chapters(ck, force=force)
@@ -4882,6 +5434,8 @@ class SubtitlePlotService:
                         else:
                             self._chap_bf_state["skipped"] += 1
                             reason = str(res.get("reason") or res.get("message") or "暂无可用字幕")[:32]
+                            if tried_sub_fetch and "字幕" in reason:
+                                reason = "暂无字幕（已尝试在线匹配）"
                             _append_log(f"{num} · 跳过（{reason}）")
                     except Exception as exc:
                         self._chap_bf_state["errors"] += 1

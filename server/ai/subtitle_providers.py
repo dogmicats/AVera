@@ -32,6 +32,7 @@ from server.plugins.site_adapters import sites
 from server.ai import subtitle_evidence as language
 
 from server.config import ProxyRouter
+from server.db.canonical import code_matches_text
 from server.db.connection import utc_now_iso
 
 META_ONLY_REASON = "未下载校验正文（仅标题初筛，上限 82 分）"
@@ -127,7 +128,7 @@ def match_confidence(number: str, title: str, cand: dict[str, Any]) -> tuple[int
     cnorm = _norm_alnum(cname)
     tnorm = _norm_alnum(title)
 
-    if num and num in cnorm:
+    if (num and num in cnorm) or code_matches_text(number, cname):
         score += 60
         reasons.append(f"番号匹配 {number}")
     elif len(num) >= 6 and tnorm and num[:5] in cnorm:
@@ -417,6 +418,7 @@ class SubtitleProvider(ABC):
     display_name: str = ""
     note: str = ""
     enabled_by_default: bool = True
+    daily_quota: bool = False
 
     def __init__(
         self,
@@ -871,6 +873,9 @@ class SubtitleProviderRegistry:
 
     def register(self, provider: SubtitleProvider) -> None:
         self._providers[provider.provider_id] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        self._providers.pop(provider_id, None)
 
     def get(self, provider_id: str) -> SubtitleProvider | None:
         return self._providers.get(provider_id)

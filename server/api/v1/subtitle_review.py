@@ -7,8 +7,9 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from server.ai.avsubtitles_site import _canonical_number, _id
+from server.ai.avsubtitles_site import _canonical_number
 from server.api.v1.router import get_ctx, require_user
+from server.db.canonical import codes_equivalent
 from server.domains.file_facts import details
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
@@ -24,7 +25,7 @@ class Query(BaseModel):
 
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    op: Literal["retry", "check", "save"]
+    op: Literal["retry", "check", "save", "quick_save"]
     key: str = Field(min_length=1, max_length=100)
 
 
@@ -79,7 +80,7 @@ def _meta(ctx, user, query):
             len(durations) == 1 and not any(e.get("part_number") for e in evidence.values())) else 0
     q = q or meta["number"]
     if (re.fullmatch(r"(?i)[a-z0-9]{2,16}(?:[-_]\w+)*[-_]\d{2,10}", meta["number"])
-            and _id(q) != _id(meta["number"])):
+            and not codes_equivalent(q, meta["number"])):
         raise ValueError("这个编号与当前作品不同。请切换影片，或在字幕工作台临时试查。")
     return meta, q
 
