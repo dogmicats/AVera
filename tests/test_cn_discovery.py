@@ -397,3 +397,90 @@ def test_public_avatar_id_and_media_boundaries(api, monkeypatch):
     monkeypatch.setattr(identity, "_request", lambda *_: dict(success=True, response=[profile]))
     with pytest.raises(identity.Conflict):
         identity._fansly(service, "springlight", "123456", "springlight")
+
+
+def test_public_profile_requires_exact_backlink(api, monkeypatch):
+    from server.ingest import cn_identity as identity
+    _, ctx = api
+    user = dict(id="123456", screen_name="springlight", protected=False,
+                avatar_url="https://pbs.twimg.com/profile_images/1234/avatar_normal.jpg")
+    monkeypatch.setattr(identity, "_request", lambda *_: dict(user=user))
+    for url in ("", "https://onlyfans.com/springlight2", "https://onlyfans.com.evil.test/springlight",
+                "https://example.org/?redirect=https://onlyfans.com/springlight"):
+        user["website"] = {"url": url}
+        with pytest.raises(identity.Conflict):
+            identity._twitter(ctx.creator_visuals, "springlight", "", "springlight")
+    user["website"] = {"url": "https://onlyfans.com/SpringLight/"}
+    assert identity._twitter(ctx.creator_visuals, "springlight", "", "springlight")[0] == "x:123456"
+
+
+def test_automatic_avatar_yields_to_edit_or_disable(api, monkeypatch):
+    from server.ingest import cn_identity as identity
+    from server.domains.creators import ingest_creator_trends
+    _, ctx = api
+    service = ctx.creator_visuals
+    monkeypatch.setattr(identity, "PUBLIC", {})
+    ingest_creator_trends(ctx.db, [dict(canonical_name="SpringLight", kind="onlyfans", platform="OnlyFans")],
+                           source_kind="live_trend", source_plugin="builtin_live_trends")
+    creator_public.remember(ctx.db, [dict(hash=str(i)*40, title=f"OnlyFans - SpringLight - Season {i}",
+                                           size_text="", pub_date="") for i in (1, 2)])
+    with ctx.db.user_db() as conn:
+        directory.put(conn, identity.ENABLED, True)
+
+    def disable(*args, **kwargs):
+        with ctx.db.user_db() as conn:
+            directory.put(conn, identity.ENABLED, False)
+        return "x:123456", "unused"
+
+    monkeypatch.setattr(identity, "_twitter", disable)
+    monkeypatch.setattr(service, "_cache_candidate", lambda *a, **k: pytest.fail("disabled"))
+    assert identity.refresh(ctx.db, service)["state"] == "off"
+    with ctx.db.user_db() as conn:
+        directory.put(conn, identity.ENABLED, True)
+    monkeypatch.setattr(identity, "_twitter", lambda *a, **kw: ("x:123456", "unused"))
+
+    def edit(*a, **kw):
+        with ctx.db.user_db() as conn:
+            conn.execute("UPDATE creator_discover_entries SET avatar_url='manual-change' "
+                         "WHERE canonical_name='SpringLight'")
+        return "discard", 0
+
+    monkeypatch.setattr(service, "_cache_candidate", edit)
+    assert identity.refresh(ctx.db, service)["confirmed"] == 0
+    with ctx.db.user_db() as conn:
+        assert conn.execute("SELECT avatar_url FROM creator_discover_entries WHERE canonical_name='SpringLight'").fetchone()[0] == "manual-change"
+
+
+def test_verified_fallback_requires_fresh_stable_account(api, monkeypatch):
+    import time
+    from server.ingest import cn_identity as identity
+    from server.domains import creators
+    _, ctx = api
+    svc = ctx.creator_visuals
+    profile = dict(canonical_name="SpringLight", kind="twitter_creator", platform="X", handles=[])
+    monkeypatch.setattr(creators, "load_cn_creators_seed", lambda: [profile])
+    monkeypatch.setattr(identity, "PUBLIC", {"SpringLight": ("SpringLight", "123456", "", "")})
+    creators.ingest_creator_trends(ctx.db, [profile], source_kind="curated")
+    with ctx.db.user_db() as conn:
+        directory.put(conn, identity.ENABLED, True)
+    now = int(time.time())
+    fallback = dict(screen_name="SpringLight", id="123456", protected=False, fetched_on=now,
+                    profile_image_url="https://pbs.twimg.com/profile_images/1234/avatar_normal.jpg")
+    primary = {}
+    calls = []
+
+    def fetch(url, limit):
+        calls.append(url)
+        if url == "https://api.fxtwitter.com/SpringLight":
+            return (200, {}, json.dumps({"user": primary}).encode()) if primary else (404, {}, b"")
+        assert url == "https://api.vxtwitter.com/SpringLight"
+        return 200, {}, json.dumps(fallback).encode()
+
+    monkeypatch.setattr(svc, "_fetch", fetch)
+    monkeypatch.setattr(svc, "_cache_candidate", lambda *a, **kw: ("photo", 0))
+    assert identity.refresh(ctx.db, svc)["confirmed"] == 1 and len(calls) == 2
+    primary.update(fallback, id="999999")
+    assert identity.refresh(ctx.db, svc, clock=lambda: now + 90000)["confirmed"] == 0 and len(calls) == 3
+    fallback.update(fetched_on=now - 8*86400)
+    with pytest.raises(ValueError):
+        identity._twitter(svc, "SpringLight", "123456", "SpringLight", backup=True)
