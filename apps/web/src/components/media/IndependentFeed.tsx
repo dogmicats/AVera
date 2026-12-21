@@ -165,7 +165,7 @@ export function IndependentFeed({admin, viewer, children}: {
                 onClick={()=>config.mutate('portraits')}>{data.portraits?'关闭':'开启'}第三方头像与封面</button>
             </div>
             <p className="text-[var(--text-dim)] leading-relaxed">
-              来源：用公开榜单账号核对 OnlyFinds 和 OnlySeeka，用内置名单在白露 COS 社查作品封面。不会发送私人搜索；作品封面不会当作头像使用。
+              来源：用公开榜单账号核对 OnlyFinds 和 OnlySeeka，用内置名单在白露 COS 社、图鉴社查作品封面。不会发送私人搜索。作品封面不会当作头像使用。
             </p>
           </div>}
           {config.isError&&<p role="alert" className="md:col-span-2 text-[var(--accent)]">保存失败，请稍后重试</p>}
