@@ -98,7 +98,7 @@ def _idle(data, cfg, *, plugin_attest=None, order_attest=None):
             raise Ineligible("原端口仍在使用，请检查已运行的服务。") from None
 
 
-def _grant(data, *, plugin_attest=None, order_attest=None):
+def _permission(data):
     check_layout(data)
     private = data / "db/.signing_key"
     regular(private, 512)
@@ -111,6 +111,17 @@ def _grant(data, *, plugin_attest=None, order_attest=None):
         raise Ineligible("许可已过期、已撤销或与此安装不符。请回到原版本重新准备接入。") from None
     if not administrator(data / "db/user.db", grant["owner"], grant["session"]):
         raise Ineligible("原管理员授权已失效，请回到原版本重新准备接入。")
+    return grant
+
+
+def _grant(data, *, plugin_attest=None, order_attest=None, portable_request=None):
+    grant = _permission(data)
+    if portable_request is not None:
+        cfg = grant["config"]
+        if (grant["request"] != portable_request or data.name != "data"
+                or cfg["host"] != "127.0.0.1" or cfg["port"] != 8780
+                or os.path.lexists(data.parent / ".avera-instance")):
+            raise Ineligible("本机许可或安装位置有变化，请回到原版本重新准备接入。")
     _idle(data, grant["config"], plugin_attest=plugin_attest, order_attest=order_attest)
     return grant
 
@@ -184,10 +195,14 @@ def _guard_placement(data, repo):
 
 def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=None,
           apply=False, zone="UTC", feed=None, reserve=1024**3, slot_limit=32 * 1024**3,
-          plugin_attest=None, order_attest=None):
+          plugin_attest=None, order_attest=None, portable_request=None):
     """Inspection by default. A failed check never replaces or initializes the old data."""
-    from .installer import initialize, Installation, architecture
+    from .installer import initialize, Installation, architecture, _write
 
+    if portable_request is not None and (
+            not apply or origin != data.parent / "app/initial" or executable != data.parent / "runtime/python.exe"
+            or not feed or not isinstance(portable_request, str) or len(portable_request) != 32):
+        raise Ineligible("请使用同一目录内配套的本机安装器接入。")
     root = _guard_placement(data, origin)
     edition, release = read_release(origin, target, Ed25519PublicKey.from_public_bytes(pubkey), architecture())
     lease = root.with_suffix(".avera-lease")
@@ -196,7 +211,11 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
     regular(lease, 8)
     try:
         with claim_lock(data) as held:
-            grant = _grant(data, plugin_attest=plugin_attest, order_attest=order_attest)
+            def current_grant():
+                return _grant(data, plugin_attest=plugin_attest, order_attest=order_attest,
+                              portable_request=portable_request)
+
+            grant = current_grant()
             info = _payload(data, grant)
             if grant["version"] != edition.version:
                 raise Ineligible("请先用与运行中程序相同的签名版本接入，升级可在接入后安排。")
@@ -212,6 +231,11 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
             with _setup(root) as stage:
                 initialize(stage, pubkey, origin, target, host=info["host"], port=info["port"],
                            name=info["name"], zone=zone, feed=feed, reserve=reserve, slot_limit=slot_limit)
+                if portable_request is not None:
+                    settings = stage / "installation.json"
+                    config = json.loads(settings.read_bytes())
+                    config.update(portable=target, offline=False)
+                    _write(settings, config)
                 manager = Installation(stage, plugin_attest=plugin_attest, order_attest=order_attest,
                                        **({"executable": executable} if executable else {}))
                 rt = manager.runtime
@@ -243,7 +267,7 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
                 _validate_schema(trial, release, grant)
                 if _inventory(trial) != _inventory(data):
                     raise Ineligible("试运行时片库、个人记录或任务核对失败。请保留原安装，检查配套程序。")
-                if (grant != _grant(data, plugin_attest=plugin_attest, order_attest=order_attest)
+                if (grant != current_grant()
                         or _source_signature(data) != baseline
                         or _guard_placement(data, origin) != root):
                     raise Ineligible("准备期间资料或授权有变化，已保留原安装。请重新检查。")
@@ -259,7 +283,7 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
                 atomic(stage / "enrollment-pending", proof.encode())
                 sync_dir(stage)
                 with _reserve(data):
-                    if (_grant(data) != grant or _source_signature(data) != baseline
+                    if (_grant(data, portable_request=portable_request) != grant or _source_signature(data) != baseline
                             or _guard_placement(data, origin) != root or stage.resolve() != stage
                             or not os.path.samestat(lease.lstat(), held)):
                         raise Ineligible("交接前原安装有变化，请再次检查。")

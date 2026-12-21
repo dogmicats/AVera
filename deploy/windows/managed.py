@@ -14,10 +14,13 @@ import shutil
 import sys
 import time
 
-from deploy.upgrade.adopt import _setup, _source_signature
+from cryptography.exceptions import InvalidSignature
+
+from deploy.upgrade.adopt import Ineligible, _permission, _setup, _source_signature, adopt
 from deploy.upgrade.installer import Installation, initialize, _write
 from deploy.upgrade.locks import exclusive
 from deploy.upgrade.packages import regular, sync_dir
+from deploy.upgrade.recovery import verify
 from deploy.upgrade.runtime import _data, _schema, _swap, check_port
 from deploy.upgrade.supervisor import recovery_wait
 from server.config import AveraSettings
@@ -95,7 +98,26 @@ def _finish(root: Path, seed):
     marker = install / "portable-pending"
     if _present(token) and _data(token) != identity:
         raise ValueError("different tray")
-    if _present(marker):
+    if "enrollment_proof" in conf:
+        if _present(marker) or _present(install / "initial-data") or _present(install / "first-boot.json"):
+            raise ValueError("conflicting installations")
+        if not _present(token):
+            # The directory rename committed, but the tray might have exited
+            # before recording its identity. Never recreate it after first use.
+            pending = install / "enrollment-pending"
+            regular(pending, 64)
+            expected = conf["enrollment_proof"]
+            snapshot = install / "enrollment"
+            saved = verify(snapshot, snapshot / "original", expected)
+            if (pending.read_bytes() != expected.encode() or saved["previous"] != seed["target"]
+                    or _data(install / "active.json") != dict(target=seed["target"], checkpoint="", previous="")
+                    or saved["settings"] != dict(instance=conf["instance"], source=_source_signature(data))
+                    or _present(token)):
+                raise ValueError("different enrollment")
+            # The server independently checks this proof under the database
+            # locks immediately before the first managed writer starts.
+            _write(token, identity)
+    elif _present(marker):
         proof = _data(marker)
         source = install / "initial-data"
         pending = _present(source)
@@ -114,7 +136,34 @@ def _finish(root: Path, seed):
         raise ValueError("installation identity missing")
 
 
-def select(root: Path, host: str, restore: bool):
+def _offer_enrollment(root, confirm):
+    data = root / "data"
+    if not _present(data / "db/.update-enrollment"):
+        return False
+    seed = _seed(root)
+    if seed["offline"]:
+        return False
+    try:
+        grant = _permission(data)
+    except Ineligible:
+        return False  # An expired or revoked grant must not block the old launch path.
+    cfg = grant["config"]
+    if cfg["host"] != "127.0.0.1" or cfg["port"] != 8780 or confirm() is not True:
+        return False
+    if _seed(root) != seed:
+        raise Ineligible("安装包已经变化，请重新打开原安装器。")
+    try:
+        report = adopt(data, bytes.fromhex(seed["key"]), root / "app/initial", seed["target"],
+                       executable=root / "runtime/python.exe", apply=True, zone=seed["zone"],
+                       feed=seed["feed"], portable_request=grant["request"])
+    except InvalidSignature:
+        raise Ineligible("安装包未通过验证，请使用原版配套的安装器。") from None
+    if not report["installed"]:
+        raise ValueError("unconfirmed enrollment")
+    return True
+
+
+def select(root: Path, host: str, restore: bool, *, confirm=None):
     if root.resolve() != root or host not in ("127.0.0.1", "127.0.0.4"):
         raise ValueError("not a local installation")
     data = root / "data"
@@ -123,12 +172,16 @@ def select(root: Path, host: str, restore: bool):
     if not _present(install):
         if _present(root / ".avera-instance") or _present(install.with_suffix(".avera-preparing")):
             raise ValueError("installation missing or incomplete")
-        if legacy or restore:
+        if restore:
             return None
-        if _present(install.with_suffix(".avera-lease")):
-            raise ValueError("existing installation")
-        check_port(host, 8780)
-        _prepare(root, _seed(root))
+        if legacy:
+            if host != "127.0.0.1" or confirm is None or not _offer_enrollment(root, confirm):
+                return None
+        else:
+            if _present(install.with_suffix(".avera-lease")):
+                raise ValueError("existing installation")
+            check_port(host, 8780)
+            _prepare(root, _seed(root))
     elif restore:
         raise FileExistsError("paired installation")
     with exclusive(install):
@@ -216,8 +269,16 @@ def supervise(app, commands, notify, *, interval=2.0):
             time.sleep(.15)
 
 
-def run(root, host, restore):
-    app = select(root, host, bool(restore))
+def _confirm_enrollment():
+    print("AVERA_ENROLL_OFFER", flush=True)
+    answer = sys.stdin.buffer.readline(24).strip()
+    if answer not in (b"enroll", b"legacy"):
+        raise SystemExit(0)  # Closed tray or a pending exit is never consent.
+    return answer == b"enroll"
+
+
+def run(root, host, restore, *, offer=False):
+    app = select(root, host, bool(restore), confirm=_confirm_enrollment if offer else None)
     if app is None:
         if _seed(root)["offline"]:
             os.environ.update(AVERA_DISABLE_BG_PREWARM="1", AVERA_SANDBOX_MODE="1")

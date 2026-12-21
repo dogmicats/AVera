@@ -27,16 +27,17 @@ STATUS = "/api/v1/update/server"
 
 
 @pytest.fixture()
-def portable(tmp_path, monkeypatch):
+def portable(tmp_path, monkeypatch, request):
     for name in ("AVERA_UPGRADE_CONNECTION", "AVERA_SIGNING_SECRET", "AVERA_CORS_ORIGINS", "AVERA_TRUSTED_PROXIES"):
         monkeypatch.delenv(name, raising=False)
-    base = tmp_path.resolve() / "existing data"
+    tray = getattr(request, "param", None) == "tray"
+    base = tmp_path.resolve() / ("data" if tray else "existing data")
     for k in ("db", "assets", "plugins"):
         (base / k).mkdir(parents=True, mode=0o700)
     secret = secrets.token_hex(32)
     (base / "db/.signing_key").write_text(secret)
     settings = AveraSettings(db_dir=base/"db", assets_dir=base/"assets", plugins_dir=base/"plugins",
-                             port=_port(), host="127.0.0.1", signing_secret=secret, server_name="Test",
+                             port=8780 if tray else _port(), host="127.0.0.1", signing_secret=secret, server_name="Test",
                              discovery_enabled=False, discovery_mdns_enabled=False)
     # A miniature installed *program*, independent of any developer build output.
     program = base.parent / "program"

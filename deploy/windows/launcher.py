@@ -81,6 +81,21 @@ def local_server(app, settings):
     ))
 
 
+def _legacy_layout(data: Path) -> None:
+    """Older portable backups with no extensions may contain only db and assets."""
+    try:
+        if (data.name != "data" or data.resolve() != data or data.is_mount()
+                or {entry.name for entry in data.iterdir()} != {"db", "assets"}):
+            return
+        for path in (data / "db", data / "assets"):
+            if path.resolve() != path or not path.is_dir() or path.is_mount():
+                return
+        (data / "plugins").mkdir(mode=0o700)
+    except OSError:
+        # Lack of permission to add an empty slot must not prevent legacy use.
+        print("未能在本机资料目录准备扩展位置。请保留原启动方式，检查写入权限。", file=sys.stderr)
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[3]
     restore = os.environ.pop("AVERA_RESTORE_FROM", "") if "--restore" in sys.argv else ""
@@ -104,10 +119,16 @@ def main() -> int:
         from deploy.windows.managed import recovery_check
         sys.stdout.reconfigure(encoding="utf-8")
         return recovery_check(root)
+    offer = "--offer-enrollment" in sys.argv
+    if offer and sys.argv[1:] != ["--managed", "--offer-enrollment"]:
+        return 17
     if "--managed" in sys.argv:
         try:
-            from deploy.windows.managed import run
-            code = run(root, host, restore)
+            from deploy.windows.managed import run, Ineligible
+            try:
+                code = run(root, host, restore, offer=offer)
+            except Ineligible:
+                return 20 if offer and not (root / ".data.avera-service").exists() else 17
             if code is not None:
                 return code
         except FileExistsError:
@@ -137,7 +158,10 @@ def main() -> int:
         from server.config import AveraSettings
 
         settings = AveraSettings.from_env()
-        server = local_server(create_app(settings), settings)
+        app = create_app(settings)
+        if "--managed" in sys.argv and host == "127.0.0.1":
+            _legacy_layout(root / "data")
+        server = local_server(app, settings)
         finished = threading.Event()
 
         def supervise():

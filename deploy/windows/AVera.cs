@@ -179,6 +179,8 @@ internal static class AVera {
                     };
                     if (isolated) child.StartInfo.Arguments += " --isolated";
                     if (managed) child.StartInfo.Arguments += " --managed";
+                    if (managed && !quiet && !isolated && source == null)
+                        child.StartInfo.Arguments += " --offer-enrollment";
                     if (source != null) {
                         child.StartInfo.Arguments += " --restore";
                         child.StartInfo.EnvironmentVariables["AVERA_RESTORE_FROM"] = source;
@@ -210,7 +212,7 @@ internal static class AVera {
                     child.Start();
                     child.BeginOutputReadLine();
                     child.BeginErrorReadLine();
-                    bool requested = !quiet, shown = false;
+                    bool requested = !quiet, shown = false, asked = false;
                     string last = null;
                     string homeLabel = isolated ? "AVera · 并排体验" : "AVera · 这台电脑";
                     tick.Interval = 160;
@@ -231,6 +233,29 @@ internal static class AVera {
                                 ? "AVera · 原端口被占用，空闲后自动恢复原版"
                                 : "AVera · 恢复暂停，请保留安装资料并腾出磁盘空间";
                             last = phase;
+                            return;
+                        }
+                        if (phase == "AVERA_ENROLL_OFFER" && !asked) {
+                            asked = true;
+                            tick.Stop();
+                            try {
+                                var choice = MessageBox.Show(
+                                    "管理员已在这台电脑上准备接入。现在启用本机更新助手吗？\r\n\r\n" +
+                                    "选“是”会先备份并检查原资料，不升级、不移动影片。\r\n" +
+                                    "选“否”仍按原方式启动，本次许可会失效。选“取消”先退出。",
+                                    "AVera · 接入本机更新助手", MessageBoxButtons.YesNoCancel,
+                                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                                if (quit.WaitOne(0) || choice == DialogResult.Cancel) {
+                                    stopping = true;
+                                    child.StandardInput.WriteLine("stop");
+                                } else {
+                                    bool join = choice == DialogResult.Yes;
+                                    tray.Text = join ? "AVera 正在备份并核对原资料" : "AVera 正在启动";
+                                    child.StandardInput.WriteLine(join ? "enroll" : "legacy");
+                                }
+                            } catch (IOException) {
+                                tray.Text = "AVera 正在退出";
+                            } finally { tick.Start(); }
                             return;
                         }
                         if (!ready) return;
@@ -271,6 +296,7 @@ internal static class AVera {
                         MessageBox.Show(child.ExitCode == 12
                             ? (isolated ? "已有并排体验在运行。请先从托盘退出该副本。"
                                 : "本机已有服务在运行。按住 Shift 再打开这份 AVera，可用独立目录并排体验。也可以从托盘退出旧版后再打开。")
+                            : child.ExitCode == 20 ? "本次未接入，原资料保留。请按原方式启动，核对任务、磁盘空间和配套安装包，再到「版本与更新」重新准备接入。"
                             : child.ExitCode == 15 ? "这里已经有 data，未覆盖任何记录。请把旧 data 拖到新解压、尚未启动过的程序上。"
                             : child.ExitCode == 16 ? "备份未能完整恢复，原件保留。请退出旧程序，检查磁盘空间，再拖入完整的 data 文件夹（不含链接目录）。"
                             : child.ExitCode == 17 ? "本机更新服务未能安全启动。请保留 data 和同目录的恢复资料，确认使用原安装目录、原启动方式和完整程序后重试。"
