@@ -2755,8 +2755,10 @@ def discover_popular_creators(
                                           or bool(visuals.cached_path(url)))
 
         from server.ingest.cn_identity import image_map
+        from server.ingest.cn_portraits import pictures
         with db.user_db() as user_conn:
             archive = image_map(user_conn, visuals, page)
+            secondary = pictures(user_conn, visuals, page)
         for item in page:
             item.pop("_rank")
             item["pin_key"] = uid("person", item["canonical_key"])
@@ -2772,6 +2774,14 @@ def discover_popular_creators(
         else:
             for item in page:
                 item.pop("_works", None)
+    for item in page:
+        fallback = secondary.get(item["canonical_key"])
+        if fallback and not item["avatar_url"] and not item["preview_images"]:
+            kind, image = fallback
+            if kind == "avatar":
+                item["avatar_url"] = image
+            else:
+                item["preview_images"] = [image]
     if visuals:
         missing = [p["canonical_key"] for p in page if not p["owned_count"] and
                    (not p["avatar_url"] or len(p["preview_images"]) < 2)]
