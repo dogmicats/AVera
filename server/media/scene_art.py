@@ -211,26 +211,42 @@ def scene_options(db, item_ids: Iterable[int]) -> dict[int, bool]:
     return possible
 
 
-def snap_local_frame(ctx, iid: int, at_ms: int) -> Path | None:
-    if at_ms <= 0:
+def _frame_path(ctx, iid: int, at_ms: int, revision: str) -> Path:
+    key = still_id(f"{revision}-{at_ms}")
+    return ctx.media_exp.frames_dir / "scenes" / f"v{SCENE_VERSION}-{iid}-{key}.jpg"
+
+
+def cached_frame(ctx, iid: int, at_ms: int, revision: str) -> Path | None:
+    dest = _frame_path(ctx, iid, at_ms, revision)
+    return dest if not dest.is_symlink() and inspect_file(dest) else None
+
+
+def snap_local_frame(ctx, iid: int, at_ms: int, *, edition=None) -> Path | None:
+    from server.domains.local_samples import local_revision
+
+    if at_ms < 0 or (at_ms == 0 and not edition):
         return None
-    with ctx.db.catalog_db() as conn:
-        sources = conn.execute("SELECT id FROM catalog_sources WHERE item_id=? LIMIT 2", (iid,)).fetchall()
-    if len(sources) != 1:
-        return None
-    resolved = resolve_local_item_video(ctx.db, iid, source_id=sources[0][0], exact=True)
-    if not resolved:
-        return None
-    sid, path, duration = resolved
+    if edition is None:
+        with ctx.db.catalog_db() as conn:
+            sources = conn.execute("SELECT id FROM catalog_sources WHERE item_id=? LIMIT 2", (iid,)).fetchall()
+        if len(sources) != 1:
+            return None
+        resolved = resolve_local_item_video(ctx.db, iid, source_id=sources[0][0], exact=True)
+        if not resolved:
+            return None
+        sid, path, duration = resolved
+    else:
+        sid, path, duration = edition.sid, edition.path, edition.duration
     if duration and at_ms >= duration * 1000:
         return None
-    folder = ctx.media_exp.frames_dir / "scenes"
     try:
-        st = path.stat()
-        key = f"{sid}-{st.st_mtime_ns}-{st.st_size}-{at_ms}"
-        dest = folder / f"v{SCENE_VERSION}-{iid}-{still_id(key)}.jpg"
-        if inspect_file(dest):
-            return dest
+        revision = local_revision(sid, path)
+        if edition and edition.revision != revision:
+            return None
+        if cached := cached_frame(ctx, iid, at_ms, revision):
+            return cached
+        dest = _frame_path(ctx, iid, at_ms, revision)
+        folder = dest.parent
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=folder, prefix=".scene-", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
@@ -241,7 +257,7 @@ def snap_local_frame(ctx, iid: int, at_ms: int) -> Path | None:
                 "-vf", "scale=640:480:force_original_aspect_ratio=decrease", "-q:v", "4",
                 "-f", "image2", "-vcodec", "mjpeg", "-y", str(tmp),
             ], mode="snap", timeout=5, wait_timeout=.7, check=True, stderr=subprocess.DEVNULL)
-            if not inspect_file(tmp):
+            if not inspect_file(tmp) or local_revision(sid, path) != revision:
                 return None
             with _CLEAN_LOCK:
                 tmp.replace(dest)

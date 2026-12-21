@@ -19,7 +19,7 @@ import httpx
 from PIL import Image
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -28,15 +28,15 @@ from fastapi.responses import FileResponse, RedirectResponse
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.ai import chapter_voice, story_shelf
-from server.auth import AuthPrincipal
+from server.auth import AuthPrincipal, SESSION_COOKIE_NAME
 from server.config import VERSION
 from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import BadFilterError
 from server.ingest.inventory import owned_condition
-from server.media import story_art
-from server.media.cloud_guard import is_library_cloud_mount
+from server.media import scene_art, story_art
+from server.media.cloud_guard import get_cloud_mount_scope, is_library_cloud_mount
 from server.media.streaming import direct_play_response
 from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
 from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
@@ -96,6 +96,13 @@ def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -
             ]
             res_path = request.url.path + (f"?{urlencode(kept)}" if kept else "")
             if ctx.signer.verify(res_path, int(exp_raw), sig):
+                if "reader" in request.query_params and (
+                    request.headers.get("authorization") or request.cookies.get(SESSION_COOKIE_NAME)
+                ):
+                    caller = ctx.auth.authenticate_request(request, enforce_csrf=False)
+                    if request.query_params["reader"] != str(caller.user_id):
+                        raise HTTPException(403, "账号已切换，请重新打开这一章。")
+                    return caller
                 return AuthPrincipal(user_id=1, username="signed_media", role="viewer", auth_mode="signed", scope="read")
             raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
         ct = request.query_params.get("ct", "").strip()
@@ -114,6 +121,47 @@ def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -
             principal.cast_item_id = int(token["item_id"]) if token.get("item_id") else None
             return principal
     return ctx.auth.authenticate_request(request, enforce_csrf=False)
+
+
+class _Reading(NamedTuple):
+    uid: int
+    allowed: set[str] | None
+    edition: story_art.LocalEdition | None
+
+    @property
+    def revision(self) -> str:
+        return self.edition.revision if self.edition else "still"
+
+    @property
+    def binding(self) -> str:
+        return f"reader={self.uid}&rev={self.revision}"
+
+
+def _reading(ctx, principal, cid, ck, reader=0, revision="") -> _Reading:
+    # A signed media URL can omit the session, but never grants a permanent library scope.
+    if principal.auth_mode == "signed":
+        if not revision or not 0 < reader < 2**63:
+            raise HTTPException(403, "插图链接已更新，请重新打开这一章。")
+        uid = reader
+    else:
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        uid = principal.user_id
+    with ctx.db.user_db() as db:
+        owner = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if not owner or owner["is_disabled"] or (principal.auth_mode == "cast" and not owner["can_cast"]):
+        raise HTTPException(403, "当前账号已无法查看，请重新登录。")
+    current = ctx.auth._row_to_principal(owner, auth_mode="read", scope="read")
+    assert_item_allowed(ctx, current, item_id=cid, canonical_key=ck)
+    allowed = resolve_allowed_library_keys(ctx, current)
+    scope = _Reading(uid, allowed, story_art.local_edition(ctx, cid, ck, allowed, uid))
+    if revision and scope.revision != revision:
+        raise HTTPException(409, "片源已变化，请重新打开这一章。")
+    return scope
+
+
+def _recheck(ctx, principal, cid, ck, old: _Reading) -> None:
+    if _reading(ctx, principal, cid, ck, old.uid, old.revision) != old:
+        raise HTTPException(409, "可用片源已变化，请重新打开这一章。")
 
 
 def annotation_list(ctx: AppContext, principal: AuthPrincipal, ck: str, file: str) -> dict[str, Any]:
@@ -346,107 +394,47 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _, ck = resolve_ck_by_id(ctx, item_id, _user.user_id)
         return ctx.discovery.get_item_cast(ck, user_id=_user.user_id)
 
-    def _chapter_frame_response(
-        ctx: AppContext,
-        cid: int,
-        ck: str,
-        idx: int,
-        t_ms: int = 0,
-        slot: int = 0,
-    ) -> Response:
-        """Serve real chapter/story frame: cached ffmpeg snap for local drives -> distinct still/fanart fallback (0 cloud hammering)."""
-        import json as _json
-        import shutil as _shutil
-        import subprocess as _sp
-
-        target_ms = max(0, int(t_ms or 0))
-        if target_ms <= 0:
-            ch_res = ctx.subtitles.get_chapters(ck)
-            if ch_res and ch_res.get("chapters"):
-                ch_list = ch_res["chapters"]
-                hit = next((c for c in ch_list if int(c.get("idx") or 0) == idx), None)
-                if hit is None and 1 <= idx <= len(ch_list):
-                    hit = ch_list[idx - 1]
-                if hit:
-                    target_ms = int(hit.get("thumb_ms") or hit.get("quote_ms") or hit.get("start_ms") or 0)
-
-        cache_dir = ctx.media_exp.frames_dir / "chapters" / str(cid)
-        cache_file = cache_dir / f"c{idx}_s{slot}_{target_ms}.jpg"
-        if cache_file.is_file() and cache_file.stat().st_size > 1024:
-            return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
-
-        # Step 1: Try fast single-frame seek ONLY on online LOCAL (non-cloud) drives
-        local_video: Path | None = None
-        with ctx.db.catalog_db() as cconn:
-            srcs = cconn.execute(
-                "SELECT library_key, file_path, is_strm, is_online FROM catalog_sources "
-                "WHERE item_id = ? AND is_online = 1 ORDER BY is_strm ASC, file_size DESC",
-                (cid,),
-            ).fetchall()
-            item_row = cconn.execute(
-                "SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE id = ?",
-                (cid,),
-            ).fetchone()
-        for s in srcs:
-            if int(s["is_strm"] or 0) == 1:
-                continue
-            if is_library_cloud_mount(ctx.db, str(s["library_key"] or "")):
-                continue
-            cand = ctx.resolve_local_media_path(str(s["file_path"] or ""))
-            if cand.is_file():
-                local_video = cand
-                break
-
-        if local_video is not None and _shutil.which("ffmpeg"):
-            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
-
+    def _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t_ms, slot) -> Response:
+        """A cached image needs the same library and edition checks as a fresh one."""
+        scope = _reading(ctx, principal, cid, ck, reader, rev)
+        headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        target_ms = max(0, min(86_400_000, t_ms))
+        if not target_ms and not rev:
+            chapters = (ctx.subtitles.get_chapters(ck) or {}).get("chapters") or []
+            hit = next((c for c in chapters if int(c.get("idx") or 0) == idx), None)
+            if hit is None and 1 <= idx <= len(chapters):
+                hit = chapters[idx - 1]
+            if hit:
+                target_ms = int(hit.get("thumb_ms") or hit.get("quote_ms") or hit.get("start_ms") or 0)
+        if scope.edition:
+            frame = scene_art.snap_local_frame(ctx, cid, target_ms, edition=scope.edition)
+            _recheck(ctx, principal, cid, ck, scope)
+            if frame:
+                return FileResponse(frame, media_type="image/jpeg", headers=headers)
+        with ctx.db.catalog_db() as db:
+            item = db.execute("SELECT poster_path,fanart_path,extrafanart_json FROM catalog_items WHERE id=?",
+                              (cid,)).fetchone()
+        if item:
             try:
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                tmp_jpg = cache_file.with_suffix(".tmp.jpg")
-                ss_sec = max(1.0, target_ms / 1000.0) if target_ms > 0 else float(max(15, idx * 45))
-                cmd = [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-probesize", "1048576", "-analyzeduration", "500000",
-                    "-ss", f"{ss_sec:.2f}", "-i", str(local_video),
-                    "-frames:v", "1", "-an", "-sn", "-dn", "-vf", "scale=640:-2", "-q:v", "4",
-                    str(tmp_jpg),
-                ]
-                run_ffmpeg_guarded(cmd, mode="snap", timeout=8, wait_timeout=10.0, check=False)
-                if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 1024:
-                    tmp_jpg.replace(cache_file)
-                    return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
-                tmp_jpg.unlink(missing_ok=True)
-            except (FFmpegBusyError, Exception):
-                pass
-
-        # Step 2: Zero-failure visual fallback -> distinct extrafanart still -> fanart -> poster
-        # When a real local video exists, a fallback still is only transient (e.g. queue saturation)
-        # and must NEVER be cached in browsers for 7 days as if it were the real extracted frame.
-        fallback_cache = "no-store" if local_video is not None else "public, max-age=604800"
-        fallback_candidates: list[str] = []
-        if item_row:
-            try:
-                stills = [str(u) for u in _json.loads(item_row["extrafanart_json"] or "[]") if str(u or "").strip()]
-            except Exception:
-                stills = []
+                _, roots = get_cloud_mount_scope(ctx.db)
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise HTTPException(404, "无法核对片库位置，可继续阅读或检查片库设置。") from exc
+            stills = scene_art.still_refs(item["extrafanart_json"])
             if stills:
-                pick_i = (max(0, idx - 1) * 3 + max(0, slot)) % len(stills)
-                fallback_candidates.append(stills[pick_i])
-                fallback_candidates.append(stills[0])
-            for fld in ("fanart_path", "poster_path"):
-                v = str(item_row[fld] or "").strip()
-                if v:
-                    fallback_candidates.append(v)
-
-        for raw in fallback_candidates:
-            if raw.startswith(("http://", "https://")):
-                return RedirectResponse(url=ctx.public_image_url(raw), status_code=302, headers={"Cache-Control": fallback_cache})
-            p = ctx.resolve_local_media_path(raw)
-            if p.is_file():
-                mt = mimetypes.guess_type(str(p))[0] or "image/jpeg"
-                return FileResponse(p, media_type=mt, headers={"Cache-Control": fallback_cache})
-
-        raise HTTPException(status_code=404, detail="Chapter frame unavailable")
+                pos = (max(0, idx - 1) * 3 + max(0, slot)) % len(stills)
+                stills = [stills[pos], stills[0]]
+            for raw in dict.fromkeys([*stills, item["fanart_path"], item["poster_path"]]):
+                if not raw:
+                    continue
+                if raw.startswith(("http://", "https://")):
+                    _recheck(ctx, principal, cid, ck, scope)
+                    return RedirectResponse(ctx.public_image_url(raw), status_code=302, headers=headers)
+                path = story_art.local_art(ctx, raw, roots, scope.allowed)
+                if path:
+                    _recheck(ctx, principal, cid, ck, scope)
+                    return FileResponse(path, media_type=mimetypes.guess_type(str(path))[0] or "image/jpeg",
+                                        headers=headers)
+        raise HTTPException(404, "本章暂无可用画面，可继续阅读或稍后重试。")
 
     @router.get("/chapters/{item_id}/thumb/{idx}")
     def compat_chapter_thumb(
@@ -454,19 +442,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         idx: int,
         t: int = 0,
         scene: bool = False,
+        reader: int = 0,
+        rev: str = "",
         principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if principal.auth_mode != "signed":
-            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         if scene:
-            from server.media.scene_art import scene_image
-            hit = scene_image(ctx, cid, idx, t)
+            if principal.auth_mode != "signed":
+                assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+            hit = scene_art.scene_image(ctx, cid, idx, t)
             if not hit:
                 raise HTTPException(status_code=404, detail="此桥段暂时没有可用画面")
             return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
-        return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=0)
+        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, 0)
 
     @router.get("/chapters/{item_id}/frame/{idx}")
     def compat_chapter_frame(
@@ -474,13 +463,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         idx: int,
         slot: int = 0,
         t: int = 0,
+        reader: int = 0,
+        rev: str = "",
         principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if principal.auth_mode != "signed":
-            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-        return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=slot)
+        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, slot)
 
     @router.get("/chapters/{item_id}")
     def compat_get_chapters(
@@ -512,12 +501,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
         raw_chapters = filter_non_story_edge_chapters(list(res.get("chapters") or []), re_index=False)
         enriched_chapters: list[dict[str, Any]] = []
+        scope = _reading(ctx, principal, cid, ck)
         for pos, raw_ch in enumerate(raw_chapters, 1):
             ch = dict(raw_ch)
             ch_idx = int(ch.get("idx") or pos)
             ch["idx"] = ch_idx
             tms = int(ch.get("thumb_ms") or ch.get("quote_ms") or ch.get("start_ms") or 0)
-            ch["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{ch_idx}?t={tms}")
+            ch["thumb"] = ctx.public_image_url(
+                f"/api/user/chapters/{cid}/thumb/{ch_idx}?t={tms}&v={story_art.FRAME_VERSION}&{scope.binding}"
+            )
             enriched_chapters.append(ch)
         return {
             "ok": True,
@@ -607,43 +599,46 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ) -> tuple[list[dict[str, Any]], str, str]:
             clip_positions: set[int] = set()
             clip_ver = 1
-            if attach_clips and raw_pages_in:
+            scope = _reading(ctx, principal, cid, ck)
+            if attach_clips and raw_pages_in and scope.edition:
                 from server.media.live_portrait import (
                     STORY_CLIP_VERSION,
-                    resolve_local_item_video,
                     select_story_clip_positions,
                 )
                 clip_ver = STORY_CLIP_VERSION
-                allowed_keys = resolve_allowed_library_keys(ctx, principal)
-                if resolve_local_item_video(ctx.db, cid, allowed_keys=allowed_keys) is not None:
-                    clip_positions = select_story_clip_positions(raw_pages_in)
+                clip_positions = select_story_clip_positions(raw_pages_in)
             out_pages: list[dict[str, Any]] = []
             st_title = init_title
             st_epi = init_epigraph
             for pos, raw_pg in enumerate(raw_pages_in, 1):
                 pg = dict(raw_pg)
                 p_idx = int(pg.get("idx") or pg.get("page") or pos)
-                s_ms = int(pg.get("start_ms") or pg.get("quote_ms") or 0)
-                e_ms = int(pg.get("end_ms") or (s_ms + 60000))
+                s_ms, e_ms = story_art.chapter_range(pg)
                 if not st_title and pg.get("_story_title"):
                     st_title = str(pg.get("_story_title"))
                 if not st_epi and (pg.get("_epigraph") or pg.get("epigraph")):
                     st_epi = str(pg.get("_epigraph") or pg.get("epigraph"))
-                t0, t1, t2 = story_art.frame_slots(pg, s_ms, e_ms)
+                times = story_art.frame_slots(pg, s_ms, e_ms) if scope.edition else (s_ms,) * 3
+                if scope.edition and scope.edition.duration and max(times) >= scope.edition.duration * 1000:
+                    times = (s_ms,) * 3
                 pg["idx"] = p_idx
                 pg["start_ms"] = s_ms
-                pg["end_ms"] = e_ms
+                pg["end_ms"] = e_ms or (s_ms + 60000)
                 pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
                 pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
-                pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}&v=2")
+                suffix = f"v={story_art.FRAME_VERSION}&{scope.binding}"
+                pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={times[0]}&{suffix}")
                 pg["frames"] = [
-                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}&v=2"),
-                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}&v=2"),
-                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}&v=2"),
+                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot={i}&t={ms}&{suffix}")
+                    for i, ms in enumerate(times)
                 ]
-                if (pos - 1) in clip_positions:
-                    pg["clip"] = ctx.public_image_url(f"/api/user/story/{cid}/clip/{p_idx}?t={t0}&v={clip_ver}")
-                    pg["clip_ms"] = t0
+                if (pos - 1) in clip_positions and scope.edition and (
+                    not scope.edition.duration or times[0] < scope.edition.duration * 1000
+                ):
+                    pg["clip"] = ctx.public_image_url(
+                        f"/api/user/story/{cid}/clip/{p_idx}?t={times[0]}&v={clip_ver}&{scope.binding}"
+                    )
+                    pg["clip_ms"] = times[0]
                 else:
                     pg.pop("clip", None)
                     pg.pop("clip_ms", None)
@@ -774,6 +769,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+
+        def artwork(pages):
+            scope = _reading(ctx, principal, cid, ck)
+            art = story_art.collect(ctx, cid, pages, scope.allowed, edition=scope.edition)
+            _recheck(ctx, principal, cid, ck, scope)
+            return art
+
         try:
             body, mime, filename = ctx.subtitles.export_story(
                 ck,
@@ -785,7 +787,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 voice_revision=voice_revision,
                 user_id=principal.user_id,
                 illustrated=illustrated,
-                artwork=lambda pages: story_art.collect(ctx, cid, pages, resolve_allowed_library_keys(ctx, principal)),
+                artwork=artwork,
             )
         except story_art.NoIllustration as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -807,26 +809,29 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         idx: int,
         t: int = 0,
         v: int = 1,
+        reader: int = 0,
+        rev: str = "",
         principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         from server.media.live_portrait import generate_story_clip
 
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        allowed: set[str] | None = None
-        if principal.auth_mode != "signed":
-            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-            allowed = resolve_allowed_library_keys(ctx, principal)
+        scope = _reading(ctx, principal, cid, ck, reader, rev)
+        if not scope.edition:
+            raise HTTPException(404, "本章没有可用的本地片源，请使用静态插图。")
         safe_ms = max(0, min(86_400_000, int(t)))
-        res = generate_story_clip(ctx.db, ctx.discovery.assets_dir, cid, safe_ms, allowed_keys=allowed)
+        res = generate_story_clip(ctx.db, ctx.discovery.assets_dir, cid, safe_ms, allowed_keys=scope.allowed,
+                                  source_id=scope.edition.sid, expected_revision=scope.revision)
+        _recheck(ctx, principal, cid, ck, scope)
         if not res.get("ok"):
             if res.get("reason") == "busy":
                 return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "3"})
-            raise HTTPException(status_code=404, detail=str(res.get("error") or "Story clip unavailable"))
+            raise HTTPException(404, "本章动图暂不可用，请使用静态插图。")
         return FileResponse(
             Path(res["path"]),
             media_type="image/webp",
-            headers={"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"},
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.post("/chapters/analyze")

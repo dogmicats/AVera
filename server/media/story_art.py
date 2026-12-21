@@ -8,20 +8,65 @@ import io
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
 
+from server.domains.local_samples import local_revision
 from server.media import scene_art
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media.live_portrait import resolve_local_item_video
 
 _MAX_EMBEDDED = 8 * 1024 * 1024
 _MAX_SOURCE = 20 * 1024 * 1024
+FRAME_VERSION = 3
 
 
 class NoIllustration(ValueError):
     """An explicitly requested illustrated export has no usable image."""
+
+
+@dataclass(frozen=True)
+class LocalEdition:
+    sid: int
+    path: Path
+    duration: int
+    revision: str
+
+
+def local_edition(ctx, item_id: int, key: str, allowed: set[str] | None, uid: int) -> LocalEdition | None:
+    """Match the player's saved file, then its first visible source. Never hunt for a different cut."""
+    with ctx.db.catalog_db() as db:
+        visible = [int(sid) for sid, lib in db.execute(
+            "SELECT id,library_key FROM catalog_sources WHERE item_id=? ORDER BY is_online DESC,id", (item_id,)
+        ) if allowed is None or lib in allowed]
+    if not visible:
+        return None
+    choice = ctx.media_exp.get_stream_choice(key, user_id=uid)["file_key"] if key else ""
+    selected = next((sid for sid in visible if choice in (str(sid), f"f{sid}")), visible[0])
+    video = resolve_local_item_video(ctx.db, item_id, source_id=selected, exact=True, allowed_keys=allowed)
+    if not video:
+        return None
+    sid, path, duration = video
+    try:
+        return LocalEdition(sid, path, duration, local_revision(sid, path))
+    except OSError:
+        return None
+
+
+def chapter_range(page: dict) -> tuple[int, int]:
+    def valid(value, default):
+        try:
+            ms = int(value)
+            return ms if 0 <= ms <= 86_400_000 else default
+        except (ValueError, TypeError, OverflowError):
+            return default
+
+    start = valid(page.get("start_ms"), valid(page.get("quote_ms"), 0))
+    end = valid(page.get("end_ms"), 0)
+    return start, end if end > start else 0
 
 
 def frame_slots(page: dict, start: int, end: int) -> tuple[int, int, int]:
@@ -29,9 +74,12 @@ def frame_slots(page: dict, start: int, end: int) -> tuple[int, int, int]:
     times = page.get("frame_times")
     if isinstance(times, list) and len(times) >= 3:
         try:
-            return int(times[0]), int(times[1]), int(times[2])
+            slots = int(times[0]), int(times[1]), int(times[2])
+            if start <= slots[0] <= slots[1] <= slots[2] < (end or 86_400_001):
+                return slots
         except (ValueError, TypeError, OverflowError):
-            pass
+            return (start,) * 3
+        return (start,) * 3
     span = max(0, end - start)
     return start + span // 6, start + span // 2, start + span * 5 // 6
 
@@ -70,7 +118,42 @@ def _resolve_story_frame_paths(folder: Path, idx: int, times: tuple[int, int, in
             yield folder / f"c{idx}_s{slot}_{ms}.jpg"
 
 
-def _album_path(ctx, ref: str, roots: list[str]) -> Path | None:
+def local_art(ctx, ref: str, roots: list[str], allowed: set[str] | None) -> Path | None:
+    """Reject cloud and inaccessible sidecars before asking the filesystem for an image."""
+    if (not ref or ref.startswith(("//", "\\", "/api/")) or ".." in Path(ref).parts
+            or is_path_on_cloud_mount(ref, roots)):
+        return None
+    mapped = ctx.path_mapper.to_local(ref)
+    path = Path(mapped)
+    if (not path.is_absolute() or ".." in path.parts or str(mapped).startswith(("//", "\\"))
+            or is_path_on_cloud_mount(path, roots) or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}):
+        return None
+    try:
+        folders: list[Path] = []
+        if allowed is not None:
+            folders = [ctx.settings.assets_dir]
+            with ctx.db.catalog_db() as db:
+                folders.extend(Path(ctx.path_mapper.to_local(raw)) for key, raw in db.execute(
+                    "SELECT library_key,root_path FROM libraries WHERE root_path!=''"
+                ) if key in allowed and not is_path_on_cloud_mount(raw, roots))
+            if not any(path.is_relative_to(folder) for folder in folders):
+                return None
+        path = ctx.resolve_local_media_path(ref)
+        if is_path_on_cloud_mount(path, roots):
+            return None
+        resolved = path.resolve()
+        if is_path_on_cloud_mount(resolved, roots):
+            return None
+        if allowed is not None and not any(resolved.is_relative_to(folder) for folder in folders):
+            return None
+        if resolved.suffix.lower() != path.suffix.lower():
+            return None
+        return resolved if scene_art.inspect_file(resolved) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _album_path(ctx, ref: str, roots: list[str], allowed: set[str] | None) -> Path | None:
     """Use the existing image proxy's local cache without invoking its network fallback."""
     if ref.lower().startswith(("https://", "http://")):
         key = hashlib.sha256(ref.encode("utf-8")).hexdigest()[:24]
@@ -80,9 +163,7 @@ def _album_path(ctx, ref: str, roots: list[str]) -> Path | None:
             if candidate.is_file() and not candidate.is_symlink():
                 return candidate
         return None
-    if not ref or ".." in Path(ref).parts or is_path_on_cloud_mount(ctx.path_mapper.to_local(ref), roots):
-        return None
-    return scene_art.local_still(ctx, ref, roots)
+    return local_art(ctx, ref, roots, allowed)
 
 
 @dataclass
@@ -91,22 +172,45 @@ class Illustrations:
     album: list[str] = field(default_factory=list)
 
 
-def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None = None) -> Illustrations:
+def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None = None, *,
+            edition: LocalEdition | None = None) -> Illustrations:
     """One picture per chapter first, then a second if cached. Bound both time and total file size."""
     pictures = Illustrations()
     with ctx.db.catalog_db() as db:
         item = db.execute(
             "SELECT extrafanart_json,fanart_path,poster_path FROM catalog_items WHERE id=?", (item_id,)
         ).fetchone()
-        sources = db.execute("SELECT library_key FROM catalog_sources WHERE item_id=? LIMIT 2", (item_id,)).fetchall()
-    if not item:
+        sources = db.execute(
+            "SELECT library_key,created_at,is_online FROM catalog_sources WHERE item_id=? LIMIT 2", (item_id,)
+        ).fetchall()
+    if not item or (allowed_keys is not None and not allowed_keys):
         return pictures
     try:
-        cloud_keys, roots = get_cloud_mount_scope(ctx.db)
+        _, roots = get_cloud_mount_scope(ctx.db)
     except (ValueError, TypeError, AttributeError):
         return pictures
-    can_snap = (len(sources) == 1 and sources[0][0] not in cloud_keys
-                and (allowed_keys is None or sources[0][0] in allowed_keys))
+    # Only the unrestricted, single-source offline export may inherit old, unbound art.
+    legacy = len(sources) == 1 and allowed_keys is None and bool(sources[0]["is_online"])
+    if edition and allowed_keys is not None:
+        with ctx.db.catalog_db() as db:
+            source = db.execute("SELECT library_key FROM catalog_sources WHERE item_id=? AND id=?",
+                                (item_id, edition.sid)).fetchone()
+        if not source or source[0] not in allowed_keys:
+            return pictures
+    if not edition and len(sources) == 1:
+        edition = local_edition(ctx, item_id, "", allowed_keys, 0)
+    legacy_since = 0
+    if legacy:
+        try:
+            born = datetime.fromisoformat(sources[0]["created_at"])
+            legacy_since = int(born.timestamp() * 1_000_000_000)
+            if edition:
+                st = edition.path.stat()
+                legacy_since = max(legacy_since, st.st_mtime_ns, st.st_ctime_ns)
+        except (ValueError, TypeError, OverflowError):
+            legacy = False
+        except OSError:
+            return pictures
     base = ctx.media_exp.frames_dir / "chapters" / str(item_id)
     used: set[str] = set()
     visited: set[Path] = set()
@@ -134,14 +238,23 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
     for pos, page in enumerate(pages, 1):
         try:
             idx = int(page.get("idx") or page.get("page") or pos)
-            start = int(page.get("start_ms") or page.get("quote_ms") or 0)
-            end = int(page.get("end_ms") or (start + 60000))
+            start, end = chapter_range(page)
             times = frame_slots(page, start, end)
         except (TypeError, ValueError, OverflowError):
             continue
         if idx <= 0 or idx >= 2**31:
             continue
-        paths = list(_resolve_story_frame_paths(base, idx, times))
+        paths = []
+        if edition:
+            paths.extend(p for ms in times if (not edition.duration or ms < edition.duration * 1000)
+                         and (p := scene_art.cached_frame(ctx, item_id, ms, edition.revision)))
+        if legacy:
+            for path in _resolve_story_frame_paths(base, idx, times):
+                try:
+                    if not path.is_symlink() and path.stat().st_mtime_ns >= legacy_since:
+                        paths.append(path)
+                except OSError:
+                    continue
         for k, path in enumerate(paths):
             if uri := take(path):
                 pictures.chapters[pos] = [uri]
@@ -151,7 +264,7 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
             known = (isinstance(page.get("frame_times"), list) and len(page["frame_times"]) >= 3) or (page.get("end_ms") and (
                 "start_ms" in page or "quote_ms" in page
             ))
-            if can_snap and known and 0 < times[1] < 2**31 and end > start:
+            if edition and known and 0 < times[1] < 2**31 and (end > start or times[1] > start):
                 missing.append((pos, times[1]))
 
     # Reuse the bounded local scene cache. No multi-edition guess, cloud reads or proxy requests.
@@ -161,7 +274,9 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
     for pos, ms in missing:
         if time.monotonic() - start_time > 7 or budget < 512:
             break
-        if uri := take(scene_art.snap_local_frame(ctx, item_id, ms)):
+        snap = (scene_art.snap_local_frame(ctx, item_id, ms) if legacy else
+                scene_art.snap_local_frame(ctx, item_id, ms, edition=edition))
+        if uri := take(snap):
             pictures.chapters[pos] = [uri]
     for pos, paths in pending.items():
         for path in paths:
@@ -176,7 +291,7 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
             if not raw:
                 continue
             try:
-                if uri := take(_album_path(ctx, str(raw), roots)):
+                if uri := take(_album_path(ctx, str(raw), roots, allowed_keys)):
                     pictures.album.append(uri)
             except (OSError, ValueError, RuntimeError):
                 continue

@@ -39,7 +39,7 @@ LIVE_COVER_MAX_BYTES = 220 * 1024 * 1024
 LIVE_HIGHLIGHT_VERSION = 1
 LIVE_HIGHLIGHT_MAX_FILES = 300
 LIVE_HIGHLIGHT_MAX_BYTES = 150 * 1024 * 1024
-STORY_CLIP_VERSION = 1
+STORY_CLIP_VERSION = 2
 STORY_CLIP_MAX_FILES = 180
 STORY_CLIP_MAX_BYTES = 96 * 1024 * 1024
 STORY_CLIP_DURATION_SEC = 2.4
@@ -1502,14 +1502,15 @@ def generate_live_highlight_clip(
     return {"ok": True, "path": str(dest), "size_bytes": size}
 
 
-def _story_clip_dest(assets_dir: Path, item_id: int, ms: int) -> Path:
-    return story_clip_dir(assets_dir) / f"sc_{int(item_id)}_{max(0, int(ms))}_v{STORY_CLIP_VERSION}.webp"
+def _story_clip_dest(assets_dir: Path, item_id: int, ms: int, revision: str = "") -> Path:
+    suffix = f"_{revision}" if revision else ""
+    return story_clip_dir(assets_dir) / f"sc_{int(item_id)}_{max(0, int(ms))}{suffix}_v{STORY_CLIP_VERSION}.webp"
 
 
-def get_story_clip_path(assets_dir: Path, item_id: int, ms: int) -> Path | None:
-    path = _story_clip_dest(assets_dir, item_id, ms)
+def get_story_clip_path(assets_dir: Path, item_id: int, ms: int, revision: str = "") -> Path | None:
+    path = _story_clip_dest(assets_dir, item_id, ms, revision)
     try:
-        if path.is_file() and path.stat().st_size > 4096:
+        if not path.is_symlink() and path.is_file() and path.stat().st_size > 4096:
             return path
     except OSError:
         pass
@@ -1585,36 +1586,53 @@ def generate_story_clip(
     *,
     duration_sec: float = STORY_CLIP_DURATION_SEC,
     allowed_keys: set[str] | None = None,
+    source_id: int = 0,
+    expected_revision: str = "",
 ) -> dict[str, Any]:
     """Generate a compact, bounded 16:9 animated WebP clip for a Visual Novel hero frame (local files only)."""
-    safe_ms = max(0, int(ms))
-    existing = get_story_clip_path(assets_dir, item_id, safe_ms)
-    if existing is not None:
-        return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
+    from server.domains.local_samples import local_revision
 
-    resolved = resolve_local_item_video(db, item_id, allowed_keys=allowed_keys)
+    safe_ms = max(0, int(ms))
+    if db is None and allowed_keys is None and not source_id and not expected_revision:
+        # Offline utility lookup only. Every request through the API has a database.
+        existing = get_story_clip_path(assets_dir, item_id, safe_ms)
+        if existing is not None:
+            return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
+        return {"ok": False, "reason": "unavailable"}
+
+    resolved = resolve_local_item_video(db, item_id, source_id, exact=True, allowed_keys=allowed_keys)
     if not resolved:
         return {"ok": False, "reason": "cloud_skip", "error": "仅本地在线影片支持小说动图插画（网盘片源已自动跳过）。"}
-    _sid, video_path, duration = resolved
+    sid, video_path, duration = resolved
+    changed = {"ok": False, "reason": "changed", "error": "片源已变化，请刷新后重新打开这一章。"}
+    try:
+        revision = local_revision(sid, video_path)
+    except OSError:
+        return changed
+    if (expected_revision and revision != expected_revision) or (duration and safe_ms >= duration * 1000):
+        return changed
+    existing = get_story_clip_path(assets_dir, item_id, safe_ms, revision)
+    if existing is not None:
+        return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
 
     if is_heavy_ffmpeg_busy():
         return {"ok": False, "reason": "busy", "error": "busy"}
 
-    key = f"story_clip:{int(item_id)}:{safe_ms}"
+    key = f"story_clip:{int(item_id)}:{safe_ms}:{revision}"
     with _inflight_lock:
         if key in _inflight_keys:
             return {"ok": False, "reason": "busy", "error": "busy"}
         _inflight_keys.add(key)
 
     try:
-        existing = get_story_clip_path(assets_dir, item_id, safe_ms)
+        existing = get_story_clip_path(assets_dir, item_id, safe_ms, revision)
         if existing is not None:
             return {"ok": True, "path": str(existing), "size_bytes": existing.stat().st_size, "cached": True}
         start_sec = float(safe_ms) / 1000.0
         clip_len = max(1.5, min(3.2, float(duration_sec)))
         if duration > 5:
             start_sec = min(start_sec, max(0.0, float(duration) - clip_len - 0.5))
-        dest = _story_clip_dest(assets_dir, item_id, safe_ms)
+        dest = _story_clip_dest(assets_dir, item_id, safe_ms, revision)
         ok, size, err = _encode_webp_atomic(
             video_path,
             dest,
@@ -1629,7 +1647,11 @@ def generate_story_clip(
         )
         if not ok:
             return {"ok": False, "reason": "busy" if err == "busy" else "encode_error", "error": err}
+        if local_revision(sid, video_path) != revision:
+            return changed
         return {"ok": True, "path": str(dest), "size_bytes": size, "cached": False}
+    except OSError:
+        return changed
     finally:
         with _inflight_lock:
             _inflight_keys.discard(key)

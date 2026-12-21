@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -291,7 +291,9 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const { id } = useParams();
   const metaId = Number(id || 0);
   const navigate = useNavigate();
-  const { openLightbox, pushToast, authUser } = useApp();
+  const location = useLocation();
+  const navType = useNavigationType();
+  const { openLightbox, closeLightbox, pushToast, authUser } = useApp();
   const account = getArtworkAccountScope(authUser);
   const [previous, setPrevious] = useState(false);
   const [confirmSwap, setConfirmSwap] = useState(false);
@@ -350,25 +352,27 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const [confirmRegen, setConfirmRegen] = useState(false);
 
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
-  const readingHeader = useRef<HTMLElement>(null);
+  const [headerEl, readingHeader] = useState<HTMLElement | null>(null);
   const [readingTop, setReadingTop] = useState(96);
-  useEffect(() => {
-    const header = readingHeader.current;
-    if (!header) return;
-    const measure = () => setReadingTop(header.offsetHeight + 14);
+  useLayoutEffect(() => {
+    if (!headerEl) return;
+    const measure = () => setReadingTop(headerEl.offsetHeight + 14);
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(header);
+    observer.observe(headerEl);
     return () => observer.disconnect();
-  }, []);
+  }, [headerEl]);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const exportingRef = useRef(false);
   const exportSeqRef = useRef(0);
   const exportScopeRef = useRef('');
   const regenTimerRef = useRef<number | null>(null);
 
-  const { data: expCap, hasLoaded: capReady } = useExperienceCapabilities(metaId);
-  const canGenerateStory = transport.isDemoMode() || Boolean(expCap.story);
+  const isDemo = transport.isDemoMode();
+  const deniedCode = (e: unknown) => e instanceof TransportError && [401, 403, 404].includes(e.status) ? e.status : 0;
+  const { data: expCap, hasLoaded: capReady, error: capError, isFetchedAfterMount: capChecked, isFetching: capFetching, refetch: refetchCap } = useExperienceCapabilities(metaId);
+  const capVerified = isDemo ? capReady : (capReady && capChecked && !capError);
+  const canGenerateStory = isDemo || Boolean(expCap.story);
   const rawCachedStyles = expCap.cached_story_styles;
   const hasCachedForRead = rawCachedStyles.length > 0;
   const effectiveStyle = canGenerateStory
@@ -376,15 +380,16 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     : rawCachedStyles.includes(style)
       ? style
       : (rawCachedStyles[0] || style);
-  const canFetchStory = metaId > 0 && capReady && (Boolean(resumeJob) || canGenerateStory || hasCachedForRead);
+  const canFetchStory = metaId > 0 && capVerified && (Boolean(resumeJob) || canGenerateStory || hasCachedForRead);
 
   const scope = ['story', account, metaId] as const;
   const isFirstPerson = effectiveStyle === 'diary_female' || effectiveStyle === 'diary_male';
 
-  const { data: detail } = useQuery({
-    queryKey: ['item', metaId],
+  const { data: detail, error: detailError } = useQuery({
+    queryKey: ['item', account, metaId],
     queryFn: () => fetchItemDetail(metaId),
-    enabled: metaId > 0,
+    enabled: metaId > 0 && (isDemo || capVerified),
+    retry: (n, e) => !deniedCode(e) && n < 1,
   });
 
   useEffect(() => {
@@ -393,6 +398,9 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     }
   }, [canGenerateStory, capReady, rawCachedStyles, style]);
 
+  const capLockScope = `${account}|${metaId}`;
+  const capLockRef = useRef({ scope: '', style: '' });
+  if (capError) capLockRef.current = { scope: capLockScope, style: '' };
   const activeScope = `${metaId}|${effectiveStyle}|${previous ? 1 : 0}|${resumeJob}`;
   const activeScopeRef = useRef(activeScope);
   activeScopeRef.current = activeScope;
@@ -409,22 +417,28 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     };
 
   const storyKey = resumeJob ? [...scope, 'receipt', resumeJob] : [...scope, effectiveStyle, autoPreferCached, previous];
-  const { data: story, isLoading, isError, isFetching: loadingStory } = useQuery({
+  const { data: story, isLoading, isError, error: storyError, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
     queryFn: ({ signal }) => {
       const capturedScope = activeScope;
       return fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached, {
-        resumeJob, previous: resumeJob ? false : previous, readOnly: Boolean(resumeJob) || !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
+        resumeJob, previous: resumeJob ? false : previous, readOnly: (capLockRef.current.scope === capLockScope && capLockRef.current.style !== effectiveStyle) || Boolean(resumeJob) || !canGenerateStory || previous || rawCachedStyles.includes(effectiveStyle) || (autoPreferCached && hasCachedForRead),
         signal, onProgress: makeProgressHandler(capturedScope, signal),
       }).finally(() => {
         if (!signal?.aborted && activeScopeRef.current === capturedScope) clearLiveProgress();
       });
     },
-    enabled: canFetchStory,
+    enabled: canFetchStory && !deniedCode(detailError),
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  const deniedStatus = isDemo ? 0 : (deniedCode(capError) || deniedCode(detailError) || deniedCode(storyError));
+  const capUnverified = metaId > 0 && !isDemo && !deniedStatus && Boolean(capError);
+  const capPending = metaId > 0 && !isDemo && ((!capChecked && capFetching) || (!deniedStatus && !capError && (!capReady || !capChecked)));
+  useEffect(() => {
+    if (deniedStatus || capUnverified || capPending) closeLightbox();
+  }, [deniedStatus, capUnverified, capPending, closeLightbox]);
   useEffect(() => {
     if (progress) void queryClient.invalidateQueries({ queryKey: ['writing-recent'] });
   }, [progress, queryClient]);
@@ -567,21 +581,50 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     return filtered.length > 0 ? filtered : allPages;
   }, [allPages, plotOnly]);
 
+  const readerShown = !capPending && !deniedStatus && !capUnverified;
+  const posKey = useMemo(() => ['story-pos', account, metaId, previous ? 1 : 0, effectiveStyle, location.key] as const, [account, metaId, previous, effectiveStyle, location.key]);
+  const popHandledKeyRef = useRef('');
+  const restoringRef = useRef(false);
   const jumpedReceipt = useRef('');
   useEffect(() => {
     const position = story?.resume_chapter ?? 0;
-    if (!resumeJob || !position || position > pages.length || jumpedReceipt.current === resumeJob) return;
+    if (!readerShown || !resumeJob || !position || position > pages.length || jumpedReceipt.current === resumeJob) return;
+    restoringRef.current = true;
+    let f2 = 0;
     const frame = requestAnimationFrame(() => {
       jumpedReceipt.current = resumeJob;
       setCurIdx(position - 1);
       document.getElementById(`story-ch-${position - 1}`)?.scrollIntoView({ block: 'start' });
+      f2 = requestAnimationFrame(() => { restoringRef.current = false; });
     });
-    return () => cancelAnimationFrame(frame);
-  }, [pages.length, story?.resume_chapter, resumeJob]);
+    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(f2); restoringRef.current = false; };
+  }, [readerShown, pages.length, story?.resume_chapter, resumeJob]);
+  useEffect(() => {
+    if (!readerShown || navType !== 'POP' || resumeJob || pages.length === 0 || popHandledKeyRef.current === location.key) return;
+    const saved = queryClient.getQueryData<number>(posKey);
+    if (typeof saved !== 'number' || saved <= 0 || saved >= pages.length) {
+      if (!(autoPreferCached && story?.style && story.style !== effectiveStyle)) popHandledKeyRef.current = location.key;
+      return;
+    }
+    restoringRef.current = true;
+    let f2 = 0;
+    const frame = requestAnimationFrame(() => {
+      popHandledKeyRef.current = location.key;
+      setCurIdx(saved);
+      if (isBookMode) document.getElementById(`story-ch-${saved}`)?.scrollIntoView({ block: 'start' });
+      f2 = requestAnimationFrame(() => { restoringRef.current = false; });
+    });
+    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(f2); restoringRef.current = false; };
+  }, [readerShown, navType, resumeJob, pages.length, location.key, posKey, queryClient, isBookMode, autoPreferCached, story?.style, effectiveStyle]);
+  useEffect(() => {
+    if (deniedStatus) { queryClient.removeQueries({ queryKey: ['story-pos', account, metaId] }); return; }
+    if (!readerShown || resumeJob || pages.length === 0 || restoringRef.current || (navType === 'POP' && popHandledKeyRef.current !== location.key)) return;
+    queryClient.setQueryData(posKey, curIdx);
+  }, [deniedStatus, readerShown, resumeJob, pages.length, navType, location.key, posKey, curIdx, queryClient, account, metaId]);
 
   // 逐章连续阅读时，跟随当前可见正文。
   useEffect(() => {
-    if (!isBookMode || pages.length <= 1) return;
+    if (!readerShown || !isBookMode || pages.length <= 1) return;
     const els = pages.map((_, idx) => document.getElementById(`story-ch-${idx}`)).filter((el): el is HTMLElement => Boolean(el));
     if (els.length === 0) return;
     const io = new IntersectionObserver(
@@ -590,14 +633,14 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
         if (visible.length > 0) {
           const idxStr = visible[0].target.id.replace('story-ch-', '');
           const n = Number(idxStr);
-          if (Number.isFinite(n) && n >= 0) setCurIdx(n);
+          if (!restoringRef.current && Number.isFinite(n) && n >= 0) setCurIdx(n);
         }
       },
       { rootMargin: '-18% 0px -65% 0px', threshold: 0.01 },
     );
     els.forEach((el) => io.observe(el));
     return () => io.disconnect();
-  }, [isBookMode, pages]);
+  }, [readerShown, isBookMode, pages]);
 
   // 点击空白处自动收起文风与导出菜单
   useEffect(() => {
@@ -670,7 +713,15 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
   const pickStyle = (next: string) => {
     if ((!canGenerateStory && !cachedStyles.includes(next)) || isFetching) return;
-    if (next !== effectiveStyle) {
+    popHandledKeyRef.current = location.key;
+    if (capLockRef.current.scope === capLockScope) {
+      capLockRef.current = { scope: capLockScope, style: next };
+      if (next === effectiveStyle && !autoPreferCached && !previous && !resumeJob) {
+        void queryClient.invalidateQueries({ queryKey: [...scope, next], refetchType: 'active' });
+      } else {
+        queryClient.removeQueries({ queryKey: [...scope, next], type: 'inactive' });
+      }
+    } else if (next !== effectiveStyle) {
       queryClient.removeQueries({ queryKey: [...scope, next], type: 'inactive' });
     }
     setResumeJob('');
@@ -886,6 +937,41 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const activePage = pages[Math.min(curIdx, Math.max(0, pages.length - 1))];
   const fallbackImg = detail?.fanart || detail?.poster || '';
   const showStoryActions = canGenerateStory || hasCachedForRead || pages.length > 0;
+  if (capPending) {
+    return (
+      <div className="min-h-screen relative pb-20">
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-16 space-y-6">
+          <SkeletonBlock className="h-64 rounded-3xl" />
+          <SkeletonBlock className="h-44 rounded-3xl" />
+        </div>
+      </div>
+    );
+  }
+  if (deniedStatus || capUnverified) {
+    const isDenied = Boolean(deniedStatus);
+    return (
+      <div className="min-h-screen relative pb-20">
+        <div className="relative z-10 max-w-xl mx-auto px-5 pt-16">
+          <EmptyGlassState
+            title={!isDenied ? '暂未核实访问权限' : deniedStatus === 404 ? '当前影片不可用' : '暂无访问权限'}
+            desc={!isDenied
+              ? '权限核验服务暂时不可用，请重试读取权限后再查看，不会自动触发生成。'
+              : deniedStatus === 404 ? '该影片可能已移除或当前账号不可访问，请返回片库。' : '当前账号无权查看该影片的视觉小说，请返回片库。'}
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {!isDenied && (
+                  <GlassCapsule size="sm" disabled={capFetching} onClick={() => void refetchCap()}>
+                    {capFetching ? '正在核验…' : '重试读取权限'}
+                  </GlassCapsule>
+                )}
+                <PrimaryCta size="sm" onClick={() => navigate('/library')}>返回片库</PrimaryCta>
+              </div>
+            }
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen relative pb-20">

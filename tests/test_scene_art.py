@@ -156,6 +156,11 @@ def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_pa
 
     bare = TestClient(client.app)
     try:
+        # The stills wall still offers its single-play preview. A flip card
+        # must keep the exact photo pair, even when that work has a live cover.
+        motion = next(s["live_cover_wide"] for s in stills if s.get("live_cover_wide"))
+        assert "once=1" in motion
+        assert bare.get(motion).content == live.read_bytes()
         for url in urls:
             pair, = client.get(url, headers=limited).json()["items"]
             if url == urls[0]:
@@ -165,8 +170,7 @@ def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_pa
                 assert f"/items/{iid}/still/" in ref and str(folder) not in ref
                 pic = bare.get(ref)
                 assert pic.is_success and Image.open(BytesIO(pic.content)).getpixel((0, 0)) == color
-            assert "once=1" in pair["live_cover_wide"]
-            assert bare.get(pair["live_cover_wide"]).content == live.read_bytes()
+            assert "live_cover_wide" not in pair and "live_cover" not in pair
         # Only the owner may see the extra, otherwise valid front photo.
         with ctx.db.catalog_db() as conn:
             conn.execute(
