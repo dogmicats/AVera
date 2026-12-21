@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 16:20:30 香港 · 追更页浏览与管理分开
+
+> 影响前序版本：演员、缺片与挑选回到首屏。名单和来源共用弹窗，作品目录单独打开，下载中心入口移至更多。
+
+N36 追更。当前订阅交三件，主线补选中定位和目录层级。临时双库同样本首张作品桌面从 556 提前至 284，手机从 845 提前至 332。筛选、重试和挑选返回未改动订阅和下载。
+
 ## 开发中 · 2026-12-21 15:29:29 香港 · Windows 家庭影音服务器
 
 > 影响前序版本：Windows 默认仅本机，管理员可在本机指定家庭网络。手机进入连接页会查找同网设备，切换服务器地址须重新登录。旧助手无法保护播放时不开放共享。NAS 部署保持原状。

@@ -859,7 +859,7 @@ function ignoredReason(reason: unknown) {
 }
 
 const RADAR_TABS = [
-  { key: 'all', label: '全部缺片提醒' },
+  { key: 'all', label: '全部缺片' },
   { key: 'upcoming', label: '即将发售' },
   { key: 'missing_new', label: '近期新作' },
   { key: 'missing_old', label: '往期提醒' },
@@ -1034,9 +1034,9 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
     syncTargetActorId === null || syncTargetActorId === 0 || (selected != null && selected.actor_id === syncTargetActorId)
   );
   const syncingBar = syncing && (
-    <div role="status" className="flex items-center gap-2 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] px-4 py-3 text-sm text-[var(--ink)]">
-      <RefreshCw className="size-4 animate-spin shrink-0" />
-      <span className="min-w-0 break-words">
+    <div role="status" className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[var(--soft)] border border-[var(--stroke-hi)] px-3.5 py-2 text-xs text-[var(--ink)]">
+      <RefreshCw className="size-3.5 animate-spin shrink-0" />
+      <span className="min-w-0 truncate">
         {state?.last_message || (syncTargetActorId && syncTargetActorId > 0 && syncLabel
           ? `正在检查「${syncLabel}」（仅此演员）并与片库比对…`
           : syncLabel
@@ -1069,9 +1069,6 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   const neverEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'never');
   const latestAttemptIso = pickLatestIso(scopedEntries.map(e => e.meta.lastAttempt || e.meta.lastSync));
 
-  const actorCount = entries.filter(e => e.kind === 'actor').length;
-  const workSubCount = entries.filter(e => e.kind !== 'actor' && e.kind !== 'creator').length;
-  const creatorCount = entries.filter(e => e.kind === 'creator').length;
   const allProviders: RadarProviderStatus[] = data?.providers ?? [];
   const hasAnyPriorSync = entries.some(e => e.meta.status !== 'never') || Boolean(state?.last_status || state?.last_error);
   const resolvedProviders = resolveProviderStatuses(allProviders, hasAnyPriorSync, Date.now());
@@ -1100,22 +1097,19 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   const visiblePartial = showAllPartial ? partialEntries : partialEntries.slice(0, 5);
   const visibleOk = showAllOk ? okEntries : okEntries.slice(0, 5);
 
-  const scopeParts = [
-    actorCount ? `${actorCount} 位演员` : '',
-    workSubCount ? `${workSubCount} 项条件订阅` : '',
-    creatorCount ? `${creatorCount} 位创作者` : '',
-  ].filter(Boolean);
   const stateSummaryParts = [
-    continuingEntries.length ? `已保存进度 ${continuingEntries.length} 项，稍后续查` : '',
-    okEntries.length ? `${okEntries.length} 项已核对` : '',
-    partialEntries.length ? `${partialEntries.length} 项部分结果` : '',
     failedEntries.length ? `${failedEntries.length} 项失败` : '',
+    partialEntries.length ? `${partialEntries.length} 项部分结果` : '',
+    continuingEntries.length ? `${continuingEntries.length} 项待续查` : '',
+    okEntries.length ? `${okEntries.length} 项已核对` : '',
     neverEntries.length ? `${neverEntries.length} 项未检查` : '',
   ].filter(Boolean);
   const selectedOkTime = selectedMeta ? formatSyncTime(selectedMeta.lastAttempt || selectedMeta.lastSync) : '';
   const selectedAttemptTime = selectedMeta ? formatSyncTime(selectedMeta.lastAttempt) : '';
-  const selectedHasKnown = Boolean(selected && selected.total_count > 0);
-  const selectedHasOwned = Boolean(selected && selected.owned_count > 0);
+  const selectedProgress = selectedMeta && checkpoint(selectedMeta) && selectedMeta.coverage
+    ? progressText(selectedMeta.coverage)
+    : '';
+  const coolingNote = coolingProviders.length > 0 ? `${coolingProviders.length} 源冷却中` : '';
 
   const barTone = hasPersonalFailure || hasFallbackGlobalError
     ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
@@ -1130,71 +1124,59 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
       ? 'border-[var(--gold)]/35 bg-[var(--bg-root)]/55 text-[var(--gold)]'
       : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 text-[var(--ink)]';
 
+  const summaryTooltip = selected
+    ? [
+      selected.actor_name,
+      selectedMeta && checkpoint(selectedMeta)
+        ? `已保存进度${selectedProgress ? ` · ${selectedProgress}` : ''}`
+        : selectedMeta?.status === 'error'
+          ? `最近检查失败${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''}`
+          : selectedMeta?.status === 'partial'
+            ? `部分结果${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''}${selectedMeta.lastFetched != null ? ` · 返回 ${selectedMeta.lastFetched} 条` : ''}`
+            : selectedMeta?.status === 'never'
+              ? '尚未检查'
+              : `上次检查 ${selectedOkTime || '已完成'}`,
+      coolingNote,
+    ].filter(Boolean).join(' · ')
+    : [
+      stateSummaryParts.length > 0 ? stateSummaryParts.join(' · ') : '暂无追更订阅',
+      latestAttemptIso ? `最近检查 ${formatSyncTime(latestAttemptIso)}` : '',
+      coolingNote,
+      hasFallbackGlobalError ? (state?.last_error || state?.last_message || '数据源暂不可用') : '',
+    ].filter(Boolean).join(' · ');
+
   return (
-    <div className="space-y-2">
+    <div className="contents">
       {syncingBar}
-      <div className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border px-3.5 py-2 text-xs tabular-nums ${barTone}`}>
-        <p className="min-w-0 flex-1 break-words leading-5 text-[var(--text-dim)]">
-          <span className={hasPersonalFailure || hasFallbackGlobalError ? 'text-[var(--danger)]' : hasPartialResults ? 'text-[var(--gold)]' : 'text-[var(--ink)]'}>✦ </span>
+      <div className={`flex min-w-0 flex-1 items-center justify-between gap-1 rounded-xl text-xs tabular-nums ${hasIssues ? barTone : ''}`}>
+        <p className="min-w-0 flex-1 truncate leading-5 text-[var(--text-dim)]" title={summaryTooltip}>
           {selected ? (
             <>
-              <strong className="font-medium text-[var(--text-primary)]">{selected.actor_name}</strong>
-              {selectedHasKnown
-                ? ` · 在库 ${selected.owned_count} 部 · 提醒范围缺 ${Math.max(0, selected.total_count - selected.owned_count)} 部`
-                : selectedHasOwned
-                  ? ` · 在库 ${selected.owned_count} 部`
-                  : selectedMeta?.status === 'ok'
-                    ? ' · 暂无已知作品'
-                    : ''}
-              {selectedMeta?.status === 'never' && !checkpoint(selectedMeta) && ' · 未检查'}
-              {selectedMeta?.status === 'ok' && !checkpoint(selectedMeta) && (
-                <>
-                  {` · 上次 ${selectedOkTime || '已完成'}`}
-                  {(selectedMeta.lastFetched != null || selectedMeta.lastAdded != null) && (
-                    selectedMeta.lastFetched === 0 && (selectedMeta.lastAdded ?? 0) === 0
-                      ? (selectedHasKnown || selectedHasOwned ? ' · 本轮无新增' : ' · 本轮未查到作品')
-                      : ` · 本轮返回 ${selectedMeta.lastFetched ?? 0} 条，新增待审 ${selectedMeta.lastAdded ?? 0} 部`
-                  )}
-                </>
-              )}
-              {selectedMeta && checkpoint(selectedMeta) && ` · 已保存进度 · ${progressText(selectedMeta.coverage!)}`}
-              {selectedMeta?.status === 'partial' && !checkpoint(selectedMeta) && (
-                <span className="text-[var(--gold)]">
-                  {` · 部分结果${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''} · 本轮返回 ${selectedMeta.lastFetched ?? 0} 条`}
-                </span>
-              )}
-              {selectedMeta?.status === 'error' && !checkpoint(selectedMeta) && (
-                <span className="text-[var(--danger)]">
-                  {` · 最近检查失败${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''}`}
-                </span>
-              )}
+              <strong className="text-[var(--text-primary)]">{selected.actor_name}</strong>
+              {selectedMeta && checkpoint(selectedMeta) ? ' · 待续查'
+                : selectedMeta?.status === 'error' ? ' · 检查失败'
+                : selectedMeta?.status === 'partial' ? ' · 部分结果'
+                : selectedMeta?.status === 'never' ? ' · 未检查'
+                : selectedMeta?.lastAdded ? ` · 新增 ${selectedMeta.lastAdded} 部`
+                : selectedOkTime ? ` · 上次检查 ${selectedOkTime}` : ''}
             </>
           ) : (
-            <>
-              <span className="text-[var(--text-primary)]">{scopeParts.length ? `共关注 ${scopeParts.join('、')}` : '暂无追更订阅'}</span>
-              {typeof data?.tab_counts?.all === 'number' && (data.tab_counts.all > 0 || okEntries.length > 0 || partialEntries.length > 0)
-                ? ` · 缺片 ${data.tab_counts.all} 部`
-                : ''}
-              {stateSummaryParts.length > 0 ? ` · ${stateSummaryParts.join('，')}` : ''}
-              {latestAttemptIso
-                ? ` · 最近检查 ${formatSyncTime(latestAttemptIso)}`
-                : ''}
-              {hasFallbackGlobalError && (
-                <span className="text-[var(--danger)]"> · {state?.last_error || state?.last_message || '数据源暂不可用'}</span>
-              )}
-            </>
+            hasFallbackGlobalError ? '检查失败' :
+            failedEntries.length || partialEntries.length ? stateSummaryParts.slice(0, 2).join(' · ') :
+            latestAttemptIso ? `最近检查 ${formatSyncTime(latestAttemptIso)} · ${okEntries.length} 项已核对` :
+            stateSummaryParts[0] || '暂无追更订阅'
           )}
         </p>
         {hasDetails && (
           <button
             type="button"
             aria-expanded={detailsOpen}
-            className={`inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition-colors hover:opacity-90 ${toggleTone}`}
+            className={`inline-flex min-h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition-colors hover:opacity-90 ${toggleTone}`}
             onClick={() => setDetailsOpen(v => !v)}
           >
             {hasIssues
               ? (detailsOpen ? '收起详情' : '检查详情与修复')
-              : (detailsOpen ? '收起检查详情' : '检查详情')}
+              : (detailsOpen ? '收起详情' : '检查详情')}
             <ChevronDown className={`size-3.5 transition-transform ${detailsOpen ? 'rotate-180' : ''}`} />
           </button>
         )}
@@ -1204,7 +1186,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
         <div
           role={hasPersonalFailure || hasFallbackGlobalError ? 'alert' : 'region'}
           aria-label="追更检查详情与修复"
-          className="space-y-3 rounded-2xl border border-[var(--stroke-hi)] bg-[var(--card)]/85 p-3.5 text-xs tabular-nums"
+          className="w-full min-w-0 space-y-3 rounded-2xl border border-[var(--stroke-hi)] bg-[var(--card)]/85 p-3.5 text-xs tabular-nums"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] pb-2.5">
             <span className="font-medium text-[var(--text-primary)]">
@@ -1687,6 +1669,24 @@ export const RadarPage: React.FC = () => {
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [radarMenuOpen, setRadarMenuOpen] = useState(false);
+  const radarMenuRef = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!radarMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (radarMenuRef.current && !radarMenuRef.current.contains(e.target as Node)) {
+        setRadarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRadarMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [radarMenuOpen]);
   const [cluesOpen, setCluesOpen] = useState(false);
   const [quickDownloadPref, setQuickDownloadPref] = useState<boolean>(() => readQuickDownloadPref(authKey));
   const [preferEdition, setPreferEdition] = useState<WaitTargetEdition>(() => readPreferEdition(authKey));
@@ -3090,6 +3090,7 @@ export const RadarPage: React.FC = () => {
       setBatchActionSpec('');
       setMoreBatchTools(false);
       setMoreOpen(false);
+      setRadarMenuOpen(false);
     }
     return () => {
       sniffSequence.current += 1;
@@ -3486,6 +3487,7 @@ export const RadarPage: React.FC = () => {
     if (mode === next) return;
     setDrawer(null);
     setMoreOpen(false);
+    setRadarMenuOpen(false);
     setPolicyOpen(false);
     setCreatePoolOpen(false);
     exitBatch();
@@ -3953,6 +3955,28 @@ export const RadarPage: React.FC = () => {
   const foldedCount = typeof poolRes?.counts?.folded_compilation === 'number' ? poolRes.counts.folded_compilation : 0;
   const issuesCount = typeof poolSummary?.issues === 'number' ? poolSummary.issues : 0;
   const hasSourceIssues = !bossMode && !transport.isDemoMode() && (issuesCount > 0 || conflictCount > 0);
+  const actorRail = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const rail = actorRail.current;
+    if (!rail) return;
+    const reveal = () => {
+      const target = rail.querySelector<HTMLElement>('[aria-pressed="true"]');
+      if (!actorId) rail.scrollLeft = 0;
+      else if (target) {
+        const card = target.getBoundingClientRect();
+        const bounds = rail.getBoundingClientRect();
+        if (card.left < bounds.left || card.right > bounds.right) {
+          rail.scrollLeft += card.left - bounds.left - (bounds.width - card.width) / 2;
+        }
+      }
+    };
+    reveal();
+    const resize = new ResizeObserver(reveal);
+    resize.observe(rail);
+    return () => resize.disconnect();
+  }, [actorId, actorEntries.length, mode]);
+
+  const downloadAttention = !choices.isError && choices.data?.attention ? choices.data.attention : 0;
   const visiblePoolFilters = [
     POOL_FILTERS[0],
     ...(stateFilter === 'needs_review' || conflictCount > 0 ? [{ key: 'needs_review', label: '待核对' }] : []),
@@ -3967,7 +3991,7 @@ export const RadarPage: React.FC = () => {
       <AmbientBackdrop />
 
       <header className="relative flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {isPicksRoute && (
             <GlassCapsule size="sm" dim className="shrink-0" onClick={() => navigate('/library')}>
               <ChevronLeft className="size-3.5" /> 片库
@@ -3976,13 +4000,14 @@ export const RadarPage: React.FC = () => {
           <h1 className="truncate text-lg font-bold tracking-tight sm:text-xl">
             {mode === 'pool' ? '片库挑选' : mode === 'tombstones' ? '跳过历史' : '追更雷达'}
           </h1>
+          {mode === 'radar' && <ArrivalsEntry variant="radar" />}
           {mode === 'pool' && poolRes && !poolError && (
             <span className="shrink-0 text-xs text-[var(--text-dim)] tabular-nums">
               {total.toLocaleString()} 部
             </span>
           )}
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
           {mode === 'pool' ? (
             <>
               {hasSourceIssues && (
@@ -4053,31 +4078,63 @@ export const RadarPage: React.FC = () => {
                 }}>
                 <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '更新此演员' : '立即更新'}
               </PrimaryCta>
-              <div className="relative">
-                <GlassCapsule size="sm" dim active={radarMenuOpen} aria-expanded={radarMenuOpen}
+              {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
+              <div ref={radarMenuRef} className="relative">
+                <GlassCapsule size="sm" dim active={radarMenuOpen} aria-expanded={radarMenuOpen} aria-haspopup="menu"
+                  title={canOpenShelf && downloadAttention > 0 ? `更多操作（下载中心 ${downloadAttention} 待核实）` : '更多操作'}
                   onClick={() => setRadarMenuOpen((v) => !v)}>
-                  <SlidersHorizontal className="size-3.5" /> 更多
+                  <SlidersHorizontal className="size-3.5" />
+                  <span>更多</span>
+                  {canOpenShelf && downloadAttention > 0 && (
+                    <span
+                      className="rounded-full bg-[var(--gold)]/20 px-1.5 text-[11px] font-medium text-[var(--gold)] tabular-nums"
+                      aria-label={`下载中心 ${downloadAttention} 待核实`}
+                    >
+                      {downloadAttention}
+                    </span>
+                  )}
                 </GlassCapsule>
                 {radarMenuOpen ? (
-                  <div className="absolute right-0 mt-1.5 w-48 rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-1 text-xs">
+                  <div role="menu" className="absolute right-0 mt-1.5 w-52 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-1 text-xs">
+                    {canOpenShelf && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRadarMenuOpen(false);
+                          navigate(downloadAttention ? '/downloads?tab=review' : '/downloads');
+                        }}
+                        className="flex w-full items-center justify-between gap-2 px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                      >
+                        <span>下载中心</span>
+                        {downloadAttention > 0 && (
+                          <span className="shrink-0 rounded-full bg-[var(--gold)]/15 px-1.5 py-0.5 text-[11px] text-[var(--gold)] tabular-nums">
+                            {downloadAttention} 待核实
+                          </span>
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
+                      role="menuitem"
                       disabled={saving}
                       onClick={() => { setRadarMenuOpen(false); openDrawer('import'); }}
-                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer disabled:opacity-50"
                     >
                       粘贴番号批量导入
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       disabled={syncing || transport.isDemoMode()}
                       onClick={() => { setRadarMenuOpen(false); void handleSync('full', effectiveActorId); }}
-                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer disabled:opacity-50"
                     >
                       {effectiveActorId > 0 ? '强制全量重查此演员' : '强制全量重查全部'}
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => { setRadarMenuOpen(false); switchTab('tombstones'); }}
                       className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
                     >
@@ -4086,6 +4143,7 @@ export const RadarPage: React.FC = () => {
                     {canOpenShelf ? (
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => { setRadarMenuOpen(false); navigate('/radar/shelf'); }}
                         className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
                       >
@@ -4099,18 +4157,6 @@ export const RadarPage: React.FC = () => {
           )}
         </div>
       </header>
-
-      {mode === 'radar' && (
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <ArrivalsEntry variant="radar" />
-          {canOpenShelf && <GlassCapsule size="sm" onClick={() => navigate(!choices.isError && choices.data?.attention ? '/downloads?tab=review' : '/downloads')}>
-            下载中心{!choices.isError && Boolean(choices.data?.attention) && (
-              <span className="text-[var(--gold)] ml-1.5">{choices.data?.attention} 待核实</span>
-            )}
-          </GlassCapsule>}
-          {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
-        </div>
-      )}
 
       {drawer && (
         <form key={drawer} onSubmit={saveEntry}
@@ -5175,7 +5221,7 @@ export const RadarPage: React.FC = () => {
       )}
 
       {mode === 'radar' && (
-        <section className="relative space-y-3.5 scroll-mt-24">
+        <section className="relative space-y-2.5 scroll-mt-24">
           {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
           {activeJustSaved && (() => {
             const savedModeText = activeJustSaved.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
@@ -5221,9 +5267,17 @@ export const RadarPage: React.FC = () => {
           <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
             openActor={id => {setActorId(id); setRadarTab('all');}}
             check={names => void handleSync('incremental', 0, names)} />
-          <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
-            <GlassCapsule active={!actorId} className="shrink-0" onClick={() => setActorId(0)}>
-              全部追更 ({actors.size} 位演员{workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项` : ''})
+          <div ref={actorRail} className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+            <GlassCapsule
+              active={!actorId}
+              className="shrink-0"
+              title={`全部追更（${actors.size} 位演员${workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项其他订阅` : ''}）`}
+              onClick={() => setActorId(0)}
+            >
+              <span>全部追更</span>
+              <span className="tabular-nums opacity-75">
+                {actors.size}{workSubscriptions.length + creatorSubscriptions.length > 0 ? `+${workSubscriptions.length + creatorSubscriptions.length}` : ''}
+              </span>
             </GlassCapsule>
             {actorEntries.map(({ name, follow: f, subscription, meta }) => {
               const active = actorId > 0 && actorId === f.actor_id;
@@ -5238,8 +5292,9 @@ export const RadarPage: React.FC = () => {
               const hasKnown = f.total_count > 0;
               const hasOwned = f.owned_count > 0;
               const syncTitle = [
+                name,
                 modeText,
-                hasKnown ? `在库 ${f.owned_count} · 提醒范围缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
+                hasKnown ? `在库 ${f.owned_count} · 缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
                 savedPage ? progressText(meta.coverage!) : cardSyncing
                   ? '正在检查'
                   : meta.status === 'never'
@@ -5256,97 +5311,87 @@ export const RadarPage: React.FC = () => {
                 meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
                 (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
-              const topRightText = savedPage && !hasKnown ? '待续查' : cardSyncing
-                ? (hasKnown ? `在库 ${f.owned_count} · 提醒缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '检查中')
-                : hasKnown
-                  ? `在库 ${f.owned_count} · 提醒缺 ${f.missing_count}`
-                  : hasOwned
-                    ? `在库 ${f.owned_count} 部`
-                    : meta.status === 'never'
-                      ? '未检查'
-                      : !savedPage && meta.status === 'partial'
-                        ? '部分结果'
-                        : !savedPage && meta.status === 'error'
-                          ? '失败'
-                          : '已知 0 部';
-              const topRightTone = cardSyncing
-                ? 'text-[var(--ink)]'
-                : !savedPage && meta.status === 'error'
-                  ? 'text-[var(--danger)]'
-                  : !savedPage && meta.status === 'partial'
-                    ? 'text-[var(--gold)]'
-                    : meta.status === 'never' || (!hasKnown && !hasOwned)
-                      ? 'text-[var(--text-dim)]'
-                      : 'text-[var(--ink)]';
-              const okBase = okTimeText ? `上次 ${okTimeText}` : '已完成';
-              const sublineText = savedPage && !cardSyncing ? progressText(meta.coverage!) : cardSyncing
-                ? '正在检查…'
-                : meta.status === 'never'
-                  ? (hasKnown || hasOwned ? '未检查' : modeText)
-                  : !savedPage && meta.status === 'partial'
-                    ? `部分结果${attemptText ? ` · ${attemptText}` : ''}${meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched}` : ''}`
-                    : !savedPage && meta.status === 'error'
-                      ? `检查失败${attemptText ? ` · ${attemptText}` : ''}`
-                      : meta.lastAdded
-                        ? `${okBase} · +${meta.lastAdded}`
-                        : meta.lastFetched === 0 && (meta.lastAdded ?? 0) === 0
-                          ? `${okBase} · ${hasKnown || hasOwned ? '无新增' : '未查到作品'}`
-                          : okTimeText
-                            ? okBase
-                            : `${okBase} · ${modeText}`;
-              const sublineTone = cardSyncing
-                ? 'text-[var(--ink)]'
-                : !savedPage && meta.status === 'error'
-                  ? 'text-[var(--danger)]'
-                  : !savedPage && meta.status === 'partial'
-                    ? 'text-[var(--gold)]'
-                    : 'text-[var(--text-dim)]';
+              const metricsText = hasKnown
+                ? `在库 ${f.owned_count} · 缺 ${f.missing_count}`
+                : hasOwned
+                  ? `在库 ${f.owned_count}`
+                  : cardSyncing
+                    ? '检查中'
+                    : savedPage
+                      ? '待续查'
+                      : meta.status === 'never'
+                        ? '未检查'
+                        : meta.status === 'partial'
+                          ? '部分结果'
+                          : meta.status === 'error'
+                            ? '检查失败'
+                            : '在库 0';
+              const statusTag = (hasKnown || hasOwned)
+                ? (cardSyncing
+                  ? { label: '检查中', tone: 'text-[var(--ink)]' }
+                  : !savedPage && meta.status === 'error'
+                    ? { label: '失败', tone: 'text-[var(--danger)]' }
+                    : !savedPage && meta.status === 'partial'
+                      ? { label: '部分', tone: 'text-[var(--gold)]' }
+                      : savedPage
+                        ? { label: '续查', tone: 'text-[var(--ink)]' }
+                        : null)
+                : null;
+              const metricsTone = !hasKnown && !hasOwned
+                ? (cardSyncing || savedPage
+                  ? 'text-[var(--ink)]'
+                  : meta.status === 'error'
+                    ? 'text-[var(--danger)]'
+                    : meta.status === 'partial'
+                      ? 'text-[var(--gold)]'
+                      : 'text-[var(--text-dim)]')
+                : active
+                  ? 'text-[var(--ink)]/90'
+                  : 'text-[var(--text-dim)]';
               return (
-                <div key={name} className={`group relative shrink-0 rounded-2xl border ${
+                <div key={name} className={`group relative shrink-0 rounded-2xl border transition-colors ${
                   active
-                    ? 'border-[var(--accent)] bg-[var(--soft)]'
+                    ? 'border-[var(--accent)] bg-[var(--soft)] ring-1 ring-[var(--accent)]/35'
                     : cardSyncing
                       ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
                       : !savedPage && meta.status === 'error'
-                        ? 'border-[var(--danger)]/35 bg-[var(--stroke)] hover:border-[var(--danger)]/60'
+                        ? 'border-[var(--danger)]/40 bg-[var(--card)]/75 hover:border-[var(--danger)]/65'
                         : !savedPage && meta.status === 'partial'
-                          ? 'border-[var(--gold)]/35 bg-[var(--stroke)] hover:border-[var(--gold)]/60'
-                          : 'border-[var(--stroke)] bg-[var(--stroke)] hover:border-[var(--stroke-hi)]'
+                          ? 'border-[var(--gold)]/40 bg-[var(--card)]/75 hover:border-[var(--gold)]/65'
+                          : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
                 }`}>
-                  <button className="flex items-center gap-2 p-2 pr-9 sm:pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id}
+                  <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id}
                     title={syncTitle} aria-pressed={active}
                     onClick={() => setActorId(f.actor_id)}>
-                    <span className="relative grid place-items-center rounded-full size-10 shrink-0 bg-[var(--bg-root)]/65 text-sm">
+                    <span className="relative grid place-items-center rounded-full size-8 shrink-0 bg-[var(--bg-root)]/70 text-xs font-medium">
                       {name.slice(0, 1)}
                       {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
                         className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
                       {cardSyncing ? (
-                        <span className="absolute -top-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
+                        <span className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
                           <RefreshCw className="size-2.5 animate-spin" />
                         </span>
                       ) : !savedPage && meta.status === 'error' ? (
                         <span title={meta.lastError || '检查失败'}
-                          className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-[var(--danger)] text-[var(--text-primary)] font-bold">!</span>
+                          className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--danger)] text-[10px] font-bold text-[var(--text-primary)]">!</span>
                       ) : !savedPage && meta.status === 'partial' ? (
                         <span title={meta.lastError || '本轮部分结果'}
-                          className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-[var(--gold)] text-[var(--bg-root)] font-bold">!</span>
+                          className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--gold)] text-[10px] font-bold text-[var(--bg-root)]">!</span>
                       ) : null}
                     </span>
-                    <span className="space-y-1 min-w-40 max-w-60">
-                      <span className="flex justify-between gap-2 items-center">
-                        <strong className="text-sm truncate max-w-28">{name}</strong>
-                        <span title="在库与已知缺片" className={`text-xs shrink-0 tabular-nums ${topRightTone}`}>
-                          {topRightText}
-                        </span>
-                      </span>
-                      <span className={`block truncate text-[11px] leading-tight ${sublineTone}`}>
-                        {sublineText}
+                    <span className="min-w-0 max-w-36 space-y-0.5">
+                      <strong className={`block truncate text-xs font-semibold leading-tight ${active ? 'text-[var(--ink)]' : 'text-[var(--text-primary)]'}`}>
+                        {name}
+                      </strong>
+                      <span className={`block truncate text-[11px] leading-tight tabular-nums ${metricsTone}`}>
+                        {metricsText}
+                        {statusTag && <span className={statusTag.tone}> · {statusTag.label}</span>}
                       </span>
                     </span>
                   </button>
-                  <button aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
-                    className="absolute top-1 right-1 grid place-items-center size-7 sm:size-6 bg-[var(--bg-root)]/75 rounded-full cursor-pointer hover:bg-[var(--danger)]/50 [@media(hover:hover)]:md:opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100"
-                    onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3.5 sm:size-3" /></button>
+                  <button type="button" aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 grid place-items-center size-6 bg-[var(--bg-root)]/75 rounded-full cursor-pointer hover:bg-[var(--danger)]/50 [@media(hover:hover)]:md:opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100"
+                    onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3" /></button>
                 </div>
               );
             })}
@@ -5494,32 +5539,65 @@ export const RadarPage: React.FC = () => {
             </div>
           )}
 
-          {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
-            <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}
-              name={selected.actor_name} stamp={selectedMeta?.lastAttempt} busy={syncing}
-              onCheck={() => void handleSync('incremental', 0, [selected.actor_name])} />}
-          <StatusBanner
-            data={radarData}
-            selected={selected}
-            selectedMeta={selectedMeta}
-            entries={trackedEntries}
-            syncing={syncing}
-            syncLabel={syncLabel}
-            syncTargetActorId={syncTargetActorId}
-            demoMode={transport.isDemoMode()}
-            isAdmin={isAdmin}
-            resetKey={authKey}
-            onRetry={(targetId) => void handleSync('incremental', targetId)}
-            onContinue={name => void handleSync('incremental', 0, [name])}
-          />
-          <div className="flex flex-wrap gap-2">
-            {!transport.isDemoMode() && !bossMode && !!radarData?.tab_counts?.all &&
-              <GlassCapsule active onClick={() => navigate('/library/picks?state=all&gaps=' + actorId)}>去挑选 {radarData.tab_counts.all} 部缺片</GlassCapsule>}
-            {RADAR_TABS.map(t => (
-              <GlassCapsule key={t.key} active={radarTab === t.key} onClick={() => setRadarTab(t.key)}>
-                {t.label} <span className="tabular-nums opacity-75">{radarData?.tab_counts?.[t.key] ?? '—'}</span>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
+              <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}
+                name={selected.actor_name} stamp={selectedMeta?.lastAttempt} busy={syncing}
+                onCheck={() => void handleSync('incremental', 0, [selected.actor_name])} />}
+            <StatusBanner
+              data={radarData}
+              selected={selected}
+              selectedMeta={selectedMeta}
+              entries={trackedEntries}
+              syncing={syncing}
+              syncLabel={syncLabel}
+              syncTargetActorId={syncTargetActorId}
+              demoMode={transport.isDemoMode()}
+              isAdmin={isAdmin}
+              resetKey={authKey}
+              onRetry={(targetId) => void handleSync('incremental', targetId)}
+              onContinue={name => void handleSync('incremental', 0, [name])}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="缺片分类"
+              className="grid grid-cols-5 min-w-0 max-w-full flex-1 sm:flex sm:flex-none items-center gap-0.5 rounded-2xl sm:rounded-full glass-bar edge-light-subtle p-0.5 text-xs whitespace-nowrap"
+            >
+              {RADAR_TABS.map(t => {
+                const active = radarTab === t.key;
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    aria-label={t.label + ' ' + (radarData?.tab_counts?.[t.key] ?? '—')}
+                    onClick={() => setRadarTab(t.key)}
+                    className={`inline-flex flex-col sm:flex-row cursor-pointer items-center sm:gap-1 rounded-xl sm:rounded-full sm:px-2.5 py-1 transition-colors ${
+                      active
+                        ? 'bg-[var(--soft)] font-semibold text-[var(--ink)]'
+                        : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <span className="sm:hidden">{t.label.slice(0, 2)}</span>
+                    <span className="hidden sm:inline">{t.label}</span>
+                    <span className="tabular-nums opacity-75">{radarData?.tab_counts?.[t.key] ?? '—'}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {!transport.isDemoMode() && !bossMode && !!radarData?.tab_counts?.all && (
+              <GlassCapsule
+                size="sm"
+                className="shrink-0"
+                title="前往片库挑选页集中处理缺片"
+                onClick={() => navigate('/library/picks?state=all&gaps=' + actorId)}
+              >
+                去挑选 <span aria-hidden="true">›</span>
               </GlassCapsule>
-            ))}
+            )}
           </div>
           {radarFailed && <GlassCapsule onClick={() => void refetchRadar()}>雷达加载失败，请检查连接后重试</GlassCapsule>}
           {loadingRadar ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载雷达" />

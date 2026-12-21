@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { RadarCoverage, RadarFollow } from '@/types/amane';
 import type { RadarSubscription } from '@/api/averaV1';
+import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
 const sources: Record<string, string> = {
   avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', plugin: '扩展来源',
@@ -59,17 +60,19 @@ export function CoverageLine({ data: c }: { data?: RadarCoverage | null }) {
   </div>;
 }
 
-const control = 'rounded-xl border border-[var(--stroke-hi)] bg-[var(--bg-root)] px-3 py-2 min-w-0 text-sm';
+const control = 'rounded-xl border border-[var(--stroke-hi)] bg-[var(--bg-root)] px-3 py-1.5 min-w-0 text-xs sm:text-sm text-[var(--text-primary)]';
+type RosterPanel = 'roster' | 'sources' | null;
+
 export function RadarRoster({ actors, busy, demo, openActor, check }: {
   actors: Actor[]; busy: boolean; demo: boolean; openActor: (id: number) => void; check: (names: string[]) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [overview, setOverview] = useState(false);
+  const [panel, setPanel] = useState<RosterPanel>(null);
   const [query, setQuery] = useState('');
   const [group, setGroup] = useState('全部');
   const [order, setOrder] = useState('默认顺序');
   const [chosen, setChosen] = useState<string[]>([]);
-  if (!actors.length) return null;
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
   const filters: Record<string, (a: Actor) => boolean> = {
     全部: () => true,
     待续查: a => checkpoint(a.meta),
@@ -88,99 +91,359 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
       filters[label + ' 需核实'] = a => Boolean(a.meta.coverage?.problems?.[key]);
     }
   }
+  const groupValid = Object.hasOwn(filters, group);
+  const activeGroup = groupValid ? group : '全部';
+
+  useEffect(() => {
+    if (!groupValid) {
+      setGroup('全部');
+      setChosen([]);
+    }
+  }, [groupValid]);
+
+  if (!actors.length) return null;
+
   const pending = actors.filter(filters.待续查).length;
   const single = actors.filter(filters.仅单一来源).length;
-  const focus = (key: string) => {setGroup(key); setOpen(true); setQuery(''); setChosen([]);};
+  const focus = (key: string) => {
+    setGroup(Object.hasOwn(filters, key) ? key : '全部');
+    setPanel('roster');
+    setQuery('');
+    setChosen([]);
+  };
   const narrow = (s: string) => s.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
-  const rows = actors.filter(a => filters[group](a) &&
+  const activeFilter = filters[activeGroup] ?? filters.全部;
+  const rows = actors.filter(a => activeFilter(a) &&
     [a.name, ...(a.subscription?.aliases ?? [])].some(v => narrow(v).includes(narrow(query))));
-  if (order === '缺片多的在前') rows.sort((a,b) => b.follow.missing_count - a.follow.missing_count);
-  if (order === '按姓名') rows.sort((a,b) => a.name.localeCompare(b.name));
-  if (order === '最近检查') rows.sort((a,b) => (b.meta.lastAttempt || '').localeCompare(a.meta.lastAttempt || ''));
+  if (order === '缺片多的在前') rows.sort((a, b) => b.follow.missing_count - a.follow.missing_count);
+  if (order === '按姓名') rows.sort((a, b) => a.name.localeCompare(b.name));
+  if (order === '最近检查') rows.sort((a, b) => (b.meta.lastAttempt || '').localeCompare(a.meta.lastAttempt || ''));
   const selected = rows.filter(a => chosen.includes(a.name));
-  const submit = (names: string[]) => { check(names); setChosen([]); };
-  return <section aria-label="追更名单" className="min-w-0 text-sm">
-    <div className="flex flex-wrap gap-3 items-center">
-      <button className="font-medium text-[var(--ink)] cursor-pointer py-1" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? '收起名单' : '查找与管理演员'} {open ? '⌃' : '⌄'}
-      </button>
-      <button className="cursor-pointer text-[var(--ink)] py-1" aria-expanded={overview}
-        onClick={() => setOverview(!overview)}>来源覆盖{single ? ' · ' + single + ' 位仅单一来源' : ''} {overview ? '⌃' : '⌄'}</button>
-      {pending > 0 && <button className="text-[var(--text-dim)] cursor-pointer" onClick={() => {
-        setOpen(true); setGroup('待续查'); setQuery(''); setChosen([]);
-      }}>{pending} 位已保存进度 · 查看续查位置 ›</button>}
-    </div>
-    {overview && <div className="p-3 mt-2 space-y-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)]">
-      <p className="text-xs leading-5 text-[var(--text-dim)]">
-        按每位演员最近一次核对统计。多站可以命中同一人，未出结果也可能是还没查过。点来源可查看对应名单。
-      </p>
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-        {Object.entries(sources).filter(([k]) => k !== 'plugin').map(([k, label]) => {
-          const missing = actors.filter(filters[label + ' 未出结果']).length;
-          const failed = actors.filter(a => a.meta.coverage?.problems?.[k]).length;
-          return <div key={k} className="p-3 rounded-xl bg-[var(--bg-root)]/70">
-            <button className="text-left w-full cursor-pointer" disabled={!missing && !failed}
-              onClick={() => focus(label + (missing ? ' 未出结果' : ' 需核实'))}>
-              <strong>{label}</strong>
-              <div className="my-1 text-[var(--text-primary)] tabular-nums">{actors.length - missing} / {actors.length} 位有结果</div>
-              {missing > 0 && <div className="text-xs text-[var(--ink)]">{missing} 位未出结果 ›</div>}
-            </button>
-            {failed > 0 && <button className="text-xs text-[var(--gold)] py-1 cursor-pointer"
-              onClick={() => focus(label + ' 需核实')}>{failed} 位需核实 ›</button>}
-          </div>;
-        })}
-      </div>
-      {single > 0 && <button className="text-[var(--ink)] text-xs cursor-pointer py-1" onClick={() => focus('仅单一来源')}>
-        查看仅单一来源的 {single} 位演员 ›
-      </button>}
-      <p className="text-xs text-[var(--text-dim)]">“仅此源”指本轮其他来源未返回这部作品。增量检查只反映本轮读到的内容。</p>
-    </div>}
-    {open && <div className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-3 space-y-3 mt-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <input aria-label="搜索追更名单" type="search" className={control + ' grow'} value={query} placeholder="演员名或别名"
-          onChange={e => {setQuery(e.target.value); setChosen([]);}}/>
-        <select aria-label="筛选追更名单" className={control} value={group} onChange={e => {setGroup(e.target.value); setChosen([]);}}>
-          {Object.keys(filters).map(k => <option key={k}>{k}</option>)}
-        </select>
-        <select aria-label="排列追更名单" className={control} value={order} onChange={e => setOrder(e.target.value)}>
-          {['默认顺序','按姓名','最近检查','缺片多的在前'].map(k => <option key={k}>{k}</option>)}
-        </select>
-        {!demo && <><button className={control} disabled={!rows.length || busy}
-          onClick={() => setChosen(selected.length ? [] : rows.slice(0,100).map(a => a.name))}>
-          {selected.length ? '清空选择' : rows.length > 100 ? '选前 100 位' : '全选这 ' + rows.length + ' 位'}
+  const submit = (names: string[]) => {
+    if (busy || demo || !names.length) return;
+    check(names);
+    setChosen([]);
+  };
+  const toggleDetail = (name: string) => {
+    setExpanded(prev => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  return (
+    <section aria-label="追更名单" className="min-w-0 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={panel === 'roster'}
+          className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)]/70 px-3 py-1 font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)]"
+          onClick={() => setPanel('roster')}
+        >
+          <span>演员名单</span>
+          <span className="tabular-nums text-[var(--text-dim)]">{actors.length}</span>
         </button>
-        <button disabled={!selected.length || busy} className="rounded-xl py-2 px-3 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50"
-          onClick={() => submit(selected.map(a => a.subscription?.target_value || a.name))}>
-          检查所选（{selected.length}）
-        </button></>}
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={panel === 'sources'}
+          className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)]/70 px-3 py-1 text-[var(--text-dim)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)]"
+          onClick={() => setPanel('sources')}
+        >
+          <span>来源覆盖</span>
+        </button>
+        {pending > 0 && (
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] bg-[var(--soft)]/60 px-3 py-1 text-[var(--ink)] transition-colors hover:bg-[var(--soft)]"
+            onClick={() => focus('待续查')}
+          >
+            <span className="tabular-nums">{pending} 位待续查</span>
+            <span aria-hidden="true">›</span>
+          </button>
+        )}
       </div>
-      <p className="text-xs text-[var(--text-dim)]">{rows.length} 位 · 按原范围核对，不发起下载。缺片按作品去重，来源条数含重复。</p>
-      <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3 max-h-[46vh] overflow-y-auto">
-        {!rows.length && <p className="text-sm p-3">没有匹配的演员，试试别名或切回全部。</p>}
-        {rows.map(({ name, follow: f, subscription: sub, meta }) => {
-          const c = meta.coverage;
-          return <article key={name} className="min-w-0 space-y-1 rounded-xl p-3 bg-[var(--bg-root)]/60">
-            <div className="flex items-center gap-2">
-              {!demo && <input type="checkbox" aria-label={'选择 ' + name} checked={chosen.includes(name)}
-                disabled={busy || (selected.length >= 100 && !chosen.includes(name))}
-                onChange={e => setChosen(e.target.checked ? [...chosen,name] : chosen.filter(k => k !== name))}/>}
-              <button className="min-w-0 text-left font-medium break-all text-[var(--ink)]" disabled={!f.actor_id}
-                onClick={() => { openActor(f.actor_id); setOpen(false); setChosen([]); }}>{name}{f.actor_id ? ' ›' : ''}</button>
-              <span className="text-xs shrink-0 ml-auto">在库 {f.owned_count} · 已知缺 {f.missing_count}</span>
+
+      {panel && (
+        <GalleryDialog
+          title={panel === 'sources' ? '来源覆盖' : '追更名单'}
+          onClose={() => setPanel(null)}
+          tools={
+            <div
+              role="tablist"
+              aria-label="管理视图"
+              className="inline-flex items-center gap-0.5 rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/60 p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === 'roster'}
+                onClick={() => setPanel('roster')}
+                className={`cursor-pointer rounded-full px-2.5 py-1 transition-colors ${
+                  panel === 'roster'
+                    ? 'bg-[var(--soft)] font-semibold text-[var(--ink)]'
+                    : 'text-[var(--text-dim)] hover:text-white'
+                }`}
+              >
+                名单 <span className="tabular-nums opacity-75">{actors.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === 'sources'}
+                onClick={() => setPanel('sources')}
+                className={`cursor-pointer rounded-full px-2.5 py-1 transition-colors ${
+                  panel === 'sources'
+                    ? 'bg-[var(--soft)] font-semibold text-[var(--ink)]'
+                    : 'text-[var(--text-dim)] hover:text-white'
+                }`}
+              >
+                来源覆盖
+              </button>
             </div>
-            <div className="text-xs text-[var(--text-dim)]">
-              {sub?.mode === 'new_only' ? '仅追新作' + (sub.baseline_date ? ' · 基准日 ' + sub.baseline_date : '') :
-                sub?.mode === 'full_backfill' ? '补齐历史' : '按原设置检查'}
-              {(!c || c.legacy) && meta.lastSources.length > 0 && ' · 上次有结果 ' + meta.lastSources.map(k => sources[k] || k).join('、')}
+          }
+        >
+          {panel === 'sources' ? (
+            <div className="space-y-3 text-sm">
+              <p className="text-xs leading-5 text-[var(--text-dim)]">
+                按每位演员最近一次核对统计。多站可以命中同一人，未出结果也可能是还没查过。点来源直达对应筛选名单。
+              </p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {Object.entries(sources).filter(([k]) => k !== 'plugin').map(([k, label]) => {
+                  const missing = actors.filter(filters[label + ' 未出结果']).length;
+                  const failed = actors.filter(a => a.meta.coverage?.problems?.[k]).length;
+                  return (
+                    <div key={k} className="rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/60 p-3">
+                      <button
+                        type="button"
+                        className="w-full text-left enabled:cursor-pointer disabled:opacity-75"
+                        disabled={!missing && !failed}
+                        onClick={() => focus(label + (missing ? ' 未出结果' : ' 需核实'))}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <strong className="text-sm text-[var(--text-primary)]">{label}</strong>
+                          <span className="text-xs tabular-nums text-[var(--text-primary)]">
+                            {actors.length - missing} / {actors.length} 位有结果
+                          </span>
+                        </div>
+                        {missing > 0 && (
+                          <div className="mt-1.5 text-xs text-[var(--ink)]">{missing} 位未出结果 ›</div>
+                        )}
+                      </button>
+                      {failed > 0 && (
+                        <button
+                          type="button"
+                          className="mt-1 block cursor-pointer py-0.5 text-xs text-[var(--gold)] hover:underline"
+                          onClick={() => focus(label + ' 需核实')}
+                        >
+                          {failed} 位需核实 ›
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs">
+                {single > 0 && (
+                  <button
+                    type="button"
+                    className="cursor-pointer py-1 text-[var(--ink)] hover:underline"
+                    onClick={() => focus('仅单一来源')}
+                  >
+                    查看仅单一来源的 {single} 位演员 ›
+                  </button>
+                )}
+                {pending > 0 && (
+                  <button
+                    type="button"
+                    className="cursor-pointer py-1 text-[var(--ink)] hover:underline"
+                    onClick={() => focus('待续查')}
+                  >
+                    查看待续查的 {pending} 位演员 ›
+                  </button>
+                )}
+              </div>
+              <p className="text-xs text-[var(--text-dim)]">
+                “仅此源”指本轮其他来源未返回这部作品。增量检查只反映本轮读到的内容。
+              </p>
             </div>
-            {c && progressText(c) && <div className="text-sm">{progressText(c)}</div>}
-            <CoverageLine data={c}/>
-            {!demo && (checkpoint(meta) || ['error','partial'].includes(meta.status)) &&
-              <button className="text-xs text-[var(--ink)] py-1" disabled={busy}
-                onClick={() => submit([sub?.target_value || name])}>{checkpoint(meta) ? '继续核对' : '仅重查此人'}</button>}
-          </article>;
-        })}
-      </div>
-    </div>}
-  </section>;
+          ) : (
+            <div className="space-y-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  aria-label="搜索追更名单"
+                  type="search"
+                  className={control + ' min-w-36 flex-1'}
+                  value={query}
+                  placeholder="演员名或别名"
+                  onChange={e => { setQuery(e.target.value); setChosen([]); }}
+                />
+                <select
+                  aria-label="筛选追更名单"
+                  className={control}
+                  value={activeGroup}
+                  onChange={e => { setGroup(e.target.value); setChosen([]); }}
+                >
+                  {Object.keys(filters).map(k => <option key={k} value={k}>{k}</option>)}
+                </select>
+                <select
+                  aria-label="排列追更名单"
+                  className={control}
+                  value={order}
+                  onChange={e => setOrder(e.target.value)}
+                >
+                  {['默认顺序', '按姓名', '最近检查', '缺片多的在前'].map(k => <option key={k} value={k}>{k}</option>)}
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
+                <p className="min-w-0 leading-5">
+                  {rows.length} 位 · 只检查，不下载
+                  {busy && <span className="ml-1.5 text-[var(--ink)]">正在检查…</span>}
+                </p>
+                {!demo && (
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      className={control + ' cursor-pointer disabled:cursor-not-allowed disabled:opacity-50'}
+                      disabled={!rows.length || busy}
+                      onClick={() => setChosen(selected.length ? [] : rows.slice(0, 100).map(a => a.name))}
+                    >
+                      {selected.length ? '清空选择' : rows.length > 100 ? '选前 100 位' : '全选这 ' + rows.length + ' 位'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!selected.length || busy}
+                      className="cursor-pointer rounded-xl bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+                      onClick={() => submit(selected.map(a => a.subscription?.target_value || a.name))}
+                    >
+                      检查所选（{selected.length}）
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {!rows.length ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/45 p-3 text-xs text-[var(--text-dim)]">
+                  <span>没有匹配的演员，试试别名或切回全部。</span>
+                  {(activeGroup !== '全部' || query) && (
+                    <button
+                      type="button"
+                      className="cursor-pointer rounded-full border border-[var(--stroke-hi)] px-2.5 py-1 text-[var(--ink)] hover:bg-[var(--soft)]"
+                      onClick={() => { setGroup('全部'); setQuery(''); setChosen([]); }}
+                    >
+                      切回全部
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {rows.map(({ name, follow: f, subscription: sub, meta }) => {
+                    const c = meta.coverage;
+                    const isCheckpoint = checkpoint(meta);
+                    const problemCount = Object.keys(c?.problems ?? {}).length;
+                    const contribCount = contributing(meta).size;
+                    const hasDetail = Boolean(
+                      c || meta.lastSources.length > 0 || (sub?.mode === 'new_only' && sub.baseline_date),
+                    );
+                    const isExpanded = Boolean(expanded[name]);
+                    const policyLabel = sub?.mode === 'new_only'
+                      ? '仅追新作'
+                      : sub?.mode === 'full_backfill'
+                        ? '补齐历史'
+                        : '按原设置';
+
+                    return (
+                      <article
+                        key={name}
+                        className="min-w-0 rounded-xl border border-[var(--stroke)]/80 bg-[var(--bg-root)]/55 px-3 py-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {!demo && (
+                            <input
+                              type="checkbox"
+                              aria-label={'选择 ' + name}
+                              className="shrink-0 accent-[var(--accent)]"
+                              checked={chosen.includes(name)}
+                              disabled={busy || (selected.length >= 100 && !chosen.includes(name))}
+                              onChange={e => setChosen(e.target.checked ? [...chosen, name] : chosen.filter(k => k !== name))}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="min-w-0 flex-1 truncate text-left text-sm font-medium text-[var(--ink)] enabled:cursor-pointer hover:underline disabled:text-[var(--text-primary)] disabled:no-underline"
+                            title={name}
+                            disabled={!f.actor_id}
+                            onClick={() => { openActor(f.actor_id); setPanel(null); setChosen([]); }}
+                          >
+                            {name}{f.actor_id ? ' ›' : ''}
+                          </button>
+                          <span className="shrink-0 text-xs tabular-nums text-[var(--text-dim)]">
+                            在库 {f.owned_count} · 缺 {f.missing_count}
+                          </span>
+                        </div>
+
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-dim)]">
+                          <span>{policyLabel}</span>
+                          {isCheckpoint ? (
+                            <span className="text-[var(--ink)]">· 待续查</span>
+                          ) : problemCount > 0 ? (
+                            <span className="text-[var(--gold)]">· {problemCount} 来源需核实</span>
+                          ) : meta.status === 'error' ? (
+                            <span className="text-[var(--danger)]">· 检查失败</span>
+                          ) : meta.status === 'partial' ? (
+                            <span className="text-[var(--gold)]">· 部分结果</span>
+                          ) : meta.status === 'never' ? (
+                            <span>· 未检查</span>
+                          ) : contribCount > 0 ? (
+                            <span>· {contribCount} 源有结果</span>
+                          ) : null}
+
+                          <div className="ml-auto flex shrink-0 items-center gap-2">
+                            {!demo && (isCheckpoint || ['error', 'partial'].includes(meta.status)) && (
+                              <button
+                                type="button"
+                                className="min-h-7 cursor-pointer text-xs font-medium text-[var(--ink)] hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                                disabled={busy}
+                                onClick={() => submit([sub?.target_value || name])}
+                              >
+                                {isCheckpoint ? '继续核对' : '仅重查此人'}
+                              </button>
+                            )}
+                            {hasDetail && (
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                className="min-h-7 cursor-pointer text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)]"
+                                onClick={() => toggleDetail(name)}
+                              >
+                                {isExpanded ? '收起详情' : '详情'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isExpanded && hasDetail && (
+                          <div className="mt-2 space-y-1 border-t border-[var(--stroke)]/70 pt-2 text-xs text-[var(--text-dim)]">
+                            {sub?.mode === 'new_only' && sub.baseline_date && (
+                              <div>基准日 {sub.baseline_date}</div>
+                            )}
+                            {(!c || c.legacy) && meta.lastSources.length > 0 && (
+                              <div>上次有结果：{meta.lastSources.map(k => sources[k] || k).join('、')}</div>
+                            )}
+                            {c && progressText(c) && (
+                              <div className="text-[var(--text-primary)]">{progressText(c)}</div>
+                            )}
+                            <CoverageLine data={c} />
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </GalleryDialog>
+      )}
+    </section>
+  );
 }
