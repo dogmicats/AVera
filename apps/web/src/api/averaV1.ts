@@ -1672,6 +1672,9 @@ export interface PoolItem {
 }
 
 export async function fetchPoolItems(params: {
+  gap_actor?: number;
+  discovered_after?: string;
+  release_window?: string;
   source_channel?: string;
   state?: string;
   limit?: number;
@@ -1679,6 +1682,8 @@ export async function fetchPoolItems(params: {
   search?: string;
   actor_id?: number;
 } = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number>;
+  source_counts?: Record<string, number>;
+  scope?: { actor: string; total: number; visible: number; folded: number; excluded: number } | null;
   legacy_sources?: { matched: number; unconfirmed: number }; has_more: boolean }> {
   const sp = new URLSearchParams();
   if (params.source_channel) sp.set('source_channel', params.source_channel);
@@ -1687,6 +1692,9 @@ export async function fetchPoolItems(params: {
   if (params.state) sp.set('state', params.state);
   if (params.limit) sp.set('limit', String(params.limit));
   if (params.actor_id && params.actor_id > 0) sp.set('actor_id', String(params.actor_id));
+  if (params.gap_actor !== undefined) sp.set('gap_actor', String(params.gap_actor));
+  if (params.discovered_after) sp.set('discovered_after', params.discovered_after);
+  if (params.release_window) sp.set('release_window', params.release_window);
   return transport.request(`/api/v1/pool/items?${sp.toString()}`);
 }
 

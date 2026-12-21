@@ -757,6 +757,8 @@ export interface RadarItemMatch {
 }
 
 export interface RadarItem {
+  pick_state?: string;
+  pick_reason?: string;
   canonical_key?: string;
   runtime?: number;
   stills?: string[];

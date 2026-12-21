@@ -1331,121 +1331,6 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
         </div>
       </div>
 
-      {/* 1. 参演作品提前至档案卡正下方，让核心看片路径一步直达 */}
-      <section id="actor-works-section" className="scroll-mt-24 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5">
-            <h2 className="font-bold text-lg text-white">参演作品</h2>
-            {worksTotal !== null || worksLoadingInitial ? (
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-                {worksTotal !== null ? `${worksTotal} 部` : '加载中…'}
-              </span>
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0 max-w-full">
-            <div className="relative min-w-0 max-w-full">
-              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                value={workQ}
-                onChange={(e) => setWorkQ(e.target.value)}
-                placeholder="在作品中搜索…"
-                className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36 max-w-full"
-              />
-            </div>
-            {(['中字', '破解', 'LTX', '4K'] as const).map((mk) => (
-              <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
-                {mk}
-              </GlassCapsule>
-            ))}
-            <select
-              aria-label="作品排序"
-              value={workSort}
-              onChange={(e) => setWorkSort(e.target.value)}
-              className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
-            >
-              <option value="release" className="bg-[var(--bg-raised)]">按发售日</option>
-              <option value="score" className="bg-[var(--bg-raised)]">按评分</option>
-              <option value="myrating" className="bg-[var(--bg-raised)]">按我的评分</option>
-              <option value="number" className="bg-[var(--bg-raised)]">按番号</option>
-            </select>
-            <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
-              高级筛选 →
-            </GlassCapsule>
-          </div>
-        </div>
-        {workCoActor ? (
-          <div className="flex items-center gap-2 text-xs">
-            <span className="px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)]">
-              仅看与「{workCoActor.name}」共演作品
-            </span>
-            <button type="button" onClick={() => setWorkCoActor(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
-              清除
-            </button>
-          </div>
-        ) : null}
-        {worksLoadingInitial ? (
-          <div
-            aria-busy="true"
-            aria-label="正在加载参演作品"
-            className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
-          >
-            {Array.from({ length: 6 }, (_, i) => (
-              <div key={i} className="space-y-2">
-                <SkeletonBlock className="aspect-[2/3] rounded-2xl" />
-                <SkeletonBlock className="h-3.5 w-4/5" />
-              </div>
-            ))}
-          </div>
-        ) : worksError && !hasWorksResponse ? (
-          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
-            <p className="text-xs text-[var(--text-dim)]">参演作品暂未加载成功，请检查连接后重试</p>
-            <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
-              <RefreshCw className="w-3.5 h-3.5" /> 重新加载
-            </GlassCapsule>
-          </div>
-        ) : media.length > 0 ? (
-          <>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-              {media.map((item) => (
-                <PosterCard key={item.id} item={item} list={media} />
-              ))}
-            </div>
-            {worksError ? (
-              <div className="flex justify-center pt-1">
-                <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
-                  <RefreshCw className="w-3.5 h-3.5" /> 作品列表更新失败，点击重试
-                </GlassCapsule>
-              </div>
-            ) : null}
-            {hasMoreWorks ? (
-              <div className="flex justify-center pt-2">
-                <GlassCapsule onClick={() => void fetchMoreWorks()} disabled={loadingMoreWorks}>
-                  {loadingMoreWorks ? '加载中…' : `加载更多作品 (${media.length} / ${worksTotal ?? media.length})`}
-                </GlassCapsule>
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
-            <p className="text-xs text-[var(--text-dim)]">
-              {hasActiveWorkFilter ? '当前筛选条件下暂无匹配作品' : '库内暂无该演员的参演作品'}
-            </p>
-            {hasActiveWorkFilter ? (
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  setWorkQ('');
-                  setWorkMark('');
-                  setWorkCoActor(null);
-                }}
-              >
-                重置筛选
-              </GlassCapsule>
-            ) : null}
-          </div>
-        )}
-      </section>
-
       {showGallery && <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />}
 
       {showGallery && wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
@@ -1587,12 +1472,20 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
               >
                 <div className="aspect-video bg-black/40 overflow-hidden relative">
                   {sr.poster ? (
-                    <img
-                      src={transport.resolveMediaUrl(sr.poster)}
-                      alt={sr.name}
-                      loading="lazy"
-                      className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                    />
+                    <>
+                      <img
+                        key={sr.poster}
+                        src={transport.resolveMediaUrl(sr.poster)}
+                        alt={sr.name}
+                        loading="lazy"
+                        className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                        onError={(e) => { e.currentTarget.style.display = 'none'; if (e.currentTarget.nextElementSibling instanceof HTMLElement) e.currentTarget.nextElementSibling.style.display = 'flex'; }}
+                        onLoad={(e) => { e.currentTarget.style.display = ''; if (e.currentTarget.nextElementSibling instanceof HTMLElement) e.currentTarget.nextElementSibling.style.display = 'none'; }}
+                      />
+                      <div key={`fallback-${sr.poster}`} style={{ display: 'none' }} className="w-full h-full flex items-center justify-center text-[var(--text-faint)]">
+                        <Layers className="w-5 h-5" />
+                      </div>
+                    </>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-[var(--text-faint)]">
                       <Layers className="w-5 h-5" />
@@ -1610,6 +1503,120 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
           </div>
         </section>
       ) : null}
+
+      <section id="actor-works-section" className="scroll-mt-24 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <h2 className="font-bold text-lg text-white">参演作品</h2>
+            {worksTotal !== null || worksLoadingInitial ? (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+                {worksTotal !== null ? `${worksTotal} 部` : '加载中…'}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0 max-w-full">
+            <div className="relative min-w-0 max-w-full">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={workQ}
+                onChange={(e) => setWorkQ(e.target.value)}
+                placeholder="在作品中搜索…"
+                className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36 max-w-full"
+              />
+            </div>
+            {(['中字', '破解', 'LTX', '4K'] as const).map((mk) => (
+              <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
+                {mk}
+              </GlassCapsule>
+            ))}
+            <select
+              aria-label="作品排序"
+              value={workSort}
+              onChange={(e) => setWorkSort(e.target.value)}
+              className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+            >
+              <option value="release" className="bg-[var(--bg-raised)]">按发售日</option>
+              <option value="score" className="bg-[var(--bg-raised)]">按评分</option>
+              <option value="myrating" className="bg-[var(--bg-raised)]">按我的评分</option>
+              <option value="number" className="bg-[var(--bg-raised)]">按番号</option>
+            </select>
+            <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
+              高级筛选 →
+            </GlassCapsule>
+          </div>
+        </div>
+        {workCoActor ? (
+          <div className="flex items-center gap-2 text-xs">
+            <span className="px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)]">
+              仅看与「{workCoActor.name}」共演作品
+            </span>
+            <button type="button" onClick={() => setWorkCoActor(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+              清除
+            </button>
+          </div>
+        ) : null}
+        {worksLoadingInitial ? (
+          <div
+            aria-busy="true"
+            aria-label="正在加载参演作品"
+            className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
+          >
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="space-y-2">
+                <SkeletonBlock className="aspect-[2/3] rounded-2xl" />
+                <SkeletonBlock className="h-3.5 w-4/5" />
+              </div>
+            ))}
+          </div>
+        ) : worksError && !hasWorksResponse ? (
+          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
+            <p className="text-xs text-[var(--text-dim)]">参演作品暂未加载成功，请检查连接后重试</p>
+            <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
+              <RefreshCw className="w-3.5 h-3.5" /> 重新加载
+            </GlassCapsule>
+          </div>
+        ) : media.length > 0 ? (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              {media.map((item) => (
+                <PosterCard key={item.id} item={item} list={media} />
+              ))}
+            </div>
+            {worksError ? (
+              <div className="flex justify-center pt-1">
+                <GlassCapsule size="sm" onClick={() => void refetchWorks()}>
+                  <RefreshCw className="w-3.5 h-3.5" /> 作品列表更新失败，点击重试
+                </GlassCapsule>
+              </div>
+            ) : null}
+            {hasMoreWorks ? (
+              <div className="flex justify-center pt-2">
+                <GlassCapsule onClick={() => void fetchMoreWorks()} disabled={loadingMoreWorks}>
+                  {loadingMoreWorks ? '加载中…' : `加载更多作品 (${media.length} / ${worksTotal ?? media.length})`}
+                </GlassCapsule>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
+            <p className="text-xs text-[var(--text-dim)]">
+              {hasActiveWorkFilter ? '当前筛选条件下暂无匹配作品' : '库内暂无该演员的参演作品'}
+            </p>
+            {hasActiveWorkFilter ? (
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setWorkQ('');
+                  setWorkMark('');
+                  setWorkCoActor(null);
+                }}
+              >
+                重置筛选
+              </GlassCapsule>
+            ) : null}
+          </div>
+        )}
+      </section>
 
       {/* 4. 常合作共演（点击合作次数自动定位回上方参演作品区） */}
       {coActors.length > 0 ? (

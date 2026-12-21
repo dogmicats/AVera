@@ -176,6 +176,8 @@ class WorkIndex:
             "SELECT count(*) FROM work_unresolved i LEFT JOIN work_issue_details d ON i.user_id=d.user_id AND "
             "i.reference=d.reference WHERE i.user_id=? AND coalesce(d.resolved_key,'')=''", (uid,)).fetchone()[0]
         self.matches = None
+        self.release_dates = {}
+        self.discovered = {}
         if search:
             q = search.strip().casefold()[:96]
             c.create_function("match_text", 1, lambda v: int(q in str(v or "").casefold()))
@@ -251,7 +253,8 @@ class WorkIndex:
         ignored = {x[0] for x in c.execute("SELECT canonical_key FROM tombstone_ledger" + where, args)}
         by_work = defaultdict(list)
         for row in c.execute(
-            "SELECT id,canonical_key,decision,channel,updated_at,meta_json FROM subscription_pool_items" + where, args,
+            "SELECT id,canonical_key,decision,channel,updated_at,meta_json,created_at,"
+            "strftime('%Y-%m-%dT%H:%M:%SZ',created_at) AS discovered_utc FROM subscription_pool_items" + where, args,
         ):
             if row["canonical_key"] not in denied:
                 by_work[row["canonical_key"]].append(row)
@@ -281,6 +284,7 @@ class WorkIndex:
                 continue
             cur_d = review_meta_by_key.get(k) or {}
             review_meta_by_key[k] = {
+                "release_date": cur_d.get("release_date") or d.get("release_date") or "",
                 "title": cur_d.get("title") or d.get("title") or "",
                 "runtime_sec": max(int(cur_d.get("runtime_sec") or 0), int(d.get("runtime_sec") or 0)),
                 "actors": cur_d.get("actors") if len(cur_d.get("actors") or []) >= len(d.get("actors") or []) else (d.get("actors") or []),
@@ -352,6 +356,12 @@ class WorkIndex:
                         state = "fulfilled"
             entry = Group(key, rows, state, best["id"], channels, updated,
                           first, backlog, choice["version"] if choice else 0, previous, noise_reason)
+            # Pool records can use offsets or fractional seconds. Compare their
+            # first instant at the same UTC precision as the viewer's cutoff.
+            self.discovered[key] = min((r["discovered_utc"] for r in rows if r["discovered_utc"]), default="")
+            info = review_meta_by_key.get(key) or {}
+            if info.get("release_date"):
+                self.release_dates[key] = info["release_date"]
             self.groups[key] = entry
             self.counts[state] += 1
             for bucket in ("review", "recent", "history"):

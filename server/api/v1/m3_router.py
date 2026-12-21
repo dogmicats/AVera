@@ -1601,6 +1601,9 @@ def build_m3_router() -> APIRouter:
     @router.get("/pool/items")
     def pool_list(
         response: Response,
+        gap_actor: int | None = Query(default=None, ge=0, le=2147483647),
+        discovered_after: str = Query(default="", max_length=30),
+        release_window: str = Query(default="", pattern="^(|recent|past|future|unknown)$"),
         source_channel: str = "",
         state: str = "",
         limit: int = Query(default=80, ge=1, le=200),
@@ -1611,7 +1614,10 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
+        from server.ingest.pick_scope import gap_scope, cutoff
+        scope = gap_scope(ctx, principal.user_id, gap_actor) if gap_actor is not None else None
         return ctx.pool.list_pool(
+            gap=scope, discovered_after=cutoff(discovered_after), release_window=release_window,
             source_channel=source_channel, state=state, limit=limit, offset=offset,
             search=search, actor_id=actor_id, user_id=principal.user_id,
         )

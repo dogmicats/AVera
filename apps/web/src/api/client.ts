@@ -1864,7 +1864,7 @@ export async function addSearchAlias(alias: string, target: string, kind = 'tag'
 }
 
 export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarResponse> {
-  const sp = new URLSearchParams({ tab });
+  const sp = new URLSearchParams({ tab, include_picks: 'true' });
   if (actorId > 0) sp.set('actor_id', String(actorId));
   const res: RadarResponse & {
     regular_items?: RadarResponse['items'];

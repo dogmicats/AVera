@@ -1395,7 +1395,7 @@ export const LibraryPage: React.FC = () => {
                     onClick={() => navigate('/library/picks?state=recent')}
                     className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <span>新收录</span>
+                    <span>订阅更新</span>
                     {(poolSummary?.recent ?? 0) > 0 ? (
                       <span className="rounded-full bg-[var(--stroke)] px-1.5 text-[11px] tabular-nums">
                         {poolSummary!.recent}

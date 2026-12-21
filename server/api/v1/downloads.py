@@ -57,6 +57,10 @@ class _Payload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class WorkStatus(_Payload):
+    number: str = Field(min_length=1, max_length=180)
+
+
 class TaskAction(_Payload):
     action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check"]
     revision: int = Field(ge=1, le=2**53 - 1)
@@ -211,6 +215,21 @@ def build_downloads_router():
                        queue: str = Query("", pattern="^(?:[a-f0-9]{32})?$"),
                        me=Depends(_session), ctx=Depends(get_ctx)):
         return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset, queue=queue)
+
+    @router.post("/work-status")
+    def work_status(data: WorkStatus, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads import queue
+        with ctx.db.user_db() as c:
+            queue.check_user(c, me.user_id)
+            row = c.execute(
+                "SELECT * FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' "
+                "ORDER BY state='completed',id DESC LIMIT 1", (me.user_id, queue.work_key(data.number))
+            ).fetchone()
+            if not row:
+                return {"task": None}
+            item = queue.present(dict(row), internal=False)
+            return {"task": {key: item.get(key) for key in
+                             ("state", "progress", "receipt_uncertain", "migration_hold", "paused")}}
 
     @router.get("/tasks/{task_id}/inventory-match")
     def current_match(task_id: str, me=Depends(_writer), ctx=Depends(get_ctx)):

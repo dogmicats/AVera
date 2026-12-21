@@ -3188,6 +3188,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/radar")
     def compat_ai_radar(
         tab: str = "",
+        include_picks: bool = False,
         actor_id: int = 0,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
@@ -3275,10 +3276,23 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         noise_items = [it for it in folded if not actor_id or it["actor_id"] == actor_id]
         items = ctx.search_curate.merge_matches(items)
         noise_items = ctx.search_curate.merge_matches(noise_items)
+        if include_picks and items:
+            from server.ingest.work_cards import index
+            with ctx.db.user_db() as uconn:
+                uconn.execute("BEGIN")
+                groups = index(ctx.pool, uconn, principal.user_id).groups
+                for it in items:
+                    if it["owned"]:
+                        continue
+                    group = groups.get(it["canonical_key"])
+                    it["pick_state"] = (group.history or group.state) if group else "unlisted"
+                    if group and group.noise_reason:
+                        it["pick_reason"] = group.noise_reason
         for group in (items, noise_items):
             group.sort(key=lambda it: (it["release_date"], it["number"]), reverse=True)
         tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "missing_new", "missing_old")}
-        tabs.update(all=[it for it in items if not it["owned"]], wanted=[it for it in items if it["state"] == "wanted"])
+        tabs.update(all=[it for it in items if not it["owned"]], wanted=[it for it in items if it["state"] == "wanted"
+                    or it.get("pick_state") in ("wanted", "queued", "verify")])
         counts = {k: len(group) for k, group in tabs.items()}
         tabs.update(new=tabs["missing_new"], missing=tabs["all"], noise=noise_items,
                     owned=[it for it in items if it["owned"]])

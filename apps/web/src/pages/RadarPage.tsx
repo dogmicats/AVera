@@ -1,3 +1,4 @@
+import { RadarDownload } from '@/components/downloads/RadarDownload';
 import { SaveResource } from '@/components/downloads/SaveResource';
 import {
   changeDownload,
@@ -775,20 +776,18 @@ function resolveCardResourceInfo(
 
 const POOL_FILTERS = [
   { key: 'review', label: '待挑选' },
-  { key: 'recent', label: '新收录' },
   { key: 'wanted', label: '想看' },
   { key: 'deferred', label: '稍后决定' },
-  { key: 'history', label: '历史回填' },
-  { key: 'fulfilled', label: '已有片源' },
-  { key: '', label: '全部状态' },
+  { key: 'fulfilled', label: '已拥有' },
+  { key: '', label: '全部' },
 ];
 
 const STATE_LABELS: Record<string, string> = {
   new: '待挑选', pending: '待挑选', review: '待挑选', upgrade_available: '待挑选',
-  recent: '新收录', history: '历史回填', needs_review: '待核对',
+  recent: '订阅更新', history: '往期补齐', needs_review: '待核对',
   wanted: '想看', deferred: '稍后决定', tombstoned: '已跳过',
   folded_compilation: '已折叠合集',
-  owned_sufficient: '已有片源', fulfilled: '已有片源',
+  owned_sufficient: '已拥有', fulfilled: '已拥有',
 };
 
 const MIN_RES_OPTIONS: ReadonlyArray<[WaitTarget['min_resolution'], string]> = [[0, '画质不限'], [720, '至少720p'], [1080, '至少1080p'], [2160, '至少4K']];
@@ -859,7 +858,7 @@ const RADAR_TABS = [
   { key: 'all', label: '全部缺片' },
   { key: 'upcoming', label: '即将发售' },
   { key: 'missing_new', label: '近期新作' },
-  { key: 'missing_old', label: '历史缺片' },
+  { key: 'missing_old', label: '往期缺片' },
   { key: 'wanted', label: '想看' },
 ];
 
@@ -1516,6 +1515,10 @@ function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean })
 }
 
 type RadarAction = 'wanted' | 'new' | 'ignored' | 'legit';
+const fromPicks = (it: RadarItem) => it.state !== 'wanted' &&
+  ['wanted', 'queued', 'verify'].includes(it.pick_state || '');
+const viewWish = (it: RadarItem) => '/library/picks?state=wanted&key=' + encodeURIComponent(it.canonical_key || it.number);
+
 function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   items: RadarItem[];
   noise?: boolean;
@@ -1524,10 +1527,16 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   change: (item: RadarItem, action: RadarAction) => void;
   copy: (value: string) => void;
 }) {
+  const navigate = useNavigate();
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
       {items.map(it => {
-        const wanted = it.state === 'wanted';
+        const wanted = it.state === 'wanted' || fromPicks(it);
+        const pickLabels: Record<string,string> = {
+          queued: '已有任务', verify: '回执待核对', unlisted: '尚未进入挑选', ignored: '此前已跳过', uncertain: '待核对',
+          folded_compilation: '挑选页已折叠', wanted: '已在想看', pending: '待挑选', new: '待挑选',
+        };
+        const pickLabel = it.pick_state && (pickLabels[it.pick_state] || STATE_LABELS[it.pick_state]);
         const { actorLabel, hitBadges } = getItemAttribution(it);
         const [badge, color] = noise ? [it.noise_reason || '合集 / VR', 'bg-[var(--gold)] text-[var(--bg-root)]']
           : it.bucket === 'upcoming' ? ['即将发售', 'bg-[var(--soft)] text-[var(--ink)]']
@@ -1553,6 +1562,9 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
               </span>
               <span className="block px-3 pt-3">
                 <span className="line-clamp-2 break-words min-h-10 text-sm font-semibold leading-5 group-hover:text-[var(--ink)]">{it.title || it.number}</span>
+                {pickLabel && !noise && <span className="mt-1 block break-words text-xs text-[var(--ink)]">
+                  {pickLabel}{it.pick_reason ? ' · ' + it.pick_reason : ''}
+                </span>}
                 {hitBadges.length > 0 && (
                   <span className="mt-2 flex flex-wrap gap-1" title={allMatchesTitle}>
                     {hitBadges.slice(0, 2).map(m => (
@@ -1582,8 +1594,8 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
             </button>
             <div className="flex gap-1.5 p-3">
               <GlassCapsule size="sm" className="flex-1" active={wanted} disabled={busy}
-                onClick={() => change(it, noise ? 'legit' : wanted ? 'new' : 'wanted')}>
-                {noise ? '标为正片' : wanted ? '♥ 想看' : '♡ 想看'}
+                onClick={() => !noise && fromPicks(it) ? navigate(viewWish(it)) : change(it, noise ? 'legit' : wanted ? 'new' : 'wanted')}>
+                {noise ? '标为正片' : fromPicks(it) ? '查看想看' : wanted ? '♥ 想看' : '♡ 想看'}
               </GlassCapsule>
               <GlassCapsule size="sm" onClick={() => copy(it.number)}>复制</GlassCapsule>
               <GlassCapsule size="sm" disabled={busy} aria-label={`忽略 ${it.number}`} title="忽略" onClick={() => change(it, 'ignored')}>✕</GlassCapsule>
@@ -1597,6 +1609,7 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
 
 interface PoolViewSnapshot {
   mode: MainMode;
+  facetKey: string;
   channel: string;
   stateFilter: string;
   poolSearch: string;
@@ -1633,6 +1646,20 @@ export const RadarPage: React.FC = () => {
   const poolTabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
   const workSourcesAnchorRef = React.useRef<HTMLDivElement>(null);
   const [feedLabels, setFeedLabels] = useState<Record<string, string>>({});
+  const gapParam = isPicksRoute ? searchParams.get('gaps') : null;
+  const gapActor = gapParam === null ? undefined : (/^\d{1,10}$/.test(gapParam) ? Number(gapParam) : 2147483647);
+  const age = searchParams.get('age') || '';
+  const period = searchParams.get('release') || '';
+  const [feedQuery, setFeedQuery] = useState('');
+  useEffect(() => setFeedQuery(''), [authUser, bossMode]);
+  const since = React.useMemo(() => {
+    if (!['1', '7', '30'].includes(age)) return undefined;
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - Number(age) + 1);
+    return start.toISOString();
+  }, [age]);
+  const facetKey = [gapParam ?? '-', age, period].join('|');
   const hasActorParam = Boolean(Number(searchParams.get('actor_id') || 0));
   const rawUrlMode = searchParams.get('mode');
   const parsedUrlState = parsePoolStateParam(searchParams.get('state'));
@@ -1647,7 +1674,7 @@ export const RadarPage: React.FC = () => {
         : isPicksRoute
           ? 'pool'
           : 'radar';
-  const rawSnap = authUser && !hasActorParam && navType === 'POP' ? poolViewCache.get(authKey) : undefined;
+  const rawSnap = authUser && !hasActorParam && navType === 'POP' && poolViewCache.get(authKey)?.facetKey === facetKey ? poolViewCache.get(authKey) : undefined;
   const initialStateFilter = parsedUrlState !== undefined
     ? parsedUrlState
     : (rawSnap && rawSnap.mode === 'pool' ? rawSnap.stateFilter : 'review');
@@ -1745,8 +1772,8 @@ export const RadarPage: React.FC = () => {
   const [sniffing, setSniffing] = useState('');
 
   const { data: poolResRaw, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
-    queryKey: ['v1-pool-items', authKey, channel, stateFilter, poolSearch, offset],
-    queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: pageSize, offset, search: poolSearch }),
+    queryKey: ['v1-pool-items', authKey, channel, stateFilter, poolSearch, offset, facetKey, since],
+    queryFn: () => fetchPoolItems({ gap_actor: gapActor, discovered_after: since, release_window: period, source_channel: channel || undefined, state: stateFilter || undefined, limit: pageSize, offset, search: poolSearch }),
     enabled: !transport.isDemoMode() && mode === 'pool' && !bossMode,
   });
   const poolRes = poolResRaw as (PoolItemsResponseWithReview<NonNullable<typeof poolResRaw>> & { selected_source?: string }) | undefined;
@@ -1932,6 +1959,9 @@ export const RadarPage: React.FC = () => {
     } else {
       next.set('state', nextState || 'all');
       if (nextChannel) next.set('channel', nextChannel);
+      if (gapParam !== null) next.set('gaps', gapParam);
+      if (age) next.set('age', age);
+      if (period) next.set('release', period);
     }
     const qs = next.toString();
     prevLocSearchRef.current = `${location.pathname}${qs ? `?${qs}` : ''}`;
@@ -1975,7 +2005,7 @@ export const RadarPage: React.FC = () => {
       const targetState = nextUrlState !== undefined ? nextUrlState : 'review';
       const targetChannel = nextUrlChannel !== null ? nextUrlChannel : '';
       const snap = authUser && navType === 'POP' ? poolViewCache.get(authKey) : undefined;
-      const matchedSnap = snap && snap.stateFilter === targetState && snap.channel === targetChannel ? snap : undefined;
+      const matchedSnap = snap && snap.facetKey === facetKey && snap.stateFilter === targetState && snap.channel === targetChannel ? snap : undefined;
       setStateFilter(targetState);
       setChannel(targetChannel);
       setOffset(matchedSnap?.offset ?? 0);
@@ -1989,6 +2019,16 @@ export const RadarPage: React.FC = () => {
       setPreviewPoolAnchor(null);
     }
   }, [location.pathname, location.search, navType, authUser, authKey]);
+
+  const changeFacet = (key: 'age' | 'release' | 'reset', value = '') => {
+    const next = key === 'reset' ? new URLSearchParams({ state: 'all' }) : new URLSearchParams(searchParams);
+    if (key !== 'reset') {
+      if (value) next.set(key, value); else next.delete(key);
+      if (poolSearch) next.set('key', poolSearch); else next.delete('key');
+    }
+    setFeedQuery('');
+    setSearchParams(next, { replace: true });
+  };
 
   const selectChannel = (next: string) => {
     setOffset(0);
@@ -2099,7 +2139,7 @@ export const RadarPage: React.FC = () => {
     bossMode,
     demoMode: transport.isDemoMode(),
     poolView,
-    pageScopeKey: `${mode}|${channel}|${stateFilter}|${poolSearch}|${offset}|${poolView}`,
+    pageScopeKey: `${facetKey}|${mode}|${channel}|${stateFilter}|${poolSearch}|${offset}|${poolView}`,
     items: poolItems,
     activeSwipeId: currentSwipe?.id ?? null,
     reviewSettings: poolRes?.review_settings ?? null,
@@ -2122,7 +2162,7 @@ export const RadarPage: React.FC = () => {
     const matched = poolItems.find(x => x.work?.item_id === itemId || x.matched_item_id === itemId);
     if (authUser && prevAuthKeyRef.current === authKey) {
       poolViewCache.set(authKey, {
-        mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
+        mode, facetKey, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
         anchorKey: matched?.canonical_key || '',
       });
     }
@@ -2161,10 +2201,10 @@ export const RadarPage: React.FC = () => {
     if (prevAuthKeyRef.current !== authKey) return;
     const prevAnchor = poolViewCache.get(authKey)?.anchorKey;
     poolViewCache.set(authKey, {
-      mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
+      mode, facetKey, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds,
       anchorKey: prevAnchor,
     });
-  }, [authUser, authKey, mode, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds]);
+  }, [authUser, authKey, mode, facetKey, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds]);
   const handleDecision = async (item: ReviewItem, decision: PoolDecision, previousRevision?: string) => {
     if (decideBusyRef.current || busyRef.current || historicalDecision(item) || bossModeRef.current || transport.isDemoMode()) return;
     const reqId = ++decideReqRef.current;
@@ -2242,7 +2282,7 @@ export const RadarPage: React.FC = () => {
   const handleUndoFromToastRef = React.useRef(handleUndoFromToast);
   handleUndoFromToastRef.current = handleUndoFromToast;
 
-  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); setQuickPick(null); }, [mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
+  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); setQuickPick(null); }, [facetKey, mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
   useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
   useEffect(() => {
     if (targetOpenId !== null && !poolItems.some(x => x.id === targetOpenId && canEditWaitTarget(x))) setTargetOpenId(null);
@@ -3179,7 +3219,7 @@ export const RadarPage: React.FC = () => {
     },
     onSuccess: async (ownerKey, { item, action }) => {
       if (ownerKey !== authKeyRef.current) return;
-      setPreview(current => current && isSameRadarItem(current, item) ? { ...current, state: action } : current);
+      setPreview(current => current && isSameRadarItem(current, item) ? { ...current, state: action, pick_state: action } : current);
       pushToast({ wanted: '已加入想看', new: '已取消想看', ignored: '已忽略', legit: '已还原为正片' }[action], 'accent');
       await refreshPoolAndRadar();
     },
@@ -3907,7 +3947,8 @@ export const RadarPage: React.FC = () => {
     POOL_FILTERS[0],
     ...(stateFilter === 'needs_review' || conflictCount > 0 ? [{ key: 'needs_review', label: '待核对' }] : []),
     ...POOL_FILTERS.slice(1, -1),
-    ...(stateFilter === 'folded_compilation' || foldedCount > 0 ? [{ key: 'folded_compilation', label: '已折叠合集' }] : []),
+    ...(['recent','history','folded_compilation'].includes(stateFilter)
+      ? [{key: stateFilter, label: STATE_LABELS[stateFilter]}] : []),
     POOL_FILTERS[POOL_FILTERS.length - 1],
   ];
 
@@ -4100,9 +4141,9 @@ export const RadarPage: React.FC = () => {
               className="flex w-full min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar rounded-full glass-bar edge-light-subtle p-0.5 text-xs whitespace-nowrap md:w-auto md:flex-1"
             >
               {visiblePoolFilters.map(st => {
-                const filteredView = Boolean(channel || poolSearch);
-                const serverCount = st.key && typeof poolRes?.counts?.[st.key] === 'number'
-                  ? poolRes.counts[st.key]
+                const filteredView = Boolean(channel || poolSearch || age || period || gapActor !== undefined);
+                const serverCount = typeof poolRes?.counts?.[st.key || 'all'] === 'number'
+                  ? poolRes.counts[st.key || 'all']
                   : undefined;
                 const badgeCount = filteredView
                   ? serverCount
@@ -4130,7 +4171,7 @@ export const RadarPage: React.FC = () => {
                         : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                     }`}
                   >
-                    <span>{st.label}</span>
+                    <span>{st.key === '' && gapActor !== undefined ? '常规作品' : st.label}</span>
                     {typeof badgeCount === 'number' && badgeCount > 0 && (
                       <span className="rounded-full bg-[var(--bg-root)]/55 px-1.5 text-[11px] tabular-nums">{badgeCount}</span>
                     )}
@@ -4192,24 +4233,54 @@ export const RadarPage: React.FC = () => {
             </div>
           </div>
 
+          {gapActor !== undefined && (
+            <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-[var(--soft)] px-3 py-2 text-sm">
+              <strong className="min-w-0 break-all">{poolRes?.scope?.actor || (gapActor ? '这位演员' : '全部追更')} · 缺片</strong>
+              {poolRes?.scope && <>
+                <span>共 {poolRes.scope.total} 部 · 常规作品 {poolRes.scope.visible} 部</span>
+                {poolRes.scope.folded > 0 && <GlassCapsule size="sm" onClick={() => setSearchParams({ state:'folded_compilation', gaps:String(gapActor) }, { replace:true })}>查看折叠的 {poolRes.scope.folded} 部</GlassCapsule>}
+                {poolRes.scope.excluded > 0 && <span>{poolRes.scope.excluded} 部尚未进入挑选或已处理，可回追更核对</span>}
+              </>}
+              <GlassCapsule size="sm" onClick={() => navigate('/radar?mode=radar' + (gapActor ? '&actor_id=' + gapActor : ''))}>返回追更</GlassCapsule>
+              <GlassCapsule size="sm" onClick={() => changeFacet('reset')}>退出缺片筛选</GlassCapsule>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-dim)]">
+            <select aria-label="首次发现时间" className="rounded-full bg-[var(--bg-root)] px-3 py-2" value={age} onChange={e => changeFacet('age', e.target.value)}>
+              <option value="">不限发现时间</option><option value="1">今天发现</option><option value="7">近 7 天发现</option><option value="30">近 30 天发现</option>
+            </select>
+            <select aria-label="发行时间" className="rounded-full bg-[var(--bg-root)] px-3 py-2" value={period} onChange={e => changeFacet('release', e.target.value)}>
+              <option value="">不限发行时间</option><option value="recent">近 180 天发行</option><option value="past">往期作品</option><option value="future">即将发行</option><option value="unknown">发行时间未知</option>
+            </select>
+            <select aria-label="更多挑选视图" className="rounded-full bg-[var(--bg-root)] px-3 py-2" value={['recent','history','folded_compilation'].includes(stateFilter) ? stateFilter : ''} onChange={e => selectStateFilter(e.target.value)}>
+              <option value="">常规列表</option><option value="recent">订阅更新</option><option value="history">往期补齐</option><option value="folded_compilation">已折叠合集 · {foldedCount}</option>
+            </select>
+            {(age || period) && <GlassCapsule size="sm" onClick={() => changeFacet('reset')}>清除全部条件</GlassCapsule>}
+            {stateFilter === 'recent' && <span>日常同步发现的作品或版本更新，含已处理作品。查看全部缺片请从追更进入。</span>}
+            {stateFilter === 'history' && <span>首次同步或补查时找到的作品，与发行时间无关。</span>}
+          </div>
+
           {/* 来源快切（自然换行不裁切，超多来源支持展开）+ 版本与一键下载控制条 */}
           <div className="min-w-0 space-y-2">
             {(() => {
               const extraChannels = poolChannels.filter(
                 ch => channel === ch.channel || (typeof ch.pending_count === 'number' && ch.pending_count > 0),
               );
-              const MAX_VISIBLE_FEEDS = 12;
-              const needFold = !showAllQuickFeeds && quickFeeds.length > MAX_VISIBLE_FEEDS;
+              const candidates = quickFeeds.filter(f => feedQuery.trim()
+                ? f.label.toLocaleLowerCase().includes(feedQuery.trim().toLocaleLowerCase())
+                : f.channel !== 'actor_radar' || f.key === channel);
+              const MAX_VISIBLE_FEEDS = 5;
+              const needFold = !showAllQuickFeeds && candidates.length > MAX_VISIBLE_FEEDS;
               const visibleFeeds = needFold
                 ? (() => {
-                    const base = quickFeeds.slice(0, MAX_VISIBLE_FEEDS);
+                    const base = candidates.slice(0, MAX_VISIBLE_FEEDS);
                     const extras: PoolIntakeFeed[] = [];
                     if (channel && !base.some(f => f.key === channel)) {
-                      const activeFeed = quickFeeds.find(f => f.key === channel);
+                      const activeFeed = candidates.find(f => f.key === channel);
                       if (activeFeed) extras.push(activeFeed);
                     }
                     if (
-                      focusedQuickFeed &&
+                      !feedQuery && focusedQuickFeed &&
                       !base.some(f => f.key === focusedQuickFeed.key) &&
                       !extras.some(f => f.key === focusedQuickFeed.key)
                     ) {
@@ -4217,8 +4288,8 @@ export const RadarPage: React.FC = () => {
                     }
                     return extras.length ? [...base, ...extras] : base;
                   })()
-                : quickFeeds;
-              const hiddenFeedCount = Math.max(0, quickFeeds.length - visibleFeeds.length);
+                : candidates;
+              const hiddenFeedCount = Math.max(0, candidates.length - visibleFeeds.length);
 
               return (
                 <div
@@ -4226,13 +4297,18 @@ export const RadarPage: React.FC = () => {
                   aria-label="快捷来源筛选"
                   className="flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 text-xs"
                 >
-                  <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} className="shrink-0" onClick={() => selectChannel('')}>
-                    全部来源
+                  <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} className="shrink-0" onClick={() => {setFeedQuery(''); selectChannel('');}}>
+                    全部来源 {poolRes?.source_counts?.all ?? ''}
                   </GlassCapsule>
+                  {quickFeeds.some(f => f.channel === 'actor_radar') && <select aria-label="选择演员来源" className="max-w-full rounded-full bg-[var(--bg-root)] px-3 py-2" value={quickFeeds.some(f => f.channel === 'actor_radar' && f.key === channel) ? channel : ''} onChange={e => selectChannel(e.target.value)}>
+                    <option value="">演员追更</option>
+                    {quickFeeds.filter(f => f.channel === 'actor_radar' && (!feedQuery.trim() || f.key === channel || f.label.toLocaleLowerCase().includes(feedQuery.trim().toLocaleLowerCase()))).map(f => <option key={f.key} value={f.key}>{sanitizeSourceLabel(f.label).replace(/^演员追更\s*·\s*/, '')} · {poolRes?.source_counts ? poolRes.source_counts[f.key] ?? 0 : '—'}</option>)}
+                  </select>}
+                  {quickFeeds.length > 6 && <input type="search" aria-label="搜索来源或演员" placeholder="搜索来源或演员" className="max-w-full rounded-full bg-[var(--soft)] px-3 py-2" value={feedQuery} onChange={e => setFeedQuery(e.target.value)} />}
                   {visibleFeeds.map((feed) => {
                     const feedLabel = sanitizeSourceLabel(feed.label) || '订阅来源';
                     const active = channel === feed.key;
-                    const badge = feed.review > 0 ? feed.review : feed.total > 0 ? feed.total : null;
+                    const badge = poolRes?.source_counts ? poolRes.source_counts[feed.key] ?? 0 : null;
                     const health = normalizeSourceHealth(feed.sync?.health);
                     const info = health ? describeSourceHealth(health) : null;
                     const legacyErr = !health && Boolean(
@@ -4323,8 +4399,8 @@ export const RadarPage: React.FC = () => {
                       onClick={() => selectChannel(channel === ch.channel ? '' : ch.channel)}
                     >
                       <span className="max-w-36 truncate">{channelLabel(ch.channel, ch.name)}</span>
-                      {ch.pending_count != null && ch.pending_count > 0 && (
-                        <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{ch.pending_count}</span>
+                      {poolRes?.source_counts && (
+                        <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{poolRes.source_counts[ch.channel] ?? 0}</span>
                       )}
                     </GlassCapsule>
                   ))}
@@ -4332,7 +4408,7 @@ export const RadarPage: React.FC = () => {
                     <GlassCapsule size="sm" dim className="shrink-0" onClick={() => setShowAllQuickFeeds(true)}>
                       展开其余 {hiddenFeedCount} 个来源
                     </GlassCapsule>
-                  ) : showAllQuickFeeds && quickFeeds.length > MAX_VISIBLE_FEEDS ? (
+                  ) : showAllQuickFeeds && candidates.length > MAX_VISIBLE_FEEDS ? (
                     <GlassCapsule size="sm" dim className="shrink-0" onClick={() => setShowAllQuickFeeds(false)}>
                       收起来源
                     </GlassCapsule>
@@ -4413,6 +4489,8 @@ export const RadarPage: React.FC = () => {
           </div>
 
           {!bossMode && !transport.isDemoMode() && focusedQuickFeed?.sync && (
+            <details key={channel} open={Boolean(otherQuickIssueFeeds.length || focusedQuickFeed.sync.last_error || (focusedQuickFeed.sync.health && focusedQuickFeed.sync.health.status !== 'ok'))}>
+              <summary className="cursor-pointer text-xs text-[var(--text-dim)]">同步状态与来源管理 · {sanitizeSourceLabel(focusedQuickFeed.label)}</summary>
             <FeedSyncStatus
               feed={focusedQuickFeed}
               otherIssueFeeds={otherQuickIssueFeeds}
@@ -4434,6 +4512,7 @@ export const RadarPage: React.FC = () => {
               scheduleBusy={Boolean(syncingFeedKey)}
               resetKey={`${authKey}:${channel}`}
             />
+            </details>
           )}
 
           {stateFilter === 'folded_compilation' && (
@@ -4632,7 +4711,7 @@ export const RadarPage: React.FC = () => {
               </GlassCapsule>}
               {canOpenShelf && (
                 <GlassCapsule size="sm" dim title="查看关注与查缺资料" onClick={() => navigate('/radar/shelf')}>
-                  <BookOpen className="size-3.5" /> 关注查缺资料
+                  <BookOpen className="size-3.5" /> 补充作品资料
                 </GlassCapsule>
               )}
               {isAdmin && !transport.isDemoMode() && (
@@ -4951,9 +5030,9 @@ export const RadarPage: React.FC = () => {
               action={<GlassCapsule onClick={() => void refetchPool()}>重新加载</GlassCapsule>} />
             : !poolItems.length ? (
               <EmptyGlassState icon={<Layers className="size-6" />}
-                title={channel || poolSearch || (stateFilter && stateFilter !== 'review') ? '没有符合筛选条件的作品' : '当前暂无待挑选作品'}
-                desc="可以追更新作、粘贴番号，或用油猴伴侣导入想看片单"
-                action={channel || poolSearch || (stateFilter && stateFilter !== 'review')
+                title={channel || poolSearch || age || period || gapActor !== undefined || (stateFilter && stateFilter !== 'review') ? '没有符合筛选条件的作品' : '当前暂无待挑选作品'}
+                desc={gapActor !== undefined || channel || age || period ? "可切换状态或清除筛选，已做的决定会保留。" : "可以追更新作、粘贴番号，或用油猴伴侣导入想看片单"}
+                action={channel || poolSearch || age || period || gapActor !== undefined || (stateFilter && stateFilter !== 'review')
                   ? <GlassCapsule onClick={() => {
                     setOffset(0);
                     setChannel('');
@@ -4964,8 +5043,8 @@ export const RadarPage: React.FC = () => {
                     setCreatePoolOpen(false);
                     setReviewedIds([]);
                     exitBatch();
-                    syncPicksUrl('pool', 'review', '');
-                  }}>回到待挑选</GlassCapsule>
+                    changeFacet('reset');
+                  }}>清除条件，查看全部</GlassCapsule>
                   : <PrimaryCta size="sm" onClick={() => switchTab('radar')}>前往追更雷达</PrimaryCta>} />
             ) : poolView === 'cards' ? (
               <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] items-start gap-3">
@@ -5419,6 +5498,8 @@ export const RadarPage: React.FC = () => {
             onRetry={(targetId) => void handleSync('incremental', targetId)}
           />
           <div className="flex flex-wrap gap-2">
+            {!transport.isDemoMode() && !bossMode && !!radarData?.tab_counts?.all &&
+              <GlassCapsule active onClick={() => navigate('/library/picks?state=all&gaps=' + actorId)}>去挑选 {radarData.tab_counts.all} 部缺片</GlassCapsule>}
             {RADAR_TABS.map(t => (
               <GlassCapsule key={t.key} active={radarTab === t.key} onClick={() => setRadarTab(t.key)}>
                 {t.label} <span className="tabular-nums opacity-75">{radarData?.tab_counts?.[t.key] ?? '—'}</span>
@@ -5553,7 +5634,11 @@ export const RadarPage: React.FC = () => {
                 <RadarCover item={preview} full />
                 <div className="space-y-2">
                   <h3 className="font-semibold leading-relaxed break-words">{preview.title || preview.number}</h3>
-                  {previewAttribution && previewAttribution.hitBadges.length > 0 ? (
+                  {preview.pick_state === 'folded_compilation' && <GlassCapsule size="sm" onClick={() => {
+                  setPreview(null);
+                  navigate('/library/picks?state=folded_compilation&gaps=' + actorId + '&key=' + encodeURIComponent(preview.canonical_key || preview.number));
+                }}>挑选页已折叠 · 查看并纠正</GlassCapsule>}
+                {previewAttribution && previewAttribution.hitBadges.length > 0 ? (
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       <span className="text-[var(--text-dim)]">命中原因：</span>
                       {previewAttribution.hitBadges.map(m => (
@@ -5581,12 +5666,12 @@ export const RadarPage: React.FC = () => {
                   ))}
                 </div>}
                 <div className="flex flex-wrap gap-2">
-                  <PrimaryCta size="lg" disabled={gridProps.busy} onClick={() => gridProps.change(preview, preview.state === 'wanted' ? 'new' : 'wanted')}>
-                    {preview.state === 'wanted' ? '♥ 已标想看' : '♡ 加入想看'}
+                  <PrimaryCta size="lg" disabled={gridProps.busy} onClick={() => fromPicks(preview) ? navigate(viewWish(preview)) : gridProps.change(preview, preview.state === 'wanted' ? 'new' : 'wanted')}>
+                    {fromPicks(preview) ? '查看想看' : preview.state === 'wanted' ? '♥ 已标想看' : '♡ 加入想看'}
                   </PrimaryCta>
                   <GlassCapsule size="lg" onClick={() => void copy(preview.number)}>复制番号</GlassCapsule>
                   <GlassCapsule size="lg" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
-                    <Magnet className="size-4" /> {sniffing === preview.number ? '查找中…' : '查找资源'}
+                    <Magnet className="size-4" /> {sniffing === preview.number ? '查找中…' : links?.length ? '重新查找' : '查找资源'}
                   </GlassCapsule>
                   {canOpenPreviewShelf && (
                     <GlassCapsule
@@ -5596,19 +5681,20 @@ export const RadarPage: React.FC = () => {
                         navigate(`/radar/shelf?number=${encodeURIComponent(previewShelfNumber)}`);
                       }}
                     >
-                      <BookOpen className="size-4" /> 关注查缺资料
+                      <BookOpen className="size-4" /> 补充作品资料
                     </GlassCapsule>
                   )}
                   {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}
                 </div>
                 {sniffNotice(preview.number)}
                 {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
-                  {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer font-medium" onClick={() => copyAllLinks(links)}>
-                    优选磁力/ED2K 链接 · 复制全部（{links.length}）
-                  </button> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「查找资源」实时拉取）'}</span>}
+                  {links.length > 0 ? <div className="flex items-center justify-between">
+                    <strong>可用资源 {links.length} 条</strong>
+                    <button className="cursor-pointer text-[var(--text-dim)]" onClick={() => copyAllLinks(links)}>复制全部</button>
+                  </div> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「查找资源」实时拉取）'}</span>}
                   {links.map((link, i) => (
                     <div key={i} className="flex flex-wrap gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
-                      <div className="min-w-0 flex-1 space-y-1">
+                      <div className="min-w-0 basis-full sm:flex-1 space-y-1">
                         <div className="truncate font-medium text-[var(--text-primary)]">{i + 1}. {describeResource(link)}</div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-dim)]">
                           {(link.badges || []).slice(0, 4).map((b) => (
@@ -5617,7 +5703,7 @@ export const RadarPage: React.FC = () => {
                           {link.size_text && <span className="tabular-nums font-medium text-[var(--accent)]">{link.size_text}</span>}
                         </div>
                       </div>
-                      <SaveResource resource={{ selected_uri: link.uri, canonical_key: preview.number, origin: 'sniff' }} />
+                      <RadarDownload choices={choices.isError ? undefined : choices.data} route={resolveDefaultDownloadRoute(choices.data, link.uri)} key={JSON.stringify([authKey, link.uri, preview.number])} number={preview.number} uri={link.uri} owned={preview.owned} multiple={links.length > 1} />
                       <GlassCapsule size="sm" onClick={() => void copy(link.uri, '已复制资源链接')}>复制</GlassCapsule>
                     </div>
                   ))}

@@ -313,7 +313,8 @@ def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs, 
     return entry, metas, values
 
 
-def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, only="", actor_id=0):
+def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, only="", actor_id=0,
+            gap=None, discovered_after="", release_window=""):
     actor_keys, actor_names = (None, None)
     if actor_id > 0:
         actor_keys, actor_names = _actor_scope(pool, uid, actor_id)
@@ -321,11 +322,16 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
         c.execute("BEGIN")
         from server.ingest.work_intake import filter_feed, filtered_counts
         idx = index(pool, c, uid, search, only=only, actor_keys=actor_keys, actor_names=actor_names)
+        from server.ingest.pick_scope import narrow, facets
+        scope = narrow(idx, gap, discovered_after, release_window)
+        badges = facets(c, uid, idx, state) if reveal is None and not only else {}
         specific = channel.startswith("@feed.")
         selected_source = filter_feed(c, uid, idx, channel) if specific else ""
         if specific:
             channel = ""
-        counts = filtered_counts(idx, channel) if (channel or search or specific or actor_id > 0) else idx.counts
+        counts = filtered_counts(idx, channel) if (channel or idx.matches is not None) else idx.counts
+        counts["all"] = sum(g.matches("") and (not channel or channel in g.channels)
+                            and (idx.matches is None or g.key in idx.matches) for g in idx.groups.values())
         if only:
             page = list(idx.groups.values())
             total = len(page)
@@ -359,10 +365,12 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
                                     origins[k], resources[k], jobs[k], sniff_checks.get(k))
         if reveal is not None:
             return {"items": values, "canonical_key": k}
+        entry["discovered_at"] = idx.discovered.get(k, "")
         items.append(entry)
         metadata[k] = metas
     result = dict(ok=True, items=items, total=total, offset=offset, has_more=offset + len(items) < total,
                   counts=counts, counts_by_state=counts, issues=idx.issues, selected_source=selected_source,
+                  scope=scope, source_counts=badges,
                   legacy_sources={"matched": len(idx.archive.rss), "unconfirmed": len(idx.archive.uncertain)})
     if pool.reviews:
         result["review_settings"] = pool.reviews.populate(uid, items, metadata, can_write)

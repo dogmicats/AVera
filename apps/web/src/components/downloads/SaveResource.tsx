@@ -11,7 +11,7 @@ export function resourceLabel(value: string | undefined, fallback: string) {
   return value && !/(magnet:|ed2k:|https?:|urn:btih:|[0-9a-f]{32})/i.test(value) ? value : fallback;
 }
 
-export function SaveResource({ resource }: { resource: SaveLink }) {
+export function SaveResource({ resource, compact }: { resource: SaveLink; compact?: boolean }) {
   const { authUser, bossMode, captureSession, transportCfg, pushToast } = useApp();
   const navigate = useNavigate();
   const allowed = Boolean(authUser && !bossMode && !transport.isDemoMode() &&
@@ -51,6 +51,6 @@ export function SaveResource({ resource }: { resource: SaveLink }) {
   return saved?.user === user && saved.uri === resource.selected_uri
     ? <GlassCapsule size="sm" onClick={showLinks}><Check className="size-4" />查看收藏</GlassCapsule>
     : <GlassCapsule size="sm" disabled={busy} onClick={() => void onSave()}>
-      <BookmarkPlus className="size-4" />{busy ? '保存中…' : '保存链接到下载中心'}
+      <BookmarkPlus className="size-4" />{busy ? '保存中…' : compact ? '保存链接' : '保存链接到下载中心'}
     </GlassCapsule>;
 }

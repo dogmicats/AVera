@@ -842,10 +842,12 @@ class SubscriptionPoolService:
         offset: int = 0,
         search: str = "",
         actor_id: int = 0,
+        gap=None, discovered_after="", release_window="",
     ) -> dict[str, Any]:
         self.reconcile_fulfilled(user_id=user_id)
         return work_cards.listing(
             self, user_id, source_channel, state, limit, max(0, offset), search, actor_id=max(0, int(actor_id or 0)),
+            gap=gap, discovered_after=discovered_after, release_window=release_window,
         )
 
     def summary(self, uid: int):
