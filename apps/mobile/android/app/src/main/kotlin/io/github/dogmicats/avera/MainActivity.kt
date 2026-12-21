@@ -18,6 +18,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var phoneUpdate: PhoneUpdate? = null
     private val channelName = "io.github.dogmicats.avera/playback"
     private val storyExportChannelName = "io.github.dogmicats.avera/story_export"
     private val storyExportRequestCode = 41029
@@ -117,6 +118,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        phoneUpdate = PhoneUpdate(this, flutterEngine.dartExecutor.binaryMessenger)
         configureRecents(flutterEngine)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         methodChannel = ch
@@ -216,6 +218,7 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (phoneUpdate?.result(requestCode, resultCode, data) == true) return
         if (requestCode != storyExportRequestCode) {
             super.onActivityResult(requestCode, resultCode, data)
             return
@@ -290,6 +293,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        phoneUpdate?.close()
+        phoneUpdate = null
         recentsChannel?.setMethodCallHandler(null)
         recentsChannel = null
         pendingStoryExportResult = null

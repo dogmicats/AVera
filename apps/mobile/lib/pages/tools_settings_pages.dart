@@ -11,6 +11,7 @@ import '../widgets/media_warmup.dart';
 import '../widgets/recent_preview.dart';
 import '../widgets/vision_engine.dart';
 import '../widgets/server_update_card.dart';
+import '../widgets/phone_update_card.dart';
 import '../widgets/glass_kit.dart';
 import 'player_page.dart';
 
@@ -635,6 +636,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(height: 12),
                     const ServerUpdateCard(),
                   ],
+
+                  PhoneUpdateCard(
+                    margin: EdgeInsets.only(top: app.isAdmin ? 12 : 18),
+                  ),
 
                   // 6. Dual-Track User Changelog
                   if (_changelogText.isNotEmpty) ...[
