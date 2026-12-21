@@ -2,7 +2,60 @@
 from pathlib import Path
 import pytest
 from server.db.canonical import is_domain_companion
+from server.providers.promotions import promotion_names
 from test_subscription_inventory import api
+
+
+def test_admission_uses_video_evidence_not_short_titles_or_their_neighbours():
+    sites = {"甲乙abc.me.mp4", "丙丁xyz.cc.mp4", "ttt.me戊己.mp4"}
+    films = {"视频1.mp4", "视频2.mp4", "直播日记.mp4", "猫咪游戏.mp4", "x.net@旅行.mp4",
+             "EXAM-117 直播大秀 demo.cc.mp4", "直播大秀 demo.cc CD1.mp4",
+             "扫码下载 第3集.mp4", "直播大秀 demo.cc 花絮.mp4", "扫码下载.strm"}
+    assert promotion_names(films | sites) == sites
+    assert not promotion_names(["旅行abc.me.mp4", "假日abc.me.mp4", "出游abc.me.mp4"])
+    assert not promotion_names(["AI女友.mp4", "视频1.mp4"])
+    assert "视频1.mp4" not in promotion_names(["AI女友.mp4", "成人色游.mp4", "男人必备.mp4", "视频1.mp4"])
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_scan_admission_before_hash_nfo_learning_and_publication(api, tmp_path, monkeypatch, cloud):
+    from server.providers import local_dir
+    from test_file_facts import library
+
+    _, ctx = api
+    root = tmp_path / "fixture"
+    root.mkdir()
+    ads = {"Ｄ ｅ ｍ ｏ 。ｃ ｏ ｍ.mp4", "線 上 美 女 聊 天 demo.cc.mp4",
+           "立即下載遊戲.mp4", "产品无效可退.mp4", "app.cc 成人手游.mp4"}
+    films = {"视频1.mp4", "视频2.mp4", "街角.mp4", "直播日常.mp4", "旅行.mp4", "扫码下载.mp4"}
+    for name in ads | films:
+        (root / name).write_bytes(b"same tiny clip")
+    (root / "扫码下载.nfo").write_text("<movie><title>保留短片</title></movie>", encoding="utf8")
+    with ctx.db.catalog_db() as c:
+        library(c, "fixture", root, cloud)
+
+    learned, published = [], []
+    monkeypatch.setattr(ctx.local_provider.affix, "auto_discover_affixes", learned.extend)
+    def fingerprint(path):
+        assert path.name in films and not cloud
+        return ""
+    monkeypatch.setattr(local_dir, "compute_oshash", fingerprint)
+    monkeypatch.setattr(local_dir, "probe_video_meta", lambda *a, **k: {})
+    def scan(**kwargs):
+        return ctx.local_provider.scan_library("fixture", root, is_cloud_mount=cloud,
+                                                publish=published.extend, **kwargs)
+    first = scan()
+    assert first["scanned"] == len(films) and first["skipped_sidecar_files"] == len(ads)
+    assert set(learned) == films
+    assert len(published) == len(films)
+    scan(prev_dir_mtimes=first["dir_mtimes"])
+    scan(watch_files=[p.name for p in root.iterdir()])
+    for name in ads:
+        assert scan(subpath=name)["scanned"] == 0
+    with ctx.db.catalog_db() as c:
+        rows = c.execute("SELECT file_path FROM catalog_sources WHERE library_key='fixture'").fetchall()
+        assert {Path(row[0]).name for row in rows} == films
+    assert all((root / name).read_bytes() == b"same tiny clip" for name in ads | films)
 
 
 @pytest.mark.parametrize("leaf,size,exclude", [

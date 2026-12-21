@@ -17,6 +17,7 @@ from server.ingest.inventory import source_condition
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.providers.base import source_filename
 from server.providers.local_dir import is_sidecar_video_file
+from server.providers.promotions import promotion_names
 from server.rbac import resolve_allowed_library_keys
 
 
@@ -45,12 +46,14 @@ def _signature(row, missing_at, replaced_at):
                  replaced_at, missing_at, json.loads(row["media_info_json"] or "{}").get("mount_stamp_ns"))
 
 
-def _reason(row, leaf, seconds, same_size, same_leaf, adjacent):
+def _reason(row, leaf, seconds, same_size, same_leaf, adjacent, promotion=False):
     size = row["file_size"]
     if not 0 < size <= MAX_CHECK:
         return ""
     if row["disc_part"] or extract_disc_part(Path(leaf).stem):
         return ""
+    if promotion and not row["episode_no"] and row["content_type"] != "comic_3d" and not EPISODE.search(leaf):
+        return "文件名有推广用语、变形网址或成组推广特征。请对照原片确认。"
     if is_domain_companion(row["file_path"], size):
         return "编号文件夹中的独立域名小视频，可能是随包内容。"
     if is_junk_ad_video(leaf):
@@ -74,6 +77,7 @@ def _candidates(ctx, user, catalog, choices):
     cloud, roots = get_cloud_mount_scope(ctx.db)
     facts = Evidence(catalog)
     largest, repeats, names, candidates = defaultdict(int), defaultdict(set), defaultdict(set), []
+    folders = defaultdict(set)
     for row in catalog.execute(
         "SELECT cs.*,i.title,i.number,i.canonical_key,i.episode_no,i.content_type,l.name AS library "
         "FROM catalog_sources cs JOIN catalog_items i ON i.id=cs.item_id "
@@ -93,9 +97,14 @@ def _candidates(ctx, user, catalog, choices):
             names[size, source_filename(row["file_path"]).casefold()].add(parent)
         if missing_at or 0 < size <= MAX_CHECK:
             candidates.append((row, parent, missing_at))
+            if row["is_online"]:
+                folders[parent].add(source_filename(row["file_path"]))
+    promotions = {folder: promotion_names(files) for folder, files in folders.items()}
     for row, parent, missing_at in candidates:
         sid = row["id"]
-        filename = _text(source_filename(row["file_path"]))
+        leaf = source_filename(row["file_path"])
+        promotion = leaf in promotions.get(parent, ())
+        filename = _text(leaf)
         if not filename:
             continue
         obs = facts.observed.get(sid)
@@ -112,7 +121,7 @@ def _candidates(ctx, user, catalog, choices):
             reason = "同一磁盘和目录完整检查后，原位置找不到文件。记录和观看进度仍在。"
         else:
             reason = _reason(row, filename, fact["seconds"], len(repeats[size]),
-                             len(names[size, filename.casefold()]), largest[parent] >= size * 5)
+                             len(names[size, filename.casefold()]), largest[parent] >= size * 5, promotion)
         state = choice or ("missing" if missing else "pending" if reason else "small")
         if state == "small" and not small:
             continue

@@ -49,6 +49,7 @@ from server.providers.base import canonical_source_path, upsert_catalog_item, up
 from server.ingest.edition_alerts import FavouriteChanges
 from server.providers.fs_probe import PathState, probe_path
 from server.providers.local_evidence import LocalScanEvidence
+from server.providers.promotions import promotion_names
 from server.providers.strm import compatible_reference, read_reference
 from server.scraper.affix_learner import AffixLearner
 
@@ -267,6 +268,17 @@ class _DirSnapshot:
     subtitle_stems: list[str] = field(default_factory=list)
     extrafanart: list[str] = field(default_factory=list)
     main_video_stems: list[str] = field(default_factory=list)
+    promotions: set[str] = field(default_factory=set)
+
+    def classify_promotions(self) -> None:
+        # An exact sidecar is work-specific. A shared movie.nfo is not.
+        self.promotions = promotion_names(
+            name for name, path in self.files_lower.items()
+            if path.suffix.lower() in VIDEO_EXTS and f"{path.stem.lower()}.nfo" not in self.files_lower
+        )
+        if self.promotions:
+            ignored = {Path(name).stem for name in self.promotions}
+            self.main_video_stems = [name for name in self.main_video_stems if name not in ignored]
 
 
 def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot], library_root: Path | None = None) -> _DirSnapshot:
@@ -308,6 +320,7 @@ def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot], library_root: 
             snap.extrafanart = sorted(imgs)
         except OSError:
             pass
+    snap.classify_promotions()
     cache[parent] = snap
     return snap
 
@@ -606,6 +619,7 @@ class LocalDirProvider:
                       and not is_sidecar_video_file(fp, root)):
                     video_files.append(fp)
                     watch_snapshot.main_video_stems.append(fp.stem.lower())
+            watch_snapshot.classify_promotions()
         elif is_targeted and scan_root.is_file():
             if (scan_root.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(scan_root.name)
                     and not is_sidecar_video_file(scan_root, root)):
@@ -780,8 +794,6 @@ class LocalDirProvider:
                 break
             if before_read:
                 before_read()
-            if len(seen_filenames) < 4000:
-                seen_filenames.append(file_path.name)
             norm_path = canonical_source_path(file_path)
             rel_path = compute_rel_path(file_path, root)
             # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
@@ -875,6 +887,7 @@ class LocalDirProvider:
                 # Strict zero-risk policy: NEVER compute OSHash, ffprobe, or fetch remote bytes for .strm
                 file_size = 0
                 media_info: dict[str, Any] = {"strm_zero_probe": True}
+                parent_snap = _scan_dir_once(file_path.parent, dir_cache, root)
             else:
                 stream_ref = ""
                 try:
@@ -889,6 +902,16 @@ class LocalDirProvider:
                     skipped_sidecar_files += 1
                     seen_paths.add(norm_path)
                     continue
+                # Use the existing directory snapshot, including paced watch scans.
+                # No video reads, inherited NFO, affix learning or item writes before admission.
+                parent_snap = _scan_dir_once(file_path.parent, dir_cache, root)
+                leaf = file_path.name.lower()
+                if leaf in parent_snap.promotions or (
+                    leaf not in parent_snap.files_lower and promotion_names([leaf])
+                ):
+                    skipped_sidecar_files += 1
+                    seen_paths.add(norm_path)
+                    continue
                 media_info = {"container": ext.lstrip(".")}
                 if file_stat and is_cloud_mount:
                     media_info["mount_stamp_ns"] = file_stat.st_mtime_ns
@@ -896,7 +919,8 @@ class LocalDirProvider:
                 if not is_cloud_mount:
                     oshash = compute_oshash(file_path)
 
-            parent_snap = _scan_dir_once(file_path.parent, dir_cache, root)
+            if len(seen_filenames) < 4000:
+                seen_filenames.append(file_path.name)
             nfo_path = _find_companion_nfo(file_path, parent_snap)
             exact_nfo = (is_strm and not is_cloud_mount and nfo_path and nfo_path.stem == file_path.stem)
             nfo = (parse_nfo_file(nfo_path, reference=stream_ref) if exact_nfo else

@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 18:11:59 香港 · 扫描前识别推广附件
+
+> 影响前序版本：本地和挂载目录扫描在生成片源前跳过具有明确推广特征的附件。旧索引仅增加核对提示，手动清理范围不变。
+
+目录快照按视频名称识别推广引导、变形域名和多项独立推广证据，不依据大小或时长。先于指纹、继承资料和发布新片执行。相同字节数的合成样本在本地和挂载各保留 6 条、跳过 5 条。定向、监听和增量复核通过。旧记录可保留，不自动清除。
+
 ## 开发中 · 2026-12-21 17:24:48 香港 · 刷一刷 · 保持舞台位置
 
 > 影响前序版本：有片段时固定页面滚动，只有舞台内的滚轮切换片段，抽屉和其他页面仍可独立滚动。

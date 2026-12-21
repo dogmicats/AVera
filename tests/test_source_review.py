@@ -71,6 +71,25 @@ def test_equal_size_is_not_evidence_by_itself(api, monkeypatch):
         assert c.execute("SELECT COUNT(*) FROM download_tasks").fetchone()[0]==0
 
 
+def test_old_promotion_is_reviewable_but_not_auto_purged_or_reclassified(api):
+    from server.providers.local_dir import purge_misclassified_sidecar_items
+
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home")
+        iid = upsert_catalog_item(c, canonical_key="TEST-111", title="试片", content_type="cn_selfie")
+        media(c, iid, "/fixtures/TEST-111/主片.mp4", 130_000_000, 1450)
+        media(c, iid, "/fixtures/TEST-111/视频1.mp4", 900_000, 6)
+        sid = media(c, iid, "/fixtures/TEST-111/線上美女聊天 demo.cc.mp4", 900_000, 6)
+    rows = review(client)["items"]
+    assert [row["source_id"] for row in rows] == [sid]
+    assert "推广" in rows[0]["reason"]
+    assert purge_misclassified_sidecar_items(ctx.db) == {"removed_items": 0, "removed_sources": 0}
+    assert choose(client, rows[0]).is_success
+    assert review(client)["total"] == 0
+    assert review(client, "kept")["items"][0]["source_id"] == sid
+
+
 def files(ctx,root):
     with ctx.db.catalog_db() as c:
         library(c,"home",root)
