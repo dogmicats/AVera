@@ -97,6 +97,13 @@ def _cloud(row, can, providers):
 def _local(row, service, targets):
     job = service._snapshot_job(row, targets)
     done, total = job["bytes_done"], job["bytes_total"]
+    phase = job.get("phase")
+    if phase == "checking":
+        done = job.get("checked_bytes", 0)
+    progress = min(100 if job["state"] == "ready" else 99, max(0, done * 100 // total)) if total > 0 else None
+    if (job.get("outcome") or phase in ("verifying", "waiting_review", "probe", "indexing")
+            or (job["state"] in ("checking", "indexing") and phase not in ("checking", "transferring"))):
+        progress = None
     actions = []
     if job["can_pause"]:
         actions.append("pause")
@@ -105,7 +112,7 @@ def _local(row, service, targets):
     return dict(kind="local", id=job["job_id"], title=q.safe_text(job["title"], 160) or "本地保存",
                 status="正在暂停" if job.get("pausing") else job["status_text"],
                 detail=job["message"] or q.safe_text(job["target_name"], 48),
-                progress=min(100, max(0, done * 100 // total)) if total > 0 else None,
+                progress=progress,
                 bytes_done=done, bytes_total=total, rate_bps=job.get("rate_bps"),
                 rate_kind=job.get("rate_kind"), eta_seconds=job.get("eta_seconds"), phase=job.get("phase"),
                 actions=actions, revision=row["generation"], needs_setup=False, problem=row["rank"] == 1,

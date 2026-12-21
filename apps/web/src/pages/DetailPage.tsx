@@ -1618,7 +1618,7 @@ export const DetailPage: React.FC = () => {
     try {
       await retryLocalCopy(job.job_id);
       const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
-      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
+      pushToast(job.outcome === 'review' ? '正在核对原取回任务' : job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
         qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),

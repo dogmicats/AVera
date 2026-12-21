@@ -68,6 +68,13 @@ ISSUES = {
     "busy": "已有相同保存任务或队列暂满。请稍后回到这里查看。",
 }
 MAX_TRANSFER_BYTES = 256 * 1024**3
+REVIEW_CODES = ("export_review", "export_wait", "export_unavailable")
+
+
+def needs_review(job):
+    return job["state"] in ("failed", "paused") and job["failure"] in REVIEW_CODES
+
+
 MAX_PENDING = 64
 MAX_PLANNED = 1024
 MAX_FAILED = 160
@@ -367,6 +374,21 @@ class LocalCopyService:
             if info.get("phase"):
                 info["status_text"] = {"receiving": "正在取回", "verifying": "正在校验取回文件", "waiting_review": "等待核对原任务",
                                        "transferring": "正在保存到本地"}[info["phase"]]
+        if job["state"] in ("checking", "indexing", "copying"):
+            stage = _json(job["manifest_json"]).get("stage")
+            if stage in ("transferring", "checking", "probe", "indexing"):
+                info["phase"] = stage
+                info["status_text"], info["message"] = {
+                    "transferring": ("写入本地", "已取回，正在写入目标磁盘。"),
+                    "checking": ("核对文件内容", "正在逐块核对本地副本，完成后还需验证可播放性。"),
+                    "probe": ("检查播放", "正在检查音视频信息和首尾画面。"),
+                    "indexing": ("确认入库", "正在核对目标和片源关联，入库后才能播放。"),
+                }[stage]
+                info.update(rate_bps=None, eta_seconds=None)
+                if stage == "checking":
+                    info["checked_bytes"] = _json(job["manifest_json"]).get("checked_bytes", 0)
+            elif info.get("phase") == "waiting_review":
+                info["message"] = "读取进度中断，正在核对原任务，不会再次提交。"
         return info
 
     def _queue_snapshot(self, conn, visible, params, targets, totals) -> dict:
@@ -380,11 +402,15 @@ class LocalCopyService:
             visible + "SELECT title, item_id FROM visible WHERE observed IN ('queued','planned') "
             "ORDER BY seq LIMIT 3", params,
         )
+        review = conn.execute(
+            visible + "SELECT count(*) FROM visible WHERE observed='failed' AND failure IN (?,?,?)",
+            (*params, *REVIEW_CODES)).fetchone()[0]
         return {
+            **({"review": review} if review else {}),
             "current": self._snapshot_job(current, targets) if current else None,
             "waiting": totals.get("queued", 0) + totals.get("planned", 0),
             "paused": totals.get("paused", 0),
-            "failed": totals.get("failed", 0) + totals.get("missing", 0),
+            "failed": totals.get("failed", 0) + totals.get("missing", 0) - review,
             "next_titles": [row[0] or f"作品 #{row[1]}" for row in titles],
         }
 
@@ -439,11 +465,14 @@ class LocalCopyService:
                              (job_id, owner, generation))
         return {"ok": True}
 
-    def visible_jobs(self, conn, user_id, item_id=0, q="", allowed=None):
+    def visible_jobs(self, conn, user_id, item_id=0, q="", allowed=None, job_ids=None):
         """The same ownership and on-disk proof for the manager and the small activity view."""
         scope = "user_id=?" + (" AND item_id=?" if item_id else "")
         scope += " AND NOT (state='ready' AND COALESCE(json_extract(manifest_json,'$.history_hidden'),0)=1)"
         scope_args = [user_id, item_id] if item_id else [user_id]
+        if job_ids is not None:
+            scope += " AND local_copy_jobs.job_id IN (SELECT value FROM json_each(?))"
+            scope_args.append(json.dumps(job_ids))
         needle = "" if item_id else q.strip().lower()
         checks = conn.execute(
             "SELECT item_id,local_source_id,job_id,target_key FROM local_copy_jobs WHERE " + scope
@@ -559,7 +588,7 @@ class LocalCopyService:
                         j["canonical_key"] = (keys.get((j["item_id"], j["source_id"])) or
                                               keys.get((j["item_id"], j["local_source_id"])) or "")
         return {"item_id": item_id, "sources": list(entries.values()), "can_manage": admin,
-                **({"queue": queue} if queue is not None else {}),
+                **({"queue": queue, "batch_history_supported": True} if queue is not None else {}),
                 "counts": counts, "has_more": more,
                 "targets": [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()], "jobs": jobs}
 
@@ -657,7 +686,18 @@ class LocalCopyService:
         paired = job.get("choice", "").startswith(mounted.CHOICE_PREFIX)
         if not issue and state in ("checking", "indexing"):
             issue = "正在核验完整副本，此时不能取消。"
-        return {**out, "status_text": LABELS[state], "message": issue, "updated_at": job["updated_at"],
+        # Preserve the legacy transport enum and retry contract. The outcome
+        # distinguishes uncertain handoffs from a proven transfer failure.
+        label = LABELS[state]
+        if needs_review(job):
+            label = "待核对原任务"
+            out.update(outcome="review")
+            issue = ("暂时读不到取回结果，外部任务可能仍在继续。请核对原任务，勿重新提交。"
+                     if linked else ISSUES[job["failure"]])
+        elif verified and state == "failed":
+            label = "本地文件待核对"
+            out.update(outcome="local_check")
+        return {**out, "status_text": label, "message": issue, "updated_at": job["updated_at"],
                 "can_cancel": bool(state in ("queued", "planned", "copying", "paused", "failed")
                                    and not verified and not job["local_source_id"] and job["identity"] != job["job_id"]),
                 "cancel_pending": job["failure"] == "cancel_cleanup",
@@ -1023,8 +1063,6 @@ class LocalCopyService:
     def _update(self, job: dict, **changes):
         timing = job.get("_timing")
         if timing:
-            if changes.get("state") == "indexing":
-                timing.step("indexing")
             original = _json(changes.get("manifest_json", job["manifest_json"]))
             if original.get("mounted_request"):
                 original["timing"] = timing.snapshot()
@@ -1059,6 +1097,29 @@ class LocalCopyService:
         stage, final = _paths(root, job)
         last_check = last_update = 0.0
 
+        def checked_folder(folder):
+            start = time.monotonic()
+            previous = start
+
+            def read_progress(done):
+                nonlocal previous
+                at = time.monotonic()
+                if at - previous >= 3:
+                    previous = at
+                    state = _json(job["manifest_json"])
+                    state.update(stage="checking", checked_bytes=done)
+                    self._update(job, manifest_json=json.dumps(state))
+
+            if not record.get("name") or Path(record["name"]).name != record["name"]:
+                raise CopyIssue("changed")
+            expected = files.stable_identity(files.confined(folder, folder / record["name"]))
+            movie = files.verify_folder(folder, record, check, on_read=read_progress)
+            if expected != files.stable_identity(movie):
+                raise CopyIssue("changed")
+            if "_timing" in job:
+                job["_timing"].measured("readback_ms", start)
+            return movie, expected
+
         def check(force=False):
             nonlocal last_check
             if self._stop.is_set():
@@ -1069,12 +1130,15 @@ class LocalCopyService:
                 if job["job_id"] in self._pausing:
                     raise CopyIssue("paused")
             if force or time.monotonic() - last_check > 1:
+                since = time.monotonic()
                 current, _, dest, plugin, _ = self._resolve(job, local_only=verified)
                 if self._root(dest) != root or current["item_id"] != src["item_id"]:
                     raise CopyIssue("changed")
                 if not verified and plugin is not provider:
                     raise CopyIssue("provider")
                 last_check = time.monotonic()
+                if "_timing" in job:
+                    job["_timing"].measured("recheck_ms", since)
 
         def progress(done, total, **sample):
             nonlocal last_update
@@ -1089,16 +1153,27 @@ class LocalCopyService:
 
         check(True)
         if verified:
-            self._update(job, state="indexing")
+            if record.get("mounted_request"):
+                job["_timing"] = TransferTiming()
+                job["_timing"].step("checking")
+            self._update(job, state="indexing", manifest_json=json.dumps(dict(record, stage="checking")))
             if not final.exists():
                 if not stage.exists():
                     raise CopyIssue("missing")
-                files.verify_folder(files.confined(root, stage, directory=True), record, check)
+                _, prior = checked_folder(files.confined(root, stage, directory=True))
                 check(True)
                 if final.exists():
                     raise CopyIssue("conflict")
                 stage.rename(final)
-            files.verify_folder(files.confined(root, final, directory=True), record, check)
+                movie = files.confined(files.confined(root, final, directory=True), final / record["name"])
+                if files.stable_identity(movie) != prior:
+                    raise CopyIssue("changed")
+            else:
+                _, prior = checked_folder(files.confined(root, final, directory=True))
+            job["_checked"] = prior
+            if "_timing" in job:
+                job["_timing"].step("indexing")
+            self._update(job, manifest_json=json.dumps(dict(record, stage="indexing")))
         else:
             if final.exists():
                 raise CopyIssue("conflict")
@@ -1135,6 +1210,15 @@ class LocalCopyService:
                 if not resume:
                     (stage / ".avera-awaiting-index").write_text(job["job_id"], encoding="ascii")
 
+                written_at = 0.0
+
+                def local_write(done, total):
+                    nonlocal written_at
+                    now = time.monotonic()
+                    if now - written_at >= 1 and done < total:
+                        self._update(job, bytes_done=done, bytes_total=total)
+                        written_at = now
+
                 def checkpoint(prefix):
                     self._update(job, manifest_json=json.dumps({"prefix": prefix}),
                                  bytes_done=prefix["bytes"], bytes_total=prefix["size"])
@@ -1154,7 +1238,8 @@ class LocalCopyService:
                 with stream as export:
                     if paired:
                         job["_timing"].step("transferring")
-                        self._update(job, state="checking", bytes_done=src["file_size"], bytes_total=src["file_size"])
+                        self._update(job, state="checking", bytes_done=0, bytes_total=src["file_size"],
+                                     manifest_json=json.dumps({"mounted_request": True, "stage": "transferring"}))
                     elif not src["is_strm"]:
                         previous = _json(src["media_info_json"]).get("mount_stamp_ns")
                         if ((src["file_size"] and export["size_bytes"] != src["file_size"])
@@ -1166,7 +1251,7 @@ class LocalCopyService:
                             export["same_cut"] = False
                     clip = source.stem if "://" not in source.stem else src["canonical_key"]
                     record = files.receive(
-                        stage, clip, export, check, (lambda *_: check()) if paired else progress, MAX_TRANSFER_BYTES,
+                        stage, clip, export, check, local_write if paired else progress, MAX_TRANSFER_BYTES,
                         source=source if not paired and not src["is_strm"] else None,
                         resume=resume, checkpoint=checkpoint if not paired and not src["is_strm"] else None,
                     )
@@ -1175,9 +1260,20 @@ class LocalCopyService:
                 check(True)
                 if not paired:
                     files.copy_companions(source, stage, record, check)
-                self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"])
-                movie = files.verify_folder(stage, record, check)
-                files.verify_video(movie)
+                self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"],
+                             manifest_json=json.dumps(dict(_json(job["manifest_json"]), stage="checking")))
+                movie, prior = checked_folder(stage)
+                state = _json(job["manifest_json"])
+                self._update(job, manifest_json=json.dumps(dict(state, stage="probe")))
+                start = time.monotonic()
+                info = files.verify_video(movie)
+                if files.stable_identity(movie) != prior:
+                    raise CopyIssue("changed")
+                # Ephemeral only. A new attempt must read back and probe its own file.
+                job["_checked"] = prior
+                job["_probe"] = info
+                if paired:
+                    job["_timing"].measured("probe_ms", start)
                 check(True)
                 if src["is_strm"] and read_reference(source) != src["stream_ref"]:
                     raise CopyIssue("changed")
@@ -1185,9 +1281,13 @@ class LocalCopyService:
                     raise CopyIssue("conflict")
                 if paired:
                     record["mounted_request"] = True
-                record.update(origin_revision=_revision(src), verified=True)
+                    job["_timing"].step("indexing")
+                record.update(origin_revision=_revision(src), verified=True, stage="indexing")
                 self._update(job, state="indexing", manifest_json=json.dumps(record))
+                start = time.monotonic()
                 stage.rename(final)
+                if paired:
+                    job["_timing"].measured("rename_ms", start)
             except (OSError, CopyIssue) as exc:
                 # Unfinished mount transfers can resume only from a durable prefix.
                 # A provider stream has no implicit seek or resume contract.
@@ -1220,7 +1320,16 @@ class LocalCopyService:
         root = self._root(target)
         files.confined(root, final, directory=True)
         movie = files.confined(final, final / record["name"])
-        info = files.verify_video(movie)
+        expected = job.get("_checked")
+        if not expected or files.stable_identity(movie) != expected:
+            raise CopyIssue("changed")
+        timing = job.get("_timing")
+        info = job.get("_probe")
+        if not info or not expected[1]:
+            start = time.monotonic()
+            info = files.verify_video(movie)
+            if timing:
+                timing.measured("index_probe_ms", start)
         size, mtime = files.evidence(movie)
         if size != record["bytes"]:
             raise CopyIssue("incomplete")
@@ -1247,10 +1356,19 @@ class LocalCopyService:
                 or "中字" in tags and not src["has_external_sub"]
             )
         key = canonical_source_path(movie)
+        start = time.monotonic()
         oshash = compute_oshash(movie)
+        if timing:
+            timing.measured("fingerprint_ms", start)
         self._authorise(job["user_id"])
+        start = time.monotonic()
         with self.db.catalog_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if timing:
+                timing.measured("db_wait_ms", start)
+            start = time.monotonic()
+            if files.stable_identity(movie) != expected:
+                raise CopyIssue("changed")
             dest = conn.execute("SELECT * FROM libraries WHERE library_key=?", (job["target_key"],)).fetchone()
             if (not dest or _target_stamp(dest) != _target_stamp(target) or dest["read_only"]
                     or _json(dest["config_json"]).get("accept_local_copies") is not True):
@@ -1273,6 +1391,10 @@ class LocalCopyService:
                 (sid, src["id"], record["origin_revision"], int(bool(record["same_cut"])), size, mtime,
                  record["sha256"]),
             )
+            if files.stable_identity(movie) != expected:
+                raise CopyIssue("changed")
+        if timing:
+            timing.measured("db_write_ms", start)
         marker = final / ".avera-awaiting-index"
         if (files.regular(marker) and marker.stat().st_size == 32
                 and marker.read_bytes() == job["job_id"].encode("ascii")):

@@ -8,6 +8,14 @@ const STAGES: ReadonlyArray<readonly [keyof CopyTimingInfo, string]> = [
   ['checking_ms', '本地检查'],
   ['indexing_ms', '入库'],
   ['waiting_review_ms', '等待进度恢复'],
+  ['readback_ms', '其中 · 逐块回读核对'],
+  ['probe_ms', '其中 · 媒体信息与首尾播放'],
+  ['index_probe_ms', '其中 · 恢复后检查播放'],
+  ['rename_ms', '其中 · 文件落位'],
+  ['fingerprint_ms', '其中 · 片源指纹'],
+  ['db_wait_ms', '其中 · 等待片库写入'],
+  ['db_write_ms', '其中 · 登记副本'],
+  ['recheck_ms', '其中 · 权限与来源复核（跨阶段）'],
 ];
 
 const isValidMs = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;

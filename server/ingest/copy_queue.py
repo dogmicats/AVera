@@ -6,6 +6,7 @@ import uuid
 from collections import defaultdict
 
 from server.domains.source_parts import part_fields
+from server.downloads.queue import safe_text
 from server.ingest import copy_files as files
 from server.ingest.copy_files import CopyIssue
 from server.ingest.local_copies import MAX_PLANNED, ISSUES, _display, _target_stamp, valid_choice
@@ -124,6 +125,7 @@ def submit_batch(service, owner, selections):
                for s in item["sources"]}
     size = 0
     skipped, invalid, jobs = 0, [], []
+    selections_log = []
     dest = service._root(target)
     with service.db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -133,11 +135,14 @@ def submit_batch(service, owner, selections):
             src = sources.get(item.source_id)
             if not entry or not src or src["item_id"] != item.item_id or not valid_choice(entry, item.choice):
                 invalid.append({"source_id": item.source_id, "message": ISSUES["changed"]})
+                selections_log.append(["rejected", "", item.source_id])
                 continue
             identity = files.stamp(item.item_id, item.source_id, _target_stamp(target))
             job = dict(job_id=uuid.uuid4().hex, user_id=owner, item_id=item.item_id,
                        source_id=item.source_id, target_key=key, choice=item.choice)
             result = service._enqueue(conn, job, src, target, identity, batch=True, held=held)
+            selections_log.append(["existing" if result["job_id"] != job["job_id"] else "submitted",
+                                   result["job_id"], item.source_id])
             if result["job_id"] != job["job_id"]:
                 skipped += 1
                 continue
@@ -147,6 +152,11 @@ def submit_batch(service, owner, selections):
         if jobs:
             reserved = service.reserved_bytes(conn, key)
             files.verify_space(dest, max(size, reserved))
+        from server.db.connection import utc_now_iso
+        batch_id = conn.execute(
+            "INSERT INTO local_copy_batches(user_id,created_at,target_name,selection_json) VALUES(?,?,?,?)",
+            (owner, utc_now_iso(), safe_text(target["name"], 120), json.dumps(selections_log)),
+        ).lastrowid
     if jobs:
         service._wake()
-    return {"submitted": len(jobs), "existing": skipped, "rejected": invalid, "jobs": jobs}
+    return {"batch_id": batch_id, "submitted": len(jobs), "existing": skipped, "rejected": invalid, "jobs": jobs}

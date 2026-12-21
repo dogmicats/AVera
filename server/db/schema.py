@@ -2468,6 +2468,29 @@ CREATE TABLE IF NOT EXISTS download_stop_evidence (
 );
 """
 
+USER_SCHEMA_V41 = """
+CREATE TABLE IF NOT EXISTS local_copy_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL, target_name TEXT NOT NULL, selection_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_copy_batches_owner ON local_copy_batches(user_id,id);
+CREATE TABLE IF NOT EXISTS local_copy_interruptions (
+    job_id TEXT NOT NULL, user_id INTEGER NOT NULL, generation INTEGER NOT NULL,
+    failure TEXT NOT NULL, happened_at TEXT NOT NULL,
+    PRIMARY KEY (user_id,job_id,generation)
+);
+CREATE TRIGGER IF NOT EXISTS local_copy_interruption AFTER UPDATE OF state ON local_copy_jobs
+WHEN NEW.state IN ('failed','paused') AND NEW.failure!='' AND OLD.state!=NEW.state
+BEGIN
+    INSERT OR IGNORE INTO local_copy_interruptions(job_id,user_id,generation,failure,happened_at)
+    VALUES(NEW.job_id,NEW.user_id,NEW.generation,NEW.failure,NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS local_copy_forget_interruptions AFTER DELETE ON local_copy_jobs
+BEGIN
+    DELETE FROM local_copy_interruptions WHERE user_id=OLD.user_id AND job_id=OLD.job_id;
+END;
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2509,4 +2532,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (38, "Durable local checks for unresolved cloud requests", USER_SCHEMA_V38),
     (39, "Verified subscription snapshots and resumable scoped discovery", USER_SCHEMA_V39),
     (40, "Bounded queue samples and owner-approved per-order fallback", USER_SCHEMA_V40),
+    (41, "Owner scoped local save batches and interrupted attempts", USER_SCHEMA_V41),
 ]

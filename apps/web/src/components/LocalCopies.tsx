@@ -161,6 +161,23 @@ export function formatLocalCopyError(err: unknown, fallback = '操作未能完�
   return fallback;
 }
 
+export function savePercent(job: LocalCopyJob) {
+  if (job.outcome || job.state === 'indexing' || ['waiting_review','verifying','probe'].includes(job.phase || '')) return null;
+  if (job.phase === 'checking') return computeCopyPercent(job.checked_bytes || 0, job.bytes_total);
+  if (job.state === 'checking' && job.phase !== 'transferring') return null;
+  const pct = computeCopyPercent(job.bytes_done, job.bytes_total);
+  return pct !== null && isActiveLocalCopyState(job.state) ? Math.min(99, pct) : pct;
+}
+
+export function saveProgressText(job: LocalCopyJob) {
+  if (job.phase === 'checking') return '已核对 ' + (formatBytes(job.checked_bytes || 0) || '0 B');
+  if (job.phase === 'transferring') return '已写入 ' + (formatBytes(job.bytes_done) || '0 B');
+  if (job.phase === 'waiting_review') return '上次取回 ' + (formatBytes(job.bytes_done) || '0 B');
+  if (job.state === 'indexing' || job.state === 'checking' || job.phase === 'verifying')
+    return '文件大小 ' + formatBytes(job.bytes_total);
+  return (formatBytes(job.bytes_done) || '0 B') + ' / ' + formatBytes(job.bytes_total);
+}
+
 export function computeCopyPercent(bytesDone: number, bytesTotal: number): number | null {
   if (!Number.isFinite(bytesTotal) || bytesTotal <= 0) return null;
   const done = Number.isFinite(bytesDone) && bytesDone > 0 ? bytesDone : 0;
@@ -844,7 +861,7 @@ export const LocalCopyJobCard: React.FC<{
     ? '正在取消'
     : isPausing
       ? '正在暂停'
-      : (LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中');
+      : job.outcome ? job.status_text : (LOCAL_COPY_STATE_LABEL[job.state] ?? '处理中');
   const statusText = sanitizeCopyMessage(job.status_text, stateLabel);
   const safeTitle = sanitizeCopyMessage(job.title, job.item_id > 0 ? `影片 #${job.item_id}` : '本地保存任务');
   const safeLabel = sanitizeCopyMessage(job.label, '');
@@ -860,7 +877,7 @@ export const LocalCopyJobCard: React.FC<{
       ? sanitizeCopyMessage(job.message, '保存未完成，请检查源片连接和目标目录空间后重试')
       : rawMessage;
   const hasProgress = job.bytes_total > 0;
-  const pct = computeCopyPercent(job.bytes_done, job.bytes_total);
+  const pct = savePercent(job);
   const rateText = (job.state === 'copying' || job.phase === 'transferring') && !isPausing && !isCancelPending ? formatCopyPace(job) : '';
   const etaText = (job.state === 'copying' || job.phase === 'transferring') && !isPausing && !isCancelPending ? formatCopyEta(job.eta_seconds) : '';
   const canPauseNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
@@ -871,7 +888,7 @@ export const LocalCopyJobCard: React.FC<{
     canManage && !bossMode && !supportsNewCancel && Boolean(job.can_discard || job.can_forget) && job.state !== 'ready' && Boolean(onDiscard);
   const isCancellingNow = cancelling || internalCancelling;
   const anyBusy = pausingAction || retrying || discarding || isCancellingNow;
-  const retryButtonLabel = retrying ? '提交中…' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
+  const retryButtonLabel = retrying ? '提交中…' : job.outcome === 'review' ? '核对原任务' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
   const showCheckingNote =
     (job.state === 'checking' || job.state === 'indexing') &&
     !isCancelPending &&
@@ -930,7 +947,7 @@ export const LocalCopyJobCard: React.FC<{
                     ? 'bg-[var(--soft)] text-[var(--ink)]'
                     : isCancelled
                       ? 'bg-white/[0.06] text-[var(--text-dim)]'
-                      : job.state === 'failed'
+                      : job.outcome ? 'bg-white/[0.08] text-[var(--gold)]' : job.state === 'failed'
                         ? 'bg-white/[0.08] text-[var(--danger)]'
                         : isCancelPending || isPausing || job.state === 'paused'
                           ? 'bg-white/[0.08] text-[var(--gold)]'
@@ -949,7 +966,7 @@ export const LocalCopyJobCard: React.FC<{
               ) : null}
               {hasProgress && (active || job.state === 'paused') && !isCancelled ? (
                 <span className="tabular-nums text-[var(--ink)]">
-                  · {formatBytes(job.bytes_done) || '0 B'} / {formatBytes(job.bytes_total)}
+                  · {saveProgressText(job)}
                   {pct !== null ? ` (${pct}%)` : ''}
                   {pct === 100 && job.state === 'copying' && !isCancelPending ? ' · 待校验入库' : ''}
                 </span>
@@ -1028,7 +1045,7 @@ export const LocalCopyJobCard: React.FC<{
         </div>
       </div>
 
-      {hasProgress && (active || job.state === 'paused') && !isCancelled ? (
+      {pct !== null && hasProgress && (active || job.state === 'paused') && !isCancelled ? (
         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
           <div
             className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-300 ${job.state === 'paused' || isCancelPending ? 'opacity-55' : ''}`}
@@ -1052,7 +1069,7 @@ export const LocalCopyJobCard: React.FC<{
           <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{rawMessage}</div>
         ) : null
       ) : job.state === 'failed' && failureNote ? (
-        <div className="text-[11px] text-[var(--danger)] leading-relaxed break-words">{failureNote}</div>
+        <div className={job.outcome ? 'text-xs text-[var(--gold)] break-words' : 'text-xs text-[var(--danger)] break-words'}>{failureNote}</div>
       ) : checkingNote ? (
         <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{checkingNote}</div>
       ) : job.state !== 'ready' && failureNote && failureNote !== statusText ? (
@@ -1127,7 +1144,7 @@ export const LocalCopyTabStrip: React.FC<{
   const cancelPending = isCancelPendingLocalCopy(primary);
   const pausing = isPausingLocalCopy(primary);
   const cancelled = primary.state === 'cancelled';
-  const pct = computeCopyPercent(primary.bytes_done, primary.bytes_total);
+  const pct = savePercent(primary);
   const fallbackLabel = cancelPending
     ? '正在取消'
     : pausing
@@ -1415,7 +1432,7 @@ export const OrganizerLocalCopiesPanel: React.FC = () => {
     try {
       await retryLocalCopy(job.job_id);
       const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
-      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
+      pushToast(job.outcome === 'review' ? '正在核对原取回任务' : job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'manage'] }),
         job.item_id > 0

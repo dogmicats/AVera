@@ -836,6 +836,7 @@
       "GET /api/v1/backup/rollback-info",
       "GET /api/v1/local-copies",
       "GET /api/v1/local-copies/batch",
+      "GET /api/v1/local-copies/batch-history",
       "GET /api/v1/local-copies/candidates",
       "GET /api/v1/migration/auto-detect",
       "GET /api/v1/migration/progress",
@@ -999,6 +1000,7 @@
       "GET /api/v1/radar/shelf/{number}/files",
       "GET /api/v1/scraper/affixes",
       "GET /api/v1/scraper/mirrors",
+      "GET /api/v1/scraper/quality-check",
       "GET /api/v1/scraper/rules",
       "GET /api/v1/search/reindex",
       "GET /api/v1/site-rules",
@@ -1047,6 +1049,8 @@
       "POST /api/v1/creators/discover/{canonical_key}/dismiss",
       "POST /api/v1/housekeeping/run",
       "POST /api/v1/ingest/pipeline/retry",
+      "POST /api/v1/items/{item_id}/scrape-apply",
+      "POST /api/v1/items/{item_id}/scrape-preview",
       "POST /api/v1/items/{item_id}/translate",
       "POST /api/v1/llm/pause",
       "POST /api/v1/llm/reset-breaker",
@@ -1196,6 +1200,7 @@
       "POST /api/v1/pool/library/{item_id}/choice",
       "POST /api/v1/pool/review",
       "POST /api/v1/pool/wanted/recheck",
+      "POST /api/v1/radar/check-selected",
       "POST /api/v1/short-dramas/catalog/sniff"
     ]
   },
@@ -1212,9 +1217,12 @@
       "POST /api/v1/downloads/batch-choice",
       "POST /api/v1/downloads/retarget/confirm",
       "POST /api/v1/downloads/retarget/preview",
+      "POST /api/v1/downloads/rotation",
+      "POST /api/v1/downloads/tasks/{task_id}/alternatives",
       "POST /api/v1/downloads/tasks/{task_id}/arrival",
       "POST /api/v1/downloads/tasks/{task_id}/folder",
       "POST /api/v1/downloads/tasks/{task_id}/remote-cancel",
+      "POST /api/v1/downloads/work-status",
       "POST /api/v1/items/{item_id}/sources/{source_id}/remove",
       "POST /api/v1/local-copies/{job_id}/forget"
     ]

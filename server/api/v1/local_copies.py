@@ -70,6 +70,13 @@ def build_local_copies_router():
             available = None
         return {"available_bytes": available}
 
+    @router.get("/batch-history")
+    def batch_history(batch_id: int = Query(0, ge=0, le=2**53-1), offset: int = Query(0, ge=0, le=1024),
+                      user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.copy_history import history
+        return history(ctx.local_copies, user.user_id, batch_id, offset,
+                       resolve_allowed_library_keys(ctx, user))
+
     @router.get("/batch")
     def plan(q: str = Query("", max_length=160), actor_id: int = Query(0, ge=0),
              target_library_key: str = Query("", max_length=256), offset: int = Query(0, ge=0, le=1_000_000),

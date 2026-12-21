@@ -31,6 +31,14 @@ export interface CopyTimingInfo {
   verifying_ms?: number;
   transferring_ms?: number;
   checking_ms?: number;
+  readback_ms?: number;
+  probe_ms?: number;
+  rename_ms?: number;
+  fingerprint_ms?: number;
+  db_wait_ms?: number;
+  db_write_ms?: number;
+  recheck_ms?: number;
+  index_probe_ms?: number;
   indexing_ms?: number;
   waiting_review_ms?: number;
   observed_ms?: number;
@@ -41,6 +49,8 @@ export interface CopyTimingInfo {
 
 export interface LocalCopyJob {
   timing?: CopyTimingInfo;
+  checked_bytes?: number;
+  outcome?: 'review' | 'local_check';
   job_id: string;
   item_id: number;
   source_id: number;
@@ -89,11 +99,13 @@ export interface LocalCopyQueue {
   current: LocalCopyJob | null;
   waiting: number;
   next_titles: string[];
+  review?: number;
   paused: number;
   failed: number;
 }
 
 export interface Copies {
+  batch_history_supported?: boolean;
   item_id: number;
   sources: CopySource[];
   targets: LocalCopyTarget[];

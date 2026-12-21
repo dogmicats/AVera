@@ -7,6 +7,11 @@ _PHASES = ("prepare", "receiving", "waiting_review", "verifying", "transferring"
 _NUMERIC = {phase + "_ms" for phase in _PHASES} | {"elapsed_ms", "observed_bytes", "observed_ms", "gaps"}
 
 
+_DETAILS = {"readback_ms", "probe_ms", "rename_ms", "fingerprint_ms", "db_wait_ms", "db_write_ms",
+            "recheck_ms", "index_probe_ms"}
+_NUMERIC.update(_DETAILS)
+
+
 def public_timing(raw):
     if not isinstance(raw, dict):
         return None
@@ -30,6 +35,12 @@ class TransferTiming:
         self.observed = 0.0
         self.delta = self.gaps = self.points = 0
         self.estimated = False
+        self.details = {}
+
+    def measured(self, key, start):
+        if key not in _DETAILS:
+            raise ValueError("Unknown copy timing")
+        self.details[key] = self.details.get(key, 0) + max(0, round((self.clock()-start)*1000))
 
     def step(self, phase, *, done=None, precision="percent", interval=0):
         now = self.clock()
@@ -60,6 +71,7 @@ class TransferTiming:
         times = self.durations.copy()
         times[self.phase] = times.get(self.phase, 0.0) + max(0, now - self.last)
         record = {k + "_ms": round(v * 1000) for k, v in times.items() if v >= 0.001}
+        record.update(self.details)
         record["elapsed_ms"] = round((now - self.start) * 1000)
         if self.gaps:
             record["gaps"] = self.gaps

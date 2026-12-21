@@ -1,3 +1,4 @@
+import { CopyHistory } from './CopyHistory';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -38,7 +39,7 @@ import {
 } from '@/api/localCopies';
 import {
   canCancelLocalCopy,
-  computeCopyPercent,
+  savePercent, saveProgressText,
   COPY_SOURCE_KIND_LABEL,
   formatCopyEta,
   formatCopyPace,
@@ -284,6 +285,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const [controlReceipt, setControlReceipt] = useState<ControlReceiptState | null>(null);
 
   // Batch save workspace state
+  const [showHistory, setShowHistory] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [selectedTargetKey, setSelectedTargetKey] = useState('');
   const [batchQueryInput, setBatchQueryInput] = useState('');
@@ -1081,7 +1083,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
       await retryLocalCopy(job.job_id);
       if (!isSameSession()) return;
       const hasResume = typeof job.resume_bytes === 'number' && job.resume_bytes > 0;
-      pushToast(job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
+      pushToast(job.outcome === 'review' ? '正在核对原取回任务' : job.verify_only ? '正在重新核对本地文件' : hasResume ? '正在核对来源和已复制的部分' : '已重新加入本地保存队列', 'accent');
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] }),
         job.item_id > 0
@@ -1284,7 +1286,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
   const currentCancelPending = isCancelPendingLocalCopy(currentJob);
   const currentPausing = isPausingLocalCopy(currentJob);
   const currentActive = Boolean(currentJob && isActiveLocalCopyState(currentJob.state));
-  const currentJobPct = currentJob ? computeCopyPercent(currentJob.bytes_done, currentJob.bytes_total) : null;
+  const currentJobPct = currentJob ? savePercent(currentJob) : null;
   const currentJobRate =
     (currentJob?.state === 'copying' || currentJob?.phase === 'transferring') && !currentPausing && !currentCancelPending
       ? formatCopyPace(currentJob)
@@ -1336,7 +1338,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     : [];
   const queueWaiting = typeof queue?.waiting === 'number' && Number.isFinite(queue.waiting) ? Math.max(0, queue.waiting) : 0;
   const queuePaused = typeof queue?.paused === 'number' && Number.isFinite(queue.paused) ? Math.max(0, queue.paused) : 0;
-  const queueFailed = typeof queue?.failed === 'number' && Number.isFinite(queue.failed) ? Math.max(0, queue.failed) : 0;
+  const queueFailed = typeof queue?.failed === 'number' && Number.isFinite(queue.failed) ? Math.max(0, queue.failed) + (queue.review || 0) : 0;
 
   const jumpToAttention = () => {
     if (bucket === 'attention' && !appliedListQuery && listOffset === 0) return;
@@ -1360,6 +1362,9 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canManage && listData?.batch_history_supported && !bossMode && <GlassCapsule size="sm" active={showHistory} onClick={() => setShowHistory(v => !v)}>
+              {showHistory ? '收起批次' : '批次记录'}
+            </GlassCapsule>}
             <PrimaryCta
               size="sm"
               disabled={!canManage || targets.length === 0}
@@ -1379,6 +1384,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
           </div>
         </div>
 
+        {showHistory && canManage && listData?.batch_history_supported && !bossMode && <CopyHistory scope={userScope} />}
         {/* 紧凑队列总览：整队快照，不随筛选/搜索改变 */}
         {canManage && queue ? (
           <div className="rounded-2xl bg-black/30 border border-[var(--stroke)] p-3 space-y-2.5">
@@ -1390,7 +1396,7 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                       <span
                         className={[
                           'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0',
-                          currentJob.state === 'failed'
+                          currentJob.outcome ? 'bg-white/[0.08] text-[var(--gold)]' : currentJob.state === 'failed'
                             ? 'bg-white/[0.08] text-[var(--danger)]'
                             : currentCancelPending || currentPausing || currentJob.state === 'paused'
                               ? 'bg-white/[0.08] text-[var(--gold)]'
@@ -1424,11 +1430,11 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] tabular-nums">
                       {currentJob.bytes_total > 0 ? (
                         <span className="text-[var(--ink)] font-medium">
-                          {formatBytes(currentJob.bytes_done) || '0 B'} / {formatBytes(currentJob.bytes_total)}
+                          {saveProgressText(currentJob)}
                           {currentJobPct !== null ? ` (${currentJobPct}%)` : ''}
                           {currentJobPct === 100 && currentJob.state === 'copying' && !currentCancelPending
                             ? ' · 待校验入库'
-                            : currentJob.state === 'checking'
+                            : currentJob.state === 'checking' && currentJob.phase !== 'transferring'
                               ? ' · 校验后入库'
                               : ''}
                         </span>

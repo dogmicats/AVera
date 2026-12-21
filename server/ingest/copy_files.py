@@ -125,13 +125,24 @@ def _chunks(path: Path) -> Iterator[bytes]:
         yield from _stream_blocks(handle)
 
 
-def digest_file(path: Path, check: Callable[[], None] = lambda: None) -> str:
+def stable_identity(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise CopyIssue("changed")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def digest_file(path: Path, check: Callable[[], None] = lambda: None, *, on_read=None) -> str:
     if not regular(path):
         raise CopyIssue("changed")
     digest = hashlib.sha256()
+    read = 0
     for data in _chunks(path):
         check()
         digest.update(data)
+        if on_read:
+            read += len(data)
+            on_read(read)
     return digest.hexdigest()
 
 
@@ -337,14 +348,17 @@ def copy_companions(source: Path, folder: Path, record: dict, check: Callable) -
         record["sidecars"].append({"name": name, "bytes": before[0], "sha256": digest.hexdigest()})
 
 
-def verify_folder(folder: Path, record: dict, check: Callable) -> Path:
+def verify_folder(folder: Path, record: dict, check: Callable, *, on_read=None) -> Path:
     for entry in [record, *record["sidecars"]]:
         check()
         filename = entry["name"]
         if Path(filename).name != filename:
             raise CopyIssue("changed")
         f = confined(folder, folder / filename)
-        if f.stat().st_size != entry["bytes"] or digest_file(f, check) != entry["sha256"]:
+        before = stable_identity(f)
+        if (before[2] != entry["bytes"] or
+                digest_file(f, check, on_read=on_read if entry is record else None) != entry["sha256"] or
+                stable_identity(f) != before):
             raise CopyIssue("incomplete")
     return folder / record["name"]
 

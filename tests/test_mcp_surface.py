@@ -229,6 +229,13 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     from tools.check_mcp_surface import verify
     table = verify(api.client.app)
     assert table["GET /api/v1/downloads/activity"]["access"] == "owner"
+    for route in (
+        "GET /api/v1/local-copies/batch-history", "GET /api/v1/scraper/quality-check",
+        "POST /api/v1/items/{item_id}/scrape-preview", "POST /api/v1/items/{item_id}/scrape-apply",
+        "POST /api/v1/radar/check-selected", "POST /api/v1/downloads/work-status",
+        "POST /api/v1/downloads/rotation", "POST /api/v1/downloads/tasks/{task_id}/alternatives",
+    ):
+        assert table[route]["access"] == "owner" and not table[route]["tools"]
     assert table["POST /api/v1/downloads/providers/{provider}/login"]["access"] == "owner"
     assert table["PUT /api/v1/mcp/settings"]["access"] == "blocked"
     assert table["GET /api/v1/media/play/{source_id}"]["access"] == "blocked"

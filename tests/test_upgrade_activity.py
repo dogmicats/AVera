@@ -92,6 +92,8 @@ def test_unfinished_local_copy_is_protected_through_index_commit(api, tmp_path, 
         return wrapper
     monkeypatch.setattr(copy_files, "receive", observe(copy_files.receive))
     monkeypatch.setattr(copy_files, "verify_video", observe(copy_files.verify_video))
+    # Observe the actual binding boundary; a second probe is no longer necessary.
+    monkeypatch.setattr(ctx.local_copies, "_index", observe(ctx.local_copies._index))
     selection = select(client, iid, sid)
     original = accept(client, selection)
     task = finish(ctx, iid)
