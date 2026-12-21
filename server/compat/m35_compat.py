@@ -2866,9 +2866,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         )
 
     @router.get("/ai/plot-tags")
-    def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_ai_plot_tags(
+        limit: int = 80,
+        sort: str = "discover",
+        seed: int = 0,
+        _u: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
         return ctx.subtitles.list_plot_tags_summary(
-            limit=limit, sign_fn=_sign_fn(ctx), allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
+            limit=limit,
+            sort=sort,
+            seed=seed,
+            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
         )
 
     @router.get("/plot-tags")
@@ -2877,6 +2887,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         limit: int = 120,
         offset: int = 0,
         include_candidates: bool = False,
+        sort: str = "discover",
+        seed: int = 0,
         _u: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
@@ -2885,6 +2897,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             offset=offset,
             q=q,
             include_candidates=include_candidates,
+            sort=sort,
+            seed=seed,
             allowed_library_keys=resolve_allowed_library_keys(ctx, _u), sign_fn=_sign_fn(ctx),
         )
         items = list(res.get("items") or [])
@@ -2900,6 +2914,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "covers": list(x.get("covers") or []),
                 "hook_quote": str(x.get("hook_quote") or ""),
                 "status": str(x.get("status") or "seed"),
+                "latest_at": str(x.get("latest_at") or ""),
+                "sample_mid": int(x.get("sample_mid") or 0),
+                "featured_mid": int(x.get("featured_mid") or x.get("sample_mid") or 0),
+                "featured_chapter_idx": int(x.get("featured_chapter_idx") or 0),
+                "featured_start_ms": int(x.get("featured_start_ms") or 0),
             }
             for x in items
         ]
@@ -2922,6 +2941,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "offset": int(res.get("offset") or 0),
             "limit": int(res.get("limit") or limit),
             "has_more": bool(res.get("has_more")),
+            "sort": str(res.get("sort") or sort or "discover"),
+            "seed": int(res.get("seed") or 0),
         }
 
     @router.post("/plot-tags/backfill-zero-ai")
@@ -3101,6 +3122,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         page: int = 1,
         page_size: int = 40,
         limit: int = 0,
+        pin_mid: int = 0,
+        pin_chapter: int = 0,
         _u: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
@@ -3111,7 +3134,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             start = 0
             while True:
                 labels = ctx.subtitles.list_plot_tags_summary(
-                    limit=500, offset=start, include_candidates=True, allowed_library_keys=allowed,
+                    limit=500, offset=start, include_candidates=True, sort="popular", allowed_library_keys=allowed,
                 )
                 found = next((row["tag"] for row in labels["items"]
                               if stable_facet_id("plot_tag", row["tag"]) == fid), None)
@@ -3124,7 +3147,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(
-            want, limit=eff_lim, offset=eff_off, sign_fn=_sign_fn(ctx),
+            want, limit=eff_lim, offset=eff_off,
+            pin_mid=pin_mid, pin_chapter=pin_chapter,
+            sign_fn=_sign_fn(ctx),
             allowed_library_keys=allowed,
         )
 

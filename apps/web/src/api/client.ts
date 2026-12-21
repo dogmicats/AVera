@@ -1458,20 +1458,25 @@ export async function toggleFacetFavorite(kind: string, facetId: number, favorit
   });
 }
 
+export type PlotTagSort = 'discover' | 'fresh' | 'hidden' | 'random' | 'popular';
+
 export async function fetchPlotTagsPage(
   q = '',
-  opts: { limit?: number; offset?: number } = {},
-): Promise<{ items: PlotTagItem[]; total: number; offset: number; limit: number; has_more: boolean }> {
+  opts: { limit?: number; offset?: number; sort?: PlotTagSort; seed?: number } = {},
+): Promise<{ items: PlotTagItem[]; total: number; offset: number; limit: number; has_more: boolean; sort: PlotTagSort; seed: number }> {
   const lim = opts.limit ?? 120;
   const off = opts.offset ?? 0;
+  const sort: PlotTagSort = opts.sort ?? 'discover';
+  const seed = opts.seed ?? 0;
   if (demo()) {
     const list = q ? DEMO_PLOT_TAGS.filter((t) => t.name.includes(q)) : DEMO_PLOT_TAGS;
     const page = list.slice(off, off + lim);
-    return { items: page, total: list.length, offset: off, limit: lim, has_more: off + page.length < list.length };
+    return { items: page, total: list.length, offset: off, limit: lim, has_more: off + page.length < list.length, sort, seed };
   }
-  const sp = new URLSearchParams({ limit: String(lim), offset: String(off) });
+  const sp = new URLSearchParams({ limit: String(lim), offset: String(off), sort });
+  if (seed > 0) sp.set('seed', String(seed));
   if (q.trim()) sp.set('q', q.trim());
-  const res = await transport.request<{ items?: PlotTagItem[]; total?: number; has_more?: boolean }>(
+  const res = await transport.request<{ items?: PlotTagItem[]; total?: number; has_more?: boolean; sort?: PlotTagSort; seed?: number }>(
     `/api/user/plot-tags?${sp.toString()}`,
   );
   const items = Array.isArray(res.items) ? res.items : [];
@@ -1482,11 +1487,16 @@ export async function fetchPlotTagsPage(
     offset: off,
     limit: lim,
     has_more: typeof res.has_more === 'boolean' ? res.has_more : off + items.length < total,
+    sort: res.sort ?? sort,
+    seed: typeof res.seed === 'number' ? res.seed : seed,
   };
 }
 
-export async function fetchPlotTags(q = ''): Promise<PlotTagItem[]> {
-  const page = await fetchPlotTagsPage(q, { limit: 120, offset: 0 });
+export async function fetchPlotTags(
+  q = '',
+  opts: { limit?: number; sort?: PlotTagSort; seed?: number } = {},
+): Promise<PlotTagItem[]> {
+  const page = await fetchPlotTagsPage(q, { limit: opts.limit ?? 120, offset: 0, sort: opts.sort, seed: opts.seed });
   return page.items;
 }
 
@@ -1513,7 +1523,11 @@ export async function addCustomPlotTag(
   });
 }
 
-export async function fetchPlotTagMedia(tagId: number, page = 1): Promise<PlotTagMediaResp> {
+export async function fetchPlotTagMedia(
+  tagId: number,
+  page = 1,
+  opts: { pinMid?: number; pinChapter?: number } = {},
+): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
     return {
@@ -1521,7 +1535,7 @@ export async function fetchPlotTagMedia(tagId: number, page = 1): Promise<PlotTa
       tag,
       items: DEMO_ITEMS.slice(0, 4),
       total: 4,
-      scenes: DEMO_ITEMS.slice(0, 3).map((m) => ({
+      scenes: DEMO_ITEMS.slice(0, 3).map((m, idx) => ({
         metadata_id: m.id,
         number: m.number,
         title: m.title,
@@ -1534,10 +1548,18 @@ export async function fetchPlotTagMedia(tagId: number, page = 1): Promise<PlotTa
         kind: 'plot',
         quote_text: tag.hook_quote,
         thumb: m.fanart,
+        is_pinned: idx === 0,
       })),
     };
   }
-  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?page=${page}&page_size=40`);
+  const sp = new URLSearchParams({ page: String(page), page_size: '40' });
+  if (page === 1 && opts.pinMid && opts.pinMid > 0) {
+    sp.set('pin_mid', String(opts.pinMid));
+    if (opts.pinChapter && opts.pinChapter > 0) {
+      sp.set('pin_chapter', String(opts.pinChapter));
+    }
+  }
+  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?${sp.toString()}`);
 }
 
 export async function fetchVisualChannels(): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {

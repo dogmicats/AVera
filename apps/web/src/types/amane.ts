@@ -456,6 +456,9 @@ export interface PlotTagItem {
   status?: string;
   count?: number;
   sample_mid?: number;
+  featured_mid?: number;
+  featured_chapter_idx?: number;
+  featured_start_ms?: number;
   hook_quote?: string;
   cover?: string;
   covers?: string[];
@@ -491,6 +494,7 @@ export interface PlotTagSceneItem {
   quote_text?: string;
   detail?: string;
   thumb?: string;
+  is_pinned?: boolean;
 }
 
 export interface PlotTagMediaResp {

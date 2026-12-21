@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import shutil
@@ -4687,13 +4688,23 @@ class SubtitlePlotService:
         sign = getattr(self, "image_url_fn", None)
         return sign(f"/api/v1/media/thumb/{iid}?tier=scene&v={SCENE_VERSION}") if callable(sign) else ""
 
-    def _plot_art_for_page(self, page: list[dict[str, Any]]) -> dict[str, list[str]]:
+    def _plot_art_for_page(
+        self,
+        page: list[dict[str, Any]],
+        art_rng: random.Random | None = None,
+    ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
         # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.
         candidates = {ck for tag in page for _, _, _, ck in tag["_art_ids"]}
         keys = sorted(candidates)
         chapters: dict[str, list] = {}
+        aliases_by_target: dict[str, list[str]] = {}
         if keys:
             with self.db.user_db() as conn:
+                for target_raw, alias_raw in conn.execute("SELECT target, alias FROM plot_tag_aliases"):
+                    t_low = str(target_raw or "").strip().lower()
+                    a_str = str(alias_raw or "").strip()
+                    if t_low and a_str and not are_plot_tags_false_friends(a_str, t_low):
+                        aliases_by_target.setdefault(t_low, []).append(a_str)
                 for start in range(0, len(keys), 400):
                     batch = keys[start:start + 400]
                     ph = ",".join("?" for _ in batch)
@@ -4708,21 +4719,128 @@ class SubtitlePlotService:
                         if isinstance(rows, list):
                             chapters[ck] = rows
         output: dict[str, list[str]] = {}
+        spotlights: dict[str, dict[str, Any]] = {}
+        _BAD_QUOTES = {"undefined", "null", "none", "n/a"}
         for item in page:
             tag = item["tag"]
+            tag_canon = CANONICAL_PLOT_SYNONYMS.get(tag, tag).lower()
+            aliases = list(aliases_by_target.get(tag_canon, ()))
+            if tag_canon != tag.lower():
+                aliases.append(tag_canon)
             covers: list[str] = []
+            spotlight: dict[str, Any] | None = None
+            fallback_candidates: list[tuple[int, int, dict[str, Any]]] = []
             for iid, _, _, ck in item["_art_ids"]:
-                options = [(self._score_chapter_for_tag(ch, tag), i, ch)
-                           for i, ch in enumerate(chapters.get(ck, [])) if isinstance(ch, dict)]
-                if not options:
+                if len(covers) >= 3:
+                    break
+                ch_list = [ch for ch in chapters.get(ck, []) if isinstance(ch, dict)]
+                if not ch_list:
                     continue
-                score, idx, ch = max(options, key=lambda x: x[0])
-                if score > 0:
-                    frame = self._plot_frame(iid, ch, idx)
-                    if frame:
-                        covers.append(frame)
+                options = [
+                    (self._score_chapter_for_tag(ch, tag, aliases), i, ch)
+                    for i, ch in enumerate(ch_list)
+                ]
+                positive = [o for o in options if o[0] > 0]
+                if not positive:
+                    # Remember clean quoted chapter as fallback when legacy chapters lack explicit tag arrays.
+                    if not fallback_candidates:
+                        for i, ch in enumerate(ch_list):
+                            q0 = str(ch.get("quote_text") or "").strip()
+                            if len(q0) >= 6 and q0.lower() not in _BAD_QUOTES:
+                                fallback_candidates.append((iid, i, ch))
+                    continue
+                best_sc = max(o[0] for o in positive)
+                # Among strong matching chapters of this film, pick randomly when art_rng is supplied
+                # so the card cover & quote vary genuinely across visits/shuffles instead of freezing.
+                strong = [o for o in positive if o[0] >= best_sc * 0.6]
+                if art_rng is not None and len(strong) > 1:
+                    weights = [
+                        (
+                            1.6
+                            if (len(str(o[2].get("quote_text") or "").strip()) >= 6
+                                and str(o[2].get("quote_text") or "").strip().lower() not in _BAD_QUOTES)
+                            else 1.0
+                        )
+                        * max(0.5, o[0])
+                        for o in strong
+                    ]
+                    score, idx, ch = art_rng.choices(strong, weights=weights, k=1)[0]
+                else:
+                    score, idx, ch = max(
+                        strong,
+                        key=lambda x: (
+                            x[0],
+                            1 if (len(str(x[2].get("quote_text") or "").strip()) >= 6
+                                  and str(x[2].get("quote_text") or "").strip().lower() not in _BAD_QUOTES) else 0,
+                        ),
+                    )
+                frame = self._plot_frame(iid, ch, idx)
+                if frame:
+                    covers.append(frame)
+                    if spotlight is None:
+                        ch_idx = max(1, int(ch.get("idx") or idx + 1))
+                        qtxt = str(ch.get("quote_text") or "").strip()[:48]
+                        if qtxt.lower() in _BAD_QUOTES:
+                            qtxt = ""
+                        try:
+                            start_ms = int(ch.get("quote_ms") or ch.get("start_ms") or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            start_ms = 0
+                        spotlight = {
+                            "featured_mid": iid,
+                            "featured_chapter_idx": ch_idx,
+                            "featured_start_ms": max(0, start_ms),
+                            "featured_quote": qtxt,
+                        }
+            # Fallback for tags whose sampled analyzed films are legacy chapters without per-chapter tag arrays:
+            # still pick a real quoted chapter frame so cover + quote + pinned #1 scene stay 100% aligned!
+            if not covers and fallback_candidates:
+                pick_iid, pick_idx, pick_ch = (
+                    art_rng.choice(fallback_candidates)
+                    if (art_rng is not None and len(fallback_candidates) > 1)
+                    else fallback_candidates[0]
+                )
+                frame = self._plot_frame(pick_iid, pick_ch, pick_idx)
+                if frame:
+                    covers.append(frame)
+                    ch_idx = max(1, int(pick_ch.get("idx") or pick_idx + 1))
+                    qtxt = str(pick_ch.get("quote_text") or "").strip()[:48]
+                    try:
+                        start_ms = int(pick_ch.get("quote_ms") or pick_ch.get("start_ms") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        start_ms = 0
+                    spotlight = {
+                        "featured_mid": pick_iid,
+                        "featured_chapter_idx": ch_idx,
+                        "featured_start_ms": max(0, start_ms),
+                        "featured_quote": qtxt,
+                    }
             output[tag] = covers
-        return output
+            if spotlight is not None:
+                spotlights[tag] = spotlight
+        return output, spotlights
+
+    @staticmethod
+    def _weighted_shuffle_tags(
+        bucket: list[dict[str, Any]],
+        rng: random.Random,
+        fresh_tags: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if len(bucket) <= 1:
+            return list(bucket)
+        scored: list[tuple[float, str, dict[str, Any]]] = []
+        for row in bucket:
+            w = 1.0
+            if row.get("_art_ids"):
+                w *= 1.35
+            if row.get("hook_quote"):
+                w *= 1.35
+            if fresh_tags and row.get("tag") in fresh_tags:
+                w *= 1.45
+            u = max(1e-9, rng.random())
+            scored.append((u ** (1.0 / w), str(row.get("tag") or ""), row))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return [row for _, _, row in scored]
 
     def list_plot_tags_summary(
         self,
@@ -4731,9 +4849,27 @@ class SubtitlePlotService:
         offset: int = 0,
         q: str = "",
         include_candidates: bool = False,
+        sort: str = "discover",
+        seed: int = 0,
         sign_fn: Any = None,
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        sort_aliases = {
+            "": "discover",
+            "discover": "discover",
+            "surprise": "discover",
+            "random": "random",
+            "shuffle": "random",
+            "fresh": "fresh",
+            "recent": "fresh",
+            "recent_update": "fresh",
+            "hidden": "hidden",
+            "niche": "hidden",
+            "gem": "hidden",
+            "popular": "popular",
+            "count": "popular",
+        }
+        sort_mode = sort_aliases.get(str(sort or "").strip().lower(), "discover")
         with self._plot_tags_lock:
             cached = self._plot_tags_summary_cache
             visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
@@ -4761,22 +4897,66 @@ class SubtitlePlotService:
                         str(r["name"]): str(r["status"] or "candidate")
                         for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
                     }
+                    analyzed_cks = {
+                        str(r[0])
+                        for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status='ok'")
+                    }
                     # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
-                    # (canonical_key, tag_name) is unique. Stream the covering index
-                    # once and keep only bounded samples, even for very common tags.
+                    # (canonical_key, tag_name) is unique. Stream once ordered newest-first per tag so we
+                    # also capture each tag's latest arrival timestamp for freshness sorting.
                     counts: dict[str, int] = {}
-                    tag_art_cks: dict[str, list[str]] = {}
-                    for tn, ck in uconn.execute(
-                        "SELECT tag_name,canonical_key FROM media_plot_tags ORDER BY tag_name,canonical_key"
+                    latest_by_tag: dict[str, str] = {}
+                    tag_analyzed_cks: dict[str, list[str]] = {}
+                    tag_analyzed_seen: dict[str, int] = {}
+                    tag_fallback_cks: dict[str, list[str]] = {}
+                    tag_fallback_seen: dict[str, int] = {}
+                    tag_sample_rng: dict[str, random.Random] = {}
+                    for tn, ck, created_at in uconn.execute(
+                        "SELECT tag_name, canonical_key, created_at FROM media_plot_tags "
+                        "ORDER BY tag_name, created_at DESC, canonical_key"
                     ):
                         art = art_by_ck.get(ck)
                         if not tn or not art:
                             continue
                         counts[tn] = counts.get(tn, 0) + 1
-                        # Works without a poster can still have a real timed scene.
-                        samples = tag_art_cks.setdefault(tn, [])
-                        if len(samples) < 12:
-                            samples.append(ck)
+                        ts = str(created_at or "")
+                        if ts > latest_by_tag.get(tn, ""):
+                            latest_by_tag[tn] = ts
+                        # Reservoir-sample up to 24 chapter-analyzed works (so card covers + quotes always
+                        # pull from real jumpable scenes and rotate widely!) plus up to 16 fallback works.
+                        if ck in analyzed_cks:
+                            n_a = tag_analyzed_seen.get(tn, 0) + 1
+                            tag_analyzed_seen[tn] = n_a
+                            pool = tag_analyzed_cks.setdefault(tn, [])
+                            if len(pool) < 24:
+                                pool.append(ck)
+                            else:
+                                srng = tag_sample_rng.get(tn)
+                                if srng is None:
+                                    srng = random.Random(hashlib.md5(tn.encode("utf-8")).digest()[:8])
+                                    tag_sample_rng[tn] = srng
+                                j = srng.randint(0, n_a - 1)
+                                if j < 24:
+                                    pool[j] = ck
+                        else:
+                            n_f = tag_fallback_seen.get(tn, 0) + 1
+                            tag_fallback_seen[tn] = n_f
+                            pool = tag_fallback_cks.setdefault(tn, [])
+                            if len(pool) < 16:
+                                pool.append(ck)
+                            else:
+                                srng = tag_sample_rng.get(tn)
+                                if srng is None:
+                                    srng = random.Random(hashlib.md5(tn.encode("utf-8")).digest()[:8])
+                                    tag_sample_rng[tn] = srng
+                                j = srng.randint(0, n_f - 1)
+                                if j < 16:
+                                    pool[j] = ck
+
+                    tag_art_cks: dict[str, list[str]] = {
+                        tn: (tag_analyzed_cks.get(tn, []) + tag_fallback_cks.get(tn, []))
+                        for tn in counts
+                    }
 
                     summary: list[dict[str, Any]] = []
                     for tn, count in counts.items():
@@ -4787,13 +4967,15 @@ class SubtitlePlotService:
                             "status": st,
                             "film_count": count,
                             "scene_count": count,
+                            "latest_at": latest_by_tag.get(tn, ""),
                         })
                     summary.sort(key=lambda x: (-x["film_count"], x["tag"]))
 
-                    # Sample hook quotes for top 40 active tags
+                    # Sample hook quotes across up to 180 active curated tags so discovered / fresh /
+                    # hidden-gem tags carry real dialogue hooks too (not just the top-count 40).
                     top_for_quotes = [
                         str(x["tag"]) for x in summary if x["status"] in ("seed", "custom", "promoted")
-                    ][:40]
+                    ][:180]
                     quote_by_tag: dict[str, str] = {}
                     sample_cks = list({ck_s for tn in top_for_quotes for ck_s in (tag_art_cks.get(tn) or [])[:3]})
                     if sample_cks:
@@ -4841,13 +5023,15 @@ class SubtitlePlotService:
                 used_art_ids: set[int] = set()
                 for item in summary:
                     tn = str(item["tag"])
+                    a_ids = {art_by_ck[ck][0] for ck in tag_analyzed_cks.get(tn, []) if ck in art_by_ck}
                     cands = [art_by_ck[ck] for ck in tag_art_cks.get(tn, []) if ck in art_by_ck]
-                    cands.sort(key=lambda x: (1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
+                    cands.sort(key=lambda x: (0 if x[0] in a_ids else 1, 1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
                     # Keep the bounded alternatives until the requested page can
                     # rule out missing art and unidentifiable edits.
                     if cands:
                         used_art_ids.add(cands[0][0])
                     item["_art_ids"] = cands
+                    item["_analyzed_ids"] = a_ids
                     item["hook_quote"] = quote_by_tag.get(tn, "")
 
                 cached = self._plot_tags_summary_cache = (time.monotonic() + 300, summary, version)
@@ -4866,42 +5050,146 @@ class SubtitlePlotService:
                         or not is_noisy_plot_tag(raw_item["tag"])
                     )
                 ]
-            elif include_candidates:
-                filtered = list(cached[1])
+                filtered.sort(
+                    key=lambda x: (
+                        0 if str(x.get("tag") or "").lower() == ql else (1 if str(x.get("tag") or "").lower().startswith(ql) else 2),
+                        -int(x.get("film_count") or 0),
+                        str(x.get("tag") or ""),
+                    )
+                )
+                eff_seed = int(seed or 0)
             else:
-                # Default curated plaza: show custom + seed + high-signal promoted tags (film_count >= 5
-                # when library is rich; falls back gracefully for smaller libraries).
-                base_curated = [
-                    raw_item
-                    for raw_item in cached[1]
-                    if raw_item["status"] == "custom"
-                    or (raw_item["status"] in ("seed", "promoted") and not is_noisy_plot_tag(raw_item["tag"]))
-                ]
-                strict_curated = [
-                    raw_item
-                    for raw_item in base_curated
-                    if raw_item["status"] in ("custom", "seed")
-                    or int(raw_item.get("film_count") or 0) >= 5
-                ]
-                filtered = strict_curated if len(strict_curated) >= 24 else base_curated
+                if include_candidates:
+                    filtered = list(cached[1])
+                else:
+                    # Default curated plaza: show custom + seed + high-signal promoted tags (film_count >= 5
+                    # when library is rich; falls back gracefully for smaller libraries).
+                    base_curated = [
+                        raw_item
+                        for raw_item in cached[1]
+                        if raw_item["status"] == "custom"
+                        or (raw_item["status"] in ("seed", "promoted") and not is_noisy_plot_tag(raw_item["tag"]))
+                    ]
+                    if sort_mode == "hidden":
+                        # Hidden-gem mode unlocks clean niche tags (2+ films) normally tucked below the top fold.
+                        niche_curated = [
+                            raw_item
+                            for raw_item in base_curated
+                            if raw_item["status"] in ("custom", "seed")
+                            or int(raw_item.get("film_count") or 0) >= 2
+                        ]
+                        filtered = niche_curated if len(niche_curated) >= 12 else base_curated
+                    else:
+                        strict_curated = [
+                            raw_item
+                            for raw_item in base_curated
+                            if raw_item["status"] in ("custom", "seed")
+                            or int(raw_item.get("film_count") or 0) >= 5
+                        ]
+                        filtered = strict_curated if len(strict_curated) >= 24 else base_curated
+
+                eff_seed = int(seed or 0)
+                if eff_seed <= 0 and sort_mode in ("discover", "random", "hidden"):
+                    # Rotating 2-hour default seed keeps passive visits lively while remaining
+                    # deterministic across pages during a browsing session.
+                    eff_seed = int(time.time() // 7200) + 1
+
+                if sort_mode == "popular":
+                    pass  # cached[1] is already sorted by (-film_count, tag)
+                elif sort_mode == "fresh":
+                    filtered.sort(
+                        key=lambda x: (
+                            str(x.get("latest_at") or ""),
+                            int(x.get("film_count") or 0),
+                            str(x.get("tag") or ""),
+                        ),
+                        reverse=True,
+                    )
+                elif sort_mode == "random":
+                    rng = random.Random(eff_seed)
+                    rng.shuffle(filtered)
+                elif sort_mode == "hidden":
+                    rng = random.Random(eff_seed)
+                    gems = [x for x in filtered if 2 <= int(x.get("film_count") or 0) <= 25]
+                    mid = [x for x in filtered if 26 <= int(x.get("film_count") or 0) <= 60]
+                    rest = [x for x in filtered if int(x.get("film_count") or 0) > 60 or int(x.get("film_count") or 0) < 2]
+                    filtered = (
+                        self._weighted_shuffle_tags(gems, rng)
+                        + self._weighted_shuffle_tags(mid, rng)
+                        + self._weighted_shuffle_tags(rest, rng)
+                    )
+                else:
+                    # "discover" (default): stratified editorial surprise mix combining
+                    # specific mid-tier tropes, curated hidden gems, recently updated tags,
+                    # and familiar popular anchors instead of a static count wall.
+                    rng = random.Random(eff_seed)
+                    n = len(filtered)
+                    if n < 8:
+                        filtered = self._weighted_shuffle_tags(filtered, rng)
+                    else:
+                        dated = [x for x in filtered if x.get("latest_at")]
+                        dated.sort(key=lambda x: str(x.get("latest_at") or ""), reverse=True)
+                        fresh_tags = {str(x["tag"]) for x in dated[: max(4, n // 5)]}
+
+                        pop_cut = max(2, min(n // 5, 16))
+                        mid_cut = max(pop_cut + 2, min(pop_cut + int(n * 0.45), n - 2))
+                        queues = {
+                            "pop": self._weighted_shuffle_tags(filtered[:pop_cut], rng, fresh_tags),
+                            "mid": self._weighted_shuffle_tags(filtered[pop_cut:mid_cut], rng, fresh_tags),
+                            "gem": self._weighted_shuffle_tags(filtered[mid_cut:], rng, fresh_tags),
+                        }
+                        pattern = ("mid", "gem", "pop", "mid")
+                        ordered: list[dict[str, Any]] = []
+                        pi = 0
+                        while queues["pop"] or queues["mid"] or queues["gem"]:
+                            key = pattern[pi % len(pattern)]
+                            pi += 1
+                            if queues[key]:
+                                ordered.append(queues[key].pop(0))
+                        filtered = ordered
+
             total = len(filtered)
             off = max(0, int(offset or 0))
             lim = max(1, min(500, int(limit or 80)))
             page = filtered[off : off + lim]
-        art, options = {}, {}
+            art_seed = eff_seed if eff_seed > 0 else (int(time.time() // 600) + 1)
+            art_rng: random.Random | None = None
+            if not ql and page:
+                # Randomize lead cover & spotlight scene across the tag's full sample pool
+                # (seeded deterministically by art_seed so pagination & reshuffles stay crisp).
+                art_rng = random.Random(art_seed ^ 0x9E3779B9)
+                used_page_art: set[int] = set()
+                rotated_page: list[dict[str, Any]] = []
+                for tag_item in page:
+                    cands = list(tag_item.get("_art_ids") or [])
+                    a_ids = tag_item.get("_analyzed_ids") or ()
+                    if len(cands) > 1:
+                        art_rng.shuffle(cands)
+                        cands.sort(key=lambda x: (
+                            0 if x[0] in a_ids else 1,
+                            1 if x[0] in used_page_art else 0,
+                            0 if x[1] else 1,
+                        ))
+                    if cands:
+                        used_page_art.add(cands[0][0])
+                    rotated_page.append(dict(tag_item, _art_ids=cands))
+                page = rotated_page
+        art, spotlights, options = {}, {}, {}
         if callable(sign_fn):
             from server.media.scene_art import scene_options
 
             options = scene_options(self.db, (a[0] for tag in page for a in tag["_art_ids"]))
-            page = [dict(tag, _art_ids=[a for a in tag["_art_ids"] if a[0] in options][:3]) for tag in page]
-            art = self._plot_art_for_page(page)
+            page = [dict(tag, _art_ids=[a for a in tag["_art_ids"] if a[0] in options][:12]) for tag in page]
+            art, spotlights = self._plot_art_for_page(page, art_rng=art_rng)
         items = []
         for raw_item in page:
-            d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
-            covers = art.get(d["tag"], [])
+            d = {k: v for k, v in raw_item.items() if k not in ("_art_ids", "_analyzed_ids")}
+            covers = list(art.get(d["tag"], []))
+            spot = spotlights.get(d["tag"])
             # Old native clients consume name/count; the v1 API also exposes
             # tag/film_count. Both refer to the same visible, deduplicated films.
             d["name"], d["count"] = d["tag"], d["film_count"]
+            fallback_mid = 0
             if callable(sign_fn):
                 # The generic film thumbnail can return a poster. Use only the
                 # landscape-checked scene route and never retry the same stills.
@@ -4911,7 +5199,29 @@ class SubtitlePlotService:
                     if not options[iid] or any(f"/chapters/{iid}/" in url for url in covers):
                         continue
                     if still := self._plot_landscape(iid):
+                        if not covers and fallback_mid <= 0:
+                            fallback_mid = iid
                         covers.append(still)
+            if spot:
+                d["sample_mid"] = int(spot["featured_mid"])
+                d["featured_mid"] = int(spot["featured_mid"])
+                d["featured_chapter_idx"] = int(spot["featured_chapter_idx"])
+                d["featured_start_ms"] = int(spot["featured_start_ms"])
+                # Unify card cover and card quote: if the featured scene has a real dialogue quote,
+                # show THAT exact quote on the card so clicking in leads straight to it!
+                if spot.get("featured_quote"):
+                    d["hook_quote"] = str(spot["featured_quote"])
+            elif fallback_mid > 0:
+                d["sample_mid"] = fallback_mid
+                d["featured_mid"] = fallback_mid
+                d["featured_chapter_idx"] = 0
+                d["featured_start_ms"] = 0
+            elif raw_item.get("_art_ids"):
+                first_iid = int(raw_item["_art_ids"][0][0])
+                d["sample_mid"] = first_iid
+                d["featured_mid"] = first_iid
+                d["featured_chapter_idx"] = 0
+                d["featured_start_ms"] = 0
             d["covers"] = covers
             d["cover"] = covers[0] if covers else ""
             items.append(d)
@@ -4922,6 +5232,8 @@ class SubtitlePlotService:
             "offset": off,
             "limit": lim,
             "has_more": (off + len(items)) < total,
+            "sort": sort_mode,
+            "seed": eff_seed,
         }
 
     def list_plot_tag_scenes(
@@ -4930,6 +5242,8 @@ class SubtitlePlotService:
         *,
         limit: int = 40,
         offset: int = 0,
+        pin_mid: int = 0,
+        pin_chapter: int = 0,
         sign_fn: Any = None,
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
@@ -5051,6 +5365,17 @@ class SubtitlePlotService:
             ),
             reverse=False,
         )
+        pin_mid_int = max(0, int(pin_mid or 0))
+        pin_ch_int = max(0, int(pin_chapter or 0))
+        pinned_ck = ""
+        if pin_mid_int > 0:
+            for ck in valid_cks:
+                if int(meta_map[ck]["id"]) == pin_mid_int:
+                    pinned_ck = ck
+                    break
+            if pinned_ck:
+                valid_cks.remove(pinned_ck)
+                valid_cks.insert(0, pinned_ck)
         total_films = len(valid_cks)
         tag_obj["count"] = total_films
         off = max(0, int(offset or 0))
@@ -5106,11 +5431,9 @@ class SubtitlePlotService:
             # Legacy picks a second representative moment at >= 2.2. An
             # unscored, work-level tag still belongs in the film list but is
             # not evidence that the very first chapter contains this scene.
+            is_pinned_film = bool(pinned_ck and ck == pinned_ck and off == 0)
             scored_chs = []
             for index, chapter in enumerate(ch_by_ck.get(ck) or []):
-                match = self._score_chapter_for_tag(chapter, want_raw, aliases)
-                if match <= 0:
-                    continue
                 try:
                     idx = max(1, int(chapter.get("idx") or index + 1))
                     start = int(chapter.get("quote_ms") or chapter.get("start_ms", -1))
@@ -5119,10 +5442,14 @@ class SubtitlePlotService:
                     continue
                 if start < 0 or end <= start:
                     continue
-                scored_chs.append((match, idx, chapter, start, end))
-            scored_chs.sort(key=lambda x: (-x[0], x[1]))
+                match = self._score_chapter_for_tag(chapter, want_raw, aliases)
+                is_exact_pin = is_pinned_film and pin_ch_int > 0 and idx == pin_ch_int
+                if match <= 0 and not is_exact_pin:
+                    continue
+                scored_chs.append((1 if is_exact_pin else 0, match, idx, chapter, start, end))
+            scored_chs.sort(key=lambda x: (-x[0], -x[1], x[2]))
             used_times: set[int] = set()
-            for match, idx, ch, start, end in scored_chs:
+            for exact_pin, match, idx, ch, start, end in scored_chs:
                 if len(scenes) >= 24 or len(used_times) >= 2 or (used_times and match < 2.2):
                     break
                 if start in used_times:
@@ -5132,6 +5459,7 @@ class SubtitlePlotService:
                 frame = self._plot_frame(iid, ch, idx - 1) if iid in options else ""
                 detail = str(ch.get("detail") or ch.get("summary") or "")
                 quote = str(ch.get("quote_text") or "")
+                pinned_scene = bool(is_pinned_film and len(scenes) == 0 and (exact_pin or pin_ch_int <= 0))
                 scenes.append({
                     "metadata_id": iid,
                     "id": iid,
@@ -5153,6 +5481,7 @@ class SubtitlePlotService:
                     "start_ms": start,
                     "end_ms": end,
                     "start_sec": int(round(start / 1000.0)),
+                    "is_pinned": pinned_scene,
                 })
 
         return {

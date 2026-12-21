@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 19:06:38 香港 · 首页与分类的剧情桥段
+
+> 影响前序版本：剧情分类默认混排，作品最多仍可手动选择。首页增加换一批。
+
+接收通用桥段分组、排序和跳转，限定共享组件到分类所需部分，保留发现页和书架独立开发。合成数据核对稳定分页、换批、指定片段与返回。
+
 ## 开发中 · 2026-12-21 19:06:30 香港 · 网页更新与图片加载
 
 > 影响前序版本：网站入口总是重新获取，缺少新页面资源时尝试刷新。异常页可选择重试或返回首页。

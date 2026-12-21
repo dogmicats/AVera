@@ -47,6 +47,7 @@ import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtw
 import { CategoryCoverCard } from '@/components/media/CategoryCoverCard';
 import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
+import { buildPlotTagUrl, capturePlotCardOrigin } from '@/components/discover/PlotTagHeroMorph';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { HeroPreview, useOnStage, type StageStatus } from '@/components/home/HeroPreview';
@@ -175,9 +176,11 @@ export const HomePage: React.FC = () => {
     enabled: !transport.isDemoMode(),
   });
 
-  const { data: plotTags = [] } = useQuery({
-    queryKey: ['home-plot-tags'],
-    queryFn: () => fetchPlotTags(''),
+  const [plotSeed, setPlotSeed] = useState<number>(0);
+  const { data: plotTags = [], isFetching: fetchingPlotTags } = useQuery({
+    queryKey: ['home-plot-tags', plotSeed],
+    queryFn: () => fetchPlotTags('', { sort: 'discover', seed: plotSeed }),
+    placeholderData: (prev) => prev,
     enabled: !transport.isDemoMode(),
   });
   const showPlotDeckTab = expCap.plot_split || plotTags.length > 0;
@@ -1207,7 +1210,7 @@ export const HomePage: React.FC = () => {
           badge={home?.home_date || '今日'}
           action={
             <div className="flex flex-wrap items-center gap-2 max-sm:max-w-full">
-              {(home?.recommend ?? []).length > 0 && !transport.isDemoMode() ? (
+              {activeDeckTab === 'recommend' && (home?.recommend ?? []).length > 0 && !transport.isDemoMode() ? (
                 <GlassCapsule
                   size="sm"
                   disabled={shufflingDaily}
@@ -1218,7 +1221,18 @@ export const HomePage: React.FC = () => {
                   {shufflingDaily ? '切换中…' : '换一批'}
                 </GlassCapsule>
               ) : null}
-              {(home?.recommend ?? []).length > 0 ? (
+              {activeDeckTab === 'plot' && plotTags.length > 0 && !transport.isDemoMode() ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={fetchingPlotTags}
+                  title="换一批新的剧情桥段"
+                  onClick={() => setPlotSeed((s) => ((Date.now() % 999983) + 1 === s ? s + 1 : (Date.now() % 999983) + 1))}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${fetchingPlotTags ? 'animate-spin' : ''}`} />
+                  换一批
+                </GlassCapsule>
+              ) : null}
+              {activeDeckTab === 'recommend' && (home?.recommend ?? []).length > 0 ? (
                 <GlassCapsule size="sm" onClick={() => setReasonsOpen(true)}>
                   <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" /> 今日推荐理由
                 </GlassCapsule>
@@ -1286,7 +1300,16 @@ export const HomePage: React.FC = () => {
             {plotTags.slice(0, 8).map((tag) => (
               <div
                 key={tag.id}
-                onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
+                onClick={(e) =>
+                  navigate(buildPlotTagUrl(tag), {
+                    state: {
+                      plotHero: capturePlotCardOrigin(e.currentTarget, tag, {
+                        fromPath: '/',
+                        fromLabel: '返回首页',
+                      }),
+                    },
+                  })
+                }
                 className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.5)] cursor-pointer bg-[var(--card)]"
               >
                 <SceneArt

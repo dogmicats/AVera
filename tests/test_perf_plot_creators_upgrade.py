@@ -294,3 +294,168 @@ def test_home_hero_actor_details_and_cache_invalidation_on_write(client: TestCli
     assert hp.status_code == 200
     h2 = client.get("/api/user/home", headers=admin).json()
     assert len(h2["continue"]) == 1 and h2["continue"][0]["id"] == iid
+
+
+def test_plot_tags_discover_variety_modes_and_stable_pagination(client: TestClient):
+    admin = login_admin(client)
+    ctx = client.app.state.ctx
+
+    # Seed 80 catalog items + 30 varied curated plot tags (huge popular, mid-tier, niche gems, freshly updated)
+    with ctx.db.catalog_db() as cconn:
+        for i in range(1, 81):
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+                "VALUES(?,?,?,'jav','2026-12-01','2026-12-01')",
+                (f"PLT-{i:03d}", f"PLT-{i:03d}", f"Plot Film {i}"),
+            )
+
+    with ctx.db.user_db() as uconn:
+        tag_specs = [
+            # 6 huge popular tags (50..75 films), older timestamps
+            *[(f"热门招牌{i:02d}", 75 - i * 4, "2026-11-01T00:00:00Z") for i in range(6)],
+            # 12 mid-tier tags (14..36 films)
+            *[(f"精选剧情{i:02d}", 36 - i * 2, "2026-11-15T00:00:00Z") for i in range(12)],
+            # 8 curated smaller tags (5..12 films)
+            *[(f"宝藏设定{i:02d}", 12 - i, "2026-11-20T00:00:00Z") for i in range(8)],
+            # 2 freshly arrived tags (newest timestamp!)
+            ("刚上新雨夜独处", 8, "2026-12-21T10:00:00Z"),
+            ("刚上新温泉偶遇", 6, "2026-12-21T09:00:00Z"),
+            # 2 extra small niche tags (3 films — unlocked by hidden mode & search)
+            ("小众深夜电车", 3, "2026-12-10T00:00:00Z"),
+            ("小众旧书店邂逅", 2, "2026-12-10T00:00:00Z"),
+        ]
+        for tname, cnt, ts in tag_specs:
+            uconn.execute(
+                "INSERT OR IGNORE INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'promoted', ?, ?)",
+                (tname, cnt, ts),
+            )
+            for f_idx in range(1, cnt + 1):
+                uconn.execute(
+                    "INSERT OR IGNORE INTO media_plot_tags(canonical_key, tag_name, confidence, created_at) VALUES(?,?,1.0,?)",
+                    (f"PLT-{f_idx:03d}", tname, ts),
+                )
+
+    # 1. popular mode strictly preserves descending film_count order
+    pop = client.get("/api/user/plot-tags", params={"sort": "popular", "limit": 50}, headers=admin).json()
+    assert pop["ok"] is True and pop["sort"] == "popular"
+    pop_counts = [it["count"] for it in pop["items"]]
+    assert pop_counts == sorted(pop_counts, reverse=True)
+    assert pop["items"][0]["name"] == "热门招牌00"
+
+    # 2. default discover mode breaks monotonic descending order & varies with seed
+    d1 = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": 101, "limit": 50}, headers=admin).json()
+    d2 = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": 202, "limit": 50}, headers=admin).json()
+    assert d1["ok"] is True and d1["sort"] == "discover" and d1["seed"] == 101
+    names1 = [it["name"] for it in d1["items"]]
+    names2 = [it["name"] for it in d2["items"]]
+    counts1 = [it["count"] for it in d1["items"]]
+    assert counts1 != sorted(counts1, reverse=True), "discover mode should not be a static descending wall"
+    assert names1 != names2, "different seeds must yield fresh discovery orders"
+    assert set(names1) == set(names2)
+
+    # 3. Seeded pagination has ZERO duplicates and covers 100% of items
+    p1 = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": 303, "limit": 10, "offset": 0}, headers=admin).json()
+    p2 = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": 303, "limit": 10, "offset": 10}, headers=admin).json()
+    p3 = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": 303, "limit": 20, "offset": 20}, headers=admin).json()
+    paged_names = [it["name"] for pg in (p1, p2, p3) for it in pg["items"]]
+    assert len(paged_names) == len(set(paged_names)) == p1["total"]
+
+    # 4. fresh mode brings newest tagged plots straight to the top
+    fresh = client.get("/api/user/plot-tags", params={"sort": "fresh", "limit": 10}, headers=admin).json()
+    assert fresh["sort"] == "fresh"
+    assert [it["name"] for it in fresh["items"][:2]] == ["刚上新雨夜独处", "刚上新温泉偶遇"]
+
+    # 5. hidden mode unlocks small niche tags (2..25 films) ahead of 70-film giants
+    hid = client.get("/api/user/plot-tags", params={"sort": "hidden", "seed": 404, "limit": 50}, headers=admin).json()
+    assert hid["sort"] == "hidden"
+    hid_names = [it["name"] for it in hid["items"]]
+    assert "小众深夜电车" in hid_names and "小众旧书店邂逅" in hid_names
+    assert all(it["count"] <= 25 for it in hid["items"][:10])
+
+    # 6. random mode shuffles deterministically by seed
+    r1 = client.get("/api/user/plot-tags", params={"sort": "random", "seed": 505, "limit": 50}, headers=admin).json()
+    r1_again = client.get("/api/user/plot-tags", params={"sort": "random", "seed": 505, "limit": 50}, headers=admin).json()
+    r2 = client.get("/api/user/plot-tags", params={"sort": "random", "seed": 606, "limit": 50}, headers=admin).json()
+    assert [x["name"] for x in r1["items"]] == [x["name"] for x in r1_again["items"]]
+    assert [x["name"] for x in r1["items"]] != [x["name"] for x in r2["items"]]
+
+    # 7. explicit search still finds niche tags and orders by relevance
+    sq = client.get("/api/user/plot-tags", params={"q": "小众深夜电车", "sort": "random", "limit": 20}, headers=admin).json()
+    assert sq["items"] and sq["items"][0]["name"] == "小众深夜电车"
+
+
+def test_plot_tag_random_spotlight_and_pin_first_in_detail(client: TestClient):
+    admin = login_admin(client)
+    ctx = client.app.state.ctx
+
+    with ctx.db.catalog_db() as cconn:
+        mids: list[int] = []
+        for i in range(1, 13):
+            ck = f"PIN-{i:03d}"
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, poster_path, fanart_path, content_type, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,'jav',?,?)",
+                (ck, ck, f"Pin Film {i}", f"/p/{i}.jpg", f"/f/{i}.jpg", f"2026-12-{i:02d}", f"2026-12-{i:02d}"),
+            )
+            mids.append(int(cconn.execute("SELECT id FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()[0]))
+
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT OR IGNORE INTO plot_tags(name, status, hit_count, created_at) VALUES('雨夜共处', 'seed', 12, '2026-12-01')"
+        )
+        for i in range(1, 13):
+            ck = f"PIN-{i:03d}"
+            uconn.execute(
+                "INSERT OR IGNORE INTO media_plot_tags(canonical_key, tag_name, confidence, created_at) VALUES(?,?,1.0,?)",
+                (ck, "雨夜共处", f"2026-12-{i:02d}"),
+            )
+            chapters = [
+                {
+                    "idx": 1,
+                    "title": f"开场铺垫 #{i}",
+                    "start_ms": 60_000,
+                    "end_ms": 240_000,
+                    "quote_ms": 90_000,
+                    "quote_text": f"外面雨下得真大啊 #{i}",
+                    "tags": ["雨夜共处"],
+                },
+                {
+                    "idx": 2,
+                    "title": f"深夜重逢高潮 #{i}",
+                    "start_ms": 600_000,
+                    "end_ms": 900_000,
+                    "quote_ms": 640_000,
+                    "quote_text": f"今晚别回去了好吗 #{i}",
+                    "tags": ["雨夜共处"],
+                },
+            ]
+            uconn.execute(
+                "INSERT OR REPLACE INTO media_chapters(canonical_key, status, chapters_json, updated_at) VALUES(?, 'ok', ?, '2026-12-12')",
+                (ck, json.dumps(chapters, ensure_ascii=False)),
+            )
+
+    # 1. Across multiple seeds, featured_mid / featured_chapter_idx varies (not frozen on 1 film!)
+    seen_mids: set[int] = set()
+    sample_tag = None
+    for s in (11, 22, 33, 44, 55, 66):
+        res = client.get("/api/user/plot-tags", params={"sort": "discover", "seed": s, "limit": 20}, headers=admin).json()
+        it = next(x for x in res["items"] if x["name"] == "雨夜共处")
+        if it.get("featured_mid"):
+            seen_mids.add(int(it["featured_mid"]))
+            sample_tag = it
+    assert len(seen_mids) >= 2, f"expected varying featured_mid across seeds, got {seen_mids}"
+    assert sample_tag is not None
+
+    # 2. Pinning a specific film + chapter (#10, chapter 2) puts it FIRST in both scenes AND items!
+    target_mid = mids[9]  # PIN-010 (would NOT naturally be #1)
+    detail = client.get(
+        f"/api/user/plot-tags/{sample_tag['id']}/media",
+        params={"page": 1, "page_size": 40, "pin_mid": target_mid, "pin_chapter": 2},
+        headers=admin,
+    ).json()
+    assert detail["ok"] is True
+    assert detail["items"][0]["id"] == target_mid
+    assert detail["scenes"][0]["metadata_id"] == target_mid
+    assert detail["scenes"][0]["chapter_idx"] == 2
+    assert detail["scenes"][0]["is_pinned"] is True
+    assert "今晚别回去了好吗 #10" in detail["scenes"][0]["quote_text"]

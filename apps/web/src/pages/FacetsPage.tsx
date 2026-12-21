@@ -3,7 +3,13 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Bookmark, Building2, Clapperboard, Heart, Layers3, Search, Split, Tag, type LucideIcon } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite } from '@/api/client';
+import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite, type PlotTagSort } from '@/api/client';
+import {
+  PlotSortCapsulesBar,
+  buildPlotTagUrl,
+  capturePlotCardOrigin,
+  nextPlotSeed,
+} from '@/components/discover/PlotTagHeroMorph';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
@@ -105,19 +111,45 @@ export const FacetsPage: React.FC = () => {
     enabled: kind !== 'plot' && (!isUserTag || memoryAccess.enabled),
   });
 
+  const [plotSort, setPlotSort] = useState<PlotTagSort>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('avera:facets:plot_sort');
+      if (saved === 'discover' || saved === 'fresh' || saved === 'hidden' || saved === 'random' || saved === 'popular') {
+        return saved;
+      }
+    } catch { /* ignore */ }
+    return 'discover';
+  });
+  const [plotSeed, setPlotSeed] = useState<number>(() => {
+    try {
+      const saved = Number(window.sessionStorage.getItem('avera:facets:plot_seed') || 0);
+      if (Number.isFinite(saved) && saved > 0) return saved;
+    } catch { /* ignore */ }
+    return nextPlotSeed(0);
+  });
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem('avera:facets:plot_sort', plotSort);
+      window.sessionStorage.setItem('avera:facets:plot_seed', String(plotSeed));
+    } catch { /* ignore */ }
+  }, [plotSort, plotSeed]);
+
   const {
     data: plotPages,
     isLoading: loadingPlot,
+    isFetching: fetchingPlot,
     isError: errorPlot,
     refetch: refetchPlot,
     fetchNextPage: fetchNextPlot,
     hasNextPage: hasMorePlot,
     isFetchingNextPage: loadingMorePlot,
   } = useInfiniteQuery({
-    queryKey: ['facets-plot-tags', q],
+    queryKey: ['facets-plot-tags', q, plotSort, plotSeed],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam }),
+    queryFn: ({ pageParam }) =>
+      fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam, sort: plotSort, seed: plotSeed }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
+    placeholderData: (prev) => prev,
     enabled: kind === 'plot',
   });
 
@@ -276,6 +308,38 @@ export const FacetsPage: React.FC = () => {
         ))}
       </div>
 
+      {kind === 'plot' && !q.trim() ? (
+        <PlotSortCapsulesBar
+          sort={plotSort}
+          onSelectSort={(next) => {
+            if (next === plotSort && (next === 'discover' || next === 'hidden' || next === 'random')) {
+              setPlotSeed((s) => nextPlotSeed(s));
+              return;
+            }
+            setPlotSort(next);
+            if (next === 'discover' || next === 'hidden' || next === 'random') {
+              setPlotSeed((s) => (s > 0 ? s : nextPlotSeed(0)));
+            }
+          }}
+          onShuffle={() => {
+            if (plotSort === 'popular' || plotSort === 'fresh') {
+              setPlotSort('discover');
+            }
+            setPlotSeed((s) => nextPlotSeed(s));
+          }}
+          fetching={fetchingPlot}
+          canRandomOpen={plotTags.length > 1}
+          onRandomOpen={() => {
+            const pick = plotTags[Math.floor(Math.random() * plotTags.length)];
+            if (pick) {
+              navigate(buildPlotTagUrl(pick), {
+                state: { plotHero: capturePlotCardOrigin(null, pick, { fromPath: '/facets?kind=plot', fromLabel: '返回剧情分类' }) },
+              });
+            }
+          }}
+        />
+      ) : null}
+
       {/* 内容区 */}
       {(kind === 'plot' ? errorPlot : errorFacets) ? (
         <EmptyGlassState
@@ -327,7 +391,16 @@ export const FacetsPage: React.FC = () => {
             {plotTags.map((tag) => (
               <div
                 key={tag.id}
-                onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
+                onClick={(e) =>
+                  navigate(buildPlotTagUrl(tag), {
+                    state: {
+                      plotHero: capturePlotCardOrigin(e.currentTarget, tag, {
+                        fromPath: '/facets?kind=plot',
+                        fromLabel: '返回剧情分类',
+                      }),
+                    },
+                  })
+                }
                 className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
               >
                 <SceneArt
