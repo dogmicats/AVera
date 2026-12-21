@@ -213,6 +213,9 @@ export const PlayerPage: React.FC = () => {
   const [skipBackFrom, setSkipBackFrom] = useState<number | null>(null);
   const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
   const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
+  const [nativeReadyToken, setNativeReadyToken] = useState('');
+  const [subOffMark, setSubOffMark] = useState({ scope: '', seq: 0 });
+  const lastNativeSubCmdRef = useRef('');
   const [usedSmb, setUsedSmb] = useState(false);
   // 默认收起右侧抽屉，首帧 100% 聚焦沉浸观影（需要字幕/章节/笔记/伴读小说时一键展开）
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -1186,16 +1189,14 @@ export const PlayerPage: React.FC = () => {
   useEffect(() => {
     if (!useNativeMpv || !streamReady || !absPlayUrl || transport.isDemoMode()) return;
     let alive = true;
+    let readyMarked = false;
     const expectedToken = activeSourceToken;
-    setUsedSmb(false);
-    const sub = subtitles.find((s) => s.id === selectedSubId);
-    const subAbs = sub?.url ? transport.resolveAbsoluteUrl(sub.url) : '';
+    setUsedSmb(false); setNativeReadyToken(''); lastNativeSubCmdRef.current = '';
     void desktopBridge
       .mpvLoad({
         url: absPlayUrl,
         title: `${detail?.number || ''} ${detail?.title || ''}`.trim() || `AVera #${metaId}`,
         startSec: effectiveStartSec,
-        subtitleUrl: subAbs,
         smbPath: primarySource?.desktop_smb_path || '',
         authToken: transport.getConfig().token,
         hwdec: 'auto-safe',
@@ -1213,6 +1214,9 @@ export const PlayerPage: React.FC = () => {
       const st = await desktopBridge.mpvGetState();
       if (!alive || !st || activeSourceTokenRef.current !== expectedToken) return;
       nativeStateRef.current = st;
+      if (!readyMarked && expectedToken && st.active && ((st.width ?? 0) > 0 || (st.duration ?? 0) > 0)) {
+        readyMarked = true; setNativeReadyToken(expectedToken);
+      }
       const session = playbackSessionRef.current;
       if (session.sourceToken === activeSourceTokenRef.current) {
         if (st.duration > 0) session.duration = st.duration;
@@ -1247,6 +1251,7 @@ export const PlayerPage: React.FC = () => {
       alive = false;
       window.clearInterval(poll);
       nativeStateRef.current = null;
+      lastNativeSubCmdRef.current = ''; setNativeReadyToken('');
       void desktopBridge.mpvStop();
     };
   }, [useNativeMpv, streamReady, absPlayUrl, metaId, effectiveStartSec, primarySource?.desktop_smb_path]);
@@ -1283,12 +1288,12 @@ export const PlayerPage: React.FC = () => {
   const selectSubtitle = async (nextSub?: (typeof subtitles)[number]) => {
     if (savingSubRef.current) return;
     const nextId = nextSub?.id ?? '';
-    if (nextSub && nextId.startsWith('local:') && !(nextSub.source_id && nextSub.source_id > 0)) { setSelectedSubId(nextId); return; }
+    if (nextSub && nextId.startsWith('local:') && !(nextSub.source_id && nextSub.source_id > 0)) { setSelectedSubId(nextId); setSubOffMark((prev) => ({ scope: '', seq: prev.seq })); return; }
     const [reqScope, reqMetaId] = [subScopeKey, metaId];
     savingSubRef.current = true; setSavingSub(true);
     try {
       await saveSubtitleChoice(reqMetaId, nextId);
-      if (subScopeRef.current === reqScope) setSelectedSubId(nextId);
+      if (subScopeRef.current === reqScope) { setSelectedSubId(nextId); setSubOffMark((prev) => ({ scope: nextId ? '' : reqScope, seq: nextId ? prev.seq : prev.seq + 1 })); }
       void qc.invalidateQueries({ queryKey: ['subtitles', reqMetaId] });
     } catch {
       pushToast('字幕首选未保存，请刷新后重试', 'danger');
@@ -1297,38 +1302,63 @@ export const PlayerPage: React.FC = () => {
     }
   };
 
+  const activeSub = selectedSubId ? subtitles.find((s) => s.id === selectedSubId) : undefined;
+  const activeSubId = activeSub?.id ?? '', activeSubName = activeSub?.name ?? '', activeSubUrl = activeSub?.url ?? '';
+  const activeSubSourceId = activeSub?.source_id ?? primarySourceId;
+  const nativeSubReady = Boolean(activeSourceToken) && nativeReadyToken === activeSourceToken;
+  const shouldOffNative = !selectedSubId && (subOffMark.scope === subScopeKey || (subtitlesLoaded && subtitles.some((s) => s.playback_disabled)));
   useEffect(() => {
     let active = true;
+    const failLoad = async () => {
+      if (!active) return;
+      setRawVtt('');
+      if (useNativeMpv) { lastNativeSubCmdRef.current = ''; await desktopBridge.mpvCommand('sub_off').catch(() => false); if (!active) return; }
+      pushToast('字幕读取失败，请重新选择', 'danger');
+    };
     const loadSub = async () => {
-      if (!selectedSubId || !subtitlesLoaded || transport.isDemoMode()) {
+      if (!selectedSubId) {
         setRawVtt('');
+        if (!useNativeMpv || !nativeSubReady || transport.isDemoMode() || !shouldOffNative) return;
+        const offKey = `${nativeReadyToken}|off|${subOffMark.seq}`;
+        if (lastNativeSubCmdRef.current === offKey) return;
+        const ok = await desktopBridge.mpvCommand('sub_off').catch(() => false);
+        if (!active) return;
+        if (ok) lastNativeSubCmdRef.current = offKey;
+        else { lastNativeSubCmdRef.current = ''; pushToast('字幕读取失败，请重新选择', 'danger'); }
         return;
       }
-      const sub = subtitles.find((s) => s.id === selectedSubId);
-      if (!sub) { setRawVtt(''); return; }
+      if (!subtitlesLoaded || transport.isDemoMode() || !activeSubId) { setRawVtt(''); return; }
+      if (useNativeMpv && !nativeSubReady) return;
+      const addKey = `${nativeReadyToken}|add|${activeSubId}|${activeSubName}|${activeSubUrl}|${activeSubSourceId}`;
+      if (useNativeMpv && lastNativeSubCmdRef.current === addKey) return;
       let resolvedId = selectedSubId;
       try {
         if (selectedSubId.startsWith('local:')) {
-          const sid = await loadLocalSubtitle(metaId, sub.name || selectedSubId.slice(6), sub.source_id ?? primarySourceId);
-          if (!active || !sid) { if (active) setRawVtt(''); return; }
+          const sid = await loadLocalSubtitle(metaId, activeSubName || selectedSubId.slice(6), activeSubSourceId);
+          if (!active || !sid) { if (active) await failLoad(); return; }
           resolvedId = sid;
         }
-        const explicitUrl = sub?.url && !selectedSubId.startsWith('local:') ? sub.url : undefined;
+        const explicitUrl = activeSubUrl && !selectedSubId.startsWith('local:') ? activeSubUrl : undefined;
+        const text = await fetchSubtitleText(resolvedId, explicitUrl);
+        if (!active) return;
+        const vtt = convertSubtitleToVtt(text);
         if (useNativeMpv) {
           const subAbs = transport.resolveAbsoluteUrl(explicitUrl || `/api/user/subtitle/${encodeURIComponent(resolvedId)}`);
-          void desktopBridge.mpvCommand('sub_add', subAbs);
+          const ok = await desktopBridge.mpvCommand('sub_add', subAbs).catch(() => false);
+          if (!active) return;
+          if (!ok) { await failLoad(); return; }
+          lastNativeSubCmdRef.current = addKey;
         }
-        const text = await fetchSubtitleText(resolvedId, explicitUrl);
-        if (active) setRawVtt(convertSubtitleToVtt(text));
+        setRawVtt(vtt);
       } catch {
-        if (active) setRawVtt('');
+        await failLoad();
       }
     };
     void loadSub();
     return () => {
       active = false;
     };
-  }, [selectedSubId, subtitles, subtitlesLoaded, metaId, primarySourceId, useNativeMpv]);
+  }, [selectedSubId, activeSubId, activeSubName, activeSubUrl, activeSubSourceId, subtitlesLoaded, metaId, useNativeMpv, nativeSubReady, nativeReadyToken, shouldOffNative, subOffMark]);
 
   // 字幕偏移实时生效（Web + libmpv 双向同步）
   useEffect(() => {

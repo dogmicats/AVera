@@ -95,6 +95,7 @@ struct MpvRuntime {
     lib_path: String,
     api_version: String,
     handle: Option<MpvHandle>,
+    attached_sid: Option<String>,
     last_error: String,
     active_vo: String,
     active_hwdec: String,
@@ -182,6 +183,7 @@ impl MpvController {
             lib_path,
             api_version,
             handle: None,
+            attached_sid: None,
             last_error: String::new(),
             active_vo: "gpu-next".to_string(),
             active_hwdec: "auto-safe".to_string(),
@@ -214,6 +216,7 @@ impl MpvController {
     }
 
     fn destroy_handle(rt: &mut MpvRuntime) {
+        rt.attached_sid = None;
         if let Some(h) = rt.handle.take() {
             unsafe {
                 if let Ok(term) = rt.lib.get::<Symbol<FnTerminateDestroy>>(b"mpv_terminate_destroy\0") {
@@ -401,6 +404,23 @@ impl MpvController {
         }
     }
 
+    // Own only tracks added by this controller. Leave embedded and user-loaded tracks intact.
+    fn select_subtitle(rt: &mut MpvRuntime, h: MpvHandle, url: Option<&str>) -> bool {
+        if let Some(id) = rt.attached_sid.take() {
+            Self::run_cmd(&rt.lib, h, &["sub-remove", &id]);
+        }
+        let Some(url) = url else {
+            return Self::set_prop(&rt.lib, h, "sid", "no");
+        };
+        if !Self::run_cmd(&rt.lib, h, &["sub-add", url, "select"]) {
+            Self::set_prop(&rt.lib, h, "sid", "no");
+            return false;
+        }
+        rt.attached_sid = Self::get_prop(&rt.lib, h, "sid")
+            .filter(|id| id.parse::<u32>().is_ok_and(|n| n > 0));
+        rt.attached_sid.is_some()
+    }
+
     pub fn command(&self, action: &str, value: Option<serde_json::Value>) -> bool {
         let mut guard = self.inner.lock();
         let Some(rt) = guard.as_mut() else {
@@ -446,13 +466,10 @@ impl MpvController {
                 let sc = value.and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.5, 3.0);
                 Self::set_prop(&rt.lib, h, "sub-scale", &format!("{sc:.2}"))
             }
-            "sub_add" => {
-                if let Some(url) = value.and_then(|v| v.as_str().map(|s| s.to_string())) {
-                    Self::run_cmd(&rt.lib, h, &["sub-add", &url, "select"])
-                } else {
-                    false
-                }
-            }
+            "sub_off" => Self::select_subtitle(rt, h, None),
+            "sub_add" => value.as_ref().and_then(|v| v.as_str())
+                .filter(|url| !url.trim().is_empty())
+                .is_some_and(|url| Self::select_subtitle(rt, h, Some(url))),
             "screenshot" => {
                 if let Some(path) = value.and_then(|v| v.as_str().map(|s| s.to_string())) {
                     Self::run_cmd(&rt.lib, h, &["screenshot-to-file", &path, "subtitles"])
@@ -533,5 +550,63 @@ impl MpvController {
 impl Drop for MpvController {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, thread, time::{Duration, Instant}};
+
+    #[test]
+    #[ignore = "requires AVERA_TEST_LIBMPV_DIR pointing to an approved local libmpv"]
+    fn selecting_and_disabling_external_subtitles_controls_the_live_track() {
+        let lib = PathBuf::from(std::env::var_os("AVERA_TEST_LIBMPV_DIR").unwrap());
+        assert!(lib.is_absolute() && MpvController::candidate_lib_names().iter().any(|n| lib.join(n).is_file()));
+        let ctrl = MpvController::new(vec![lib.clone()]);
+        assert!(Path::new(&ctrl.info().lib_path).starts_with(lib));
+        let dir = std::env::temp_dir().join(format!("avera-track-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let video = dir.join("clip.y4m");
+        let mut data = b"YUV4MPEG2 W16 H16 F4:1 Ip A1:1 C420jpeg\n".to_vec();
+        for _ in 0..80 {
+            data.extend_from_slice(b"FRAME\n");
+            data.extend_from_slice(&[128; 384]);
+        }
+        fs::write(&video, data).unwrap();
+        let sub = dir.join("manual.srt");
+        let payload = serde_json::from_value(serde_json::json!({"url":video, "vo":"null"})).unwrap();
+        assert!(ctrl.load(payload).ok);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while ctrl.state().width != 16 {
+            assert!(Instant::now() < deadline, "fixture did not start");
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(ctrl.command("pause", None));
+        let prop = |name| {
+            let guard = ctrl.inner.lock();
+            let rt = guard.as_ref().unwrap();
+            MpvController::get_prop(&rt.lib, rt.handle.unwrap(), name).unwrap_or_default()
+        };
+        for line in ["first", "second", "first"] {
+            fs::write(&sub, format!("1\n00:00:00,000 --> 00:00:19,000\n{line}\n")).unwrap();
+            assert!(ctrl.command("sub_add", Some(serde_json::json!(sub))));
+            assert_eq!(prop("track-list/count"), "2");
+            assert_ne!(prop("sid"), "no");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while prop("sub-text").trim() != line {
+                assert!(Instant::now() < deadline, "stale subtitle after switching");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(ctrl.command("sub_off", None));
+        assert_eq!(prop("sid"), "no");
+        assert_eq!(prop("track-list/count"), "1");
+        assert!(ctrl.command("sub_off", None));
+        ctrl.stop();
+        assert!(!ctrl.state().active);
+        fs::remove_file(sub).unwrap();
+        fs::remove_file(video).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }
