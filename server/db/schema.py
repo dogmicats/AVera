@@ -1457,6 +1457,23 @@ CREATE TABLE creator_exact_rules (
 );
 """
 
+CATALOG_SCHEMA_V16 = """
+-- An explicit library decision, not a recycle job. Never move or open a file.
+CREATE TABLE removed_review_sources (
+    source_id INTEGER PRIMARY KEY,
+    item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    library_key TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    oshash TEXT NOT NULL,
+    mount_stamp_ns INTEGER NOT NULL,
+    snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
+    revision TEXT NOT NULL,
+    UNIQUE(library_key, file_path)
+);
+CREATE INDEX removed_review_item ON removed_review_sources(item_id);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1474,6 +1491,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (13, "Invalidate measurements on repeated replacements at one path", CATALOG_SCHEMA_V13),
     (14, "Indexed performer names and targeted alias reconciliation", CATALOG_SCHEMA_V14),
     (15, "Reversible creator credits and exact directory rules", CATALOG_SCHEMA_V15),
+    (16, "Reversible source exclusions from file review", CATALOG_SCHEMA_V16),
 ]
 
 USER_SCHEMA_V7 = """

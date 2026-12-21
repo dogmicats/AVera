@@ -572,6 +572,7 @@ class SmartGroupService:
         scope: str = "catalog",  # "catalog" | "home" | "stats"
         active_group_key: str = "",
         user_id: int | None = None,
+        include_removed: bool = False,
     ) -> set[int]:
         """Return item_ids that MUST be excluded under Deny > Allow privacy rules."""
         with self.db.catalog_db() as cconn:
@@ -595,7 +596,18 @@ class SmartGroupService:
                         "JOIN smart_groups sg ON sg.id = gm.group_id "
                         "WHERE sg.visibility_mode = 'private'"
                     ).fetchall()
-        return {int(r["item_id"]) for r in rows} | self.hidden_metadata_ids(user_id)
+            removed = {} if include_removed else dict(cconn.execute(
+                "SELECT DISTINCT r.item_id,i.canonical_key FROM removed_review_sources r "
+                "JOIN catalog_items i ON i.id=r.item_id WHERE NOT EXISTS "
+                "(SELECT 1 FROM catalog_sources s WHERE s.item_id=r.item_id)"
+            ))
+        # A personal subscription survives losing the last file of the shared work.
+        if removed and user_id:
+            with self.db.user_db() as u:
+                personal = {r[0] for r in u.execute(
+                    "SELECT canonical_key FROM personal_works WHERE user_id=?", (user_id,))}
+            removed = {iid for iid, key in removed.items() if key not in personal}
+        return {int(r["item_id"]) for r in rows} | self.hidden_metadata_ids(user_id) | set(removed)
 
     def get_hidden_canonical_keys(self, *, scope: str = "home", active_group_key: str = "",
                                   user_id: int | None = None) -> set[str]:

@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 18:53:03 香港 · 片源核对按选择移出与恢复
+
+> 影响前序版本：待核对将忽略提示换为移出片库。旧忽略决定和缺失提醒仍可找回，全库规则清理收入更多操作。
+
+此前候选线索和全库清理范围不同。管理员可确认本页具体片源，目录库第 16 次迁移保留还原材料，复扫核对原路径及文件特征。保留、关联任务、权限或版本冲突整批拒绝。独立库核过并发、30 条、升级、恢复与同大小新文件。Chrome 宽窄屏确认、取消、搜索、移出和恢复实走 4→2→3。
+
 ## 开发中 · 2026-12-21 18:11:59 香港 · 扫描前识别推广附件
 
 > 影响前序版本：本地和挂载目录扫描在生成片源前跳过具有明确推广特征的附件。旧索引仅增加核对提示，手动清理范围不变。

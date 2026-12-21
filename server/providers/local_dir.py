@@ -120,6 +120,16 @@ def is_sidecar_video_file(file_path: Path, library_root: Path | str | None = Non
     return False
 
 
+def _same_excluded_source(saved, size, oshash, info):
+    # Match a specific administrator decision at this path. A replacement can be admitted.
+    if not saved or saved["file_size"] != size:
+        return False
+    if saved["oshash"] and oshash and saved["oshash"] != oshash:
+        return False
+    stamp = info.get("mount_stamp_ns")
+    return not (saved["mount_stamp_ns"] and stamp and saved["mount_stamp_ns"] != stamp)
+
+
 def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     """Safely remove bogus sources/items previously scanned from behind-the-scenes / trailers / fanart*.mp4."""
     # A user who deliberately kept a file must be able to find it after a rescan.
@@ -167,7 +177,8 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
             rem = conn.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id = ?", (iid,)).fetchone()[0]
             if rem == 0:
                 cur = conn.execute(
-                    "DELETE FROM catalog_items WHERE id = ? AND legacy_metadata_id IS NULL",
+                    "DELETE FROM catalog_items WHERE id = ? AND legacy_metadata_id IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM removed_review_sources WHERE item_id=catalog_items.id)",
                     (iid,),
                 )
                 if cur.rowcount > 0:
@@ -766,6 +777,10 @@ class LocalDirProvider:
                     (library_key,),
                 )
             } if prev_dir_mtimes and not is_cloud_mount else set()
+            removed_paths = {r["file_path"]: r for r in conn.execute(
+                "SELECT file_path,file_size,oshash,mount_stamp_ns FROM removed_review_sources WHERE library_key=?",
+                (library_key,),
+            )}
             confirmed_copies = {
                 r["file_path"]: r for r in conn.execute(
                     "SELECT s.id,s.item_id,s.file_path,s.is_online,p.bytes,p.mtime_ns,p.sha256 "
@@ -918,6 +933,10 @@ class LocalDirProvider:
                 # OSHash fast fingerprint ONLY on local physical drives (STRICTLY skipped on cloud mounts!)
                 if not is_cloud_mount:
                     oshash = compute_oshash(file_path)
+                if _same_excluded_source(removed_paths.get(norm_path), file_size, oshash, media_info):
+                    skipped_sidecar_files += 1
+                    seen_paths.add(norm_path)
+                    continue
 
             if len(seen_filenames) < 4000:
                 seen_filenames.append(file_path.name)
@@ -1271,6 +1290,15 @@ class LocalDirProvider:
             # One file per transaction bounds writer hold time; all filesystem I/O
             # above is complete before acquiring SQLite's writer lock.
             with self.db.catalog_db() as conn:
+                # A review can finish after enumeration but before this file is written.
+                conn.execute("BEGIN IMMEDIATE")
+                if not is_strm and _same_excluded_source(conn.execute(
+                    "SELECT file_size,oshash,mount_stamp_ns FROM removed_review_sources "
+                    "WHERE library_key=? AND file_path=?", (library_key, norm_path),
+                ).fetchone(), file_size, oshash, media_info):
+                    skipped_sidecar_files += 1
+                    seen_paths.add(norm_path)
+                    continue
                 if previous and not conn.execute(
                     "SELECT 1 FROM catalog_sources WHERE id=? AND item_id=? AND stream_ref=? AND updated_at=? AND is_online=?",
                     (previous["id"], previous["item_id"], previous["stream_ref"], previous["updated_at"], previous["is_online"]),
