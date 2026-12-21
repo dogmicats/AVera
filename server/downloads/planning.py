@@ -32,11 +32,12 @@ class Choice:
     backup: dict | None
 
 
-def explain(purpose, marks, rule, protocol_name, *, automatic=False):
+def explain(purpose, marks, rule, protocol_name, *, automatic=False, history=False):
     kind = "ED2K" if protocol_name == "ed2k" else "磁力链接" if protocol_name == "magnet" else ""
     version = "、".join(marks)
     if purpose == "首次入库":
-        reason = "片库里还没有正片，首次收录" + (version + "版" if version else "这部作品")
+        reason = (("提交时选择首次入库" + (f"（{version}）" if version else "")) if history else
+                  "片库里还没有正片，首次收录" + (version + "版" if version else "这部作品"))
     elif purpose == "洗版":
         reason = "已有其他版本，" + ("按授权" if automatic else "本次") + "补入" + (version or "目标版本") + "，保留原片"
     else:
@@ -72,7 +73,7 @@ def display(c, uid, tasks):
         intent = task["intent"] = visible_intent(row)
         intent.update(protocol=row["protocol"], explanation=explain(
             row["purpose"], intent["marks"], row["rule"], row["protocol"],
-            automatic=row["decision"] == DECISIONS["authorized"]))
+            automatic=row["decision"] == DECISIONS["authorized"], history=True))
         if row["rejected_digest"]:
             intent["fallback"] = "首选服务发送前已明确拒收，现由备用服务接收。"
         elif row["backup_json"] and task["state"] in q.WAIT and row["backup_json"] != "{}":
@@ -115,7 +116,7 @@ class Planning:
         slot = DEFAULT_DIRECTORY
         entry = entries.get(pid)
         if restricted:
-            if use_route or not res.item_id:
+            if use_route or not (res.item_id or res.sniff_verified):
                 raise PermissionError
             proof, route = self.center.selections.prepare(c, uid, pid, res.uri, revision)
             slot = route["destination_key"]
@@ -263,13 +264,29 @@ class Planning:
                         raise
                     note = "原服务暂不可用，请检查已连接的工具。"
                     if isinstance(error, PermissionError):
-                        note = "此账号只可从获准的来源选片。链接仍可在收藏中管理。"
+                        note = "此账号只可从订阅池或资源嗅探确认发送。链接仍可在收藏中管理。"
                     elif isinstance(error, ValueError):
                         note = "原资源或目录已变化，请重新选择。"
-                    data = dict(source="", decision="", purpose="", marks=[], library="", folder="",
+                    saved_meta = {}
+                    if pick.get("link_id"):
+                        try:
+                            row = self.center.links._rows(c, uid, [pick["link_id"]])[0]
+                            saved_meta = dict(
+                                title=row["title"] or "",
+                                number=row["canonical_key"] or "",
+                                source=row["source"] or "",
+                                marks=json.loads(row["marks_json"] or "[]"),
+                                protocol=row["protocol"] or "",
+                            )
+                        except (ValueError, PermissionError, KeyError):
+                            saved_meta = {}
+                    data = dict(source=saved_meta.get("source", ""), decision="", purpose="",
+                                marks=saved_meta.get("marks", []), library="", folder="",
                                 destination_label="", rule="", service="", revision="", can_confirm=False,
-                                note=note, title="", number="", provider="", folder_key="", existing=False,
-                                destinations=[])
+                                note=note, title=saved_meta.get("title", ""), number=saved_meta.get("number", ""),
+                                provider="", folder_key="", existing=False, destinations=[])
+                    if saved_meta.get("protocol"):
+                        data["protocol"] = saved_meta["protocol"]
                 if data["can_confirm"]:
                     groups[(data["service"], data["folder"])] += 1
                 output.append(data)
@@ -305,9 +322,10 @@ class Planning:
             ), origin=origin, confirm_new=True, provider_plugin=choice.plugin_id, additional_copy=choice.original,
                provider_revision=entries[choice.provider].get("revision", ""))
             tid = accepted["task_id"]
+            work_revision = ""
             if accepted["created"]:
                 if choice.proof:
-                    self.center.selections.confirm(c, q.get_task(c, uid, tid), res.item_id, res.uri, choice.proof)
+                    self.center.selections.confirm(c, q.get_task(c, uid, tid), res.item_id or 0, res.uri, choice.proof)
                 one = pick.get("once_folder_id", "")
                 if one:
                     ref = account(c, uid, choice.provider)["account_ref"]
@@ -315,6 +333,8 @@ class Planning:
                 record(c, uid, tid, result, choice.original, one)
                 order_routes.stamp(c, q.get_task(c, uid, tid), choice.proof, choice.approval, choice.backup)
                 if res.item_id:
+                    from server.ingest import work_index
+                    previous = work_index.before_choice(c, uid, res.key)
                     row = c.execute("SELECT channel FROM subscription_pool_items WHERE id=? AND user_id=?",
                                     (res.item_id, uid)).fetchone()
                     now = utc_now_iso()
@@ -325,9 +345,14 @@ class Planning:
                         )
                     c.execute("UPDATE subscription_pool_items SET decision='wanted',updated_at=? WHERE id=? AND user_id=?",
                               (now, res.item_id, uid))
+                    work_index.record(c, uid, res.key, res.item_id, "wanted", now, previous=previous)
+                    work_revision = work_index.current_revision(c, uid, res.key)
             task = q.present(q.get_task(c, uid, tid))
             display(c, uid, [task])
-            return {"task": task, "created": accepted["created"]}
+            out = {"task": task, "created": accepted["created"]}
+            if work_revision:
+                out["work_revision"] = work_revision
+            return out
 
     def assign(self, uid, tid, revision, folder_id, session):
         """Set a missing location for exactly one never-sent, explicitly selected order."""

@@ -30,6 +30,7 @@ class Resource:
     item_id: int | None = None
     catalog_id: int | None = None
     conflict: bool = False
+    sniff_verified: bool = False
 
 
 def file_marks(name: str, tags=(), subtitles=False) -> tuple[str, ...]:
@@ -87,7 +88,7 @@ def pool_resource(c, uid, item_id, uri, *, sending=False) -> Resource:
     return resolve(c, uid, selected, key, _source(row, meta), meta.get("title"), item_id=item_id)
 
 
-def resolve(c, uid, uri, key, origin, title="", *, item_id=None, catalog_id=None) -> Resource:
+def resolve(c, uid, uri, key, origin, title="", *, item_id=None, catalog_id=None, sniff_verified=False) -> Resource:
     q.resource_key(uri)
     name = filename(uri)
     if not name and key:
@@ -105,7 +106,7 @@ def resolve(c, uid, uri, key, origin, title="", *, item_id=None, catalog_id=None
     if key:
         q.work_key(key)
     return Resource(key, uri, _clean_title(title) or _clean_title(name) or key or "未命名链接",
-                    origin, marks, item_id, catalog_id, conflict)
+                    origin, marks, item_id, catalog_id, conflict, sniff_verified)
 
 
 class Shelf:
@@ -261,7 +262,17 @@ class Shelf:
             if selected.key != row["canonical_key"]:
                 raise ValueError("原作品有变化。")
             return selected
+        sniff_verified = False
         if restricted:
-            raise PermissionError("此服务只接受从订阅池逐条确认的链接。")
+            sniff_verified = bool(
+                row["source"] in ("资源嗅探", "影片详情")
+                and row["canonical_key"]
+                and c.execute(
+                    "SELECT 1 FROM sniff_scoped WHERE user_id=? AND canonical_key=? AND uri=?",
+                    (uid, row["canonical_key"], row["uri"]),
+                ).fetchone()
+            )
+            if not sniff_verified:
+                raise PermissionError("此服务只接受从订阅池或资源嗅探逐条确认的链接。")
         return resolve(c, uid, row["uri"], row["canonical_key"], row["source"], row["title"],
-                       catalog_id=row["catalog_id"])
+                       catalog_id=row["catalog_id"], sniff_verified=sniff_verified)

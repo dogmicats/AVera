@@ -9,6 +9,7 @@ import io
 import secrets
 import threading
 import time
+import weakref
 
 from PIL import Image
 
@@ -45,6 +46,51 @@ def call(entry, op, uid, *, request_id=None, **fields):
     if not isinstance(result, dict) or not isinstance(result.get("state"), str):
         raise Unavailable
     return result
+
+
+class ReceiptCalls:
+    """Bound read latency without holding a user's binding lock during network waits.
+
+    Python cannot kill a blocked plugin. Keep its slot and identity until it returns,
+    discard late answers and refuse duplicate requests. Submissions never use this path.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inflight = set()
+
+    def invoke(self, entry, op, task, timeout, **extra):
+        if op not in ("query", "cancel"):
+            raise ValueError
+        uid = task["user_id"]
+        key = (uid, task["provider"], task["task_id"])
+        with self._lock:
+            if (key in self._inflight or len(self._inflight) >= 16
+                    or sum(k[:2] == key[:2] for k in self._inflight) >= 4):
+                raise Unavailable
+            self._inflight.add(key)
+        done, answer = threading.Event(), {}
+        payload = {k: task[k] for k in ("request_id", "task_id", "account_ref", "remote_id",
+                                        "resource_id", "canonical_key")}
+
+        def run():
+            try:
+                answer.update(call(entry, op, uid, **payload, **extra))
+            except Unavailable:
+                pass
+            finally:
+                with self._lock:
+                    self._inflight.discard(key)
+                done.set()
+
+        try:
+            threading.Thread(target=run, daemon=True, name="avera-receipt-" + op).start()
+        except RuntimeError:
+            with self._lock:
+                self._inflight.discard(key)
+            raise Unavailable from None
+        if not done.wait(timeout) or not answer:
+            raise Unavailable
+        return answer
 
 
 def counter(value):
@@ -120,12 +166,19 @@ class InteractiveServices:
     def __init__(self, db, plugins, *, upgrades=None):
         self.upgrades = upgrades
         self.db, self.plugins = db, plugins
-        self._guards = tuple(threading.RLock() for _ in range(64))
+        self._guards = weakref.WeakValueDictionary()
+        self._guard_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._sessions = {}
 
     def guard(self, uid, provider):
-        return self._guards[hash((uid, provider)) % len(self._guards)]
+        # A hash stripe can put unrelated accounts behind the same slow submit.
+        # Hold the guard for exactly as long as a caller owns it or is waiting.
+        with self._guard_lock:
+            current = self._guards.get((uid, provider))
+            if current is None:
+                current = self._guards[uid, provider] = threading.RLock()
+            return current
 
     def _entry(self, uid, provider):
         entry = self.plugins.download_providers().get(provider)

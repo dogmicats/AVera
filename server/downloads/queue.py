@@ -25,13 +25,14 @@ REASONS = {
     "waiting_space": "可用空间不足",
     "waiting_resource": "等待可以使用的资源",
     "sending": "正在提交，请勿重复操作",
-    "submitted": "接收工具已确认，等待进度",
+    "submitted": "已提交，等待确认",
     "running": "正在下载",
     "downloaded": "已下载到云盘。等待片库识别目标文件与版本。",
     "needs_review": "结果未确定，请在接收端核对，暂不重发",
     "failed": "接收工具明确未接受，请检查设置",
     "completed": "已确认片库中有可用片源",
     "cancelled": "已取消，未投递",
+    "stopped_tracking": "已停止跟踪（移出队列），云盘原有文件未改动",
     "queued": "等待处理",
     "unavailable": "等待原接收服务恢复，其他服务不会自动接手",
     "receiver_changed": "接收插件或配置已更换。原任务已停下，请核对原服务和回执，不会交给新服务。",
@@ -55,6 +56,12 @@ REASONS = {
     "upgrade_unverified": "无法确认这份资源的版本，未提交。请核对来源",
     "owned_unconfirmed": "目标片库已有所需版本，可能来自其他渠道。本次网盘回执仍未知，未重新提交",
     "upgrade_recheck": "暂时无法确认这份资源的版本，等来源刷新后再次核对。尚未提交",
+    "remote_queued": "已提交，等待确认",
+    "remote_stalled": "已提交，等待确认",
+    "running_stalled": "最近进度待核实",
+    "cancel_pending": "已申请取消，等待原服务确认。可核对状态，不会重复申请。",
+    "cancel_unknown": "暂时无法确认取消结果，请核对原任务。不会重复申请。",
+    "remote_cancelled": "原服务已确认取消此任务。是否已有空位需重新核实。",
 }
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}\Z")
 _SOURCE_NAMES = {"companion": "浏览器伴侣", "creator": "创作者", "drama": "短剧", "pool": "订阅池",
@@ -170,14 +177,18 @@ def update(c, task, label, **changes):
 def actions(row):
     if row["migration_hold"]:
         return []
-    if row["state"] == "failed" and row["provider"] != "bridge" and not row["remote_id"]:
-        return ["cancel"]
+    if row["issue"] in ("cancel_pending", "cancel_unknown"):
+        return ["check"]
+    if row["state"] == "failed" and row["provider"] != "bridge":
+        return ["dismiss"] if row["remote_id"] else ["cancel"]
+    if row["state"] in WAIT and row["remote_id"]:
+        return []
     state = row["state"]
     if state in WAIT:
         return ["resume" if row["paused"] else "pause", "cancel",
                 "normalize" if row["priority"] else "prioritize"]
     if state in ("submitted", "running", "downloaded", "needs_review"):
-        return ["check"]
+        return ["check", "dismiss"]
     return []
 
 
@@ -193,9 +204,12 @@ def present(row, *, internal=False):
     out.update(paused=bool(row["paused"]), migration_hold=bool(row["migration_hold"]),
                actions=actions(row), reason=reason(row), sources=json.loads(row["sources_json"]))
     if row["issue"] == "owned_unconfirmed":
-        out["receipt_uncertain"] = True
+        out.update(receipt_uncertain=True, progress=None)
     if row["issue"] == "upgrade_recheck":
         out["awaiting_version_check"] = True
+    if row["issue"] in ("cancel_pending", "cancel_unknown", "remote_cancelled"):
+        out["cancel_status"] = {"cancel_pending": "pending", "cancel_unknown": "unknown",
+                                "remote_cancelled": "confirmed"}[row["issue"]]
     if row["target_mark"]:
         out["target_mark"] = row["target_mark"]
     if internal:
@@ -298,6 +312,10 @@ def ready_after_change(c, uid, provider, key=None, *, restricted=False):
 
 def old_receipt(c, uid, wk, rk):
     """Protect existing delivery receipts, including those issued before this queue existed."""
+    if c.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND state='cancelled' "
+                 "AND issue='stopped_tracking' AND (work_key=? OR (resource_id<>'' AND resource_id=?)) LIMIT 1",
+                 (uid, wk, rk)).fetchone():
+        return "unknown"
     if not c.execute("SELECT 1 FROM sqlite_master WHERE name='pool_deliveries'").fetchone():
         return None
     for key, blob, state in c.execute(
@@ -529,6 +547,7 @@ def mutate(c, *, user_id: int, task_id: str, action: str, revision=None):
     if revision is not None and revision != task["revision"]:
         raise ValueError("任务已更新，请刷新后核对。")
     delta = {"resume": {"paused": 0}, "pause": {"paused": 1}, "cancel": {"state": "cancelled", "paused": 0, "issue": ""},
+             "dismiss": {"state": "cancelled", "paused": 0, "issue": "stopped_tracking"},
              "prioritize": {"priority": 100}, "normalize": {"priority": 0}}
     if action not in delta or action not in actions(task):
         raise ValueError("原任务受保护或已投递，请先核对结果。")

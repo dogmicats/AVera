@@ -144,3 +144,35 @@ def test_review_confirmation_rechecks_current_evidence(api, change):
     assert rows(ctx) == before and not sent(receivers[RIGHT])
     with txn(ctx) as db:
         assert not db.execute("SELECT 1 FROM download_recoveries").fetchone()
+
+
+def test_pool_selection_recovery_allows_authorized_backup_service(api):
+    from test_download_order_routes import change, incoming, prepare
+    from test_download_intents import confirm, planned
+    c, ctx = api
+    ctx.downloads.dispatch.upgrades_only = True
+    receivers = configure(c, ctx)
+    secondary = receivers[RIGHT]
+    primary = receivers[LEFT]
+    primary.state, primary.free = "ready", 10
+    secondary.state, secondary.free = "waiting_quota", 0
+    assert c.post(BASE + "/providers/" + LEFT + "/status", json={}).is_success
+    assert c.post(BASE + "/providers/" + RIGHT + "/status", json={}).is_success
+    draft = incoming(c, "ISLE-901", LEFT, "e")
+    view = planned(c, draft)
+    assert RIGHT in view["fallback"]
+    item = confirm(c, draft, view).json()["task"]
+    primary.result = {}
+    failed = step(ctx, item["task_id"])
+    assert failed["state"] == "needs_review" and failed["provider"] == LEFT
+    # Pre-send retarget still refuses backup-only target; explicit recovery after primary failure allows it.
+    assert not preview(c, [failed], RIGHT)[0]["eligible"]
+    approved = authorize(c, proposal(c, failed, RIGHT, "9"))
+    assert c.post(PATH + "confirm", json=approved).json()["changed"] == 1
+    moved = next(r for r in rows(ctx) if r["task_id"] == item["task_id"])
+    assert moved["provider"] == RIGHT and moved["state"] == "waiting_quota"
+    assert not sent(secondary)
+    secondary.state, secondary.free = "ready", 5
+    assert c.post(BASE + "/providers/" + RIGHT + "/status", json={}).is_success
+    step(ctx, item["task_id"])
+    assert any(p["task_id"] == item["task_id"] for p in sent(secondary))

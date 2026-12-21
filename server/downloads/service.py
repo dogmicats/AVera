@@ -1,9 +1,11 @@
 """User-facing download center. Listing never contacts a plugin or reads media."""
 from __future__ import annotations
 
+import time
+
 from server.downloads.directories import Directories
 from server.downloads.planning import Planning, display
-from server.downloads import inboxes, queue as q
+from server.downloads import inboxes, observation, queue as q, reconcile, remote_cancel
 from server.downloads.dispatch import Dispatch
 from server.downloads.upgrades import Upgrades
 from server.downloads.selections import Selections
@@ -17,6 +19,7 @@ class DownloadCenter:
         if dispatch and upgrade_dispatch:
             raise ValueError("请明确选择普通派送或仅按授权版本派送。")
         self.dispatch = Dispatch(self, enabled=dispatch, upgrades_only=upgrade_dispatch)
+        self.reconciliation = reconcile.Reconciliation(self)
         self.upgrades = Upgrades(self)
         self.selections = Selections(self)
         self.links = Shelf(self)
@@ -53,9 +56,11 @@ class DownloadCenter:
         return self.upgrades.refresh(user_id=user_id, plugin_id=plugin_id, target_mark=target_mark)
 
     def start(self):
+        self.reconciliation.start()
         self.dispatch.start()
 
     def close(self):
+        self.reconciliation.close()
         self.dispatch.close()
 
     def choices(self, uid):
@@ -79,16 +84,24 @@ class DownloadCenter:
                 if q.matches(c, uid, pid, entry) and (admin or entry.get("authorization") != "account")
             ]}
 
-    def listing(self, uid, *, tab="active", limit=30, offset=0):
+    def listing(self, uid, *, tab="active", limit=30, offset=0, queue=""):
         entries = self.plugins.download_providers()
         with self.db.user_db() as c:
             c.execute("BEGIN")
-            data = q.fetch(c, user_id=uid, tab=tab, limit=limit, offset=offset, internal=False)
             can = True
             try:
                 q.check_user(c, uid)
             except PermissionError:
                 can = False
+            alerts, roles = observation.queues(c, uid, entries) if can else ([], {})
+            matching = next((a["related"] for a in alerts if a["key"] == queue), None)
+            data = q.fetch(c, user_id=uid, tab=tab, limit=limit, offset=offset, internal=False)
+            if queue and tab == "active":
+                related = q.fetch(c, user_id=uid, task_ids=matching or [], tab=tab, limit=limit,
+                                  offset=offset, internal=False)
+                data.update(items=related["items"], total=related["total"])
+            for a in alerts:
+                a.pop("related")
             providers, routes, installable = [], {}, []
             selection = self.selections.options(c, uid) if can else None
             if can:
@@ -123,9 +136,17 @@ class DownloadCenter:
                         item.pop("can_choose_folder", None)
                     if state == "unavailable" or (state == "waiting_login" and item["state"] != "waiting_login"):
                         item["reason"] = q.REASONS[state]
+                elif item["state"] in observation.LIVE:
+                    task = q.get_task(c, uid, item["task_id"])
+                    entry = entries.get(task["provider"])
+                    observation.explain(item, observation.describe(c, task, entry, roles), task["issue"])
+                    option = remote_cancel.option(self, c, task, entry)
+                    if option:
+                        item["remote_cancel"] = option
             from server.downloads import batches
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
+                        queue_alerts=alerts, server_time=int(time.time()),
                         retarget=can and (not self.dispatch.upgrades_only or admin),
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
@@ -136,11 +157,19 @@ class DownloadCenter:
 
     def change(self, uid, task_id, action, revision):
         if action == "check":
-            task = q.present(self.dispatch.step(uid, task_id, check_revision=revision))
+            self.dispatch.step(uid, task_id, check_revision=revision)
+            entries = self.plugins.download_providers()
             with self.db.user_db() as c:
+                c.execute("BEGIN")
                 q.check_user(c, uid)
+                row = q.get_task(c, uid, task_id)
+                task = q.present(row)
                 display(c, uid, [task])
                 inboxes.explain(self, c, uid, [task])
+                if row["state"] in observation.LIVE:
+                    _, roles = observation.queues(c, uid, entries)
+                    observation.explain(task, observation.describe(c, row, entries.get(row["provider"]), roles),
+                                        row["issue"])
             return task
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")

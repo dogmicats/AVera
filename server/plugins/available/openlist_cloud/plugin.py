@@ -275,6 +275,11 @@ class Adapter:
 
     def __call__(self, op, payload):
         try:
+            # Queries open a fresh client from an atomically replaced profile.
+            # Never queue all users' reads, submissions and logins behind a slow
+            # read of one task. Profile updates remain serialized below.
+            if op == "query":
+                return self._run(op, payload)
             with self.lock:
                 return self._run(op, payload)
         except Stop as error:

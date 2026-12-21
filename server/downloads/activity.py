@@ -5,7 +5,7 @@ A preview is read on demand, never by contacting a receiver or probing media.
 """
 from __future__ import annotations
 
-from server.downloads import queue as q
+from server.downloads import observation, queue as q
 
 LIMIT = 6
 _CLOUD_LABELS = {
@@ -59,10 +59,23 @@ def _cloud(row, can, providers):
         status, reason, setup = "已暂停", "继续后按原选择排队。", False
     elif key in q.WAIT and key != "waiting_resource" and provider and provider["state"] == "unavailable":
         status, reason, setup = "等待服务恢复", q.REASONS["unavailable"], True
+    elif row["issue"] == "owned_unconfirmed" and row.get("inventory_checked_at"):
+        ownership = "目标版本已入库" if row.get("matched_source_id") else "曾核实入库"
+        response = {"failed": "网盘回报失败", "downloaded": "网盘已确认下载完成"}.get(
+            row.get("remote_outcome"), "网盘回执未确认")
+        status, setup = ownership + " · " + response, False
+        reason = row.get("reason", reason)
     elif row["issue"] == "owned_unconfirmed":
         status, setup = "片库已有 · 网盘回执未知", False
     elif row["issue"] == "upgrade_recheck":
         status, setup = "等待版本核对", False
+    elif row["issue"] in ("cancel_pending", "cancel_unknown"):
+        status = "等待取消确认" if row["issue"] == "cancel_pending" else "取消结果待核实"
+    elif row.get("observation"):
+        info = row["observation"]
+        status = {"waiting": "正在等空位", "stalled": "长时间无进展",
+                  "unknown": "暂时无法核实"}.get(info["status"], status)
+        reason = row.get("observed_reason", reason)
     if provider:
         name = q.safe_text(provider["name"], 48)
         if name:
@@ -71,8 +84,10 @@ def _cloud(row, can, providers):
     mark = q.safe_text(row["target_mark"], 24)
     return dict(kind="cloud", id=row["task_id"], title=(title + " · " + mark if mark else title),
                 status=status, detail=reason, bytes_done=0, bytes_total=0, rate_bps=None,
-                progress=None if row["issue"] in ("owned_unconfirmed", "upgrade_recheck") else row["progress"],
-                actions=[a for a in q.actions(row) if a != "cancel"] if can else [], revision=row["revision"],
+                progress=None if (row["issue"] in ("owned_unconfirmed", "upgrade_recheck")
+                                  or row.get("observation", {}).get("status") == "unknown" and not row["progress"])
+                else row["progress"],
+                actions=[a for a in q.actions(row) if a not in ("cancel", "dismiss")] if can else [], revision=row["revision"],
                 needs_setup=setup, problem=row["rank"] == 1 and key in ("needs_review", "failed"),
                 bucket=_bucket(row["rank"]))
 
@@ -119,6 +134,7 @@ def _candidates(c, sql, args, local, totals, details):
 
 def snapshot(ctx, uid, *, details):
     center, local = ctx.downloads, ctx.local_copies
+    entries = center.plugins.download_providers() if details else {}
     totals = dict(active=0, attention=0, done=0)
     items = []
     setup = False
@@ -129,6 +145,18 @@ def snapshot(ctx, uid, *, details):
         admin = role == "admin"
         can = admin or bool(download)
         rows = _candidates(c, _CLOUD, [uid], False, totals, details)
+        if details and can:
+            archived = {t["task_id"]: t for _, _, _, t in rows if t["issue"] == "owned_unconfirmed"}
+            if archived:
+                from server.downloads import inboxes, reconcile
+                reconcile.explain(center, c, uid, archived, inboxes._roots(center.db, uid))
+            _, roles = observation.queues(c, uid, entries)
+            for _, _, _, rec in rows:
+                info = observation.describe(c, rec, entries.get(rec["provider"]), roles)
+                if info:
+                    item = q.present(rec)
+                    observation.explain(item, info, rec["issue"])
+                    rec.update(observation=info, observed_reason=item["reason"])
         if admin:
             sql, args, _ = local.visible_jobs(c, uid)
             rows += _candidates(c, sql + ")" + _LOCAL, args, True, totals, details)

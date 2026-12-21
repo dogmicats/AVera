@@ -58,8 +58,14 @@ class _Payload(BaseModel):
 
 
 class TaskAction(_Payload):
-    action: Literal["pause", "resume", "cancel", "prioritize", "normalize", "check"]
+    action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check"]
     revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class CancelRemote(_Payload):
+    revision: int = Field(ge=1, le=2**53 - 1)
+    confirmation: str = Field(pattern="^[a-f0-9]{64}$")
+    confirm: bool
 
 
 class ConfirmArrival(_Payload):
@@ -201,8 +207,19 @@ def build_downloads_router():
     @router.get("")
     def list_downloads(tab: Literal["active", "review", "completed", "all"] = "active",
                        offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
+                       queue: str = Query("", pattern="^(?:[a-f0-9]{32})?$"),
                        me=Depends(_session), ctx=Depends(get_ctx)):
-        return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset)
+        return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset, queue=queue)
+
+    @router.get("/tasks/{task_id}/inventory-match")
+    def current_match(task_id: str, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.reconcile import current_file
+        return current_file(ctx.downloads, me.user_id, task_id)
+
+    @router.post("/tasks/{task_id}/remote-cancel")
+    def remote_cancel(task_id: str, data: CancelRemote, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.remote_cancel import request
+        return request(ctx.downloads, me.user_id, task_id, **data.model_dump())
 
     @router.post("/batch-choice")
     def choose_for_batch(payload: BatchChoice, me=Depends(_writer), ctx=Depends(get_ctx)):

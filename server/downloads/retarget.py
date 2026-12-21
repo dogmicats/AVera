@@ -167,7 +167,7 @@ def annotate(c, uid, rows, entries):
         out.update(can_retarget=not why, retarget_reason=why)
 
 
-def _approved(center, c, task, pid, kind):
+def _approved(center, c, task, pid, kind, *, recover=False):
     """Return a single pinned route for this order. Never inherit the automatic fallback."""
     uid, slot = task["user_id"], task["destination_key"]
     target = center.plugins._download_providers.get(pid)
@@ -225,12 +225,26 @@ def _approved(center, c, task, pid, kind):
     route = routes.get(kind)
     if not route:
         raise Ineligible(_TARGET)
-    # A backup-only service is not a new primary grant. A matching prior service
-    # remains available for a one-order folder edit under the original authority.
+    # A backup-only service is not a new primary grant before the first attempt.
+    # A matching prior service remains available for a one-order folder edit, and
+    # explicit single-task recovery after primary failure may move to the already
+    # authorized backup service.
     if pid == task["provider"]:
         route = order_routes.pinned_route(c, task, grant, route)
     elif pid != route["provider"]:
-        route = extra.get(pid)
+        candidate = extra.get(pid)
+        if not candidate and recover:
+            backup = route.get("backup")
+            if isinstance(backup, dict) and backup.get("provider") == pid:
+                prior = order_routes.order_record(c, task, grant)
+                if prior:
+                    pinned_bk = json.loads(prior["backup_json"] or "{}")
+                    bk_route = pinned_bk.get("route") if isinstance(pinned_bk, dict) else None
+                    if isinstance(bk_route, dict) and bk_route.get("provider") == pid:
+                        candidate = bk_route
+                else:
+                    candidate = backup
+        route = candidate
     if (not route or route["provider"] != pid or route["destination_key"] != slot
             or not center.upgrades._matches(route)):
         raise Ineligible(_TARGET)
@@ -343,6 +357,9 @@ def _one(center, c, uid, session, request, evidence, goal, confirm, recover):
         if recover:
             if not plan or not _can_recover(task, evidence):
                 raise Ineligible("没有可由本人处理的原回执，请刷新任务。")
+            if c.execute("SELECT 1 FROM download_observations WHERE task_id=? AND lease_until>?",
+                         (tid, int(time.time()))).fetchone():
+                raise Ineligible("正在核对原任务，请等核对结束后再修改。")
         elif why:
             raise Ineligible(why)
         out["protocol"] = protocol(task["uri"])
@@ -367,7 +384,7 @@ def _one(center, c, uid, session, request, evidence, goal, confirm, recover):
         if _conflict(c, task, plan) or (match and (not recover or match["source_id"] is not None
                                                   or match["confirmed_at"] is not None)):
             raise Ineligible("有相同资源或原接收记录，请先核对。")
-        grant, route = _approved(center, c, task, goal["provider"], out["protocol"])
+        grant, route = _approved(center, c, task, goal["provider"], out["protocol"], recover=recover)
         authority = order_routes.order_record(c, task, grant) if grant else None
         if authority and authority["rejected_digest"]:
             raise Ineligible(_SENT)

@@ -409,3 +409,5 @@ def explain(center, c, uid, tasks):
         else:
             item["reason"] = f"已下载到云盘{location}。首次选择它对应的片库后，同一文件夹会自动核对。"
         item["check_hint"] = "核对只查看已索引的文件，不触发扫描、重下或保存到本地。"
+    from server.downloads import reconcile
+    reconcile.explain(center, c, uid, by_id, roots)

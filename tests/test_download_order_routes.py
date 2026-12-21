@@ -214,3 +214,29 @@ def test_bound_folder_cannot_change_or_leak_from_hidden_account(api):
     assert client.post(path, json={**option(client), "provider": ""}).is_success
     run(ctx)
     assert client.get(BASE).json()["items"][0]["provider"] == LEFT
+
+
+@pytest.mark.parametrize("state,reason", [("not_accepted", "rejected"), ("failed", "add_failed")])
+def test_explicit_submit_rejection_switches_to_backup_and_waits_for_quota(scoped, state, reason):
+    client, ctx, primary, _ = scoped
+    secondary = prepare(client, ctx)
+    secondary.state, secondary.free = "waiting_quota", 0
+    assert client.post(BASE + "/providers/" + RIGHT + "/status", json={}).is_success
+    change(ctx, editions={})
+    draft = incoming(client, "DOC-344", LEFT, "d")
+    view = planned(client, draft)
+    assert RIGHT in view["fallback"]
+    item = confirm(client, draft, view).json()["task"]
+    primary.result = lambda p: dict(
+        state=state, accepted=False, reason=reason,
+        request_id=p["request_id"], account_ref=p["account_ref"],
+    )
+    wake(ctx)
+    listed = client.get(BASE + "?tab=all").json()["items"]
+    assert len(listed) == 1 and listed[0]["task_id"] == item["task_id"]
+    assert listed[0]["provider"] == RIGHT and listed[0]["state"] == "waiting_quota"
+    assert not sent(secondary)
+    secondary.state, secondary.free = "ready", 5
+    assert client.post(BASE + "/providers/" + RIGHT + "/status", json={}).is_success
+    wake(ctx)
+    assert len(sent(primary)) == len(sent(secondary)) == 1

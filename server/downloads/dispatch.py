@@ -7,9 +7,10 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import nullcontext
 
-from server.downloads import editions, inboxes, order_routes, queue as q
-from server.downloads.providers import BOUND, Unavailable, account, call, task_destination
+from server.downloads import editions, inboxes, observation as obs, order_routes, queue as q, remote_cancel
+from server.downloads.providers import BOUND, ReceiptCalls, Unavailable, account, call, task_destination
 from server.ingest.inventory import inventory_scope, source_condition
 
 log = logging.getLogger(__name__)
@@ -22,10 +23,15 @@ STATUSES = sorted(TRACKED | FRESH)
 def _delay(c, task, seconds, **changes):
     """A poll without a visible change must not grow the history or stale the UI."""
     next_at = int(time.time()) + seconds
+    if (task["issue"] in ("cancel_pending", "cancel_unknown") and changes.get("state", task["state"]) in obs.LIVE
+            and changes.get("issue") not in ("cancel_pending", "cancel_unknown")):
+        # A temporary disconnect must not reopen the cancellation or dismissal actions.
+        changes["issue"] = task["issue"]
     if all(task[key] == value for key, value in changes.items()):
+        checked = int(time.time())
         c.execute("UPDATE download_tasks SET checked_at=?,not_before=? WHERE task_id=? AND revision=?",
-                  (int(time.time()), next_at, task["task_id"], task["revision"]))
-        return task
+                  (checked, next_at, task["task_id"], task["revision"]))
+        return {**task, "checked_at": checked, "not_before": next_at}
     return q.update(c, task, "refresh", checked_at=int(time.time()), not_before=next_at, **changes)
 
 
@@ -70,6 +76,10 @@ class Dispatch:
         self.enabled = enabled
         self._stop = threading.Event()
         self._worker = None
+        self.calls = ReceiptCalls()
+        self._checking = set()
+        self._sending = {}
+        self._flight_lock = threading.Lock()
 
     def start(self):
         if (self.enabled or self.upgrades_only) and not self._worker:
@@ -79,10 +89,73 @@ class Dispatch:
 
     def close(self):
         self._stop.set()
+        deadline = time.monotonic() + 20
         if self._worker:
             self._worker.join(timeout=20)
             if not self._worker.is_alive():
                 self._worker = None
+        with self._flight_lock:
+            sends = list(self._sending.values())
+        for worker in sends:
+            worker.join(max(0, deadline - time.monotonic()))
+
+    def _background_check(self, uid, task_id):
+        try:
+            self.step(uid, task_id)
+        except (ValueError, PermissionError, sqlite3.Error):
+            pass
+        except Exception as exc:
+            log.warning("Download observation deferred (%s)", type(exc).__name__)
+        finally:
+            with self._flight_lock:
+                self._checking.discard(task_id)
+
+    def _schedule_check(self, uid, task_id):
+        with self._flight_lock:
+            if len(self._checking) >= 16 or task_id in self._checking or self._stop.is_set():
+                return None
+            self._checking.add(task_id)
+        worker = threading.Thread(target=self._background_check, args=(uid, task_id),
+                                  name="avera-observe", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            with self._flight_lock:
+                self._checking.discard(task_id)
+            return None
+        return worker
+
+    def _schedule_send(self, uid, pid, task_id):
+        """One sender per binding. A busy receiver cannot freeze the scheduler.
+
+        The existing durable reservation remains the only permission to submit.
+        Sends have separate capacity from reads, and never time out into a retry.
+        """
+        key = uid, pid
+
+        def run():
+            try:
+                if not self._stop.is_set():
+                    self.step(uid, task_id)
+            except (ValueError, PermissionError, sqlite3.Error):
+                pass
+            except Exception as exc:
+                log.warning("Download processing deferred (%s)", type(exc).__name__)
+            finally:
+                with self._flight_lock:
+                    self._sending.pop(key, None)
+
+        with self._flight_lock:
+            if self._stop.is_set() or key in self._sending or len(self._sending) >= 8:
+                return None
+            worker = threading.Thread(target=run, name="avera-transfer", daemon=True)
+            self._sending[key] = worker
+            try:
+                worker.start()
+            except RuntimeError:
+                self._sending.pop(key, None)
+                return None
+        return worker
 
     def _run(self):
         # A library mapping can be corrected while a transfer is in flight
@@ -93,7 +166,7 @@ class Dispatch:
             log.warning("Arrival check deferred (%s)", type(exc).__name__)
         while not self._stop.wait(15):
             try:
-                self.tick()
+                self.tick(background=True)
             except Exception as exc:
                 log.warning("Download check deferred (%s)", type(exc).__name__)
 
@@ -137,37 +210,65 @@ class Dispatch:
                 continue
         return completed
 
-    def tick(self, limit=8):
+    def tick(self, limit=12, *, background=False):
         if not (self.enabled or self.upgrades_only) or self._stop.is_set():
             return 0
         self.center.upgrades.poll()
-        # Fair across accounts, one send per service per cycle. Never let slow
-        # confirmations block a different account behind all historical tasks.
+        # Fair across accounts: at most one unsent send per service per cycle
+        # (with blocked wait-issues deprioritized behind ready tasks), and up to
+        # four least-recently-checked tracked queries per service so large
+        # submitted queues never starve behind the oldest four tasks.
         with self.db.user_db() as c:
             due = c.execute(
-                "WITH due AS (SELECT t.user_id,t.task_id,t.provider,t.priority,t.not_before,t.id,"
-                "ROW_NUMBER() OVER(PARTITION BY t.user_id,t.provider,t.state IN ('submitted','running','downloaded') "
-                "ORDER BY t.priority DESC,t.legacy_order IS NULL,t.legacy_order,t.id) AS seq "
-                "FROM download_tasks t JOIN users u ON u.id=t.user_id WHERE u.is_disabled=0 "
+                "WITH due AS (SELECT t.user_id,t.task_id,t.provider,t.priority,t.not_before,t.checked_at,t.id,"
+                "(t.state IN ('submitted','running','downloaded')) AS is_tracked,"
+                "(COALESCE(o.status='stalled' OR o.misses>0,0) AND t.state IN ('submitted','running')) AS slow,"
+                "ROW_NUMBER() OVER(PARTITION BY t.user_id,t.provider,(t.state IN ('submitted','running','downloaded')),"
+                "(COALESCE(o.status='stalled' OR o.misses>0,0) AND t.state IN ('submitted','running')) "
+                "ORDER BY "
+                "CASE WHEN t.state IN ('submitted','running','downloaded') THEN t.checked_at ELSE 0 END ASC,"
+                "CASE WHEN t.state IN ('submitted','running','downloaded') THEN t.not_before ELSE 0 END ASC,"
+                "CASE WHEN t.state NOT IN ('submitted','running','downloaded') "
+                "AND t.issue IN ('upgrade_wait','upgrade_recheck','selection_wait') THEN 1 ELSE 0 END ASC,"
+                "t.priority DESC,t.legacy_order IS NULL,t.legacy_order,t.id ASC) AS seq "
+                "FROM download_tasks t JOIN users u ON u.id=t.user_id "
+                "LEFT JOIN download_observations o ON o.task_id=t.task_id WHERE u.is_disabled=0 "
+                "AND (t.state NOT IN ('submitted','running') OR o.task_id IS NULL "
+                "OR (o.lease_until<=? AND o.retry_after<=?)) "
                 "AND (u.role='admin' OR u.can_download=1) AND t.migration_hold=0 AND t.paused=0 AND t.not_before<=? "
                 "AND (?=1 OR NOT EXISTS (SELECT 1 FROM download_confirmations x WHERE x.task_id=t.task_id)) "
                 "AND (?=0 OR (u.role='admin' AND ((t.target_mark<>'' AND t.upgrade_grant<>'') "
-                "OR (t.origin='pool' AND t.target_mark='' AND EXISTS (SELECT 1 FROM download_confirmations x "
+                "OR (t.origin IN ('pool','saved') AND t.target_mark='' AND EXISTS (SELECT 1 FROM download_confirmations x "
                 "JOIN download_selection_permissions g ON g.user_id=x.user_id AND g.grant_id=x.grant_id "
                 "WHERE x.task_id=t.task_id AND x.user_id=t.user_id))))) "
                 "AND t.state IN (" + ",".join("?" for _ in STATUSES) + ")) "
-                "SELECT user_id,task_id FROM due WHERE seq=1 ORDER BY not_before,id LIMIT ?",
-                (int(time.time()), int(self.upgrades_only), int(self.upgrades_only), *STATUSES, min(25, max(1, limit))),
+                "SELECT user_id,provider,task_id,is_tracked FROM due "
+                "WHERE seq=1 OR (is_tracked=1 AND slow=0 AND seq<=4) "
+                "ORDER BY seq ASC, checked_at ASC,not_before ASC,is_tracked ASC,id ASC LIMIT ?",
+                (int(time.time()), int(time.time()), int(time.time()), int(self.upgrades_only),
+                 int(self.upgrades_only), *STATUSES, min(25, max(1, limit))),
             ).fetchall()
         attempts = 0
-        for uid, task_id in due:
+        workers = []
+        for uid, pid, task_id, tracked in due:
             if self._stop.is_set():
                 break
             try:
+                if tracked or background:
+                    worker = (self._schedule_check(uid, task_id) if tracked
+                              else self._schedule_send(uid, pid, task_id))
+                    if worker:
+                        workers.append(worker)
+                        attempts += 1
+                    continue
                 self.step(uid, task_id)
                 attempts += 1
             except (ValueError, PermissionError, sqlite3.Error):
                 continue
+        # Only collect fast replies, never wait out an individual network timeout on this loop.
+        deadline = time.monotonic() + 0.45
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
         return attempts
 
     def _can_send(self, task, c=None):
@@ -178,7 +279,7 @@ class Dispatch:
                 return False
             if task["target_mark"]:
                 return bool(task["upgrade_grant"])
-            if task["origin"] != "pool":
+            if task["origin"] not in ("pool", "saved"):
                 return False
             if c is None:
                 with self.db.user_db() as conn:
@@ -189,7 +290,7 @@ class Dispatch:
                 "WHERE u.role='admin' AND u.is_disabled=0 AND x.task_id=? AND x.user_id=?",
                 (task["task_id"], task["user_id"]),
             ).fetchone())
-        if self.enabled and task["origin"] == "pool":
+        if self.enabled and task["origin"] in ("pool", "saved"):
             # A change of deployment mode must not turn a restricted approval
             # into an unrestricted one. Do this for direct step() as well.
             if c is None:
@@ -273,7 +374,17 @@ class Dispatch:
             task = q.get_task(c, uid, task_id)
         provider = task["provider"]
         access = self.center.access
-        with access.guard(uid, provider):
+        query = task["state"] in TRACKED or task["state"] == "needs_review"
+        if manual and task["state"] == "completed" and task["issue"] == "owned_unconfirmed":
+            from server.downloads import reconcile
+            return reconcile.late_check(self, uid, task_id, check_revision)
+        if manual and task["state"] == "needs_review":
+            from server.downloads import reconcile
+            if reconcile._eligible(task):
+                task = self.center.reconciliation.check(uid, task_id, check_revision, manual=True)
+                if task["state"] == "completed":
+                    return task
+        with nullcontext() if query else access.guard(uid, provider):
             if manual:
                 if task["revision"] != check_revision or "check" not in q.actions(task):
                     raise ValueError("请刷新后再核对。")
@@ -282,11 +393,10 @@ class Dispatch:
                 return task
             upgrade = bool(task["target_mark"])
             with self.db.user_db() as probe:
-                intent = None if upgrade else editions.for_task(self.center, probe, task)
-            iid = None if upgrade or intent else self._in_library(task)
-            query = task["state"] in TRACKED or task["state"] == "needs_review"
+                intent = None if upgrade or query else editions.for_task(self.center, probe, task)
+            iid = None if upgrade or intent or query else self._in_library(task)
             entry = self.center.plugins.download_providers().get(provider)
-            scoped_selection = self.upgrades_only and not upgrade and task["origin"] == "pool"
+            scoped_selection = self.upgrades_only and not upgrade and task["origin"] in ("pool", "saved")
             if scoped_selection and not query:
                 with self.db.user_db() as c:
                     if self.center.selections.check(c, task):
@@ -307,6 +417,7 @@ class Dispatch:
                 fresh = q.get_task(c, uid, task_id)
                 if task["revision"] != fresh["revision"] or task["provider"] != fresh["provider"]:
                     raise ValueError("任务已变化，请刷新后再核对。")
+                task = fresh
                 if not manual and fresh["not_before"] > time.time():
                     return fresh
                 if scoped_selection:
@@ -353,7 +464,9 @@ class Dispatch:
                 if iid and not query:
                     return _delay(c, task, 0, state="needs_review", issue="already_owned")
                 if query and not task["remote_id"]:
-                    if manual and upgrade:
+                    # A version-only magnet can have a display label derived
+                    # from the work number. Keep its existing explicit check.
+                    if manual and upgrade and reconcile.version_only(c, task, entry):
                         linked, _ = inboxes.match(self.center, c, task, entry, manual_target=True)
                         if linked:
                             return q.update(c, task, "checked_inventory", item_id=linked, state="completed",
@@ -388,11 +501,19 @@ class Dispatch:
                         return _delay(c, task, 300, state=bound["state"], issue="")
                     if not self._can_send(task, c):
                         return task
+                    if entry.get("queue_scope") and obs.queues(c, uid, {provider: entry})[0]:
+                        return _delay(c, task, 60)
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
                                     request_id=task["request_id"] or secrets.token_hex(16), issue="")
                     inboxes.pin(c, task)
                 elif not task["request_id"]:
                     return _delay(c, task, 300, state="needs_review", issue="")
+                elif not obs.linked(c, task, entry):
+                    return _delay(c, task, 300, issue="query_later")
+                else:
+                    lease = obs.reserve(c, task, entry, manual)
+                    if not lease:
+                        return task
             payload = {k: task[k] for k in ("request_id", "task_id", "account_ref", "resource_id", "canonical_key")}
             if query:
                 payload["remote_id"] = task["remote_id"]
@@ -404,17 +525,22 @@ class Dispatch:
                     stopped = self._validate_reservation(task)
                     if stopped is not None:
                         return stopped
-                response = call(entry, "query" if query else "submit", uid, **payload)
+                if query:
+                    response = self.calls.invoke(entry, "query", task, obs.POLL_TIMEOUT)
+                else:
+                    response = call(entry, "submit", uid, **payload)
             except Unavailable:
                 response = dict(state="unavailable")
-            changes = _receipt(task, response, query=query)
+            if query:
+                return self._observed(task, entry, lease, response)
+            changes = _receipt(task, response, query=False)
             with self.db.user_db() as c:
                 c.execute("BEGIN IMMEDIATE")
                 current = q.get_task(c, uid, task_id)
                 if (current["request_id"] != task["request_id"] or current["state"] != task["state"]
                         or current["migration_hold"]):
                     return current
-                if not query and response.get("state") == "not_accepted" and current["revision"] == task["revision"]:
+                if not query and response.get("state") in ("not_accepted", "failed") and current["revision"] == task["revision"]:
                     next_task = order_routes.handle_rejection(self.center, c, current, response)
                     if next_task:
                         return next_task
@@ -427,3 +553,58 @@ class Dispatch:
                     else:
                         changes["issue"] = issue
                 return _delay(c, current, delay, **changes)
+
+    def _observed(self, task, entry, lease, answer):
+        uid, pid = task["user_id"], task["provider"]
+        # Snapshot the current instance before taking a database writer lock.
+        latest = self.center.plugins.download_providers().get(pid)
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = q.get_task(c, uid, task["task_id"])
+            if not obs.finish(c, task, entry, lease):
+                return current
+            q.check_user(c, uid)
+            if (task["state"] == "needs_review" and current["state"] == "completed"
+                    and current["issue"] == "owned_unconfirmed" and current["revision"] == task["revision"]+1
+                    and latest and latest["handler"] is entry["handler"]
+                    and obs.binding(current, latest) == obs.binding(task, entry)):
+                from server.downloads import reconcile
+                reconcile.record_late(self.center, c, current, latest, answer)
+                return current
+            if (self._stop.is_set() or current["revision"] != task["revision"]
+                    or current["state"] != task["state"] or not latest or latest["handler"] is not entry["handler"]
+                    or obs.binding(current, latest) != obs.binding(task, entry) or not obs.linked(c, current, latest)):
+                return current
+            prior = obs.previous(c, task, entry)
+            if (answer.get("request_id", task["request_id"]) != task["request_id"]
+                    or answer.get("account_ref", task["account_ref"]) != task["account_ref"]
+                    or answer.get("remote_id", task["remote_id"]) != task["remote_id"]):
+                answer = {"state": "unavailable"}
+            if "observed_at" in answer:
+                stamp = obs.counter(answer["observed_at"])
+                if (not stamp or stamp <= prior["sampled"] or not 0 <= time.time() - stamp <= obs.FRESH):
+                    answer = {"state": "unavailable"}
+            changes = remote_cancel.result(c, task, entry, answer, query=True)
+            if changes is None:
+                changes = _receipt(task, answer, query=True)
+            effective = changes.get("state", task["state"])
+            if effective == "downloaded":
+                linked, issue = inboxes.match(self.center, c, {**current, **changes}, entry, fresh=True)
+                if linked:
+                    changes.update(item_id=linked, state="completed", issue="")
+                else:
+                    changes["issue"] = issue
+            if effective in obs.LIVE:
+                delay = obs.record(c, task, entry, answer)
+                obs.snapshot(c, task, entry, answer)
+            else:
+                delay = 180 if effective == "downloaded" else 600
+                if effective == "needs_review" and (task["state"] == "needs_review" or answer.get("retry_after")):
+                    # Allow a first explicit check after ambiguity. Collapse repeated
+                    # manual requests and retain any receiver-specified cooldown.
+                    obs.record(c, task, entry, answer)
+                else:
+                    c.execute("DELETE FROM download_observations WHERE task_id=?", (task["task_id"],))
+                if entry.get("queue_scope"):
+                    c.execute("DELETE FROM download_queue_evidence WHERE user_id=? AND provider=?", (uid, pid))
+            return _delay(c, current, delay, **changes)

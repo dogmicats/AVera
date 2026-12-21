@@ -144,9 +144,21 @@ class Selections:
         proof = c.execute("SELECT * FROM download_confirmations WHERE user_id=? AND task_id=?",
                           (uid, task["task_id"])).fetchone()
         grant = self._grant(c, uid)
-        if (not grant or not proof or proof["grant_id"] != grant["grant_id"] or task["origin"] != "pool"
-                or task["target_mark"] or task["upgrade_grant"] or task["migration_hold"]
-                or task["source_ref"] != f"pool:{proof['pool_item_id']}"):
+        is_pool = (
+            proof is not None
+            and proof["pool_item_id"] > 0
+            and task["origin"] == "pool"
+            and task["source_ref"] == f"pool:{proof['pool_item_id']}"
+        )
+        is_sniff_saved = (
+            proof is not None
+            and proof["pool_item_id"] == 0
+            and task["origin"] == "saved"
+            and task["source_ref"].startswith("saved:")
+        )
+        if (not grant or not proof or proof["grant_id"] != grant["grant_id"]
+                or not (is_pool or is_sniff_saved)
+                or task["target_mark"] or task["upgrade_grant"] or task["migration_hold"]):
             return "selection_permission"
         if (any(task[k] != proof[k] for k in ("destination_key", "canonical_key"))
                 or hashlib.sha256(task["uri"].encode()).hexdigest() != proof["link_digest"]):
@@ -164,16 +176,28 @@ class Selections:
                 return "selection_wait"
             if submitted:
                 return ""
-            pool = c.execute(
-                "SELECT meta_json FROM subscription_pool_items i WHERE i.id=? AND i.user_id=? "
-                "AND i.canonical_key=? AND i.decision='wanted' AND NOT EXISTS (SELECT 1 FROM tombstone_ledger t "
-                "WHERE t.user_id=i.user_id AND t.canonical_key=i.canonical_key)",
-                (proof["pool_item_id"], uid, task["canonical_key"]),
-            ).fetchone()
-            if not pool:
-                return "selection_changed"
-            chosen_resource(c, uid, task["canonical_key"], json.loads(pool["meta_json"] or "{}"),
-                            prior=proof["link_digest"])
+            if is_pool:
+                pool = c.execute(
+                    "SELECT meta_json FROM subscription_pool_items i WHERE i.id=? AND i.user_id=? "
+                    "AND i.canonical_key=? AND i.decision='wanted' AND NOT EXISTS (SELECT 1 FROM tombstone_ledger t "
+                    "WHERE t.user_id=i.user_id AND t.canonical_key=i.canonical_key)",
+                    (proof["pool_item_id"], uid, task["canonical_key"]),
+                ).fetchone()
+                if not pool:
+                    return "selection_changed"
+                chosen_resource(c, uid, task["canonical_key"], json.loads(pool["meta_json"] or "{}"),
+                                prior=proof["link_digest"])
+            else:
+                if c.execute(
+                    "SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
+                    (uid, task["canonical_key"]),
+                ).fetchone():
+                    return "selection_changed"
+                if not c.execute(
+                    "SELECT 1 FROM sniff_scoped WHERE user_id=? AND canonical_key=? AND uri=?",
+                    (uid, task["canonical_key"], task["uri"]),
+                ).fetchone():
+                    return "selection_changed"
         except (TypeError, ValueError, AttributeError, PermissionError):
             return "selection_changed"
         return ""

@@ -117,6 +117,15 @@ def stamp(c, task, grant, route, backup):
         _save(c, task, grant, route, backup)
 
 
+_REFUSAL_REASONS = frozenset({
+    "unsupported_protocol",
+    "rejected",
+    "add_failed",
+    "submit_failed",
+    "invalid_link",
+})
+
+
 def handle_rejection(center, c, task, response):
     """Change an unsent reservation atomically; never call either service here.
 
@@ -127,8 +136,8 @@ def handle_rejection(center, c, task, response):
     if (task["state"] != "sending" or task["remote_id"] or not task["request_id"]
             or task["migration_hold"] or task["paused"] or not center.dispatch.upgrades_only
             or response.keys() != {"state", "accepted", "reason", "request_id", "account_ref"}
-            or response.get("state") != "not_accepted" or response["accepted"] is not False
-            or response["reason"] != "unsupported_protocol"
+            or response.get("state") not in ("not_accepted", "failed") or response["accepted"] is not False
+            or response["reason"] not in _REFUSAL_REASONS
             or not task["account_ref"] or response["account_ref"] != task["account_ref"]
             or response["request_id"] != task["request_id"] or not center.dispatch._can_send(task, c)):
         return None
@@ -166,9 +175,11 @@ def handle_rejection(center, c, task, response):
     rejected = digest(pid, task["request_id"], task["account_ref"], task["folder_id"], response["reason"])
     c.execute("UPDATE download_order_routes SET rejected_digest=?,changed_at=? WHERE task_id=? AND user_id=?",
               (rejected, utc_now_iso(), tid, uid))
+    reason_label = ("首选服务发送前明确拒收" if response["reason"] == "unsupported_protocol"
+                    else "首选服务提交失败，自动切至备用网盘")
     c.execute("UPDATE download_intents SET folder_key=?,folder_name=?,label=?,rule=?,service=? "
               "WHERE task_id=? AND user_id=?",
-              (backup["key"], backup["folder"], backup["label"], "首选服务发送前明确拒收",
+              (backup["key"], backup["folder"], backup["label"], reason_label,
                backup["service"], tid, uid))
     c.execute("DELETE FROM download_matches WHERE user_id=? AND task_id=?", (uid, tid))
     c.execute("INSERT OR REPLACE INTO download_receiver_pins(task_id,provider,revision) VALUES(?,?,?)",
