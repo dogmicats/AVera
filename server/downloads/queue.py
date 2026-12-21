@@ -19,6 +19,7 @@ SUBMITTED = {"sending", "submitted", "running", "downloaded"}
 REVIEW = {"needs_review", "failed"}
 FINISHED = {"completed", "cancelled"}
 REASONS = {
+    "stopped_verified": "原任务已确认终止，请核对本单备用去向。",
     "waiting_login": "请先连接原来的账号",
     "waiting_destination": "请选择保存目录",
     "waiting_quota": "等待可用额度",
@@ -60,6 +61,7 @@ REASONS = {
     "remote_stalled": "已提交，等待确认",
     "running_stalled": "最近进度待核实",
     "cancel_pending": "已申请取消，等待原服务确认。可核对状态，不会重复申请。",
+    "backup_refused": "备用服务也明确拒收。已停止发送，可检查其他同版资源。",
     "cancel_unknown": "暂时无法确认取消结果，请核对原任务。不会重复申请。",
     "remote_cancelled": "原服务已确认取消此任务。是否已有空位需重新核实。",
 }
@@ -79,6 +81,13 @@ def safe_text(raw, limit=100):
     ):
         return ""
     return " ".join(raw.split())[:limit]
+
+
+def remote_identifier(value):
+    """Opaque receiver IDs may start with a URL-safe punctuation character."""
+    if isinstance(value, str) and re.fullmatch(r"[-_][A-Za-z0-9_-]{20}", value):
+        return value
+    return identifier(value)
 
 
 def identifier(value):
@@ -175,7 +184,7 @@ def update(c, task, label, **changes):
 
 
 def actions(row):
-    if row["migration_hold"]:
+    if row["migration_hold"] or row["issue"]=="stopped_verified":
         return []
     if row["issue"] in ("cancel_pending", "cancel_unknown"):
         return ["check"]
@@ -505,7 +514,7 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (uid, tid, wk, ck, rk, uri, provider, dest, origin, ref, json.dumps(sources), safe_text(payload.get("title"), 220),
          state, priority, int(bool(legacy or payload.get("paused"))), int(legacy), order, now, now,
-         int(time.time()) + 60, identifier(payload["remote_id"]) if payload.get("remote_id") else "", provider_plugin,
+         int(time.time()) + 60, remote_identifier(payload["remote_id"]) if payload.get("remote_id") else "", provider_plugin,
          dest_label, mark, grant, original),
     )
     task = get_task(c, uid, tid)
@@ -514,7 +523,7 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
     return dict(present(task, internal=True), created=True, resource_added=False)
 
 
-def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", internal=True):
+def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", internal=True, section=None):
     check_user(c, user_id, write=False)
     groups = {"active": WAIT | SUBMITTED, "review": REVIEW, "completed": {"completed"}}
     if tab not in ("all", *groups):
@@ -532,12 +541,20 @@ def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", int
         states = sorted(groups[tab])
         where += " AND state IN (" + ",".join("?" * len(states)) + ")"
         args += states
+    total = by_tab[tab]
+    if section:
+        from server.downloads.rotation import GROUP, GROUPS
+        if section not in GROUPS:
+            raise ValueError("请选择有效分组。")
+        where += " AND (" + GROUP + ")=?"
+        args.append(section)
+        total = c.execute("SELECT count(*) FROM download_tasks WHERE "+where,args).fetchone()[0]
     rows = c.execute(
         "SELECT * FROM download_tasks WHERE " + where +
         " ORDER BY priority DESC,legacy_order IS NULL,legacy_order,id LIMIT ? OFFSET ?",
         (*args, max(1, min(500, int(limit))), max(0, int(offset))),
     )
-    return {"items": [present(dict(r), internal=internal) for r in rows], "total": by_tab[tab], "counts": by_tab}
+    return {"items": [present(dict(r), internal=internal) for r in rows], "total": total, "counts": by_tab}
 
 
 def mutate(c, *, user_id: int, task_id: str, action: str, revision=None):

@@ -146,12 +146,12 @@ def _units(items, ref, waiting=False):
     for item in items:
         if not isinstance(item, dict) or type(item.get("owned")) is not bool:
             raise ValueError
-        unit = q.identifier(item.get("unit_id"))
+        unit = q.remote_identifier(item.get("unit_id"))
         remote = None
         if item["owned"]:
             if item.get("account_ref") != ref:
                 raise ValueError
-            remote = q.identifier(item.get("remote_id"))
+            remote = q.remote_identifier(item.get("remote_id"))
         if waiting and item.get("ready") is not True:
             raise ValueError
         if unit in keys and keys[unit] != remote:
@@ -278,6 +278,10 @@ def describe(c, task, entry, roles):
     result = dict(status=status, checked_at=last.get("checked") or task["checked_at"] or None,
                   last_success_at=last.get("sampled") or None, last_progress_at=last.get("advanced") or None,
                   next_check_at=task["not_before"] or None, capacity_known=bool(role))
+    if (entry and entry.get("rotation") and status=="watching" and task["state"]=="running"
+            and last.get("baseline") and last.get("sampled",0)-last["baseline"]>=600
+            and last.get("percent")==0 and not last.get("received")):
+        result["slow_start"]=True
     if role:
         result["queue_role"] = role
     return result
@@ -293,6 +297,8 @@ def explain(item, info, issue=""):
         return
     if info["status"] == "stalled":
         item["reason"] = "长时间无进展，已降低核对频率。网盘任务没有暂停。"
+    elif info.get("slow_start"):
+        item["reason"]="已观察十分钟，尚未看到下载进度。将继续核对，无需重发。"
     elif info["status"] == "waiting":
         item["reason"] = "正在等空位，接收服务会继续处理。"
     elif info["status"] == "unknown":

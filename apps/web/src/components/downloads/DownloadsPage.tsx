@@ -1,3 +1,4 @@
+import { AlternateLinks, RotationPanel } from './RotationPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -435,7 +436,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   if (!secondary) return <CloudDownloads key={scope + ':' + (tab || 'cloud')} onBack={onBack} onShelfMeta={remember} />;
   if (bossMode) return null;
   return (
-    <div key={scope} className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
+    <div key={scope} className="mx-auto w-full max-w-screen-2xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex items-center gap-3">
           <button type="button" className="inline-flex min-h-9 items-center gap-1 rounded-xl bg-[var(--soft)] px-3 text-sm" onClick={onBack}>
@@ -739,7 +740,7 @@ function CloudDownloads({
       return;
     }
     if (data && loadedTab === 'active' && !loading) {
-      const stillValid = activeQueueAlerts.some((a) => a.key === activeQueue);
+      const stillValid = activeQueue.startsWith('group-') || activeQueueAlerts.some((a) => a.key === activeQueue);
       if (!stillValid) {
         setActiveQueue(null);
         setOffset(0);
@@ -1192,7 +1193,7 @@ function CloudDownloads({
   if (!authUser) {
     return (
       <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)]">
-        <div className="mx-auto w-full max-w-5xl px-3 py-6 sm:px-6">
+        <div className="mx-auto w-full max-w-screen-2xl px-3 py-6 sm:px-6">
           <div className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-6 text-center space-y-4">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[var(--stroke)] bg-[var(--soft)] text-[var(--gold)]">
               <Lock className="h-5 w-5" />
@@ -1229,7 +1230,7 @@ function CloudDownloads({
 
   return (
     <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)]">
-      <div className="mx-auto w-full max-w-5xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
+      <div className="mx-auto w-full max-w-screen-2xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
         {/* Top bar */}
         <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 md:flex-row md:items-center md:justify-between">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -1355,6 +1356,10 @@ function CloudDownloads({
               </div>
             )}
 
+            {!isBossMode && !isLinksView && data.schedule && (
+              <RotationPanel schedule={data.schedule} active={activeQueue} busy={loading || anyBusy}
+                onPick={handleSelectQueue} clear={handleClearQueue} refresh={handleManualRefresh} />
+            )}
             {/* Concise status notices */}
             {!isLinksView && !showOnboarding && (!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
               <div className="space-y-1.5">
@@ -1707,7 +1712,7 @@ function CloudDownloads({
                 className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap"
               >
                 {TABS.map((item) => {
-                  const selected = tab === item.key;
+                  const selected = tab === item.key && !activeQueue?.startsWith('group-');
                   const count = data.counts[item.key] ?? 0;
                   return (
                     <button
@@ -1808,7 +1813,10 @@ function CloudDownloads({
                 </div>
               )}
 
-              {!isBossMode && tab === 'active' && (
+              {activeQueue?.startsWith('group-') && (
+                <button type="button" onClick={handleClearQueue} className="text-sm text-[var(--accent)]">已筛选 {data.total} 笔 · 清除筛选</button>
+              )}
+              {!isBossMode && tab === 'active' && !activeQueue?.startsWith('group-') && (
                 <QueueAlertPanel
                   alerts={activeQueueAlerts}
                   activeQueueKey={activeQueue}
@@ -1828,7 +1836,7 @@ function CloudDownloads({
                   <Download className="mx-auto h-5 w-5 text-[var(--text-dim)]" />
                   <p className="text-sm font-medium text-[var(--ink)]">
                     {activeQueue
-                      ? '该队列当前无本人受影响任务'
+                      ? '这个分组暂无任务'
                       : tab === 'active'
                         ? '暂无进行中或等待中的任务'
                         : tab === 'review'
@@ -1849,7 +1857,7 @@ function CloudDownloads({
                   )}
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className={'grid grid-cols-1 items-start gap-3' + (data.items.length > 1 ? ' xl:grid-cols-2' : '')}>
                   {data.items.map((task) => {
                     const { displayCode, displayTitle } = dedupeTitleAndKey(
                       task.title,
@@ -1893,13 +1901,17 @@ function CloudDownloads({
                                   ? { label: '暂时无法核实', tone: 'neutral' }
                                   : isObservationActiveState && task.observation?.status === 'waiting'
                                     ? { label: '等待空位', tone: 'neutral' }
-                                    : getStateMeta(task.state);
+                                    : task.intermediate && task.state === 'submitted'
+                                      ? { label: '中转排队 · 等待开始', tone: 'neutral' }
+                                      : task.intermediate && task.state === 'running'
+                                        ? { label: '中转执行中', tone: 'neutral' }
+                                        : getStateMeta(task.state);
                     const rawProgressPct =
                       isReceiptUncertain || isAwaitingVersionCheck
                         ? null
                         : normalizeProgress(task.progress);
                     const progressPct =
-                      task.observation?.status === 'unknown' && rawProgressPct === 0
+                      (task.state === 'submitted' || task.observation?.status === 'unknown') && rawProgressPct === 0
                         ? null
                         : rawProgressPct;
                     const provider = providerMap.get(task.provider);
@@ -2020,7 +2032,7 @@ function CloudDownloads({
                     return (
                       <article
                         key={task.task_id}
-                        className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-2.5"
+                        className="min-w-0 rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-3 [overflow-wrap:anywhere]"
                       >
                         {/* Header row */}
                         <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -2241,6 +2253,7 @@ function CloudDownloads({
                         )}
 
                         {/* Prominent target service -> folder & concise explanation */}
+                        {task.can_compare && !isBossMode && <AlternateLinks key={task.revision} task={task} refresh={handleManualRefresh} />}
                         {task.intent && !isBossMode ? (
                           <TransferIntent value={task.intent} booked historical={isReceiptUncertain} />
                         ) : !task.intent && !isBossMode ? (

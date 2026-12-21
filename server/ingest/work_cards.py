@@ -15,7 +15,7 @@ from server.ingest import work_records as records
 LABELS = {
     "waiting_login": "等待连接网盘", "waiting_space": "等待空间", "waiting_quota": "等待额度",
     "waiting_destination": "等待选择文件夹", "waiting_resource": "等待可用资源",
-    "queued": "已确认 · 等待提交", "sending": "正在提交", "submitted": "服务已接收",
+    "queued": "已确认 · 等待提交", "sending": "正在提交", "submitted": "已提交 · 等待开始",
     "running": "云端下载中", "downloaded": "云端已完成 · 等待片库核对",
     "needs_review": "回执待核实 · 请先核对原任务", "failed": "任务失败 · 可查看原因",
     "completed": "已核对到文件", "paused": "已暂停",

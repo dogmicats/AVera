@@ -306,9 +306,10 @@ class PluginManager:
         def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr",
                                        drivers=(), instructions="", protocols=("magnet", "ed2k"),
                                        supports_cancel: bool = False, cancel_scope: str = "",
-                                       queue_scope: str = "", queue_stage: str = "") -> None:
+                                       queue_scope: str = "", queue_stage: str = "", rotation: bool = False) -> None:
             # Boolean-only legacy hooks do not identify which remote layer would be stopped.
-            if (type(supports_cancel) is not bool or cancel_scope not in ("", "intermediate", "cloud")
+            if (type(rotation) is not bool or rotation and not (supports_cancel and cancel_scope == queue_stage == "intermediate")
+                    or type(supports_cancel) is not bool or cancel_scope not in ("", "intermediate", "cloud")
                     or (cancel_scope and not supports_cancel) or not isinstance(queue_scope, str)
                     or (queue_scope and not _SLUG_RE.fullmatch(queue_scope))
                     or queue_stage not in ("", "intermediate", "cloud")
@@ -335,7 +336,7 @@ class PluginManager:
                 "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
                 "authorization": authorization, "protocols": tuple(dict.fromkeys(protocols)),
                 "supports_cancel": bool(supports_cancel),
-                "cancel_scope": cancel_scope, "queue_scope": queue_scope, "queue_stage": queue_stage,
+                "cancel_scope": cancel_scope, "queue_scope": queue_scope, "queue_stage": queue_stage, "rotation": rotation,
                 **({"drivers": list(drivers), "instructions": str(instructions)[:300]} if authorization == "account" else {}),
             }
 

@@ -96,7 +96,10 @@ class DownloadCenter:
             alerts, roles = observation.queues(c, uid, entries) if can else ([], {})
             matching = next((a["related"] for a in alerts if a["key"] == queue), None)
             data = q.fetch(c, user_id=uid, tab=tab, limit=limit, offset=offset, internal=False)
-            if queue and tab == "active":
+            from server.downloads import rotation
+            if can and queue.startswith("group-") and tab == "active":
+                data = q.fetch(c, user_id=uid, tab="all", limit=limit, offset=offset, internal=False, section=queue[6:])
+            elif queue and tab == "active":
                 related = q.fetch(c, user_id=uid, task_ids=matching or [], tab=tab, limit=limit,
                                   offset=offset, internal=False)
                 data.update(items=related["items"], total=related["total"])
@@ -145,6 +148,9 @@ class DownloadCenter:
                         item["remote_cancel"] = option
             from server.downloads import batches
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
+            if can:
+                data["schedule"] = rotation.overview(c, uid, entries, admin and self.dispatch.upgrades_only)
+                rotation.annotate(c,uid,data["items"],entries)
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
                         queue_alerts=alerts, server_time=int(time.time()),
                         retarget=can and (not self.dispatch.upgrades_only or admin),

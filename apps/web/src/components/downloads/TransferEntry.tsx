@@ -92,7 +92,7 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
           setError('账号已变化，请重新登录后查看。');
           return;
         }
-        setBadge({ active: next.active, attention: next.attention });
+        setBadge({ active: next.active, attention: next.requires_action ?? next.attention });
         if (open) {
           setData(next);
           setError('');
@@ -154,9 +154,9 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
     else transfersChanged();
   };
 
-  const count = badge.active + badge.attention;
+  const count = badge.attention;
   return <>
-    <button type="button" ref={anchor} title="下载中心" aria-label="下载中心" aria-haspopup="dialog"
+    <button type="button" ref={anchor} title={count ? count + " 笔需要处理" : "下载中心"} aria-label="下载中心" aria-haspopup="dialog"
       aria-expanded={open} data-testid="transfers-toggle"
       onClick={() => {
         if (open) { close(); return; }
@@ -168,7 +168,7 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
       <ArrowDownToLine className="size-[17px]" />
       {count > 0 && <span className={'absolute -top-1 -right-1 rounded-full min-w-4 px-1 text-[10px] leading-4 tabular-nums ' +
         (badge.attention ? 'bg-[var(--gold)] text-[var(--bg-root)]' : 'bg-[var(--accent)] text-[var(--on-accent)]')}>
-        {count > 99 ? '99+' : count}
+        {count}
       </span>}
     </button>
     {open && visible && anchor.current && <TransferPanel anchor={anchor.current} data={data} loading={loading}

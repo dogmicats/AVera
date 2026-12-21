@@ -49,6 +49,8 @@ def _cloud(row, can, providers):
                              or (key == "waiting_login" and not row["account_ref"] and can)):
         reason = ""
     status = _CLOUD_LABELS.get(key, "状态待核实")
+    if row.get("intermediate") and key in observation.LIVE:
+        status = "中转排队 · 等待开始" if key=="submitted" else "中转执行中"
     provider = providers.get(row["provider"])
     setup = can and bool(provider) and (
         key in ("waiting_login", "waiting_destination") or row["issue"] in ("waiting_login", "folder_changed")
@@ -135,6 +137,7 @@ def _candidates(c, sql, args, local, totals, details):
 def snapshot(ctx, uid, *, details):
     center, local = ctx.downloads, ctx.local_copies
     entries = center.plugins.download_providers() if details else {}
+    from server.downloads.rotation import GROUP
     totals = dict(active=0, attention=0, done=0)
     items = []
     setup = False
@@ -145,6 +148,8 @@ def snapshot(ctx, uid, *, details):
         admin = role == "admin"
         can = admin or bool(download)
         rows = _candidates(c, _CLOUD, [uid], False, totals, details)
+        required = c.execute("SELECT count(*) FROM download_tasks WHERE user_id=? AND ("+GROUP+")='action'",
+                             (uid,)).fetchone()[0] if can else 0
         if details and can:
             archived = {t["task_id"]: t for _, _, _, t in rows if t["issue"] == "owned_unconfirmed"}
             if archived:
@@ -152,6 +157,7 @@ def snapshot(ctx, uid, *, details):
                 reconcile.explain(center, c, uid, archived, inboxes._roots(center.db, uid))
             _, roles = observation.queues(c, uid, entries)
             for _, _, _, rec in rows:
+                rec["intermediate"] = bool(entries.get(rec["provider"],{}).get("rotation"))
                 info = observation.describe(c, rec, entries.get(rec["provider"]), roles)
                 if info:
                     item = q.present(rec)
@@ -159,7 +165,9 @@ def snapshot(ctx, uid, *, details):
                     rec.update(observation=info, observed_reason=item["reason"])
         if admin:
             sql, args, _ = local.visible_jobs(c, uid)
-            rows += _candidates(c, sql + ")" + _LOCAL, args, True, totals, details)
+            local_jobs = sql + ")" + _LOCAL
+            required += c.execute(local_jobs+"SELECT count(*) FROM jobs WHERE rank=1",args).fetchone()[0]
+            rows += _candidates(c, local_jobs, args, True, totals, details)
     if details:
         providers = {}
         if can:
@@ -174,4 +182,5 @@ def snapshot(ctx, uid, *, details):
         for _, _, on_disk, row in rows[:LIMIT]:
             items.append(_local(row, local, targets) if on_disk else _cloud(row, can, providers))
     return dict(user_id=uid, active=totals["active"], attention=totals["attention"],
-                can_local=admin, setup=setup, items=items)
+                can_local=admin, setup=setup, items=items,
+                **({"requires_action": required} if required!=totals["attention"] else {}))

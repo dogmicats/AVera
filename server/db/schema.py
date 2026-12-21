@@ -2377,6 +2377,40 @@ CREATE TABLE IF NOT EXISTS work_sync_undo (
 );
 """
 
+USER_SCHEMA_V40 = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS download_rotation_rules (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL, pin TEXT NOT NULL, after_id INTEGER NOT NULL,
+    backup INTEGER NOT NULL, enabled INTEGER NOT NULL,
+    next_check INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
+    last_flow TEXT NOT NULL DEFAULT '', last_task TEXT NOT NULL DEFAULT '',
+    successors TEXT NOT NULL DEFAULT '[]', token TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(user_id,provider)
+);
+CREATE TABLE IF NOT EXISTS download_lane_samples (
+    user_id INTEGER NOT NULL, provider TEXT NOT NULL,
+    pin TEXT NOT NULL, sampled INTEGER NOT NULL, since INTEGER NOT NULL, flow TEXT NOT NULL,
+    busy INTEGER NOT NULL, waiting INTEGER NOT NULL, members TEXT NOT NULL,
+    PRIMARY KEY(user_id,provider),
+    FOREIGN KEY(user_id,provider) REFERENCES download_accounts(user_id,provider) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS download_rotations (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL, provider TEXT NOT NULL, binding TEXT NOT NULL, pin TEXT NOT NULL,
+    requested INTEGER NOT NULL, outcome TEXT NOT NULL,
+    backup INTEGER NOT NULL, previous_attempt TEXT NOT NULL, remote_digest TEXT NOT NULL,
+    original_id TEXT NOT NULL, original_request TEXT NOT NULL, original_folder TEXT NOT NULL,
+    checked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_rotation_outcome ON download_rotations(user_id,provider,outcome);
+CREATE TABLE IF NOT EXISTS download_stop_evidence (
+    task_id TEXT PRIMARY KEY REFERENCES download_rotations(task_id) ON DELETE CASCADE,
+    cloud_digest TEXT NOT NULL UNIQUE, observed INTEGER NOT NULL,
+    receipt_digest TEXT NOT NULL
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2417,4 +2451,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (37, "Per-attempt progress, live queue evidence and explicit remote cancellation", USER_SCHEMA_V37),
     (38, "Durable local checks for unresolved cloud requests", USER_SCHEMA_V38),
     (39, "Verified subscription snapshots and resumable scoped discovery", USER_SCHEMA_V39),
+    (40, "Bounded queue samples and owner-approved per-order fallback", USER_SCHEMA_V40),
 ]

@@ -87,7 +87,8 @@ def result(c, task, entry, reply, *, query=False):
     return dict(issue="cancel_" + status)
 
 
-def request(center, uid, tid, *, revision, confirm, confirmation):
+def request(center, uid, tid, *, revision, confirm, confirmation, automatic=False):
+    from server.downloads import rotation
     _operator()
     if confirm is not True or not confirmation:
         raise ValueError
@@ -125,10 +126,22 @@ def request(center, uid, tid, *, revision, confirm, confirmation):
             raise ValueError
         center.access._unchanged(pid, entry)
         validate(c, current, entry)
-        if (not exact(current, reply) or reply.get("state") != current["state"]
-                or reply.get("cancel_scope") != scope or reply.get("can_cancel") is not True
-                or obs.percent(reply.get("progress")) == 100):
+        verified = (exact(current, reply) and reply.get("state") == current["state"]
+                    and reply.get("cancel_scope") == scope and reply.get("can_cancel") is True
+                    and obs.percent(reply.get("progress")) != 100)
+        if verified and automatic:
+            try:
+                rotation.arm(center, c, current, entry, reply)
+            except (ValueError, PermissionError):
+                verified = False
+        if not verified:
             # Do not turn a stale or conflicting preflight into permission to stop anything.
+            if automatic:
+                # Commit the break in the observation window even though no
+                # cancellation was made. A later zero starts a new interval.
+                c.execute("UPDATE download_observations SET baseline=0,status='unknown' "
+                          "WHERE task_id=? AND binding=?", (tid, obs.binding(current, entry)))
+                c.execute("DELETE FROM download_lane_samples WHERE user_id=? AND provider=?", (uid, pid))
             if wait := counter(reply.get("retry_after")):
                 c.execute("UPDATE download_observations SET retry_after=? WHERE task_id=?",
                           (min(int(time.time()) + wait, 2**53-1), tid))
@@ -148,11 +161,12 @@ def request(center, uid, tid, *, revision, confirm, confirmation):
             q.check_user(c, uid)
             current = q.get_task(c, uid, tid)
             if (current["revision"] != reserved["revision"] or not _authorized(center, c, current)
+                    or automatic and (center.dispatch._stop.is_set() or not rotation.authorized(c, current, entry))
                     or not obs.linked(c, current, entry)
                     or obs.binding(current, entry) != obs.binding(reserved, entry)):
                 raise ValueError
         answer = center.dispatch.calls.invoke(entry, "cancel", reserved, obs.POLL_TIMEOUT,
-                                              scope=scope, delete_files=False)
+                                              scope=scope, delete_files=False, **({"rotation": True} if automatic else {}))
     except Unavailable:
         answer = {"state": "unavailable"}
     with center.plugins._installation_lock, center.db.user_db() as c:
@@ -162,6 +176,7 @@ def request(center, uid, tid, *, revision, confirm, confirmation):
         center.access._unchanged(pid, entry)
         if current["revision"] == reserved["revision"] and obs.linked(c, current, entry):
             changes = result(c, current, entry, answer)
+            changes = rotation.resolve(c, current, entry, answer, changes)
             if changes and changes["issue"] != current["issue"]:
                 current = q.update(c, current, "cancel_result", **changes)
         return q.present(current)

@@ -29,6 +29,8 @@ export interface QueueAlert {
   expires_at: number;
 }
 export interface DownloadTask {
+  can_compare?: boolean;
+  intermediate?: boolean;
   task_id: string;
   canonical_key: string;
   target_mark?: string;
@@ -149,7 +151,14 @@ export interface BatchChoice {
   options: BatchChoiceOption[];
   last?: { name: string; count: number };
 }
+export interface RotationLane {
+  name: string; provider: string; enabled: boolean; available: boolean;
+  backup: boolean; halted: boolean; revision: string; checking: boolean;
+  busy?: number; waiting?: number; sampled?: number;
+}
+export interface Schedule { groups: Record<string, number>; lanes: RotationLane[] }
 export interface DownloadList {
+  schedule?: Schedule;
   server_time?: number;
   completed_view?: boolean;
   link_shelf?: boolean;
@@ -179,6 +188,13 @@ export function listDownloads(tab: DownloadTab, offset: number, limit = 30, queu
   const queueParam = queue ? '&queue=' + encodeURIComponent(queue) : '';
   return transport.request<DownloadList>(base + '?tab=' + tab + '&offset=' + offset + '&limit=' + limit + queueParam);
 }
+export interface Alternatives {
+  items: { name: string; choice: string }[]; service?: string; folder?: string; confirmed: boolean;
+}
+export const compareLinks = (task: DownloadTask, choice = '') =>
+  send<Alternatives>('/tasks/' + encodeURIComponent(task.task_id) + '/alternatives', { revision: task.revision, choice });
+export const changeRotation = (lane: RotationLane, enabled: boolean, backup: boolean) =>
+  send<RotationLane>('/rotation', { provider: lane.provider, revision: lane.revision, enabled, backup });
 export const changeDownload = (task: DownloadTask, action: DownloadAction) =>
   send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id), { action, revision: task.revision });
 export const currentInventoryMatch = (taskId: string) =>
@@ -353,6 +369,7 @@ export interface TransferRow {
   problem: boolean;
 }
 export interface TransferSnapshot {
+  requires_action?: number;
   user_id: number;
   active: number;
   attention: number;

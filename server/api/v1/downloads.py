@@ -61,6 +61,18 @@ class WorkStatus(_Payload):
     number: str = Field(min_length=1, max_length=180)
 
 
+class AlternateResource(_Payload):
+    revision: int = Field(ge=1, le=2**53-1)
+    choice: str = Field(default="", pattern="^(?:[a-f0-9]{32})?$")
+
+
+class RotationPolicy(_Payload):
+    provider: str = Field(min_length=1, max_length=120)
+    revision: str = Field(min_length=32, max_length=64)
+    enabled: bool = Field(strict=True)
+    backup: bool = Field(strict=True)
+
+
 class TaskAction(_Payload):
     action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check"]
     revision: int = Field(ge=1, le=2**53 - 1)
@@ -212,7 +224,7 @@ def build_downloads_router():
     @router.get("")
     def list_downloads(tab: Literal["active", "review", "completed", "all"] = "active",
                        offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
-                       queue: str = Query("", pattern="^(?:[a-f0-9]{32})?$"),
+                       queue: str = Query("", pattern="^(?:[a-f0-9]{32}|group-[a-z]+)?$"),
                        me=Depends(_session), ctx=Depends(get_ctx)):
         return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset, queue=queue)
 
@@ -230,6 +242,16 @@ def build_downloads_router():
             item = queue.present(dict(row), internal=False)
             return {"task": {key: item.get(key) for key in
                              ("state", "progress", "receipt_uncertain", "migration_hold", "paused")}}
+
+    @router.post("/tasks/{task_id}/alternatives")
+    def rotation_alternatives(task_id: str, data: AlternateResource, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.rotation import compare
+        return compare(ctx.downloads,me.user_id,task_id,**data.model_dump())
+
+    @router.post("/rotation")
+    def rotation_policy(data: RotationPolicy, me=Depends(_writer), ctx=Depends(get_ctx)):
+        from server.downloads.rotation import configure
+        return configure(ctx.downloads, me.user_id, **data.model_dump())
 
     @router.get("/tasks/{task_id}/inventory-match")
     def current_match(task_id: str, me=Depends(_writer), ctx=Depends(get_ctx)):

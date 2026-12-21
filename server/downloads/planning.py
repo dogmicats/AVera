@@ -115,9 +115,10 @@ def display(c, uid, tasks):
         "SELECT i.*,CASE WHEN lower(t.uri) LIKE 'ed2k:%' THEN 'ed2k' "
         "WHEN lower(t.uri) LIKE 'magnet:%' THEN 'magnet' ELSE '' END AS protocol,"
         "t.folder_id='' AND t.request_id='' AND t.remote_id='' AND t.state='waiting_destination' "
-        "AND t.issue='' AND t.migration_hold=0 AND i.folder_name='' AS vacant, r.backup_json, r.rejected_digest "
+        "AND t.issue='' AND t.migration_hold=0 AND i.folder_name='' AS vacant, r.backup_json, r.rejected_digest, d.outcome AS movement "
         "FROM download_intents i JOIN download_tasks t ON t.user_id=i.user_id AND t.task_id=i.task_id "
         "LEFT JOIN download_order_routes r ON r.user_id=i.user_id AND r.task_id=i.task_id "
+        "LEFT JOIN download_rotations d ON d.user_id=i.user_id AND d.task_id=i.task_id "
         "WHERE i.user_id=? AND i.task_id IN (SELECT value FROM json_each(?))",
         (uid, json.dumps(list(index))),
     ):
@@ -126,8 +127,14 @@ def display(c, uid, tasks):
         intent.update(protocol=row["protocol"], explanation=explain(
             row["purpose"], intent["marks"], row["rule"], row["protocol"],
             automatic=row["decision"] == DECISIONS["authorized"], history=True))
-        if row["rejected_digest"]:
-            intent["fallback"] = "首选服务发送前已明确拒收，现由备用服务接收。"
+        if row["movement"] in ("backup","declined","replaced") and row["rejected_digest"]:
+            intent["fallback"] = {
+                "backup": "首选服务已确认停止，本单已转至备用去向。",
+                "declined": "首选服务已停止，备用服务明确拒收，未再次发送。",
+                "replaced": "已按本次确认更换资源，沿用备用去向。",
+            }[row["movement"]]
+        elif row["rejected_digest"]:
+            intent["fallback"] = "首选服务发送前已明确拒收，本单已转至备用去向。"
         elif row["backup_json"] and task["state"] in q.WAIT and row["backup_json"] != "{}":
             intent["fallback"] = order_routes.backup_note(json.loads(row["backup_json"]))
         if row["vacant"] and row["decision"] == DECISIONS["selected"]:

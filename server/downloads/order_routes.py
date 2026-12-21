@@ -141,6 +141,11 @@ def handle_rejection(center, c, task, response):
             or not task["account_ref"] or response["account_ref"] != task["account_ref"]
             or response["request_id"] != task["request_id"] or not center.dispatch._can_send(task, c)):
         return None
+    from server.downloads.rotation import backup_refused
+    return backup_refused(c, task) or _move_to_backup(center, c, task, response["reason"])
+
+
+def _move_to_backup(center, c, task, reason, *, terminated=False):
     uid, tid, pid = task["user_id"], task["task_id"], task["provider"]
     if task["target_mark"]:
         grant = task["upgrade_grant"]
@@ -172,10 +177,11 @@ def handle_rejection(center, c, task, response):
         return None
     # Store the rejection, pin the new receiver, and change the existing task
     # as one transaction. No second job and no fallback on an uncertain result.
-    rejected = digest(pid, task["request_id"], task["account_ref"], task["folder_id"], response["reason"])
+    rejected = digest(pid, task["request_id"], task["account_ref"], task["folder_id"], reason)
     c.execute("UPDATE download_order_routes SET rejected_digest=?,changed_at=? WHERE task_id=? AND user_id=?",
               (rejected, utc_now_iso(), tid, uid))
-    reason_label = ("首选服务发送前明确拒收" if response["reason"] == "unsupported_protocol"
+    reason_label = ("首选服务已确认终止，按原授权由备用服务接管" if terminated else
+                    "首选服务发送前明确拒收" if reason == "unsupported_protocol"
                     else "首选服务提交失败，自动切至备用网盘")
     c.execute("UPDATE download_intents SET folder_key=?,folder_name=?,label=?,rule=?,service=? "
               "WHERE task_id=? AND user_id=?",
@@ -185,7 +191,8 @@ def handle_rejection(center, c, task, response):
     c.execute("INSERT OR REPLACE INTO download_receiver_pins(task_id,provider,revision) VALUES(?,?,?)",
               (tid, provider, target["revision"]))
     ref = recipient["account_ref"]
-    return q.update(c, task, "explicit_refusal", provider=provider, provider_plugin=target["plugin_id"],
+    return q.update(c, task, "backup_after_stop" if terminated else "explicit_refusal",
+                    remote_id="", progress=None, provider=provider, provider_plugin=target["plugin_id"],
                     state=q.prerequisite(c, uid, provider, backup["key"]), issue="", request_id="",
                     account_ref=ref, folder_id=destination(c, uid, provider, ref, backup["key"]),
                     checked_at=int(time.time()), not_before=int(time.time()) + 60)

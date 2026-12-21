@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import nullcontext
 
-from server.downloads import editions, inboxes, observation as obs, order_routes, queue as q, remote_cancel
+from server.downloads import rotation, editions, inboxes, observation as obs, order_routes, queue as q, remote_cancel
 from server.downloads.providers import BOUND, ReceiptCalls, Unavailable, account, call, task_destination
 from server.ingest.inventory import inventory_scope, source_condition
 
@@ -44,11 +44,12 @@ def _progress(value):
 def _receipt(task, answer, *, query):
     """Only a definite refusal before acceptance may go back on the send queue."""
     state, accepted = answer.get("state"), task["remote_id"]
-    if task["account_ref"] != answer.get("account_ref", task["account_ref"]):
+    if (task["account_ref"] != answer.get("account_ref", task["account_ref"])
+            or "request_id" in answer and answer["request_id"] != task.get("request_id")):
         return dict(state="needs_review", issue="")
     if state in TRACKED:
         try:
-            remote = q.identifier(answer.get("remote_id", accepted))
+            remote = q.remote_identifier(answer.get("remote_id", accepted))
         except ValueError:
             return dict(state="needs_review", issue="")
         if accepted and remote != accepted:
@@ -96,6 +97,8 @@ class Dispatch:
                 self._worker = None
         with self._flight_lock:
             sends = list(self._sending.values())
+        if getattr(self, "_rotator", None):
+            sends.append(self._rotator)
         for worker in sends:
             worker.join(max(0, deadline - time.monotonic()))
 
@@ -214,6 +217,14 @@ class Dispatch:
         if not (self.enabled or self.upgrades_only) or self._stop.is_set():
             return 0
         self.center.upgrades.poll()
+        if self.upgrades_only:
+            if background:
+                if not getattr(self, "_rotator", None) or not self._rotator.is_alive():
+                    self._rotator = threading.Thread(target=rotation.service, args=(self.center,),
+                                                     daemon=True, name="download-rotation")
+                    self._rotator.start()
+            else:
+                rotation.service(self.center)
         # Fair across accounts: at most one unsent send per service per cycle
         # (with blocked wait-issues deprioritized behind ready tasks), and up to
         # four least-recently-checked tracked queries per service so large
@@ -372,6 +383,8 @@ class Dispatch:
         with self.db.user_db() as c:
             q.check_user(c, uid)
             task = q.get_task(c, uid, task_id)
+        if task["issue"] == "stopped_verified":
+            return task
         provider = task["provider"]
         access = self.center.access
         query = task["state"] in TRACKED or task["state"] == "needs_review"
@@ -501,6 +514,8 @@ class Dispatch:
                         return _delay(c, task, 300, state=bound["state"], issue="")
                     if not self._can_send(task, c):
                         return task
+                    if entry.get("rotation") and rotation.throttle(c, task, entry):
+                        return _delay(c, task, 60)
                     if entry.get("queue_scope") and obs.queues(c, uid, {provider: entry})[0]:
                         return _delay(c, task, 60)
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
@@ -584,7 +599,10 @@ class Dispatch:
                 stamp = obs.counter(answer["observed_at"])
                 if (not stamp or stamp <= prior["sampled"] or not 0 <= time.time() - stamp <= obs.FRESH):
                     answer = {"state": "unavailable"}
+            if answer.get("state") in obs.LIVE:
+                rotation.record(c, current, entry, answer)
             changes = remote_cancel.result(c, task, entry, answer, query=True)
+            changes = rotation.resolve(c, current, entry, answer, changes)
             if changes is None:
                 changes = _receipt(task, answer, query=True)
             effective = changes.get("state", task["state"])
