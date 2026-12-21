@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import PurePosixPath
 
 from server.domains.creator_visuals import qualified_image
-from server.ingest import cn_archive, cn_directory as directory
+from server.ingest import cn_archive, cn_identity, cn_directory as directory
 from server.ingest.creator_public import recent
 from server.ingest.inventory import source_condition
 
@@ -207,7 +207,8 @@ def read(db, user_id, allowed, visuals, *, admin=False):
         people = []
         profiles_db = conn.execute("SELECT canonical_key, canonical_name, avatar_url, kind, bio, recent_highlights_json "
                               "FROM creator_discover_entries WHERE dismissed=0 AND kind!='cn_studio'").fetchall()
-        verified_images = cn_archive.image_map(conn, visuals, profiles_db)
+        identity_on = directory.get(conn, cn_identity.ENABLED, False)
+        verified_images = cn_identity.image_map(conn, visuals, profiles_db)
         for p in profiles_db:
             if not directory.eligible(" ".join((p["canonical_name"], p["bio"], p["recent_highlights_json"]))):
                 continue
@@ -239,7 +240,7 @@ def read(db, user_id, allowed, visuals, *, admin=False):
             data.append(card(saved["kind"], k, saved["title"], "已收藏 · 本轮未见", heat=0))
     for c in data:
         c["pinned"] = c["key"] in pins
-    return data, dict(enabled=enabled, archive=archive_on,
+    return data, dict(enabled=enabled, archive=archive_on, identity=identity_on,
                       failed=bool(state.get("failed") or archive.get("failed")), progress=report)
 
 

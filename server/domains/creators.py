@@ -2754,7 +2754,7 @@ def discover_popular_creators(
             return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
 
-        from server.ingest.cn_archive import image_map
+        from server.ingest.cn_identity import image_map
         with db.user_db() as user_conn:
             archive = image_map(user_conn, visuals, page)
         for item in page:

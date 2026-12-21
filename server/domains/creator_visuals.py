@@ -345,7 +345,8 @@ class CreatorVisualsService:
             ) for url in (avatar, *json.loads(previews))}
             from server.ingest.cn_directory import INDEX, get
             from server.ingest.cn_archive import INDEX as archive_index
-            for index in (INDEX, archive_index):
+            from server.ingest.cn_identity import INDEX as identity_index
+            for index in (INDEX, archive_index, identity_index):
                 refs.update(r.get("image", "") for r in get(conn, index, {}).get("entries", []))
         for _, length, path in sorted(files):
             if ASSET_PREFIX + path.name in refs or path.name in self._pending_files:
@@ -542,13 +543,14 @@ class CreatorVisualsService:
 
     def _discovery_batch(self):
         from server.domains.cn_assets import batch, busy
-        from server.ingest import cn_directory, cn_archive
+        from server.ingest import cn_directory, cn_archive, cn_identity
         import logging
         def interrupted():
             return self._stop.is_set() or bool(self.warmup and (
                 self.warmup.paused("creators") or
                 (getattr(self.warmup, "is_playing", None) and self.warmup.is_playing())))
-        for task in (lambda: batch(self.db, self.cache_dir.parent, stop=interrupted),
+        for task in (lambda: cn_identity.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
+                     lambda: batch(self.db, self.cache_dir.parent, stop=interrupted),
                      lambda: cn_archive.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
                      lambda: cn_directory.refresh(self.db, self)):
             try:
