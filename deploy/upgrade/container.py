@@ -59,13 +59,27 @@ def _mounts(text, *, inspecting=False):
     return found
 
 
+def _package_user(boot: Path, uid: int, gid: int, account: str | None):
+    """A package owner is permitted only in the dedicated read-only fnOS image."""
+    marker = boot / "fnos.json"
+    if not os.path.lexists(marker):
+        if (uid, gid) != (65532, 65532) or account is not None:
+            raise ValueError("unexpected manager account")
+        return None
+    regular(marker, 128)
+    if (min(uid, gid) <= 0 or 65534 in (uid, gid) or account != f"{uid}:{gid}"
+            or _data(marker) != {"initial": _stamp(_image(boot)[0])}):
+        raise ValueError("unexpected package account")
+    return account
+
+
 def environment(*, inspecting=False):
     if (sys.platform != "linux" or not sys.flags.isolated or not sys.dont_write_bytecode
-            or os.geteuid() != 65532 or os.getegid() != 65532
             or Path(__file__).resolve().parents[2] != BOOT
             or any(os.path.lexists(path) for path in ("/run/docker.sock", "/var/run/docker.sock",
                                                        "/run/containerd/containerd.sock", "/run/podman/podman.sock"))):
         raise ValueError("not the paired image")
+    account = _package_user(BOOT, os.geteuid(), os.getegid(), os.environ.get("AVERA_FNOS_PACKAGE"))
     status = dict(row.split(":", 1) for row in Path("/proc/self/status").read_text().splitlines() if ":" in row)
     if (int(status["NoNewPrivs"]) != 1 or int(status["CapEff"], 16)
             or int(status["CapPrm"], 16) or int(status["CapBnd"], 16)):
@@ -74,14 +88,19 @@ def environment(*, inspecting=False):
     for path in (STATE, MEDIA, BOOT):
         if path.resolve() != path or not path.is_dir():
             raise ValueError("placement")
-    if STATE.stat().st_uid != os.geteuid() or STATE.stat().st_mode & 0o077:
+    owner = STATE.stat()
+    if (owner.st_uid != os.geteuid() or owner.st_mode & 0o077
+            or account is not None and owner.st_gid != os.getegid()):
         raise ValueError("state ownership")
     media = MEDIA.stat()
     if not os.access(MEDIA, os.R_OK | os.X_OK):
         raise ValueError("unavailable media")
     # Keep no host paths in the record. Detect substitution without scanning
     # directories, opening a media file or assuming that an empty root is gone.
-    return _stamp([mounts[MEDIA.as_posix()][1:], media.st_ino])
+    identity = [mounts[MEDIA.as_posix()][1:], media.st_ino]
+    if account is not None:
+        identity.append(account)
+    return _stamp(identity)
 
 
 def _image(boot):

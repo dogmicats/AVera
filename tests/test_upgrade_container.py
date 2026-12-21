@@ -15,7 +15,7 @@ from test_upgrade_supervisor import update as update
 from tools.build_managed_container import prepare
 
 
-def bundle(origin, arch):
+def bundle(origin, arch, *, version="1.0-test"):
     key = Ed25519PrivateKey.generate()
     original = Path(__file__).resolve().parents[1]
     origin.mkdir()
@@ -23,12 +23,12 @@ def bundle(origin, arch):
         for name in ("server/__init__.py", "server/upgrade_wire.py", "server/upgrade_enrollment.py"):
             archive.write(original / name, name)
         archive.writestr("server/app.py", "# fixture")
-        archive.writestr("VERSION", "1.0-test")
+        archive.writestr("VERSION", version)
         for name in ("index.html", "assets/avera-app.css", "assets/avera-app.js"):
             archive.writestr("apps/web/dist/" + name, "test")
     target = digest(origin / "edition.zip")
     (origin / "edition.zip").rename(origin / (target + ".zip"))
-    doc = dict(product="AVera", target=target, arch=arch, version="1.0-test", format="avera-app-v1",
+    doc = dict(product="AVera", target=target, arch=arch, version=version, format="avera-app-v1",
                schema=dict(user=1, catalog=1), notes="", expires=int(time.time()) + 1200)
     doc["from"] = []
     raw = json.dumps(doc).encode()

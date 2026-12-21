@@ -40,11 +40,14 @@ def _copy(src: Path, dest: Path):
         shutil.copyfileobj(incoming, outgoing)
 
 
-def prepare(output: Path, repo: Path, key: bytes, target: str, arch: str, feed: str | None):
+def prepare(output: Path, repo: Path, key: bytes, target: str, arch: str, feed: str | None,
+            *, fnos: bool = False):
     if output.exists() or output.resolve() != output or not output.parent.is_dir():
         raise ValueError("Choose a new build directory")
     if arch not in ("linux-x86_64-py312", "linux-aarch64-py312"):
         raise ValueError("Unsupported image architecture")
+    if fnos and arch != "linux-x86_64-py312":
+        raise ValueError("The fnOS package is for x86_64 only")
     if feed is not None:
         location(feed)
     verifier = Ed25519PublicKey.from_public_bytes(key)
@@ -72,6 +75,9 @@ def prepare(output: Path, repo: Path, key: bytes, target: str, arch: str, feed: 
         config = dict(format="avera-container-v1", target=target, key=hashlib.sha256(key).hexdigest(),
                       feed=feed, offline=feed is None)
         (boot / "initial.json").write_text(json.dumps(config), encoding="ascii")
+        if fnos:
+            # Only this immutable image can accept an fnOS package account.
+            (boot / "fnos.json").write_text(json.dumps({"initial": _stamp(config)}), encoding="ascii")
         (boot / "release.pub").write_bytes(key)
         (context / "fresh.json").write_text(json.dumps({"initial": _stamp(config)}), encoding="ascii")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]
@@ -90,7 +96,8 @@ if __name__ == "__main__":
     parser.add_argument("--edition", required=True)
     parser.add_argument("--platform", required=True, choices=("amd64", "arm64"))
     parser.add_argument("--feed", required=True)
+    parser.add_argument("--fnos", action="store_true", help="Build the separate fnOS manager image")
     args = parser.parse_args()
     architecture = "linux-" + {"amd64": "x86_64", "arm64": "aarch64"}[args.platform] + "-py312"
     prepare(args.output.absolute(), args.repository.resolve(strict=True),
-            args.public_key.read_bytes(), args.edition, architecture, args.feed)
+            args.public_key.read_bytes(), args.edition, architecture, args.feed, fnos=args.fnos)
