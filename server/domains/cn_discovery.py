@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import PurePosixPath
 
 from server.domains.creator_visuals import qualified_image
-from server.ingest import cn_directory as directory
+from server.ingest import cn_archive, cn_directory as directory
 from server.ingest.creator_public import recent
 from server.ingest.inventory import source_condition
 
@@ -202,29 +202,45 @@ def read(db, user_id, allowed, visuals, *, admin=False):
         sources = list(publications(recent(conn)))
         enabled = directory.get(conn, directory.ENABLED, False)
         state = directory.get(conn, directory.INDEX, {}) if enabled else {}
+        archive_on = directory.get(conn, cn_archive.ENABLED, False)
+        archive = directory.get(conn, cn_archive.INDEX, {}) if archive_on else {}
         people = []
-        for p in conn.execute("SELECT canonical_key, canonical_name, avatar_url, kind, bio, recent_highlights_json "
-                              "FROM creator_discover_entries WHERE dismissed=0 AND kind!='cn_studio'"):
+        profiles_db = conn.execute("SELECT canonical_key, canonical_name, avatar_url, kind, bio, recent_highlights_json "
+                              "FROM creator_discover_entries WHERE dismissed=0 AND kind!='cn_studio'").fetchall()
+        verified_images = cn_archive.image_map(conn, visuals, profiles_db)
+        for p in profiles_db:
             if not directory.eligible(" ".join((p["canonical_name"], p["bio"], p["recent_highlights_json"]))):
                 continue
             entry = card("person", uid("person", p["canonical_key"]), p["canonical_name"], "创作者", heat=0)
             if qualified_image(p["avatar_url"], p["canonical_key"]) and visuals and visuals.cached_path(p["avatar_url"]):
                 entry["images"] = [p["avatar_url"]]
+            elif p["canonical_key"] in verified_images:
+                entry["images"] = [verified_images[p["canonical_key"]]]
             people.append(entry)
         digests = directory.get(conn, "cn_equality_v1", {})
         report = directory.get(conn, "cn_frame_progress", {}) if admin else {}
     data = list(profiles(state, visuals)) + sources + people
+    if archive.get("success", 0) >= time.time() - 7 * 86400 and visuals:
+        for record in archive.get("entries", []):
+            if qualified_image(record["image"], record["id"]) and visuals.cached_path(record["image"]):
+                entry = card("account", uid("account", record["id"]), record["name"],
+                             "X 归档 · @" + record["handle"], heat=0, role=False,
+                             url="https://x.com/i/user/" + record["id"][2:])
+                entry["images"] = [record["image"]]
+                data.append(entry)
     data.extend(local_cards(rows, lambda group: verified_group(group, digests), hints, pins))
     # Local rows are reconstructed on every read: never persist their titles or art in user settings.
     known = {c["key"] for c in data}
     for k, saved in pins.items():
-        if k not in known and enabled and k.startswith("account-") and saved.get("url"):
+        if (k not in known and enabled and k.startswith("account-")
+                and saved.get("url","").startswith("https://bsky.app/profile/did:plc:")):
             data.append(card("account", k, saved["title"], "已收藏 · 暂无更新", url=saved["url"], heat=0))
         if k not in known and k.startswith("pub-") and saved and directory.eligible(saved["title"]):
             data.append(card(saved["kind"], k, saved["title"], "已收藏 · 本轮未见", heat=0))
     for c in data:
         c["pinned"] = c["key"] in pins
-    return data, dict(enabled=enabled, failed=bool(state.get("failed")), progress=report)
+    return data, dict(enabled=enabled, archive=archive_on,
+                      failed=bool(state.get("failed") or archive.get("failed")), progress=report)
 
 
 def page(data, tab, offset, limit, shuffle, q):

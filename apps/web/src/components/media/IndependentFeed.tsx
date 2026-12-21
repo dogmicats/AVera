@@ -13,7 +13,7 @@ const tabs = [
 const pill = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs border border-[var(--stroke)] hover:border-[var(--accent)] transition-colors';
 type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; members:number[];
   pinned:boolean; url?:string; role?:boolean };
-type Stream = { items:Entry[]; total:number; enabled:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
+type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
 
 export function Pin({id, saved}: {id:string; saved:boolean}) {
   const qc = useQueryClient();
@@ -35,6 +35,7 @@ export function IndependentFeed({admin, viewer, children}: {
   admin:boolean; viewer:string; children:(category:string, name:string)=>React.ReactNode;
 }) {
   const navigate=useNavigate();
+  const qc=useQueryClient();
   const [tab,setTab]=useState('people');
   const [name,setName]=useState('');
   const [shuffle,setShuffle]=useState(0);
@@ -51,8 +52,12 @@ export function IndependentFeed({admin, viewer, children}: {
     refetchInterval: query=>tab==='account' && query.state.data?.updating ? 4000 : false,
   });
   const config=useMutation({
-    mutationFn:()=>transport.request(base+'directory',{method:'POST',body:JSON.stringify({enabled:!data?.enabled})}),
-    onSuccess:()=>refetch(),
+    mutationFn:(source:'bluesky'|'x')=>transport.request(base+'directory',{
+      method:'POST',body:JSON.stringify({source,enabled:source==='x'?!data?.archive:!data?.enabled})}),
+    onSuccess:async ()=>{
+      setOffset(0);
+      await Promise.all(['cn-feed','v1-creator-discover'].map(key=>qc.invalidateQueries({queryKey:[key]})));
+    },
   });
   function switchTab(next:string, query='') {
     setTab(next); setName(query); setShuffle(0); setOffset(0); setOpened(''); setText(''); setRole(false);
@@ -76,17 +81,21 @@ export function IndependentFeed({admin, viewer, children}: {
           <Shuffle size={14}/>换一批</button>}
       </div>
       {admin&&tab==='account'&&data&&<details className="text-xs text-[var(--text-dim)]">
-        <summary className="cursor-pointer">公开账号来源 · {data.enabled?'已开启':'未开启'}</summary>
-        <p className="my-2">通过 Bluesky 公开资料发现新账号。仅使用固定关键词，不上传片库或个人搜索记录。随榜单更新。</p>
-        <button disabled={config.isPending} className={pill} onClick={()=>config.mutate()}>{data.enabled?'关闭来源':'开启并检查'}</button>
+        <summary className="cursor-pointer">公开账号来源 · {data.enabled||data.archive?'已开启':'未开启'}</summary>
+        <p className="my-2">随榜单检查新账号和头像。片库和个人搜索记录留在本机。X 使用女菩萨公开归档，资料可能有延迟。</p>
+        <div className="flex flex-wrap gap-2">
+          <button disabled={config.isPending} className={pill} onClick={()=>config.mutate('bluesky')}>{data.enabled?'关闭':'开启'} Bluesky</button>
+          <button disabled={config.isPending} className={pill} onClick={()=>config.mutate('x')}>{data.archive?'关闭':'开启'} X 归档</button>
+        </div>
         {config.isError&&<span role="alert"> 保存失败，请稍后重试</span>}
       </details>}
+      {tab==='account'&&data?.deferred&&(data.enabled||data.archive)&&<p role="status">已暂停补图，下一轮榜单更新时自动重试。</p>}
       {tab==='account'&&data?.updating&&<p role="status">正在检查新账号和头像…</p>}
       {tab==='account'&&!data?.updating&&data?.failed&&<p role="status">暂时无法更新，保留上次结果。</p>}
       {isError?<button className={pill} onClick={()=>void refetch()}>加载失败，重试</button>:isLoading?<p>正在整理…</p>:
         !data?.total?<p className="text-sm text-[var(--text-dim)] py-10 text-center">
           {tab==='saved'?'收藏创作者或作品后，可在这里找回。':tab==='match'?'当前范围没有同名同大小的作品。':
-           tab==='account'&&!data?.enabled?'暂未开启公开账号来源。':'暂时没有匹配的内容。'}</p>:<>
+           tab==='account'&&!data?.enabled&&!data?.archive?'暂未开启公开账号来源。':'暂时没有匹配的内容。'}</p>:<>
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
           {data.items.map(item=><article key={item.key} className="glass-card overflow-hidden flex flex-col min-w-0">
             {item.images.length>0&&<div className="flex aspect-[2/1] overflow-hidden">
