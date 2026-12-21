@@ -195,6 +195,9 @@ class AppContext:
             caretaker=self.caretaker,
             proxy_router=self.proxy_router,
             sniffer=self.sniffer,
+            scraper=self.scraper,
+            subtitles=self.subtitles,
+            search_curate=self.search_curate,
         )
         self.plugins.creator_trends_ingestor = partial(
             ingest_creator_trends, self.db, llm=self.llm, visuals=self.creator_visuals,
@@ -293,6 +296,7 @@ class AppContext:
         self.lib_housekeeping = LibraryHousekeepingService(self.db)
         self.jvedio = JvedioImporter(self.db)
         self.mirrors = MirrorPoolManager(self.db, proxy_router=self.proxy_router)
+        self.scraper.mirrors = self.mirrors
 
         # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
         for svc in (
@@ -318,6 +322,7 @@ class AppContext:
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
         setattr(self.caretaker, "path_mapper", self.path_mapper)
+        setattr(self.caretaker, "media_exp", self.media_exp)
         setattr(self.search_curate, "scraper", self.scraper)
         setattr(self.search_curate, "proxy_router", self.proxy_router)
         setattr(self.search_curate, "mirrors", self.mirrors)
@@ -328,6 +333,10 @@ class AppContext:
         self.search_curate.creator_sniffer = self.sniffer
         self.search_curate.plugin_manager = self.plugins
         setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)
+        setattr(self.ingest_pipeline, "media_exp", self.media_exp)
+        from server.media.cloud_cover_drip import CloudCoverDripWorker
+
+        self.cloud_cover_drip = CloudCoverDripWorker(self.db, self.media_exp)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
 
     def reload_path_mappings(self) -> None:

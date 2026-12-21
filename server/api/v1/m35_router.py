@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import threading
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -47,6 +48,42 @@ def _sign_fn(ctx: AppContext):
 
 def _sign_play_fn(ctx: AppContext):
     return lambda sid: ctx.sign_media_urls(0, source_id=sid)
+
+
+def _subtitle_autopilot_job(ctx: AppContext) -> dict[str, Any]:
+    for job in ctx.caretaker.list_jobs():
+        if str(job.get("job_id") or "") == "subtitle_backfill":
+            return job
+    return {}
+
+
+def _subtitle_autopilot_state(ctx: AppContext) -> dict[str, Any]:
+    job = _subtitle_autopilot_job(ctx)
+    health = ctx.subtitles.health_scan(limit=1, status="none", scope="owned", include_cooldown=False)
+    raw_mode = str(job.get("schedule_mode") or "night_only")
+    schedule_mode = "auto" if raw_mode == "immediate" else raw_mode
+    last_run_at = str(job.get("last_run_at") or "")
+    last_ok_at = str(job.get("last_ok_at") or "")
+    last_error = str(job.get("last_error") or "")
+    if last_error and last_run_at and last_run_at != last_ok_at:
+        last_status = "failed"
+    elif last_run_at:
+        last_status = "ok"
+    else:
+        last_status = "never"
+    thread = getattr(ctx, "_subtitle_autopilot_thread", None)
+    return {
+        "enabled": bool(job.get("enabled")),
+        "schedule_mode": schedule_mode,
+        "last_run_at": last_run_at,
+        "last_status": str(job.get("last_status") or last_status),
+        "last_summary": str(job.get("last_summary") or ""),
+        "stats": job.get("stats") or {},
+        "running": bool(thread is not None and thread.is_alive()),
+        "actionable_missing": int(health.get("actionable_missing") or 0),
+        "cooldown_count": int(health.get("cooldown_count") or 0),
+        "excluded_no_source": int(health.get("excluded_no_source") or 0),
+    }
 
 
 def build_m35_router() -> APIRouter:
@@ -891,10 +928,64 @@ def build_m35_router() -> APIRouter:
         q: str = "",
         status: str = "",
         content_type: str = "",
+        scope: str = "all",
+        include_cooldown: bool = True,
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
+        return ctx.subtitles.health_scan(
+            limit=limit, offset=offset, q=q, status=status, content_type=content_type,
+            scope=scope, include_cooldown=include_cooldown,
+        )
+
+    @router.get("/subtitles/autopilot")
+    def v1_sub_autopilot(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return _subtitle_autopilot_state(ctx)
+
+    @router.post("/subtitles/autopilot")
+    async def v1_sub_autopilot_update(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        updates: dict[str, Any] = {}
+        if body.get("enabled") is not None:
+            updates["enabled"] = bool(body.get("enabled"))
+        raw_mode = str(body.get("schedule_mode") or "").strip().lower()
+        if raw_mode in ("auto", "immediate", "night_only", "manual"):
+            updates["schedule_mode"] = raw_mode
+        if updates:
+            try:
+                ctx.caretaker.update_job_config("subtitle_backfill", **updates)
+            except (ValueError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        cooldown_cleared = 0
+        if bool(body.get("reset_cooldown")):
+            cooldown_cleared = ctx.subtitles.clear_subtitle_cooldown()
+        run_started = False
+        if bool(body.get("run_now")):
+            existing = getattr(ctx, "_subtitle_autopilot_thread", None)
+            if existing is None or not existing.is_alive():
+                def _run_backfill() -> None:
+                    try:
+                        ctx.caretaker.run_job("subtitle_backfill")
+                    except Exception:
+                        pass
+
+                thread = threading.Thread(target=_run_backfill, name="avera-subtitle-autopilot", daemon=True)
+                setattr(ctx, "_subtitle_autopilot_thread", thread)
+                thread.start()
+                run_started = True
+        state = _subtitle_autopilot_state(ctx)
+        state["cooldown_cleared"] = int(cooldown_cleared)
+        state["run_started"] = run_started
+        return state
 
     @router.get("/subtitles/queue")
     def v1_sub_queue(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1225,6 +1316,23 @@ def build_m35_router() -> APIRouter:
         if not p:
             raise HTTPException(status_code=404, detail="Temp cover not ready")
         return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+    @router.post("/media/tempcover/{item_id}/capture")
+    async def v1_media_tempcover_capture(
+        item_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Save a zero-extra-cloud-cost frame captured from the user's player as fallback cover."""
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        ck = str(row["canonical_key"])
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        raw = await request.body()
+        return ctx.media_exp.save_captured_temp_cover(ck, raw, user_id=principal.user_id)
 
     @router.get("/media/studio-logo/{fid}")
     def v1_media_studio_logo(fid: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:

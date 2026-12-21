@@ -1468,6 +1468,7 @@ def build_v1_router() -> APIRouter:
     def scan_library(
         library_key: str,
         limit: int = Query(default=0, ge=0),
+        async_mode: bool = Query(default=False),
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
@@ -1483,32 +1484,61 @@ def build_v1_router() -> APIRouter:
             is_cloud = is_library_cloud_mount(ctx.db, library_key)
             if not is_cloud and not ctx.ingest_pipeline.claim_local_scan(library_key):
                 raise HTTPException(status_code=409, detail="这个片库正在扫描中，可以先去片库查看已发现的影片。")
-            try:
-                prev_mtimes = ctx.ingest_pipeline._load_dir_mtimes(library_key) if is_cloud else None
-                res = ctx.local_provider.scan_library(
-                    library_key,
-                    lib["root_path"],
-                    provider_name=provider,
-                    limit=eff_limit,
-                    prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
-                    is_cloud_mount=is_cloud,
-                    default_content_type=str(cfg.get("default_content_type") or ""),
-                )
-                if res.get("ok") and res.get("dir_mtimes"):
-                    ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
-                enq = ctx.ingest_pipeline.enqueue_from_scan(res)
-                res["pipeline_enqueued"] = int(enq["enqueued"])
-                if not is_cloud:
-                    ctx.ingest_pipeline.record_local_result(library_key, res)
-            finally:
-                if not is_cloud:
-                    ctx.ingest_pipeline.release_local_scan(library_key)
-            try:
-                if res.get("new_canonical_keys") or res.get("healed_moved_files"):
-                    ctx.smart_groups.recompute_all()
-            except Exception:
-                pass
-            return res
+
+            def _run_local_scan() -> dict[str, Any]:
+                try:
+                    prev_mtimes = ctx.ingest_pipeline._load_dir_mtimes(library_key) if is_cloud else None
+                    if not is_cloud:
+                        ctx.ingest_pipeline._monitor_update(library_key, "local_realtime", "scanning")
+                    res = ctx.local_provider.scan_library(
+                        library_key,
+                        lib["root_path"],
+                        provider_name=provider,
+                        limit=eff_limit,
+                        prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
+                        is_cloud_mount=is_cloud,
+                        default_content_type=str(cfg.get("default_content_type") or ""),
+                    )
+                    if res.get("ok") and res.get("dir_mtimes"):
+                        ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
+                    enq = ctx.ingest_pipeline.enqueue_from_scan(res)
+                    res["pipeline_enqueued"] = int(enq["enqueued"])
+                    if not is_cloud:
+                        ctx.ingest_pipeline.record_local_result(library_key, res)
+                    try:
+                        if res.get("new_canonical_keys") or res.get("healed_moved_files"):
+                            ctx.smart_groups.recompute_all()
+                    except Exception:
+                        pass
+                    return res
+                except Exception as exc:
+                    if not is_cloud:
+                        ctx.ingest_pipeline._monitor_update(
+                            library_key, "local_realtime", "error", error=f"本地扫描失败：{exc}",
+                        )
+                    raise
+                finally:
+                    if not is_cloud:
+                        ctx.ingest_pipeline.release_local_scan(library_key)
+
+            if async_mode and not is_cloud:
+                import threading as _threading
+
+                def _bg_worker() -> None:
+                    try:
+                        _run_local_scan()
+                    except Exception:
+                        pass
+
+                _threading.Thread(target=_bg_worker, name=f"avera-scan-{library_key}", daemon=True).start()
+                return {
+                    "ok": True,
+                    "async_started": True,
+                    "library_key": library_key,
+                    "message": "已在后台开始全量扫描，新发现的影片会陆续自动入库。",
+                }
+
+            return _run_local_scan()
         if provider in ("emby", "jellyfin"):
             return ctx.emby_provider.sync_library(
                 library_key=library_key,

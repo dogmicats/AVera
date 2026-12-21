@@ -601,12 +601,17 @@ def build_compat_router() -> APIRouter:
                     f"/api/user/items/{iid}/live-cover?variant={variant}&once=1&v={revision}"
                 )
 
+        try:
+            daily_batch = max(0, min(999, int(qp.get("daily_batch") or 0)))
+        except (TypeError, ValueError):
+            daily_batch = 0
         daily_recs = ctx.search_curate.build_daily_recommendations(
             user_id=principal.user_id,
             limit=12,
             preset=dcfg["preset"],
             explore_ratio=dcfg["explore_ratio"],
             allowed_library_keys=allowed_libs,
+            batch=daily_batch,
         )
         daily_cards: list[dict[str, Any]] = []
         if daily_recs:

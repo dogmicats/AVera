@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -160,6 +160,16 @@ class WaitTarget(BaseModel, extra="forbid"):
     require_local: bool = False
     min_resolution: Literal[0, 720, 1080, 2160] = 0
     subtitled: bool = False
+    min_edition: Literal["", "cracked", "ltx", "uncensored"] = ""
+
+
+def _dump_wait_target(target: WaitTarget | None) -> dict[str, Any] | None:
+    if target is None:
+        return None
+    data = target.model_dump()
+    if not data.get("min_edition"):
+        data.pop("min_edition", None)
+    return data
 
 
 class PoolTargetPayload(BaseModel, extra="forbid"):
@@ -401,9 +411,13 @@ def build_m3_router() -> APIRouter:
     @router.get("/subtitles/health")
     def subtitles_health(
         limit: int = 100, offset: int = 0, q: str = "", status: str = "", content_type: str = "",
+        scope: str = "all", include_cooldown: bool = True,
         _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
+        return ctx.subtitles.health_scan(
+            limit=limit, offset=offset, q=q, status=status, content_type=content_type,
+            scope=scope, include_cooldown=include_cooldown,
+        )
 
     # --- 1. Dynamic Ambient Glass (OKLCH Palette) ---
 
@@ -1213,12 +1227,17 @@ def build_m3_router() -> APIRouter:
 
     # --- 6. Library Caretaker & SLA Watchdog ---
 
+    def require_job_access(ctx, user, job_id):
+        from server.ingest.source_health import may_manage
+        if not may_manage(ctx.db, ctx.plugins, user.user_id, job_id):
+            raise HTTPException(404, "没有可访问的来源。")
+
     @router.get("/caretaker/digest")
     def caretaker_digest(
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.caretaker.get_digest()
+        return ctx.caretaker.get_digest(user_id=_user.user_id)
 
     @router.put("/caretaker/jobs/{job_id}")
     def caretaker_update_job(
@@ -1227,6 +1246,7 @@ def build_m3_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        require_job_access(ctx, _admin, job_id)
         try:
             return ctx.caretaker.update_job_config(
                 job_id,
@@ -1243,6 +1263,7 @@ def build_m3_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        require_job_access(ctx, _admin, job_id)
         try:
             return ctx.caretaker.run_job(job_id)
         except FileNotFoundError as exc:
@@ -1254,6 +1275,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        require_job_access(ctx, _user, payload.job_id)
         return ctx.caretaker.record_external_heartbeat(
             job_id=payload.job_id,
             name=payload.name,
@@ -1271,7 +1293,9 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            return ctx.caretaker.get_sanitized_incident(incident_id)
+            details = ctx.caretaker.get_sanitized_incident(incident_id)
+            require_job_access(ctx, _admin, details["job_id"])
+            return details
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1389,7 +1413,7 @@ def build_m3_router() -> APIRouter:
         try:
             return ctx.pool.decide(card["id"] or 0, payload.decision, revision=payload.revision,
                                    user_id=principal.user_id, library=(card["work"]["item_id"], card["canonical_key"]),
-                                   target=payload.target.model_dump() if payload.target is not None else None)
+                                   target=_dump_wait_target(payload.target))
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
@@ -1422,6 +1446,96 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(403, str(error)) from error
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
+
+    @router.post("/pool/intake/sync")
+    def sync_intake_feed(
+        response: Response,
+        body: dict[str, Any] | None = Body(default=None),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号同步来源。")
+        response.headers["Cache-Control"] = "private, no-store"
+        req = body if isinstance(body, dict) else {}
+        job_id = str(req.get("job_id") or "").strip()
+        actor_name = str(req.get("actor_name") or "").strip()
+        schedule_mode = str(req.get("schedule_mode") or "").strip()
+        sla_minutes = req.get("sla_minutes")
+        run_now = bool(req.get("run_now", True))
+
+        if job_id:
+            if not principal.is_admin:
+                raise HTTPException(403, "只有管理员可同步或修改旁挂插件来源。")
+            if not ctx.plugins.has_schedule(job_id):
+                raise HTTPException(404, "未找到对应的订阅源同步任务。")
+            require_job_access(ctx, principal, job_id)
+            if schedule_mode or sla_minutes is not None:
+                eff_sla = max(15, min(1440, int(sla_minutes))) if sla_minutes is not None else None
+                try:
+                    ctx.caretaker.update_job_config(
+                        job_id,
+                        schedule_mode=schedule_mode or None,
+                        sla_minutes=eff_sla,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            run_res: dict[str, Any] = {}
+            if run_now:
+                run_res = ctx.caretaker.run_job(job_id)
+            with ctx.db.user_db() as uconn:
+                row = uconn.execute(
+                    "SELECT job_id,schedule_mode,sla_minutes,state,last_run_at,last_ok_at,last_summary,last_error "
+                    "FROM caretaker_jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+            job_d = dict(row) if row else {"job_id": job_id}
+            from server.ingest import source_health
+            extra = {}
+            source = source_health.bindings(ctx.plugins).get(job_id)
+            if source:
+                require_job_access(ctx, principal, job_id)
+                with ctx.db.user_db() as uconn:
+                    current = uconn.execute("SELECT * FROM caretaker_jobs WHERE job_id=?", (job_id,)).fetchone()
+                    health = source_health.status(uconn, source, principal.user_id, current)
+                extra["health"] = health
+                job_d["last_ok_at"] = health["source_ok_at"]
+            return {
+                **extra,
+                "ok": bool(run_res.get("ok", True)) if run_now else True,
+                "kind": "plugin_job",
+                "job_id": job_id,
+                "summary": str(run_res.get("summary") or job_d.get("last_summary") or ""),
+                "error": str(run_res.get("error") or job_d.get("last_error") or ""),
+                "last_sync_at": job_d.get("last_run_at") or "",
+                "last_ok_at": job_d.get("last_ok_at") or "",
+                "schedule_mode": job_d.get("schedule_mode") or "",
+                "sla_minutes": int(job_d.get("sla_minutes") or 0),
+                "state": job_d.get("state") or "healthy",
+            }
+
+        if actor_name:
+            aid = 0
+            with ctx.db.catalog_db() as cconn:
+                r = cconn.execute(
+                    "SELECT id FROM actors WHERE lower(canonical_name)=lower(?) LIMIT 1",
+                    (actor_name,),
+                ).fetchone()
+                if r:
+                    aid = int(r["id"])
+            res = ctx.search_curate.start_radar_sync_bg(
+                user_id=principal.user_id,
+                actor_id=aid if aid > 0 else None,
+                pool_service=ctx.pool,
+            )
+            return {
+                "ok": bool(res.get("ok", True)),
+                "kind": "actor_radar",
+                "actor_name": actor_name,
+                "summary": f"已触发「{actor_name}」追更同步" if res.get("ok", True) else "当前正在同步中，请稍候",
+            }
+
+        raise HTTPException(400, "请指定要同步的订阅来源。")
 
     @router.post("/pool/review")
     def work_review(payload: PoolReviewRequest, principal: AuthPrincipal = Depends(require_admin),
@@ -1479,12 +1593,14 @@ def build_m3_router() -> APIRouter:
         limit: int = Query(default=80, ge=1, le=200),
         offset: int = Query(default=0, ge=0, le=2147483647),
         search: str = Query(default="", max_length=96),
+        actor_id: int = Query(default=0, ge=0, le=2147483647),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
         return ctx.pool.list_pool(
-            source_channel=source_channel, state=state, limit=limit, offset=offset, search=search, user_id=principal.user_id
+            source_channel=source_channel, state=state, limit=limit, offset=offset,
+            search=search, actor_id=actor_id, user_id=principal.user_id,
         )
 
     @router.post("/pool/import-batch")
@@ -1577,11 +1693,133 @@ def build_m3_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/pool/items/{item_id}/sniff")
+    def sniff_pool_item(
+        item_id: int,
+        response: Response,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.ingest.work_cards import listing, link_matches_wait_target
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录本人的账号后再嗅探资源。")
+        response.headers["Cache-Control"] = "private, no-store"
+        with ctx.db.user_db() as c:
+            row = c.execute(
+                "SELECT canonical_key, decision, meta_json FROM subscription_pool_items WHERE id=? AND user_id=?",
+                (item_id, principal.user_id),
+            ).fetchone()
+            if not row or row["decision"] == "tombstoned":
+                raise HTTPException(404, "找不到这条作品记录。")
+            ck = row["canonical_key"]
+            meta = json.loads(row["meta_json"] or "{}")
+            wait_target = meta.get("wait_target")
+            rel = str(meta.get("release_date") or "")
+            if not rel:
+                rc = c.execute(
+                    "SELECT data_json FROM work_review_cache WHERE user_id=? AND canonical_key=?",
+                    (principal.user_id, ck),
+                ).fetchone()
+                if rc:
+                    rel = str(json.loads(rc["data_json"] or "{}").get("release_date") or "")
+        sniff_res = ctx.sniffer.sniff_for_item(ck, release_date=rel, user_id=principal.user_id)
+        try:
+            ranked = listing(ctx.pool, principal.user_id, "", "", 1, 0, "", reveal=item_id)["items"]
+        except LookupError:
+            ranked = []
+        avail_marks = list(dict.fromkeys(m for it in ranked for m in (it.get("marks") or [])))
+        cracked_cnt = sum(1 for it in ranked if set(it.get("marks") or ()) & {"破解", "LTX", "流出", "无码"})
+        match_cnt = sum(1 for it in ranked if link_matches_wait_target(it.get("marks") or [], wait_target))
+        if sniff_res.get("skipped_unreleased"):
+            res_state = "upcoming"
+        elif ranked:
+            res_state = "ready" if (not wait_target or match_cnt > 0) else "edition_missing"
+        elif sniff_res.get("sniff_status") == "error":
+            res_state = "unsearched"
+        else:
+            res_state = "searched_empty"
+        return {
+            "ok": True,
+            "canonical_key": ck,
+            "items": ranked,
+            "resource_count": len(ranked),
+            "cracked_resource_count": cracked_cnt,
+            "matching_resource_count": match_cnt,
+            "available_marks": avail_marks,
+            "resource_state": res_state,
+            "sniffed_at": sniff_res.get("sniffed_at") or "",
+            "skipped_unreleased": bool(sniff_res.get("skipped_unreleased")),
+            "failed_sources": sniff_res.get("failed_sources") or [],
+        }
+
+    @router.post("/pool/wanted/recheck")
+    def recheck_wanted_pool(
+        response: Response,
+        limit: int = Query(default=6, ge=1, le=12),
+        body: dict[str, Any] | None = Body(default=None),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from datetime import datetime, timedelta, timezone
+        from server.ingest.work_cards import listing, link_matches_wait_target
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录本人的账号后再复查盯源。")
+        response.headers["Cache-Control"] = "private, no-store"
+        eff_limit = limit
+        if isinstance(body, dict) and isinstance(body.get("limit"), int):
+            eff_limit = max(1, min(12, int(body["limit"])))
+        wanted_res = ctx.pool.list_pool(state="wanted", limit=100, user_id=principal.user_id)
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+        candidates = []
+        skipped_cooldown = 0
+        for it in wanted_res.get("items") or []:
+            work = it.get("work") or {}
+            if it.get("target_met"):
+                continue
+            rstate = work.get("resource_state") or ""
+            if rstate in ("ready", "upcoming"):
+                continue
+            sniffed_at = work.get("sniffed_at") or ""
+            if sniffed_at and sniffed_at > cutoff:
+                skipped_cooldown += 1
+                continue
+            candidates.append(it)
+            if len(candidates) >= eff_limit:
+                break
+        checked_items = []
+        newly_matched = 0
+        for it in candidates:
+            ck = it["canonical_key"]
+            rel = str(it.get("release_date") or "")
+            ctx.sniffer.sniff_for_item(ck, release_date=rel, user_id=principal.user_id)
+            try:
+                ranked = listing(ctx.pool, principal.user_id, "", "", 1, 0, "", reveal=it["id"])["items"]
+            except LookupError:
+                ranked = []
+            wait_target = it.get("wait_target")
+            match_cnt = sum(1 for r in ranked if link_matches_wait_target(r.get("marks") or [], wait_target))
+            if match_cnt > 0:
+                newly_matched += 1
+            checked_items.append({
+                "id": it["id"],
+                "canonical_key": ck,
+                "resource_count": len(ranked),
+                "matching_resource_count": match_cnt,
+            })
+        return {
+            "ok": True,
+            "checked": len(checked_items),
+            "newly_matched": newly_matched,
+            "still_waiting": max(0, len(checked_items) - newly_matched),
+            "skipped_cooldown": skipped_cooldown,
+            "items": checked_items,
+        }
+
     @router.put("/pool/items/{item_id}/target")
     def set_pool_target(item_id: int, payload: PoolTargetPayload, principal: AuthPrincipal = Depends(require_user),
                         ctx: AppContext = Depends(get_ctx)) -> dict:
         try:
-            target = payload.target.model_dump() if payload.target else None
+            target = _dump_wait_target(payload.target)
             return ctx.pool.set_target(item_id, target, user_id=principal.user_id)
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
@@ -1720,7 +1958,7 @@ def build_m3_router() -> APIRouter:
         return ctx.sniffer.sniff_creator_resources(
             payload.name.strip(), aliases=payload.aliases or entry.get("aliases", []),
             handles=payload.handles or entry.get("handles", []), kind=entry.get("kind", "cn_selfie"),
-            limit=payload.limit, plugin_manager=ctx.plugins,
+            limit=payload.limit, plugin_manager=ctx.plugins, allow_public_fallback=True,
         )
 
     @router.post("/creators/discover/subscribe")

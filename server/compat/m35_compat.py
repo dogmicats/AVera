@@ -539,6 +539,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         response.headers["Cache-Control"] = "private, no-store"
         return {"items": ctx.writing_activity.list(ctx, principal)}
 
+    @router.post("/writing/seen-all")
+    def read_all_writing_notices(response: Response, principal: AuthPrincipal = Depends(require_user),
+                                 ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return ctx.writing_activity.acknowledge_all(ctx, principal)
+
     @router.post("/writing/{ticket}/seen")
     def read_writing_notice(ticket: str, response: Response, principal: AuthPrincipal = Depends(require_user),
                             ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2276,9 +2282,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/subtitles/health")
     def compat_sub_health(
         limit: int = 500, offset: int = 0, q: str = "", status: str = "", content_type: str = "",
+        scope: str = "all", include_cooldown: bool = True,
         _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
+        return ctx.subtitles.health_scan(
+            limit=limit, offset=offset, q=q, status=status, content_type=content_type,
+            scope=scope, include_cooldown=include_cooldown,
+        )
 
     @router.get("/subtitles/queue")
     def compat_sub_q(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

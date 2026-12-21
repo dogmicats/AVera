@@ -234,6 +234,18 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     assert table["GET /api/v1/media/play/{source_id}"]["access"] == "blocked"
     assert table["POST /api/v1/downloads/tasks/{task_id}"]["tools"] == ["pause_download"]
     assert table["GET /api/v1/mcp/history"]["access"] == "owner"
+    for route in ("GET /api/v1/update/server", "POST /api/v1/update/server", "POST /api/v1/update/enrollment",
+                  "GET /api/v1/update/client/android", "GET /api/v1/update/client/android/{digest}",
+                  "GET /api/v1/gallery/images/{iid}/{pid}", "GET /api/v1/pool/art/{item_id}/{token}",
+                  "GET /api/user/story/{item_id}/clip/{idx}", "HEAD /api/user/story/{item_id}/clip/{idx}"):
+        assert table[route]["access"] == "blocked" and not table[route]["tools"]
+    for route in ("POST /api/v1/gallery/tag-existing", "POST /api/v1/preview-limits",
+                  "GET /api/v1/creators/unassigned-folders", "POST /api/v1/shorts/feedback/withdraw",
+                  "POST /api/v1/downloads/tasks/{task_id}/remote-cancel", "POST /api/v1/downloads/retarget/confirm",
+                  "POST /api/v1/pool/intake/sync", "POST /api/v1/pool/items/{item_id}/sniff",
+                  "POST /api/v1/subtitles/translation/{item_id}", "POST /api/v1/media/play/{source_id}/facts",
+                  "POST /api/v1/items/{item_id}/sources/{source_id}/remove"):
+        assert table[route]["access"] == "owner" and not table[route]["tools"]
     for name in ("list", "restore"):
         rule = table[f"POST /api/v1/hidden-metadata/{name}"]
         assert rule["access"] == "owner" and not rule["tools"]
