@@ -164,6 +164,7 @@ class CreatorVisualsService:
         self._batch = threading.local()
         self._stop = threading.Event()
         self._discovery_job = None
+        self.discovery_deferred = False
         self.warmup = None
         self._retry_after: dict[str, float] = {}
         self._hints: dict[str, tuple[str, list[str]]] = {}
@@ -343,7 +344,9 @@ class CreatorVisualsService:
                 "SELECT avatar_url,preview_images_json FROM creator_discover_entries"
             ) for url in (avatar, *json.loads(previews))}
             from server.ingest.cn_directory import INDEX, get
-            refs.update(r.get("image", "") for r in get(conn, INDEX, {}).get("entries", []))
+            from server.ingest.cn_archive import INDEX as archive_index
+            for index in (INDEX, archive_index):
+                refs.update(r.get("image", "") for r in get(conn, index, {}).get("entries", []))
         for _, length, path in sorted(files):
             if ASSET_PREFIX + path.name in refs or path.name in self._pending_files:
                 continue
@@ -533,23 +536,28 @@ class CreatorVisualsService:
         with self._lock:
             if self._stop.is_set() or self.discovery_running():
                 return False
+            self.discovery_deferred = False
             self._discovery_job = self._executor.submit(self._discovery_batch)
             return True
 
     def _discovery_batch(self):
         from server.domains.cn_assets import batch, busy
-        from server.ingest import cn_directory
+        from server.ingest import cn_directory, cn_archive
         import logging
         def interrupted():
             return self._stop.is_set() or bool(self.warmup and (
                 self.warmup.paused("creators") or
                 (getattr(self.warmup, "is_playing", None) and self.warmup.is_playing())))
         for task in (lambda: batch(self.db, self.cache_dir.parent, stop=interrupted),
+                     lambda: cn_archive.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
                      lambda: cn_directory.refresh(self.db, self)):
             try:
                 if interrupted() or busy(self.db):
+                    self.discovery_deferred = True
                     break
-                task()
+                if task().get("state") in ("paused", "busy"):
+                    self.discovery_deferred = True
+                    break
             except Exception as exc:
                 logging.getLogger(__name__).warning("Creator maintenance deferred (%s)", type(exc).__name__)
 
