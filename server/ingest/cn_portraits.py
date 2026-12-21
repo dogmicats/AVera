@@ -21,6 +21,12 @@ DAY = 86400
 # name, a user alias, or a search term into a request to a gallery.
 TAGS = frozenset(("小桃酱", "白菜妹妹", "米胡桃", "鸡教练", "小鸟酱", "冉冉学姐", "Cola酱",
                   "柚子猫", "nana_taipei", "锅锅酱"))
+GALLERY = {
+    "娜美妖姬": ("na-mei-yao-ji", "娜美妖姬", "nameiyaoji"),
+    "鱼子酱": ("yu-zi-jiang-fish", "鱼子酱fish", "yu-zi-jiang-fish"),
+}
+ALBUM = "https://www.tujianshe.com/"
+ART = "https://tujianshe.com"
 SITE = "https://gdemot.com/"
 MEDIA = "https://www.loloimg.space/"
 DIRECTORIES = (
@@ -28,7 +34,7 @@ DIRECTORIES = (
     ("https://www.onlyseeka.com/creators/", "https://rfxhboazizatwgiu.public.blob.vercel-storage.com/avatars/{}.jpg"),
 )
 
-FIXED_HOSTS = frozenset(urlsplit(u).netloc for u in (SITE, MEDIA, *(url for pair in DIRECTORIES for url in pair)))
+FIXED_HOSTS = frozenset(urlsplit(u).netloc for u in (SITE, MEDIA, ALBUM, ART, *(url for pair in DIRECTORIES for url in pair)))
 
 
 class _Tags(HTMLParser):
@@ -36,6 +42,8 @@ class _Tags(HTMLParser):
         super().__init__()
         self.images = set()
         self.meta = set()
+        self.captions = set()
+        self.titles = set()
         self.people = []
         self.json_ld = False
 
@@ -43,6 +51,9 @@ class _Tags(HTMLParser):
         d = dict(attrs)
         if tag == "img":
             self.images.add((d.get("src") or "", d.get("title") or ""))
+            self.captions.add((d.get("src") or "", d.get("alt") or ""))
+        if tag == "meta" and d.get("property") == "og:title":
+            self.titles.add(d.get("content") or "")
         if tag == "meta" and d.get("property") == "og:image":
             self.meta.add(d.get("content") or "")
         if tag == "script":
@@ -95,6 +106,31 @@ def _catalog(raw, name):
     return next((url for url in sorted(uses) if len(uses[url]) >= 2), "")
 
 
+def _album(raw, subject):
+    # Only an explicitly captioned lead image from the named collection.
+    _, credit, prefix = GALLERY[subject]
+    page = _Tags()
+    page.feed(raw.decode("utf-8"))
+    if len(page.titles) != 1 or len(page.meta) != 1:
+        return ""
+    title = next(iter(page.titles))
+    url = next(iter(page.meta))
+    if not url.startswith(ART + "/") or not eligible(title):
+        return ""
+    path = url[len(ART):]
+    if not re.fullmatch(r"/wp-content/uploads/20\d\d/\d\d/" + re.escape(prefix)
+                        + r"_[a-zA-Z0-9_-]{1,90}\.(?:jpg|jpeg|webp|png)", path):
+        return ""
+    captions = {c for src, c in page.captions if src in (path, url)}
+    if len(captions) != 1:
+        return ""
+    for s in (title, next(iter(captions))):
+        if (not re.match(re.escape(credit) + r"\s*(?:写真|角色|cosplay)", s, re.I)
+                or re.search(r"合作|同框|联动|换脸|多人|[、&＋+]", s)):
+            return ""
+    return url
+
+
 def _profile(raw, handle, template):
     if not re.fullmatch("[a-z0-9_]{4,30}", handle):
         return ""
@@ -133,13 +169,16 @@ def _same_picture(a, b):
 
 def _targets(conn):
     from server.domains.creators import load_cn_creators_seed
-    seeds = {s["canonical_name"]: s for s in load_cn_creators_seed() if s["canonical_name"] in TAGS}
+    seeds = {s["canonical_name"]: s for s in load_cn_creators_seed() if s["canonical_name"] in TAGS or s["canonical_name"] in GALLERY}
     for row in conn.execute("SELECT * FROM creator_discover_entries WHERE source_kind='curated' "
                             "AND source_plugin='' AND dismissed=0 AND kind!='cn_studio'"):
         seed = seeds.get(row["canonical_name"])
         if (seed and row["platform"] == seed["platform"] and row["kind"] == seed["kind"]
                 and json.loads(row["handles_json"]) == seed["handles"]):
-            yield row, "cover", seed["canonical_name"]
+            name = seed["canonical_name"]
+            if name in GALLERY and GALLERY[name][1] not in {v.casefold() for v in (name, *seed["aliases"])}:
+                continue
+            yield row, "cover", name
     for row, (handle, xid, fan, _) in cn_identity._candidates(conn):
         if not xid and not fan:
             yield row, "avatar", handle
@@ -155,7 +194,9 @@ def _resolve(service, kind, subject, owner, check):
             raise OSError()
         return raw
 
-    if kind == "cover":
+    if kind == "cover" and subject in GALLERY:
+        urls = [_album(body(ALBUM + GALLERY[subject][0] + "/"), subject)]
+    elif kind == "cover":
         raw = body(SITE + "tag/" + quote(subject).lower() + "/feed/")
         urls = [_catalog(raw, subject) if raw else ""]
     else:
