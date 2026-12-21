@@ -1244,7 +1244,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         ) : null}
 
         {/* 页面内容 */}
-        <main className={isImmersiveRoute ? 'flex-1 min-w-0' : 'flex-1 min-w-0 px-4 md:px-7 pb-24 md:pb-12'}>
+        <main
+          className={
+            isImmersiveRoute
+              ? 'flex-1 min-w-0'
+              : location.pathname === '/shorts'
+                ? 'flex-1 min-w-0 px-4 md:px-7 pb-2 overflow-hidden'
+                : 'flex-1 min-w-0 px-4 md:px-7 pb-24 md:pb-12'
+          }
+        >
           {connected && authUser ? children : null}
         </main>
       </div>

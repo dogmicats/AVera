@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 17:24:48 香港 · 刷一刷 · 保持舞台位置
+
+> 影响前序版本：有片段时固定页面滚动，只有舞台内的滚轮切换片段，抽屉和其他页面仍可独立滚动。
+
+接续并行滚轮改动，修正空列表提前返回导致的钩子顺序异常。隔离 Chrome 验空态去片库、合成不可播列表前后切换、宽窄屏和离页释放。未动播放内核。
+
 ## 开发中 · 2026-12-21 17:21:35 香港 · N36 · 演员追更全目录缺片
 
 > 影响前序版本：选中演员默认展示已发行普通缺片，区分新旧作和即将发行。全部关注保留提醒。新增演员默认只提醒新作，保留已有范围。

@@ -63,6 +63,7 @@ export const ShortsPage: React.FC = () => {
   const [heartBurst, setHeartBurst] = useState(false);
   const [actorImgFailed, setActorImgFailed] = useState<Record<number, boolean>>({});
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const enteredAtRef = useRef<number>(Date.now());
   const lastWheelAtRef = useRef<number>(0);
@@ -287,6 +288,38 @@ export const ShortsPage: React.FC = () => {
     };
   }, []);
 
+  // 只在有片段时接管舞台滚动，空态和其他浮层仍使用自己的滚动。
+  const hasClip = Boolean(current);
+  useEffect(() => {
+    if (!hasClip) return;
+    const html = document.documentElement;
+    const body = document.body;
+    const previous = [html.style.overflow, body.style.overflow];
+    html.style.overflow = body.style.overflow = 'hidden';
+    window.scrollTo(0, 0);
+    return () => {
+      html.style.overflow = previous[0];
+      body.style.overflow = previous[1];
+    };
+  }, [hasClip]);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !hasClip) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.defaultPrevented || !(e.target instanceof Element)) return;
+      if (e.target.closest('[data-shorts-drawer="true"], [role="dialog"], nav, aside')) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAtRef.current < 420 || Math.abs(e.deltaY) < 28) return;
+      lastWheelAtRef.current = now;
+      if (e.deltaY > 0) goNext(false);
+      else goPrev();
+    };
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
+  }, [hasClip, goNext, goPrev]);
+
   if (!isLoading && items.length === 0) {
     const btnCls = 'inline-flex items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-4 py-2 text-sm text-inherit hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer';
     return (
@@ -339,16 +372,6 @@ export const ShortsPage: React.FC = () => {
     }, 220);
   };
 
-  const handleWheel: React.WheelEventHandler<HTMLDivElement> = (e) => {
-    // 若鼠标在右侧伴随抽屉内滚动，交给抽屉本身滚动而不误切下一条
-    if ((e.target as HTMLElement | null)?.closest('[data-shorts-drawer="true"]')) return;
-    const now = Date.now();
-    if (now - lastWheelAtRef.current < 420 || Math.abs(e.deltaY) < 28) return;
-    lastWheelAtRef.current = now;
-    if (e.deltaY > 0) goNext(false);
-    else goPrev();
-  };
-
   const handleTouchStart: React.TouchEventHandler<HTMLDivElement> = (e) => {
     if (e.touches.length !== 1) return;
     touchStartYRef.current = e.touches[0].clientY;
@@ -373,10 +396,10 @@ export const ShortsPage: React.FC = () => {
 
   return (
     <div
-      onWheel={handleWheel}
+      ref={stageRef}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
-      className="relative h-[calc(100dvh-152px)] lg:h-[calc(100vh-88px)] min-h-[480px] w-full flex items-center justify-center lg:items-stretch lg:gap-3.5 touch-pan-x"
+      className="relative h-[calc(100dvh-152px)] lg:h-[calc(100vh-88px)] min-h-[480px] w-full flex items-center justify-center lg:items-stretch lg:gap-3.5 touch-pan-x overscroll-none"
     >
       <AmbientBackdrop
         dominant={current?.palette?.dominant}
@@ -751,7 +774,7 @@ export const ShortsPage: React.FC = () => {
               </div>
 
               {/* 中段可滚动区：AI 剧情分幕速跳 + 接下来待刷队列 */}
-              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4">
                 {chapters.length > 0 ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[11px] font-semibold text-white/80">
