@@ -6,7 +6,7 @@ database supplies candidate references. A local image is required as well.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from datetime import datetime
 import hashlib
@@ -37,6 +37,7 @@ WALL = re.compile(r"^/api/v1/gallery/images/([1-9]\d{0,15})/([0-9a-f]{32})\?v=1$
 _MEMBERSHIP = ("catalog_items", "catalog_sources", "libraries", "personal_works")
 _ALBUM = _MEMBERSHIP + ("still_attrs", "still_embeddings", "still_likes")
 _LOCK = threading.RLock()
+_INODE_CHANGE_TIME = os.name == "posix"
 _EXT = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
 
 
@@ -112,6 +113,8 @@ class Photo:
     vector_ref: str
     semantic_proof: dict
     observed: int
+    solo_actor: str = ""
+    pending_digest: str = ""
 
     def current(self):
         try:
@@ -135,23 +138,51 @@ class Photo:
         return data
 
 
-def _evidence(data, path, stamp):
+def _indexed_proof(data, proof, stamp):
+    """Use an existing local review to count candidates, never to serve a picture.
+
+    A POSIX inode change (even a replacement with its mtime restored) must
+    predate the *first* review, not just an unrelated later metadata edit.
+    Windows creation time is not an inode change time. Ambiguous times,
+    older imports and different file references keep exact byte checks.
+    """
+    first = proof.get("first_verified")
+    model = proof.get("model")
+    if (not _INODE_CHANGE_TIME or proof.get("ver") != 2 or not isinstance(model, str)
+            or not archive.space(model) or type(first) is not int or first <= 0
+            or not 0 < stamp[4] < first * 1_000_000_000 or stamp[2] >= first * 1_000_000_000
+            or (data.get("content_sha256") and data["content_sha256"] != proof["sha256"])):
+        return False
+    try:
+        measured = datetime.fromisoformat(data["_index_time"].replace("Z", "+00:00"))
+        return measured.tzinfo is not None and first <= measured.timestamp() <= time.time()
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _evidence(data, path, stamp, *, direct):
     # Older cues can combine film metadata and pixel colour. They do not
     # establish an outfit, a setting, a person, an identity or a camera motion.
     labels, subjects = [ALL_PICTURES], []
     proof = data.get("gallery_v1")
+    pending = ""
+    observed = 0
     if (isinstance(proof, dict) and proof.get("method") == "verified_still"
-            and isinstance(proof.get("sha256"), str) and proof["sha256"] == _sha(path, stamp)):
-        if isinstance(proof.get("labels"), list):
-            labels.extend(proof["labels"][:40])
-        if isinstance(proof.get("subjects"), list):
-            subjects = [s[:36] for s in proof["subjects"][:12] if isinstance(s, list)]
+            and isinstance(proof.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", proof["sha256"])):
+        if direct and _indexed_proof(data, proof, stamp):
+            pending = proof["sha256"]
+        if pending or proof["sha256"] == _sha(path, stamp):
+            observed = proof.get("first_verified")
+            if isinstance(proof.get("labels"), list):
+                labels.extend(proof["labels"][:40])
+            if isinstance(proof.get("subjects"), list):
+                subjects = [s[:36] for s in proof["subjects"][:12] if isinstance(s, list)]
     width, height = data.get("w"), data.get("h")
     if (type(width) is int and type(height) is int and width != height and
             width >= 148 and height >= 100 and width*height <= 32_000_000 and
             _current_at(stamp, data.get("_index_time"))):
         labels.append("portrait" if height > width else "landscape")
-    return Observation.checked(labels, subjects)
+    return Observation.checked(labels, subjects), observed if type(observed) is int else 0, pending
 
 
 def _current_at(stamp, when):
@@ -219,6 +250,19 @@ def _scope(ctx, user):
     return user.user_id, None if allowed is None else frozenset(allowed), frozenset(hidden)
 
 
+def _solo_actor(raw):
+    """Only a work with exactly one distinct artist can name every frame's actor."""
+    try:
+        actors = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(actors, list):
+        return ""
+    names = list(dict.fromkeys(a.strip() for a in actors
+                               if isinstance(a, str) and a.strip()))
+    return names[0] if len(names) == 1 else ""
+
+
 def _rows(ctx, scope, iid=None):
     uid, allowed, hidden = scope
     if iid is not None and iid in hidden:
@@ -238,10 +282,10 @@ def _rows(ctx, scope, iid=None):
     # private subscription picture into another reader's visible catalogue.
     with ctx.db.catalog_for_user(uid) as db:
         db.execute("BEGIN")
-        cur = db.execute("SELECT ci.id,ci.canonical_key,ci.title,ci.number,ci.extrafanart_json "
+        cur = db.execute("SELECT ci.id,ci.canonical_key,ci.title,ci.number,ci.extrafanart_json,ci.actors_json "
                          "FROM catalog_items ci WHERE " + " AND ".join(where), args)
-        albums = {key: (mid, title, number, photos)
-                  for mid, key, title, number, photos in cur}
+        albums = {key: (mid, title, number, photos, _solo_actor(actors))
+                  for mid, key, title, number, photos, actors in cur}
         originals = {}
         def refs(key):
             if key not in originals:
@@ -282,10 +326,10 @@ def _rows(ctx, scope, iid=None):
                 for url in sorted(refs(key)):
                     pending[key].setdefault(url, (url, {}))
         for key, entries in pending.items():
-            mid, title, number, _ = albums[key]
+            mid, title, number, _, solo_actor = albums[key]
             for raw, (ref, info) in entries.items():
                 if (key, raw) not in ignored:
-                    yield mid, key, title, number, raw, ref, info
+                    yield mid, key, title, number, raw, ref, info, solo_actor
 
 
 def _load(ctx, scope, iid=None):
@@ -294,7 +338,7 @@ def _load(ctx, scope, iid=None):
     if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
         return {}
     folders, seen, photos = set(), set(), {}
-    for mid, key, title, number, raw, ref, attr in _rows(ctx, scope, iid):
+    for mid, key, title, number, raw, ref, attr, solo_actor in _rows(ctx, scope, iid):
         location = _picture(root, raw, clouds, folders)
         if not location or (mid, location) in seen:
             continue
@@ -302,19 +346,16 @@ def _load(ctx, scope, iid=None):
         try:
             # Never open every image to count a shelf. Use indexed geometry
             # when current and validate headers only when serving a real picture.
-            flags = _evidence(attr, path, stamp)
+            flags, observed, pending = _evidence(attr, path, stamp, direct=ref == raw == str(path))
             quality = float(attr.get("clean_score", .65))
         except (ValueError, OSError, TypeError, ArithmeticError):
             continue
-        proof = attr.get("gallery_v1")
-        observed = (proof.get("first_verified") if isinstance(proof, dict)
-                    and proof.get("method") == "verified_still" and proof.get("sha256") == _sha(path, stamp) else 0)
         key_material = [scope[0], key, raw, stamp]
         pid = hashlib.sha256(json.dumps(key_material).encode()).hexdigest()[:32]
         photos[pid] = Photo(pid, mid, key, str(title or ""), str(number or key), raw, path, stamp,
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
-                            observed if type(observed) is int else 0)
+                            observed, solo_actor, pending)
         seen.add((mid, location))
     return photos
 
@@ -340,6 +381,20 @@ def visible(ctx, user, *, membership=None):
                 index = (key, time.monotonic()+90, photos)
                 ctx.vision._picture_observations = index
     return index[2]
+
+
+def confirm(ctx, photos, p):
+    """Verify bytes before a cover, search hit or reference leaves the server."""
+    if not p.pending_digest or _sha(p.path, p.stamp) == p.pending_digest:
+        return True
+    # Bad imported evidence must not keep resurfacing on every retry. Publish a
+    # corrected immutable snapshot only if this is still the very same album.
+    with _LOCK:
+        index = getattr(ctx.vision, "_picture_observations", None)
+        if index and index[2] is photos:
+            clean = replace(p, derived=Observation.checked([ALL_PICTURES], []), observed=0, pending_digest="")
+            ctx.vision._picture_observations = (*index[:2], {**photos, p.id: clean})
+    return False
 
 
 def allowed_picture(ctx, user, iid, pid):

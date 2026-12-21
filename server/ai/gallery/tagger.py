@@ -1,0 +1,844 @@
+"""Per-picture semantic tags from existing local image vectors and the local text encoder.
+
+Hard invariants (docs/DESIGN_VISUAL_GALLERY.md V06, V07, G03, VT16):
+
+* Never encode or decode an image, never fetch a remote URL, never probe a cloud
+  mount or a video file. Only existing semantic vectors are scored.
+* Never read film titles, actors, genres or old film-level tags.
+* Never mix incompatible vector spaces. Only embeddings whose space matches the
+  active local model are scored.
+* Never emit light/atmosphere words, sequence words, context-only words or layout
+  words (``ACTIVE_ONLY | FIXED``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np
+except ImportError:  # base server without optional vision dependencies
+    np = None
+
+from server.ai import still_index
+from server.ai.gallery import archive, library, similarity
+from server.ai.gallery.terms import ACTIVE_ONLY, CLASSICS, FIXED, GROUPS, TERMS
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media.scene_art import still_refs
+
+TAGGER_VER = 2
+FAMILY_MARGIN = 0.004
+_DEBIAS_MIN_BATCH = 32
+_DEBIAS_Z_POS = 1.65
+_DEBIAS_Z_MARGIN = 2.05
+_DEBIAS_MIN_CENTERED_MARGIN = 0.016
+_BARE_CONFLICT = frozenset({
+    "white-shirt", "ol", "uniform", "maid", "kimono", "yukata", "dress",
+    "miniskirt", "suit", "bathrobe", "cosplay", "battlesuit", "unbuttoned",
+})
+GROUP_CAPS = {"scene": 2, "outfit": 4, "look": 3, "state": 2, "action": 3, "angle": 3}
+_FAMILIES = frozenset({"scene_place", "hair_style", "dress_state", "headcount", "framing", "pose"})
+_TEXT_CHUNK = 48
+_TEXT_CACHE_LIMIT = 8
+_NOT_READY = "本地视觉模型未就绪"
+
+
+@dataclass(frozen=True, slots=True)
+class Concept:
+    term: str
+    pos: tuple[str, ...]
+    neg: tuple[str, ...]
+    min_pos: float
+    min_margin: float
+    family: str = ""
+
+
+CONCEPTS: dict[str, Concept] = {
+    # scene ---------------------------------------------------------------
+    "office": Concept(
+        "office",
+        ("an office room with desks and office chairs", "a workplace interior with desks monitors and office furniture"),
+        ("a bedroom with a bed and pillows", "an empty outdoor landscape without any office furniture"),
+        0.030, 0.018, "scene_place",
+    ),
+    "home": Concept(
+        "home",
+        ("a cozy home interior with household furniture and decor", "a lived-in residential room with home furnishings"),
+        ("a commercial office or hotel lobby", "an outdoor street or forest"),
+        0.028, 0.016, "scene_place",
+    ),
+    "bedroom": Concept(
+        "bedroom",
+        ("a bedroom with a bed pillows and bedside furniture", "a private sleeping room with a bed and bedding"),
+        ("an office with desks and office chairs", "an outdoor street or park without a bed"),
+        0.032, 0.018, "scene_place",
+    ),
+    "bathroom": Concept(
+        "bathroom",
+        ("a bathroom with a bathtub shower or sink tiles", "a tiled washroom with a bathtub and shower fixtures"),
+        ("a living room with a sofa and television", "an outdoor landscape with trees and sky"),
+        0.032, 0.018, "scene_place",
+    ),
+    "hotel": Concept(
+        "hotel",
+        ("a hotel room interior with a large bed and lamps", "a hotel bedroom with elegant lighting and neatly made bed"),
+        ("a cluttered kitchen or office desk", "an outdoor street scene"),
+        0.030, 0.017, "scene_place",
+    ),
+    "car": Concept(
+        "car",
+        ("the interior of a car with seats and windows", "inside a vehicle cabin with dashboard and car seats"),
+        ("a room with a bed and furniture", "an outdoor street scene viewed from far away"),
+        0.035, 0.020, "scene_place",
+    ),
+    "kitchen": Concept(
+        "kitchen",
+        ("a kitchen with cabinets countertop and appliances", "a domestic kitchen interior with stove and sink"),
+        ("a bedroom with a bed", "an outdoor beach scene"),
+        0.036, 0.020, "scene_place",
+    ),
+    "living-room": Concept(
+        "living-room",
+        ("a living room with a sofa and coffee table", "a residential lounge with couch and television"),
+        ("a bedroom with a bed", "an outdoor street scene"),
+        0.028, 0.016, "scene_place",
+    ),
+    "sofa": Concept(
+        "sofa",
+        ("a sofa or couch with cushions in the frame", "a person sitting on a sofa couch"),
+        ("a bedroom bed with pillows", "an outdoor street scene"),
+        0.030, 0.018, "scene_place",
+    ),
+    "tatami": Concept(
+        "tatami",
+        ("a japanese room with tatami straw mat flooring", "a washitsu interior with tatami mats and sliding screens"),
+        ("a modern bedroom with a bed and carpet", "an outdoor street scene"),
+        0.035, 0.020, "scene_place",
+    ),
+    "outdoors": Concept(
+        "outdoors",
+        ("an outdoor scene under open sky with natural light", "outside in a natural or urban open environment"),
+        ("an indoor room with walls and a ceiling", "a small enclosed bathroom"),
+        0.026, 0.015, "scene_place",
+    ),
+    "pool": Concept(
+        "pool",
+        ("a swimming pool with blue water and poolside tiles", "an outdoor or indoor pool with still blue water"),
+        ("a bedroom with a bed and curtains", "a forest with trees"),
+        0.034, 0.019, "scene_place",
+    ),
+    "spring": Concept(
+        "spring",
+        ("a hot spring onsen bath with steam and stones", "an outdoor natural hot spring pool with rising steam"),
+        ("a modern office room", "a car interior"),
+        0.036, 0.020, "scene_place",
+    ),
+    "effects": Concept(
+        "effects",
+        ("a tokusatsu special effects scene with a costumed hero and set", "a japanese special effects superhero costume and miniature set"),
+        ("a plain bedroom portrait with no costume", "a casual street snapshot"),
+        0.040, 0.022,
+    ),
+    # outfit --------------------------------------------------------------
+    "white-shirt": Concept(
+        "white-shirt",
+        ("a white button-up shirt worn on the body", "a crisp white collared dress shirt"),
+        ("a black shirt or dark jacket", "a person with a bare torso without a shirt"),
+        0.068, 0.012,
+    ),
+    "ol": Concept(
+        "ol",
+        ("an office lady outfit with a blazer and blouse", "a professional office woman in formal business attire"),
+        ("casual sportswear or pajamas", "a swimsuit at a beach"),
+        0.072, 0.014,
+    ),
+    "uniform": Concept(
+        "uniform",
+        ("a uniform with matching jacket and skirt or pants", "a person wearing a formal work uniform"),
+        ("casual everyday t-shirt and jeans", "a bikini by the pool"),
+        0.080, 0.014,
+    ),
+    "maid": Concept(
+        "maid",
+        ("a maid outfit with apron and frilled headdress", "a black and white maid costume"),
+        ("a business suit in an office", "a casual t-shirt and shorts"),
+        0.070, 0.014,
+    ),
+    "kimono": Concept(
+        "kimono",
+        ("a traditional japanese kimono with obi sash", "a person wearing a patterned kimono"),
+        ("a western business suit", "a bikini swimsuit"),
+        0.070, 0.015,
+    ),
+    "yukata": Concept(
+        "yukata",
+        ("a light cotton japanese yukata summer robe", "a person in a yukata at a summer festival"),
+        ("a modern office suit", "a leather jacket and jeans"),
+        0.068, 0.015,
+    ),
+    "swimsuit": Concept(
+        "swimsuit",
+        ("a swimsuit worn for swimming at a pool or beach", "a person in a one piece swimsuit"),
+        ("a formal business suit", "winter sweater and long pants"),
+        0.060, 0.012,
+    ),
+    "bikini": Concept(
+        "bikini",
+        ("a two piece bikini swimsuit", "a person wearing a bikini showing midriff"),
+        ("a full business suit", "a long dress covering the body"),
+        0.060, 0.012,
+    ),
+    "lingerie": Concept(
+        "lingerie",
+        ("lingerie underwear on the body", "a person wearing delicate lingerie"),
+        ("a business suit or casual jacket", "a swimsuit at a pool"),
+        0.078, 0.012,
+    ),
+    "lace-lingerie": Concept(
+        "lace-lingerie",
+        ("lace lingerie with floral lace details", "a person in sheer lace underwear"),
+        ("plain cotton pajamas", "a business suit"),
+        0.075, 0.013,
+    ),
+    "bathrobe": Concept(
+        "bathrobe",
+        ("a bathrobe wrapped around the body", "a soft white bathrobe worn after bathing"),
+        ("a business suit and tie", "a swimsuit at the beach"),
+        0.065, 0.014,
+    ),
+    "towel": Concept(
+        "towel",
+        ("a bath towel wrapped around the body", "a person holding or wearing only a towel"),
+        ("a formal dress and jacket", "a business suit in an office"),
+        0.062, 0.014,
+    ),
+    "dress": Concept(
+        "dress",
+        ("a woman wearing a dress", "a one piece dress outfit"),
+        ("a t-shirt and jeans outfit", "a business suit"),
+        0.062, 0.012,
+    ),
+    "miniskirt": Concept(
+        "miniskirt",
+        ("a short miniskirt on a person", "a woman wearing a very short skirt"),
+        ("a long floor length skirt", "long trousers and pants"),
+        0.064, 0.013,
+    ),
+    "suit": Concept(
+        "suit",
+        ("a business suit with blazer and trousers", "a formal suit jacket and dress pants"),
+        ("a bikini swimsuit", "casual sportswear and sneakers"),
+        0.068, 0.013,
+    ),
+    "black-stockings": Concept(
+        "black-stockings",
+        ("black stockings on legs", "a person wearing black pantyhose stockings"),
+        ("bare legs without any stockings", "blue jeans covering the legs"),
+        0.085, 0.010,
+    ),
+    "white-stockings": Concept(
+        "white-stockings",
+        ("white stockings on legs", "a person wearing white thigh high stockings"),
+        ("bare legs without stockings", "black stockings on legs"),
+        0.072, 0.012,
+    ),
+    "fishnets": Concept(
+        "fishnets",
+        ("fishnet stockings with mesh pattern on legs", "a person wearing fishnet tights"),
+        ("bare legs without stockings", "plain opaque trousers"),
+        0.070, 0.013,
+    ),
+    "hosiery": Concept(
+        "hosiery",
+        ("hosiery stockings or tights worn on legs", "a person wearing sheer pantyhose stockings"),
+        ("bare legs or bare feet", "wide leg trousers covering the legs"),
+        0.072, 0.012,
+    ),
+    "glasses": Concept(
+        "glasses",
+        ("a person wearing eyeglasses on the face", "glasses frames worn over the eyes"),
+        ("a face without any glasses", "a person wearing only a hat"),
+        0.070, 0.012,
+    ),
+    "cosplay": Concept(
+        "cosplay",
+        ("a cosplay costume with wig and character outfit", "a person dressed as an anime or game character"),
+        ("a plain business suit", "ordinary casual street clothes"),
+        0.070, 0.014,
+    ),
+    "battlesuit": Concept(
+        "battlesuit",
+        ("a tight battle suit armor costume with hero style", "a futuristic combat bodysuit costume"),
+        ("ordinary casual clothes like a t-shirt", "a business suit in an office"),
+        0.070, 0.015,
+    ),
+    # look ----------------------------------------------------------------
+    "long-hair": Concept(
+        "long-hair",
+        ("long hair flowing past the shoulders", "a person with long straight hair"),
+        ("a person with very short hair", "a bald head"),
+        0.060, 0.012, "hair_style",
+    ),
+    "short-hair": Concept(
+        "short-hair",
+        ("short hair cut above the shoulders", "a person with a short bob haircut"),
+        ("long hair flowing past the shoulders", "a ponytail with long hair"),
+        0.062, 0.013, "hair_style",
+    ),
+    "ponytail": Concept(
+        "ponytail",
+        ("hair tied in a ponytail at the back of the head", "a person with a single ponytail hairstyle"),
+        ("loose hair hanging down", "very short cropped hair"),
+        0.066, 0.014, "hair_style",
+    ),
+    "pigtails": Concept(
+        "pigtails",
+        ("hair tied in two pigtails twin tails", "a person with twin pigtails hairstyle"),
+        ("loose long hair without ties", "short cropped hair"),
+        0.068, 0.014, "hair_style",
+    ),
+    "updo": Concept(
+        "updo",
+        ("hair styled up in a bun updo", "a person with hair tied up in a bun"),
+        ("long hair hanging loose down the back", "short hair"),
+        0.066, 0.014, "hair_style",
+    ),
+    "red-lips": Concept(
+        "red-lips",
+        ("bright red lipstick on the lips", "a close up of red painted lips"),
+        ("natural bare lips without lipstick", "pale colorless lips"),
+        0.062, 0.014,
+    ),
+    "slim": Concept(
+        "slim",
+        ("a slim slender body figure", "a thin slender waist and arms"),
+        ("a very large heavy body figure", "a loose bulky oversized coat"),
+        0.058, 0.012,
+    ),
+    "full": Concept(
+        "full",
+        ("a full busty curvy body figure", "a voluptuous woman with full curves"),
+        ("a very thin slim flat figure", "a small slender body without curves"),
+        0.062, 0.012,
+    ),
+    # state ---------------------------------------------------------------
+    "wet-hair": Concept(
+        "wet-hair",
+        ("wet hair glistening with water drops", "damp wet hair clinging to the head and neck"),
+        ("dry fluffy clean hair", "a completely dry hairstyle"),
+        0.055, 0.024,
+    ),
+    "wet": Concept(
+        "wet",
+        ("wet skin and clothes soaked with water", "a person glistening wet from water"),
+        ("completely dry skin and dry clothing", "a dry indoor portrait"),
+        0.058, 0.016,
+    ),
+    "clothed": Concept(
+        "clothed",
+        ("a fully clothed person wearing complete outfit", "a person dressed in full clothing covering the body"),
+        ("a nude person with no clothes", "a person wearing only underwear"),
+        0.055, 0.012, "dress_state",
+    ),
+    "half-off": Concept(
+        "half-off",
+        ("clothes half removed slipping off the shoulders", "a half undressed outfit pulled down"),
+        ("a fully buttoned neat business outfit", "a completely nude person with no clothes"),
+        0.060, 0.012, "dress_state",
+    ),
+    "bare": Concept(
+        "bare",
+        ("a nude person with bare skin and no clothes", "a fully naked body without clothing"),
+        ("a fully clothed person in a suit", "a person in a thick sweater and pants"),
+        0.065, 0.012, "dress_state",
+    ),
+    "unbuttoned": Concept(
+        "unbuttoned",
+        ("an unbuttoned shirt open at the chest", "a shirt with buttons undone revealing skin"),
+        ("a buttoned up shirt fully closed", "a turtleneck sweater"),
+        0.060, 0.014,
+    ),
+    "towel-cover": Concept(
+        "towel-cover",
+        ("a towel wrapped around the body covering the chest", "a person covered by a bath towel"),
+        ("a nude person with nothing covering the body", "a fully dressed person in a suit"),
+        0.060, 0.014,
+    ),
+    # action --------------------------------------------------------------
+    "alone": Concept(
+        "alone",
+        ("a single person alone in the frame", "only one person standing in the picture"),
+        ("two people together in the frame", "a group of many people together"),
+        0.040, 0.014, "headcount",
+    ),
+    "pair": Concept(
+        "pair",
+        ("two people together in the frame as a couple", "a pair of people facing each other"),
+        ("a single person alone in the frame", "a large crowd of many people"),
+        0.045, 0.014, "headcount",
+    ),
+    "crowd": Concept(
+        "crowd",
+        ("a group of many people together in the frame", "several people crowded together in one scene"),
+        ("a single person alone in the frame", "an empty room with no people"),
+        0.050, 0.015, "headcount",
+    ),
+    "kiss": Concept(
+        "kiss",
+        ("two people kissing on the lips", "a close up of a couple kissing"),
+        ("two people standing apart without touching", "a single person alone in the frame"),
+        0.055, 0.014,
+    ),
+    "cuddle": Concept(
+        "cuddle",
+        ("two people hugging and cuddling closely", "a couple embracing with arms around each other"),
+        ("a person standing alone far from others", "a formal handshake at a distance"),
+        0.055, 0.014,
+    ),
+    "seated": Concept(
+        "seated",
+        ("a person sitting down on a chair or sofa", "a seated pose with bent knees"),
+        ("a person standing upright on their feet", "a person running in the street"),
+        0.040, 0.013, "pose",
+    ),
+    "standing": Concept(
+        "standing",
+        ("a person standing upright on their feet", "a standing full body pose"),
+        ("a person sitting down in a chair", "a person lying down in bed"),
+        0.040, 0.013, "pose",
+    ),
+    "lying": Concept(
+        "lying",
+        ("a person lying down on a bed or floor", "a lying pose with the body horizontal"),
+        ("a person standing upright", "a person sitting in a chair"),
+        0.040, 0.013, "pose",
+    ),
+    # angle ---------------------------------------------------------------
+    "pov": Concept(
+        "pov",
+        ("a first person point of view shot looking down at the body", "a pov perspective seen from the camera wearer's eyes"),
+        ("a third person view of someone from across the room", "a distant wide shot from the side"),
+        0.050, 0.014,
+    ),
+    "mirror-selfie": Concept(
+        "mirror-selfie",
+        ("a mirror selfie taken in a mirror reflection", "a person photographing themselves in a mirror with a phone"),
+        ("a photo taken directly by another person without a mirror", "a landscape view with no mirror"),
+        0.055, 0.015,
+    ),
+    "close": Concept(
+        "close",
+        ("a close up portrait showing the face and shoulders", "a tight close shot filling the frame with the subject"),
+        ("a distant full body shot of the whole room", "a wide landscape view with tiny subject"),
+        0.040, 0.012, "framing",
+    ),
+    "half-body": Concept(
+        "half-body",
+        ("a half body shot from the waist up", "a medium shot showing the upper body and torso"),
+        ("a full body shot from head to toe", "a distant wide shot showing a tiny figure"),
+        0.040, 0.012, "framing",
+    ),
+    "full-body": Concept(
+        "full-body",
+        ("a full body shot showing head to toe", "a full length standing view including feet"),
+        ("a close up face portrait only", "a half body shot cut at the waist"),
+        0.045, 0.013, "framing",
+    ),
+    "wide": Concept(
+        "wide",
+        ("a wide shot showing the whole room and environment", "a distant wide angle scene with small figures"),
+        ("a close up face portrait filling the frame", "a tight crop on the face only"),
+        0.040, 0.012, "framing",
+    ),
+}
+
+for _term, _concept in CONCEPTS.items():
+    if (_term != _concept.term or _term not in TERMS or _term in ACTIVE_ONLY | FIXED
+            or not _concept.pos or not _concept.neg
+            or (_concept.family and _concept.family not in _FAMILIES)):
+        raise ValueError(f"invalid gallery concept {_term!r}")
+if {TERMS[t].group for t in CONCEPTS} != set(GROUPS):
+    raise ValueError("gallery concepts must cover every visual group")
+if not set(CLASSICS) <= set(CONCEPTS):
+    raise ValueError("gallery concepts must cover every classic theme")
+
+_POS_PROMPTS = tuple(dict.fromkeys(p for c in CONCEPTS.values() for p in c.pos))
+_NEG_PROMPTS = tuple(dict.fromkeys(p for c in CONCEPTS.values() for p in c.neg))
+_ALL_PROMPTS = tuple(dict.fromkeys((*_POS_PROMPTS, *_NEG_PROMPTS)))
+_POS_INDEX = {p: i for i, p in enumerate(_POS_PROMPTS)}
+_NEG_INDEX = {p: i for i, p in enumerate(_NEG_PROMPTS)}
+_CONCEPTS = tuple(
+    (term, tuple(_POS_INDEX[p] for p in c.pos), tuple(_NEG_INDEX[p] for p in c.neg),
+     c.min_pos, c.min_margin, c.family, TERMS[term].group)
+    for term, c in CONCEPTS.items()
+)
+
+_TEXT_LOCK = threading.RLock()
+_TEXT_CACHE: dict[tuple[int, str], dict[str, Any]] = {}
+
+
+def _normalize(raw: Any):
+    if raw is None or isinstance(raw, (str, bytes, bytearray, memoryview)):
+        return None
+    if np is not None:
+        try:
+            arr = np.asarray(raw, dtype=np.float32).reshape(-1)
+        except (TypeError, ValueError):
+            return None
+        if arr.size == 0 or not np.isfinite(arr).all():
+            return None
+        norm = float(np.linalg.norm(arr))
+        if not math.isfinite(norm) or norm < 1e-8:
+            return None
+        return (arr / norm).astype(np.float32)
+    try:
+        values = [float(x) for x in raw]
+    except (TypeError, ValueError):
+        return None
+    if not values or not all(math.isfinite(x) for x in values):
+        return None
+    norm = math.sqrt(math.fsum(x * x for x in values))
+    if norm < 1e-8:
+        return None
+    return [x / norm for x in values]
+
+
+def _prompt_embeddings(engine: Any, active_space: str) -> dict[str, Any] | None:
+    """Encode unique prompts in small chunks and cache normalized vectors per engine/space."""
+    key = (id(engine), active_space)
+    with _TEXT_LOCK:
+        cache = _TEXT_CACHE.get(key)
+        if cache is None:
+            cache = {}
+            if len(_TEXT_CACHE) >= _TEXT_CACHE_LIMIT:
+                _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))
+            _TEXT_CACHE[key] = cache
+        missing = [p for p in _ALL_PROMPTS if p not in cache]
+        if not missing:
+            present = {p: cache.get(p) for p in _ALL_PROMPTS}
+            return None if any(v is None for v in present.values()) else present
+    encoder = getattr(engine, "encode_texts", None)
+    if not callable(encoder):
+        return None
+    encoded: dict[str, Any] = {}
+    for start in range(0, len(missing), _TEXT_CHUNK):
+        chunk = missing[start:start + _TEXT_CHUNK]
+        try:
+            result = encoder(chunk)
+        except Exception:
+            return None
+        if not isinstance(result, (list, tuple)) or len(result) != len(chunk):
+            return None
+        for prompt, raw in zip(chunk, result):
+            vector = _normalize(raw)
+            if vector is None:
+                return None
+            encoded[prompt] = vector
+    with _TEXT_LOCK:
+        cache = _TEXT_CACHE.get(key)
+        if cache is None:
+            cache = {}
+            if len(_TEXT_CACHE) >= _TEXT_CACHE_LIMIT:
+                _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))
+            _TEXT_CACHE[key] = cache
+        cache.update(encoded)
+        present = {p: cache.get(p) for p in _ALL_PROMPTS}
+        return None if any(v is None for v in present.values()) else present
+
+
+def _select(passing: list[tuple[str, str, float, str]]) -> list[str]:
+    chosen: list[tuple[str, str, float]] = []
+    families: dict[str, list[tuple[str, str, float]]] = {}
+    for term, group, margin, family in passing:
+        if family:
+            families.setdefault(family, []).append((term, group, margin))
+        else:
+            chosen.append((term, group, margin))
+    for members in families.values():
+        members.sort(key=lambda row: (-row[2], row[0]))
+        if len(members) == 1 or members[0][2] - members[1][2] >= FAMILY_MARGIN:
+            chosen.append(members[0])
+    groups: dict[str, list[tuple[str, float]]] = {}
+    for term, group, margin in chosen:
+        groups.setdefault(group, []).append((term, margin))
+    picked: list[str] = []
+    for group, rows in groups.items():
+        rows.sort(key=lambda row: (-row[1], row[0]))
+        picked.extend(term for term, _ in rows[:GROUP_CAPS.get(group, 0)])
+    if "bare" in picked:
+        picked = [term for term in picked if term not in _BARE_CONFLICT]
+    return picked
+
+
+def _robust_stats(values) -> tuple[float, float]:
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(values - med))) * 1.4826
+    return med, max(mad, 0.008)
+
+
+def _score(engine: Any, active_space: str, vectors: list[Any]) -> list[list[str]] | None:
+    embedded = _prompt_embeddings(engine, active_space)
+    if not embedded:
+        return None
+    dim = len(vectors[0])
+    if any(len(vec) != dim for vec in vectors):
+        return None
+    if any(len(embedded[p]) != dim for p in _ALL_PROMPTS):
+        return None
+    results: list[list[str]] = []
+    if np is not None:
+        try:
+            mat = np.asarray(vectors, dtype=np.float32)
+            pos_mat = np.asarray([embedded[p] for p in _POS_PROMPTS], dtype=np.float32)
+            neg_mat = np.asarray([embedded[p] for p in _NEG_PROMPTS], dtype=np.float32)
+            if mat.ndim != 2 or mat.shape[0] != len(vectors) or mat.shape[1] != dim:
+                return None
+            positive = mat @ pos_mat.T
+            negative = mat @ neg_mat.T
+        except (TypeError, ValueError):
+            return None
+        use_debias = len(vectors) >= _DEBIAS_MIN_BATCH
+        concept_stats: list[tuple[Any, Any, float, float, float, float]] = []
+        for term, pidx, nidx, min_pos, min_margin, family, group in _CONCEPTS:
+            ps = positive[:, list(pidx)].max(axis=1)
+            ns = negative[:, list(nidx)].max(axis=1)
+            m = ps - ns
+            if use_debias:
+                p_med, p_std = _robust_stats(ps)
+                m_med, m_std = _robust_stats(m)
+            else:
+                p_med = p_std = m_med = m_std = 0.0
+            concept_stats.append((ps, m, p_med, p_std, m_med, m_std))
+        for i in range(len(vectors)):
+            passing = []
+            for (term, _pidx, _nidx, min_pos, min_margin, family, group), (ps, m, p_med, p_std, m_med, m_std) in zip(_CONCEPTS, concept_stats):
+                pscore = float(ps[i])
+                margin = float(m[i])
+                if use_debias:
+                    z_pos = (pscore - p_med) / p_std
+                    centered_margin = margin - m_med
+                    z_margin = centered_margin / m_std
+                    if z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN and centered_margin >= _DEBIAS_MIN_CENTERED_MARGIN:
+                        passing.append((term, group, z_margin, family))
+                elif pscore >= min_pos and margin >= min_margin:
+                    passing.append((term, group, margin, family))
+            results.append(_select(passing))
+        return results
+
+    prompt_values = {}
+    for p in _ALL_PROMPTS:
+        vec = embedded[p]
+        seq = vec.tolist() if hasattr(vec, "tolist") else vec
+        prompt_values[p] = [float(x) for x in seq]
+    for vec in vectors:
+        raw = vec.tolist() if hasattr(vec, "tolist") else vec
+        values = [float(x) for x in raw]
+        sims = {p: math.fsum(a * b for a, b in zip(values, prompt_values[p])) for p in _ALL_PROMPTS}
+        passing = []
+        for term, pidx, nidx, min_pos, min_margin, family, group in _CONCEPTS:
+            pscore = max(sims[_POS_PROMPTS[j]] for j in pidx)
+            nscore = max(sims[_NEG_PROMPTS[j]] for j in nidx)
+            margin = pscore - nscore
+            if pscore >= min_pos and margin >= min_margin:
+                passing.append((term, group, margin, family))
+        results.append(_select(passing))
+    return results
+
+
+def _active_engine(vision: Any):
+    engine = getattr(vision, "local_encoder", None) if vision is not None else None
+    if engine is None:
+        return None, ""
+    settings = getattr(vision, "get_vision_engine_settings", None)
+    if callable(settings):
+        try:
+            if not settings().get("enabled", True):
+                return None, ""
+        except Exception:
+            pass
+    sync = getattr(engine, "_sync_model", None)
+    if callable(sync):
+        try:
+            sync()
+        except Exception:
+            return None, ""
+    try:
+        model = str(getattr(engine, "model_id", "") or "")
+    except Exception:
+        return None, ""
+    active = archive.space(model) if model else ""
+    if not active:
+        return None, ""
+    return engine, active
+
+
+def _result(ok: bool, space: str, *, scanned: int = 0, tagged: int = 0, labeled: int = 0,
+            skipped: int = 0, remaining: int = 0, reason: str = "") -> dict[str, Any]:
+    return {"ok": ok, "space": space, "scanned": scanned, "tagged": tagged, "labeled": labeled,
+            "skipped": skipped, "remaining": remaining, "reason": reason}
+
+
+def _first_verified(previous: Any) -> int:
+    if isinstance(previous, dict):
+        value = previous.get("first_verified")
+        if type(value) is int and value > 0:
+            return value
+    return int(time.time())
+
+
+def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
+                        assets_dir: Any = None, limit: int = 500, force: bool = False,
+                        stop_event: threading.Event | None = None) -> dict[str, Any]:
+    """Tag existing stills from already stored vectors without encoding any image."""
+    if ctx is not None:
+        if db is None:
+            db = getattr(ctx, "db", None)
+        if vision is None:
+            vision = getattr(ctx, "vision", None)
+        if assets_dir is None:
+            assets_dir = getattr(getattr(ctx, "settings", None), "assets_dir", None)
+    if assets_dir is None and vision is not None:
+        assets_dir = getattr(vision, "assets_dir", None)
+    engine, active_space = _active_engine(vision)
+    if engine is None or not active_space or db is None or assets_dir is None:
+        return _result(False, active_space, reason=_NOT_READY)
+
+    root = Path(assets_dir).absolute()
+    _, clouds = get_cloud_mount_scope(db)
+    if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
+        return _result(True, active_space)
+
+    with db.user_db() as conn:
+        keys = [str(row[0]) for row in conn.execute("SELECT DISTINCT canonical_key FROM still_embeddings")]
+    current: dict[str, set[str]] = {}
+    if keys:
+        with db.catalog_db() as conn:
+            for key, raw in conn.execute(
+                    "SELECT canonical_key, extrafanart_json FROM catalog_items "
+                    "WHERE canonical_key IN (SELECT value FROM json_each(?)) "
+                    "AND extrafanart_json NOT IN ('', '[]')", (json.dumps(keys),)):
+                refs = set(still_refs(str(raw or "")))
+                if refs:
+                    current[str(key)] = refs
+
+    limit = max(0, int(limit))
+    scanned = skipped = remaining = 0
+    pending: list[dict[str, Any]] = []
+    folders: set[Any] = set()
+    seen: set[tuple[str, str]] = set()
+    with db.user_db() as conn:
+        rows = conn.execute(
+            "SELECT e.canonical_key, e.still_ref, e.model, e.vector_blob, e.updated_at, a.attrs_json "
+            "FROM still_embeddings e LEFT JOIN still_attrs a "
+            "ON a.canonical_key=e.canonical_key AND a.still_ref=e.still_ref "
+            "ORDER BY e.canonical_key, e.still_ref"
+        )
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            chunk = rows.fetchmany(256)
+            if not chunk:
+                break
+            for key, ref, model, blob, emb_updated_at, attrs_raw in chunk:
+                key = str(key or "")
+                ref = str(ref or "")
+                if key not in current or archive.space(str(model or "")) != active_space:
+                    continue
+                if not attrs_raw:
+                    continue
+                try:
+                    attr_data = json.loads(attrs_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(attr_data, dict):
+                    continue
+                original = still_index.resolve(ref, attr_data, current[key])
+                if not original or not still_index.usable(attr_data):
+                    continue
+                if (key, original) in seen:
+                    continue
+                location = library._picture(root, original, clouds, folders)
+                if not location:
+                    continue
+                path, stamp = location
+                attributes = str(attr_data.get("content_sha256") or "")
+                if attributes:
+                    proof = attr_data.get("semantic_proof")
+                    if (not isinstance(proof, dict) or proof.get("model") != model
+                            or proof.get("image") != attributes or not isinstance(blob, bytes)
+                            or proof.get("digest") != hashlib.sha256(blob).hexdigest()):
+                        continue
+                if not library._current_at(stamp, emb_updated_at):
+                    continue
+                vector = similarity._vector(active_space, blob)
+                if vector is None:
+                    continue
+                try:
+                    sha = library._sha(path, stamp)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                seen.add((key, original))
+                scanned += 1
+                previous = attr_data.get("gallery_v1")
+                if (not force and isinstance(previous, dict)
+                        and previous.get("method") == "verified_still"
+                        and previous.get("sha256") == sha
+                        and previous.get("model") == active_space
+                        and previous.get("ver") == TAGGER_VER):
+                    skipped += 1
+                    continue
+                if len(pending) >= limit:
+                    remaining += 1
+                    continue
+                pending.append({"key": key, "ref": ref, "vector": vector, "sha": sha,
+                                "first_verified": _first_verified(previous)})
+
+    tagged = labeled = 0
+    if pending:
+        scored = _score(engine, active_space, [item["vector"] for item in pending])
+        if scored is None:
+            return _result(False, active_space, scanned=scanned, skipped=skipped,
+                           remaining=remaining + len(pending), reason=_NOT_READY)
+        updated_at = datetime.now(timezone.utc).isoformat()
+        updates: list[tuple[str, str, str, str]] = []
+        for item, selected in zip(pending, scored):
+            labels = sorted(t for t in selected if not TERMS[t].person)
+            people = sorted(t for t in selected if TERMS[t].person)
+            if labels or people:
+                labeled += 1
+            proof = {
+                "method": "verified_still",
+                "sha256": item["sha"],
+                "model": active_space,
+                "ver": TAGGER_VER,
+                "labels": labels,
+                "subjects": [people] if people else [],
+                "first_verified": item["first_verified"],
+            }
+            payload = json.dumps({"gallery_v1": proof}, ensure_ascii=False)
+            updates.append((item["key"], item["ref"], payload, updated_at))
+        with db.user_db() as conn:
+            conn.executemany(
+                "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET "
+                "attrs_json=json_patch(CASE WHEN json_valid(still_attrs.attrs_json) "
+                "THEN still_attrs.attrs_json ELSE '{}' END, excluded.attrs_json), "
+                "updated_at=excluded.updated_at",
+                updates,
+            )
+        tagged = len(updates)
+        if tagged and vision is not None:
+            try:
+                vision._picture_observations = None
+                vision._picture_neighbours = None
+            except Exception:
+                pass
+    return _result(True, active_space, scanned=scanned, tagged=tagged, labeled=labeled,
+                   skipped=skipped, remaining=remaining)

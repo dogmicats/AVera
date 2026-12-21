@@ -2142,7 +2142,7 @@ class VisionIntelligenceService:
         """Screen artwork before applying the original ratio and distinct-image tests."""
         import random
 
-        from server.media.scene_art import actor_motion, still_art, still_refs, still_route, valid_ref
+        from server.media.scene_art import actor_motion, inspect_file, still_art, still_refs, still_route, valid_ref
 
         if allowed_library_keys is not None and not allowed_library_keys:
             return {"ok": True, "items": [], "total": 0}
@@ -2166,9 +2166,14 @@ class VisionIntelligenceService:
                 "FROM catalog_items ci WHERE " + " AND ".join(where) + " ORDER BY " + order,
                 args,
             ).fetchall()
+            actor_rows = cconn.execute("SELECT id, canonical_name, avatar_path FROM actors").fetchall()
             avatar_map = {
                 str(a["canonical_name"]): str(a["avatar_path"])
-                for a in cconn.execute("SELECT canonical_name, avatar_path FROM actors WHERE avatar_path != ''").fetchall()
+                for a in actor_rows if str(a["avatar_path"] or "")
+            }
+            actor_id_map = {
+                str(a["canonical_name"]): int(a["id"])
+                for a in actor_rows if str(a["canonical_name"] or "")
             }
 
         if refresh and len(rows) > 1:
@@ -2177,7 +2182,8 @@ class VisionIntelligenceService:
         with self.db.user_db() as uconn:
             photo_map: dict[str, list[str]] = {}
             for r in uconn.execute("SELECT actor_key, file_path FROM actor_photos ORDER BY id DESC").fetchall():
-                photo_map.setdefault(r["actor_key"], []).append(r["file_path"])
+                if r["file_path"]:
+                    photo_map.setdefault(str(r["actor_key"]), []).append(str(r["file_path"]))
             for r in uconn.execute(
                 "SELECT actor_key, url FROM actor_gallery WHERE user_id=? ORDER BY id DESC", (user_id,)
             ).fetchall():
@@ -2185,6 +2191,63 @@ class VisionIntelligenceService:
                     photo_map.setdefault(str(r["actor_key"]), []).append(str(r["url"]))
 
         _, roots = get_cloud_mount_scope(self.db)
+        photo_pools: dict[str, list[tuple[str, tuple[int, int] | None]]] = {}
+        photo_cursor: dict[str, int] = {}
+
+        def _actor_photo_pool(actor_name: str) -> list[tuple[str, tuple[int, int] | None]]:
+            if not actor_name:
+                return []
+            if actor_name in photo_pools:
+                return photo_pools[actor_name]
+            aid = actor_id_map.get(actor_name, 0)
+            raw_entries: list[tuple[str, Path | None]] = []
+            seen_raw: set[str] = set()
+            if self.actor_photos:
+                try:
+                    for raw_u, _src, _kind, local_p in self.actor_photos(aid, actor_name, user_id):
+                        u_str = str(raw_u or "").strip()
+                        if u_str and u_str not in seen_raw:
+                            seen_raw.add(u_str)
+                            raw_entries.append((u_str, local_p))
+                except Exception:
+                    pass
+            for lookup_key in (actor_name, str(aid) if aid else ""):
+                if not lookup_key:
+                    continue
+                for u_str in photo_map.get(lookup_key, []):
+                    u_clean = str(u_str or "").strip()
+                    if u_clean and u_clean not in seen_raw:
+                        seen_raw.add(u_clean)
+                        raw_entries.append((u_clean, None))
+            pool: list[tuple[str, tuple[int, int] | None]] = []
+            seen_out: set[str] = set()
+            for raw_u, local_p in raw_entries[:64]:
+                if not valid_ref(raw_u):
+                    continue
+                low = raw_u.lower()
+                if low.startswith(("http://", "https://")):
+                    if raw_u not in seen_out:
+                        seen_out.add(raw_u)
+                        pool.append((raw_u, None))
+                    continue
+                try:
+                    p = local_p if local_p is not None else self.local_image_path(raw_u)
+                except (PermissionError, ValueError, OSError):
+                    continue
+                dims = inspect_file(p)
+                if not dims:
+                    continue
+                served = raw_u if raw_u.startswith("/api/user/photo/") else (
+                    self.portrait_url(raw_u, mode="raw") if ctx else raw_u
+                )
+                if served not in seen_out:
+                    seen_out.add(served)
+                    pool.append((served, dims))
+            if refresh and len(pool) > 1:
+                random.shuffle(pool)
+            photo_pools[actor_name] = pool
+            return pool
+
         pairs: list[dict[str, Any]] = []
         for r in rows:
             if len(pairs) >= limit:
@@ -2200,15 +2263,6 @@ class VisionIntelligenceService:
             actor_primary = actor or (primary if isinstance(primary, str) else "")
             iid = int(r["id"])
 
-            front_cands: list[tuple[str, str]] = []
-            for p in photo_map.get(actor_primary, []):
-                front_cands.append(("sfw_photo", p))
-            if r["poster_path"]:
-                front_cands.append(("sfw_poster", str(r["poster_path"])))
-            if r["fanart_path"]:
-                front_cands.append(("sfw_fanart", str(r["fanart_path"])))
-            if avatar_map.get(actor_primary):
-                front_cands.append(("sfw_avatar", avatar_map[actor_primary]))
             back_cands = list(reversed(stills))
             if refresh and len(back_cands) > 1:
                 random.shuffle(back_cands)
@@ -2229,34 +2283,64 @@ class VisionIntelligenceService:
                             break
                 return selected
 
-            fronts = candidates(front_cands[:24], 3)
-            if len(fronts) < 3:
-                fronts.extend(candidates((("sfw_ambient", url) for url in stills[:48]), 1))
             backs = candidates((("", url) for url in back_cands[:48]), 4)
-            if not fronts or not backs:
+            if not backs:
                 continue
 
+            # Front of ContrastFlipCard MUST prioritize the actor's real gravure/SNS photos (写真)
+            # rather than movie posters/covers, rotating distinct photos across cards.
+            # Portrait photo (front) + landscape still (back) is the intended contrast design
+            # (ContrastFlipCard renders front with `ratio` and back with `back_ratio` independently).
+            actor_pool = _actor_photo_pool(actor_primary)
             best_pair: tuple[float, str, str, str, tuple[int, int] | None, tuple[int, int] | None, float] | None = None
-            for f_kind, f_url in fronts:
-                f_dims = art[f_url][0] if ctx else self.probe_image_dims(f_url, allow_remote=probe_remote)
+            if actor_pool:
+                cur_i = photo_cursor.get(actor_primary, 0)
+                f_url, f_dims = actor_pool[cur_i % len(actor_pool)]
+                photo_cursor[actor_primary] = cur_i + 1
                 f_ar = (f_dims[0] / float(f_dims[1])) if f_dims else None
                 for _, b_url in backs:
-                    # Strictly FORBID single-image self-pairing!
                     if b_url == f_url:
                         continue
                     b_dims = art[b_url][0] if ctx else self.probe_image_dims(b_url, allow_remote=probe_remote)
                     b_ar = (b_dims[0] / float(b_dims[1])) if b_dims else None
-                    if f_ar is not None and b_ar is not None:
-                        diff = abs(f_ar - b_ar)
-                        # Reject mismatched portrait vs landscape pairings (e.g. 0.67 vs 1.78)
-                        if diff > 0.55:
+                    # Prefer a back still with verified pixel dims; never reject portrait-front vs landscape-back.
+                    score = 0.0 if b_dims else 0.5
+                    ar_use = round(f_ar or b_ar or 0.74, 3)
+                    if best_pair is None or score < best_pair[0]:
+                        best_pair = (score, "sfw_photo", f_url, b_url, f_dims, b_dims, ar_use)
+            else:
+                front_cands: list[tuple[str, str]] = []
+                if r["poster_path"]:
+                    front_cands.append(("sfw_poster", str(r["poster_path"])))
+                if r["fanart_path"]:
+                    front_cands.append(("sfw_fanart", str(r["fanart_path"])))
+                if avatar_map.get(actor_primary):
+                    front_cands.append(("sfw_avatar", avatar_map[actor_primary]))
+                fronts = candidates(front_cands[:24], 3)
+                if len(fronts) < 3:
+                    fronts.extend(candidates((("sfw_ambient", url) for url in stills[:48]), 1))
+                if not fronts:
+                    continue
+                for f_kind, f_url in fronts:
+                    f_dims = art[f_url][0] if ctx else self.probe_image_dims(f_url, allow_remote=probe_remote)
+                    f_ar = (f_dims[0] / float(f_dims[1])) if f_dims else None
+                    for _, b_url in backs:
+                        # Strictly FORBID single-image self-pairing!
+                        if b_url == f_url:
                             continue
-                        ar_use = round((f_ar + b_ar) / 2.0, 3)
-                    else:
-                        diff = 0.25
-                        ar_use = round(f_ar or b_ar or 1.5, 3)
-                    if best_pair is None or diff < best_pair[0]:
-                        best_pair = (diff, f_kind, f_url, b_url, f_dims, b_dims, ar_use)
+                        b_dims = art[b_url][0] if ctx else self.probe_image_dims(b_url, allow_remote=probe_remote)
+                        b_ar = (b_dims[0] / float(b_dims[1])) if b_dims else None
+                        if f_ar is not None and b_ar is not None:
+                            diff = abs(f_ar - b_ar)
+                            # Reject mismatched portrait vs landscape pairings (e.g. 0.67 vs 1.78)
+                            if diff > 0.55:
+                                continue
+                            ar_use = round((f_ar + b_ar) / 2.0, 3)
+                        else:
+                            diff = 0.25
+                            ar_use = round(f_ar or b_ar or 1.5, 3)
+                        if best_pair is None or diff < best_pair[0]:
+                            best_pair = (diff, f_kind, f_url, b_url, f_dims, b_dims, ar_use)
 
             if best_pair is None:
                 continue
@@ -2267,15 +2351,15 @@ class VisionIntelligenceService:
                 if front_url in stills:
                     front_url = still_route(iid, front_url, art[front_url][1])
                 back_url = still_route(iid, back_url, art[back_url][1])
+            pub_front = front_url if ("sig=" in front_url and front_url.startswith("/api/")) else self._pub_url(front_url)
             pairs.append({
                 "id": iid,
-                **(actor_motion(ctx.settings.assets_dir, iid, self._pub_url) if ctx else {}),
                 "canonical_key": r["canonical_key"],
                 "number": r["number"],
                 "title": r["title"],
                 "actor": actor_primary,
                 "aspect_ratio": ar_use,
-                "front": {"kind": f_kind, "url": self._pub_url(front_url), "dims": list(f_dims) if f_dims else None},
+                "front": {"kind": f_kind, "url": pub_front, "dims": list(f_dims) if f_dims else None},
                 "back": {"kind": "nsfw_still", "url": self._pub_url(back_url), "dims": list(b_dims) if b_dims else None},
             })
         return {"ok": True, "items": pairs, "total": len(pairs)}
@@ -2466,6 +2550,7 @@ class VisionIntelligenceService:
         self, preferred: str, limit: int, subset: dict[str, int] | None = None,
     ) -> tuple[dict[str, tuple[str, list[str]]], dict[str, int], int]:
         """Keep an ordinary queue and only IDs for the rest of the original batch scope."""
+        from server.domains.queue_scope import auto_queue_eligible_keys
         from server.media.scene_art import still_refs
 
         _, cloud_roots = get_cloud_mount_scope(self.db)
@@ -2473,6 +2558,7 @@ class VisionIntelligenceService:
         reserve: dict[str, int] = {}
         if subset == {}:
             return selected, reserve, 0
+        eligible_keys = auto_queue_eligible_keys(self.db) if subset is None else None
         done = self._indexed_stills(preferred, list(subset) if subset else None)
         skipped_cloud = 0
         by_id = " AND id IN (" + ",".join("?" for _ in subset) + ")" if subset else ""
@@ -2484,6 +2570,8 @@ class VisionIntelligenceService:
             )
             for row in rows:
                 ck = str(row["canonical_key"])
+                if eligible_keys is not None and ck not in eligible_keys:
+                    continue
                 if subset is not None and subset.get(ck) != row["id"]:
                     continue
                 if len(selected) >= limit:

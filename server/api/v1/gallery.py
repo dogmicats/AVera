@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from server.ai.gallery import explorer, library, personal
+from server.ai.gallery import explorer, library, personal, tagger
 from server.api.v1.personal_updates import _private_view
 from server.api.v1.router import get_ctx
 from server.auth import AuthPrincipal
@@ -23,6 +23,8 @@ class Selection(BaseModel):
     exclude: list[Concept] = Field(default_factory=list, max_length=64)
     refs: list[Picture] = Field(default_factory=list, max_length=5)
     text: str = Field(default="", max_length=160)
+    actor: str = Field(default="", max_length=80)
+    exclude_actor: str = Field(default="", max_length=80)
 
 
 class Browse(BaseModel):
@@ -33,6 +35,12 @@ class Browse(BaseModel):
     offset: int = Field(default=0, ge=0, le=10000000)
     limit: int = Field(default=36, ge=1, le=1500)
     incognito: StrictBool = False
+
+
+class TagExistingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    limit: int = Field(default=1000, ge=1, le=5000)
+    force: StrictBool = False
 
 
 class Action(BaseModel):
@@ -72,6 +80,15 @@ def build_gallery_router():
         needs_pictures = body.photo or (body.query and body.query.refs)
         photos = library.visible(ctx, user) if needs_pictures else {}
         return personal.manage(ctx, user, body, photos)
+
+    @router.post("/tag-existing")
+    def tag_existing(body: TagExistingRequest | None = None, user: AuthPrincipal = Depends(_owner),
+                     ctx: AppContext = Depends(get_ctx)):
+        if user.role != "admin":
+            raise HTTPException(403, "只有管理员可以执行此操作。")
+        limit = body.limit if body is not None else 1000
+        force = body.force if body is not None else False
+        return tagger.tag_existing_stills(ctx, limit=limit, force=force)
 
     @router.get("/images/{iid}/{pid}")
     def image(iid: Annotated[int, Path(gt=0, le=2**53-1)], pid: Picture, v: int = Query(0),

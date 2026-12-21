@@ -370,6 +370,113 @@ def test_repeated_shots_revisions_and_stale_attempts(api, monkeypatch):
     assert len(cards(get(c,"mine")))==saved_count
 
 
+def _review_batch(ctx, monkeypatch, n):
+    from datetime import datetime, timezone
+
+    paths = [sample(ctx, f"REVIEW-{i}", ["office"], [["glasses"]], i=i)[1] for i in range(n)]
+    # File metadata predates the server's first review. Simulate a POSIX change
+    # clock even on test hosts which expose creation time in this stat slot.
+    first = int(time.time()) + 2
+    indexed = datetime.fromtimestamp(first + 1, timezone.utc).isoformat()
+    monkeypatch.setattr(library, "_INODE_CHANGE_TIME", True)
+    monkeypatch.setattr(library.time, "time", lambda: first + 2)
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE still_attrs SET attrs_json=json_set(attrs_json, "
+                   "'$.gallery_v1.ver',2,'$.gallery_v1.model',?,'$.gallery_v1.first_verified',?), "
+                   "updated_at=? WHERE canonical_key LIKE 'REVIEW-%'", (siglip.MODEL, first, indexed))
+    return paths
+
+
+def test_reviewed_index_does_not_read_whole_archive_for_a_page(api, monkeypatch):
+    c, ctx = api
+    paths = _review_batch(ctx, monkeypatch, 14)
+    exact = library._sha
+    opened = set()
+
+    def record(path, stamp):
+        opened.add(path)
+        return exact(path, stamp)
+
+    monkeypatch.setattr(library, "_sha", record)
+    first = get(c, q=has("glasses"), limit=3)
+    assert first["total"] == len(paths) and len(opened) == 3
+    assert {p.stem for p in opened} == {p["number"] for p in first["photos"]}
+    more = get(c, q=has("glasses"), offset=3, limit=3)
+    assert more["total"] == len(paths) and len(opened) == 6
+    # User-visible covers are checked too, including auxiliary images.
+    opened.clear()
+    shelf = get(c)
+    covers = {p["number"] for card in cards(shelf) for p in card["photos"]}
+    assert covers and {p.stem for p in opened} == covers
+
+
+def test_ambiguous_or_changed_revision_requires_exact_bytes(api, monkeypatch):
+    c, ctx = api
+    path, = _review_batch(ctx, monkeypatch, 1)
+    with ctx.db.user_db() as db:
+        raw, when = db.execute("SELECT attrs_json,updated_at FROM still_attrs").fetchone()
+    data = dict(json.loads(raw), _index_time=when)
+    proof = data["gallery_v1"]
+    stamp = library._stamp(path.stat())
+    assert library._indexed_proof(data, proof, stamp)
+    updated = proof["first_verified"] * 1_000_000_000
+    # Includes an in-place rewrite where the old mtime was restored.
+    assert not library._indexed_proof(data, proof, (*stamp[:4], updated))
+    assert not library._indexed_proof(data, proof, (*stamp[:2], updated, *stamp[3:]))
+    assert not library._indexed_proof(dict(data, _index_time="bad"), proof, stamp)
+    assert not library._indexed_proof(dict(data, content_sha256="0"*64), proof, stamp)
+    assert not library._indexed_proof(data, dict(proof, model=[]), stamp)
+    assert not library._indexed_proof(data, dict(proof, first_verified=True), stamp)
+    assert not library._evidence(data, path, stamp, direct=False)[2]
+    monkeypatch.setattr(library, "_INODE_CHANGE_TIME", False)
+    assert not library._evidence(data, path, stamp, direct=True)[2]
+    assert get(c, q=has("glasses"))["total"] == 1
+
+
+def test_corrupt_stored_digest_cannot_label_a_displayed_photo(api, monkeypatch):
+    c, ctx = api
+    _review_batch(ctx, monkeypatch, 2)
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE still_attrs SET attrs_json=json_set(attrs_json, "
+                   "'$.gallery_v1.sha256',?,'$.content_sha256',?) WHERE canonical_key='REVIEW-0'",
+                   ("0"*64, "0"*64))
+    for _ in range(2):
+        page = get(c, q=has("glasses"))
+        assert page["total"] == 1 and page["photos"][0]["number"] == "REVIEW-1"
+    with ctx.db.user_db() as db:
+        assert db.execute("SELECT json_extract(attrs_json,'$.gallery_v1.sha256') "
+                          "FROM still_attrs WHERE canonical_key='REVIEW-0'").fetchone()[0] == "0"*64
+
+
+def test_page_rechecks_access_after_cover_verification(api, monkeypatch):
+    c, ctx = api
+    _review_batch(ctx, monkeypatch, 3)
+    exact = library._sha
+    hidden = set()
+    monkeypatch.setattr(ctx.vision, "hidden_gallery_items", lambda uid: hidden)
+
+    def revoke(path, stamp):
+        with ctx.db.catalog_db() as db:
+            hidden.update(r[0] for r in db.execute("SELECT id FROM catalog_items"))
+        return exact(path, stamp)
+
+    monkeypatch.setattr(library, "_sha", revoke)
+    denied = c.post(ROOT+"/browse", json={"query": has("glasses")})
+    assert denied.status_code == 409 and "REVIEW-" not in denied.text
+    assert not get(c, q=has("glasses"))["total"]
+
+
+def test_two_changed_covers_stop_reselection_without_disclosing_old_hits(api, monkeypatch):
+    c, ctx = api
+    _review_batch(ctx, monkeypatch, 2)
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE still_attrs SET attrs_json=json_set(attrs_json, "
+                   "'$.gallery_v1.sha256',?,'$.content_sha256',?)", ("0"*64, "0"*64))
+    expired = c.post(ROOT+"/browse", json={"query": has("glasses")})
+    assert expired.status_code == 409 and "REVIEW-" not in expired.text
+    assert not get(c, q=has("glasses"))["total"]
+
+
 def test_changed_image_does_not_inherit_an_old_vector(api):
     import os
     c, ctx = api

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import datetime
 import hashlib
 from itertools import islice
 import time
@@ -16,6 +17,15 @@ from .terms import ACTIVE_ONLY, ALL_PICTURES, CLASSICS, FIXED, GROUPS, PARENTS, 
 
 _LAYOUT = frozenset(("landscape", "portrait"))
 _MIN_WORKS = 2
+
+
+def _epoch(value):
+    if not isinstance(value, str) or not value:
+        return 0
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    except (TypeError, ValueError, OSError, OverflowError):
+        return 0
 
 
 def _profile(ctx, user):
@@ -35,7 +45,7 @@ def _photo_row(p, hit, q, marks, likes):
             if slot.startswith("mine-") and slot[5:].isdecimal() for word in words if word in TERMS]
     return dict(id=p.id, metadata_id=p.iid, number=p.number, title=p.title,
                 url=p.url, tags=sorted(labels - (ACTIVE_ONLY - q.words)), marks=mine,
-                liked=(p.key, p.original) in likes)
+                liked=(p.key, p.original) in likes, solo_actor=getattr(p, "solo_actor", ""))
 
 
 def _term(t, singles):
@@ -67,6 +77,10 @@ def _allowed_query(q, photos):
         pid in photos and photos[pid].current() for pid in q.refs)
 
 
+class _ChangedProof(HTTPException):
+    """The current file no longer confirms a previously indexed observation."""
+
+
 class Gallery:
     def __init__(self, ctx, user, *, incognito):
         self.ctx = ctx
@@ -85,6 +99,8 @@ class Gallery:
                 self.postings[t].append(hit)
         self.personalized = self.state["prefs"]["personalized"] and not incognito
         self.reduced = frozenset(self.state["reduced"]) if self.personalized else frozenset()
+        self._affinity = None
+        self._affinity_positive = None
         self.exposed = set()
         self.declared = {}
         self._matches = {}
@@ -106,16 +122,27 @@ class Gallery:
             # Invalidate before a reply can show stale labels or the wrong reference.
             self.ctx.vision._picture_observations = None
             raise HTTPException(409, "画面已变化，请刷新再看。")
+        try:
+            if not library.confirm(self.ctx, self.photos, p):
+                raise _ChangedProof(409, "已排除不再匹配的画面标签，请刷新再看。")
+        except OSError as exc:
+            self.ctx.vision._picture_observations = None
+            raise HTTPException(409, "画面已变化，请刷新再看。") from exc
         return _photo_row(p, hit, q, self.state["marks"], self.likes)
 
     def matches(self, q):
         if q in self._matches:
             return self._matches[q]
+        if q.actor and q.exclude_actor and q.actor == q.exclude_actor:
+            return [], "不能同时要求并排除同一位演员。"
         query, rest = q.expand()
         if not _allowed_query(query, self.photos):
             return [], "参考图已移除，或你已无权查看。请更换参考图。"
+        text_scores, text_msg = {}, ""
         if rest:
-            return [], "还有词语无法从画面确认。可以改用标签或选一张参考图。"
+            text_scores, text_msg = self.neighbours.search_text(q.text)
+            if not text_scores:
+                return [], text_msg or "还有词语无法从画面确认。可以改用标签或选一张参考图。"
         if query.included & query.exclude:
             return [], "有个条件也在排除项中，请去掉其中一个。"
         key = min((next(iter(g)) for g in query.groups if len(g) == 1),
@@ -124,18 +151,85 @@ class Gallery:
         similarity, explanation = self.neighbours.rank(query.refs)
         if query.refs:
             pool = [h for h in pool if h.id in similarity]
+        if rest:
+            pool = [h for h in pool if h.id in text_scores]
+            explanation = " ".join(p for p in (explanation, text_msg) if p)
         found = select(pool, query) if query.words else pool
+        if query.actor:
+            found = [h for h in found if self.photos[h.id].solo_actor == query.actor]
+        if query.exclude_actor:
+            found = [h for h in found if self.photos[h.id].solo_actor != query.exclude_actor]
         if len(self._matches) < 120:
             self._matches[q] = found, explanation
         return found, explanation
 
+    def _affinity_positive_weights(self):
+        if self._affinity_positive is not None:
+            return self._affinity_positive
+        weights = {}
+        if not self.personalized:
+            self._affinity_positive = weights
+            return weights
+        ignored = ACTIVE_ONLY | FIXED | _LAYOUT
+        since = self.state.get("cleared_at", "")
+        liked = defaultdict(float)
+        for hit in self.hits:
+            p = self.photos[hit.id]
+            if self.likes.get((p.key, p.original), "") > since:
+                tags = frozenset().union(*hit.tags.bundles()) - ignored
+                for tag in tags:
+                    liked[tag] = min(.36, liked[tag] + .12)
+        visited = defaultdict(float)
+        cleared = _epoch(since)
+        for row in self.state["visits"].values():
+            if int(row.get("times", 0) or 0) < 2:
+                continue
+            if cleared and int(row.get("at", 0) or 0) <= cleared:
+                continue
+            q = Query.read(row.get("query") or {})
+            for tag in q.included - ignored:
+                visited[tag] = min(.24, visited[tag] + .08)
+        for source in (liked, visited):
+            for tag, value in source.items():
+                weights[tag] = weights.get(tag, 0.0) + value
+        self._affinity_positive = weights
+        return weights
+
+    def _affinity_for(self, hit, explicit=frozenset()):
+        positive = self._affinity_positive_weights()
+        tags = frozenset().union(*hit.tags.bundles())
+        score = sum(positive.get(tag, 0.0) for tag in tags)
+        score -= .20 * len(tags & (self.reduced - explicit))
+        return max(-.35, min(.45, score))
+
+    def _personal_affinity(self):
+        if not self.personalized:
+            return {}
+        if self._affinity is not None:
+            return self._affinity
+        self._affinity = {hit.id: self._affinity_for(hit) for hit in self.hits}
+        return self._affinity
+
     def ranking(self, q, hits, focus=""):
-        effective, _ = q.expand()
+        effective, rest = q.expand()
         preferences = self.neighbours.feedback(effective, self.state["corrections"])
         if q.refs:
             similarity, _ = self.neighbours.rank(q.refs)
             for pid, val in similarity.items():
                 preferences[pid] += val
+        if rest:
+            text_scores, _ = self.neighbours.search_text(q.text)
+            for pid, val in text_scores.items():
+                preferences[pid] += val
+        if self.personalized:
+            explicit = effective.words
+            if explicit & self.reduced:
+                for hit in hits:
+                    preferences[hit.id] += self._affinity_for(hit, explicit)
+            else:
+                affinity = self._personal_affinity()
+                for hit in hits:
+                    preferences[hit.id] += affinity.get(hit.id, 0.0)
         return order(hits, focus=focus, affinity=preferences)
 
     def card(self, query, *, cid=None, name="", keep=False, hidden=False):
@@ -180,7 +274,7 @@ class Gallery:
             if category == "visits" and row.get("times", 0) < 2:
                 continue
             q = Query.read(row.get("query") or self.state["saved"].get(cid, {}).get("query"))
-            if not q.words and not q.refs and not q.text:
+            if not q.words and not q.refs and not q.text and not q.actor and not q.exclude_actor:
                 q = self.declared.get(cid)
             if not q:
                 continue
@@ -320,14 +414,19 @@ class Gallery:
         return rows
 
     def browse(self, options):
-        result = self._page(options)
+        try:
+            result = self._page(options)
+        except _ChangedProof:
+            # One retry with the corrected observation; never loop on a corrupt import.
+            library.check_access(self.ctx, self.user, self.membership)
+            result = Gallery(self.ctx, self.user, incognito=self.incognito)._page(options)
         library.check_access(self.ctx, self.user, self.membership)
         return result
 
     def _page(self, options):
         q = Query.read(options.query.model_dump())
         effective, rest = q.expand()
-        exploring = bool(q.words or q.refs or q.text or options.focus)
+        exploring = bool(q.words or q.refs or q.text or q.actor or q.exclude_actor or options.focus)
         has_refs = _allowed_query(effective, self.photos)
         conflict = bool(effective.included & effective.exclude)
         if conflict:

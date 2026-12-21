@@ -57,11 +57,15 @@ def _check(ok, message="选择已变化，请重新打开画廊。"):
 
 def validate(q: Query, photos, *, persist=False):
     _check(not (q.included & q.exclude), "所选的条件也在排除项中，请保留其中一种。")
+    _check(not (q.actor and q.exclude_actor and q.actor == q.exclude_actor),
+           "不能同时要求并排除同一位演员。")
+    _check(not re.search(r"[\x00-\x1f]|://|[/\\]{2}", q.actor), "请输入演员名称。")
+    _check(not re.search(r"[\x00-\x1f]|://|[/\\]{2}", q.exclude_actor), "请输入演员名称。")
     _check(q.words <= TERMS.keys(), "有个条件已经更名或不再可用，请重新选择。")
     _check(all(ref in photos and photos[ref].current() for ref in q.refs),
            "参考图已移除或无权查看，请更换后再试。")
     if persist:
-        _check(q.included or q.refs or q.text, "请选择画面特征或参考图。")
+        _check(q.included or q.refs or q.text or q.actor, "请选择画面特征或参考图。")
         _check(not re.search(r"[\x00-\x1f]|://|[/\\]{2}", q.text), "请输入画面描述。")
 
 
@@ -121,7 +125,7 @@ def _change(state, action, photos):
         _check(card == card_id(q) or card in saved and Query.read(saved[card]["query"]) == q)
     if op == "visit":
         # An unsaved "not this time" is transient, not a reusable preference.
-        if q.exclude and card not in saved:
+        if (q.exclude or q.exclude_actor) and card not in saved:
             return False, "", None
         return _visit(state, action, card, q), "", None
     if op in state["prefs"] and op in ("personalized", "paused", "recent"):

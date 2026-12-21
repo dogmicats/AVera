@@ -15,6 +15,8 @@ export interface Selection {
   exclude: string[];
   refs: string[];
   text: string;
+  actor?: string;
+  exclude_actor?: string;
 }
 
 export interface Term {
@@ -41,6 +43,7 @@ export interface Photo {
   tags: string[];
   marks?: PhotoMark[];
   liked: boolean;
+  solo_actor?: string;
 }
 
 export interface Card {
@@ -215,12 +218,15 @@ export function isGalleryView(id: string): id is GalleryView {
 }
 
 export function cloneSelection(sel: Selection): Selection {
-  return {
+  const out: Selection = {
     groups: sel.groups.map((g) => [...g]),
     exclude: [...sel.exclude],
     refs: [...sel.refs],
     text: sel.text,
   };
+  if (sel.actor) out.actor = sel.actor;
+  if (sel.exclude_actor) out.exclude_actor = sel.exclude_actor;
+  return out;
 }
 
 export function normalizeSelection(sel: Selection): Selection {
@@ -261,12 +267,17 @@ export function normalizeSelection(sel: Selection): Selection {
     if (refs.length >= MAX_REFS) break;
   }
 
-  return {
+  const actor = (sel.actor ?? '').trim();
+  const excludeActor = (sel.exclude_actor ?? '').trim();
+  const out: Selection = {
     groups,
     exclude,
     refs,
     text: sel.text.trim(),
   };
+  if (actor) out.actor = actor;
+  if (excludeActor) out.exclude_actor = excludeActor;
+  return out;
 }
 
 export function hasSelection(sel: Selection): boolean {
@@ -274,7 +285,9 @@ export function hasSelection(sel: Selection): boolean {
     sel.groups.length > 0 ||
     sel.exclude.length > 0 ||
     sel.refs.length > 0 ||
-    sel.text.trim().length > 0
+    sel.text.trim().length > 0 ||
+    Boolean((sel.actor ?? '').trim()) ||
+    Boolean((sel.exclude_actor ?? '').trim())
   );
 }
 
@@ -550,6 +563,12 @@ export function formatSelectionParts(
   }
   if (sel.text.trim()) {
     parts.push(`描述：${sel.text.trim()}`);
+  }
+  if (sel.actor?.trim()) {
+    parts.push(`演员：${sel.actor.trim()}`);
+  }
+  if (sel.exclude_actor?.trim()) {
+    parts.push(`换人（不含 ${sel.exclude_actor.trim()}）`);
   }
   return parts;
 }

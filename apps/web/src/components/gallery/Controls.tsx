@@ -50,6 +50,8 @@ interface ConditionBarProps {
   onReplaceRef: (photoId: string) => void;
   onRemoveInvalidRefs: () => void;
   onClearText: () => void;
+  onClearActor: () => void;
+  onClearExcludeActor: () => void;
   onClearAll: () => void;
   onResolveKeepInclude: (termId: string) => void;
   onResolveKeepExclude: (termId: string) => void;
@@ -76,6 +78,8 @@ export const ConditionBar: React.FC<ConditionBarProps> = ({
   onReplaceRef,
   onRemoveInvalidRefs,
   onClearText,
+  onClearActor,
+  onClearExcludeActor,
   onClearAll,
   onResolveKeepInclude,
   onResolveKeepExclude,
@@ -319,6 +323,36 @@ export const ConditionBar: React.FC<ConditionBarProps> = ({
               aria-label="清空描述"
               onClick={onClearText}
               className="rounded-full p-0.5 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </span>
+        ) : null}
+
+        {query.actor?.trim() ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] px-2.5 py-1 text-xs text-[var(--ink)]">
+            <span className="max-w-44 truncate">演员：{query.actor.trim()}</span>
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="取消保留演员"
+              onClick={onClearActor}
+              className="rounded-full p-0.5 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </span>
+        ) : null}
+
+        {query.exclude_actor?.trim() ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-raised)] border border-dashed border-[var(--gold)]/60 px-2.5 py-1 text-xs text-[var(--gold)]">
+            <span className="max-w-44 truncate">换人（不含 {query.exclude_actor.trim()}）</span>
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="取消换人条件"
+              onClick={onClearExcludeActor}
+              className="rounded-full p-0.5 hover:bg-[var(--soft)] transition-colors cursor-pointer"
             >
               <X className="w-3 h-3" />
             </button>

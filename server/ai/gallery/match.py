@@ -67,21 +67,30 @@ class Query:
     exclude: frozenset[str] = frozenset()
     refs: tuple[str, ...] = ()
     text: str = ""
+    actor: str = ""
+    exclude_actor: str = ""
 
     @classmethod
     def read(cls, raw):
         raw = raw or {}
         return cls(tuple(dict.fromkeys(frozenset(g) for g in raw.get("groups", []) if g)),
                    frozenset(raw.get("exclude", [])), tuple(dict.fromkeys(raw.get("refs", []))),
-                   str(raw.get("text", "")).strip())
+                   str(raw.get("text", "")).strip(),
+                   str(raw.get("actor", "")).strip()[:80],
+                   str(raw.get("exclude_actor", "")).strip()[:80])
 
     @classmethod
     def all_of(cls, *tags):
         return cls(tuple(frozenset({tag}) for tag in tags))
 
     def data(self):
-        return dict(groups=[sorted(g) for g in self.groups], exclude=sorted(self.exclude),
+        data = dict(groups=[sorted(g) for g in self.groups], exclude=sorted(self.exclude),
                     refs=list(self.refs), text=self.text)
+        if self.actor:
+            data["actor"] = self.actor
+        if self.exclude_actor:
+            data["exclude_actor"] = self.exclude_actor
+        return data
 
     def expand(self):
         if not self.text:
@@ -108,6 +117,10 @@ class Query:
             parts.append("不含" + "、".join(TERMS[t].name for t in sorted(self.exclude) if t in TERMS))
         if self.refs:
             parts.append("参考图")
+        if self.actor:
+            parts.append(self.actor)
+        if self.exclude_actor:
+            parts.append("换人")
         return "与".join(s for s in parts if s)[:48]
 
 

@@ -215,7 +215,8 @@ class SiglipEngine:
 
     @property
     def model_id(self):
-        return MODEL_256 if self._model and self._model[2] == "fp16" else MODEL
+        info = self._model or self.store.locate()
+        return MODEL_256 if info and info[2] == "fp16" else MODEL
 
     def _sync_model(self):
         info = self.store.locate()

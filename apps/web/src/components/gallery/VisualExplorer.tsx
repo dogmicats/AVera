@@ -494,6 +494,7 @@ interface PhotoActionModalProps {
   onOpenDetail: () => void;
   onOpenSimilar: () => void;
   onToggleRef: (photo: Photo) => void;
+  onPivotQuery: (next: Selection, notice: string) => void;
   onFeedback: (kind: 'positive' | 'negative', termId: string, photoId: string) => void;
   onMarkTag: (termId: string, photoId: string, value: boolean, subject?: number) => void;
 }
@@ -511,6 +512,7 @@ const PhotoActionModal: React.FC<PhotoActionModalProps> = ({
   onOpenDetail,
   onOpenSimilar,
   onToggleRef,
+  onPivotQuery,
   onFeedback,
   onMarkTag,
 }) => {
@@ -582,6 +584,13 @@ const PhotoActionModal: React.FC<PhotoActionModalProps> = ({
   const isRef = query.refs.includes(photo.id);
   const photoMarks = photo.marks ?? [];
   const nextSubj = nextAvailableSubject(subjectOptions);
+  const soloActor = (photo.solo_actor ?? '').trim();
+  const outfitTags = photo.tags.filter((id) => {
+    const g = termMap.get(id)?.group;
+    return g === 'outfit' || g === 'state';
+  });
+  const sceneTags = photo.tags.filter((id) => termMap.get(id)?.group === 'scene');
+  const hasPivotActions = outfitTags.length > 0 || Boolean(soloActor) || sceneTags.length > 0;
 
   const allMarkableTerms = terms
     .filter((t) => canMarkTerm(t))
@@ -676,6 +685,81 @@ const PhotoActionModal: React.FC<PhotoActionModalProps> = ({
             <span>{isRef ? '移出参考图' : `用作参考图 (${query.refs.length}/${MAX_REFS})`}</span>
           </button>
         </div>
+
+        {hasPivotActions ? (
+          <div className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] p-2.5 space-y-1.5">
+            <div className="text-[11px] text-[var(--text-dim)]">顺着这张图换个方向</div>
+            <div className="flex flex-wrap gap-1.5">
+              {outfitTags.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    onPivotQuery(
+                      normalizeSelection({
+                        groups: outfitTags.slice(0, 4).map((t) => [t]),
+                        exclude: [],
+                        refs: [],
+                        text: '',
+                        ...(soloActor ? { exclude_actor: soloActor } : {}),
+                      }),
+                      soloActor ? `已保留穿搭并换看其他演员（排除 ${soloActor}）。` : '已按这张图的穿搭筛选。',
+                    );
+                    onClose();
+                  }}
+                  className="rounded-full bg-[var(--bg-raised)] border border-[var(--stroke)] hover:bg-[var(--soft)] hover:text-[var(--ink)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] cursor-pointer"
+                >
+                  {soloActor ? '换人，保留穿搭' : '同款穿搭'}
+                </button>
+              ) : null}
+              {soloActor ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    onPivotQuery(
+                      normalizeSelection({
+                        groups: [],
+                        exclude: sceneTags.slice(0, 4),
+                        refs: [],
+                        text: '',
+                        actor: soloActor,
+                      }),
+                      sceneTags.length > 0
+                        ? `已保留「${soloActor}」，并排除当前场景。`
+                        : `已按「${soloActor}」筛选画面。`,
+                    );
+                    onClose();
+                  }}
+                  className="rounded-full bg-[var(--bg-raised)] border border-[var(--stroke)] hover:bg-[var(--soft)] hover:text-[var(--ink)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] cursor-pointer"
+                >
+                  {sceneTags.length > 0 ? '保留演员，换场景' : `只看 ${soloActor}`}
+                </button>
+              ) : null}
+              {sceneTags.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    onPivotQuery(
+                      normalizeSelection({
+                        groups: sceneTags.slice(0, 3).map((t) => [t]),
+                        exclude: [],
+                        refs: [],
+                        text: '',
+                      }),
+                      '已按这张图的场景筛选。',
+                    );
+                    onClose();
+                  }}
+                  className="rounded-full bg-[var(--bg-raised)] border border-[var(--stroke)] hover:bg-[var(--soft)] hover:text-[var(--ink)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] cursor-pointer"
+                >
+                  相似场景
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         {feedbackCandidates.length > 0 ? (
           <div className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] p-3 space-y-2">
@@ -912,6 +996,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const requestSeqRef = useRef(0);
   const revisionRef = useRef<string | null>(null);
+  const loadedScopeRef = useRef<string | null>(null);
+  const failedBrowseRef = useRef<BrowseRunOpts | null>(null);
   const scrollYRef = useRef(initialSnapshot?.scrollY ?? 0);
   const overviewScrollRef = useRef(initialSnapshot?.overviewScrollY ?? 0);
   const anchorRef = useRef(initialSnapshot?.anchor);
@@ -1037,11 +1123,32 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const editedSet = useMemo(() => new Set(response?.edited ?? []), [response?.edited]);
   const preferences = response?.preferences ?? DEFAULT_PREFERENCES;
 
-  const clearStaleResults = useCallback(() => {
+  const clearStaleResults = useCallback((keepChrome = false) => {
     photosRef.current = [];
     revisionRef.current = null;
+    loadedScopeRef.current = null;
     setPhotos([]);
-    setResponse(null);
+    setResponse((prev) =>
+      keepChrome && prev
+        ? {
+            revision: '',
+            tabs: prev.tabs,
+            terms: prev.terms.map((t) => ({ ...t, count: 0 })),
+            sections: [],
+            photos: [],
+            references: undefined,
+            total: 0,
+            works: 0,
+            more: false,
+            suggestions: [],
+            message: '',
+            preferences: prev.preferences,
+            reduced: [],
+            edited: [],
+            suggested_name: '',
+          }
+        : null,
+    );
     setRefThumbs(new Map());
     setInvalidRefIds(new Set());
     setActivePhotoId(null);
@@ -1092,15 +1199,20 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const runBrowse: (opts: BrowseRunOpts) => Promise<void> = useCallback(
     async (opts: BrowseRunOpts): Promise<void> => {
       const seq = ++requestSeqRef.current;
+      const normalized = normalizeSelection(opts.nextQuery);
+      const scopeKey = JSON.stringify([opts.nextView, opts.nextMode, normalized, opts.nextFocus ?? '', incognito]);
+      if (!opts.append && loadedScopeRef.current !== scopeKey) {
+        clearStaleResults(true);
+      }
       if (opts.append) {
         setLoadingMore(true);
       } else {
         setLoading(true);
       }
+      failedBrowseRef.current = null;
       setErrorMessage(null);
 
       try {
-        const normalized = normalizeSelection(opts.nextQuery);
         const res = await browseGallery({
           view: opts.nextView,
           query: normalized,
@@ -1109,6 +1221,9 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           limit: opts.limit,
           incognito,
         });
+        if (seq === requestSeqRef.current) {
+          loadedScopeRef.current = scopeKey;
+        }
         if (seq !== requestSeqRef.current) return;
 
         if (opts.append) {
@@ -1210,8 +1325,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             });
             return;
           }
+          failedBrowseRef.current = opts;
           setErrorMessage('访问权限已更新，旧画面已清理，请重试或调整条件。');
         } else {
+          failedBrowseRef.current = opts;
           setErrorMessage('画廊内容暂时无法读取，当前筛选条件已保留，请重试。');
         }
       } finally {
@@ -1628,6 +1745,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     [response?.sections],
   );
   const showingResults = mode === 'results' || hasSelection(query);
+  const canShowEmpty = Boolean(response) && !errorMessage;
   const suggestedSaveName =
     (editingChannelId && activeCard?.name) ||
     response?.suggested_name ||
@@ -1834,15 +1952,17 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           <button
             type="button"
             onClick={() =>
-              void runBrowse({
-                nextView: view,
-                nextQuery: query,
-                nextFocus: focus,
-                offset: 0,
-                limit: Math.max(PAGE_SIZE, photos.length),
-                append: false,
-                nextMode: mode,
-              })
+              void runBrowse(
+                failedBrowseRef.current ?? {
+                  nextView: view,
+                  nextQuery: query,
+                  nextFocus: focus,
+                  offset: 0,
+                  limit: Math.max(PAGE_SIZE, photos.length),
+                  append: false,
+                  nextMode: mode,
+                },
+              )
             }
             className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] text-[var(--on-accent)] px-3 py-1 font-semibold cursor-pointer"
           >
@@ -1877,6 +1997,12 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           onReplaceRef={handleReplaceRef}
           onRemoveInvalidRefs={handleRemoveInvalidRefs}
           onClearText={() => updateQueryWithHistory((prev) => setQueryText(prev, ''))}
+          onClearActor={() =>
+            updateQueryWithHistory((prev) => normalizeSelection({ ...prev, actor: '' }))
+          }
+          onClearExcludeActor={() =>
+            updateQueryWithHistory((prev) => normalizeSelection({ ...prev, exclude_actor: '' }))
+          }
           onClearAll={() => {
             updateQueryWithHistory(() => EMPTY_SELECTION, { enterResults: false });
             setActiveCard(null);
@@ -2052,7 +2178,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 </div>
               </div>
             ))
-          ) : (
+          ) : !canShowEmpty ? null : (
             <div className="glass-card edge-light-subtle rounded-2xl p-6 text-center space-y-3">
               <div className="text-sm font-medium text-[var(--text-primary)]">
                 {response?.message || '当前分类暂无可展示的主题画面'}
@@ -2094,7 +2220,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {response && !loading ? (
+          {response && !loading && (!errorMessage || photos.length > 0) ? (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
               <span className="tabular-nums">
                 {response.works} 部作品 · {response.total} 张画面
@@ -2198,7 +2324,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 </div>
               ) : null}
             </>
-          ) : (
+          ) : !canShowEmpty ? null : (
             <div className="glass-card edge-light-subtle rounded-2xl p-6 text-center space-y-3">
               <div className="text-sm font-medium text-[var(--text-primary)]">
                 {conflicts.length > 0
@@ -2304,6 +2430,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           if (activePhoto) handleOpenSimilar(activePhoto);
         }}
         onToggleRef={handleToggleRefPhoto}
+        onPivotQuery={(next, notice) => {
+          updateQueryWithHistory(() => next, { enterResults: true });
+          setStatusNotice(notice);
+        }}
         onFeedback={handleFeedback}
         onMarkTag={handleMarkTag}
       />

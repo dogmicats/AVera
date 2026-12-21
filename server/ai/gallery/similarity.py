@@ -5,7 +5,7 @@ from collections import defaultdict
 import math
 import threading
 
-from server.ai import still_index
+from server.ai import siglip_engine, still_index
 from . import archive, library
 from .terms import ACTIVE_ONLY, FIXED
 
@@ -56,6 +56,7 @@ class Neighbours:
         self.hits = hits
         self._labels = None
         self._scores = {}
+        self._text = {}
 
     def _observed(self, refs):
         if self._labels is None:
@@ -105,6 +106,95 @@ class Neighbours:
         if len(self._scores) < 32:
             self._scores[refs] = reply
         return reply
+
+    def search_text(self, text: str) -> tuple[dict[str, float], str]:
+        """Describe a frame with the local text encoder only, in the active model space."""
+        text = (text or "").strip()
+        if not text:
+            return {}, ""
+        if text in self._text:
+            return dict(self._text[text][0]), self._text[text][1]
+        lookup, grids = _index(self.ctx, self.photos)
+        if not grids:
+            return {}, "当前未启用本地语义检索，可以改用标签或选一张参考图。"
+        unavailable = "还有词语无法从画面确认。可以改用标签或选一张参考图。"
+        vision = getattr(self.ctx, "vision", None)
+        engine = getattr(vision, "local_encoder", None)
+        if engine is None:
+            engine = getattr(vision, "still_index", None)
+        if engine is None:
+            get_engine = getattr(siglip_engine, "get_engine", None)
+            if callable(get_engine):
+                try:
+                    engine = get_engine(getattr(self.ctx.settings, "assets_dir", None))
+                except (AttributeError, OSError, TypeError, ValueError):
+                    engine = None
+        if engine is None:
+            return {}, unavailable
+        try:
+            settings = getattr(vision, "get_vision_engine_settings", None)
+            if callable(settings) and not settings().get("enabled", True):
+                return {}, unavailable
+        except Exception:
+            pass
+        try:
+            model = str(getattr(engine, "model_id", "") or "")
+        except Exception:
+            model = ""
+        space = archive.space(model) if model else archive.space(siglip_engine.MODEL)
+        if not space or space not in grids:
+            return {}, unavailable
+        encoder = getattr(engine, "encode_texts", None)
+        if not callable(encoder):
+            return {}, unavailable
+        try:
+            encoded = encoder([text])
+        except Exception:
+            return {}, unavailable
+        if not isinstance(encoded, (list, tuple)) or not encoded:
+            return {}, unavailable
+        raw = encoded[0]
+        ids, _index_map, matrix = grids[space]
+        np = still_index.np
+        try:
+            if np is not None:
+                q = np.asarray(raw, dtype="float32")
+                if q.ndim != 1:
+                    q = q.reshape(-1)
+                if q.size == 0 or matrix.ndim != 2 or q.size != matrix.shape[1]:
+                    return {}, unavailable
+                if not np.isfinite(q).all():
+                    return {}, unavailable
+                norm = float(np.linalg.norm(q))
+                if not math.isfinite(norm) or norm < 1e-8:
+                    return {}, unavailable
+                q = q / norm
+                scores = np.einsum("ij,j->i", matrix, q)
+                ranked = [(pid, float(scores[i])) for i, pid in enumerate(ids)
+                          if float(scores[i]) >= 0.05]
+            else:
+                q = [float(x) for x in raw]
+                if not q or not all(math.isfinite(x) for x in q):
+                    return {}, unavailable
+                norm = math.sqrt(math.fsum(x * x for x in q))
+                if norm < 1e-8:
+                    return {}, unavailable
+                q = [x / norm for x in q]
+                ranked = []
+                for pid, row in zip(ids, matrix):
+                    if len(row) != len(q):
+                        continue
+                    score = math.fsum(a * b for a, b in zip(row, q))
+                    if score >= 0.05:
+                        ranked.append((pid, float(score)))
+        except (TypeError, ValueError, OverflowError):
+            return {}, unavailable
+        ranked.sort(key=lambda row: (-row[1], row[0]))
+        result = dict(ranked[:180])
+        message = "按本地语义理解查找相似画面，未改动任何图片索引。"
+        if len(self._text) < 32:
+            self._text[text] = (result, message)
+        return dict(result), message
 
     def starters(self):
         """Use existing neighbours when named, verified themes are sparse.
