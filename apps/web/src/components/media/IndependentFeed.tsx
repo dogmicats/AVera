@@ -83,7 +83,7 @@ export function IndependentFeed({admin, viewer, children}: {
       </div>
       {admin&&tab==='account'&&data&&<details className="text-xs text-[var(--text-dim)]">
         <summary className="cursor-pointer">公开账号来源 · {data.enabled||data.archive||data.identity?'已开启':'未开启'}</summary>
-        <p className="my-2">自动补图会定期向 Fansly 和 FxEmbed 核对公开账号。不会发送片库或搜索记录。</p>
+        <p className="my-2">自动补图会定期核对 Fansly 和 X 公开账号（经 FxEmbed、vxTwitter）。不会发送片库或搜索记录。</p>
         <div className="flex flex-wrap gap-2">
           <button disabled={config.isPending} aria-pressed={data.identity} className={pill} onClick={()=>config.mutate('identity')}>{data.identity?'关闭':'开启'}自动补图</button>
           <button disabled={config.isPending} className={pill} onClick={()=>config.mutate('bluesky')}>{data.enabled?'关闭':'开启'} Bluesky</button>
