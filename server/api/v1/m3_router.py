@@ -2010,12 +2010,12 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
 
     @router.post("/creators/discover/directory")
-    def directory_settings(enabled: bool = Body(embed=True), source: Literal["bluesky", "x"] = Body("bluesky"),
+    def directory_settings(enabled: bool = Body(embed=True), source: Literal["bluesky", "x", "identity"] = Body("bluesky"),
                            admin: AuthPrincipal = Depends(require_admin),
                            ctx: AppContext = Depends(get_ctx)):
-        from server.ingest import cn_directory, cn_archive
+        from server.ingest import cn_directory, cn_archive, cn_identity
         with ctx.db.user_db() as conn:
-            key = cn_archive.ENABLED if source == "x" else cn_directory.ENABLED
+            key = {"x": cn_archive.ENABLED, "identity": cn_identity.ENABLED, "bluesky": cn_directory.ENABLED}[source]
             cn_directory.put(conn, key, enabled)
         return {"enabled": enabled, "queued": enabled and ctx.creator_visuals.schedule_discovery()}
 
