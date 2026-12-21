@@ -24,7 +24,8 @@ from typing import Any, Callable
 from server.ai import radar_coverage as coverage
 from server.db.number_alias import catalog_pairs, expand
 from server.ai.radar_sources import (
-    LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, secondary_actor, response_reason,
+    LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, follow_attribution,
+    secondary_actor, response_reason,
 )
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
@@ -2505,7 +2506,6 @@ class SearchAndCurateService:
                     folded += 1
                 elif pool_service is not None and res["state"] != "ignored" and ck not in enqueued_cks:
                     sq = str(cand.get("search_query") or "").strip()
-                    label = "欧美/创作者" if cand.get("is_western") else LABELS[kind]
                     channel = "western_radar" if cand.get("is_western") else "actor_radar"
                     # Newly participating catalogues must not broaden an existing automatic push rule.
                     secondary_only = bool(scan and ck not in scan.counts.get("avbase", set())
@@ -2516,7 +2516,7 @@ class SearchAndCurateService:
                                                        "tags", "runtime_sec", "plot", "stills") if cand.get(k)},
                         "number": ck, "title": str(cand.get("title") or ck),
                         "creator_result": kind == "creator",
-                        "ingest_note": f"{label}追更：{actor}" + (f" · 搜词：{sq}" if sq else ""),
+                        "ingest_note": follow_attribution(kind, channel, actor, sq)[1],
                         "state": "wanted" if res["state"] == "wanted" else "pending",
                         "poster_url": cand.get("cover_url") or cand.get("cover") or "",
                         "links": cand.get("links") or [], "file_size": cand.get("file_size") or 0,
@@ -2535,7 +2535,7 @@ class SearchAndCurateService:
                                                    **({"review_only": True} if secondary_only or sub_rule.get("_review_only")
                                                       or (kind == "actor" and full and sub_rule.get("mode") == "new_only")
                                                       else {}),
-                                                   origin_label=f"{label}追更 · {actor}")
+                                                   origin_label=follow_attribution(kind, channel, actor)[0])
                     enqueued += int(pr.get("inserted_new") or 0)
             added = enqueued - added_before
             if scan:

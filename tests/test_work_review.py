@@ -362,3 +362,60 @@ def test_artwork_allowlist_prefers_hd_cover_and_prewarms_on_lookup(api, gateway,
     assert after["cover"] and after["cover"] != before["cover"]
     assert after["review"]["auto"] is False
     assert c.get(after["cover"]).is_success
+
+
+@pytest.mark.parametrize("kind,channel,label,search", [
+    ("actor", "actor_radar", "演员", ""),
+    ("studio", "actor_radar", "厂牌", ""),
+    ("series", "actor_radar", "系列", ""),
+    ("actor", "western_radar", "欧美/创作者", "shore scene"),
+])
+def test_radar_origin_is_not_a_review_or_a_reason_to_remove_real_notes(api, kind, channel, label, search):
+    import json
+
+    c, ctx = api
+    guest = second(c)
+    key, target, when = "DEMO-484", "Shore", "2026-11-01T16:00:00Z"
+    iid = _catalog(ctx, key)
+    _source(ctx, iid, key)
+    generated = f"{label}追更：{target}" + (f" · 搜词：{search}" if search else "")
+    origin = f"{label}追更 · {target}"
+    with ctx.db.user_db() as db:
+        for uid in (1, 2):
+            db.execute(
+                "INSERT INTO subscription_pool_items(user_id,canonical_key,channel,decision,ingest_note,"
+                "meta_json,created_at,updated_at) VALUES(?,?,?,'fulfilled',?,'{}',?,?)",
+                (uid, key, channel, generated, when, when))
+        db.execute("INSERT INTO radar_items(user_id,kind,actor_key,canonical_key,source,meta_json,state,updated_at) "
+                   "VALUES(1,?,?,?,'demo',?,'new',?)", (kind, target, key, json.dumps({"search_query": search}), when))
+
+    def comments(headers=None):
+        response = c.get(f"/api/user/item/{iid}", headers=headers)
+        assert response.is_success
+        return [(v["body"], v["mine"]) for v in response.json()["comments"]]
+
+    # Text alone is not proof, nor is the other account's subscription.
+    assert comments() == [(generated, False)]
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO work_origins(user_id,canonical_key,channel,origin,notes_json,first_seen,last_seen) "
+                   "VALUES(1,?,?,?,?,?,?)", (key, channel, origin, json.dumps([generated]), when, when))
+    assert comments() == []
+    assert comments(guest) == [(generated, False)]
+    with ctx.db.user_db() as db:
+        assert db.execute("SELECT ingest_note FROM subscription_pool_items WHERE user_id=1").fetchone()[0] == generated
+        assert json.loads(db.execute("SELECT notes_json FROM work_origins WHERE user_id=1").fetchone()[0]) == [generated]
+        db.execute("INSERT INTO user_comments(user_id,canonical_key,body,created_at,updated_at) VALUES(1,?,?,?,?)",
+                   (key, generated, when, when))
+    with ctx.db.catalog_db() as db:
+        db.execute("INSERT INTO catalog_comments(canonical_key,source,body,created_at,updated_at)"
+                   " VALUES(?,'scraped','真实摘录',?,?)", (key, when, when))
+    assert set(comments()) == {(generated, True), ("真实摘录", False)}
+    note = generated + "，我喜欢结尾那段"
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE subscription_pool_items SET ingest_note=? WHERE user_id=1", (note,))
+    assert set(comments()) == {(generated, True), ("真实摘录", False), (note, False)}
+    assert set(comments(guest)) == {(generated, False), ("真实摘录", False)}
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE subscription_pool_items SET ingest_note=? WHERE user_id=1", (generated,))
+        db.execute("UPDATE work_origins SET notes_json='not json' WHERE user_id=1")
+    assert (generated, False) in comments()

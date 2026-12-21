@@ -1169,6 +1169,46 @@ class MediaExperienceDomainService:
     # 2. Annotations & User Comments CRUD
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_follow_attribution(conn, user_id: int, key: str, channel: str, body: str) -> bool:
+        # Only discard a duplicate of the source line from this view. A matching
+        # phrase alone must not hide a review or borrow another user's evidence.
+        if channel not in ("actor_radar", "western_radar"):
+            return False
+        from server.ai.radar_sources import LABELS, follow_attribution
+        from server.ingest.source_clues import public_notes
+        from server.ingest.work_records import text
+
+        for kind, target, raw in conn.execute(
+            "SELECT kind,actor_key,meta_json FROM radar_items WHERE user_id=? AND canonical_key=?",
+            (user_id, key),
+        ):
+            if not target or kind not in LABELS:
+                continue
+            try:
+                meta = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            query = str(meta.get("search_query") or "").strip()
+            origin, note = follow_attribution(kind, channel, target, query)
+            if body != note[:400] or not text(origin, 80):
+                continue
+            record = conn.execute(
+                "SELECT notes_json FROM work_origins WHERE user_id=? AND canonical_key=? "
+                "AND channel=? AND origin=?", (user_id, key, channel, text(origin, 80)),
+            ).fetchone()
+            if not record:
+                continue
+            try:
+                notes = json.loads(record[0])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(notes, list) and any(value in notes for value in public_notes({}, note)):
+                return True
+        return False
+
     def list_catalog_comments(self, canonical_key: str, *, user_id: int) -> list[dict[str, Any]]:
         # Old releases copied subscription notes into a shared table. Read only
         # ordinary shared comments there. Reconstruct private notes exclusively
@@ -1176,13 +1216,13 @@ class MediaExperienceDomainService:
         from server.ingest.work_records import text
         with self.db.user_db() as conn:
             notes = {}
-            for item_id, body, updated in conn.execute(
-                "SELECT id,ingest_note,updated_at FROM subscription_pool_items "
+            for item_id, body, updated, channel in conn.execute(
+                "SELECT id,ingest_note,updated_at,channel FROM subscription_pool_items "
                 "WHERE user_id=? AND canonical_key=? AND decision='fulfilled' AND ingest_note!='' "
                 "ORDER BY updated_at DESC,id DESC", (user_id, canonical_key),
             ):
                 clean = text(body, 4000)
-                if clean:
+                if clean and not self._is_follow_attribution(conn, user_id, canonical_key, channel, body):
                     notes.setdefault(clean, dict(id=-item_id, source="subscription_pool",
                                                  body=clean, created_at=updated))
                 if len(notes) >= 40:

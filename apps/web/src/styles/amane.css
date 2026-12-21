@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "../../../../packages/design-tokens/generated/tokens.css";
+@source not "../../dist";
 
 :root {
   /* Semantic aliases derived from packages/design-tokens/generated/tokens.css (Single Source of Truth) */

@@ -32,6 +32,12 @@ def _text(raw: str) -> str:
     return unescape(re.sub(r"<[^>]+>", "", visible)).strip()
 
 
+def follow_attribution(kind: str, channel: str, target: str, query: str = "") -> tuple[str, str]:
+    """Source label and its generated description in the subscription pool."""
+    label = "欧美/创作者" if channel == "western_radar" else LABELS[kind]
+    return f"{label}追更 · {target}", f"{label}追更：{target}" + (f" · 搜词：{query}" if query else "")
+
+
 def _norm(raw: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", raw).casefold().split())
 
