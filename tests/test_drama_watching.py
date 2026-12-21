@@ -99,3 +99,24 @@ def test_local_import_no_online_provider_ignores_trailer_and_compilation(api,tmp
     assert [(e["season"],e["number"]) for e in group["episodes"]]==[(1,1),(1,2),(2,1)]
     assert len({v["item_id"] for e in group["episodes"] for v in e["versions"]})==3
     assert not group["missing"] and not group["unread"]
+
+
+def test_personal_drama_hub_includes_site_prefixed_files_and_temp_cover(api):
+    client, ctx = api
+    series = "【AI短剧】狼人游戏1-6"
+    with ctx.db.catalog_db() as c:
+        for n in (1, 2, 3):
+            iid = upsert_catalog_item(c, canonical_key=f"WEREWOLF-EP{n}", number=f"WEREWOLF-EP{n}",
+                                      title=f"狼人游戏 第{n}集", series=series, content_type="comic_3d",
+                                      episode_no=f"E{n:02d}", episode_group_key="werewolf-1-6", poster_path="")
+            upsert_catalog_source(c, item_id=iid, provider="local", library_key="home",
+                                  file_path=f"/短剧/{series}/97d.org@狼人游戏 ({n}).mp4",
+                                  is_online=True, file_size=200000, duration_sec=150)
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO temp_cover(user_id, canonical_key, file_id, ms, ready, updated_at) "
+                  "VALUES(1, 'WEREWOLF-EP1', 10, 5000, 1, '2026-11-01T00:00:00Z')")
+    item, = inventory(client)
+    assert item["title"] == series
+    assert item["total"] == 3 and item["available"] == 3
+    assert [e["number"] for e in item["episodes"]] == [1, 2, 3]
+    assert item["poster_url"] and "tempcover" in item["poster_url"] and "WEREWOLF-EP1" in item["poster_url"]
