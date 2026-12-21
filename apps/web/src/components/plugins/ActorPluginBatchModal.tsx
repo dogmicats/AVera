@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Loader2, Pause, Puzzle, RefreshCw } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { runPluginAction } from '@/api/averaV1';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
@@ -58,6 +59,8 @@ export const ActorPluginBatchModal: React.FC<{
   onCompleted?: () => void;
 }> = ({ pluginId, actionId, title, actorId, actorName, onClose, onCompleted }) => {
   const { pushToast } = useApp();
+  const navigate = useNavigate();
+  const [localSave, setLocalSave] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [data, setData] = useState<PluginBatchPreview | null>(null);
@@ -73,8 +76,9 @@ export const ActorPluginBatchModal: React.FC<{
         actor_name: actorName,
       })) as Record<string, unknown>;
       const res = ((raw.result as PluginBatchPreview | undefined) || (raw as PluginBatchPreview));
+      setLocalSave(raw.local_save === true);
       setData(res);
-      if (res.active_job) setJob(res.active_job);
+      setJob(res.active_job ?? null);
       const initSel = new Set<string>();
       for (const row of res.items || []) {
         if (row.selectable !== false && row.selected_default) {
@@ -103,6 +107,11 @@ export const ActorPluginBatchModal: React.FC<{
           actor_name: actorName,
         })) as Record<string, unknown>;
         const res = ((raw.result as PluginBatchPreview | undefined) || (raw as PluginBatchPreview));
+        if (raw.ok === false || res.ok === false) {
+          window.clearInterval(timer);
+          pushToast('进度暂时无法核对，请刷新列表，勿重复提交。', 'info');
+          return;
+        }
         const nextJob = res.active_job || (res as unknown as PluginBatchJob);
         setJob(nextJob);
         if (!nextJob?.running) {
@@ -112,6 +121,7 @@ export const ActorPluginBatchModal: React.FC<{
         }
       } catch {
         window.clearInterval(timer);
+        pushToast('进度暂时无法核对，请刷新列表，勿重复提交。', 'info');
       }
     }, 1500);
     return () => window.clearInterval(timer);
@@ -145,7 +155,8 @@ export const ActorPluginBatchModal: React.FC<{
         item_ids: Array.from(selected),
       })) as Record<string, unknown>;
       const res = ((raw.result as PluginBatchPreview | undefined) || (raw as PluginBatchPreview));
-      if (res.ok === false) {
+      if (raw.local_save === true) setLocalSave(true);
+      if (raw.ok === false || res.ok === false) {
         pushToast(res.error || res.message || '执行失败', 'danger');
       } else {
         pushToast(res.message || `已开始处理 ${selected.size} 部作品`, 'accent');
@@ -165,10 +176,15 @@ export const ActorPluginBatchModal: React.FC<{
 
   const handleStop = async () => {
     try {
-      await runPluginAction(pluginId, actionId, { mode: 'stop', actor_id: actorId });
+      const raw = await runPluginAction(pluginId, actionId, { mode: 'stop', actor_id: actorId });
+      const result = (raw.result ?? raw) as PluginBatchPreview;
+      if (raw.ok === false || result.ok !== true) {
+        pushToast(result.error || '停止请求未确认，请刷新列表核对。', 'danger');
+        return;
+      }
       pushToast('已请求停止当前任务', 'info');
     } catch {
-      // ignore
+      pushToast('停止请求未确认，请刷新列表核对。', 'danger');
     }
   };
 
@@ -207,12 +223,20 @@ export const ActorPluginBatchModal: React.FC<{
               </div>
             )}
 
+            {localSave && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
+                <span>可在本地保存中查看批次、逐笔暂停或取消。</span>
+                <GlassCapsule size="sm" onClick={() => { onClose(); navigate('/admin?tab=copies'); }}>
+                  管理本地保存
+                </GlassCapsule>
+              </div>
+            )}
             {job && (job.running || (job.done ?? 0) > 0) && (
               <div className="rounded-xl bg-black/30 border border-[var(--accent)]/35 p-3 space-y-2 text-xs">
                 <div className="flex items-center justify-between text-white tabular-nums">
                   <span className="flex items-center gap-1.5">
                     {job.running ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ink)]" /> : <Puzzle className="w-3.5 h-3.5 text-emerald-300" />}
-                    {job.running ? `正在处理 ${job.current_number || '…'}` : job.message || '处理已完成'}
+                    {localSave && job.running ? '本地保存队列处理中' : job.running ? `正在处理 ${job.current_number || '…'}` : job.message || '处理已完成'}
                   </span>
                   <span>
                     {job.done ?? 0}/{job.total ?? 0} ({pct}%)
@@ -227,7 +251,7 @@ export const ActorPluginBatchModal: React.FC<{
                     {(job.skipped ?? 0) > 0 && <span>跳过 {job.skipped}</span>}
                     {(job.failed ?? 0) > 0 && <span className="text-rose-300">失败 {job.failed}</span>}
                   </div>
-                  {job.running && (
+                  {job.running && !localSave && (
                     <button type="button" onClick={() => void handleStop()} className="inline-flex items-center gap-1 text-rose-300 hover:text-rose-200 cursor-pointer">
                       <Pause className="w-3 h-3" /> 停止
                     </button>

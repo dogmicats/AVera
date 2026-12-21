@@ -1587,7 +1587,9 @@ class PluginManager:
                         current = False
                 else:
                     res = entry["fn"](payload)
-            return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res}
+            # Only a host-registered handoff has controls in the local save queue.
+            management = {"local_save": True} if entry.get("local_save") else {}
+            return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res, **management}
         except Exception as exc:
             return {"ok": False, "plugin_id": plugin_id, "action_id": action_id, "error": f"{type(exc).__name__}: {exc}"}
 

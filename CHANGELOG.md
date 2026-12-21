@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 14:55:12 香港 · 演员转存交接
+
+> 影响前序版本：演员页交给本地保存的任务改由「管理本地保存」逐笔操作。其他批量操作仍使用原入口，停止被拒绝时显示原因。
+
+隔离实走旧入口交接、单笔取消、下一笔就绪与刷新回读。未完成副本未入库。专用组件独立保管。
+
 ## 开发中 · 2026-12-21 14:13:10 香港 · 本地保存取消及安装收尾
 
 > 影响前序版本：普通挂载取消保存后，单笔迟到读取不再挡住下一笔。专用取回在写本地时仍可取消，进入完整性核验后锁定。保留原外部回执。Windows 旧安装接入及受管安装就绪检查沿用原授权。

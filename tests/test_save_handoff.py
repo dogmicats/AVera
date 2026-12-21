@@ -38,6 +38,7 @@ def test_two_entrypoints_one_transfer(api, tmp_path, sample, monkeypatch):
         first = manager.invoke_action(key, "batch", {"user_id": 1, "mode":"execute",
                                                        "item_ids":[item["source_id"]]}, is_admin=True)
         assert first["ok"] and first["result"]["submitted"] == 1, first
+        assert first["local_save"] is True
         assert client.post(BASE+"/batch", json={"items": [item]}).json()["existing"] == 1
     ctx.local_copies._wake()
     assert finish(ctx, item["item_id"])["state"] == "ready"
