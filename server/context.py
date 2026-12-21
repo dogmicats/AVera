@@ -165,7 +165,7 @@ class AppContext:
         )
         self.search_curate = SearchAndCurateService(self.db, self.palettes, self.vision, self.rule_packs)
         self.pool = SubscriptionPoolService(self.db)
-        self.organizer = FileOrganizerService(self.db)
+        self.organizer = FileOrganizerService(self.db, settings.assets_dir)
         self.caretaker = CaretakerService(
             self.db,
             self.rule_packs,
@@ -230,6 +230,7 @@ class AppContext:
         self.plugins.preview_changed = self.previews.refresh_registry
         self.previews.refresh_registry()
         self.vision.browse_priority = self.ingest_pipeline.browse_priority
+        self.organizer.playback_active = self.ingest_pipeline.playback_active
         self.vision.yield_to_playback = self.ingest_pipeline.yield_to_playback
         self.caretaker.ingest_pipeline = self.ingest_pipeline
         self.mcp = AveraMCPServer(self)

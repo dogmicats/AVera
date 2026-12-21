@@ -1911,6 +1911,18 @@ export const DetailPage: React.FC = () => {
                             <Edit3 className="w-3.5 h-3.5 text-[var(--ink)]" /> 编辑影片资料
                           </button>
                         ) : null}
+                        {isAdmin && canonicalKey && !transport.isDemoMode() && (
+                          <div className="flex flex-wrap gap-1">
+                            {['整理文件', '导出元数据'].map((title, index) => (
+                              <button key={title} type="button"
+                                className="px-2.5 py-2 rounded-xl hover:bg-[var(--soft)] text-[var(--text-primary)] cursor-pointer"
+                                onClick={() => {
+                                  setMoreMenuOpen(false);
+                                  navigate('/admin?tab=organizer&work=' + encodeURIComponent(canonicalKey) + (index ? '&export=1' : ''));
+                                }}>{title}</button>
+                            ))}
+                          </div>
+                        )}
                         {canRescrape ? (
                           <button
                             type="button"

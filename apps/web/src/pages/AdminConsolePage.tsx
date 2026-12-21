@@ -1,3 +1,4 @@
+import { FileOrganizer } from '@/components/admin/FileOrganizer';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -121,7 +122,8 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'overview', title: '片库管家', desc: '查看今天的变化和需要处理的问题', section: '概览 · 片库管家', keywords: ['总览', '自治', '管家', '夜间', '定时', '自动维护', '健康', 'overview', 'caretaker'], action: { kind: 'tab', tab: 'overview' } },
   { id: 'logs', title: '任务日志与排障记录', desc: '查看最近扫描、刮削、字幕与后台执行流水', section: '概览 · 任务日志', keywords: ['日志', '报错', '排障', '错误', '记录', '流水', 'log', 'task', 'error'], action: { kind: 'tab', tab: 'logs' } },
   { id: 'sources', title: '片源目录与大类接入', desc: '添加本地硬盘或网盘挂载目录，分配影片分类与只读策略', section: '片库 · 片源目录', keywords: ['片源', '文件夹', '目录', '路径', '网盘', '挂载', 'strm', '扫码', '扫描', '入库', 'folder', 'source', 'nas', 'docker'], action: { kind: 'tab', tab: 'sources' } },
-  { id: 'cleanup', title: '洗版整理与多版本清理', desc: '排查同号多版本冗余文件、低画质旧版与整理写回规则', section: '片库 · 洗版整理', keywords: ['洗版', '清理', '去重', '重复', '多版本', '删除', '整理', '命名', '重命名', 'cleanup', 'quality', 'organizer'], action: { kind: 'tab', tab: 'cleanup' } },
+  { id: 'organizer', title: '文件整理与元数据导出', desc: '预览归档、重命名与随片保存资料', section: '片库 · 文件整理', keywords: ['整理', '命名', '重命名', 'NFO', '海报', '写回', '元数据', 'organizer'], action: { kind: 'tab', tab: 'organizer' } },
+  { id: 'cleanup', title: '洗版整理与多版本清理', desc: '排查同号多版本冗余文件和低画质旧版', section: '片库 · 洗版整理', keywords: ['洗版', '清理', '去重', '重复', '多版本', '删除', '整理', '命名', '重命名', 'cleanup', 'quality', 'organizer'], action: { kind: 'tab', tab: 'cleanup' } },
   { id: 'copies', title: '本地保存与离线副本', desc: '管理按片或按演员保存到本地硬盘的离线副本队列', section: '片库 · 本地保存', keywords: ['本地保存', '离线', '下载', '副本', '转存', '网盘保存', 'copy', 'local'], action: { kind: 'tab', tab: 'copies' } },
   { id: 'warmup', title: '图片与章节（预热缓存）', desc: '设置哪些缩略图、动图肖像和章节需要提前生成', section: '片库 · 图片与章节', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', '图片与章节', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
   { id: 'migration', title: '旧片库三步数据搬家向导', desc: '从旧版 Amane / Emby / Jvedio 只读迁入收藏、评分与进度', section: '片库 · 数据搬家', keywords: ['搬家', '迁移', '导入', '旧库', 'amane', 'emby', 'jvedio', 'migration'], action: { kind: 'migration' } },
@@ -433,6 +435,10 @@ export const AdminConsolePage: React.FC = () => {
           />
         ) : null}
         {tab === 'logs' ? <TaskLogsPanel /> : null}
+        {tab === 'organizer' ? (
+          <FileOrganizer key={searchParams.toString()} work={searchParams.get('work') || ''}
+            exportOnly={searchParams.get('export') === '1'} />
+        ) : null}
         {tab === 'sources' || tab === 'cleanup' ? (
           <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
         ) : null}

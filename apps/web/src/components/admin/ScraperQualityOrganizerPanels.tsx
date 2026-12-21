@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -17,7 +18,6 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
@@ -27,30 +27,24 @@ import {
   createPathMapping,
   deleteAffixRule,
   deletePathMapping,
-  executeOrganizer,
   fetchAffixRules,
   fetchLanDiscoveryConfig,
-  fetchOrganizerLedger,
   fetchPathMappings,
   fetchProxies,
   fetchQualityRedundant,
   fetchRecycleBin,
   fetchScraperSourcesHealth,
   fetchV1Libraries,
-  previewOrganizer,
   purgeRecycleBinV1,
   recycleRedundantBatch,
   recycleRedundantSource,
   resetScraperSource,
   restoreRecycledFile,
-  rollbackOrganizerBatch,
   runManualScrape,
-  saveOrganizerPolicy,
   saveProxies,
   speedTestScraperMirrors,
   testProxyChannel,
   updateLanDiscoveryConfig,
-  type AveraLibrary,
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
@@ -103,12 +97,12 @@ export const LibraryAndCleanupTab: React.FC<{
       {mode !== 'cleanup' && (
         <CategorySourceConfigPanel libs={libs} refetchLibs={refetchLibs} onOpenMigration={onOpenMigration} />
       )}
-      {mode !== 'sources' && <CleanupSections libs={libs} />}
+      {mode !== 'sources' && <CleanupSections />}
     </div>
   );
 };
 
-const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
+const CleanupSections: React.FC = () => {
   const { pushToast } = useApp();
   const [showProtected, setShowProtected] = useState(false);
   const { data: redundant, refetch: refetchRed } = useQuery({
@@ -116,7 +110,6 @@ const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
     queryFn: () => fetchQualityRedundant(showProtected),
   });
   const { data: bin, refetch: refetchBin } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
-  const { data: ledger = [], refetch: refetchLedger } = useQuery({ queryKey: ['v1-org-ledger'], queryFn: fetchOrganizerLedger });
   const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
 
@@ -128,27 +121,11 @@ const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
   const [selectedSourceIds, setSelectedSourceIds] = useState<number[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
 
-  const [orgLib, setOrgLib] = useState('');
-  const [orgPreset, setOrgPreset] = useState<'actor_hierarchy' | 'flat_number'>('actor_hierarchy');
-  const [orgMode, setOrgMode] = useState<'hardlink' | 'move' | 'copy'>('hardlink');
-  const [orgBusy, setOrgBusy] = useState(false);
-  const [orgPreview, setOrgPreview] = useState<{
-    can_execute?: boolean;
-    block_reasons?: string[];
-    summary?: Record<string, number>;
-    items?: Array<{ canonical_key?: string; from_path?: string; to_path?: string; action?: string }>;
-    executed?: number;
-  } | null>(null);
-
   const [mapName, setMapName] = useState('');
   const [mapSrc, setMapSrc] = useState('');
   const [mapDst, setMapDst] = useState('');
   const [mapSmb, setMapSmb] = useState('');
   const [newAffix, setNewAffix] = useState('');
-
-  useEffect(() => {
-    if (!orgLib && libs.length > 0) setOrgLib(libs[0].library_key);
-  }, [libs, orgLib]);
 
   const groups = useMemo(() => (Array.isArray(redundant?.groups) ? redundant.groups : []), [redundant]);
   const binItems = Array.isArray(bin?.items) ? bin.items : [];
@@ -623,145 +600,9 @@ const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
         </div>
       </section>
 
-      {/* 3. 本地文件更名与规范落盘（可选 · 先预览改前→改后清单再执行，随时整批撤销） */}
-      <AdvancedFold
-        title="本地文件更名与规范落盘（可选 · 默认保护原盘）"
-        subtitle="支持按「演员/番号」或「番号」自动更名落盘（强制保留 -UC/-C/-4K/-CD1 防覆盖，伴生字幕同步搬家，执行后可一键整批撤销）"
-        badge={ledger.length > 0 ? `${ledger.length} 批可撤销` : '先预览再落盘'}
-      >
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <select
-            value={orgLib}
-            onChange={(e) => setOrgLib(e.target.value)}
-            className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-          >
-            {libs.map((l) => (
-              <option key={l.library_key} value={l.library_key} className="bg-[#161215]">
-                {l.name} {l.mount_read_only ? '(容器只读)' : l.is_cloud_mount ? '(网盘跳过)' : ''}
-              </option>
-            ))}
-          </select>
-          <select
-            value={orgPreset}
-            onChange={(e) => setOrgPreset(e.target.value as 'actor_hierarchy' | 'flat_number')}
-            className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-          >
-            <option value="actor_hierarchy" className="bg-[#161215]">模板：演员/番号/番号-版本-分集</option>
-            <option value="flat_number" className="bg-[#161215]">模板：番号/番号-版本-分集</option>
-          </select>
-          <select
-            value={orgMode}
-            onChange={(e) => setOrgMode(e.target.value as 'hardlink' | 'move' | 'copy')}
-            className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-          >
-            <option value="hardlink" className="bg-[#161215]">模式：同盘硬链（保种零额外占空间）</option>
-            <option value="move" className="bg-[#161215]">模式：直接移动更名</option>
-            <option value="copy" className="bg-[#161215]">模式：复制一份</option>
-          </select>
-          {orgLib ? (
-            <GlassCapsule
-              size="sm"
-              onClick={async () => {
-                await saveOrganizerPolicy(orgLib, { enabled: true, preset: orgPreset, mode: orgMode });
-                pushToast('已保存并启用该目录的更名落盘策略（刮削完成后也可自动整理）', 'accent');
-              }}
-            >
-              启用整理策略
-            </GlassCapsule>
-          ) : null}
-          <GlassCapsule
-            size="sm"
-            disabled={!orgLib || orgBusy}
-            onClick={async () => {
-              setOrgBusy(true);
-              try {
-                const res = await previewOrganizer(orgLib, 30);
-                setOrgPreview(res as typeof orgPreview);
-                pushToast('已完成干跑预览（未改动任何文件）', 'accent');
-              } catch (e) {
-                pushToast(e instanceof Error ? e.message : '干跑失败', 'danger');
-              } finally {
-                setOrgBusy(false);
-              }
-            }}
-          >
-            <FolderSync className="w-3.5 h-3.5" /> 第 1 步：干跑看改动清单
-          </GlassCapsule>
-          {orgPreview?.can_execute ? (
-            <PrimaryCta
-              size="sm"
-              disabled={orgBusy}
-              onClick={async () => {
-                if (!window.confirm('确认按干跑清单执行本批整理？执行后可随时一键整批撤销。')) return;
-                setOrgBusy(true);
-                try {
-                  const res = await executeOrganizer(orgLib, 30);
-                  setOrgPreview(res as typeof orgPreview);
-                  pushToast(`整理完成：处理 ${String(res.executed ?? 0)} 个文件`, 'accent');
-                  await refetchLedger();
-                } catch (e) {
-                  pushToast(e instanceof Error ? e.message : '执行失败', 'danger');
-                } finally {
-                  setOrgBusy(false);
-                }
-              }}
-            >
-              <Wrench className="w-3.5 h-3.5" /> 第 2 步：确认执行整理
-            </PrimaryCta>
-          ) : null}
-        </div>
-
-        {orgPreview ? (
-          <div className="space-y-2.5 text-xs">
-            {Array.isArray(orgPreview.block_reasons) && orgPreview.block_reasons.length > 0 ? (
-              <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-400/30 text-amber-200 space-y-1">
-                <div className="font-semibold">当前暂不可直接写入（已自动拦截保护）：</div>
-                {orgPreview.block_reasons.map((r, i) => (
-                  <div key={i}>• {r}</div>
-                ))}
-              </div>
-            ) : null}
-            {Array.isArray(orgPreview.items) && orgPreview.items.length > 0 ? (
-              <div className="space-y-1.5 max-h-56 overflow-y-auto">
-                {orgPreview.items.slice(0, 15).map((it, idx) => (
-                  <div key={idx} className="px-3 py-2 rounded-xl bg-black/30 flex flex-col gap-0.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-[var(--ink)]">{it.canonical_key || `#${idx + 1}`}</span>
-                      <span className="text-[10px] text-[var(--text-faint)]">{it.action || 'plan'}</span>
-                    </div>
-                    <div className="font-mono text-[10px] text-[var(--text-dim)] truncate">{it.from_path} → {it.to_path}</div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-[var(--text-dim)]">本次预览暂无需要移动的文件。</div>
-            )}
-          </div>
-        ) : null}
-
-        {ledger.length > 0 ? (
-          <div className="space-y-2 pt-2 border-t border-[var(--stroke)]">
-            <div className="text-xs font-semibold text-white">历史整理批次（支持一键撤销）</div>
-            {ledger.slice(0, 6).map((b, idx) => (
-              <div key={String(b.batch_id || idx)} className="px-3.5 py-2 rounded-xl bg-white/[0.04] flex items-center justify-between text-xs">
-                <span className="text-white/90">
-                  批次 <span className="font-mono text-[var(--ink)]">{String(b.batch_id)}</span> · {String(b.status || 'done')}
-                </span>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await rollbackOrganizerBatch(String(b.batch_id));
-                    pushToast('该批次已整批撤销还原', 'accent');
-                    await refetchLedger();
-                  }}
-                >
-                  <RotateCcw className="w-3 h-3" /> 一键撤销
-                </GlassCapsule>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </AdvancedFold>
+      <Link to="/admin?tab=organizer" className="glass-card flex items-center gap-2 rounded-2xl p-4 text-sm text-[var(--ink)]">
+        <FolderSync className="w-4 h-4" /> 文件整理 · 预览重命名、归档与元数据导出 →
+      </Link>
 
       {/* 3b. 手动入库（仅管理员有可用本地目标或历史记录时折叠展示，复用同一队列） */}
       <OrganizerLocalCopiesPanel />

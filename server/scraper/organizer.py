@@ -1,42 +1,33 @@
-"""Post-Scrape Local File Organizer, Renamer, Sidecar Relocator & Undo Ledger (DESIGN_DATA_SCRAPER.md §12).
-
-Safety Master Switch:
-  - Per-library `organize.enabled` defaults strictly to FALSE (read-only托管 by default).
-  - Never executes on `:ro` read-only mounts, `.strm`/remote libraries, or `MOUNT_UNAVAILABLE` paths.
-  - Mandatory version (`-UC`, `-C`, `-4K`) & disc-part (`-CD1`, `-CD2`) preservation — NEVER overwrites existing files.
-  - Cross-platform path sanitization + UTF-8 byte-length segment truncation (<= 180 bytes).
-  - Atomic same-volume `os.replace()`, verified cross-volume copy+swap, strict same-volume `hardlink` (no silent downgrade).
-  - Lockstep companion subtitle migration, safe empty/junk-only dir cleanup, atomic DB path sync, and batch rollback.
-"""
-
+"""Preview-first local organizer with an independent portable metadata mode."""
 from __future__ import annotations
 
-import errno
+import hashlib
+import hmac
 import json
 import os
 import re
-import shutil
-import uuid
-import xml.etree.ElementTree as ET
+import secrets
+import time
 from pathlib import Path
 from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.media.cloud_guard import is_library_cloud_mount
+from .organize_guard import Scope, digest, exclusive, require, stamp
+from server.media.cloud_guard import get_cloud_mount_scope
+from .organize_export import exports, OPTIONS, values, VIDEO
+from . import organize_journal as journal
 from server.providers.base import canonical_source_path
-from server.providers.fs_probe import PathState, probe_path
+
 
 SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
-AD_JUNK_EXTS = {".url", ".lnk", ".txt", ".html", ".htm"}
-AD_JUNK_MAX_BYTES = 16 * 1024
-AD_JUNK_NAME_RE = re.compile(r"(宣传|广告|推广|免责|说明|readme|visit|www\.|\.com|最新地址|永久地址|核工厂|草榴|sis001|1024)", re.I)
-
 PRESET_TEMPLATES: dict[str, str] = {
     "flat_number": "{number}/{number}{version_suffix}{disc_part}",
+    "studio_year": "{studio}/{year}/{number} - {title}/{number}{version_suffix}{disc_part}",
+    "by_month": "{year}/{month}/{number} - {actor_dir} - {title}{version_suffix}{disc_part}",
     "actor_hierarchy": "{actor_dir}/{number}/{number}{version_suffix}{disc_part}",
 }
 
-VALID_MODES = ("move", "hardlink", "copy", "symlink")
+VALID_MODES = ("keep", "rename", "move", "hardlink", "copy", "symlink")
 VALID_CONFLICT_POLICIES = ("skip", "dedupe_suffix", "quality_compare")
 
 _FORBIDDEN_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -153,6 +144,7 @@ def render_target_relpath(
         "title": sanitize_segment(title or num_seg, max_bytes=120, fallback=num_seg),
         "actor_dir": format_actor_dir(actors or []),
         "studio": sanitize_segment(studio or "未知片商", max_bytes=64, fallback="未知片商"),
+        "month": release_date[5:7] if re.match(r"^\d{4}-(0[1-9]|1[0-2])", release_date) else "未知月份",
         "year": sanitize_segment(year, max_bytes=16, fallback="未知年份"),
         "release_date": sanitize_segment(release_date or "未知日期", max_bytes=20, fallback="未知日期"),
         "version_suffix": ver_suf,
@@ -164,18 +156,17 @@ def render_target_relpath(
         key = match.group(1)
         return ctx.get(key, "")
 
+    # Reserve suffix bytes even if the template places placeholders in a folder.
+    parts = tpl.replace("\\", "/").split("/")
+    parts[-1] = parts[-1].replace("{version_suffix}", "").replace("{disc_part}", "").rstrip("-_. ")
+    tpl = "/".join(parts)
     rendered = re.sub(r"\{([a-z_]+)\}", _sub, tpl)
     raw_parts = [p for p in re.split(r"[\\/]+", rendered) if p.strip()]
     if not raw_parts:
         raw_parts = [num_seg, num_seg]
 
     # Reserve room for mandatory suffix + extension in the final filename segment
-    tail_required = ""
-    if ver_suf and "{version_suffix}" not in tpl:
-        tail_required += ver_suf
-    if disc and "{disc_part}" not in tpl:
-        tail_required += disc
-
+    tail_required = ver_suf + disc
     safe_parts: list[str] = []
     for i, part in enumerate(raw_parts):
         if i == len(raw_parts) - 1:
@@ -186,12 +177,40 @@ def render_target_relpath(
     return Path(*safe_parts)
 
 
-def find_companion_subtitles(video_path: Path) -> list[tuple[Path, str]]:
+def _directory(scope, parent):
+    """Share one listing within a preview only. Execution always rebuilds it."""
+    if parent not in scope.listings:
+        videos, subtitles = {}, []
+        with os.scandir(scope.path(parent)) as it:
+            for entry in it:
+                suffix = os.path.splitext(entry.name)[1].lower()
+                if suffix in VIDEO:
+                    videos.setdefault(Path(entry.name).stem.casefold(), []).append(Path(entry.path))
+                elif suffix in SUBTITLE_EXTS and entry.is_file(follow_symlinks=False):
+                    subtitles.append(Path(entry.path))
+        scope.listings[parent] = videos, subtitles
+    return scope.listings[parent]
+
+
+def find_companion_subtitles(video_path: Path, *, listing=None) -> list[tuple[Path, str]]:
     """Find external subtitle files in the same directory matching video stem, preserving language suffix."""
     if not video_path.parent.is_dir():
         return []
     vstem_low = video_path.stem.lower()
     out: list[tuple[Path, str]] = []
+    if listing is not None:
+        videos, subtitles = listing
+        for p in subtitles:
+            stem = p.stem.casefold()
+            name = video_path.stem.casefold()
+            if not (stem == name or stem.startswith((name + ".", name + "_"))):
+                continue
+            # A longer sibling stem owns its own subtitles (A vs A.extended).
+            if any(stem[:n] in videos for n in range(len(name) + 1, len(stem) + 1)
+                   if n == len(stem) or stem[n] in "._"):
+                continue
+            out.append((p, p.name[len(video_path.stem):]))
+        return sorted(out, key=lambda pair: pair[0].name.lower())
     try:
         with os.scandir(video_path.parent) as it:
             for entry in it:
@@ -206,8 +225,8 @@ def find_companion_subtitles(video_path: Path) -> list[tuple[Path, str]]:
                 elif p.stem.lower().startswith(vstem_low + ".") or p.stem.lower().startswith(vstem_low + "_"):
                     lang_tail = p.name[len(video_path.stem):]  # preserves e.g. ".zh.srt", ".chs.ass"
                     out.append((p, lang_tail))
-    except OSError:
-        return []
+    except OSError as exc:
+        raise ValueError("无法完整读取伴随字幕，请检查目录权限。") from exc
     return sorted(out, key=lambda pair: pair[0].name.lower())
 
 
@@ -223,142 +242,19 @@ def _same_device(p1: Path, p2: Path) -> bool:
         return False
 
 
-def _is_writable_dir(root: Path) -> tuple[bool, str]:
-    probe = probe_path(root)
-    if probe.state == PathState.MOUNT_UNAVAILABLE:
-        return False, f"存储挂载不可用（{probe.detail}），已禁止写入整理。"
-    if probe.state != PathState.PRESENT_DIR:
-        return False, f"目录不存在或未挂载：{root}"
-    probe_file = root / f".avera_write_probe_{uuid.uuid4().hex[:8]}"
-    try:
-        probe_file.write_text("ok", encoding="utf-8")
-        probe_file.unlink(missing_ok=True)
-        return True, ""
-    except OSError as exc:
-        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
-            return False, f"目录 {root} 为只读挂载（:ro）或无写权限，严格禁止文件整理。"
-        return False, f"目录 {root} 写入探测失败：{exc}"
-
-
-def _stream_copy_verified(src: Path, dst: Path) -> None:
-    """Cross-volume safe copy: write to .avera_tmp, verify exact byte size, then atomically replace dst."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.avera_tmp_{uuid.uuid4().hex[:6]}")
-    src_size = src.stat().st_size
-    try:
-        with src.open("rb") as fin, tmp.open("wb") as fout:
-            shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
-            fout.flush()
-            os.fsync(fout.fileno())
-        if tmp.stat().st_size != src_size:
-            raise IOError(f"跨盘复制字节数校验不一致：源文件 {src_size}B != 目标 {tmp.stat().st_size}B")
-        os.replace(tmp, dst)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _physical_transfer(src: Path, dst: Path, mode: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        raise FileExistsError(f"拒绝覆盖已存在的目标文件：{dst}")
-    if mode == "move":
-        if _same_device(src, dst):
-            os.replace(src, dst)
-        else:
-            _stream_copy_verified(src, dst)
-            src.unlink()
-        return
-    if mode == "hardlink":
-        if not _same_device(src, dst):
-            raise OSError(
-                errno.EXDEV,
-                f"硬链接仅支持同盘/同文件系统（{src} -> {dst} 跨盘），已按规范拒绝自动降级。",
-            )
-        try:
-            os.link(src, dst)
-        except OSError as exc:
-            raise OSError(
-                exc.errno or errno.EXDEV,
-                f"创建硬链接失败（可能跨盘或文件系统不支持硬链），已拒绝降级：{exc}",
-            ) from exc
-        return
-    if mode == "copy":
-        _stream_copy_verified(src, dst)
-        return
-    if mode == "symlink":
-        os.symlink(src, dst)
-        return
-    raise ValueError(f"不支持的整理模式：{mode}")
-
-
-def _safe_cleanup_empty_dir(old_dir: Path, stop_root: Path) -> bool:
-    """Remove old_dir ONLY if strictly under stop_root and empty or containing only tiny whitelisted ad junk."""
-    try:
-        cur = old_dir.resolve()
-        root = stop_root.resolve()
-    except OSError:
-        return False
-    if cur == root or root not in cur.parents or not cur.is_dir():
-        return False
-
-    try:
-        entries = list(os.scandir(cur))
-    except OSError:
-        return False
-
-    junk_files: list[Path] = []
-    for e in entries:
-        if e.is_dir(follow_symlinks=False):
-            return False
-        p = Path(e.path)
-        try:
-            sz = e.stat(follow_symlinks=False).st_size
-        except OSError:
-            return False
-        if p.suffix.lower() in AD_JUNK_EXTS and sz <= AD_JUNK_MAX_BYTES and AD_JUNK_NAME_RE.search(p.name):
-            junk_files.append(p)
-        else:
-            # Unknown file or large file -> NEVER delete this directory!
-            return False
-
-    for jf in junk_files:
-        try:
-            jf.unlink(missing_ok=True)
-        except OSError:
-            return False
-    try:
-        cur.rmdir()
-        return True
-    except OSError:
-        return False
-
-
-def _write_kodi_nfo(dst_video: Path, item: dict[str, Any]) -> Path:
-    nfo_path = dst_video.with_suffix(".nfo")
-    root = ET.Element("movie")
-    ET.SubElement(root, "num").text = str(item.get("number") or item.get("canonical_key") or "")
-    ET.SubElement(root, "title").text = str(item.get("title") or "")
-    ET.SubElement(root, "originaltitle").text = str(item.get("original_title") or "")
-    ET.SubElement(root, "plot").text = str(item.get("plot") or "")
-    ET.SubElement(root, "premiered").text = str(item.get("release_date") or "")
-    ET.SubElement(root, "studio").text = str(item.get("studio") or "")
-    for a in json.loads(item.get("actors_json") or "[]"):
-        act = ET.SubElement(root, "actor")
-        ET.SubElement(act, "name").text = str(a)
-    for t in json.loads(item.get("tags_json") or "[]"):
-        ET.SubElement(root, "tag").text = str(t)
-    tree = ET.ElementTree(root)
-    ET.indent(tree, space="  ")
-    tree.write(nfo_path, encoding="utf-8", xml_declaration=True)
-    return nfo_path
-
-
 class FileOrganizerService:
     """Safe, preview-first, reversible local file organizer implementing DESIGN_DATA_SCRAPER.md §12."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(self, db: DatabaseManager, assets=None) -> None:
         self.db = db
+        self.assets = Path(assets).absolute() if assets else None
+        self.playback_active = lambda: False
+        self._secret = secrets.token_bytes(32)
+
+    def _options(self, key):
+        with self.db.user_db() as db:
+            row = db.execute("SELECT value_json FROM app_settings WHERE key=?", ("organizer.export." + key,)).fetchone()
+        return {**OPTIONS, **(json.loads(row[0]) if row else {})}
 
     def get_policy(self, library_key: str) -> dict[str, Any]:
         with self.db.user_db() as uconn:
@@ -369,8 +265,9 @@ class FileOrganizerService:
             d = dict(row)
             for b in ("enabled", "write_nfo", "write_images", "auto_on_tier0", "cleanup_empty_dirs"):
                 d[b] = bool(d[b])
-            return d
+            return {**d, **self._options(library_key)}
         return {
+            **OPTIONS,
             "library_key": library_key,
             "enabled": False,
             "preset": "flat_number",
@@ -380,7 +277,7 @@ class FileOrganizerService:
             "write_nfo": False,
             "write_images": False,
             "auto_on_tier0": False,
-            "cleanup_empty_dirs": True,
+            "cleanup_empty_dirs": False,
             "target_root": "",
             "updated_at": "",
         }
@@ -394,23 +291,37 @@ class FileOrganizerService:
                 ).fetchall()
             ]
         out: list[dict[str, Any]] = []
+        clouds, _ = get_cloud_mount_scope(self.db)
         for lib in libs:
             pol = self.get_policy(lib["library_key"])
             pol["library_name"] = lib["name"]
             pol["provider"] = lib["provider"]
             pol["root_path"] = lib["root_path"]
             pol["read_only"] = bool(lib["read_only"])
-            pol["eligible"] = lib["provider"] == "local"
+            pol["writeback_enabled"] = bool(lib["writeback_enabled"])
+            pol["eligible"] = (lib["provider"] == "local" and not pol["read_only"]
+                               and pol["writeback_enabled"] and lib["library_key"] not in clouds)
             out.append(pol)
         return out
 
     def update_policy(self, library_key: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with exclusive(self.db):
+            return self._save(library_key, patch)
+
+    def _save(self, library_key, patch, *, draft=False):
         cur = self.get_policy(library_key)
+        opts = {k: cur[k] if patch.get(k) is None else patch[k] for k in OPTIONS}
+        require(opts["update_mode"] in ("missing", "managed", "merge", "force"), "请选择有效的元数据更新方式。")
+        require(not (opts["update_mode"] == "force" and
+                     (patch.get("auto_on_tier0") if patch.get("auto_on_tier0") is not None else cur["auto_on_tier0"])),
+                "强制重新生成只允许手动确认。")
         preset = str(patch.get("preset") if patch.get("preset") is not None else cur["preset"])
         template = str(patch.get("template") if patch.get("template") is not None else cur["template"])
-        if preset in PRESET_TEMPLATES and patch.get("template") is None:
+        if preset in PRESET_TEMPLATES:
             template = PRESET_TEMPLATES[preset]
         mode = str(patch.get("mode") if patch.get("mode") is not None else cur["mode"])
+        if not cur["updated_at"] and patch.get("mode") is None:
+            mode = "keep"
         if mode not in VALID_MODES:
             raise ValueError(f"不支持的物理模式：{mode}（仅支持 {VALID_MODES}）")
         conflict_policy = str(
@@ -424,6 +335,18 @@ class FileOrganizerService:
             return 1 if (cur[key] if val is None else bool(val)) else 0
 
         target_root = str(patch.get("target_root") if patch.get("target_root") is not None else cur["target_root"]).strip()
+        require(preset in PRESET_TEMPLATES or preset == "custom", "未知命名预设。")
+        if preset == "custom":
+            require("{number}" in template and len(template) <= 360 and ".." not in template
+                    and not re.search(r"[{}]", re.sub(r"\{(?:number|title|actor_dir|studio|year|month|release_date|version_suffix|disc_part)\}", "", template)),
+                    "模板须包含 {number}，请核对字段与路径。")
+        if opts["metadata_dir"]:
+            require(not Path(opts["metadata_dir"]).is_absolute() and ".." not in Path(opts["metadata_dir"]).parts,
+                    "元数据位置请使用本片库内的相对目录。")
+        if draft:
+            return {**cur, **opts, "mode": mode, "preset": preset, "template": template, "target_root": target_root,
+                    "conflict_policy": conflict_policy, **{k: bool(_bool(k)) for k in
+                    ("write_nfo", "write_images", "enabled", "auto_on_tier0", "cleanup_empty_dirs")}}
         now = utc_now_iso()
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -452,437 +375,252 @@ class FileOrganizerService:
                     now,
                 ),
             )
+            uconn.execute(
+                "INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                ("organizer.export." + library_key, json.dumps(opts), now))
         return self.get_policy(library_key)
 
     def _resolve_conflict_path(self, dst: Path, policy: str, planned_dsts: set[str]) -> tuple[str, Path, str]:
         norm = canonical_source_path(dst).lower()
-        exists = dst.exists() or norm in planned_dsts
+        exists = os.path.lexists(dst) or norm in planned_dsts
         if not exists:
             return "plan", dst, ""
         if policy == "dedupe_suffix":
             for idx in range(2, 50):
                 cand = dst.with_name(f"{dst.stem}-dup{idx}{dst.suffix}")
                 cnorm = canonical_source_path(cand).lower()
-                if not cand.exists() and cnorm not in planned_dsts:
+                if not os.path.lexists(cand) and cnorm not in planned_dsts:
                     return "plan", cand, f"目标已存在，已自动追加防覆盖后缀 -dup{idx}"
         if policy == "quality_compare":
             return "conflict", dst, "目标文件已存在，已跳过并建议交由智能洗版管家对比画质"
         return "conflict", dst, "目标文件已存在，已按防覆盖铁律跳过"
 
-    def preview_batch(
-        self,
-        library_key: str,
-        *,
-        canonical_keys: list[str] | None = None,
-        limit: int = 200,
-    ) -> dict[str, Any]:
-        """Dry-Run preview: ZERO disk writes. Returns exact before->after plan + sidecar count + safety status."""
-        with self.db.catalog_db() as cconn:
-            lib = cconn.execute(
-                "SELECT library_key, name, provider, root_path FROM libraries WHERE library_key = ?",
-                (library_key,),
-            ).fetchone()
-            if not lib:
-                raise FileNotFoundError(f"媒体库 {library_key} 不存在")
-            lib_dict = dict(lib)
-
-            sql = (
-                "SELECT s.id AS source_id, s.file_path, s.provider AS src_provider, s.version_tags_json, "
-                "s.disc_part, s.is_online, c.canonical_key, c.number, c.title, c.original_title, c.plot, "
-                "c.actors_json, c.tags_json, c.studio, c.release_date, c.poster_path, c.fanart_path "
-                "FROM catalog_sources s JOIN catalog_items c ON c.id = s.item_id "
-                "WHERE s.library_key = ?"
-            )
-            params: list[Any] = [library_key]
-            if canonical_keys:
-                placeholders = ",".join("?" for _ in canonical_keys)
-                sql += f" AND c.canonical_key IN ({placeholders})"
-                params.extend(canonical_keys)
-            sql += " ORDER BY c.canonical_key ASC, s.id ASC LIMIT ?"
-            params.append(limit)
-            rows = [dict(r) for r in cconn.execute(sql, tuple(params)).fetchall()]
-
-        policy = self.get_policy(library_key)
-        block_reasons: list[str] = []
-        if lib_dict["provider"] != "local":
-            block_reasons.append(f"媒体库类型为 {lib_dict['provider']}（仅本地 local 库允许文件整理，严禁操作 .strm/远端库）。")
-        if is_library_cloud_mount(self.db, library_key):
-            block_reasons.append("该媒体库已标记为「网盘挂载防风控模式（CD2/Rclone）」，禁止批量整理搬迁以防触发网盘风控。")
-        root = Path(policy["target_root"] or lib_dict["root_path"])
-        writable, w_err = _is_writable_dir(root)
-        if not writable:
-            block_reasons.append(w_err)
-        if not policy["enabled"]:
-            block_reasons.append("该媒体库尚未开启本地整理总闸（默认关闭），确认预览无误后请先开启开关。")
-
-        items_plan: list[dict[str, Any]] = []
-        planned_dsts: set[str] = set()
-        counts = {"ready": 0, "already_organized": 0, "conflict": 0, "skipped": 0, "sidecars": 0}
-
-        for r in rows:
-            src_str = str(r.get("file_path") or "")
-            if not src_str or str(r.get("src_provider") or "") != "local" or src_str.lower().endswith(".strm"):
-                counts["skipped"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": src_str,
-                    "dst_path": "",
-                    "action": "skipped",
-                    "reason": "非本地视频文件或 .strm 占位文件",
-                    "sidecars": [],
-                })
-                continue
-
-            src = Path(src_str)
-            src_probe = probe_path(src)
-            if src_probe.state == PathState.MOUNT_UNAVAILABLE:
-                counts["skipped"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": src_str,
-                    "dst_path": "",
-                    "action": "skipped",
-                    "reason": f"存储挂载通道暂不可用（{src_probe.detail}），已跳过保护",
-                    "sidecars": [],
-                })
-                continue
-            if src_probe.state != PathState.PRESENT_FILE:
-                counts["skipped"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": src_str,
-                    "dst_path": "",
-                    "action": "skipped",
-                    "reason": "源文件确认不存在（ENOENT）或离线",
-                    "sidecars": [],
-                })
-                continue
-
-            vtags = json.loads(r.get("version_tags_json") or "[]")
-            if r.get("disc_part") and str(r["disc_part"]) not in vtags:
-                vtags.append(str(r["disc_part"]))
-            actors = json.loads(r.get("actors_json") or "[]")
-            rel = render_target_relpath(
-                policy["template"],
-                number=r["number"] or r["canonical_key"],
-                title=r["title"] or "",
-                actors=actors,
-                studio=r["studio"] or "",
-                release_date=r["release_date"] or "",
-                version_tags=vtags,
-                src_path=src_str,
-            )
-            dst = root / rel.parent / f"{rel.name}{src.suffix}"
-
-            # Anti-churn: already at target path -> never re-move!
-            if canonical_source_path(src).lower() == canonical_source_path(dst).lower():
-                counts["already_organized"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": str(src),
-                    "dst_path": str(dst),
-                    "action": "already_organized",
-                    "reason": "已符合目标命名规范，免重复搬家",
-                    "sidecars": [],
-                })
-                continue
-
-            # Hardlink cross-device guard check in preview
-            if policy["mode"] == "hardlink" and not _same_device(src, dst):
-                counts["conflict"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": str(src),
-                    "dst_path": str(dst),
-                    "action": "conflict",
-                    "reason": "硬链接模式禁止跨盘执行（拒绝自动降级复制）",
-                    "sidecars": [],
-                })
-                continue
-
-            act, resolved_dst, note = self._resolve_conflict_path(dst, policy["conflict_policy"], planned_dsts)
-            sidecars_found = find_companion_subtitles(src)
-            sidecar_plan = [
-                {"src": str(sp), "dst": str(resolved_dst.with_name(f"{resolved_dst.stem}{lang_tail}"))}
-                for sp, lang_tail in sidecars_found
-            ]
-
-            if act == "conflict":
-                counts["conflict"] += 1
-                items_plan.append({
-                    "canonical_key": r["canonical_key"],
-                    "source_id": r["source_id"],
-                    "src_path": str(src),
-                    "dst_path": str(resolved_dst),
-                    "action": "conflict",
-                    "reason": note,
-                    "sidecars": sidecar_plan,
-                })
-                continue
-
-            planned_dsts.add(canonical_source_path(resolved_dst).lower())
-            counts["ready"] += 1
-            counts["sidecars"] += len(sidecar_plan)
-            items_plan.append({
-                "canonical_key": r["canonical_key"],
-                "source_id": r["source_id"],
-                "src_path": str(src),
-                "dst_path": str(resolved_dst),
-                "action": policy["mode"],
-                "reason": note or f"准备执行 {policy['mode']}",
-                "sidecars": sidecar_plan,
-                "_item_meta": r,
-            })
-
-        return {
-            "ok": True,
-            "dry_run": True,
-            "library_key": library_key,
-            "library_name": lib_dict["name"],
-            "policy": policy,
-            "can_execute": len(block_reasons) == 0,
-            "block_reasons": block_reasons,
-            "summary": counts,
-            "items": [{k: v for k, v in it.items() if k != "_item_meta"} for it in items_plan],
-            "_raw_items": items_plan,
-        }
-
-    def execute_batch(
-        self,
-        library_key: str,
-        *,
-        canonical_keys: list[str] | None = None,
-        limit: int = 200,
-    ) -> dict[str, Any]:
-        """Execute confirmed batch organization with atomic DB sync and full undo ledger."""
-        plan = self.preview_batch(library_key, canonical_keys=canonical_keys, limit=limit)
-        if not plan["can_execute"]:
-            raise PermissionError("；".join(plan["block_reasons"]))
-
-        policy = plan["policy"]
+    def _plan(self, scope, row, policy, planned):
+        require(row["src_provider"] == "local" and row["is_online"] and not row["is_strm"],
+                "非本地片源、离线或 STRM 引用。")
+        src = scope.path(row["file_path"])
+        require(src.suffix.lower() in VIDEO, "不支持此文件类型。")
+        original = stamp(src)
+        require(original and original[2], "源文件缺失或为空。")
+        scope.idle(row)
+        listing = _directory(scope, src.parent)
+        require(listing[0].get(src.stem.casefold()) == [src], "同目录内影片重名，无法确定附件归属。")
+        tags = values(row["version_tags_json"])
+        if row["disc_part"]:
+            tags.append(str(row["disc_part"]))
+        rel = render_target_relpath(policy["template"], number=row["number"] or row["canonical_key"],
+                                    title=row["title"], actors=values(row["actors_json"]),
+                                    studio=row["studio"], release_date=row["release_date"],
+                                    version_tags=tags, src_path=str(src))
         mode = policy["mode"]
-        with self.db.catalog_db() as cconn:
-            lib_row = cconn.execute("SELECT root_path FROM libraries WHERE library_key = ?", (library_key,)).fetchone()
-        stop_root = Path(lib_row["root_path"]) if lib_row else Path(policy["target_root"])
+        require(mode in VALID_MODES, "无效整理方式。")
+        root = (scope.root if mode in {"keep", "rename"} else scope.path(scope.root / policy["target_root"]))
+        dst = root / rel.parent / f"{rel.name}{src.suffix}"
+        if mode == "rename":
+            dst = src.with_name(dst.name)
+        if mode == "keep":
+            dst = src
+        scope.path(dst)
+        ops, notes = [], []
+        if src != dst:
+            if mode in ("copy", "hardlink", "symlink"):
+                with self.db.user_db() as db:
+                    previous = db.execute(
+                        "SELECT created_files_json FROM organize_ledger WHERE source_id=? AND library_key=? "
+                        "AND mode=? AND status='applied' ORDER BY id DESC LIMIT 1",
+                        (row["source_id"], scope.key, mode)).fetchone()
+                if previous:
+                    history = json.loads(previous[0])
+                    if isinstance(history, dict) and history.get("source") == original:
+                        prior = Path(history["dst"])
+                        if prior == dst or (prior.parent == dst.parent and prior.stem.startswith(dst.stem + "-dup")):
+                            require(not os.path.lexists(prior), "此处已有本批次的归档副本，不重复创建。")
+            act, dst, note = self._resolve_conflict_path(dst, policy["conflict_policy"], planned)
+            require(act == "plan", note)
+            if note:
+                notes.append(note)
+            if mode in ("hardlink", "move", "rename"):
+                require(_same_device(src, dst), "移动和硬链必须在同一文件系统内。")
+            if dst.parent.exists():
+                peers = _directory(scope, dst.parent)[0].get(dst.stem.casefold(), [])
+                require(not peers, "目标有不同格式的重名影片，已保留整组。")
+            ops.append(dict(kind="video", src=str(src), dst=str(dst), proof=original, before=None, mode=mode))
+        folder = scope.path(scope.root / policy["metadata_dir"] / sanitize_segment(
+            row["number"] or row["canonical_key"])) if policy["metadata_dir"] else dst.parent
+        if src != dst or policy["subtitle_copy"]:
+            for old, suffix in find_companion_subtitles(src, listing=listing):
+                scope.path(old)
+                targets = []
+                if src != dst:
+                    targets.append((dst.parent, mode))
+                if policy["subtitle_copy"] and folder != dst.parent:
+                    targets.append((folder, "copy"))
+                for parent, operation in targets:
+                    target = scope.path(parent / (dst.stem + suffix))
+                    if target == old:
+                        continue
+                    if operation == "copy" and target.is_file() and parent != dst.parent:
+                        notes.append(f"保留已有字幕 {target.name}")
+                        continue
+                    require(not os.path.lexists(target), "字幕重名，整组保留。")
+                    ops.append(dict(kind="subtitle", src=str(old), dst=str(target), mode=operation,
+                                    proof=stamp(old, content=True), before=None))
+        # Stage copies before moves, including an optional independent subtitle export.
+        ops.sort(key=lambda op: op["mode"] != "copy")
+        if src != dst:
+            for suffix in (".nfo", "-poster.jpg", "-fanart.jpg", "-thumb.jpg"):
+                old = scope.path(src.with_name(src.stem + suffix))
+                if not old.is_file():
+                    continue
+                target = scope.path(dst.with_name(dst.stem + suffix))
+                require(not os.path.lexists(target), "伴随资料重名，整组保留。")
+                ops.append(dict(kind="companion", src=str(old), dst=str(target), mode=mode,
+                                proof=stamp(old, content=True), before=None))
+        exports(scope, row, dst, policy, ops, notes)
+        destinations = [canonical_source_path(op["dst"]).lower() for op in ops]
+        exclusive_dsts = [d for d in destinations if Path(d).parent.name != ".actors"]
+        require(len(set(destinations)) == len(destinations) and planned.isdisjoint(exclusive_dsts),
+                "多个文件会使用同一路径，请调整模板或分开整理。")
+        # An empty directory can appear, disappear, or be replaced without any change
+        # to the source or destination leaf. Bind the preview to the nearest parent.
+        parents = {}
+        for parent in {src.parent, *(Path(op["dst"]).parent for op in ops)}:
+            folder = parent
+            while folder != scope.root and not folder.exists():
+                folder = folder.parent
+            identity = scope.path(folder).stat()
+            parents[str(parent)] = [str(folder), identity.st_dev, identity.st_ino]
+        planned.update(exclusive_dsts)
+        return dict(dst_path=str(dst), action=mode if dst != src else ("metadata" if ops else "already_organized"),
+                    reason=" · ".join(notes) or ("等待确认" if ops else "目录和资料均无需修改"),
+                    sidecars=[{"src": op["src"], "dst": op["dst"]} for op in ops if op["kind"] == "subtitle"],
+                    files=[{"path": op["dst"], "kind": op["kind"], "replace": bool(op["before"])} for op in ops],
+                    _ops=ops, _source=original, _row=row, _parents=parents)
 
-        batch_id = f"org_{utc_now_iso().replace(':', '').replace('-', '')[:15]}_{uuid.uuid4().hex[:6]}"
-        executed_n = 0
-        failed_n = 0
-        sidecars_moved = 0
-        cleaned_dirs = 0
-        results: list[dict[str, Any]] = []
-        now = utc_now_iso()
-
-        for entry in plan["_raw_items"]:
-            if entry["action"] not in VALID_MODES:
-                continue
-            src = Path(entry["src_path"])
-            dst = Path(entry["dst_path"])
-            old_parent = src.parent
-            moved_sidecars: list[dict[str, str]] = []
-            created_files: list[str] = []
-
+    def preview_batch(self, library_key, *, canonical_keys=None, limit=200, offset=0, owner=0,
+                      metadata_only=False, folder="", _until=None, draft=None, _source_path=""):
+        scope = Scope(self, library_key)
+        policy = self._save(library_key, draft, draft=True) if draft else self.get_policy(library_key)
+        if metadata_only:
+            policy.update(mode="keep", write_nfo=True)
+        reasons = list(scope.block)
+        if draft:
+            reasons.append("这是未保存策略的预览。保存后请重新核对再执行。")
+        if not policy["enabled"]:
+            reasons.append("此库尚未启用整理策略。")
+        params = [library_key]
+        sql = ("SELECT s.id AS source_id,s.file_path,s.provider AS src_provider,s.version_tags_json,"
+               "s.disc_part,s.is_online,s.is_strm,s.external_id,s.item_id,c.canonical_key,c.number,c.title,"
+               "c.original_title,c.plot,c.actors_json,c.tags_json,c.studio,c.release_date,c.poster_path,"
+               "c.fanart_path,c.extrafanart_json,c.director,c.series,c.runtime_sec,"
+               "(SELECT COUNT(*) FROM catalog_sources v WHERE v.item_id=s.item_id AND v.library_key=s.library_key) AS variants "
+               "FROM catalog_sources s JOIN catalog_items c ON c.id=s.item_id WHERE s.library_key=?")
+        if canonical_keys:
+            sql += " AND c.canonical_key IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(canonical_keys))
+        if _source_path:
+            sql += " AND replace(s.file_path,char(92),'/')=?"
+            params.append(canonical_source_path(_source_path))
+        if folder and scope.identity:
+            base = canonical_source_path(scope.path(scope.root / folder)) + "/"
+            sql += " AND instr(replace(s.file_path,char(92),'/'),?)=1"
+            params.append(base)
+        sql += " ORDER BY s.id LIMIT ? OFFSET ?"
+        with self.db.catalog_db() as db:
+            rows = [dict(r) for r in db.execute(sql, (*params, limit+1, offset))] if scope.identity else []
+        items, planned = [], set()
+        prior = set()
+        if rows:
+            with self.db.user_db() as db:
+                prior = {r[0] for r in db.execute(
+                    "SELECT DISTINCT source_id FROM organize_ledger WHERE library_key=? AND "
+                    "status IN ('pending','restoring')", (library_key,))}
+        counts = dict(ready=0, already_organized=0, conflict=0, skipped=0, sidecars=0, missing=0)
+        for row in rows[:limit]:
+            entry = dict(canonical_key=row["canonical_key"], source_id=row["source_id"],
+                         src_path=row["file_path"], dst_path="", files=[], sidecars=[])
             try:
-                _physical_transfer(src, dst, mode)
-                # Lockstep companion subtitles
-                for sc in entry["sidecars"]:
-                    sp, dp = Path(sc["src"]), Path(sc["dst"])
-                    if sp.is_file() and not dp.exists():
-                        _physical_transfer(sp, dp, mode)
-                        moved_sidecars.append({"src": str(sp), "dst": str(dp)})
-                        sidecars_moved += 1
+                require(row["source_id"] not in prior, "该片源还有待恢复的批次，请先核对历史。")
+                entry.update(self._plan(scope, row, policy, planned))
+            except (OSError, ValueError, TypeError) as exc:
+                msg = str(exc) if isinstance(exc, ValueError) else "文件或资料无法读取，请检查权限及格式。"
+                entry.update(action="conflict" if "重名" in msg or "同一" in msg or "已存在" in msg else "skipped",
+                             reason=msg)
+            counts[entry["action"] if entry["action"] in counts else "ready"] += 1
+            counts["sidecars"] += len(entry["sidecars"])
+            counts["missing"] += int(any(f["kind"] in ("image", "nfo") and not f["replace"]
+                                         for f in entry["files"]))
+            items.append(entry)
+        until = int(time.time()) + 600 if _until is None else _until
+        revision = digest([library_key, owner, until, scope.identity, scope.lib["updated_at"], reasons, policy,
+                           items, metadata_only, folder, offset, limit])
+        signature = hmac.new(self._secret, revision.encode(), hashlib.sha256).hexdigest()
+        return dict(ok=True, dry_run=True, library_key=library_key, library_name=scope.lib["name"],
+                    policy=policy, can_execute=not reasons and counts["ready"] > 0, block_reasons=reasons,
+                    summary=counts, more=len(rows) > limit, token="" if draft else f"{until}.{signature}",
+                    items=[{k: v for k, v in entry.items() if not k.startswith("_")} for entry in items],
+                    _raw_items=items)
 
-                # Optional NFO & image writeback
-                meta = entry.get("_item_meta") or {}
-                if policy["write_nfo"]:
-                    nfo_p = _write_kodi_nfo(dst, meta)
-                    created_files.append(str(nfo_p))
-                if policy["write_images"]:
-                    for field, fname in (("poster_path", "poster.jpg"), ("fanart_path", "fanart.jpg")):
-                        src_img = Path(str(meta.get(field) or ""))
-                        if src_img.is_file():
-                            out_img = dst.parent / fname
-                            if not out_img.exists():
-                                shutil.copy2(src_img, out_img)
-                                created_files.append(str(out_img))
+    def execute_batch(self, library_key, *, token="", source_ids=None, confirm_replace=False,
+                      automatic=False, source_path="", **filters):
+        with exclusive(self.db):
+            scope = Scope(self, library_key)
+            scope.assert_write()
+            if automatic:
+                policy = self.get_policy(library_key)
+                require(policy["auto_on_tier0"] and policy["update_mode"] != "force"
+                        and len(filters.get("canonical_keys", [])) == 1 and source_path,
+                        "自动整理需要已授权的单个新片源。")
+                filters.update(_source_path=source_path, limit=1, offset=0)
+            else:
+                expiry = token.partition(".")[0]
+                require(expiry.isdecimal() and len(expiry) <= 12 and int(expiry) >= int(time.time()),
+                        "预览缺失或已过期，请重新预览。")
+                filters["_until"] = int(expiry)
+            plan = self.preview_batch(library_key, **filters)
+            if not automatic:
+                require(token.isascii() and hmac.compare_digest(token, plan["token"]), "文件、资料或策略已变化，请重新预览。")
+            entries = [e for e in plan["_raw_items"] if e.get("_ops")]
+            if source_ids is not None:
+                ids = set(source_ids)
+                entries = [e for e in entries if e["source_id"] in ids]
+                require(ids and len(ids) == len(entries), "所选文件不在当前可执行清单中。")
+            require(plan["can_execute"] and entries, "此批暂无可执行项，请检查预览。")
+            if automatic:
+                require(not plan["more"] and len(entries) == 1 and
+                        Path(entries[0]["src_path"]) == Path(source_path), "新片源归属不唯一，已停止自动整理。")
+                with self.db.user_db() as db:
+                    previous = {r[0] for r in db.execute(
+                        "SELECT source_id FROM organize_ledger WHERE library_key=? AND status IN ('applied','rolled_back')",
+                        (library_key,))}
+                entries = [e for e in entries if e["source_id"] not in previous]
+                require(entries, "已处理过的片源不重复自动整理。")
+                require(not any(op["before"] for e in entries for op in e["_ops"]), "更新旧资料需要人工预览。")
+            if plan["policy"]["update_mode"] == "force" and any(op["before"] for e in entries for op in e["_ops"]):
+                require(confirm_replace, "请再次确认覆盖已有资料。")
+            shared = {}
+            for entry in entries:
+                unique = []
+                for op in entry["_ops"]:
+                    if op["kind"] == "image" and Path(op["dst"]).parent.name == ".actors":
+                        if op["dst"] in shared:
+                            require(shared[op["dst"]] == op, "同名演员头像存在冲突，请分别导出。")
+                            continue
+                        shared[op["dst"]] = op
+                    unique.append(op)
+                entry["_ops"] = unique
+            return journal.run(scope, [e for e in entries if e["_ops"]], plan["policy"])
 
-                # Atomic DB path update (catalog_sources + subtitle_tracks; keeps canonical_key/history/locks 100% intact!)
-                norm_dst = canonical_source_path(dst)
-                with self.db.catalog_db() as cconn:
-                    cconn.execute(
-                        "UPDATE catalog_sources SET file_path = ?, external_id = ?, updated_at = ? WHERE id = ?",
-                        (norm_dst, norm_dst, now, int(entry["source_id"])),
-                    )
-                if moved_sidecars:
-                    with self.db.user_db() as uconn:
-                        for sc in moved_sidecars:
-                            uconn.execute(
-                                "UPDATE subtitle_choice SET subtitle_id = ?, updated_at = ? WHERE subtitle_id = ?",
-                                (sc["dst"], now, sc["src"]),
-                            )
+    def list_batches(self, limit=20):
+        with self.db.user_db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT batch_id,library_key,mode,SUM(status='applied') AS applied_n,"
+                "SUM(status='rolled_back') AS rolled_back_n,SUM(status='failed') AS failed_n,"
+                "SUM(status IN ('pending','restoring')) AS pending_n,MAX(executed_at) AS executed_at,"
+                "MAX(rolled_back_at) AS rolled_back_at FROM organize_ledger GROUP BY batch_id ORDER BY MAX(id) DESC LIMIT ?",
+                (limit,))]
 
-                # Safe cleanup of emptied old directory (only for move mode!)
-                if mode == "move" and policy["cleanup_empty_dirs"]:
-                    if _safe_cleanup_empty_dir(old_parent, stop_root):
-                        cleaned_dirs += 1
-
-                with self.db.user_db() as uconn:
-                    uconn.execute(
-                        "INSERT INTO organize_ledger("
-                        "batch_id, library_key, canonical_key, source_id, src_path, dst_path, "
-                        "sidecars_json, created_files_json, mode, status, executed_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,'applied',?)",
-                        (
-                            batch_id,
-                            library_key,
-                            entry["canonical_key"],
-                            int(entry["source_id"]),
-                            str(src),
-                            str(dst),
-                            json.dumps(moved_sidecars, ensure_ascii=False),
-                            json.dumps(created_files, ensure_ascii=False),
-                            mode,
-                            now,
-                        ),
-                    )
-                executed_n += 1
-                results.append({"canonical_key": entry["canonical_key"], "status": "applied", "src": str(src), "dst": str(dst), "sidecars": len(moved_sidecars)})
-            except Exception as exc:
-                failed_n += 1
-                with self.db.user_db() as uconn:
-                    uconn.execute(
-                        "INSERT INTO organize_ledger("
-                        "batch_id, library_key, canonical_key, source_id, src_path, dst_path, "
-                        "sidecars_json, created_files_json, mode, status, error, executed_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,'failed',?,?)",
-                        (
-                            batch_id,
-                            library_key,
-                            entry["canonical_key"],
-                            int(entry["source_id"]),
-                            str(src),
-                            str(dst),
-                            json.dumps(moved_sidecars, ensure_ascii=False),
-                            json.dumps(created_files, ensure_ascii=False),
-                            mode,
-                            str(exc),
-                            now,
-                        ),
-                    )
-                results.append({"canonical_key": entry["canonical_key"], "status": "failed", "error": str(exc)})
-
-        return {
-            "ok": failed_n == 0,
-            "batch_id": batch_id,
-            "library_key": library_key,
-            "mode": mode,
-            "executed": executed_n,
-            "failed": failed_n,
-            "sidecars_moved": sidecars_moved,
-            "cleaned_dirs": cleaned_dirs,
-            "skipped": plan["summary"]["skipped"],
-            "already_organized": plan["summary"]["already_organized"],
-            "conflicts": plan["summary"]["conflict"],
-            "results": results,
-        }
-
-    def list_batches(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT batch_id, library_key, mode, "
-                "SUM(CASE WHEN status='applied' THEN 1 ELSE 0 END) AS applied_n, "
-                "SUM(CASE WHEN status='rolled_back' THEN 1 ELSE 0 END) AS rolled_back_n, "
-                "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_n, "
-                "MAX(executed_at) AS executed_at, MAX(rolled_back_at) AS rolled_back_at "
-                "FROM organize_ledger GROUP BY batch_id ORDER BY MAX(id) DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def rollback_batch(self, batch_id: str) -> dict[str, Any]:
-        """One-click undo of an entire organize batch: restores files, sidecars, and DB paths."""
-        with self.db.user_db() as uconn:
-            rows = [
-                dict(r)
-                for r in uconn.execute(
-                    "SELECT * FROM organize_ledger WHERE batch_id = ? AND status = 'applied' ORDER BY id DESC",
-                    (batch_id,),
-                ).fetchall()
-            ]
-        if not rows:
-            raise FileNotFoundError(f"未找到可撤销的整理批次 {batch_id}")
-
-        restored_n = 0
-        errors: list[str] = []
-        now = utc_now_iso()
-
-        for r in rows:
-            src = Path(r["src_path"])
-            dst = Path(r["dst_path"])
-            mode = r["mode"]
-            sidecars = json.loads(r.get("sidecars_json") or "[]")
-            created_files = json.loads(r.get("created_files_json") or "[]")
-
-            try:
-                if mode == "move":
-                    if dst.is_file():
-                        src.parent.mkdir(parents=True, exist_ok=True)
-                        _physical_transfer(dst, src, "move")
-                    for sc in sidecars:
-                        sp, dp = Path(sc["src"]), Path(sc["dst"])
-                        if dp.is_file():
-                            sp.parent.mkdir(parents=True, exist_ok=True)
-                            _physical_transfer(dp, sp, "move")
-                else:
-                    # hardlink / copy / symlink: original src still exists; remove created dst & sidecars
-                    if dst.exists() or dst.is_symlink():
-                        dst.unlink()
-                    for sc in sidecars:
-                        dp = Path(sc["dst"])
-                        if dp.exists() or dp.is_symlink():
-                            dp.unlink()
-
-                for cf in created_files:
-                    p = Path(cf)
-                    if p.exists():
-                        p.unlink(missing_ok=True)
-
-                # Try removing now-empty dst directory (never throws)
-                try:
-                    if dst.parent.is_dir() and not any(dst.parent.iterdir()):
-                        dst.parent.rmdir()
-                except OSError:
-                    pass
-
-                # Restore DB paths atomically
-                norm_src = canonical_source_path(src)
-                with self.db.catalog_db() as cconn:
-                    cconn.execute(
-                        "UPDATE catalog_sources SET file_path = ?, external_id = ?, updated_at = ? WHERE id = ?",
-                        (norm_src, norm_src, now, int(r["source_id"])),
-                    )
-                with self.db.user_db() as uconn:
-                    for sc in sidecars:
-                        uconn.execute(
-                            "UPDATE subtitle_choice SET subtitle_id = ?, updated_at = ? WHERE subtitle_id = ?",
-                            (sc["src"], now, sc["dst"]),
-                        )
-                    uconn.execute(
-                        "UPDATE organize_ledger SET status = 'rolled_back', rolled_back_at = ? WHERE id = ?",
-                        (now, int(r["id"])),
-                    )
-                restored_n += 1
-            except Exception as exc:
-                errors.append(f"{r['canonical_key']}: {exc}")
-
-        return {
-            "ok": len(errors) == 0,
-            "batch_id": batch_id,
-            "restored": restored_n,
-            "errors": errors,
-        }
+    def rollback_batch(self, batch_id):
+        with exclusive(self.db):
+            return journal.rollback(self, batch_id)

@@ -1515,10 +1515,10 @@ export async function previewOrganizer(libraryKey: string, limit = 50): Promise<
   });
 }
 
-export async function executeOrganizer(libraryKey: string, limit = 50): Promise<Record<string, unknown>> {
+export async function executeOrganizer(libraryKey: string, token: string, sourceIds: number[], limit = 50): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/organizer/execute', {
     method: 'POST',
-    body: JSON.stringify({ library_key: libraryKey, limit }),
+    body: JSON.stringify({ library_key: libraryKey, limit, token, source_ids: sourceIds }),
     timeoutMs: 120000,
   });
 }

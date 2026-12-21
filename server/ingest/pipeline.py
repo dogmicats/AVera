@@ -1066,7 +1066,10 @@ class AutoIngestPipeline:
 
         # Optional post-Tier0 auto-organize (STRICTLY gated by non-cloud, writable, enabled=1 && auto_on_tier0=1)
         is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
-        if not is_ns and not is_cloud and not is_strm and lkey:
+        ready_to_organize = (t0_status == "complete" or existing_meta or out["scraped"] or
+                             (has_nfo and t0_status != "triage"))
+        if (ready_to_organize and not out["triage_routed"] and not tombstone and fp and lkey
+                and not is_ns and not is_cloud and not is_strm):
             try:
                 pol = self.organizer.get_policy(lkey)
                 if pol.get("enabled") and pol.get("auto_on_tier0"):
@@ -1075,12 +1078,15 @@ class AutoIngestPipeline:
                             "SELECT read_only FROM libraries WHERE library_key = ?", (lkey,)
                         ).fetchone()
                     if lrow and int(lrow["read_only"] or 0) == 0:
-                        ores = self.organizer.execute_batch(lkey, canonical_keys=[ck], limit=5)
+                        ores = self.organizer.execute_batch(lkey, canonical_keys=[ck], limit=1,
+                                                            automatic=True, source_path=fp)
                         if ores.get("ok") and int(ores.get("moved") or ores.get("executed") or 0) > 0:
                             out["organized"] = True
                             self._bump_daily(auto_organized=1)
-            except Exception:
-                pass
+                        elif not ores.get("ok"):
+                            out["organize_notice"] = "自动整理未完成，请在文件整理中核对批次。"
+            except (ValueError, PermissionError, OSError) as exc:
+                out["organize_notice"] = str(exc) if isinstance(exc, ValueError) else "存储不可写，已保留原件。"
 
         return out
 

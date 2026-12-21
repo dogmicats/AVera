@@ -269,6 +269,12 @@ class PluginActionPayload(BaseModel):
 
 
 class OrganizerPolicyPayload(BaseModel):
+    metadata_dir: str | None = Field(None, max_length=500)
+    update_mode: str | None = None
+    thumb: bool | None = None
+    stills: bool | None = None
+    avatars: bool | None = None
+    subtitle_copy: bool | None = None
     enabled: bool | None = None
     preset: str | None = None
     template: str | None = None
@@ -282,6 +288,13 @@ class OrganizerPolicyPayload(BaseModel):
 
 
 class OrganizerBatchPayload(BaseModel):
+    draft: OrganizerPolicyPayload | None = None
+    token: str = Field("", max_length=96)
+    offset: int = Field(0, ge=0)
+    folder: str = Field("", max_length=500)
+    metadata_only: bool = False
+    source_ids: list[int] | None = Field(None, max_length=1000)
+    confirm_replace: bool = Field(False, strict=True)
     library_key: str = Field(min_length=1)
     canonical_keys: list[str] = Field(default_factory=list)
     limit: int = Field(default=200, ge=1, le=1000)
@@ -2186,7 +2199,7 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/organizer/policies")
     def organizer_list_policies(
-        _user: AuthPrincipal = Depends(require_user),
+        _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return {"ok": True, "items": ctx.organizer.list_policies()}
@@ -2212,14 +2225,21 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             res = ctx.organizer.preview_batch(
-                payload.library_key,
+                payload.library_key, draft=payload.draft.model_dump() if payload.draft else None,
                 canonical_keys=payload.canonical_keys or None,
-                limit=payload.limit,
+                limit=payload.limit, owner=(_admin.user_id, _admin.session_id), folder=payload.folder,
+                offset=payload.offset, metadata_only=payload.metadata_only,
             )
             res.pop("_raw_items", None)
             return res
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="存储发生变化，请检查目录和批次记录。") from exc
 
     @router.post("/organizer/execute")
     def organizer_execute(
@@ -2229,19 +2249,25 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.organizer.execute_batch(
-                payload.library_key,
+                payload.library_key, token=payload.token, source_ids=payload.source_ids,
+                confirm_replace=payload.confirm_replace,
                 canonical_keys=payload.canonical_keys or None,
-                limit=payload.limit,
+                limit=payload.limit, owner=(_admin.user_id, _admin.session_id), folder=payload.folder,
+                offset=payload.offset, metadata_only=payload.metadata_only,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="存储发生变化，请检查目录和批次记录。") from exc
 
     @router.get("/organizer/ledger")
     def organizer_ledger(
         limit: int = Query(default=20, ge=1, le=100),
-        _user: AuthPrincipal = Depends(require_user),
+        _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return {"ok": True, "items": ctx.organizer.list_batches(limit=limit)}
@@ -2254,8 +2280,14 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.organizer.rollback_batch(batch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="存储发生变化，请检查目录和批次记录。") from exc
 
     # --- 10. Auto-Ingest Flywheel Pipeline (DESIGN_CARETAKER_ECOSYSTEM.md §1.5) ---
 

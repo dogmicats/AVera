@@ -778,8 +778,8 @@ def test_organizer_templates_safety_move_sidecars_hardlink_and_rollback(tmp_path
     now = utc_now_iso()
     with app.state.ctx.db.catalog_db() as cconn:
         cconn.execute(
-            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, created_at, updated_at) "
-            "VALUES('org-local', '可整理本地库', 'local', ?, 0, ?, ?)",
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, created_at, updated_at) "
+            "VALUES('org-local', '可整理本地库', 'local', ?, 0, 1, ?, ?)",
             (str(media_root), now, now),
         )
         cur = cconn.execute(
@@ -816,9 +816,13 @@ def test_organizer_templates_safety_move_sidecars_hardlink_and_rollback(tmp_path
         )
         assert up.status_code == 200 and up.json()["policy"]["enabled"] is True
 
-        # Execute batch -> moves video & sidecar .zh.srt, writes .nfo, cleans ad-junk-only dir, updates DB atomically!
-        ex = client.post("/api/v1/organizer/execute", headers=hdrs, json={"library_key": "org-local"}).json()
-        assert ex["ok"] is True and ex["executed"] == 1 and ex["sidecars_moved"] == 1 and ex["cleaned_dirs"] == 1
+        # The exact reviewed batch is mandatory. Even suspected advertising is user data.
+        def confirmed():
+            args = {"library_key": "org-local"}
+            preview = client.post("/api/v1/organizer/preview", headers=hdrs, json=args).json()
+            return {**args, "token": preview["token"]}
+        ex = client.post("/api/v1/organizer/execute", headers=hdrs, json=confirmed()).json()
+        assert ex["ok"] is True and ex["executed"] == 1 and ex["sidecars_moved"] == 1 and ex["cleaned_dirs"] == 0
         batch_id = ex["batch_id"]
         expected_vid = media_root / "SSIS-406" / "SSIS-406-UC-CD1.mp4"
         expected_sub = media_root / "SSIS-406" / "SSIS-406-UC-CD1.zh.srt"
@@ -827,7 +831,7 @@ def test_organizer_templates_safety_move_sidecars_hardlink_and_rollback(tmp_path
         assert expected_sub.is_file()
         assert expected_nfo.is_file()
         assert not vid.exists()
-        assert not inbox_dir.exists()
+        assert inbox_dir.exists() and junk.read_text(encoding="utf-8") == "spam link"
 
         # Anti-churn: second preview sees already_organized (0 to move!)
         pv_after = client.post("/api/v1/organizer/preview", headers=hdrs, json={"library_key": "org-local"}).json()
@@ -848,7 +852,7 @@ def test_organizer_templates_safety_move_sidecars_hardlink_and_rollback(tmp_path
             headers=hdrs,
             json={"enabled": True, "preset": "actor_hierarchy", "mode": "hardlink", "write_nfo": False},
         )
-        ex_hl = client.post("/api/v1/organizer/execute", headers=hdrs, json={"library_key": "org-local"}).json()
+        ex_hl = client.post("/api/v1/organizer/execute", headers=hdrs, json=confirmed()).json()
         assert ex_hl["ok"] is True and ex_hl["executed"] == 1
         hl_vid = media_root / "三上悠亚" / "SSIS-406" / "SSIS-406-UC-CD1.mp4"
         assert vid.is_file() and hl_vid.is_file()

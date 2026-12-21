@@ -997,7 +997,7 @@ export const CategorySourceConfigPanel: React.FC<{
                         onChange={(e) => setDraft({ ...draft, writeback_enabled: e.target.checked })}
                         className="accent-[var(--accent)]"
                       />
-                      允许整理重命名写回
+                      允许整理、重命名和元数据写回（还需在「文件整理」启用策略）
                     </label>
                   </div>
 
@@ -1016,7 +1016,7 @@ export const CategorySourceConfigPanel: React.FC<{
                         <HardDrive className="w-3.5 h-3.5 text-[var(--ink)]" /> 接收手动保存的副本
                       </label>
                       <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
-                        只将用户明确选中的版本新增副本到此目录，绝不处理原件；与「允许整理重命名写回」相互独立。
+                        只将用户明确选中的版本新增副本到此目录，绝不处理原件；与「文件整理」权限相互独立。
                       </p>
                     </div>
                   ) : activeLibInCat.provider === 'local' &&

@@ -28,6 +28,7 @@ export type AdminTab =
   | 'overview'
   | 'logs'
   | 'sources'
+  | 'organizer'
   | 'cleanup'
   | 'copies'
   | 'warmup'
@@ -55,6 +56,7 @@ const DIRECT_TAB_ALIASES: Record<string, AdminTab> = {
   sources: 'sources',
   library: 'sources',
   libraries: 'sources',
+  organizer: 'organizer',
   cleanup: 'cleanup',
   quality: 'cleanup',
   copies: 'copies',
@@ -135,6 +137,7 @@ export const WORKBENCH_GROUPS: WorkbenchNavGroup[] = [
     adminOnly: true,
     tabs: [
       { key: 'sources', label: '片源目录', icon: FolderOpen },
+      { key: 'organizer', label: '文件整理', icon: FolderOpen },
       { key: 'cleanup', label: '洗版清理', icon: HardDrive },
       { key: 'copies', label: '本地保存', icon: Download },
     ],

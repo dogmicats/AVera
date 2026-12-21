@@ -681,6 +681,7 @@ def test_stage1_optional_auto_organize_on_tier0(tmp_path: Path) -> None:
             headers=hdrs,
             json={
                 "library_key": "local-org",
+                "writeback_enabled": True,
                 "name": "可整理本地库",
                 "provider": "local",
                 "root_path": str(media_root),
