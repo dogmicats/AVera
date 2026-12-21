@@ -1720,6 +1720,9 @@ export type CreatableRadarKind = Exclude<RadarKind, 'creator'>;
 export type RadarSyncStatus = 'never' | 'ok' | 'error';
 
 export interface RadarSubscription {
+  coverage?: import('@/types/amane').RadarCoverage | null;
+  aliases?: string[];
+  baseline_date?: string;
   id: number;
   kind: RadarKind;
   target_value: string;

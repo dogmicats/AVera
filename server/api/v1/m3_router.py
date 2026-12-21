@@ -77,6 +77,10 @@ class MomentItemPayload(BaseModel):
     quote_text: str = ""
 
 
+class SelectedRadarActors(BaseModel):
+    names: list[str] = Field(min_length=1, max_length=100)
+
+
 class RadarSyncPayload(BaseModel):
     actor_id: int = Field(0, ge=0)
     mode: str = Field("incremental", pattern="^(incremental|full)$")
@@ -1158,6 +1162,12 @@ def build_m3_router() -> APIRouter:
     def radar_shelf_match(number: str, payload: FileAssignment, principal: AuthPrincipal = Depends(require_admin),
                           ctx: AppContext = Depends(get_ctx)):
         return shelf_call(radar_shelf.match_file, ctx, principal, number, payload)
+
+    @router.post("/radar/check-selected")
+    def check_selected(body: SelectedRadarActors, principal: AuthPrincipal = Depends(require_user),
+                       ctx: AppContext = Depends(get_ctx)):
+        return ctx.search_curate.start_radar_sync_bg(pool_service=ctx.pool, user_id=principal.user_id,
+                                                     manual=True, selected_names=body.names)
 
     @router.get("/radar/subscriptions")
     def list_5d_radar_subscriptions(

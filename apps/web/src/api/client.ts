@@ -1899,11 +1899,11 @@ export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarRespons
   };
 }
 
-export async function triggerRadarSync(actorId: number, mode: 'full' | 'incremental') {
+export async function triggerRadarSync(actorId: number, mode: 'full' | 'incremental', names?: string[]) {
   const res = await transport.request<{
     ok: boolean; error?: string; actors_checked?: number; discovered?: number; enqueued_to_pool?: number;
-  }>('/api/user/radar/sync', {
-    method: 'POST', body: JSON.stringify({ actor_id: actorId, mode }), timeoutMs: 120000,
+  }>(names ? '/api/v1/radar/check-selected' : '/api/user/radar/sync', {
+    method: 'POST', body: JSON.stringify(names ? { names } : { actor_id: actorId, mode }), timeoutMs: 120000,
   });
   if (res.ok === false) throw new Error(res.error || '同步启动失败，请检查雷达配置');
   return res;

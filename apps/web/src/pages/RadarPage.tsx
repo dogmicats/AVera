@@ -52,6 +52,8 @@ import {
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/types/amane';
+import { R18OfflinePanel } from '@/components/admin/R18OfflinePanel';
+import { RadarRoster, checkpoint, progressText, CoverageLine } from '@/components/RadarRoster';
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import { isShelfNumber } from '@/api/radarShelf';
 import {
@@ -281,6 +283,7 @@ function isUnconfiguredCreatorError(kind: string, error: string): boolean {
 }
 
 interface ResolvedSubStatus {
+  coverage?: RadarFollow['coverage'];
   status: RadarSyncStatus | 'partial';
   lastSync: string | null;
   lastAttempt: string | null;
@@ -340,6 +343,7 @@ function resolveSubStatus(kind: string, sub?: RadarSubscription, follow?: RadarF
   const lastError = status === 'error' || status === 'partial' ? String(rawErr || '').trim() : '';
   return {
     status,
+    coverage: sub?.coverage ?? follow?.coverage,
     lastSync,
     lastAttempt,
     lastError,
@@ -998,7 +1002,7 @@ function resolveProviderStatuses(
   }).sort((a, b) => PROVIDER_KIND_ORDER[a.kind] - PROVIDER_KIND_ORDER[b.kind]);
 }
 
-function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabel, syncTargetActorId, demoMode, isAdmin = true, resetKey, onRetry }: {
+function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabel, syncTargetActorId, demoMode, isAdmin = true, resetKey, onRetry, onContinue }: {
   data?: RadarResponse;
   selected?: RadarFollow;
   selectedMeta?: ResolvedSubStatus;
@@ -1010,6 +1014,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   isAdmin?: boolean;
   resetKey: string;
   onRetry: (targetActorId: number) => void;
+  onContinue: (name: string) => void;
 }) {
   const navigate = useNavigate();
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -1057,11 +1062,11 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
       meta: selectedMeta,
     }]
     : matchedScopedEntries;
-  const okEntries = scopedEntries.filter(e => e.meta.status === 'ok');
-  const partialEntries = scopedEntries.filter(e => e.meta.status === 'partial');
-  const failedEntries = scopedEntries.filter(e => e.meta.status === 'error');
-  const neverEntries = scopedEntries.filter(e => e.meta.status === 'never');
-  const latestSyncIso = pickLatestIso(scopedEntries.map(e => e.meta.lastSync));
+  const okEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'ok');
+  const continuingEntries = scopedEntries.filter(e => checkpoint(e.meta));
+  const partialEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'partial');
+  const failedEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'error');
+  const neverEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'never');
   const latestAttemptIso = pickLatestIso(scopedEntries.map(e => e.meta.lastAttempt || e.meta.lastSync));
 
   const actorCount = entries.filter(e => e.kind === 'actor').length;
@@ -1086,9 +1091,9 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   ].filter(Boolean);
   const hasPartialResults = partialEntries.length > 0;
   const hasPersonalFailure = failedEntries.length > 0;
-  const hasFallbackGlobalError = !hasPersonalFailure && !hasPartialResults && okEntries.length === 0 && Boolean(state?.last_status === 'error' || state?.last_error);
+  const hasFallbackGlobalError = !hasPersonalFailure && !hasPartialResults && !continuingEntries.length && okEntries.length === 0 && Boolean(state?.last_status === 'error' || state?.last_error);
   const hasIssues = hasPersonalFailure || hasFallbackGlobalError || hasPartialResults || coolingProviders.length > 0;
-  const showRepairLinks = hasIssues || retryableProviders.length > 0;
+  const showRepairLinks = hasIssues;
   const hasDetails = showRepairLinks || scopedEntries.length > 0 || resolvedProviders.length > 0;
   const hasUnconfiguredCreator = failedEntries.some(e => e.meta.unconfiguredCreator) || partialEntries.some(e => e.meta.unconfiguredCreator);
   const visibleFailed = showAllFailed ? failedEntries : failedEntries.slice(0, 5);
@@ -1101,7 +1106,8 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
     creatorCount ? `${creatorCount} 位创作者` : '',
   ].filter(Boolean);
   const stateSummaryParts = [
-    okEntries.length ? `${okEntries.length} 项成功` : '',
+    continuingEntries.length ? `已保存进度 ${continuingEntries.length} 项，稍后续查` : '',
+    okEntries.length ? `${okEntries.length} 项已核对` : '',
     partialEntries.length ? `${partialEntries.length} 项部分结果` : '',
     failedEntries.length ? `${failedEntries.length} 项失败` : '',
     neverEntries.length ? `${neverEntries.length} 项未检查` : '',
@@ -1140,8 +1146,8 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                   : selectedMeta?.status === 'ok'
                     ? ' · 暂无已知作品'
                     : ''}
-              {selectedMeta?.status === 'never' && ' · 未检查'}
-              {selectedMeta?.status === 'ok' && (
+              {selectedMeta?.status === 'never' && !checkpoint(selectedMeta) && ' · 未检查'}
+              {selectedMeta?.status === 'ok' && !checkpoint(selectedMeta) && (
                 <>
                   {` · 上次 ${selectedOkTime || '已完成'}`}
                   {(selectedMeta.lastFetched != null || selectedMeta.lastAdded != null) && (
@@ -1151,12 +1157,13 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                   )}
                 </>
               )}
-              {selectedMeta?.status === 'partial' && (
+              {selectedMeta && checkpoint(selectedMeta) && ` · 已保存进度 · ${progressText(selectedMeta.coverage!)}`}
+              {selectedMeta?.status === 'partial' && !checkpoint(selectedMeta) && (
                 <span className="text-[var(--gold)]">
                   {` · 部分结果${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''} · 查到 ${selectedMeta.lastFetched ?? 0} 条`}
                 </span>
               )}
-              {selectedMeta?.status === 'error' && (
+              {selectedMeta?.status === 'error' && !checkpoint(selectedMeta) && (
                 <span className="text-[var(--danger)]">
                   {` · 最近检查失败${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''}`}
                 </span>
@@ -1169,31 +1176,14 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                 ? ` · 缺片 ${data.tab_counts.all} 部`
                 : ''}
               {stateSummaryParts.length > 0 ? ` · ${stateSummaryParts.join('，')}` : ''}
-              {latestSyncIso
-                ? ` · 上次完整成功 ${formatSyncTime(latestSyncIso)}`
-                : latestAttemptIso
-                  ? ` · 最近检查 ${formatSyncTime(latestAttemptIso)}`
-                  : ''}
+              {latestAttemptIso
+                ? ` · 最近检查 ${formatSyncTime(latestAttemptIso)}`
+                : ''}
               {hasFallbackGlobalError && (
                 <span className="text-[var(--danger)]"> · {state?.last_error || state?.last_message || '数据源暂不可用'}</span>
               )}
             </>
           )}
-          {coolingProviders.length > 0 ? (
-            <span className="text-[var(--gold)]">
-              {' · '}
-              {coolingProviders.length} 个来源冷却中
-              {coolingWithOffline === coolingProviders.length
-                ? '（本地索引仍可查）'
-                : retryableProviders.length > 0
-                  ? `，${retryableProviders.length} 个可重试`
-                  : ''}
-            </span>
-          ) : retryableProviders.length > 0 ? (
-            <span className="text-[var(--text-dim)]">
-              {` · ${retryableProviders.length} 个来源上次未完成（可重试）`}
-            </span>
-          ) : null}
         </p>
         {hasDetails && (
           <button
@@ -1288,6 +1278,14 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
             </div>
           )}
 
+          {continuingEntries.length > 0 && <div className="space-y-2">
+            <p>待续查 · 已保留查到的作品，下次按原范围继续。无需重新添加演员。</p>
+            {continuingEntries.map(e => <div key={e.key} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-root)]/50 p-3">
+              <div><strong>{e.label}</strong> · {progressText(e.meta.coverage!)}
+                <CoverageLine data={e.meta.coverage} /></div>
+              {!demoMode && <GlassCapsule size="sm" disabled={syncing} onClick={() => onContinue(e.label)}>继续核对</GlassCapsule>}
+            </div>)}
+          </div>}
           {hasPartialResults && (
             <div className="space-y-1.5 rounded-xl border border-[var(--gold)]/35 bg-[var(--gold)]/10 p-2.5 text-[var(--gold)]">
               <div className="flex items-center gap-1.5 font-medium">
@@ -1311,7 +1309,8 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                         {entry.meta.lastSync ? ` · 上次完整成功 ${formatSyncTime(entry.meta.lastSync)}` : ' · 尚未完整成功'}
                       </span>
                       <span className="mx-1.5 text-[var(--text-dim)]">·</span>
-                      <span>{formatErrorWithHint(entry.kind, entry.meta.lastError, entry.meta.unconfiguredCreator, true)}</span>
+                      <span>{entry.meta.coverage?.phase === 'incomplete' ? entry.meta.lastError :
+                        formatErrorWithHint(entry.kind, entry.meta.lastError, entry.meta.unconfiguredCreator, true)}</span>
                     </span>
                     {entry.kind === 'actor' && entry.actorId > 0 && !selected && !demoMode && (
                       <button type="button" disabled={syncing} className="min-h-7 shrink-0 cursor-pointer text-[var(--ink)] hover:underline disabled:opacity-50"
@@ -1355,6 +1354,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                         {countText ? ` · ${countText}` : ''}
                         {okTime ? ` · 上次 ${okTime}` : ''}
                         {fetchedText ? ` · ${fetchedText}` : ''}
+                        {entry.meta.coverage?.incremental && ' · 仅核对更新'}
                         {entry.meta.lastSources.length > 0 ? ` · 有结果来源：${entry.meta.lastSources.join('、')}` : ''}
                       </span>
                     </li>
@@ -1757,6 +1757,7 @@ export const RadarPage: React.FC = () => {
   const [actorId, setActorId] = useState(() => Number(searchParams.get('actor_id') || 0) || 0);
   const [startingSync, setStartingSync] = useState(false);
   const [syncLabel, setSyncLabel] = useState('');
+  const [batchNames, setBatchNames] = useState<string[]>([]);
   const [syncTargetActorId, setSyncTargetActorId] = useState<number | null>(null);
   const [justSaved, setJustSaved] = useState<{
     ownerKey: string;
@@ -3061,7 +3062,7 @@ export const RadarPage: React.FC = () => {
     setBatchBusy(false);
     setStartingSync(false);
     setSyncLabel('');
-    setSyncTargetActorId(null);
+    setBatchNames([]); setSyncTargetActorId(null);
     setPreview(null);
     setPreviewPoolAnchor(null);
     previewTriggerRef.current = null;
@@ -3090,7 +3091,15 @@ export const RadarPage: React.FC = () => {
       setMoreBatchTools(false);
       setMoreOpen(false);
     }
-    return () => { sniffSequence.current += 1; };
+    return () => {
+      sniffSequence.current += 1;
+      saveReqIdRef.current += 1;
+      decideReqRef.current += 1;
+      batchReqRef.current += 1;
+      syncReqIdRef.current += 1;
+      feedSyncReqRef.current += 1;
+      feedCheckReqRef.current += 1;
+    };
   }, [authKey]);
 
   // 窄屏横向筛选条：切页或返回定位后确保当前选中 role="tab" 可见。
@@ -3112,23 +3121,24 @@ export const RadarPage: React.FC = () => {
       syncActiveRef.current = false;
       syncStartedAtRef.current = 0;
       setSyncLabel('');
-      setSyncTargetActorId(null);
+      setBatchNames([]); setSyncTargetActorId(null);
       void Promise.all([refreshRadar(), refreshPool()]);
     }
   }, [running, radarData, fetchingRadar, radarUpdatedAt]);
 
-  const handleSync = async (scan: 'incremental' | 'full', targetActorId: number = actorId) => {
+  const handleSync = async (scan: 'incremental' | 'full', targetActorId: number = actorId, names?: string[]) => {
     if (syncing) return;
     const reqId = ++syncReqIdRef.current;
     const reqAuthKey = authKeyRef.current;
     const targetFollow = targetActorId > 0 ? (radarData?.follows ?? []).find(f => f.actor_id === targetActorId) : undefined;
-    const label = targetFollow?.actor_name || targetFollow?.name || '';
+    setBatchNames(names || []);
+    const label = names ? `所选 ${names.length} 位演员` : targetFollow?.actor_name || targetFollow?.name || '';
     setSyncLabel(label);
     setSyncTargetActorId(targetActorId > 0 ? targetActorId : 0);
     setJustSaved(null);
     setStartingSync(true);
     try {
-      const res = await triggerRadarSync(targetActorId, scan);
+      const res = await triggerRadarSync(targetActorId, scan, names);
       if (syncReqIdRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
       const raw = res as Record<string, unknown>;
       const checked = typeof res.actors_checked === 'number'
@@ -3178,7 +3188,7 @@ export const RadarPage: React.FC = () => {
       } else {
         syncActiveRef.current = true;
         syncStartedAtRef.current = Date.now();
-        pushToast(label ? `正在检查「${label}」（仅此演员）` : '正在检查全部追更', 'info');
+        pushToast(names ? '正在检查' + label : label ? `正在检查「${label}」（仅此演员）` : '正在检查全部追更', 'info');
         await Promise.all([refreshRadar(), refreshPool()]);
       }
     } catch (err) {
@@ -3192,7 +3202,7 @@ export const RadarPage: React.FC = () => {
         setStartingSync(false);
         if (!syncActiveRef.current) {
           setSyncLabel('');
-          setSyncTargetActorId(null);
+          setBatchNames([]); setSyncTargetActorId(null);
         }
       }
     }
@@ -3391,12 +3401,12 @@ export const RadarPage: React.FC = () => {
   const scopedEntries = selected
     ? trackedEntries.filter(e => e.kind === 'actor' && e.actorId === selected.actor_id)
     : trackedEntries;
-  const scopedOkCount = scopedEntries.filter(e => e.meta.status === 'ok').length;
-  const scopedPartialEntries = scopedEntries.filter(e => e.meta.status === 'partial');
-  const scopedFailedEntries = scopedEntries.filter(e => e.meta.status === 'error');
-  const scopedNeverEntries = scopedEntries.filter(e => e.meta.status === 'never');
+  const scopedOkCount = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'ok').length;
+  const scopedPartialEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'partial');
+  const scopedFailedEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'error');
+  const scopedNeverEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'never');
   const scopedLatestOkIso = pickLatestIso(scopedEntries.map(e => e.meta.lastAttempt || e.meta.lastSync));
-  const isScopeSyncing = syncing && (
+  const isScopeSyncing = syncing && (!batchNames.length || !selected || batchNames.includes(selected.actor_name)) && (
     syncTargetActorId === null || syncTargetActorId === 0 || (selected != null && selected.actor_id === syncTargetActorId)
   );
   const activeJustSaved = justSaved && justSaved.ownerKey === authKey ? justSaved : null;
@@ -4038,7 +4048,7 @@ export const RadarPage: React.FC = () => {
               <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
                 title={effectiveActorId > 0 ? `自动检查「${selected?.actor_name || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
                 onClick={() => {
-                  const autoMode = effectiveActorId > 0 && selected && !selected.last_sync ? 'full' : 'incremental';
+                  const autoMode = effectiveActorId > 0 && selected && !selected.last_sync && selectedActorEntry?.subscription?.mode === 'full_backfill' ? 'full' : 'incremental';
                   void handleSync(autoMode, effectiveActorId);
                 }}>
                 <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '更新此演员' : '立即更新'}
@@ -5208,15 +5218,19 @@ export const RadarPage: React.FC = () => {
               </div>
             );
           })()}
+          {!bossMode && isAdmin && !transport.isDemoMode() && <R18OfflinePanel key={'offline-' + authKey} radar />}
+          <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
+            openActor={id => {setActorId(id); setRadarTab('all');}}
+            check={names => void handleSync('incremental', 0, names)} />
           <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
             <GlassCapsule active={!actorId} className="shrink-0" onClick={() => setActorId(0)}>
               全部追更 ({actors.size} 位演员{workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项` : ''})
             </GlassCapsule>
             {actorEntries.map(({ name, follow: f, subscription, meta }) => {
-              const progressPct = f.total_count > 0 ? Math.min(100, Math.round(f.owned_count * 100 / f.total_count)) : 0;
               const active = actorId > 0 && actorId === f.actor_id;
               const modeText = subscription?.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
-              const cardSyncing = syncing && (
+              const savedPage = checkpoint(meta);
+              const cardSyncing = syncing && (!batchNames.length || batchNames.includes(name)) && (
                 syncTargetActorId === 0 || (syncTargetActorId !== null && syncTargetActorId > 0 && syncTargetActorId === f.actor_id)
               );
               const attemptText = formatSyncTime(meta.lastAttempt);
@@ -5227,52 +5241,52 @@ export const RadarPage: React.FC = () => {
               const syncTitle = [
                 modeText,
                 hasKnown ? `在库/已知作品 ${f.owned_count}/${f.total_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
-                cardSyncing
+                savedPage ? progressText(meta.coverage!) : cardSyncing
                   ? '正在检查'
                   : meta.status === 'never'
                     ? '未检查'
-                    : meta.status === 'partial'
+                    : !savedPage && meta.status === 'partial'
                       ? `本轮部分结果${attemptText ? `（${attemptText}）` : ''}`
-                      : meta.status === 'error'
+                      : !savedPage && meta.status === 'error'
                         ? `最近检查失败${attemptText ? `（${attemptText}）` : ''}`
                         : `已完成${okTimeText ? `（${okTimeText}）` : ''}`,
                 meta.status !== 'ok' && syncTimeText ? `上次完整成功：${syncTimeText}` : '',
-                (meta.status === 'ok' || meta.status === 'partial') && (meta.lastFetched != null || meta.lastAdded != null)
+                (meta.status === 'ok' || !savedPage && meta.status === 'partial') && (meta.lastFetched != null || meta.lastAdded != null)
                   ? `查到 ${meta.lastFetched ?? 0} 条，新增待审 ${meta.lastAdded ?? 0} 部`
                   : '',
                 meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
-                (meta.status === 'error' || meta.status === 'partial') ? meta.lastError : '',
+                (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
-              const topRightText = cardSyncing
-                ? (hasKnown ? `在库 ${f.owned_count}/${f.total_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '检查中')
+              const topRightText = savedPage && !hasKnown ? '待续查' : cardSyncing
+                ? (hasKnown ? `在库 ${f.owned_count} · 缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '检查中')
                 : hasKnown
-                  ? `在库 ${f.owned_count}/${f.total_count}`
+                  ? `在库 ${f.owned_count} · 缺 ${f.missing_count}`
                   : hasOwned
                     ? `在库 ${f.owned_count} 部`
                     : meta.status === 'never'
                       ? '未检查'
-                      : meta.status === 'partial'
+                      : !savedPage && meta.status === 'partial'
                         ? '部分结果'
-                        : meta.status === 'error'
+                        : !savedPage && meta.status === 'error'
                           ? '失败'
                           : '已知 0 部';
               const topRightTone = cardSyncing
                 ? 'text-[var(--ink)]'
-                : meta.status === 'error'
+                : !savedPage && meta.status === 'error'
                   ? 'text-[var(--danger)]'
-                  : meta.status === 'partial'
+                  : !savedPage && meta.status === 'partial'
                     ? 'text-[var(--gold)]'
                     : meta.status === 'never' || (!hasKnown && !hasOwned)
                       ? 'text-[var(--text-dim)]'
                       : 'text-[var(--ink)]';
               const okBase = okTimeText ? `上次 ${okTimeText}` : '已完成';
-              const sublineText = cardSyncing
+              const sublineText = savedPage && !cardSyncing ? progressText(meta.coverage!) : cardSyncing
                 ? '正在检查…'
                 : meta.status === 'never'
                   ? (hasKnown || hasOwned ? '未检查' : modeText)
-                  : meta.status === 'partial'
+                  : !savedPage && meta.status === 'partial'
                     ? `部分结果${attemptText ? ` · ${attemptText}` : ''}${meta.lastFetched != null ? ` · 查到 ${meta.lastFetched}` : ''}`
-                    : meta.status === 'error'
+                    : !savedPage && meta.status === 'error'
                       ? `检查失败${attemptText ? ` · ${attemptText}` : ''}`
                       : meta.lastAdded
                         ? `${okBase} · +${meta.lastAdded}`
@@ -5283,9 +5297,9 @@ export const RadarPage: React.FC = () => {
                             : `${okBase} · ${modeText}`;
               const sublineTone = cardSyncing
                 ? 'text-[var(--ink)]'
-                : meta.status === 'error'
+                : !savedPage && meta.status === 'error'
                   ? 'text-[var(--danger)]'
-                  : meta.status === 'partial'
+                  : !savedPage && meta.status === 'partial'
                     ? 'text-[var(--gold)]'
                     : 'text-[var(--text-dim)]';
               return (
@@ -5294,9 +5308,9 @@ export const RadarPage: React.FC = () => {
                     ? 'border-[var(--accent)] bg-[var(--soft)]'
                     : cardSyncing
                       ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
-                      : meta.status === 'error'
+                      : !savedPage && meta.status === 'error'
                         ? 'border-[var(--danger)]/35 bg-[var(--stroke)] hover:border-[var(--danger)]/60'
-                        : meta.status === 'partial'
+                        : !savedPage && meta.status === 'partial'
                           ? 'border-[var(--gold)]/35 bg-[var(--stroke)] hover:border-[var(--gold)]/60'
                           : 'border-[var(--stroke)] bg-[var(--stroke)] hover:border-[var(--stroke-hi)]'
                 }`}>
@@ -5311,23 +5325,20 @@ export const RadarPage: React.FC = () => {
                         <span className="absolute -top-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
                           <RefreshCw className="size-2.5 animate-spin" />
                         </span>
-                      ) : meta.status === 'error' ? (
+                      ) : !savedPage && meta.status === 'error' ? (
                         <span title={meta.lastError || '检查失败'}
                           className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-[var(--danger)] text-[var(--text-primary)] font-bold">!</span>
-                      ) : meta.status === 'partial' ? (
+                      ) : !savedPage && meta.status === 'partial' ? (
                         <span title={meta.lastError || '本轮部分结果'}
                           className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-[var(--gold)] text-[var(--bg-root)] font-bold">!</span>
                       ) : null}
                     </span>
-                    <span className="space-y-1 min-w-36 max-w-48">
+                    <span className="space-y-1 min-w-40 max-w-60">
                       <span className="flex justify-between gap-2 items-center">
                         <strong className="text-sm truncate max-w-28">{name}</strong>
-                        <span title="在库/已知作品" className={`text-xs shrink-0 tabular-nums ${topRightTone}`}>
+                        <span title="在库与已知缺片" className={`text-xs shrink-0 tabular-nums ${topRightTone}`}>
                           {topRightText}
                         </span>
-                      </span>
-                      <span className="block rounded-full h-1 overflow-hidden bg-[var(--stroke-hi)]">
-                        <span className="block h-full rounded-full bg-[var(--accent)] transition-[width]" style={{ width: `${progressPct}%` }} />
                       </span>
                       <span className={`block truncate text-[11px] leading-tight ${sublineTone}`}>
                         {sublineText}
@@ -5496,6 +5507,7 @@ export const RadarPage: React.FC = () => {
             isAdmin={isAdmin}
             resetKey={authKey}
             onRetry={(targetId) => void handleSync('incremental', targetId)}
+            onContinue={name => void handleSync('incremental', 0, [name])}
           />
           <div className="flex flex-wrap gap-2">
             {!transport.isDemoMode() && !bossMode && !!radarData?.tab_counts?.all &&
@@ -5523,6 +5535,10 @@ export const RadarPage: React.FC = () => {
                   title="还没有追更订阅"
                   desc="点击顶部「追更」添加演员、厂牌、系列、导演、关键词或动画系列，或在创作者页关注创作者"
                   action={!transport.isDemoMode() && <PrimaryCta size="sm" onClick={() => openDrawer('subscribe')}><Plus className="size-3.5" /> 添加追更</PrimaryCta>} />;
+              }
+              if (scopedEntries.some(e => checkpoint(e.meta)) && !scopedPartialEntries.length && !scopedFailedEntries.length && !hasAllItems) {
+                return <EmptyGlassState icon={<RadarIcon className="size-6" />} title="当前筛选下暂未发现缺片"
+                  desc="仍有作品待续查。可在演员名单里查看进度，或等待下一次自动检查。" />;
               }
               if (scopedPartialEntries.length > 0 && scopedOkCount === 0 && scopedFailedEntries.length === 0) {
                 const firstPartial = scopedPartialEntries[0];

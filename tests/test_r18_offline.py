@@ -69,7 +69,9 @@ def test_first_install_no_network_offline_both_readers_and_reversible_removal(ap
     status = install(client, index, pack())
     assert status["ready"] and status["total"] == 1 and not status["auto_update"]
     hit = index.lookup("sky-012")
-    assert index.lookup("SKY-12") is None
+    # N43 applies to offline data too. Only the short suffix can vary.
+    assert index.lookup("SKY-12") == hit and hit["dvd_id"] == "SKY-012"
+    assert not index.lookup("SKY-0012") and not index.lookup("OTHER-12")
     assert hit["comment_ja"] == "第一行\n第二行"
     assert hit["jacket_thumb_url"] == "" and "outside.invalid" not in str(hit)
     assert len(hit["gallery"]) == 1
@@ -109,7 +111,22 @@ def test_bad_package_or_conflict_preserves_active_index_and_cleans_work(api):
         assert {f.name for f in index.root.iterdir()} == {"index.db", "update.json"}
     assert install(client, index, pack(duplicate=True), "2026-12-16")["total"] == 2
     assert not index.lookup("SKY-012")
+    assert not index.lookup("SKY-12")
     assert client.post(API + "/file", files={"file": ("other.sql.gz", pack())}).status_code == 409
+
+
+def test_ambiguous_exact_number_does_not_fall_through_to_alternate_padding(api):
+    import sqlite3
+    from contextlib import closing
+    client, ctx = api
+    index = ctx.scraper.r18
+    index.minimum = 1
+    assert install(client, index, pack())["ready"]
+    with closing(sqlite3.connect(index.index)) as db, db:
+        body = db.execute("SELECT body FROM movies WHERE code='SKY-012'").fetchone()[0]
+        db.executemany("INSERT INTO movies(code,body) VALUES('SKY-12',?)", [(body,)] * 13)
+    assert not index.lookup("SKY-12")
+    assert index.lookup("SKY-012")["dvd_id"] == "SKY-012"
 
 
 def test_cancellation_no_race_and_no_privileged_actions_for_viewer(api, monkeypatch):

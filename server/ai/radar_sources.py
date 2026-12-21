@@ -131,7 +131,7 @@ def response_reason(code: int, body: str) -> str:
 
 def read_pages(fetch, base: str, url: str, normalize, *, max_pages: int,
                initial_html: str | None = None, known: set[str] | None = None,
-               cursor: dict | None = None) -> tuple[list[dict], str]:
+               cursor: dict | None = None, bus=False) -> tuple[list[dict], str]:
     """Walk actual next pages up to the configured limit. Keep earlier pages on failure."""
     results: dict[str, dict] = {}
     # Recheck the head on every retry. Verify overlap at the previous boundary
@@ -142,14 +142,16 @@ def read_pages(fetch, base: str, url: str, normalize, *, max_pages: int,
     anchor = cursor.get("numbers") or []
     pages = [1, *range(offset, offset + max_pages - 1)]
     for page in pages:
-        page_url = url if page == 1 else f"{url}{'&' if '?' in url else '?'}page={page}"
+        page_url = url if page == 1 else (f"{url}/{page}" if bus else f"{url}{'&' if '?' in url else '?'}page={page}")
         if page == 1 and initial_html is not None:
             code, html = 200, initial_html
         else:
             code, html = fetch(page_url)
         if code != 200:
             return list(results.values()), f"来源读取中断，已保留原有记录。{response_reason(code, html)}"
-        items, more, error = parse_release_page(html, base, normalize)
+        if _blocked(html) or "Age Verification" in html:
+            return list(results.values()), "需要登录或验证"
+        items, more, error = (bus_release_page if bus else parse_release_page)(html, base, normalize)
         before = len(results)
         for item in items:
             results.setdefault(item["number"], item)
@@ -158,12 +160,14 @@ def read_pages(fetch, base: str, url: str, normalize, *, max_pages: int,
         if page == offset and resume > 2 and not set(anchor).intersection(it["number"] for it in items):
             cursor.clear()
             return list(results.values()), "来源目录已变化，将从第一批重新核对。"
+        if page > 1 and items and before == len(results):
+            return list(results.values()), "来源重复了上一页，未能查完，请稍后重试。"
         if not more:
             cursor.clear()
             break
-        if before == len(results):
-            return list(results.values()), "来源重复了上一页，未能查完，请稍后重试。"
-        if known and items and all(it["number"] in known for it in items):
+        if not items:
+            return list(results.values()), "页面结构变化，请稍后重试。"
+        if resume <= 1 and known and items and all(it["number"] in known for it in items):
             cursor.clear()
             break
         if max_pages > 1 and page >= resume - 1:
@@ -286,3 +290,139 @@ def creator_releases(service, rule: dict, user_id: int) -> tuple[list[dict], str
             item["links"].append(uri)
     error = "部分创作者来源未查完，请检查来源连接后重试。" if result.get("failed_sources") else ""
     return list(items.values()), error
+
+
+def actor_match(html, base, site, names, reserved):
+    """Only an unambiguous named link may bind an actor. Never request the captured URL."""
+    if _blocked(html) or "Age Verification" in html:
+        return "", "需要登录或验证"
+    prefix = "actors" if site == "javdb" else "star"
+    targets = {re.sub(r"\s+", "", _norm(n)) for n in names if n.strip()}
+    ids = set()
+    for attrs, body in _LINK.findall(html):
+        href = _HREF.search(attrs)
+        if not href:
+            continue
+        url = urljoin(base + "/", unescape(href[1]))
+        match = re.fullmatch(re.escape(base) + rf"/{prefix}/([A-Za-z0-9]+)/?(?:\?[^#]*)?", url, re.I)
+        if not match or match[1].lower() in reserved:
+            continue
+        labels = [_text(body)]
+        labels.extend(unescape(s) for s in re.findall(r"""\b(?:title|alt)=["']([^"']*)["']""",
+                                                       attrs + " " + body, re.I))
+        labels.extend(_text(s) for s in re.findall(r"<(?:strong|span|b)\b[^>]*>(.*?)</(?:strong|span|b)>", body, re.S | re.I))
+        if any(re.sub(r"\s+", "", _norm(label)) in targets for label in labels):
+            ids.add(match[1])
+    if len(ids) == 1:
+        return ids.pop(), ""
+    if len(ids) > 1:
+        return "", "同名演员，需确认身份"
+    return "", "没有找到该演员" if _EMPTY.search(_text(html)) else "无法确认演员身份"
+
+
+def bus_release_page(html, base, normalize):
+    if _blocked(html) or "Age Verification" in html:
+        return [], False, "需要登录或验证"
+    items = []
+    cards = [(a, b) for a, b in _LINK.findall(html) if re.search(
+        r"""\bclass=["'][^"']*\bmovie-box\b""", a, re.I)]
+    for attrs, block in cards:
+        dates = re.findall(r"<date\b[^>]*>(.*?)</date>", block, re.S | re.I)
+        num = normalize(_text(dates[0])) if dates else ""
+        if not num or not re.search(r"\d", num):
+            continue
+        title = re.search(r"""\b(?:title|alt)=["']([^"']+)["']""", attrs + ' ' + block)
+        img = re.search(r"""<img[^>]*\bsrc=["']([^"']+)["']""", block, re.I)
+        items.append(dict(number=num, title=unescape(title[1]) if title else "",
+                          release_date=_text(dates[1]) if len(dates) > 1 else "",
+                          cover=urljoin(base, unescape(img[1])) if img else "",
+                          runtime=0, tags=[], cast_count=1, source="javbus"))
+    if len(items) != len(cards) or (not items and not _EMPTY.search(_text(html))):
+        return items, False, "页面结构变化，无法确认作品列表"
+    more = _NEXT.search(html) or any(
+        _HREF.search(attrs) and (re.search(r"""\bid=["']next["']""", attrs, re.I)
+                                 or re.search("下[一页頁]|Next", _text(body), re.I))
+        for attrs, body in _LINK.findall(html))
+    return items, bool(more), ""
+
+
+def secondary_actor(service, site, actor_id, names, hints, normalize, reserved, limit, cursor, known):
+    """Resolve aliases separately per provider. A denied search never triggers a mirror bypass."""
+    if not service._provider_ok(site):
+        return [], "处于失败冷却期"
+    mirrors = list(dict.fromkeys(b.rstrip("/") for b in service._manifest()[site + "_mirrors"] if b))
+    if not mirrors:
+        return [], "未配置可用来源"
+    base = mirrors[0]
+    linked = hints.get(site + "_id", "")
+    ext = linked or cursor.get("actor", "")
+    if not isinstance(ext, str) or not re.fullmatch(r"[A-Za-z0-9]+", ext) or ext.lower() in reserved:
+        ext = ""
+    label = "JavDB" if site == "javdb" else "JavBus"
+
+    def unavailable(reason, *, health=True):
+        if health:
+            service._provider_mark(site, False, label + " · " + reason)
+        return [], reason
+
+    def fetch(url):
+        nonlocal base
+        suffix = url.split("/", 3)[-1]
+        result = service._http_fetch(base + "/" + suffix, timeout=8)
+        if result[0] in (0, 502, 503, 504) and base == mirrors[0] and len(mirrors) > 1:
+            base = mirrors[1]
+            result = service._http_fetch(base + "/" + suffix, timeout=8)
+        return result
+
+    if not ext:
+        reason = "无法确认演员身份"
+        candidates = [n for n in names if not n.isascii()] or names
+        for name in candidates[:3]:
+            encoded = quote(name, safe="")
+            suffix = "/search?q=" + encoded + "&f=actor" if site == "javdb" else "/searchstar/" + encoded
+            code, html = fetch(base + suffix)
+            if code != 200 or not html:
+                return unavailable(response_reason(code, html))
+            ext, reason = actor_match(html, base, site, names, reserved)
+            if ext:
+                break
+            if "验证" in reason:
+                return unavailable(reason)
+            if "同名" in reason:
+                break
+        if not ext:
+            return unavailable(reason, health=False)
+
+    if cursor.get("actor") and cursor["actor"] != ext:
+        cursor.clear()
+    path = "/actors/" if site == "javdb" else "/star/"
+    url = base + path + ext
+    code, html = fetch(url)
+    if code != 200 or not html:
+        return unavailable(response_reason(code, html))
+    if _blocked(html) or "Age Verification" in html:
+        return unavailable("需要登录或验证")
+    # Do not let stale saved IDs silently attach another person's catalogue.
+    labels = re.findall(r"""<[^>]+\bclass=["'][^"']*\b(?:actor-name|star-name)\b[^"']*["'][^>]*>(.*?)</""",
+                        html, re.S | re.I)
+    if labels and not ({_norm(_text(s)) for s in labels} & {_norm(n) for n in names}):
+        return unavailable("无法确认演员身份", health=False)
+    # Store a digest per source, not just a union of all previously seen numbers.
+    reader = bus_release_page if site == "javbus" else parse_release_page
+    first, more, invalid = reader(html, base, normalize)
+    head = hashlib.sha256(repr((ext, more, [row["number"] for row in first])).encode()).hexdigest()
+    prior = cursor.pop("_last_head", None)
+    if not invalid and first and known is not None and not cursor.get("page") and head == prior:
+        cursor.update(_head=head, _incremental=True)
+        service._provider_mark(site, True)
+        return first, ""
+    rows, issue = read_pages(fetch, base, base + path + ext, normalize, max_pages=limit,
+                             cursor=cursor, initial_html=html, bus=site == "javbus")
+    if first and not invalid:
+        cursor["_head"] = head
+    if cursor.get("page"):
+        cursor["actor"] = ext
+    if rows and not linked:
+        service._save_provider_id(actor_id, site, ext)
+    service._provider_mark(site, not issue or issue.startswith("仍有较早"), issue)
+    return rows, issue

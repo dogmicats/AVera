@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+import sqlite3
+from typing import Any, Callable
 
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -511,6 +512,8 @@ class SubscriptionPoolService:
         from_plugin: bool = False,
         subscribed: bool | None = None,
         historical: bool = False,
+        review_only: bool = False,
+        radar_guard: Callable[[sqlite3.Connection], bool] | None = None,
         origin_label: str = "",
         index_links: bool = False,
     ) -> dict[str, Any]:
@@ -570,6 +573,8 @@ class SubscriptionPoolService:
 
         with self.db.user_db() as uconn:
             uconn.execute("BEGIN IMMEDIATE")
+            if radar_guard is not None and not radar_guard(uconn):
+                return {"ok": False, "skipped_unfollowed": True, "inserted_new": 0, "auto_pushed": 0}
             tombstones = {r[0] for r in uconn.execute(
                 "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,)
             )}
@@ -734,7 +739,8 @@ class SubscriptionPoolService:
                     # Per-channel auto_push evaluation with safety filters
                     auto_push_reason = ""
                     promoted_auto = False
-                    if (not is_legacy and not mixed and not historical and ck not in explicitly_chosen and ck not in protected
+                    if (not review_only and not is_legacy and not mixed and not historical
+                            and ck not in explicitly_chosen and ck not in protected
                             and dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available")):
                         if skip_compilations and is_compilation:
                             auto_push_reason = "filtered_compilation"

@@ -187,8 +187,13 @@ def test_ordinary_poll_keeps_full_credits_with_no_extra_request(api, monkeypatch
     radar = ctx.search_curate
     radar.upsert_radar_subscription(kind="actor", target_value="候车人", mode="full_backfill", fetch_avwiki=False)
     calls = []
+    lookups = []
 
     def fetch(url, **kw):
+        # Actor searches are independent. Neither may trigger work detail fetches.
+        if "/search?" in url or "/searchstar/" in url:
+            lookups.append("javdb" if "/search?" in url else "javbus")
+            return 200, "No results"
         calls.append(url)
         assert "/talents/" in url
         data = {"props": {"pageProps": {"total": 1, "works": [
@@ -203,6 +208,7 @@ def test_ordinary_poll_keeps_full_credits_with_no_extra_request(api, monkeypatch
     assert radar.poll_followed_actors(pool_service=ctx.pool)["ok"]
     card = client.get(f"{BASE}/{CK}").json()
     assert len(calls) == 1
+    assert sorted(lookups) == ["javbus", "javdb"]
     assert card["actors"] == ["正式演职员"] and card["plot"] == "终点站"
     assert card["runtime_sec"] == 87 * 60 and card["studio"] == "渡船工作室"
 

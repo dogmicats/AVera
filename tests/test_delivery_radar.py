@@ -312,6 +312,8 @@ def test_actor_long_catalogue_resumes_after_network_and_page_budget(ctx, monkeyp
     offline = True
 
     def fetch(url, **kw):
+        if "/search?" in url or "/searchstar/" in url:
+            return 200, "No results"
         assert "/talents/" in url
         p = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
         calls.append(p)

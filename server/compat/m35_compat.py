@@ -3270,6 +3270,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "added_at": progress[nm]["created_at"],
                 **{k: progress[nm][k] for k in ("last_status", "last_sync", "last_error", "last_fetched",
                                                 "last_attempt", "last_added", "last_sources")},
+                "coverage": progress[nm].get("coverage"),
                 "owned_count": owned, "missing_count": missing, "total_count": owned + missing,
             })
         items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]

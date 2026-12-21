@@ -82,11 +82,14 @@ def test_actor_radar_unions_r18_local_and_avbase_via_catalog_japanese_alias_and_
 
     def fake_fetch(url, **kw):
         requested_urls.append(unquote(url))
+        if "/search?" in url or "/searchstar/" in url:
+            return 200, "No results"
         # Chinese name 404s on AVBase; Japanese kana name returns 200 with 1 non-DVD entry + 2 real works
         if "/talents/桃乃木かな" in unquote(url):
             if "page=2" in url:
                 data = {"props": {"pageProps": {"total": 4, "works": [
                     {"work_id": "IPX-303", "title": "AVBase 独有第二页", "min_date": "2026-05-01"},
+                    {"work_id": "", "title": "非番号第四条，满足来源给出的总数"},
                 ]}}}
             else:
                 data = {"props": {"pageProps": {"total": 4, "works": [
@@ -103,6 +106,8 @@ def test_actor_radar_unions_r18_local_and_avbase_via_catalog_japanese_alias_and_
     assert res["ok"]
     # First URL tried MUST be the Japanese kana alias, NOT Chinese 404 or English romaji!
     assert requested_urls[0].endswith("/talents/桃乃木かな")
+    pages = [url for url in requested_urls if "/talents/" in url]
+    assert len(pages) == 2 and "page=2" in pages[1]
     assert all("Kana Momonogi" not in u for u in requested_urls)
 
     # All 3 works discovered across r18dev_local (IPX-101) + shared (IPX-202) + AVBase page 2 (IPX-303)!
@@ -115,5 +120,7 @@ def test_actor_radar_unions_r18_local_and_avbase_via_catalog_japanese_alias_and_
 
     # Subscription list exposes merged catalog aliases and combined sources
     sub = [s for s in radar.list_radar_subscriptions()["items"] if s["target_value"] == "桃乃木香奈"][0]
+    assert sub["coverage"]["counts"] == {"avbase": 2, "r18dev_local": 2}
+    assert sub["coverage"]["unique"] == 3
     assert "桃乃木かな" in sub["aliases"]
     assert "avbase" in sub["last_sources"] and "r18dev_local" in sub["last_sources"]

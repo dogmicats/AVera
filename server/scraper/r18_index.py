@@ -294,28 +294,53 @@ def lookup(path: Path, code: str) -> dict | None:
     with closing(open_index(path)) as conn:
         for cand in candidates:
             rows = conn.execute("SELECT body FROM movies WHERE code=? LIMIT 13", (cand,)).fetchall()
-            if rows and len(rows) <= 12:
+            if len(rows) > 12:
+                # Too many matches is an ambiguous hit, not a missing spelling.
+                return None
+            if rows:
                 return _hydrate(conn, cand, [_unpack(r[0]) for r in rows])
         return None
 
 
-def works_by_actress(path: Path, actress_names: list[str], *, limit: int = 1200) -> list[dict]:
+def works_by_actress(path: Path, actress_names: list[str], *, limit: int | None = 1200,
+                     evidence=None, unresolved=None) -> list[dict]:
     """Return all FANZA works in the local offline index matching any exact actress name/alias."""
     targets = {re.sub(r"\s+", "", str(n or "")).casefold() for n in actress_names if str(n or "").strip()}
     if not targets:
         return []
     with closing(open_index(path)) as conn:
-        actress_ids: set[int] = set()
+        groups: dict[str, set[int]] = {}
         for aid, val in conn.execute("SELECT id, value FROM names WHERE kind='actress'"):
-            if val and re.sub(r"\s+", "", val).casefold() in targets:
-                actress_ids.add(int(aid))
-        if not actress_ids:
+            key = re.sub(r"\s+", "", val or "").casefold()
+            if key in targets:
+                groups.setdefault(key, set()).add(int(aid))
+        if not groups:
             return []
 
         has_idx = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='actress_movies'"
         ).fetchone() is not None
 
+        actress_ids: set[int] = set()
+        for group in groups.values():
+            if len(group) == 1:
+                actress_ids.update(group)
+                continue
+            # Several people can have the same display name. Trust one identity only
+            # when two distinct works corroborate it and no competing ID matches.
+            matches = {}
+            if evidence and has_idx:
+                for aid in group:
+                    matching = {code for (code,) in conn.execute(
+                        "SELECT code FROM actress_movies WHERE actress_id=?", (aid,)) if code in evidence}
+                    if matching:
+                        matches[aid] = matching
+            if len(matches) == 1 and len(next(iter(matches.values()))) >= 2:
+                actress_ids.update(matches)
+            elif unresolved is not None:
+                unresolved.append("identity")
+        if not actress_ids:
+            return []
         codes: list[str] = []
         if has_idx:
             marks = ",".join("?" * len(actress_ids))
@@ -349,4 +374,4 @@ def works_by_actress(path: Path, actress_names: list[str], *, limit: int = 1200)
             if item:
                 results.append(item)
         results.sort(key=lambda x: (str(x.get("release_date") or ""), str(x.get("dvd_id") or "")), reverse=True)
-        return results[: max(1, int(limit))]
+        return results if limit is None else results[: max(1, int(limit))]

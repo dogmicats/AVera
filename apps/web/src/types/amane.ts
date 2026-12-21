@@ -734,7 +734,28 @@ export interface ShortsItem {
   cues?: Array<{ s: number; e: number; t: string }>;
 }
 
+export interface RadarCoverage {
+  phase?: 'continuing' | 'incomplete' | 'checked';
+  legacy: boolean;
+  next_pages: Record<string, number>;
+  incremental?: boolean;
+  incremental_sources?: string[];
+  exclusive?: Record<string, number>;
+  statuses?: Record<string, string>;
+  scanned?: number;
+  expected?: number;
+  unique?: number;
+  filtered?: number;
+  owned?: number;
+  eligible?: number;
+  folded?: number;
+  batches?: number;
+  counts?: Record<string, number>;
+  problems?: Record<string, string>;
+}
+
 export interface RadarFollow {
+  coverage?: RadarCoverage | null;
   name?: string;
   actor_id: number;
   actor_name: string;

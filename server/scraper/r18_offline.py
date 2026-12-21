@@ -126,13 +126,17 @@ class OfflineR18:
                 self._stage = "failed"
                 return None
 
-    def works_by_actress(self, actress_names: list[str], *, limit: int = 1200) -> list[dict]:
+    def works_by_actress(self, actress_names: list[str], *, limit: int | None = 1200, strict: bool = False,
+                         evidence=None, unresolved=None) -> list[dict]:
         with self._lock:
             if not self.ready:
                 return []
             try:
-                return index.works_by_actress(self.index, actress_names, limit=limit)
+                return index.works_by_actress(self.index, actress_names, limit=limit,
+                                              evidence=evidence, unresolved=unresolved)
             except (OSError, sqlite3.Error, ValueError, IndexError):
+                if strict:
+                    raise
                 return []
 
     def state(self):

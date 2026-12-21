@@ -21,8 +21,9 @@ import re
 from collections import Counter
 from typing import Any, Callable
 
+from server.ai import radar_coverage as coverage
 from server.ai.radar_sources import (
-    LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, read_pages, response_reason,
+    LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, secondary_actor, response_reason,
 )
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
@@ -255,8 +256,9 @@ class SearchAndCurateService:
             "total": 0,
             "fetched_total": 0,
             "failed_actors": 0,
+            "continuing": 0,
             "last_finished_at": "",
-            "last_status": "idle",      # idle | running | ok | error
+            "last_status": "idle",      # idle | running | ok | continuing | error
             "last_message": "",
             "last_error": "",
         }
@@ -1262,12 +1264,13 @@ class SearchAndCurateService:
         dedup.sort(key=_rank)
         return aid, dedup
 
-    def _fetch_r18_offline_actor(self, candidate_names: list[str]) -> list[dict]:
+    def _fetch_r18_offline_actor(self, candidate_names: list[str], *, evidence=None, unresolved=None) -> list[dict]:
         """Zero-network filmography discovery from the installed local r18.dev offline index."""
         offline = getattr(getattr(self, "scraper", None), "r18", None)
         if not (offline and getattr(offline, "ready", False) and hasattr(offline, "works_by_actress")):
             return []
-        raw_works = offline.works_by_actress(candidate_names)
+        raw_works = offline.works_by_actress(candidate_names, limit=None, strict=True,
+                                             evidence=evidence, unresolved=unresolved)
         if not raw_works:
             return []
         from server.domains.radar_shelf import credits
@@ -1332,6 +1335,8 @@ class SearchAndCurateService:
                     cur["cover"] = item["cover"]
                 if item.get("stills") and len(item.get("stills") or []) > len(cur.get("stills") or []):
                     cur["stills"] = list(item["stills"])
+                if item.get("credits"):
+                    cur["credits"] = {**item["credits"], **(cur.get("credits") or {})}
                 if int(item.get("runtime") or 0) > int(cur.get("runtime") or 0):
                     cur["runtime"] = int(item["runtime"])
                 if item.get("tags"):
@@ -1348,7 +1353,8 @@ class SearchAndCurateService:
         out.sort(key=lambda x: (str(x.get("release_date") or ""), str(x.get("number") or "")), reverse=True)
         return out
 
-    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None, candidate_names: list[str] | None = None) -> tuple[list[dict], str]:
+    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None, candidate_names: list[str] | None = None,
+                             sample=None) -> tuple[list[dict], str]:
         """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量与断点续查，自动优先尝试日文原名/别名）。"""
         if not self._provider_ok("avbase"):
             return [], "AVBase 处于失败冷却期"
@@ -1365,16 +1371,22 @@ class SearchAndCurateService:
                 urls.append(by_name)
 
         last_err = ""
+        sample = sample if sample is not None else {}
         max_pages = max(1, min(int(max_pages), 10))
         cursor = cursor if cursor is not None else {}
         resume = max(1, int(cursor.get("page", 1)))
         boundary = max(2, resume - 1)
         anchor = set(cursor.get("numbers") or [])
-        covered = max(0, int(cursor.get("count", 0)) - len(anchor)) if resume > 2 else 0
+        # count includes unnumbered rows. Re-reading the boundary must not count those twice.
+        prior = max(0, int(cursor.get("count", 0)) - int(cursor.get("width", len(anchor)))) if resume > 2 else 0
+        if resume > 1:
+            known = None
         for base_u in urls:
             items: list[dict] = []
             seen: set[str] = set()
             total_reported = 0
+            covered = prior
+            changed = False
             interrupted = False
             continuation = False
             for page in [1, *range(boundary, boundary + max_pages - 1)]:
@@ -1455,34 +1467,47 @@ class SearchAndCurateService:
                         "cover": cover, "stills": stills, "runtime": runtime,
                         "tags": tags, "cast_count": cast_cnt, "source": "avbase",
                     })
-                if not page_new:
-                    if numbers:
+                if not page_new and numbers and not (resume > 2 and page == boundary):
+                    # A repeated page does not prove that we reached the catalogue end.
+                    changed = interrupted = True
+                    break
+                if page == 1 and numbers and total_reported:
+                    head = hashlib.sha256(json.dumps([base_u, total_reported, numbers]).encode()).hexdigest()
+                    sample["head"] = head
+                    # Filtered/owned entries do not go into radar_items. A completed check
+                    # can still recognize the same feed on the next incremental cycle.
+                    if known is not None and resume == 1 and sample.get("previous") == head:
+                        sample["incremental"] = True
                         break
-                    interrupted = True
-                    break
-                if known and numbers and all(num in known for num in numbers):
-                    break
+                    if total_reported == len(works):
+                        break  # A shorter catalogue now fits on the first page.
                 if resume > 2:
                     if page == 1:
                         continue
-                    if page == boundary and not anchor.intersection(numbers):
+                    if page == boundary and anchor and not anchor.intersection(numbers):
                         cursor.clear()
-                        interrupted = True
+                        changed = interrupted = True
                         break
+                if resume > 2 and page == boundary and "width" not in cursor:
+                    covered = max(0, int(cursor.get("count", 0)) - len(works))
                 covered += len(works)
                 if total_reported and covered >= total_reported:
                     break
-                cursor.update(page=page + 1, numbers=numbers, count=covered)
+                cursor.update(page=page + 1, numbers=numbers, count=covered, width=len(works), total=total_reported)
             else:
                 continuation = True
-            if items:
+            if items or (total_reported and covered):
                 if actor_id and base_u != hints.get("avbase_url"):
                     self._save_provider_id(actor_id, "avbase", base_u)
                 error = "后续页面读取失败，请稍后重试补齐" if interrupted else ""
+                if changed:
+                    error = "目录变化或重复，已保留结果，稍后再查。"
                 if continuation:
                     error = "仍有较早的作品未查完，可继续核对。"
                 if not error:
                     cursor.clear()
+                elif interrupted and cursor:
+                    cursor["interrupted"] = True
                 self._provider_mark("avbase", not interrupted, error)
                 return items, error
             if not last_err:
@@ -1492,113 +1517,16 @@ class SearchAndCurateService:
         return [], err_msg
 
 
-    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 8, *, cursor=None, known=None, candidate_names: list[str] | None = None) -> tuple[list[dict], str]:
-        if not self._provider_ok("javdb"):
-            return [], "JavDB 处于失败冷却期"
-        mf = self._manifest()
-        mirrors = mf.get("javdb_mirrors") or ["https://javdb.com"]
-        ext_id = hints.get("javdb_id", "")
-        last_err = ""
-        if ext_id.lower() in _JAVDB_RESERVED:
-            ext_id = ""
-        search_names = [n for n in (candidate_names or [actor_name]) if any(ord(ch) >= 128 for ch in n)] or [actor_name]
+    def _fetch_javdb_actor(self, actor_id, actor_name, local_nums, hints, max_pages=8, *,
+                           cursor=None, known=None, candidate_names=None):
+        return secondary_actor(self, "javdb", actor_id, candidate_names or [actor_name], hints,
+                               _norm_number, _JAVDB_RESERVED, max_pages, cursor if cursor is not None else {}, known)
 
-        access_problem = ""
-        for base in mirrors:
-            base = base.rstrip("/")
-            if not ext_id:
-                for qname in search_names[:3]:
-                    code, html = self._http_fetch(f"{base}/search?q={urllib.parse.quote(qname)}&f=actor")
-                    if code != 200 or not html:
-                        last_err = f"JavDB 搜索 · {response_reason(code, html)}"
-                        break
-                    if "登入 | JavDB" in html or 'action="/users/sign_in"' in html:
-                        access_problem = "JavDB 的演员搜索需要登录，已关联的演员仍可单独检查。"
-                        break
-                    # 仅从演员搜索结果卡片提取，跳过导航栏 /actors/censored 等保留路径
-                    found_id = ""
-                    for cand in re.findall(r'href="/actors/([A-Za-z0-9]+)"', html):
-                        if cand.lower() not in _JAVDB_RESERVED:
-                            found_id = cand
-                            break
-                    if found_id:
-                        ext_id = found_id
-                        self._save_provider_id(actor_id, "javdb", ext_id)
-                        break
-                    last_err = "JavDB 未检索到该演员"
-            if not ext_id:
-                continue
-            items, last_err = read_pages(
-                self._http_fetch, base, f"{base}/actors/{ext_id}", _norm_number,
-                max_pages=max(1, min(int(max_pages), 10)), known=known, cursor=cursor,
-            )
-            if items or not last_err:
-                self._provider_mark("javdb", not last_err or bool(cursor), last_err)
-                return items, last_err
-        err_msg = access_problem or last_err or "JavDB 节点均不可达"
-        self._provider_mark("javdb", False, err_msg)
-        return [], err_msg
-
-
-    def _fetch_javbus_actor(self, actor_id: int, actor_name: str, local_nums: set[str]) -> tuple[list[dict], str]:
-        if not self._provider_ok("javbus"):
-            return [], "JavBus 处于失败冷却期"
-        mf = self._manifest()
-        mirrors = mf.get("javbus_mirrors") or ["https://www.javbus.com"]
-        ext_id = self._actor_source_hints(actor_id, actor_name).get("javbus_id", "")
-        last_err = ""
-        access_problem = ""
-        for base in mirrors:
-            base = base.rstrip("/")
-            if not ext_id:
-                code, html = self._http_fetch(f"{base}/searchstar/{urllib.parse.quote(actor_name)}")
-                if code != 200 or not html:
-                    last_err = f"JavBus 搜索 · {response_reason(code, html)}"
-                    continue
-                if "driver-verify" in html or "Age Verification" in html:
-                    access_problem = "JavBus 要求年龄确认，暂时无法读取搜索结果。"
-                    continue
-                m = re.search(r'href="[^"]*/star/([A-Za-z0-9]+)"', html)
-                if m:
-                    ext_id = m.group(1)
-                    self._save_provider_id(actor_id, "javbus", ext_id)
-                else:
-                    last_err = "JavBus 未匹配到该演员或触发验证"
-            if not ext_id:
-                continue
-            code, html = self._http_fetch(f"{base}/star/{ext_id}")
-            if code == 200 and ("driver-verify" in html or "Age Verification" in html):
-                access_problem = "JavBus 要求年龄确认，暂时无法读取演员作品。"
-                continue
-            if code != 200 or "movie-box" not in html:
-                last_err = f"JavBus 演员页 · {response_reason(code, html)}"
-                continue
-            items: list[dict] = []
-            blocks = re.split(r'class="movie-box"', html)[1:45]
-            for blk in blocks:
-                dates = re.findall(r'<date>([^<]+)</date>', blk)
-                if not dates:
-                    continue
-                num = _norm_number(dates[0])
-                rdate = dates[1].strip() if len(dates) > 1 else ""
-                m_title = re.search(r'title="([^"]+)"', blk)
-                title = (m_title.group(1) if m_title else "").strip()
-                m_img = re.search(r'<img[^>]+src="([^"]+)"', blk)
-                cover = urllib.parse.urljoin(base, m_img.group(1)) if m_img else ""
-                if cover.startswith("/"):
-                    cover = base + cover
-                if num:
-                    items.append({
-                        "number": num, "title": title, "release_date": rdate,
-                        "cover": cover, "runtime": 0, "tags": [], "cast_count": 1, "source": "javbus",
-                    })
-            if items:
-                self._provider_mark("javbus", True)
-                return items, ""
-        err_msg = access_problem or last_err or "JavBus 镜像均不可达"
-        self._provider_mark("javbus", False, err_msg)
-        return [], err_msg
-
+    def _fetch_javbus_actor(self, actor_id, actor_name, local_nums, *, hints=None, max_pages=4,
+                            cursor=None, known=None, candidate_names=None):
+        return secondary_actor(self, "javbus", actor_id, candidate_names or [actor_name],
+                               hints if hints is not None else self._actor_source_hints(actor_id, actor_name),
+                               _norm_number, _JAVDB_RESERVED, max_pages, cursor if cursor is not None else {}, known)
 
     def _enrich_r18dev(self, item: dict) -> None:
         """用 r18.dev 补全精确 runtime、DMM 原生合集标签与 sample 剧照。"""
@@ -1609,6 +1537,9 @@ class SearchAndCurateService:
         data = offline.lookup(num) if offline else None
         local = bool(data)
         if not local:
+            if offline and getattr(offline, "ready", False):
+                # A local miss must not trigger one network request for every filmography row.
+                return
             if not self._provider_ok("r18dev"):
                 return
             base = str(self._manifest().get("r18dev_base") or "https://r18.dev").rstrip("/")
@@ -1717,6 +1648,7 @@ class SearchAndCurateService:
         stills: list[str] | None = None,
         cast_count: int = 0,
         credits: dict[str, Any] | None = None,
+        radar_guard: Callable[[sqlite3.Connection], bool] | None = None,
     ) -> dict[str, Any]:
         is_comp, reason = self.classify_compilation_noise(
             canonical_key, title, runtime_sec=runtime_sec, actors=actors, tags=tags
@@ -1740,11 +1672,15 @@ class SearchAndCurateService:
         elif actors:
             meta["actors"] = actors
         with self.db.user_db() as uconn:
+            if radar_guard is not None:
+                uconn.execute("BEGIN IMMEDIATE")
+                if not radar_guard(uconn):
+                    return {"skipped_unfollowed": True}
             return self._store_radar(uconn, actor_key, canonical_key, source, meta, now, user_id=user_id, kind=kind)
 
     def _store_radar(self, conn, actor, ck, source, meta, now, *, user_id, kind):
         prev = conn.execute(
-            "SELECT state,meta_json FROM radar_items WHERE user_id=? AND kind=? AND actor_key=? AND canonical_key=?",
+            "SELECT state,meta_json,source FROM radar_items WHERE user_id=? AND kind=? AND actor_key=? AND canonical_key=?",
             (user_id, kind, actor, ck),
         ).fetchone()
         state = prev[0] if prev else "new"
@@ -1756,6 +1692,8 @@ class SearchAndCurateService:
             ).fetchone()
             if chosen:
                 state = chosen[0]
+        if prev and kind == "actor":
+            source = coverage.merge_sources(prev[2], source)
         old = json.loads(prev[1]) if prev else {}
         merged = {**old, **{k: v for k, v in meta.items() if v}}
         reason = detect_noise(ck, merged.get("title", ""), int(merged.get("runtime_sec", 0)) // 60,
@@ -2018,8 +1956,10 @@ class SearchAndCurateService:
         out.sort(key=lambda x: x.get("release_date") or "", reverse=True)
         return out[:limit]
 
-    def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None, *, extra_aliases=None):
+    def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None, *, extra_aliases=None,
+                        previous_numbers=None):
         cursor = cursor if cursor is not None else {}
+        incremental_known = known
         known = None if full else known
         resolved_aid, candidate_names = self._catalog_actor_names(ak, extra_aliases=extra_aliases)
         aid = aid or resolved_aid
@@ -2057,62 +1997,87 @@ class SearchAndCurateService:
                 return west_res, west_error or ("" if resolved or west_res else "未匹配到已配置的来源。")
 
         hints = self._actor_source_hints(aid, ak)
-        avbase, javdb = cursor.setdefault("avbase", {}), cursor.setdefault("javdb", {})
+        first = previous_numbers is None
+        previous = cursor.pop("_previous", {})
+        sample = cursor["_sample"] = {"problems": {}, "previous": previous.get("head"), "statuses": {}}
+        active = coverage.positions(cursor)
+        # Every source gets its own chance, cursor and outcome. A failed lane cannot
+        # starve a long catalogue or cause completed pages to be fetched in a loop.
+        continuations = set()
+        batches = []
+        old_problems = previous.get("problems", {})
+        prior_status = previous.get("statuses", {})
+        for site in ("avbase", "javdb", "javbus", "r18dev_local"):
+            if not first and (site not in active or site in old_problems):
+                continue
+            pos = cursor.setdefault(site, {}) if site != "r18dev_local" else {}
+            # A first page from another site must never stop this site's initial backfill.
+            anchor = incremental_known if (not previous.get("_explicit_full", full) and prior_status.get(site) == "checked"
+                               and site not in old_problems and not pos) else None
+            lane, issue = [], ""
+            try:
+                if site == "avbase":
+                    lane, issue = self._fetch_avbase_actor(
+                        aid, ak, local_nums, hints, max_pages=10, cursor=pos, known=anchor,
+                        candidate_names=candidate_names, sample=sample)
+                    if pos.get("count"):
+                        sample.update(scanned=pos["count"], expected=pos.get("total"))
+                elif site == "r18dev_local":
+                    offline = getattr(getattr(self, "scraper", None), "r18", None)
+                    if not getattr(offline, "ready", False):
+                        sample["statuses"][site] = "not_ready"
+                        continue
+                    evidence = {work.get("number") for batch in batches for work in batch}
+                    unresolved = []
+                    lane = self._fetch_r18_offline_actor(candidate_names, evidence=evidence, unresolved=unresolved)
+                    if unresolved:
+                        issue = "同名演员，需确认身份"
+                else:
+                    reader = self._fetch_javdb_actor if site == "javdb" else self._fetch_javbus_actor
+                    pos["_last_head"] = previous.get("heads", {}).get(site)
+                    lane, issue = reader(aid, ak, local_nums, hints=hints, max_pages=4,
+                                         cursor=pos, known=anchor, candidate_names=candidate_names)
+                    pos.pop("_last_head", None)
+                    if digest := pos.pop("_head", ""):
+                        sample.setdefault("heads", {})[site] = digest
+                    if pos.pop("_incremental", False):
+                        sample.setdefault("incremental_sources", []).append(site)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                    sqlite3.Error, httpx.HTTPError, RuntimeError):
+                issue = "来源读取中断"
+            batches.append(lane)
+            if issue.startswith(coverage.CONTINUATION) and pos.get("page", 1) > active.get(site, 1):
+                continuations.add(site)
+                sample["statuses"][site] = "pending"
+            elif issue == "没有找到该演员":
+                sample["statuses"][site] = "no_match"
+            elif issue:
+                sample["problems"][site] = coverage.classify(issue)
+                sample["statuses"][site] = "partial" if lane else "unavailable"
+            else:
+                sample["statuses"][site] = "checked"
 
-        # 1. Local offline r18.dev index (zero network, complete FANZA/DMM filmography across all aliases)
-        local_r18_items = self._fetch_r18_offline_actor(candidate_names)
 
-        # 2. AVBase (structured JSON; try Japanese kana aliases first, never stay trapped on an old JavDB fallback cursor when a kana alias is now available)
-        has_kana_alias = any(bool(re.search(r"[\u3040-\u30ff]", nm)) for nm in candidate_names)
-        av_items, err1 = [], ""
-        if not javdb or (not avbase and (hints.get("avbase_url") or has_kana_alias)):
-            av_items, err1 = self._fetch_avbase_actor(
-                aid, ak, local_nums, hints, max_pages=10, cursor=avbase, known=known,
-                candidate_names=candidate_names,
-            )
-            if av_items and not err1 and javdb:
-                javdb.clear()
-
-        # 3. JavDB: fallback when AVBase returned nothing, resume active JavDB cursor, or union when a JavDB actor ID is already linked on full backfill
-        jdb_items, err2 = [], ""
-        if (not av_items and (javdb or (err1 and not avbase))) or (full and hints.get("javdb_id") and not avbase):
-            jdb_items, err2 = self._fetch_javdb_actor(
-                aid, ak, local_nums, hints, max_pages=8 if full else 4, cursor=javdb, known=known,
-                candidate_names=candidate_names,
-            )
-
-        # 4. Plugin-contributed actor radar sources (fault-isolated union)
-        plugin_lists = self._fetch_plugin_radar_actor(ak, candidate_names)
-
-        # 5. JavBus fallback only if none of AVBase / JavDB / local r18 / plugins returned works
-        bus_items, err3 = [], ""
-        if not av_items and not jdb_items and not local_r18_items and not plugin_lists and (err1 or err2) and not (avbase or javdb):
-            bus_items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
-
-        items = self._merge_actor_release_sources(av_items, local_r18_items, *plugin_lists, jdb_items, bus_items)
-        if not items:
-            error = " / ".join(x for x in (err1, err2, err3) if x)
-            return [], error
-
-        # Determine truthful residual error (e.g. AVBase/JavDB pagination continuation or partial failure)
-        error = ""
-        if av_items:
-            error = err1
-        elif jdb_items:
-            error = err2
-        elif local_r18_items:
-            # Local offline r18.dev succeeded cleanly; only surface continuation if online source is mid-pagination
-            error = err1 if avbase else (err2 if javdb else "")
+        if first:
+            batches.extend(self._fetch_plugin_radar_actor(ak, candidate_names))
+        items = self._merge_actor_release_sources(*batches)
+        if continuations:
+            error = coverage.CONTINUATION + "，已保存各来源进度。"
+        elif sample["problems"] or (not first and old_problems):
+            error = "部分来源尚未核实，其他来源的结果已保留。"
         else:
-            error = err3
+            error = ""
+        if not items:
+            return [], error
 
         offline = getattr(getattr(self, "scraper", None), "r18", None)
         offline_ready = bool(offline and getattr(offline, "ready", False))
-        missing = [it for it in items if it["number"] not in local_nums and not it.get("stills")]
+        fresh = [it for it in items if not previous_numbers or it["number"] not in previous_numbers]
+        missing = [it for it in fresh if it["number"] not in local_nums and not it.get("stills")]
         if offline_ready:
-            # Local offline lookup is free: enrich every discovered work for exact runtime, tags, cast_count & gallery.
-            for item in items:
-                if item.get("source") != "r18dev_local":
+            # Records already contributed by the local index carry these fields.
+            for item in fresh:
+                if "r18dev_local" not in str(item.get("source") or "").split(", "):
                     self._enrich_r18dev(item)
         else:
             for item in missing[:8]:
@@ -2153,6 +2118,12 @@ class SearchAndCurateService:
     def _record_radar_poll(self, rule, uid, fetched, error, added, sources):
         kind, target = rule["kind"], rule.get("creator_key") or rule["target_value"]
         status = "error" if error else "ok"
+        checkpoint = rule.get("_resume") or {}
+        if kind == "actor" and error and error.startswith(coverage.CONTINUATION):
+            status = "continuing"
+        if not error:
+            report = checkpoint.get(target, {}).get("_coverage") if kind == "actor" else None
+            checkpoint = {target: {"_coverage": report}} if report else {}
         now = utc_now_iso()
         with self.db.user_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -2167,7 +2138,7 @@ class SearchAndCurateService:
                 "last_status=excluded.last_status,last_error=excluded.last_error,last_fetched=excluded.last_fetched,"
                 "last_added=excluded.last_added,last_sources=excluded.last_sources,resume_json=excluded.resume_json",
                 (uid, kind, target, now, "" if error else now, status, error, fetched, added,
-                 ", ".join(sorted(sources)), json.dumps(rule.get("_resume") or {}) if error else "{}"),
+                 ", ".join(sorted(sources)), json.dumps(checkpoint)),
             )
             if kind == "actor":
                 conn.execute(
@@ -2178,6 +2149,9 @@ class SearchAndCurateService:
 
     @staticmethod
     def _still_followed(conn, rule, uid):
+        if rule.get("_review_only") and not conn.execute(
+                "SELECT 1 FROM users WHERE id=? AND NOT is_disabled", (uid,)).fetchone():
+            return False
         if rule.get("creator_key"):
             return conn.execute(
                 "SELECT 1 FROM subscription_pool_items p JOIN users u ON u.id=p.user_id "
@@ -2211,7 +2185,7 @@ class SearchAndCurateService:
                 "WHERE NOT u.is_disabled AND (t.kind!='creator' OR u.role='admin') "
                 "AND (coalesce(c.last_attempt,'')='' OR "
                 "cast(strftime('%s',c.last_attempt) AS INTEGER) < "
-                "CASE WHEN c.last_status='error' THEN ? ELSE ? END)",
+                "CASE WHEN c.last_status IN ('error','continuing') THEN ? ELSE ? END)",
                 (retry_before, success_before),
             ).fetchall()
         return {tuple(row) for row in rows}
@@ -2220,7 +2194,7 @@ class SearchAndCurateService:
         return sorted(uid for uid in {r[0] for r in self._due_targets(now)} if not self.sync_state(uid)["running"])
 
     def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
-                            *, manual=False, actor_name="", due_at=None):
+                            *, manual=False, actor_name="", due_at=None, selected_names=None):
         if actor_id:
             with self.db.catalog_db() as conn:
                 row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
@@ -2233,13 +2207,19 @@ class SearchAndCurateService:
             rules = [r for r in rules if (user_id, r["kind"], r.get("creator_key") or r["target_value"]) in due]
         if actor_name:
             rules = [r for r in rules if r["kind"] == "actor" and r["target_value"].casefold() == actor_name.casefold()]
+        if selected_names is not None:
+            requested = set(selected_names)
+            rules = [dict(r, _review_only=True) for r in rules
+                     if r["kind"] == "actor" and r["target_value"] in requested]
+            if not requested or {r["target_value"] for r in rules} != requested:
+                return dict(ok=False, syncing=False, error="追更列表已变化，请刷新后重新选择。")
         if not rules:
             return dict(ok=False, syncing=False, error="请先添加要追更的对象。")
         with self._sync_lock:
             state = self._sync_states.setdefault(user_id, self._new_sync_state())
             if not state["running"]:
                 state.update(running=True, current_actor="", done=0, total=0, fetched_total=0,
-                             failed_actors=0, last_status="running", last_message="正在核对关注的更新…", last_error="")
+                             failed_actors=0, continuing=0, last_status="running", last_message="正在核对关注的更新…", last_error="")
             # One worker per service, one progress report per user. A refresh or
             # simultaneous click must not create another copy of the same job.
             pending = {job[0] for job in self._sync_queue}
@@ -2265,52 +2245,45 @@ class SearchAndCurateService:
                 target = rule["target_value"]
                 state = self._sync_states[uid]
                 state.update(current_actor=target, last_message=f"正在核对{LABELS[kind]}「{target}」")
+            continuing = False
             try:
                 saved = 0
                 error = ""
-                max_batches = 4 if (kind == "actor" and (mode == "full" or rule.get("mode") == "full_backfill")) else 1
+                rule = dict(rule)
+                max_batches = 4 if kind == "actor" else 1
+                if kind == "actor":
+                    rule["_scan"] = coverage.Scan()
                 for batch_i in range(max_batches):
                     result = self.poll_followed_actors(user_id=uid, pool_service=pool, _only=rule, _mode=mode)
-                    batch_saved = int(result.get("discovered") or 0)
-                    saved += batch_saved
+                    saved = int(result.get("examined", result.get("discovered", 0)))
                     error = str(result.get("error") or "")
-                    if not error or not batch_saved or batch_i + 1 >= max_batches:
-                        break
-                    # Continue only when there is an active pagination cursor from a clean page-budget checkpoint.
-                    with self.db.user_db() as uconn:
-                        rrow = uconn.execute(
-                            "SELECT resume_json FROM radar_checks WHERE user_id=? AND kind=? AND target_value=?",
-                            (uid, kind, rule.get("creator_key") or target),
-                        ).fetchone()
-                    has_cursor = False
-                    if rrow and rrow[0]:
-                        try:
-                            parsed = json.loads(rrow[0])
-                            has_cursor = any(
-                                isinstance(v, dict) and any(bool(sub) for sub in v.values())
-                                for v in parsed.values()
-                            ) if isinstance(parsed, dict) else False
-                        except Exception:
-                            has_cursor = False
-                    if not has_cursor:
+                    # Continue only on a clean checkpoint. No dependence on the number of eligible works.
+                    continuing = bool(result.get("continue_scan"))
+                    if not continuing or batch_i + 1 >= max_batches:
                         break
                     time.sleep(0.35)
             except Exception:
-                saved, error = 0, "同步中断，已保留原有记录，请稍后重试。"
+                continuing = False
+                error = "同步中断，已保留原有记录，请稍后重试。"
             with self._sync_lock:
                 self._active_job = None
                 state["done"] += 1
                 state["fetched_total"] += saved
-                if error:
+                if continuing:
+                    state["continuing"] += 1
+                elif error:
                     state["failed_actors"] += 1
                     state["last_error"] = error
                 if state["done"] == state["total"]:
                     failed = state["failed_actors"]
                     message = f"已核对 {state['done']} 项关注，找到 {state['fetched_total']} 条记录"
+                    if state["continuing"]:
+                        message += f"，{state['continuing']} 项将自动续查"
                     if failed:
                         message += f"，有 {failed} 项未查完"
                     state.update(running=False, current_actor="", last_finished_at=utc_now_iso(),
-                                 last_status="error" if failed else "ok", last_message=message)
+                                 last_status="error" if failed else "continuing" if state["continuing"] else "ok",
+                                 last_message=message)
                 more = bool(self._sync_queue)
             if more:
                 time.sleep(0.5)
@@ -2353,6 +2326,8 @@ class SearchAndCurateService:
 
         failed = partial_results = checked = ingested = folded = filtered_out = enqueued = 0
         enqueued_cks: set[str] = set()
+        examined = 0
+        more = False
         for sub_rule in subs_info:
             actor = sub_rule["target_value"]
             kind = sub_rule["kind"]
@@ -2367,9 +2342,23 @@ class SearchAndCurateService:
                     "SELECT resume_json FROM radar_checks WHERE user_id=? AND kind=? AND target_value=?",
                     (user_id, kind, sub_rule.get("creator_key") or actor),
                 ).fetchone()
-                sub_rule["_resume"] = json.loads(previous[0]) if previous else {}
+                sub_rule["_resume"] = coverage.unpack(previous[0]) if previous else {}
+            scan = None
+            if kind == "actor" and not callable(fetcher):
+                scan = sub_rule.get("_scan") or coverage.Scan()
+                scope = sub_rule["_resume"].setdefault(actor, {})
+                if not isinstance(scope, dict):
+                    scope = sub_rule["_resume"][actor] = {}
+                before = coverage.positions(scope)
+                previous_report = scope.pop("_coverage", None)
+                if isinstance(previous_report, dict):
+                    scope["_previous"] = dict(previous_report, _explicit_full=mode == "full")
+                for source in ("avbase", "javdb", "javbus"):
+                    if source in scope and not isinstance(scope[source],dict):
+                        scope.pop(source)
             full = (mode == "full" or sub_rule.get("last_status") in ("error", "partial")
                     or (not sub_rule.get("last_sync") and sub_rule.get("mode") == "full_backfill"))
+            full = full or bool(scan and before)
             found: dict[str, dict] = {}
             error = ""
             sources: set[str] = set()
@@ -2378,13 +2367,18 @@ class SearchAndCurateService:
             if kind == "actor" and not callable(fetcher):
                 try:
                     call_kwargs = {"extra_aliases": sub_aliases} if sub_aliases else {}
+                    if scan.batches:
+                        call_kwargs["previous_numbers"] = scan.seen
                     batch, reason = self._actor_releases(
                         self._actor_id(actor), actor, owned_numbers, full, 300 if full else 12,
                         sub_rule["_resume"].setdefault(actor, {}), known,
                         **call_kwargs,
                     )
                     if reason:
-                        error = "未能查完该来源，已保留查到的内容。请核对订阅名称与来源连接后重试。"
+                        if reason.startswith(coverage.CONTINUATION) and coverage.positions(scope) != before:
+                            error = coverage.CONTINUATION + "，系统将接着查，无需重试。"
+                        else:
+                            error = "部分来源未能核实，已有结果保留，系统将稍后再查。"
                     for item in batch:
                         ck = str(item.get("canonical_key") or item.get("number") or "").strip().upper()
                         if ck:
@@ -2425,9 +2419,31 @@ class SearchAndCurateService:
                 if not self._still_followed(conn, sub_rule, user_id):
                     continue
             checked += 1
-            discovered = list(found.values())
+            if scan and scan.seen:
+                # A later page may confirm an already stored work. Update only its evidence.
+                with self.db.user_db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._still_followed(conn, sub_rule, user_id):
+                        continue
+                    for ck in scan.seen.intersection(found):
+                        src = found[ck].get("source")
+                        if not src:
+                            continue
+                        key = (user_id, actor, ck)
+                        row = conn.execute("SELECT source FROM radar_items WHERE user_id=? AND kind='actor' "
+                                           "AND actor_key=? AND canonical_key=?", key).fetchone()
+                        if row and (merged := coverage.merge_sources(row[0], src)) != row[0]:
+                            conn.execute("UPDATE radar_items SET source=? WHERE user_id=? AND kind='actor' "
+                                         "AND actor_key=? AND canonical_key=? AND source=?", (merged, *key, row[0]))
+            discovered = scan.accept(found) if scan else list(found.values())
+            # There can be multiple transactions after a slow fetch. The check
+            # and each write must observe the same subscription revision.
+            def current_rule(db, rule=sub_rule):
+                return self._still_followed(db, rule, user_id)
+
+            examined += len(scan.seen) if scan else len(found)
             added_before = enqueued
-            pending: dict[str, list[dict]] = {}
+            pending: dict[tuple[str, bool], list[dict]] = {}
             if error:
                 failed += 1
                 partial_results += int(bool(discovered))
@@ -2441,6 +2457,8 @@ class SearchAndCurateService:
                 )
                 if (not ck or ck in owned or ck in owned_numbers or ck in tombstones
                         or (ext_id and ext_id in owned_ext_ids) or (w_sig and w_sig in owned_west_sigs)):
+                    if scan:
+                        scan.decisions["filtered" if ck in tombstones else "owned"] += 1
                     continue
                 ok_sub, _filter_reason = self.matches_subscription_filters(
                     sub_rule,
@@ -2449,6 +2467,8 @@ class SearchAndCurateService:
                     release_date=str(cand.get("release_date") or ""),
                 )
                 if not ok_sub:
+                    if scan:
+                        scan.decisions["filtered"] += 1
                     filtered_out += 1
                     continue
                 res = self.ingest_radar_candidate(
@@ -2465,15 +2485,25 @@ class SearchAndCurateService:
                     cover_url=str(cand.get("cover_url") or cand.get("cover") or ""),
                     search_query=str(cand.get("search_query") or ""),
                     external_id=ext_id, credits=cand.get("credits") or {"actors": cand.get("actors") or []},
+                    radar_guard=current_rule if scan else None,
                 )
+                if res.get("skipped_unfollowed"):
+                    break
                 ingested += 1
+                if scan:
+                    key = "folded" if res["is_compilation"] else "filtered" if res["state"] == "ignored" else "eligible"
+                    scan.decisions[key] += 1
                 if res["is_compilation"]:
                     folded += 1
                 elif pool_service is not None and res["state"] != "ignored" and ck not in enqueued_cks:
                     sq = str(cand.get("search_query") or "").strip()
                     label = "欧美/创作者" if cand.get("is_western") else LABELS[kind]
                     channel = "western_radar" if cand.get("is_western") else "actor_radar"
-                    pending.setdefault(channel, []).append({
+                    # Newly participating catalogues must not broaden an existing automatic push rule.
+                    secondary_only = bool(scan and ck not in scan.counts.get("avbase", set())
+                                          and any(ck in scan.counts.get(k, set())
+                                                  for k in ("javdb", "javbus", "r18dev_local")))
+                    pending.setdefault((channel, secondary_only), []).append({
                         **{k: cand[k] for k in ("actors", "studio", "series", "original_title", "release_date",
                                                        "tags", "runtime_sec", "plot", "stills") if cand.get(k)},
                         "number": ck, "title": str(cand.get("title") or ck),
@@ -2488,20 +2518,36 @@ class SearchAndCurateService:
                 with self.db.user_db() as conn:
                     if not self._still_followed(conn, sub_rule, user_id):
                         continue
-                for channel, entries in pending.items():
+                for (channel, secondary_only), entries in pending.items():
                     pr = pool_service.ingest_items(entries, source_channel=channel, user_id=user_id,
-                                                   subscribed=True, historical=full,
+                                                   **({"radar_guard": current_rule} if scan else {}),
+                                                   subscribed=True, historical=full and not (
+                                                       kind == "actor" and sub_rule.get("mode") == "new_only"
+                                                   ),
+                                                   **({"review_only": True} if secondary_only or sub_rule.get("_review_only")
+                                                      or (kind == "actor" and full and sub_rule.get("mode") == "new_only")
+                                                      else {}),
                                                    origin_label=f"{label}追更 · {actor}")
                     enqueued += int(pr.get("inserted_new") or 0)
-            self._record_radar_poll(sub_rule, user_id, len(found), error, enqueued - added_before, sources)
+            added = enqueued - added_before
+            if scan:
+                scan.added += added
+                report = scan.finish(scope, error)
+                more = report["phase"] == "continuing"
+                self._record_radar_poll(sub_rule, user_id, len(scan.seen), error, scan.added, set(scan.counts))
+            else:
+                self._record_radar_poll(sub_rule, user_id, len(found), error, added, sources)
 
         return {
             "ok": not failed,
             "actors_checked": checked,
             "failed_checks": failed,
             "partial": bool(failed and (failed < checked or partial_results)),
-            "error": (f"有 {failed} 项追更未查完，已保留查到的内容。请检查来源连接后重试。" if failed else ""),
+            "error": ("已保存进度，系统将继续核对。" if more and len(subs_info)==1 else
+                      f"有 {failed} 项追更未查完，已有结果保留。" if failed else ""),
             "discovered": ingested,
+            "examined": examined,
+            "continue_scan": more and len(subs_info) == 1,
             "filtered_out": filtered_out,
             "folded_compilations": folded,
             "enqueued_to_pool": enqueued,
@@ -2666,13 +2712,16 @@ class SearchAndCurateService:
     @staticmethod
     def radar_actor_progress(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
         """Reader for both the legacy actor feed and the subscription list."""
-        return [dict(r) for r in conn.execute(
-            "SELECT f.*,coalesce(c.last_attempt,'') AS last_attempt,"
+        rows = [dict(r) for r in conn.execute(
+            "SELECT f.*,c.resume_json AS checkpoint,coalesce(c.last_attempt,'') AS last_attempt,"
             "coalesce(c.last_added,0) AS last_added,coalesce(c.last_sources,'') AS last_sources "
             "FROM radar_follows f LEFT JOIN radar_checks c "
             "ON c.user_id=f.user_id AND c.kind='actor' AND c.target_value=f.actor_key "
             "WHERE f.user_id=? ORDER BY f.created_at DESC", (user_id,),
         )]
+        for row in rows:
+            row["coverage"] = coverage.public(row.pop("checkpoint"),row["actor_key"])
+        return rows
 
     def list_radar_subscriptions(self, *, user_id: int = 1) -> dict[str, Any]:
         """List all 5D follow subscriptions (actor/keyword/studio/director/series) + legacy actor follows."""
@@ -2683,7 +2732,7 @@ class SearchAndCurateService:
                     "SELECT s.*,coalesce(c.last_status,'never') AS last_status,coalesce(c.last_error,'') AS last_error, "
                     "coalesce(c.last_sync,'') AS last_sync,coalesce(c.last_attempt,'') AS last_attempt, "
                     "coalesce(c.last_fetched,0) AS last_fetched,coalesce(c.last_added,0) AS last_added, "
-                    "coalesce(c.last_sources,'') AS last_sources "
+                    "coalesce(c.last_sources,'') AS last_sources,c.resume_json AS checkpoint "
                     "FROM radar_subscriptions s LEFT JOIN radar_checks c USING(user_id,kind,target_value) "
                     "WHERE s.user_id=? ORDER BY s.updated_at DESC,s.id DESC",
                     (user_id,),
@@ -2701,6 +2750,9 @@ class SearchAndCurateService:
             legacy_follows = self.radar_actor_progress(uconn, user_id)
         out: list[dict[str, Any]] = []
         for r in rows:
+            raw = r.pop("checkpoint", None)
+            if r["kind"] == "actor":
+                r["coverage"] = coverage.public(raw,r["target_value"])
             r["exclude_keywords"] = json.loads(r.pop("exclude_keywords_json", "[]") or "[]")
             r["aliases"] = json.loads(r.pop("aliases_json", "[]") or "[]")
             r["noise_preset_enabled"] = bool(r.get("noise_preset_enabled", 1))
@@ -2736,7 +2788,7 @@ class SearchAndCurateService:
                     "baseline_date": "",
                     "created_at": str(lf.get("created_at") or ""),
                     "updated_at": str(lf.get("created_at") or ""),
-                    "legacy_follow": True,
+                    "legacy_follow": True, "coverage": lf.get("coverage"),
                     **{key: lf[key] for key in ("last_sync", "last_status", "last_error", "last_fetched",
                                                 "last_attempt", "last_added", "last_sources")},
                 })
