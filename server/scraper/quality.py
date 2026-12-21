@@ -15,13 +15,14 @@ import errno
 import json
 import os
 import re
-import shutil
 from pathlib import Path
 from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.providers.base import compute_marks
+from server.scraper.organize_guard import exclusive, safe
+from server.scraper.recycle_state import offline_id, signature, verify_stored
 from server.providers.fs_probe import PathState, is_mount_read_only, probe_path
 
 RECYCLE_DIR_NAME = ".avera_recycle"
@@ -508,6 +509,34 @@ class QualityVersionManager:
             "export_url": "/api/v1/quality/redundant/export",
         }
 
+    def _recycle_root(self, conn, original, source_key=""):
+        """Wash has its own explicit confirmation, distinct from auto-organize."""
+        key = self._match_library_key(conn, str(original))
+        if not key:
+            # Old standalone catalogs may contain local source rows only. In that
+            # case the original parent is the only permitted same-volume target.
+            if conn.execute("SELECT 1 FROM libraries LIMIT 1").fetchone() or not conn.execute(
+                    "SELECT 1 FROM catalog_sources WHERE provider='local' AND is_strm=0 "
+                    "AND replace(file_path,char(92),'/')=?", (original.as_posix(),)).fetchone():
+                raise ValueError("原目录不在已登记的片库中，请先核对目录。")
+            root = original.parent
+        else:
+            row = conn.execute("SELECT root_path,provider,read_only FROM libraries WHERE library_key=?", (key,)).fetchone()
+            if (source_key and source_key != key) or row["provider"] != "local":
+                raise ValueError("片源所属目录已经变化，请核对片库。")
+            if row["read_only"]:
+                raise PermissionError("此目录已开启只读保护。")
+            root = Path(row["root_path"])
+        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
+        if key in cloud_keys or is_path_on_cloud_mount(original, cloud_roots):
+            raise ValueError("网盘挂载不能直接清理，请导出清单核对。")
+        if is_mount_read_only(original):
+            raise PermissionError("目录当前只读。")
+        safe(root, original)
+        if probe_path(root).state != PathState.PRESENT_DIR:
+            raise ValueError("原目录暂不可用，请检查挂载。")
+        return root, key
+
     def move_to_recycle_bin(self, source_id: int, *, confirmed: bool = False, reason: str = "quality_upgrade") -> dict[str, Any]:
         """Require explicit confirmation; atomically move redundant file into same-volume `.avera_recycle/`.
 
@@ -517,7 +546,8 @@ class QualityVersionManager:
         if not confirmed:
             raise ValueError("删除或清理旧版本必须显式二次确认（confirmed=true）。")
 
-        with self.db.catalog_db() as conn:
+        with exclusive(self.db), self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             src = conn.execute(
                 "SELECT cs.*, ci.canonical_key FROM catalog_sources cs "
                 "JOIN catalog_items ci ON ci.id = cs.item_id WHERE cs.id = ?",
@@ -525,6 +555,8 @@ class QualityVersionManager:
             ).fetchone()
             if not src:
                 raise FileNotFoundError(f"片源 #{source_id} 不存在")
+            if not src["is_online"] or src["provider"] != "local" or src["is_strm"]:
+                raise ValueError("片源已离线、已回收或不是本地影片。请刷新后核对。")
 
             lib_row = conn.execute(
                 "SELECT root_path, read_only, writeback_enabled FROM libraries WHERE library_key = ?",
@@ -544,6 +576,9 @@ class QualityVersionManager:
                     "action_hint": "取消该文件夹「只读保护」后重试，或点击「导出待删清单」手动清理。",
                     "export_url": "/api/v1/quality/redundant/export",
                 }
+            clouds, cloud_roots = get_cloud_mount_scope(self.db)
+            if src["library_key"] in clouds or is_path_on_cloud_mount(orig_path, cloud_roots):
+                raise ValueError("网盘挂载不能直接清理，请导出清单核对。")
             pr = probe_path(orig_path)
             if pr.state == PathState.MOUNT_UNAVAILABLE:
                 return {
@@ -559,17 +594,25 @@ class QualityVersionManager:
                     "export_url": "/api/v1/quality/redundant/export",
                 }
 
+            if pr.state != PathState.PRESENT_FILE:
+                raise ValueError("原文件已不在此位置，未移入回收站，请刷新后核对。")
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             moved_bytes = int(src["file_size"] or 0)
             recycled_path = Path("")
             atomic_same_volume = False
 
             if pr.state == PathState.PRESENT_FILE:
-                moved_bytes = orig_path.stat().st_size
-                target_recycle_dir = self._resolve_same_volume_recycle_dir(orig_path, lib_root)
-                recycled_path = target_recycle_dir / f"{stamp}_{source_id}_{orig_path.name}"
                 try:
+                    root, key = self._recycle_root(conn, orig_path, src["library_key"])
+                    moved_bytes = orig_path.stat().st_size
+                    mark = signature(orig_path, src["canonical_key"], source_id, orig_path, key)
+                    target_recycle_dir = self._resolve_same_volume_recycle_dir(orig_path, lib_root)
+                    recycled_path = safe(root, target_recycle_dir / f"{stamp}-{mark}_{source_id}_{orig_path.name}")
                     target_recycle_dir.mkdir(parents=True, exist_ok=True)
+                    if os.path.lexists(safe(root, recycled_path)):
+                        raise ValueError("回收站已有同名文件，请先检查回收记录。")
+                    if signature(safe(root, orig_path), src["canonical_key"], source_id, orig_path, key) != mark:
+                        raise ValueError("原文件已更换，请重新核对。")
                     os.replace(str(orig_path), str(recycled_path))
                     atomic_same_volume = True
                 except OSError as exc:
@@ -715,7 +758,7 @@ class QualityVersionManager:
     def list_recycle_bin(self) -> list[dict[str, Any]]:
         with self.db.catalog_db() as conn:
             rows = conn.execute(
-                "SELECT * FROM recycle_bin_records ORDER BY id DESC LIMIT 100"
+                "SELECT * FROM recycle_bin_records WHERE restored_at='' ORDER BY id DESC LIMIT 100"
             ).fetchall()
         out = []
         for r in rows:
@@ -725,7 +768,8 @@ class QualityVersionManager:
         return out
 
     def restore_from_recycle_bin(self, recycle_id: int) -> dict[str, Any]:
-        with self.db.catalog_db() as conn:
+        with exclusive(self.db), self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rec = conn.execute("SELECT * FROM recycle_bin_records WHERE id = ?", (recycle_id,)).fetchone()
             if not rec:
                 raise FileNotFoundError(f"回收站记录 #{recycle_id} 不存在")
@@ -733,33 +777,45 @@ class QualityVersionManager:
                 return {"ok": True, "already_restored": True, "recycle_id": recycle_id}
 
             orig_p = Path(rec["original_path"])
-            rec_p = Path(rec["recycled_path"]) if rec["recycled_path"] else None
-            if rec_p and rec_p.is_file():
-                try:
-                    orig_p.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        os.replace(str(rec_p), str(orig_p))
-                    except OSError as exc:
-                        if exc.errno == getattr(errno, "EXDEV", 18):
-                            shutil.move(str(rec_p), str(orig_p))
-                        else:
-                            raise
-                except OSError as exc:
-                    if _is_read_only_oserror(exc):
-                        return {
-                            "ok": False,
-                            "read_only_blocked": True,
-                            "error_code": "MEDIA_VOLUME_READ_ONLY",
-                            "recycle_id": recycle_id,
-                            "reason_human": "目标媒体库当前为只读挂载，暂无法自动还原该文件，请解除只读或在宿主机从 .avera_recycle 移回原路径。",
-                        }
-                    raise
+            sid = offline_id(conn, rec)
+            try:
+                root, key = self._recycle_root(conn, orig_p)
+                rec_p = verify_stored(rec, root, key)
+                if os.path.lexists(orig_p):
+                    raise FileExistsError("原位置已有文件，已保留两个版本。")
+                if sid is None and conn.execute(
+                    "SELECT 1 FROM catalog_sources WHERE replace(file_path,char(92),'/')=?",
+                    (orig_p.as_posix(),)).fetchone():
+                    raise ValueError("原位置已关联其他片源，已保留回收文件。")
+                orig_p.parent.mkdir(parents=True, exist_ok=True)
+                safe(root, orig_p)
+                verify_stored(rec, root, key)
+                # Both operations fail closed on name collisions and EXDEV.
+                if os.name == "nt":
+                    os.rename(rec_p, orig_p)
+                else:
+                    os.link(rec_p, orig_p, follow_symlinks=False)
+                    if not os.path.samefile(orig_p, rec_p):
+                        raise ValueError("还原时文件发生变化，已保留回收文件。")
+                    rec_p.unlink()
+            except FileNotFoundError as exc:
+                raise FileNotFoundError("找不到回收站中的原件，未恢复片源。") from exc
+            except OSError as exc:
+                if _is_read_only_oserror(exc):
+                    return {
+                        "ok": False,
+                        "read_only_blocked": True,
+                        "error_code": "MEDIA_VOLUME_READ_ONLY",
+                        "recycle_id": recycle_id,
+                        "reason_human": "目标媒体库当前为只读挂载，暂无法自动还原该文件，请解除只读或在宿主机从 .avera_recycle 移回原路径。",
+                    }
+                raise
 
             now = utc_now_iso()
             conn.execute("UPDATE recycle_bin_records SET restored_at = ? WHERE id = ?", (now, recycle_id))
             cur_upd = conn.execute(
-                "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE file_path = ?",
-                (now, rec["original_path"]),
+                "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE id = ? AND is_online=0",
+                (now, sid),
             )
             if cur_upd.rowcount == 0:
                 item_row = conn.execute(
@@ -812,7 +868,9 @@ class QualityVersionManager:
         freed_bytes = 0
         purged = 0
         read_only_errors = 0
-        with self.db.catalog_db() as conn:
+        skipped = 0
+        with exclusive(self.db), self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if recycle_id is not None:
                 rows = conn.execute(
                     "SELECT * FROM recycle_bin_records WHERE id = ? AND restored_at = ''",
@@ -820,26 +878,34 @@ class QualityVersionManager:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM recycle_bin_records WHERE restored_at = '' ORDER BY id ASC"
+                    "SELECT * FROM recycle_bin_records WHERE restored_at = '' ORDER BY id DESC LIMIT 100"
                 ).fetchall()
             for rec in rows:
-                rec_p = Path(str(rec["recycled_path"] or ""))
-                if rec_p.is_file():
-                    try:
-                        sz = int(rec_p.stat().st_size)
-                        rec_p.unlink()
-                        freed_bytes += sz
-                    except OSError as exc:
-                        if _is_read_only_oserror(exc):
-                            read_only_errors += 1
-                            continue
-                        raise
-                else:
-                    freed_bytes += int(rec["file_size"] or 0)
+                try:
+                    original = Path(rec["original_path"])
+                    root, key = self._recycle_root(conn, original)
+                    rec_p = verify_stored(rec, root, key)
+                    if probe_path(original).state == PathState.MOUNT_UNAVAILABLE:
+                        raise ValueError("原目录暂不可用，已保留回收记录。")
+                    st = rec_p.lstat()
+                    verify_stored(rec, root, key).unlink()
+                    if st.st_nlink == 1:
+                        freed_bytes += st.st_size
+                except (OSError, ValueError) as exc:
+                    if isinstance(exc, OSError) and _is_read_only_oserror(exc):
+                        read_only_errors += 1
+                    skipped += 1
+                    continue
+                # A later scan may have linked a new file at this path. Only
+                # retire the exact offline source represented by this receipt.
+                sid = offline_id(conn, rec)
+                if sid is not None and probe_path(Path(rec["original_path"])).state == PathState.MISSING:
+                    conn.execute("DELETE FROM catalog_sources WHERE id=? AND is_online=0", (sid,))
                 conn.execute("DELETE FROM recycle_bin_records WHERE id = ?", (int(rec["id"]),))
                 purged += 1
         return {
-            "ok": read_only_errors == 0,
+            "ok": skipped == 0,
+            "skipped": skipped,
             "purged": purged,
             "freed_bytes": freed_bytes,
             "freed_gb": round(freed_bytes / float(1024 ** 3), 2),

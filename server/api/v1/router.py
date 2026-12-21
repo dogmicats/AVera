@@ -1872,6 +1872,8 @@ def build_v1_router() -> APIRouter:
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
+            from server.scraper.recycle_state import visible_sources
+            srcs = visible_sources(cconn, r["canonical_key"], srcs)
             availability = {"id": int(r["id"]), "source_count": len(srcs)}
             attach_origins(cconn, [availability])
             if not srcs and int(r["id"]) < FIRST_PERSONAL_ID and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):

@@ -2068,6 +2068,9 @@ class MediaExperienceDomainService:
                 (iid,),
             ).fetchall()
 
+            from server.scraper.recycle_state import visible_sources
+            srcs = visible_sources(cconn, canonical_key, srcs)
+
         out: list[dict[str, Any]] = []
         visible = [s for s in srcs if allowed_library_keys is None or str(s["library_key"] or "") in allowed_library_keys]
         parts = part_fields(visible)

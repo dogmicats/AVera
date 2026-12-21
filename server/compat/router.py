@@ -797,6 +797,8 @@ def build_compat_router() -> APIRouter:
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
+            from server.scraper.recycle_state import visible_sources
+            srcs = visible_sources(cconn, row["canonical_key"], srcs)
             from server.domains.file_facts import details as file_details
             facts = file_details(
                 cconn, int(row["id"]), srcs, allowed_libs,

@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ChevronDown,
@@ -109,7 +109,17 @@ const CleanupSections: React.FC = () => {
     queryKey: ['v1-quality-red', showProtected],
     queryFn: () => fetchQualityRedundant(showProtected),
   });
-  const { data: bin, refetch: refetchBin } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
+  const { data: bin, refetch: refetchBinQuery } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
+  const refetchBin = async () => {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('avera-file-recycle');
+        ch.postMessage('version-changed');
+        ch.close();
+      }
+    } catch { /* ignore */ }
+    return refetchBinQuery();
+  };
   const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
 
@@ -195,6 +205,13 @@ const CleanupSections: React.FC = () => {
       .slice(0, 100);
     setSelectedSourceIds(ids);
   };
+  const cache = useQueryClient();
+  const refreshVersions = async () => {
+    await Promise.all(['item', 'streams', 'stream-choice', 'local-copies', 'browse', 'home'].map(key =>
+      cache.invalidateQueries({ queryKey: [key] })));
+    await refetchBin();
+  };
+
   const handleBatchRecycle = async () => {
     if (selectedSourceIds.length === 0 || batchBusy) return;
     if (
@@ -214,7 +231,7 @@ const CleanupSections: React.FC = () => {
       pushToast(parts.join(' · ') || '批量处理完成', res.recycled_count > 0 ? 'accent' : 'info');
       setSelectedSourceIds([]);
       await refetchRed();
-      await refetchBin();
+      await refreshVersions();
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '批量移入失败', 'danger');
     } finally {
@@ -488,7 +505,7 @@ const CleanupSections: React.FC = () => {
                                     pushToast('已安全移入同卷回收站，可随时一键还原', 'accent');
                                   }
                                   await refetchRed();
-                                  await refetchBin();
+                                  await refreshVersions();
                                 } catch (e) {
                                   pushToast(e instanceof Error ? e.message : '移入回收站失败（请检查该目录是否为只读挂载）', 'danger');
                                 }
@@ -539,14 +556,17 @@ const CleanupSections: React.FC = () => {
                 className="text-rose-300"
                 onClick={async () => {
                   if (!window.confirm(`确认彻底删除回收站中的全部 ${binItems.length} 个文件以释放硬盘空间？此操作不可恢复。`)) return;
-                  const r = await purgeRecycleBinV1();
-                  pushToast(
-                    r.read_only_blocked
-                      ? '部分文件所在磁盘为只读挂载，请在宿主机手动清理'
-                      : `已清空 ${r.purged} 个文件，释放 ${r.freed_gb} GB`,
-                    r.read_only_blocked ? 'danger' : 'accent',
-                  );
-                  await refetchBin();
+                  try {
+                    const r: { ok?: boolean; purged?: number; freed_gb?: number | string; read_only_blocked?: boolean } = await purgeRecycleBinV1();
+                    const purged = Number(r?.purged || 0);
+                    if (r?.read_only_blocked) pushToast('部分文件所在磁盘为只读挂载，请在宿主机手动清理', 'danger');
+                    else if (r?.ok && purged > 0) pushToast(`已清空 ${purged} 个文件，释放 ${r.freed_gb ?? 0} GB`, 'accent');
+                    else pushToast('未能彻底清空文件，请检查权限、磁盘和回收记录', 'danger');
+                  } catch {
+                    pushToast('彻底清空失败，请检查权限、磁盘和回收记录', 'danger');
+                  } finally {
+                    await refreshVersions();
+                  }
                 }}
               >
                 <Trash2 className="w-3 h-3" /> 清空回收站释放空间
@@ -570,9 +590,18 @@ const CleanupSections: React.FC = () => {
                   <GlassCapsule
                     size="sm"
                     onClick={async () => {
-                      await restoreRecycledFile(Number(r.id));
+                      try {
+                        const result = await restoreRecycledFile(Number(r.id));
+                        if (!result.ok) {
+                          pushToast(String(result.reason_human || '还原未完成，请核对原目录。'), 'danger');
+                          return;
+                        }
+                      } catch (err) {
+                        pushToast(err instanceof Error ? err.message : '还原失败，已保留原记录。', 'danger');
+                        return;
+                      }
                       pushToast('已原地还原文件', 'accent');
-                      await refetchBin();
+                      await refreshVersions();
                       await refetchRed();
                     }}
                   >
@@ -583,12 +612,16 @@ const CleanupSections: React.FC = () => {
                     className="text-rose-300"
                     onClick={async () => {
                       if (!window.confirm('确认彻底删除该文件以释放空间？此操作不可恢复。')) return;
-                      const res = await purgeRecycleBinV1(Number(r.id));
-                      pushToast(
-                        res.read_only_blocked ? '该目录为只读挂载，暂无法彻底删除' : '已彻底删除并释放空间',
-                        res.read_only_blocked ? 'danger' : 'accent',
-                      );
-                      await refetchBin();
+                      try {
+                        const res: { ok?: boolean; purged?: number; freed_gb?: number | string; read_only_blocked?: boolean } = await purgeRecycleBinV1(Number(r.id));
+                        if (res?.read_only_blocked) pushToast('该目录为只读挂载，暂无法彻底删除', 'danger');
+                        else if (res?.ok && Number(res.purged || 0) > 0) pushToast('已彻底删除并释放空间', 'accent');
+                        else pushToast('未能彻底删除该文件，请检查权限、磁盘和回收记录', 'danger');
+                      } catch {
+                        pushToast('彻底删除失败，请检查权限、磁盘和回收记录', 'danger');
+                      } finally {
+                        await refreshVersions();
+                      }
                     }}
                   >
                     <Trash2 className="w-3 h-3" /> 彻底删除

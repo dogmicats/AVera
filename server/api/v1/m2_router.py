@@ -195,19 +195,19 @@ class TranslatePolicyPayload(BaseModel):
 
 class RecyclePayload(BaseModel):
     source_id: int
-    confirmed: bool = False
+    confirmed: bool = Field(False, strict=True)
     reason: str = "quality_upgrade"
 
 
 class RecycleBatchPayload(BaseModel):
     source_ids: list[int] = Field(..., min_length=1, max_length=500)
-    confirmed: bool = False
+    confirmed: bool = Field(False, strict=True)
     reason: str = "quality_upgrade"
 
 
 class RemoveItemSourcePayload(BaseModel):
     mode: Literal["record_only", "recycle_file"] = "record_only"
-    confirmed: bool = False
+    confirmed: bool = Field(False, strict=True)
 
 
 def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, Any]:
@@ -785,7 +785,7 @@ def build_m2_router() -> APIRouter:
     @router.get("/quality/redundant")
     def quality_redundant(
         include_protected: bool = Query(default=False),
-        _user: AuthPrincipal = Depends(require_user),
+        _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.quality.scan_redundant_versions(include_plugin_protected=include_protected)
@@ -828,6 +828,8 @@ def build_m2_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="存储不可用，请核对文件与挂载状态。") from exc
         if res.get("removed"):
             _refresh_catalog(ctx, [str(res.get("canonical_key") or "")])
             ctx._home_snapshot_cache.clear()
@@ -847,6 +849,8 @@ def build_m2_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="移入未完成，请核对目录和挂载状态。") from exc
 
     @router.post("/quality/recycle-batch")
     def quality_recycle_batch(
@@ -877,8 +881,12 @@ def build_m2_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.quality.restore_from_recycle_bin(recycle_id)
+        except (ValueError, FileExistsError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="还原未完成，请核对原位置及回收站。") from exc
 
     @router.delete("/quality/recycle-bin/{recycle_id}")
     def quality_recycle_purge_one(
@@ -886,13 +894,19 @@ def build_m2_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.quality.purge_recycle_bin(recycle_id)
+        try:
+            return ctx.quality.purge_recycle_bin(recycle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/quality/recycle-bin/purge")
     def quality_recycle_purge_all(
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.quality.purge_recycle_bin(None)
+        try:
+            return ctx.quality.purge_recycle_bin(None)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return router

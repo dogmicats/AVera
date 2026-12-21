@@ -360,6 +360,21 @@ export const DetailPage: React.FC = () => {
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
+  React.useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    let ch: BroadcastChannel | null = null;
+    try {
+      ch = new BroadcastChannel('avera-file-recycle');
+      ch.onmessage = (ev) => {
+        if (ev.data !== 'version-changed') return;
+        void qc.invalidateQueries({ queryKey: ['item', metaId] });
+        void qc.invalidateQueries({ queryKey: ['streams', metaId] });
+        void qc.invalidateQueries({ queryKey: ['stream-choice', metaId] });
+        void qc.invalidateQueries({ queryKey: ['local-copies'] });
+      };
+    } catch { return; }
+    return () => { try { if (ch) { ch.onmessage = null; ch.close(); } } catch { /* ignore */ } };
+  }, [qc, metaId]);
   const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser, bossMode, captureSession, refreshAuthMe } = useApp();
   const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
@@ -977,6 +992,13 @@ export const DetailPage: React.FC = () => {
       duration: fact ? fact.seconds ?? 0 : Number(st?.duration || file?.duration || source?.duration_sec || 0),
     };
   };
+
+  const isOfflineVersion = (st: StreamItem) => {
+    const meta = getSourceDisplayMeta(resolveStrictSourceId(st.file_id, st.key), st.key);
+    const online = meta.fact?.online ?? meta.file?.is_online ?? meta.source?.is_online;
+    return online != null && !online;
+  };
+  const onlineVersionCount = playableStreams.filter(st => !isOfflineVersion(st)).length;
 
   const resolveLinkedSourceLabel = (
     fileId?: number,
@@ -2970,7 +2992,7 @@ export const DetailPage: React.FC = () => {
           <div id="item-files" />
           <SectionHeader
             title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
-            badge={`${streams.length || detail.files?.length || 0} ${hasSegmentedParts ? '份' : '个'}`}
+            badge={`${findSource || hasSegmentedParts ? playableStreams.length : onlineVersionCount} ${hasSegmentedParts ? '份' : '个'}`}
             subtitle={filesSectionSubtitle}
             action={
               canManageLocalCopies && !transport.isDemoMode() ? (
@@ -3048,7 +3070,7 @@ export const DetailPage: React.FC = () => {
               const isCopyConfirmOpen = copyConfirmSourceId === copySourceId && canSaveToLocal;
               const canRemoveVersion = Boolean(isAdmin && !transport.isDemoMode() && copySourceId > 0);
               const isDeleteConfirmOpen = canRemoveVersion && deleteConfirmSourceId === copySourceId;
-              const isSourceOffline = Boolean(sourceMeta.fact && !sourceMeta.fact.online);
+              const isSourceOffline = isOfflineVersion(st);
               const versionShortLabel = sourceMeta.displayTitle || label || `版本 #${copySourceId}`;
               const copyConfirmFallbackLabel =
                 hasSegmentedParts && label && label !== sourceMeta.displayTitle && label !== '已授权在线片源'
@@ -3114,7 +3136,7 @@ export const DetailPage: React.FC = () => {
                       {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {momentMs !== null && momentSec !== null ? (
+                      {!isSourceOffline && momentMs !== null && momentSec !== null ? (
                         <PrimaryCta
                           size="sm"
                           onClick={() => {
@@ -3132,32 +3154,34 @@ export const DetailPage: React.FC = () => {
                           <Copy className="w-3 h-3" /> 复制路径
                         </GlassCapsule>
                       )}
-                      {canContinueVer ? (
+                      {!isSourceOffline && <>
+                        {canContinueVer ? (
+                          <GlassCapsule
+                            size="sm"
+                            active
+                            onClick={() => {
+                              navigate(`/play/${detail.id}?t=${verPosSec}&key=${encodeURIComponent(st.key)}`);
+                            }}
+                          >
+                            <Play className="w-3 h-3 fill-current" /> 继续 {formatTime(verPosSec)}
+                          </GlassCapsule>
+                        ) : null}
                         <GlassCapsule
                           size="sm"
-                          active
                           onClick={() => {
-                            navigate(`/play/${detail.id}?t=${verPosSec}&key=${encodeURIComponent(st.key)}`);
+                            void saveStreamChoice(detail.id, st.key);
+                            navigate(playFromStartUrl);
                           }}
                         >
-                          <Play className="w-3 h-3 fill-current" /> 继续 {formatTime(verPosSec)}
+                          <Play className="w-3 h-3" /> {sourceMeta.isPart ? '播放此段' : '播放此版'}
                         </GlassCapsule>
-                      ) : null}
-                      <GlassCapsule
-                        size="sm"
-                        onClick={() => {
-                          void saveStreamChoice(detail.id, st.key);
-                          navigate(playFromStartUrl);
-                        }}
-                      >
-                        <Play className="w-3 h-3" /> {sourceMeta.isPart ? '播放此段' : '播放此版'}
-                      </GlassCapsule>
-                      <a
-                        href={buildExternalPlayerUri('mpv', streamAbs)}
-                        className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
-                      >
-                        mpv://
-                      </a>
+                        <a
+                          href={buildExternalPlayerUri('mpv', streamAbs)}
+                          className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
+                        >
+                          mpv://
+                        </a>
+                      </>}
                       {canSaveToLocal ? (
                         <GlassCapsule
                           size="sm"
