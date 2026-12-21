@@ -46,13 +46,13 @@ export function TransferIntent({
 
   return (
     <div className="space-y-1 break-words text-xs leading-5">
-      <div className="flex flex-wrap items-baseline gap-1 font-medium text-[var(--ink)]">
+      <div hidden={!(booked || historical || service || folder)} className="flex flex-wrap items-baseline gap-1 font-medium text-[var(--ink)]">
         {historical && <span className="font-normal text-[var(--text-dim)]">提交时去向：</span>}
-        <span>{service || '未选服务'}</span>
-        <span aria-hidden="true" className="text-[var(--text-dim)]">→</span>
-        <span className={folder ? 'text-[var(--ink)]' : 'text-[var(--gold)]'}>
-          {folder || '未选文件夹'}
-        </span>
+        {(booked || historical || service || folder) && <>
+          <span>{service || '未选服务'}</span>
+          <span aria-hidden="true" className="text-[var(--text-dim)]">→</span>
+          <span className={folder ? 'text-[var(--ink)]' : 'text-[var(--gold)]'}>{folder || '未选文件夹'}</span>
+        </>}
         {historical && marksText && (
           <span className="font-normal text-[var(--text-dim)]">· {marksText}</span>
         )}

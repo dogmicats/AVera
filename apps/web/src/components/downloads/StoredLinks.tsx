@@ -92,13 +92,13 @@ function previewServiceBadge(state?: string): { label: string; danger: boolean }
   }
 }
 
-function formatTime(raw: string): string {
+function formatTime(raw: string, withYear = false): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   const dt = new Date(trimmed);
-  if (Number.isNaN(dt.getTime())) return trimmed;
+  if (Number.isNaN(dt.getTime())) return withYear ? '' : trimmed;
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${dt.getMonth() + 1}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  return withYear ? `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}` : `${dt.getMonth() + 1}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
 function formatTitle(title: string, number: string): { code: string | null; text: string } {
@@ -164,6 +164,20 @@ export function StoredLinks({
   const operation = useRef(0);
   const bossRef = useRef(isBossMode);
   bossRef.current = isBossMode;
+  const previewBoxRef = useRef<HTMLDivElement | null>(null);
+  const previewScrollKeyRef = useRef('');
+  const previewKey = preview ? `${preview.mode}:${preview.links.map((l) => l.id).join(',')}:${preview.loading ? 0 : 1}` : '';
+  useEffect(() => {
+    if (!previewKey) { previewScrollKeyRef.current = ''; return; }
+    if (isBossMode || document.hidden || previewScrollKeyRef.current === previewKey) return;
+    previewScrollKeyRef.current = previewKey;
+    const el = previewBoxRef.current;
+    if (!el) return;
+    const { top, bottom } = el.getBoundingClientRect();
+    if (top < 76 || bottom > window.innerHeight - 94) {
+      el.scrollIntoView({ block: top < 76 ? 'start' : 'nearest', inline: 'nearest' });
+    }
+  }, [previewKey, isBossMode]);
 
   const usableProviders = useMemo(() => providers.filter(isProviderUsable), [providers]);
 
@@ -572,20 +586,24 @@ export function StoredLinks({
     }
   };
 
-  const handleConfirmSingle = async () => {
+  const handleConfirmSingle = async (confirmHistory = false) => {
     if (!preview || preview.mode !== 'single' || preview.loading || actionLockRef.current || !authUser || isBossMode) {
       return;
     }
     const item = preview.items[0];
     const draft = preview.drafts[0];
     const link = preview.links[0];
-    if (!item || !draft || !link || !item.can_confirm || link.submitted) return;
+    const allowHistory = Boolean(
+      confirmHistory && item && !item.can_confirm && item.history_review && !item.existing &&
+      item.provider?.trim() && item.service?.trim() && item.folder?.trim() && item.revision?.trim(),
+    );
+    if (!item || !draft || !link || link.submitted || (!item.can_confirm && !allowHistory)) return;
 
     const isSameSession = captureSession();
     actionLockRef.current = true;
     setBusyOp('confirm');
     try {
-      const { created, task } = await confirmSelection(draft, item.revision);
+      const { created, task } = await confirmSelection(draft, item.revision, allowHistory);
       if (!mountedRef.current || !isSameSession() || bossRef.current) return;
       setPreview(null);
       transfersChanged();
@@ -601,9 +619,15 @@ export function StoredLinks({
         );
       }
       void fetchLinks(appliedQuery, offset);
-    } catch {
-      if (!mountedRef.current || !isSameSession()) return;
-      pushToast('未能确认提交结果，请先核对队列，不要重复发送', 'danger');
+    } catch (err: unknown) {
+      if (!mountedRef.current || !isSameSession() || bossRef.current) return;
+      previewSeqRef.current += 1;
+      setPreview(null);
+      const status = typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number' ? (err as { status: number }).status : 0;
+      const msg = status === 409 ? '所选链接或任务状态已变化，请重新预览后再确认'
+        : status === 403 ? '当前账号无权执行该操作' : '未能确认提交结果，请先核对队列，不要重复发送';
+      pushToast(msg, 'danger');
+      void fetchLinks(appliedQuery, offset);
     } finally {
       actionLockRef.current = false;
       if (mountedRef.current) setBusyOp(null);
@@ -625,17 +649,16 @@ export function StoredLinks({
   const singlePreview = preview?.mode === 'single' ? preview.items[0] : undefined;
   const singleLink = preview?.mode === 'single' ? preview.links[0] : undefined;
   const singleProviderId = preview?.mode === 'single' ? preview.drafts[0]?.provider || '' : '';
-  const canConfirmSingle = Boolean(
-    preview &&
-      preview.mode === 'single' &&
-      !preview.loading &&
-      !preview.error &&
-      !folderPickerOpen &&
-      singlePreview?.can_confirm &&
-      singleLink &&
-      !singleLink.submitted &&
-      busyOp === null,
+  const singleReady = Boolean(
+    preview && preview.mode === 'single' && !preview.loading && !preview.error &&
+    !folderPickerOpen && singlePreview && singleLink && !singleLink.submitted && busyOp === null,
   );
+  const canConfirmHistory = Boolean(
+    singleReady && singlePreview && !singlePreview.can_confirm && singlePreview.history_review &&
+    !singlePreview.existing && singleProviderId && singlePreview.provider?.trim() &&
+    singlePreview.service?.trim() && singlePreview.folder?.trim() && singlePreview.revision?.trim(),
+  );
+  const canConfirmSingle = Boolean(singleReady && singlePreview?.can_confirm);
 
   return (
     <section aria-label="已存链接" className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-4">
@@ -886,7 +909,7 @@ export function StoredLinks({
 
       {/* Preview / Single-item confirm drawer */}
       {preview && (
-        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-3 text-xs">
+        <div ref={previewBoxRef} className="scroll-mt-20 scroll-mb-24 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="font-semibold text-[var(--ink)]">
               {preview.mode === 'single'
@@ -962,7 +985,7 @@ export function StoredLinks({
 
           {/* Per-item preview details */}
           {preview.items.length > 0 && (
-            <div className="space-y-2 max-h-60 overflow-y-auto">
+            <div className={preview.mode === 'multi' ? 'space-y-2 max-h-60 overflow-y-auto' : 'space-y-2'}>
               {preview.items.map((item, idx) => {
                 const { code, text } = formatTitle(item.title, item.number);
                 return (
@@ -1020,10 +1043,14 @@ export function StoredLinks({
                       )}
                     </div>
 
-                    <TransferIntent value={item} />
-
+                    {(item.service?.trim() || item.folder?.trim()) && <TransferIntent value={item} />}
                     {item.note && (
                       <p className="text-[11px] text-[var(--gold)] break-words">{item.note}</p>
+                    )}
+                    {item.history_review && (
+                      <p className="text-[11px] text-[var(--text-dim)]">
+                        本库记录时间：{formatTime(item.history_review.observed_at || '', true) || '未知'}
+                      </p>
                     )}
 
                     {/* Single-item destination choice (bound destinations + one-time folder picker) */}
@@ -1116,15 +1143,17 @@ export function StoredLinks({
             <span className="text-[11px] text-[var(--text-dim)]">
               {preview.mode === 'multi'
                 ? '多选预览仅核对去向，请对单条逐一确认加入。'
-                : !dispatchEnabled && !restricted
-                  ? '确认后仅排队，开启发送后才会下载。'
-                  : '仅加入当前这一条，一分钟内可撤回。'}
+                : singlePreview && !singlePreview.can_confirm && !singlePreview.history_review
+                  ? '当前不可提交，未发送任何任务。'
+                  : !dispatchEnabled && !restricted
+                    ? '确认后仅排队，开启发送后才会下载。'
+                    : '仅加入当前这一条，一分钟内可撤回。'}
             </span>
             {preview.mode === 'single' && (
               <button
                 type="button"
-                disabled={!canConfirmSingle}
-                onClick={() => void handleConfirmSingle()}
+                disabled={!(canConfirmSingle || canConfirmHistory)}
+                onClick={() => void handleConfirmSingle(canConfirmHistory)}
                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-45"
               >
                 {busyOp === 'confirm' ? (
@@ -1135,9 +1164,11 @@ export function StoredLinks({
                 <span>
                   {busyOp === 'confirm'
                     ? '确认中'
-                    : !dispatchEnabled && !restricted
-                      ? '加入下载中心（仅排队）'
-                      : '加入下载中心'}
+                    : canConfirmHistory
+                      ? '已核对旧记录，确认重新发送'
+                      : !dispatchEnabled && !restricted
+                        ? '加入下载中心（仅排队）'
+                        : '加入下载中心'}
                 </span>
               </button>
             )}

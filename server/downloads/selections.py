@@ -156,8 +156,12 @@ class Selections:
             and task["origin"] == "saved"
             and task["source_ref"].startswith("saved:")
         )
+        is_completed_pool_link = (
+            proof is not None and proof["pool_item_id"] > 0 and task["origin"] == "saved"
+            and task["source_ref"].startswith("saved:")
+        )
         if (not grant or not proof or proof["grant_id"] != grant["grant_id"]
-                or not (is_pool or is_sniff_saved)
+                or not (is_pool or is_sniff_saved or is_completed_pool_link)
                 or task["target_mark"] or task["upgrade_grant"] or task["migration_hold"]):
             return "selection_permission"
         if (any(task[k] != proof[k] for k in ("destination_key", "canonical_key"))
@@ -176,12 +180,20 @@ class Selections:
                 return "selection_wait"
             if submitted:
                 return ""
-            if is_pool:
+            if is_pool or is_completed_pool_link:
+                if is_completed_pool_link and not c.execute(
+                    "SELECT 1 FROM download_saved_links WHERE user_id=? AND id=? AND pool_item_id=? "
+                    "AND canonical_key=? AND uri=? AND resource_id=?",
+                    (uid, task["source_ref"][6:], proof["pool_item_id"], task["canonical_key"],
+                     task["uri"], task["resource_id"]),
+                ).fetchone():
+                    return "selection_changed"
                 pool = c.execute(
                     "SELECT meta_json FROM subscription_pool_items i WHERE i.id=? AND i.user_id=? "
-                    "AND i.canonical_key=? AND i.decision='wanted' AND NOT EXISTS (SELECT 1 FROM tombstone_ledger t "
+                    "AND i.canonical_key=? AND i.decision=? AND NOT EXISTS (SELECT 1 FROM tombstone_ledger t "
                     "WHERE t.user_id=i.user_id AND t.canonical_key=i.canonical_key)",
-                    (proof["pool_item_id"], uid, task["canonical_key"]),
+                    (proof["pool_item_id"], uid, task["canonical_key"],
+                     "fulfilled" if is_completed_pool_link else "wanted"),
                 ).fetchone()
                 if not pool:
                     return "selection_changed"

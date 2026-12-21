@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import parse_qsl, unquote
 
 from server.db.canonical import extract_version_tags
@@ -31,6 +31,7 @@ class Resource:
     catalog_id: int | None = None
     conflict: bool = False
     sniff_verified: bool = False
+    fulfilled: bool = False
 
 
 def file_marks(name: str, tags=(), subtitles=False) -> tuple[str, ...]:
@@ -258,6 +259,16 @@ class Shelf:
     def resolve(self, c, uid, link_id, restricted):
         row = self._rows(c, uid, [link_id])[0]
         if row["pool_item_id"]:
+            # A subscription can be satisfied by a different edition. Keep the
+            # completed subscription intact and inspect this exact bookmark.
+            pool = c.execute("SELECT canonical_key,decision FROM subscription_pool_items "
+                             "WHERE id=? AND user_id=?", (row["pool_item_id"], uid)).fetchone()
+            if pool and pool["decision"] == "fulfilled":
+                if row["canonical_key"] != pool["canonical_key"] or q.resource_key(row["uri"]) != row["resource_id"]:
+                    raise ValueError("原作品或链接已变化，请重新核对。")
+                saved = resolve(c, uid, row["uri"], row["canonical_key"], row["source"], row["title"],
+                                item_id=row["pool_item_id"], catalog_id=row["catalog_id"])
+                return replace(saved, fulfilled=True)
             selected = pool_resource(c, uid, row["pool_item_id"], row["uri"], sending=True)
             if selected.key != row["canonical_key"]:
                 raise ValueError("原作品有变化。")

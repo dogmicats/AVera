@@ -125,14 +125,19 @@ def prior_stages(c, uid, keys, active):
             for k in set(result).union(active).intersection(keys)}
 
 
-def guard_history(c, uid, key, hints=None):
+def pending_history(c, uid, key, hints=None):
+    """Return exactly the prior-only stage that blocks a new work choice."""
     if not key or c.execute("SELECT 1 FROM work_decisions WHERE user_id=? AND canonical_key=?",
                             (uid, key)).fetchone():
-        return
+        return ""
     if c.execute("SELECT 1 FROM subscription_pool_items WHERE user_id=? AND canonical_key=? AND "
                  "decision NOT IN ('new','pending','upgrade_available')", (uid, key)).fetchone():
-        return
-    if prior_stages(c, uid, {key}, hints or {}).get(key):
+        return ""
+    return prior_stages(c, uid, {key}, hints or {}).get(key, "")
+
+
+def guard_history(c, uid, key, hints=None):
+    if pending_history(c, uid, key, hints):
         raise ValueError("已有历史决定或回执，请先核对原记录。未再次提交。")
 
 

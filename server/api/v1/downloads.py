@@ -172,6 +172,7 @@ class SelectionDraft(_Payload):
 
 class PoolPick(SelectionDraft):
     plan_revision: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+    confirm_history: bool = False
 
 
 class PreviewList(_Payload):

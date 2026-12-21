@@ -422,6 +422,7 @@ export interface SelectionPreview extends DownloadIntent {
   revision: string; can_confirm: boolean; note: string; title: string; number: string;
   provider: string; folder_key: string; existing: boolean;
   can_choose_folder?: boolean; service_state?: string; auto_submit?: boolean;
+  history_review?: { stage: 'queued' | 'verify'; observed_at: string };
   destinations: { key: string; name: string; label: string }[];
 }
 export const saveLink = (item: SaveLink) =>
@@ -432,8 +433,8 @@ export const copyStoredLinks = (ids: string[]) => send<{ uris: string[] }>('/lin
 export const removeStoredLinks = (ids: string[]) => send<{ removed: number }>('/links/remove', { ids });
 export const previewDownloads = (picks: SelectionDraft[]) =>
   send<{ items: SelectionPreview[]; groups: {service: string; folder: string; count: number}[] }>('/preview', { picks });
-export const confirmSelection = (draft: SelectionDraft, revision: string) =>
-  send<{ created: boolean; task: DownloadTask }>('/selections', { ...draft, plan_revision: revision });
+export const confirmSelection = (draft: SelectionDraft, revision: string, confirmHistory = false) =>
+  send<{ created: boolean; task: DownloadTask }>('/selections', { ...draft, plan_revision: revision, ...(confirmHistory ? { confirm_history: true } : {}) });
 
 export interface FolderRule {
   key: string; source?: string; decision?: string; purpose?: string; marks: string[];

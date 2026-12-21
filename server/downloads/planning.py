@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import time
@@ -14,7 +15,58 @@ from server.downloads.links import Resource, pool_resource, filename, file_marks
 from server.downloads.providers import BOUND, DEFAULT_DIRECTORY, Unavailable, account, destination
 from server.downloads.selections import protocol
 from server.downloads.upgrades import _operator
+from server.ingest import work_index
 from server.ingest.pool import _RADAR_CHANNELS
+from server.ingest.source_clues import chosen_resource
+
+
+def _preview_reason(error):
+    """Only application messages are public. Parsers can include a URI or a rejected secret."""
+    if isinstance(error, Unavailable):
+        return "原服务暂不可用，请检查已连接的工具。"
+    detail = str(error).strip()
+    if detail in {
+        "请重新选择订阅条目。", "请先核对原条目。", "原作品有变化。", "原作品或链接已变化，请重新核对。",
+        "所选链接已变化，请刷新后重新选择。", "链接或访问范围已变化。", "请重新选择要操作的链接。",
+        "资源名称有冲突，请确认文件。", "资源格式无效或包含不同的内容标识，请重新选择。",
+        "请提供可识别的作品编号。", "请选择有效的资源。", "请重新确认所选资源和服务。",
+        "当前服务不支持此链接类型，请选择兼容服务。", "请选择该账号已经绑定的目录。",
+        "本次文件夹不能与预设位置同时选择。", "文件夹或服务已变化，请重新选择。",
+        "原接收服务已变化，请重新选择服务。", "请回到订阅池重新确认。",
+        "此服务只接受从订阅池或资源嗅探逐条确认的链接。", "请由原管理员核对版本授权。",
+        "已有历史决定或回执，请先核对原记录。未再次提交。",
+    }:
+        return detail
+    if isinstance(error, PermissionError):
+        return "当前账号或来源没有发送权限，请核对所选服务。"
+    return "原资源或目录已变化，请重新选择。"
+
+
+def _review_evidence(c, uid, key, prior, stage):
+    """Bind the preview to the exact evidence. Observation time is not a delivery receipt."""
+    rows = c.execute(
+        "SELECT reference,stage,observed_at FROM work_prior_choices "
+        "WHERE user_id=? AND canonical_key=? ORDER BY reference", (uid, key),
+    ).fetchall()
+    facts = [(r[0], r[1], r[2]) for r in rows]
+    active = []
+    for row in (prior or {}).get(key, ()):
+        kind = work_index.historical_stage([row])
+        if kind:
+            stamp = row.get("observed_at")
+            active.append((str(row["reference"]), kind, stamp if isinstance(stamp, str) else ""))
+    observed = []
+    for _, kind, stamp in facts + active:
+        if kind != stage:
+            continue
+        try:
+            value = datetime.fromisoformat(stamp)
+            if value.tzinfo is not None:
+                observed.append(value.astimezone(timezone.utc))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    when = max(observed).isoformat().replace("+00:00", "Z") if observed else ""
+    return when, digest(facts, sorted(active), work_index.current_revision(c, uid, key))
 
 
 @dataclass(frozen=True)
@@ -126,7 +178,7 @@ class Planning:
                 (uid, protocol(res.uri)),
             ).fetchone()
             if not saved or saved[0] != pid:
-                raise ValueError
+                raise ValueError("原接收服务已变化，请重新选择服务。")
             if not entry or entry["plugin_id"] != saved[1]:
                 raise Unavailable
         if not q.matches(c, uid, pid, entry):
@@ -153,7 +205,7 @@ class Planning:
                 (uid, json.dumps(ids), uid, json.dumps(saved)))]
         return history(uid, keys)
 
-    def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="", prior=None,
+    def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="", prior=None, single=True,
              use_route=False, selection_revision="", folder_key="", once_folder_id="", session=None):
         _operator()
         if link_id:
@@ -164,8 +216,13 @@ class Planning:
             if not item_id or not selected_uri:
                 raise ValueError
             res = pool_resource(c, uid, item_id, selected_uri, sending=True)
-        from server.ingest.work_index import guard_history
-        guard_history(c, uid, res.key, prior)
+        # The ordinary pool route keeps its original history veto. A saved
+        # bookmark can show a review action only after all other checks pass.
+        history = ""
+        if link_id:
+            history = work_index.pending_history(c, uid, res.key, prior)
+        else:
+            work_index.guard_history(c, uid, res.key, prior)
         self.center.links.check(uid, res)
         proof, slot, entry, approval = self._service(c, uid, provider, res, use_route, selection_revision, entries)
         seen = editions.inspect(self.center, uid, res.key, res.marks)
@@ -185,7 +242,8 @@ class Planning:
             route.update(folder_key="", folder=label, destination_label="本次文件夹", rule="仅本次指定",
                          revision=digest(route["revision"], token), needs_review=False)
         rk = q.resource_key(res.uri)
-        ref = f"pool:{res.item_id}" if res.item_id else "saved:" + link_id
+        pool_order = bool(res.item_id and not res.fulfilled)
+        ref = f"pool:{res.item_id}" if pool_order else "saved:" + link_id
         backup = order_routes.backup_for(self.center, c, uid, approval, facts) if (
             proof and not once_folder_id and not folder_key and route["folder"]) else None
         status = ""
@@ -195,6 +253,8 @@ class Planning:
             status = "作品或文件版本有冲突，请先核实原链接。"
         elif seen.present:
             status = seen.description + "，不会重复提交。"
+            if link_id:
+                status = "片库已有该版本" + ("" if seen.online else "，暂时离线") + "，不会重复提交。"
         elif route["needs_review"]:
             status = route["rule"]
         elif c.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
@@ -202,29 +262,68 @@ class Planning:
             status = "请先核对之前的忽略记录。"
         elif q.old_receipt(c, uid, q.work_key(res.key), rk):
             status = "已有接收记录，请先核对原回执。"
+        elif res.fulfilled:
+            # A bookmark never substitutes for a withdrawn source or a grant.
+            row = c.execute("SELECT meta_json FROM subscription_pool_items WHERE user_id=? AND id=? "
+                            "AND canonical_key=? AND decision='fulfilled'", (uid, res.item_id, res.key)).fetchone()
+            if not row:
+                raise ValueError("原作品有变化。")
+            chosen_resource(c, uid, res.key, json.loads(row[0] or "{}"), uri=res.uri)
         existing = False
         if res.key:
             for old in c.execute(
                 "SELECT * FROM download_tasks WHERE user_id=? AND state!='cancelled' AND "
                 "(work_key=? OR resource_id=? OR (origin=? AND source_ref=?))",
-                (uid, q.work_key(res.key), rk, "pool" if res.item_id else "saved", ref),
+                (uid, q.work_key(res.key), rk, "pool" if pool_order else "saved", ref),
             ):
-                if (old["state"] == "completed" and seen.item_id and old["item_id"] == seen.item_id and
+                if (not history and old["state"] == "completed" and seen.item_id and old["item_id"] == seen.item_id and
                         old["work_key"] == q.work_key(res.key) and old["resource_id"] != rk and
                         old["source_ref"] != ref and not old["migration_hold"]):
                     continue
                 existing = True
-                status = "已有关联任务，请到下载中心核对。不会改投或重复发送。"
+                if not seen.present:
+                    status = "已有关联任务，请到下载中心核对。不会改投或重复发送。"
+        review = None
+        evidence = ""
+        allow_folder = not status or route["needs_review"]
+        if history and not status:
+            if history in ("queued", "verify"):
+                label = "已排队" if history == "queued" else "待核对"
+                inventory = "当前片库暂无该版本" if seen.item_id else "当前片库暂无文件"
+                status = f"旧版曾记录为{label}，{inventory}。旧记录无法证明是否已发送，请先核对原接收服务，避免重复扣额。"
+                if not single:
+                    status += "需要重新发送时，请单独预览这一条。"
+                elif state not in BOUND or not route["folder"]:
+                    status += "请先连接服务并选好文件夹。"
+                else:
+                    when, evidence = _review_evidence(c, uid, res.key, prior, history)
+                    review = dict(stage=history, observed_at=when)
+            elif history == "ignored":
+                status = "旧版曾忽略这部作品，请先核对之前的忽略记录。"
+            else:
+                status = "旧版记录有冲突，请先核对原记录。未再次提交。"
         result = dict(source=res.source, decision=DECISIONS["selected"], purpose=PURPOSES[purpose],
                       marks=list(res.marks), library=seen.description, title=res.title, number=res.key,
                       provider=provider, existing=existing or seen.present, can_confirm=not status, **route)
         result.update(protocol=protocol(res.uri), service_state=state,
-                      can_choose_folder=state in BOUND and (not status or route["needs_review"]) and not existing,
+                      can_choose_folder=state in BOUND and allow_folder and not existing,
                       auto_submit=bool(self.center.dispatch.enabled or proof))
         result["explanation"] = explain(result["purpose"], result["marks"], result["rule"], result["protocol"])
+        if res.fulfilled and seen.item_id and not status:
+            result["explanation"] = "片库已有其他版本。" + result["explanation"] + "原订阅仍为已完成。"
+        if link_id and status and not review:
+            # A blocked preview should not describe a transfer as if it will
+            # run. Allow a folder correction only when it can actually help.
+            result["explanation"] = ""
+            if not result["can_choose_folder"] and not route["needs_review"]:
+                result["destinations"] = []
+            if seen.present:
+                result["purpose"] = ""
         if not result["folder"]:
             result["explanation"] = result["explanation"].removesuffix("使用默认文件夹。")
-        if backup and not status:
+        if review:
+            result["history_review"] = review
+        if backup and (not status or review):
             result["fallback"] = order_routes.backup_note(backup)
         if status:
             result["note"] = status
@@ -245,6 +344,8 @@ class Planning:
         result["revision"] = digest(uid, res.key, res.item_id, link_id, res.catalog_id, ref,
                                     hashlib.sha256(res.uri.encode()).hexdigest(), proof, slot, use_route,
                                     selection_revision, seen.item_id, result, backup)
+        if review:
+            result["revision"] = digest(result["revision"], evidence, session)
         return Choice(res, provider, entry["plugin_id"], slot, proof, seen.item_id, result,
                       bool(link_id or folder_key or once_folder_id or seen.item_id or backup or route["rule"] != "对应的默认目录"), ref, approval, backup)
 
@@ -258,15 +359,11 @@ class Planning:
             q.check_user(c, uid)
             for pick in picks:
                 try:
-                    data = self.plan(c, uid, entries, session=session, prior=prior, **pick).result
+                    data = self.plan(c, uid, entries, session=session, prior=prior, single=len(picks) == 1, **pick).result
                 except (ValueError, PermissionError, Unavailable) as error:
                     if len(picks) == 1 and not pick.get("link_id"):
                         raise
-                    note = "原服务暂不可用，请检查已连接的工具。"
-                    if isinstance(error, PermissionError):
-                        note = "此账号只可从订阅池或资源嗅探确认发送。链接仍可在收藏中管理。"
-                    elif isinstance(error, ValueError):
-                        note = "原资源或目录已变化，请重新选择。"
+                    note = _preview_reason(error)
                     saved_meta = {}
                     if pick.get("link_id"):
                         try:
@@ -292,7 +389,7 @@ class Planning:
                 output.append(data)
         return dict(items=output, groups=[dict(service=s, folder=f, count=n) for (s, f), n in groups.items()])
 
-    def select(self, uid, *, plan_revision="", **pick):
+    def select(self, uid, *, plan_revision="", confirm_history=False, **pick):
         prior = self._prior(uid, [pick])
         entries = self.center.plugins.download_providers()
         with self.db.user_db() as c:
@@ -307,21 +404,26 @@ class Planning:
                     pick["folder_key"] = ""
             choice = self.plan(c, uid, entries, prior=prior, **pick)
             result = choice.result
+            reviewing = bool(result.get("history_review"))
+            if confirm_history is not reviewing or (reviewing and (not pick.get("link_id") or not plan_revision)):
+                raise ValueError("请单独预览并核对旧记录。")
             if plan_revision:
-                if result["revision"] != plan_revision or not result["can_confirm"]:
+                if result["revision"] != plan_revision or not (result["can_confirm"] or reviewing):
                     raise ValueError("预览已变化，请重新确认。")
             elif choice.exception or (not result["can_confirm"] and not result["existing"]):
                 raise ValueError("请先预览并确认本次选片。")
             res = choice.resource
             if choice.original and not plan_revision:
                 raise ValueError
-            origin = "pool" if res.item_id else "saved"
+            origin = "pool" if res.item_id and not res.fulfilled else "saved"
             accepted = q.enqueue(c, dict(
                 user_id=uid, canonical_key=res.key, title=res.title, source=origin, source_ref=choice.source_ref,
                 uri=res.uri, provider=choice.provider, destination_key=choice.slot,
             ), origin=origin, confirm_new=True, provider_plugin=choice.plugin_id, additional_copy=choice.original,
                provider_revision=entries[choice.provider].get("revision", ""))
             tid = accepted["task_id"]
+            if reviewing and (not accepted["created"] or accepted["state"] == "needs_review"):
+                raise ValueError("原任务或回执有变化，请重新核对。")
             work_revision = ""
             if accepted["created"]:
                 if choice.proof:
@@ -332,8 +434,7 @@ class Planning:
                     result = dict(result, folder_key=q.once_key(uid, choice.provider, ref, one))
                 record(c, uid, tid, result, choice.original, one)
                 order_routes.stamp(c, q.get_task(c, uid, tid), choice.proof, choice.approval, choice.backup)
-                if res.item_id:
-                    from server.ingest import work_index
+                if origin == "pool":
                     previous = work_index.before_choice(c, uid, res.key)
                     row = c.execute("SELECT channel FROM subscription_pool_items WHERE id=? AND user_id=?",
                                     (res.item_id, uid)).fetchone()
@@ -346,6 +447,11 @@ class Planning:
                     c.execute("UPDATE subscription_pool_items SET decision='wanted',updated_at=? WHERE id=? AND user_id=?",
                               (now, res.item_id, uid))
                     work_index.record(c, uid, res.key, res.item_id, "wanted", now, previous=previous)
+                    work_revision = work_index.current_revision(c, uid, res.key)
+                elif reviewing:
+                    # There may be no pool item at all for a saved resource.
+                    # Record a work decision, never manufacture a subscription.
+                    work_index.record(c, uid, res.key, 0, "wanted", utc_now_iso())
                     work_revision = work_index.current_revision(c, uid, res.key)
             task = q.present(q.get_task(c, uid, tid))
             display(c, uid, [task])
