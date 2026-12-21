@@ -15,6 +15,7 @@ import {
   READER_FONT_SIZES,
   READER_THEMES,
   toChineseChapterNum,
+  type ReaderClipMode,
   type ReaderLineHeight,
   type ReaderPrefs,
   type ReaderThemeId,
@@ -29,19 +30,15 @@ export const ReaderSettingsPopover: React.FC<{
   prefs: ReaderPrefs;
   theme: ReaderThemeSpec;
   hasClips: boolean;
-  clipsEnabled: boolean;
   isBookMode: boolean;
   onChange: (patch: Partial<ReaderPrefs>) => void;
-  onToggleClips: () => void;
   onClose: () => void;
 }> = ({
   prefs,
   theme,
   hasClips,
-  clipsEnabled,
   isBookMode,
   onChange,
-  onToggleClips,
   onClose,
 }) => {
   const sizeIdx = READER_FONT_SIZES.indexOf(prefs.fontSize);
@@ -61,7 +58,7 @@ export const ReaderSettingsPopover: React.FC<{
 
   return (
     <div
-      className="fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 mt-2.5 sm:w-[320px] rounded-2xl p-4 shadow-2xl z-50 space-y-4"
+      className="fixed inset-x-0 bottom-0 sm:inset-x-auto sm:bottom-auto sm:absolute sm:right-0 sm:mt-2.5 sm:w-[320px] rounded-t-3xl sm:rounded-2xl px-5 pt-5 pb-8 sm:p-4 shadow-2xl z-50 space-y-4 max-h-[82dvh] overflow-y-auto"
       style={{
         backgroundColor: theme.popoverBg,
         border: `1px solid ${theme.border}`,
@@ -239,19 +236,19 @@ export const ReaderSettingsPopover: React.FC<{
         </div>
       </div>
 
-      {/* 细节开关（图文交错 / 首行缩进 / 章节动图） */}
-      <div className="pt-2 space-y-2" style={{ borderTop: `1px solid ${theme.border}` }}>
+      {/* 细节开关（杂志环绕 / 顶图画廊 / 首行缩进 / 三档高清短动图） */}
+      <div className="pt-2 space-y-2.5" style={{ borderTop: `1px solid ${theme.border}` }}>
         {isBookMode ? (
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span style={{ color: theme.mutedColor }}>桌面端插画排布</span>
+            <span style={{ color: theme.mutedColor }}>桌面版式</span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => onChange({ layout: 'interleaved' })}
+                onClick={() => onChange({ layout: 'magazine' })}
                 className="px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer"
-                style={segBtn(prefs.layout === 'interleaved')}
+                style={segBtn(prefs.layout === 'magazine')}
               >
-                图文交错
+                杂志环绕
               </button>
               <button
                 type="button"
@@ -278,18 +275,32 @@ export const ReaderSettingsPopover: React.FC<{
         </div>
 
         {hasClips ? (
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5" style={{ color: theme.mutedColor }}>
-              <Film className="w-3.5 h-3.5" /> 章节动图
-            </span>
-            <button
-              type="button"
-              onClick={onToggleClips}
-              className="px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer"
-              style={segBtn(clipsEnabled)}
-            >
-              {clipsEnabled ? '动图开' : '动图关'}
-            </button>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1.5" style={{ color: theme.mutedColor }}>
+                <Film className="w-3.5 h-3.5" /> 高清短动图
+              </span>
+              <span className="text-[10.5px]" style={{ color: theme.faintColor }}>
+                无声 MP4
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {([
+                { id: 'off', label: '静帧纯享' },
+                { id: 'curated', label: '精选呼吸' },
+                { id: 'chapter', label: '每章主图' },
+              ] as Array<{ id: ReaderClipMode; label: string }>).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onChange({ clipMode: m.id })}
+                  className="py-1.5 rounded-lg text-[11px] border cursor-pointer transition-colors"
+                  style={segBtn(prefs.clipMode === m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
           </div>
         ) : null}
       </div>
@@ -347,7 +358,7 @@ export const ReaderMoreMenu: React.FC<{
 }) => {
   return (
     <div
-      className="fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 mt-2.5 sm:w-[300px] max-h-[78dvh] overflow-y-auto rounded-2xl p-3 shadow-2xl z-50 space-y-3"
+      className="fixed inset-x-0 bottom-0 sm:inset-x-auto sm:bottom-auto sm:absolute sm:right-0 sm:mt-2.5 sm:w-[300px] max-h-[82dvh] overflow-y-auto rounded-t-3xl sm:rounded-2xl px-4 pt-4 pb-8 sm:p-3 shadow-2xl z-50 space-y-3"
       style={{
         backgroundColor: theme.popoverBg,
         border: `1px solid ${theme.border}`,

@@ -76,6 +76,7 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   const [inView, setInView] = useState(false);
   const [clipLoaded, setClipLoaded] = useState(false);
   const [clipFailed, setClipFailed] = useState(false);
+  const [useWebpFallback, setUseWebpFallback] = useState(false);
   const [paused, setPaused] = useState(false);
   const [settled, setSettled] = useState(false);
   const [woken, setWoken] = useState(false);
@@ -84,6 +85,7 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   useEffect(() => {
     setClipLoaded(false);
     setClipFailed(false);
+    setUseWebpFallback(false);
     setPaused(false);
     setSettled(false);
     setWoken(false);
@@ -186,18 +188,37 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
         className="w-full h-full object-cover"
       />
       {shouldMountClip && clipUrl ? (
-        <img
-          key={`${frameKey}-${playNonce}`}
-          src={transport.resolveMediaUrl(clipUrl)}
-          alt=""
-          decoding="async"
-          onLoad={() => setClipLoaded(true)}
-          onError={() => {
-            setClipFailed(true);
-            onReleaseMotion(frameKey);
-          }}
-          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${clipLoaded ? 'opacity-100' : 'opacity-0'}`}
-        />
+        useWebpFallback ? (
+          <img
+            key={`img-${frameKey}-${playNonce}`}
+            src={transport.resolveMediaUrl(clipUrl)}
+            alt=""
+            decoding="async"
+            onLoad={() => setClipLoaded(true)}
+            onError={() => {
+              setClipFailed(true);
+              onReleaseMotion(frameKey);
+            }}
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${clipLoaded ? 'opacity-100' : 'opacity-0'}`}
+          />
+        ) : (
+          <video
+            key={`vid-${frameKey}-${playNonce}`}
+            src={transport.resolveMediaUrl(clipUrl)}
+            muted
+            playsInline
+            autoPlay
+            loop
+            preload="auto"
+            onLoadedData={() => setClipLoaded(true)}
+            onCanPlay={() => setClipLoaded(true)}
+            onError={() => {
+              // Transparent fallback if server returned legacy WebP instead of MP4
+              setUseWebpFallback(true);
+            }}
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${clipLoaded ? 'opacity-100' : 'opacity-0'}`}
+          />
+        )
       ) : null}
 
       {/* 动图播放时的视觉小说轻台词字幕 */}
@@ -441,47 +462,41 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const queryClient = useQueryClient();
   const [autoPreferCached, setAutoPreferCached] = useState(true);
   const [plotOnly, setPlotOnly] = useState(false);
-  const [clipsEnabled, setClipsEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(PREF_STORY_CLIPS);
-      if (saved === '0') return false;
-      if (saved === '1') return true;
-    } catch {
-      // ignore
-    }
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-      return false;
-    }
-    return true;
-  });
   const [activeMotionKey, setActiveMotionKey] = useState<string | null>(null);
+  const [mobileFrameMap, setMobileFrameMap] = useState<Record<number, number>>({});
   const claimMotion = useCallback((key: string) => {
     setActiveMotionKey((cur) => (cur === key ? cur : key));
   }, []);
   const releaseMotion = useCallback((key: string) => {
     setActiveMotionKey((cur) => (cur === key ? null : cur));
   }, []);
-  const toggleClips = () => {
-    setClipsEnabled((prev) => {
-      const next = !prev;
-      if (!next) setActiveMotionKey(null);
-      try {
-        localStorage.setItem(PREF_STORY_CLIPS, next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
   const [curIdx, setCurIdx] = useState(0);
-  const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
+  const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => {
+    const base = loadReaderPrefs();
+    // Respect legacy clips preference if user previously turned clips off
+    try {
+      const legacy = localStorage.getItem(PREF_STORY_CLIPS);
+      if (legacy === '0') return { ...base, clipMode: 'off' };
+    } catch { /* ignore */ }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return { ...base, clipMode: 'off' };
+    }
+    return base;
+  });
   const updateReaderPrefs = useCallback((patch: Partial<ReaderPrefs>) => {
     setReaderPrefs((prev) => {
       const next = { ...prev, ...patch };
       saveReaderPrefs(next);
+      if (patch.clipMode !== undefined) {
+        if (patch.clipMode === 'off') setActiveMotionKey(null);
+        try {
+          localStorage.setItem(PREF_STORY_CLIPS, patch.clipMode === 'off' ? '0' : '1');
+        } catch { /* ignore */ }
+      }
       return next;
     });
   }, []);
+  const clipsEnabled = readerPrefs.clipMode !== 'off';
   const readerTheme = READER_THEMES[readerPrefs.theme];
   const [aaOpen, setAaOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -508,8 +523,8 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
   const isDemo = transport.isDemoMode();
   const deniedCode = (e: unknown) => e instanceof TransportError && [401, 403, 404].includes(e.status) ? e.status : 0;
-  const { data: expCap, hasLoaded: capReady, error: capError, isFetchedAfterMount: capChecked, isFetching: capFetching, refetch: refetchCap } = useExperienceCapabilities(metaId);
-  const capVerified = isDemo ? capReady : (capReady && capChecked && !capError);
+  const { data: expCap, hasLoaded: capReady, error: capError, isFetchedAfterMount: capChecked, isFetching: capFetching, refetch: refetchCap } = useExperienceCapabilities(metaId, { refetchOnMount: 'always' });
+  const capVerified = isDemo ? capReady : (capReady && !capError && (capChecked || !capFetching));
   const canGenerateStory = isDemo || Boolean(expCap.story);
   const rawCachedStyles = expCap.cached_story_styles;
   const hasCachedForRead = rawCachedStyles.length > 0;
@@ -573,7 +588,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   });
   const deniedStatus = isDemo ? 0 : (deniedCode(capError) || deniedCode(detailError) || deniedCode(storyError));
   const capUnverified = metaId > 0 && !isDemo && !deniedStatus && Boolean(capError);
-  const capPending = metaId > 0 && !isDemo && ((!capChecked && capFetching) || (!deniedStatus && !capError && (!capReady || !capChecked)));
+  const capPending = metaId > 0 && !isDemo && !deniedStatus && !capError && (!capReady || (!capChecked && capFetching));
   useEffect(() => {
     if (deniedStatus || capUnverified || capPending) closeLightbox();
   }, [deniedStatus, capUnverified, capPending, closeLightbox]);
@@ -1170,7 +1185,14 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
   const estMinutes = Math.max(1, Math.round(totalWords / 480));
   const readPct = pages.length > 0 ? Math.round(((curIdx + 1) / pages.length) * 100) : 0;
-  const colMaxWidth = readerPrefs.width === 'wide' ? 'max-w-[820px]' : 'max-w-[680px]';
+  const isMagazineLayout = isBookMode && readerPrefs.layout === 'magazine';
+  const colMaxWidth = isMagazineLayout
+    ? readerPrefs.width === 'wide'
+      ? 'max-w-[1040px]'
+      : 'max-w-[920px]'
+    : readerPrefs.width === 'wide'
+      ? 'max-w-[820px]'
+      : 'max-w-[680px]';
   const proseFontCls = readerPrefs.font === 'serif' ? 'reader-prose-serif' : 'reader-prose-sans';
   const proseIndentCls = readerPrefs.indent ? 'reader-indent' : '';
   const proseStyle: React.CSSProperties = {
@@ -1324,10 +1346,8 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   prefs={readerPrefs}
                   theme={readerTheme}
                   hasClips={hasStoryClips && !isStreamingDraft}
-                  clipsEnabled={clipsEnabled}
                   isBookMode={isBookMode}
                   onChange={updateReaderPrefs}
-                  onToggleClips={toggleClips}
                   onClose={() => setAaOpen(false)}
                 />
               ) : null}
@@ -1564,7 +1584,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           >
             {fallbackImg ? (
               <div
-                className={`relative aspect-[16/9] sm:aspect-[16/9] rounded-2xl overflow-hidden ${plateShadowCls}`}
+                className={`relative max-w-[680px] mx-auto aspect-[16/9] rounded-2xl overflow-hidden ${plateShadowCls}`}
                 style={{ border: `1px solid ${readerTheme.border}` }}
               >
                 <img
@@ -1668,10 +1688,27 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           {pages.map((pg, idx) => {
             const frames = pageFrames(pg);
             const paras = narrationLines(pg.narration);
-            const interleavedBeats = interleaveFramesAndParagraphs(frames, paras);
             const pov = povBadge(pg.pov);
             const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
-            const useInterleavedDesktop = readerPrefs.layout === 'interleaved';
+            const useMagazineDesktop = readerPrefs.layout === 'magazine';
+            const totalChars = paras.reduce((s, p) => s + p.length, 0);
+            const autoPlayLead =
+              readerPrefs.clipMode === 'chapter'
+                ? Boolean(frameClipOf(pg, 0))
+                : readerPrefs.clipMode === 'curated'
+                  ? Boolean(pg.clip)
+                  : false;
+
+            // Smart magazine float placement: alternate right -> left -> right only when prose is long enough to wrap cleanly
+            const showFloat1 = frames.length >= 2 && paras.length >= 3 && totalChars >= 220;
+            const showFloat2 = frames.length >= 3 && paras.length >= 5 && totalChars >= 400;
+            const float1BeforePara = showFloat1 ? Math.max(2, Math.floor(paras.length * 0.45)) : -1;
+            const float2BeforePara = showFloat2 ? Math.max(float1BeforePara + 2, Math.floor(paras.length * 0.78)) : -1;
+
+            // Active frame index for compact single-plate switcher (mobile & short-chapter fallback)
+            const activeSubIdx = Math.min(Math.max(0, mobileFrameMap[pg.idx] ?? 0), Math.max(0, frames.length - 1));
+            const activeFrameUrl = frames[activeSubIdx] || frames[0] || '';
+            const activeFrameMs = activeFrameUrl ? parseFrameMs(activeFrameUrl, pg.start_ms) : pg.start_ms;
 
             return (
               <article
@@ -1681,7 +1718,10 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 style={{ scrollMarginTop: readingTop }}
               >
                 {/* 典雅章首：中文序章 + 衬线章标题 + 静默时间戳与视角切换 */}
-                <header className="space-y-2.5 pt-2">
+                <header
+                  className="space-y-2.5 pt-2 pb-4"
+                  style={{ borderBottom: `1px solid ${readerTheme.border}` }}
+                >
                   <div className="flex items-center justify-between gap-3">
                     <span
                       className="book-serif text-xs tracking-[0.2em]"
@@ -1714,61 +1754,247 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   </div>
 
                   <h2
-                    className={`${proseFontCls} text-xl sm:text-[25px] font-semibold leading-[1.4] tracking-[0.015em]`}
+                    className={`${proseFontCls} text-xl sm:text-[26px] font-semibold leading-[1.4] tracking-[0.015em]`}
                     style={{ color: readerTheme.titleColor }}
                   >
                     {pg.title}
                   </h2>
                 </header>
 
-                {/* 手机端（始终图文交错）与桌面端图文交错模式：统一沉浸书页节奏 */}
-                <div className={`${useInterleavedDesktop ? '' : 'md:hidden'} space-y-6`}>
-                  {interleavedBeats.map((beat, bIdx) => {
-                    const fIdx = beat.frameIdx ?? bIdx;
-                    const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, pg.start_ms) : pg.start_ms;
-                    return (
-                      <div key={`${pg.idx}-beat-${bIdx}`} className="space-y-6">
-                        {beat.frameUrl ? (
-                          <StoryHeroFrame
-                            frameKey={`il-${pg.idx}-${fIdx}`}
-                            staticUrl={beat.frameUrl}
-                            clipUrl={frameClipOf(pg, fIdx)}
-                            autoPlay={fIdx === 0 && Boolean(pg.clip)}
-                            clipsEnabled={clipsEnabled}
-                            activeMotionKey={activeMotionKey}
-                            onClaimMotion={claimMotion}
-                            onReleaseMotion={releaseMotion}
-                            caption={fIdx === 0 ? quote : ''}
-                            compact={fIdx > 0}
-                            eager={idx === 0 && fIdx === 0}
-                            timestampMs={ms}
-                            className={`rounded-2xl ${plateShadowCls}`}
-                            onOpenLightbox={() => openFrameLightbox(pg, fIdx)}
-                            onJumpPlay={() =>
-                              navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)
-                            }
-                          />
-                        ) : null}
-                        {beat.paragraphs.length > 0 ? (
-                          <div className="space-y-4">
-                            {beat.paragraphs.map((para, pi) => (
-                              <p
-                                key={pi}
-                                className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em]`}
-                                style={proseStyle}
+                {/* 手机端（< md）：精炼单画框 + 极简胶片切帧条 + 流畅纯正文（彻底告别满屏大图堆叠） */}
+                <div className="md:hidden space-y-5">
+                  {activeFrameUrl ? (
+                    <figure className="space-y-2">
+                      <StoryHeroFrame
+                        frameKey={`mb-${pg.idx}-${activeSubIdx}`}
+                        staticUrl={activeFrameUrl}
+                        clipUrl={frameClipOf(pg, activeSubIdx)}
+                        autoPlay={activeSubIdx === 0 && autoPlayLead}
+                        clipsEnabled={clipsEnabled}
+                        activeMotionKey={activeMotionKey}
+                        onClaimMotion={claimMotion}
+                        onReleaseMotion={releaseMotion}
+                        caption={activeSubIdx === 0 ? quote : ''}
+                        compact
+                        eager={idx === 0 && activeSubIdx === 0}
+                        timestampMs={activeFrameMs}
+                        className={`rounded-xl ${plateShadowCls}`}
+                        onOpenLightbox={() => openFrameLightbox(pg, activeSubIdx)}
+                        onJumpPlay={() =>
+                          navigate(`/play/${metaId}?t=${Math.floor(activeFrameMs / 1000)}`)
+                        }
+                      />
+                      {frames.length > 1 ? (
+                        <div className="grid grid-cols-3 gap-2">
+                          {frames.slice(0, 3).map((fUrl, fi) => {
+                            const fMs = parseFrameMs(fUrl, pg.start_ms);
+                            const sel = fi === activeSubIdx;
+                            return (
+                              <button
+                                key={`${pg.idx}-mth-${fi}`}
+                                type="button"
+                                onClick={() => setMobileFrameMap((prev) => ({ ...prev, [pg.idx]: fi }))}
+                                className="relative aspect-[16/10] rounded-lg overflow-hidden cursor-pointer transition-all"
+                                style={{
+                                  opacity: sel ? 1 : 0.55,
+                                  border: sel
+                                    ? `1.5px solid ${readerTheme.goldColor}`
+                                    : `1px solid ${readerTheme.border}`,
+                                }}
                               >
-                                {para}
-                              </p>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
+                                <img
+                                  src={transport.resolveMediaUrl(fUrl)}
+                                  alt=""
+                                  loading="lazy"
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute bottom-1 left-1.5 text-[9.5px] font-mono text-white/90 drop-shadow">
+                                  {formatMs(fMs)}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </figure>
+                  ) : null}
+
+                  <div className="space-y-4">
+                    {paras.map((para, pi) => (
+                      <p
+                        key={pi}
+                        className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em]`}
+                        style={proseStyle}
+                      >
+                        {para}
+                      </p>
+                    ))}
+                  </div>
                 </div>
 
-                {/* 桌面端可选：经典顶图画廊模式（通过 Aa 面板随时切换） */}
-                {!useInterleavedDesktop ? (
+                {/* 桌面端方案 B：独立文艺杂志（辅图缩小左右浮排，正文自然环绕，彻底告别论坛一图一段） */}
+                {useMagazineDesktop ? (
+                  <div className="hidden md:block flow-root">
+                    {/* 右浮主插画卡（~39% 宽，配暗金细线图注；短章节自动附极简小切帧条防浮排碰撞） */}
+                    {activeFrameUrl ? (
+                      <figure className="float-right w-[40%] max-w-[360px] ml-9 mb-5 mt-1 space-y-2.5">
+                        <StoryHeroFrame
+                          frameKey={`mg-${pg.idx}-${showFloat1 ? 0 : activeSubIdx}`}
+                          staticUrl={showFloat1 ? frames[0] : activeFrameUrl}
+                          clipUrl={frameClipOf(pg, showFloat1 ? 0 : activeSubIdx)}
+                          autoPlay={(showFloat1 || activeSubIdx === 0) && autoPlayLead}
+                          clipsEnabled={clipsEnabled}
+                          activeMotionKey={activeMotionKey}
+                          onClaimMotion={claimMotion}
+                          onReleaseMotion={releaseMotion}
+                          caption=""
+                          compact
+                          eager={idx === 0}
+                          timestampMs={showFloat1 ? parseFrameMs(frames[0], pg.start_ms) : activeFrameMs}
+                          className={`rounded-xl ${plateShadowCls}`}
+                          onOpenLightbox={() => openFrameLightbox(pg, showFloat1 ? 0 : activeSubIdx)}
+                          onJumpPlay={() =>
+                            navigate(
+                              `/play/${metaId}?t=${Math.floor(
+                                (showFloat1 ? parseFrameMs(frames[0], pg.start_ms) : activeFrameMs) / 1000,
+                              )}`,
+                            )
+                          }
+                        />
+                        <figcaption
+                          className="flex items-baseline justify-between gap-2 pb-2 text-[11px]"
+                          style={{
+                            color: readerTheme.faintColor,
+                            borderBottom: `1px solid ${readerTheme.goldColor}33`,
+                          }}
+                        >
+                          <span
+                            className="book-serif italic truncate"
+                            style={{ color: readerTheme.mutedColor }}
+                          >
+                            {quote ? `「${quote}」` : `Fig. 01 · ${pg.title}`}
+                          </span>
+                          <span className="font-mono shrink-0 tabular-nums">
+                            {formatMs(showFloat1 ? parseFrameMs(frames[0], pg.start_ms) : activeFrameMs)}
+                          </span>
+                        </figcaption>
+
+                        {/* 若本章文字较短不适合多图浮排，其余 2 帧收成极小胶片点，零拥挤 */}
+                        {!showFloat1 && frames.length > 1 ? (
+                          <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                            {frames.slice(0, 3).map((fUrl, fi) => {
+                              const sel = fi === activeSubIdx;
+                              return (
+                                <button
+                                  key={`${pg.idx}-smf-${fi}`}
+                                  type="button"
+                                  onClick={() => setMobileFrameMap((prev) => ({ ...prev, [pg.idx]: fi }))}
+                                  className="relative aspect-[16/10] rounded-md overflow-hidden cursor-pointer transition-opacity"
+                                  style={{
+                                    opacity: sel ? 1 : 0.48,
+                                    border: sel
+                                      ? `1.5px solid ${readerTheme.goldColor}`
+                                      : `1px solid ${readerTheme.border}`,
+                                  }}
+                                >
+                                  <img
+                                    src={transport.resolveMediaUrl(fUrl)}
+                                    alt=""
+                                    loading="lazy"
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </figure>
+                    ) : null}
+
+                    {/* 流畅环绕正文 + 按段落节奏交替穿插左浮/右浮精致辅图 */}
+                    {paras.map((para, pi) => {
+                      const f1Ms = showFloat1 && pi === float1BeforePara ? parseFrameMs(frames[1], pg.start_ms) : 0;
+                      const f2Ms = showFloat2 && pi === float2BeforePara ? parseFrameMs(frames[2], pg.start_ms) : 0;
+                      return (
+                        <React.Fragment key={`${pg.idx}-mp-${pi}`}>
+                          {showFloat1 && pi === float1BeforePara ? (
+                            <>
+                              <div className="clear-both h-1" />
+                              <figure className="float-left w-[37%] max-w-[330px] mr-9 mt-1 mb-5 space-y-2">
+                              <StoryHeroFrame
+                                frameKey={`mg-${pg.idx}-1`}
+                                staticUrl={frames[1]}
+                                clipUrl={frameClipOf(pg, 1)}
+                                autoPlay={false}
+                                clipsEnabled={clipsEnabled}
+                                activeMotionKey={activeMotionKey}
+                                onClaimMotion={claimMotion}
+                                onReleaseMotion={releaseMotion}
+                                compact
+                                timestampMs={f1Ms}
+                                className={`rounded-xl ${plateShadowCls}`}
+                                onOpenLightbox={() => openFrameLightbox(pg, 1)}
+                                onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(f1Ms / 1000)}`)}
+                              />
+                              <figcaption
+                                className="flex items-center justify-between gap-2 pb-2 text-[11px]"
+                                style={{
+                                  color: readerTheme.faintColor,
+                                  borderBottom: `1px solid ${readerTheme.goldColor}2B`,
+                                }}
+                              >
+                                <span>Fig. 02 · 分镜</span>
+                                <span className="font-mono tabular-nums">{formatMs(f1Ms)}</span>
+                              </figcaption>
+                            </figure>
+                            </>
+                          ) : null}
+
+                          {showFloat2 && pi === float2BeforePara ? (
+                            <>
+                              <div className="clear-both h-1" />
+                              <figure className="float-right w-[36%] max-w-[320px] ml-9 mt-1 mb-5 space-y-2">
+                              <StoryHeroFrame
+                                frameKey={`mg-${pg.idx}-2`}
+                                staticUrl={frames[2]}
+                                clipUrl={frameClipOf(pg, 2)}
+                                autoPlay={false}
+                                clipsEnabled={clipsEnabled}
+                                activeMotionKey={activeMotionKey}
+                                onClaimMotion={claimMotion}
+                                onReleaseMotion={releaseMotion}
+                                compact
+                                timestampMs={f2Ms}
+                                className={`rounded-xl ${plateShadowCls}`}
+                                onOpenLightbox={() => openFrameLightbox(pg, 2)}
+                                onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(f2Ms / 1000)}`)}
+                              />
+                              <figcaption
+                                className="flex items-center justify-between gap-2 pb-2 text-[11px]"
+                                style={{
+                                  color: readerTheme.faintColor,
+                                  borderBottom: `1px solid ${readerTheme.goldColor}2B`,
+                                }}
+                              >
+                                <span>Fig. 03 · 尾韵</span>
+                                <span className="font-mono tabular-nums">{formatMs(f2Ms)}</span>
+                              </figcaption>
+                            </figure>
+                            </>
+                          ) : null}
+
+                          <p
+                            className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em] mb-4.5`}
+                            style={proseStyle}
+                          >
+                            {para}
+                          </p>
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  /* 桌面端可选：经典顶图画廊模式（通过 Aa 面板随时切换） */
                   <div className="hidden md:block space-y-6">
                     {frames.length > 0 ? (
                       <div className="space-y-2.5">
@@ -1776,7 +2002,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                           frameKey={`dk-${pg.idx}-0`}
                           staticUrl={frames[0]}
                           clipUrl={frameClipOf(pg, 0)}
-                          autoPlay={Boolean(pg.clip)}
+                          autoPlay={autoPlayLead}
                           clipsEnabled={clipsEnabled}
                           activeMotionKey={activeMotionKey}
                           onClaimMotion={claimMotion}
@@ -1833,7 +2059,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                       ))}
                     </div>
                   </div>
-                ) : null}
+                )}
 
                 {/* 章末原声摘录（典雅暗金竖线引文块） */}
                 {quote ? (
