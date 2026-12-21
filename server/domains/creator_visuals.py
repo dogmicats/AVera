@@ -193,9 +193,11 @@ class CreatorVisualsService:
     def _fetch(self, url: str, limit: int):
         view = sites(self.db)
         url = view.asset(url)
+        profile_api = urlsplit(url).netloc in {"api.fxtwitter.com", "api.vxtwitter.com", "api.fansly.com"}
+        headers = {"Accept": "application/json", "User-Agent": "AVera (public profile metadata)"} if profile_api else _HEADERS
         return vision.public_fetch(self.proxy_router, url, timeout=6.0, limit=limit,
-                                   headers=_HEADERS, transport=self.transport,
-                                   **({"follow_redirects": False} if view.match(url, view.overrides) else {}))
+                                   headers=headers, transport=self.transport,
+                                   follow_redirects=not (profile_api or view.match(url, view.overrides)))
 
     def cache_remote_image(self, url: str, *, require_face: bool = True) -> tuple[str, float] | None:
         return self._cache_candidate(url, require_face, set())
@@ -569,7 +571,7 @@ class CreatorVisualsService:
 
     def is_warming(self) -> bool:
         with self._lock:
-            return bool(self._inflight)
+            return bool(self._inflight) or self.discovery_running()
 
     def close(self) -> None:
         with self._lock:
