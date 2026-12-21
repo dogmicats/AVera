@@ -806,14 +806,14 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 sm:h-[344px] lg:h-[364px] overflow-hidden">
-                  {/* 主视觉大剧照（占左半幅全高，absolute 绝对锁定高度，杜绝撑爆网格溢出） */}
+                  {/* 主视觉大剧照（手机端 16:9 紧凑主图，桌面端左半幅全高） */}
                   {(() => {
                     const heroStill = contactSheetStills[0];
                     if (!heroStill) {
                       return (
                         <div
                           onClick={() => switchView('gacha')}
-                          className="sm:col-span-6 aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
+                          className="sm:col-span-6 aspect-[16/9] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
                           style={{ background: 'linear-gradient(135deg, rgba(var(--accent-rgb), 0.16), rgba(18,15,24,0.94))' }}
                         />
                       );
@@ -822,7 +822,7 @@ export const DiscoverPage: React.FC = () => {
                       <div
                         key={`lead-${heroStill.url}`}
                         onClick={() => heroStill.metadata_id && navigate(`/item/${heroStill.metadata_id}`)}
-                        className="group relative sm:col-span-6 aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                        className="group relative sm:col-span-6 aspect-[16/9] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
                       >
                         <img
                           src={transport.resolveMediaUrl(heroStill.url)}
@@ -867,8 +867,8 @@ export const DiscoverPage: React.FC = () => {
                     );
                   })()}
 
-                  {/* 右半幅 2x2 剧照网格（min-h-0 + absolute inset-0 绝对锁高，零溢出零黑洞） */}
-                  <div className="sm:col-span-6 grid grid-cols-2 grid-rows-2 gap-2.5 sm:h-full min-h-0 overflow-hidden">
+                  {/* 手机端：1 行 4 格紧凑缩略剧照带（整区高度收进一屏）；桌面端：右半幅 2x2 剧照网格 */}
+                  <div className="sm:col-span-6 grid grid-cols-4 sm:grid-cols-2 sm:grid-rows-2 gap-2 sm:gap-2.5 sm:h-full min-h-0 overflow-hidden">
                     {[1, 2, 3, 4].map((idx) => {
                       const s = contactSheetStills[idx];
                       if (!s) {
@@ -876,7 +876,7 @@ export const DiscoverPage: React.FC = () => {
                           <div
                             key={idx}
                             onClick={() => switchView('gacha')}
-                            className="aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
+                            className="aspect-[4/3] sm:aspect-auto sm:h-full min-h-0 rounded-xl sm:rounded-2xl border border-white/[0.06] cursor-pointer"
                             style={{
                               background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.1 + (idx % 3) * 0.04}), rgba(18,15,24,0.92))`,
                             }}
@@ -887,7 +887,7 @@ export const DiscoverPage: React.FC = () => {
                         <div
                           key={`${s.url}-${idx}`}
                           onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
-                          className="group relative aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                          className="group relative aspect-[4/3] sm:aspect-auto sm:h-full min-h-0 rounded-xl sm:rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
                         >
                           <img
                             src={transport.resolveMediaUrl(s.url)}
@@ -1145,12 +1145,12 @@ export const DiscoverPage: React.FC = () => {
             </div>
 
             {plotTags.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="flex overflow-x-auto snap-x snap-mandatory gap-3 pb-1 -mx-1 px-1 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-2 lg:grid-cols-4 sm:gap-4 no-scrollbar">
                 {plotTags.slice(0, 4).map((tag) => (
                   <div
                     key={tag.id}
                     onClick={(e) => openPlotTag(tag, e.currentTarget)}
-                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
+                    className="group relative w-[76vw] max-w-[290px] shrink-0 snap-start sm:w-auto sm:max-w-none aspect-[16/10] rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
                   >
                     <SceneArt
                       sources={collectPlotTagArt(tag)}
@@ -1359,7 +1359,7 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-x-7 sm:gap-x-9 gap-y-8">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-x-4 sm:gap-x-8 lg:gap-x-9 gap-y-7 sm:gap-y-8">
                   {Array.from({ length: Math.min(4, storyBooks.length) }).map((_, i) => {
                     const book = storyBooks[(hubStoryOffset + i) % storyBooks.length];
                     const prog = storyProgressMap[book.id];
