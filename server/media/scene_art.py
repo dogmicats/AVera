@@ -250,13 +250,18 @@ def snap_local_frame(ctx, iid: int, at_ms: int, *, edition=None) -> Path | None:
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=folder, prefix=".scene-", suffix=".tmp", delete=False) as f:
             tmp = Path(f.name)
+        # Active reader opening a single local book fires multiple chapter <img> requests at once:
+        # allow queued frames to wait cleanly behind the 2-slot snap semaphore instead of timing out at 0.7s
+        # and falsely falling back to scraped promotional stills.
+        snap_wait = 8.0 if edition is not None else 0.7
+        snap_timeout = 8.0 if edition is not None else 5.0
         try:
             run_ffmpeg_guarded([
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file",
                 "-ss", f"{at_ms / 1000:.3f}", "-i", str(path), "-frames:v", "1", "-an", "-sn", "-dn",
                 "-vf", "scale=640:480:force_original_aspect_ratio=decrease", "-q:v", "4",
                 "-f", "image2", "-vcodec", "mjpeg", "-y", str(tmp),
-            ], mode="snap", timeout=5, wait_timeout=.7, check=True, stderr=subprocess.DEVNULL)
+            ], mode="snap", timeout=snap_timeout, wait_timeout=snap_wait, check=True, stderr=subprocess.DEVNULL)
             if not inspect_file(tmp) or local_revision(sid, path) != revision:
                 return None
             with _CLEAN_LOCK:

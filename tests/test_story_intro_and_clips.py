@@ -204,7 +204,7 @@ def test_generate_story_clip_cache_and_guards(tmp_path: Path, monkeypatch):
     res_hit = generate_story_clip(None, tmp_path, 42, 12000)
     assert res_hit["ok"] is True
     assert res_hit["cached"] is True
-    assert f"_v{STORY_CLIP_VERSION}.webp" in res_hit["path"]
+    assert f"_v{STORY_CLIP_VERSION}.mp4" in res_hit["path"]
 
     # Cloud / missing local video fails closed cleanly
     monkeypatch.setattr("server.media.live_portrait.resolve_local_item_video", lambda *a, **kw: None)
