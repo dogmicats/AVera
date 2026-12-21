@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 16:48:16 香港 · 下载中心 · 原单核对与分组
+
+> 影响前序版本：下载中心和追更提醒把原合计分成需确认、自动核对、失败。旧记录按原绑定复核，原回执与去重保留。
+
+D2-review36-M，核入 0ecfb5f087c7 公共增量。旧目录名与唯一文件需满足版本及归属，冲突继续核对。中转让位不能代表原单终止。隔离接收器双宽实走分组与追更跳转，未触发实际投递。原生终态待外部证据。
+
 ## 开发中 · 2026-12-21 16:39:35 香港 · 视觉小说 · 章节插画短动图
 
 > 影响前序版本：阅读页由少数主图自动播放扩展为分章精选、主辅帧可手动唤醒，动图关闭与减少动态效果保持优先。

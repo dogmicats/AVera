@@ -126,7 +126,9 @@ def record(c, task, entry, reply):
                        (rule["last_task"],uid)).fetchone()
     successors = set(json.loads(rule["successors"]))
     if (original and rule["last_flow"] != flow and original[0] not in units
-            and (successors.intersection(busy) or (last and len(busy)<last["busy"]))):
+            and successors.intersection(busy)):
+        # A disappearing worker can also be a disconnect. Only an observed
+        # successor may unlock the next release, never a lower headcount.
         c.execute("UPDATE download_rotation_rules SET last_task='', next_check=? WHERE user_id=? AND provider=?",
                   (stamp+PROBE,uid,pid))
     if (rule["strikes"] and task["remote_id"] in successors and task["remote_id"] in busy and reply.get("state") == "running"
@@ -249,6 +251,12 @@ def resolve(c,task,entry,reply,changes):
     row=c.execute("SELECT * FROM download_rotations WHERE task_id=?",(tid,)).fetchone()
     if not row or row["binding"]!=obs.binding(task,entry):
         return changes
+    if (row["outcome"]=="checking" and changes.get("issue")=="cancel_pending"
+            and reply.get("state")=="cancelling" and reply.get("intermediate_released") is True
+            and reply.get("scope")=="intermediate" and remote_cancel.exact(task,reply)):
+        # This receipt only describes the intermediary. The original still
+        # owns the deduplication reservation until independent settlement.
+        c.execute("UPDATE download_rotations SET outcome='parked' WHERE task_id=?", (tid,))
     if changes.get("state")!="cancelled":
         return changes
     if not _bind_stop(c, task, row, reply):
@@ -330,11 +338,11 @@ def throttle(c,task,entry):
                 and 0<=time.time()-lane["sampled"]<=obs.FRESH and lane["waiting"]>=2)
 
 # One partition for the panel, its paginated filters and the action badge.
-GROUP = """CASE
+GROUP = f"""CASE
     WHEN state IN ('completed','cancelled') THEN NULL
     WHEN migration_hold OR paused THEN 'held'
     WHEN issue='cancel_unknown' THEN 'action'
-    WHEN issue='cancel_pending' THEN 'checking'
+    WHEN issue='cancel_pending' OR ({q.REVIEW_KIND})='waiting' THEN 'checking'
     WHEN issue IN ('waiting_login','unavailable','folder_changed','receiver_changed','access')
          OR state IN ('waiting_login','waiting_destination','waiting_resource','waiting_space',
                       'needs_review','failed') THEN 'action'
@@ -355,7 +363,12 @@ def overview(c, uid, entries, editable):
                             "WHERE user_id=? AND state NOT IN ('completed','cancelled') GROUP BY section", (uid,)))
     lanes = []
     for pid,entry in entries.items():
-        if not entry.get("rotation") or not editable:
+        if not editable:
+            continue
+        if not entry.get("rotation"):
+            if (entry.get("authorization") == "external" and q.matches(c,uid,pid,entry)
+                    and account(c,uid,pid).get("state") in BOUND):
+                lanes.append(dict(policy(c,uid,pid,entry), checking=False, unsupported=True))
             continue
         policy_view = policy(c,uid,pid,entry)
         if not policy_view["available"] and not _rule(c,uid,pid):
@@ -402,7 +415,10 @@ def annotate(c,uid,items,entries):
                               "WHERE t.task_id=? AND t.user_id=? AND t.origin='pool' AND i.original_id IS NULL "
                               "AND t.issue='backup_refused'",(item["task_id"],uid)).fetchone()):
             item["can_compare"]=True
-        if move["outcome"]=="checking" and item.get("cancel_status"):
+        if move["outcome"]=="parked" and item.get("cancel_status"):
+            item["intermediate_released"]=True
+            item["reason"]="中转服务已让位，原网盘结果仍未确认。系统保留原单，不会改投或重发。"
+        elif move["outcome"]=="checking" and item.get("cancel_status"):
             item["reason"]="正在核对原任务是否已停止。未确认前不会改投或重发。"
         elif move["outcome"]=="stopped" and item["state"]=="needs_review" and pid==move["provider"]:
             item["reason"]=("原任务已确认停止，正在核对备用服务的授权、目录和库存。"

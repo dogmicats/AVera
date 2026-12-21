@@ -3977,6 +3977,12 @@ export const RadarPage: React.FC = () => {
   }, [actorId, actorEntries.length, mode]);
 
   const downloadAttention = !choices.isError && choices.data?.attention ? choices.data.attention : 0;
+  const reviews = choices.data?.review_counts;
+  const reviewSummary = reviews
+    ? [reviews.manual && reviews.manual + ' 需确认', reviews.waiting && reviews.waiting + ' 自动核对',
+       reviews.failed && reviews.failed + ' 失败'].filter(Boolean).join(' · ')
+    : downloadAttention + ' 待核实';
+
   const visiblePoolFilters = [
     POOL_FILTERS[0],
     ...(stateFilter === 'needs_review' || conflictCount > 0 ? [{ key: 'needs_review', label: '待核对' }] : []),
@@ -4081,21 +4087,21 @@ export const RadarPage: React.FC = () => {
               {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
               <div ref={radarMenuRef} className="relative">
                 <GlassCapsule size="sm" dim active={radarMenuOpen} aria-expanded={radarMenuOpen} aria-haspopup="menu"
-                  title={canOpenShelf && downloadAttention > 0 ? `更多操作（下载中心 ${downloadAttention} 待核实）` : '更多操作'}
+                  title={canOpenShelf && downloadAttention > 0 ? `更多操作（下载中心 ${reviewSummary}）` : '更多操作'}
                   onClick={() => setRadarMenuOpen((v) => !v)}>
                   <SlidersHorizontal className="size-3.5" />
                   <span>更多</span>
                   {canOpenShelf && downloadAttention > 0 && (
                     <span
                       className="rounded-full bg-[var(--gold)]/20 px-1.5 text-[11px] font-medium text-[var(--gold)] tabular-nums"
-                      aria-label={`下载中心 ${downloadAttention} 待核实`}
+                      aria-label={`下载中心 ${reviewSummary}`}
                     >
                       {downloadAttention}
                     </span>
                   )}
                 </GlassCapsule>
                 {radarMenuOpen ? (
-                  <div role="menu" className="absolute right-0 mt-1.5 w-52 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-1 text-xs">
+                  <div role="menu" className="absolute right-0 mt-1.5 w-60 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-1 text-xs">
                     {canOpenShelf && (
                       <button
                         type="button"
@@ -4104,12 +4110,12 @@ export const RadarPage: React.FC = () => {
                           setRadarMenuOpen(false);
                           navigate(downloadAttention ? '/downloads?tab=review' : '/downloads');
                         }}
-                        className="flex w-full items-center justify-between gap-2 px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                        className="flex w-full flex-col items-start gap-1 px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
                       >
-                        <span>下载中心</span>
+                        <span className="shrink-0">下载中心</span>
                         {downloadAttention > 0 && (
-                          <span className="shrink-0 rounded-full bg-[var(--gold)]/15 px-1.5 py-0.5 text-[11px] text-[var(--gold)] tabular-nums">
-                            {downloadAttention} 待核实
+                          <span className="min-w-0 whitespace-normal break-words text-left text-[11px] text-[var(--gold)] tabular-nums">
+                            {reviewSummary}
                           </span>
                         )}
                       </button>
@@ -4762,7 +4768,7 @@ export const RadarPage: React.FC = () => {
               <ArrivalsEntry variant="radar" />
               {canOpenShelf && <GlassCapsule size="sm" onClick={() => navigate(!choices.isError && choices.data?.attention ? '/downloads?tab=review' : '/downloads')}>
                 下载中心{!choices.isError && Boolean(choices.data?.attention) && (
-                  <span className="text-[var(--gold)] ml-1.5">{choices.data?.attention} 待核实</span>
+                  <span className="text-[var(--gold)] ml-1.5">{reviewSummary}</span>
                 )}
               </GlassCapsule>}
               {canOpenShelf && (

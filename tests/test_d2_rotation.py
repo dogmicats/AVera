@@ -155,6 +155,11 @@ def test_release_then_promotion(scoped,monkeypatch):
         sample=rotation._sample(c,1,LEFT)
         monkeypatch.setattr(time,"time",lambda:sample["sampled"]+10)
         reply=entry["handler"]("query",peer)
+        reply["lane"].update(running=[],pending=["job-1","job-2"])
+        assert rotation.record(c,peer,entry,reply)
+        assert rotation._rule(c,1,LEFT)["last_task"] == ids[0]
+        monkeypatch.setattr(time,"time",lambda:sample["sampled"]+15)
+        reply=entry["handler"]("query",peer)
         reply["lane"].update(running=["job-1"],pending=["job-2"])
         assert rotation.record(c,peer,entry,reply)
         assert not rotation._rule(c,1,LEFT)["last_task"]
@@ -175,6 +180,11 @@ def test_partition(scoped):
     assert "job-0" not in str(res)
     wait=client.get(BASE+"?queue=group-waiting").json()
     assert wait["total"]==1 and wait["items"][0]["task_id"]==ids[1]
+    assert not calls and not sent(second)
+    entry = ctx.plugins._download_providers[LEFT]
+    entry.update(authorization="external",rotation=False,supports_cancel=False)
+    lane = client.get(BASE).json()["schedule"]["lanes"][0]
+    assert lane["unsupported"] and not lane["enabled"] and not lane["available"]
     assert not calls and not sent(second)
 
 

@@ -212,6 +212,10 @@ def present(row, *, internal=False):
                                "priority", "progress", "legacy_order", "revision", "created_at", "updated_at")}
     out.update(paused=bool(row["paused"]), migration_hold=bool(row["migration_hold"]),
                actions=actions(row), reason=reason(row), sources=json.loads(row["sources_json"]))
+    if row.get("review_kind"):
+        out["review_kind"] = row["review_kind"]
+        if row["state"] == "needs_review":
+            out["has_remote_receipt"] = bool(row["remote_id"])
     if row["issue"] == "owned_unconfirmed":
         out.update(receipt_uncertain=True, progress=None)
     if row["issue"] == "upgrade_recheck":
@@ -526,7 +530,27 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
     return dict(present(task, internal=True), created=True, resource_added=False)
 
 
-def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", internal=True, section=None):
+# Scope, revision and state must match before an old review can clear an alert.
+REVIEW_KIND = """CASE
+    WHEN state='failed' THEN 'failed'
+    WHEN state!='needs_review' THEN NULL
+    WHEN migration_hold OR paused OR issue IN ('cancel_unknown','stopped_verified') THEN 'manual'
+    WHEN EXISTS (SELECT 1 FROM download_inventory_reviews r
+        WHERE r.task_id=download_tasks.task_id AND r.user_id=download_tasks.user_id
+        AND r.revision=download_tasks.revision AND (r.status='pending' OR
+        (r.status='waiting' AND r.reason IN ('missing','offline','retry')))) THEN 'waiting'
+    ELSE 'manual' END"""
+REVIEW_FILTERS = ("waiting", "manual", "failed")
+
+
+def review_counts(c, where, args):
+    rows = c.execute("SELECT " + REVIEW_KIND + " AS kind,count(*) FROM download_tasks WHERE "
+                     + where + " AND state IN ('needs_review','failed') GROUP BY kind", args)
+    return {**dict.fromkeys(REVIEW_FILTERS, 0), **dict(rows)}
+
+
+def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", internal=True, section=None,
+          review_filter=""):
     check_user(c, user_id, write=False)
     groups = {"active": WAIT | SUBMITTED, "review": REVIEW, "completed": {"completed"}}
     if tab not in ("all", *groups):
@@ -540,11 +564,18 @@ def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", int
     counts = dict(c.execute("SELECT state,count(*) FROM download_tasks WHERE " + where + " GROUP BY state", args))
     by_tab = {k: sum(counts.get(state, 0) for state in states) for k, states in groups.items()}
     by_tab["all"] = sum(counts.values())
+    breakdown = review_counts(c, where, args)
     if tab != "all":
         states = sorted(groups[tab])
         where += " AND state IN (" + ",".join("?" * len(states)) + ")"
         args += states
     total = by_tab[tab]
+    if review_filter:
+        if tab != "review" or review_filter not in REVIEW_FILTERS or section:
+            raise ValueError("请选择有效的核对分组。")
+        where += " AND (" + REVIEW_KIND + ")=?"
+        args.append(review_filter)
+        total = breakdown[review_filter]
     if section:
         from server.downloads.rotation import GROUP, GROUPS
         if section not in GROUPS:
@@ -553,11 +584,12 @@ def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", int
         args.append(section)
         total = c.execute("SELECT count(*) FROM download_tasks WHERE "+where,args).fetchone()[0]
     rows = c.execute(
-        "SELECT * FROM download_tasks WHERE " + where +
+        "SELECT *, " + REVIEW_KIND + " AS review_kind FROM download_tasks WHERE " + where +
         " ORDER BY priority DESC,legacy_order IS NULL,legacy_order,id LIMIT ? OFFSET ?",
         (*args, max(1, min(500, int(limit))), max(0, int(offset))),
     )
-    return {"items": [present(dict(r), internal=internal) for r in rows], "total": total, "counts": by_tab}
+    return {"items": [present(dict(r), internal=internal) for r in rows], "total": total, "counts": by_tab,
+            "review_counts": breakdown}
 
 
 def mutate(c, *, user_id: int, task_id: str, action: str, revision=None):

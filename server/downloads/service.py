@@ -72,14 +72,12 @@ class DownloadCenter:
             # A disabled service remains the preference. Do not fall through
             # to an unrelated service with the same name or a lone old bridge.
             routes = {p: v for p, v, _ in assigned}
-            attention = c.execute(
-                "SELECT count(*) FROM download_tasks WHERE user_id=? AND state IN ('needs_review','failed')",
-                (uid,),
-            ).fetchone()[0]
+            breakdown = q.review_counts(c, "user_id=?", [uid])
+            attention = sum(breakdown.values())
             scoped = self.dispatch.upgrades_only
             return {"link_shelf": True, "intent_preview": True, "routes": {} if scoped else routes, "dispatch_enabled": self.dispatch.enabled,
                     "restricted": scoped, "selection": self.selections.options(c, uid),
-                    "attention": attention, "services": [
+                    "attention": attention, "review_counts": breakdown, "services": [
                 {"id": pid, "name": q.safe_text(entry["name"], 48) or pid} for pid, entry in entries.items()
                 if q.matches(c, uid, pid, entry) and (admin or entry.get("authorization") != "account")
             ]}
@@ -95,7 +93,9 @@ class DownloadCenter:
                 can = False
             alerts, roles = observation.queues(c, uid, entries) if can else ([], {})
             matching = next((a["related"] for a in alerts if a["key"] == queue), None)
-            data = q.fetch(c, user_id=uid, tab=tab, limit=limit, offset=offset, internal=False)
+            review_filter = queue[7:] if queue.startswith("review-") else ""
+            data = q.fetch(c, user_id=uid, tab=tab, limit=limit, offset=offset, internal=False,
+                           review_filter=review_filter)
             from server.downloads import rotation
             if can and queue.startswith("group-") and tab == "active":
                 data = q.fetch(c, user_id=uid, tab="all", limit=limit, offset=offset, internal=False, section=queue[6:])

@@ -64,7 +64,7 @@ const MAX_RETARGET_SELECT = 50;
 
 const TABS: { key: DownloadTab; label: string }[] = [
   { key: 'active', label: '队列' },
-  { key: 'review', label: '待核实' },
+  { key: 'review', label: '核对与失败' },
   { key: 'completed', label: '已入库' },
   { key: 'all', label: '全部' },
 ];
@@ -623,7 +623,7 @@ function CloudDownloads({
       const isSameSession = captureSession();
       const seq = ++listSeqRef.current;
       const targetQueue =
-        targetTab === 'active'
+        (targetTab === 'active' || targetTab === 'review')
           ? options?.queue !== undefined
             ? options.queue
             : activeQueueRef.current
@@ -695,7 +695,7 @@ function CloudDownloads({
     void fetchList(tab, offset, {
       allowRewind: true,
       showToastOnError: false,
-      queue: tab === 'active' ? activeQueue : null,
+      queue: tab === 'active' || tab === 'review' ? activeQueue : null,
     });
   }, [authUser, sessionKey, tab, offset, activeQueue, fetchList]);
 
@@ -735,6 +735,7 @@ function CloudDownloads({
 
   useEffect(() => {
     if (!activeQueue) return;
+    if (tab === 'review' && activeQueue.startsWith('review-') && !isBossMode && authUser) return;
     if (tab !== 'active' || isBossMode || !authUser) {
       setActiveQueue(null);
       return;
@@ -752,7 +753,7 @@ function CloudDownloads({
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
     if (!authUser || !data || loading || isBossMode || cancelTarget || remoteCancelTarget || folderTask || retargetTasks || recoverTask || batchEditing || arrivalOpenId || anyBusy ||
-        settingsOpen || tab !== loadedTab || (tab === 'active' ? activeQueue !== loadedQueue : loadedQueue !== null) || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
+        settingsOpen || tab !== loadedTab || (tab === 'active' || tab === 'review' ? activeQueue !== loadedQueue : loadedQueue !== null) || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
       (data.dispatch_enabled || !!t.target_mark || !!data.selection));
@@ -831,7 +832,7 @@ function CloudDownloads({
 
   const handleSelectQueue = useCallback((queueKey: string) => {
     if (actionLockRef.current) return;
-    setTab('active');
+    setTab(queueKey.startsWith('review-') ? 'review' : 'active');
     setActiveQueue(queueKey);
     setOffset(0);
   }, []);
@@ -1813,6 +1814,28 @@ function CloudDownloads({
                 </div>
               )}
 
+              {!isBossMode && tab === 'review' && data.review_counts && (
+                <section aria-label="核对进度" className="space-y-2">
+                  <div className="flex flex-wrap gap-2">
+                    {([['manual', '需你确认'], ['waiting', '等待自动核对'], ['failed', '已失败']] as const).map(([kind, label]) => {
+                      const key = 'review-' + kind;
+                      const selected = activeQueue === key;
+                      return (
+                        <button key={key} type="button" aria-pressed={selected} disabled={loading || anyBusy}
+                          onClick={() => selected ? handleClearQueue() : handleSelectQueue(key)}
+                          className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2 text-sm text-[var(--ink)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">
+                          {label} {data.review_counts?.[kind]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--text-dim)]">
+                    {activeQueue === 'review-failed' ? '查看失败原因。原单结果不明时，请勿重复提交。'
+                      : activeQueue === 'review-manual' ? '先核对原账号、任务和保存目录。只有确认原单未成功且已结束，才考虑重新提交。'
+                      : '等待自动核对的任务无需重发。片库有变化时会重新检查原目录，找到目标版本后单独标明回执是否齐全。'}
+                  </p>
+                </section>
+              )}
               {activeQueue?.startsWith('group-') && (
                 <button type="button" onClick={handleClearQueue} className="text-sm text-[var(--accent)]">已筛选 {data.total} 笔 · 清除筛选</button>
               )}
@@ -1889,6 +1912,8 @@ function CloudDownloads({
                         : { label: '曾核实入库', tone: 'neutral' }
                       : isAwaitingVersionCheck
                         ? { label: '等待版本核对', tone: 'gold' }
+                        : task.intermediate_released
+                          ? { label: '中转已让位 · 等待网盘回执', tone: 'neutral' }
                         : task.cancel_status === 'pending'
                           ? { label: '远端取消处理中', tone: 'gold' }
                           : task.cancel_status === 'unknown'
@@ -1911,7 +1936,7 @@ function CloudDownloads({
                         ? null
                         : normalizeProgress(task.progress);
                     const progressPct =
-                      (task.state === 'submitted' || task.observation?.status === 'unknown') && rawProgressPct === 0
+                      (task.state === 'submitted' || task.state === 'needs_review' || task.observation?.status === 'unknown') && rawProgressPct === 0
                         ? null
                         : rawProgressPct;
                     const provider = providerMap.get(task.provider);
@@ -2117,9 +2142,15 @@ function CloudDownloads({
                                 {!isAwaitingVersionCheck && task.state === 'needs_review' && (
                                   <AlertTriangle className="h-3 w-3 shrink-0" />
                                 )}
-                                <span>{stateMeta.label}</span>
+                                <span>{!isBossMode && task.review_kind === 'waiting' ? '等待自动核对'
+                                  : !isBossMode && task.review_kind === 'manual' ? '需你确认' : stateMeta.label}</span>
                               </span>
 
+                              {!isBossMode && task.state === 'needs_review' && task.has_remote_receipt !== undefined && (
+                                <span className="text-xs text-[var(--text-dim)]">
+                                  {task.has_remote_receipt ? (task.provider === 'thunder' ? '仅有 OpenList 编号，迅雷结果未确认' : '已有任务编号，结果未确认') : '未取得任务编号，请勿重发'}
+                                </span>
+                              )}
                               {isReceiptUncertain && (
                                 <span
                                   className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium"

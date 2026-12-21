@@ -17,10 +17,13 @@ _CLOUD_LABELS = {
 
 # One ranking for totals and preview. Include at least one in-flight task and
 # one actionable interruption even if the rest of the queue has thousands of items.
-_CLOUD = """WITH jobs AS (
-    SELECT id AS seq,*, CASE
+_CLOUD = f"""WITH jobs AS (
+    SELECT id AS seq,*, EXISTS(SELECT 1 FROM download_rotations r
+          WHERE r.task_id=download_tasks.task_id AND r.user_id=download_tasks.user_id
+          AND r.outcome='parked') AS parked, CASE
         WHEN state='completed' THEN 4
         WHEN paused OR migration_hold THEN 3
+        WHEN ({q.REVIEW_KIND})='waiting' THEN 2
         WHEN state IN ('waiting_login','waiting_destination','waiting_resource',
                        'waiting_space','waiting_quota','needs_review','failed')
              OR issue IN ('waiting_login','unavailable','folder_changed','selection_wait','upgrade_wait','upgrade_recheck') THEN 1
@@ -71,6 +74,10 @@ def _cloud(row, can, providers):
         status, setup = "片库已有 · 网盘回执未知", False
     elif row["issue"] == "upgrade_recheck":
         status, setup = "等待版本核对", False
+    elif row.get("parked") and row["issue"] in ("cancel_pending", "cancel_unknown"):
+        status, reason = "中转已让位", "等原网盘确认结果，暂不改投或重发。"
+    elif key == "needs_review" and row["rank"] == 2:
+        status, reason = "等待自动核对", "片库有变化时会自动核对原目录，请勿重发。"
     elif row["issue"] in ("cancel_pending", "cancel_unknown"):
         status = "等待取消确认" if row["issue"] == "cancel_pending" else "取消结果待核实"
     elif row.get("observation"):
@@ -87,6 +94,7 @@ def _cloud(row, can, providers):
     return dict(kind="cloud", id=row["task_id"], title=(title + " · " + mark if mark else title),
                 status=status, detail=reason, bytes_done=0, bytes_total=0, rate_bps=None,
                 progress=None if (row["issue"] in ("owned_unconfirmed", "upgrade_recheck")
+                                  or key == "needs_review" and not row["progress"]
                                   or row.get("observation", {}).get("status") == "unknown" and not row["progress"])
                 else row["progress"],
                 actions=[a for a in q.actions(row) if a not in ("cancel", "dismiss")] if can else [], revision=row["revision"],

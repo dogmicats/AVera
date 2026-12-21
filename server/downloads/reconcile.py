@@ -21,7 +21,9 @@ from server.downloads.upgrades import key_for
 from server.ingest.inventory import source_condition
 
 log = logging.getLogger(__name__)
-RULE = 1
+# Old database triggers enqueue pending rows as rule 1, including after upgrades.
+# Advance the history cursor once and stamp 2 only after checking the evidence.
+RULE = 2
 WAIT = {
     "history": "原提交记录不完整，暂时无法确认是哪次请求。",
     "binding": "原网盘、账号或目录无法核实，请检查原连接和片库关联。",
@@ -80,7 +82,15 @@ def _sent(c, task):
         return None
 
 
-def _declared(uri):
+_NUMBER = re.compile(r"(?<![a-z0-9])[a-z]{2,9}-[0-9]{2,6}(?![a-z0-9])", re.I | re.ASCII)
+_PART = re.compile(r"(?i)(?:sample|trailer|preview|预告|花絮|试看|合集|片段|(?:part|cd|disc)[._ -]*\d+)")
+
+
+def _one_number(name, key):
+    return _NUMBER.findall(name.upper()) == [key.upper()] and not _PART.search(name)
+
+
+def _declared(uri, key=""):
     identity = q.resource_identity(uri)
     if identity.startswith("ed:"):
         raw = uri.split("|")[2]
@@ -90,8 +100,8 @@ def _declared(uri):
     elif identity.startswith("bt:"):
         fields = parse_qsl(uri[8:].split("#", 1)[0], max_num_fields=96,
                            keep_blank_values=True, errors="strict")
-        names = {v for k, v in fields if k.lower() == "dn"}
-        sizes = {v for k, v in fields if k.lower() == "xl"}
+        names = [v for k, v in fields if k.lower() == "dn"]
+        sizes = [v for k, v in fields if k.lower() == "xl"]
         if len(names) != 1 or len(sizes) > 1:
             raise ValueError
         name = names.pop()
@@ -104,7 +114,8 @@ def _declared(uri):
     else:
         raise ValueError
     if (not name or name.strip() != name or ntpath.basename(name) != name or not name.isprintable()
-            or name in (".", "..") or not ntpath.splitext(name)[1]):
+            or name in (".", "..") or (not ntpath.splitext(name)[1] and
+                not (identity.startswith("bt:") and size is None and key and _one_number(name, key)))):
         raise ValueError
     return name, size
 
@@ -168,10 +179,12 @@ def _goal(c, t):
     labels = json.loads(row[1])
     if not isinstance(labels, list) or any(not isinstance(s, str) or not s.strip() for s in labels):
         raise ValueError
-    name, size = _declared(t["uri"])
+    name, size = _declared(t["uri"], t["canonical_key"])
     required = set(labels) | set(file_marks(name))
     if t["target_mark"]:
         required.add(t["target_mark"])
+    if not ntpath.splitext(name)[1] and "LTX" not in (set(labels) | {t["target_mark"]}):
+        raise ValueError
     if size is None and not required:
         # A display name alone in an unqualified magnet is not sufficient evidence.
         raise ValueError
@@ -243,7 +256,12 @@ def inspect(center, c, cat, t, entry):
                         + visible + " ORDER BY cs.id LIMIT 129", (iid, root["key"], *args)).fetchall()
     if len(files) > 128:
         return Result("conflict")
-    reasons, found = set(), []
+    # A magnet display title may describe a directory. Only acknowledge an
+    # existing edition, never the sender, for one fully identified main file.
+    edition_goal = (size is None and "LTX" in required and _one_number(name, key)
+                    and "LTX" in file_marks(name) and ntpath.splitext(name)[1].lower() not in
+                    (".part", ".tmp", ".zip", ".rar", ".7z"))
+    reasons, found, candidates = set(), [], []
     for row in files:
         leaf = ntpath.basename(row["file_path"])
         if not _usable(row, root):
@@ -251,8 +269,16 @@ def inspect(center, c, cat, t, entry):
         try:
             if not required.issubset(source_marks(row)):
                 reasons.add("version")
-            elif leaf != name:
-                reasons.add("name")
+            elif leaf != name or not ntpath.splitext(name)[1]:
+                if (edition_goal and _one_number(leaf, key) and "LTX" in file_marks(leaf)
+                        and leaf.lower().endswith((".mp4", ".mkv", ".avi", ".m4v", ".mov", ".ts"))
+                        and row["file_size"] >= 64 * 1024 * 1024 and not row["disc_part"]):
+                    if sent <= _time(row["created_at"]) <= time.time():
+                        candidates.append(row)
+                    else:
+                        reasons.add("earlier")
+                else:
+                    reasons.add("name")
             elif size is not None and row["file_size"] != size:
                 reasons.add("bytes")
             elif _time(row["created_at"]) < sent or _time(row["created_at"]) > time.time():
@@ -261,6 +287,7 @@ def inspect(center, c, cat, t, entry):
                 found.append(row)
         except (TypeError, ValueError, AttributeError, OverflowError):
             reasons.add("intent")
+    found.extend(candidates)
     if not found:
         return Result(next((why for why in ("bytes", "earlier", "name", "version", "intent") if why in reasons),
                            "missing"))
@@ -312,7 +339,10 @@ def _enroll(db, batch):
     """Advance both cursors only after the corresponding rechecks are durable."""
     with db.user_db() as read, db.catalog_db() as cat:
         cursor = read.execute("SELECT * FROM download_inventory_cursor WHERE rule=?", (RULE,)).fetchone()
-        start = cursor["catalog_seq"] if cursor else 0
+        # The new history pass covers all outstanding goals. Resume the prior
+        # change feed rather than replaying a large library from the beginning.
+        start = cursor["catalog_seq"] if cursor else read.execute(
+            "SELECT coalesce(max(catalog_seq),0) FROM download_inventory_cursor WHERE rule<?", (RULE,)).fetchone()[0]
         changed = cat.execute(
             "SELECT e.seq,i.canonical_key,i.number FROM inventory_changes e JOIN catalog_items i ON i.id=e.item_id "
             "WHERE e.seq>? ORDER BY e.seq LIMIT ?", (start, batch)).fetchall()
@@ -323,8 +353,8 @@ def _enroll(db, batch):
             return False
     with db.user_db() as c:
         _begin(c)
-        c.execute("INSERT OR IGNORE INTO download_inventory_cursor(rule,history_through) "
-                  "SELECT ?,coalesce(max(id),0) FROM download_tasks", (RULE,))
+        c.execute("INSERT OR IGNORE INTO download_inventory_cursor(rule,history_through,catalog_seq) "
+                  "SELECT ?,coalesce(max(id),0),? FROM download_tasks", (RULE, start))
         current = c.execute("SELECT * FROM download_inventory_cursor WHERE rule=?", (RULE,)).fetchone()
         if current["catalog_seq"] != start:
             return True
@@ -423,7 +453,7 @@ class Reconciliation:
         outstanding = _enroll(self.db, count * 4)
         with self.db.user_db() as c:
             rows = c.execute("SELECT user_id,task_id,revision FROM download_inventory_reviews "
-                             "WHERE status='pending' AND due<=? AND rule=? "
+                             "WHERE status='pending' AND due<=? AND rule IN (1,?) "
                              "ORDER BY due,checked,user_id,task_id LIMIT ?", (int(time.time()), RULE, count)).fetchall()
         end = time.monotonic() + .25
         for uid, tid, rev in rows:

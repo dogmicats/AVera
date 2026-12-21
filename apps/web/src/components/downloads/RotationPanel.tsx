@@ -4,16 +4,21 @@ import { compareLinks, type Alternatives, type DownloadTask, changeRotation, typ
 const sections = [
   ['action', '需要处理'], ['running', '执行中'], ['stalled', '长时间无进展'],
   ['waiting', '服务排队'], ['local', '等待提交'], ['quota', '等额度'],
-  ['checking', '核对停止结果'], ['import', '等待入库'], ['held', '已暂停或保留'],
+  ['checking', '自动核对中'], ['import', '等待入库'], ['held', '已暂停或保留'],
 ] as const;
 
 function Lane({ lane, busy, refresh }: { lane: RotationLane; busy: boolean; refresh: () => void }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  if (lane.unsupported) return (
+    <p className="text-sm text-[var(--text-dim)]">
+      {lane.name} · 接收器未接通自动让位。请在服务设置核对接收器和回执来源，系统会保留原单，不会自动改投。
+    </p>
+  );
   async function save(enable: boolean, backup: boolean) {
     if (busy || saving) return;
     if (!window.confirm(enable
-      ? '仅适用于此后新确认的任务。执行满 60 分钟仍为零进度、有任务等待且复查无变化时，允许逐笔请求取消中转任务，不删除文件。' +
+      ? '仅适用于此后新确认的任务。执行满 60 分钟仍为零进度、有任务等待且复查无变化时，允许逐笔请求释放中转位置，不删除文件。' +
         (backup ? '仅原任务明确停止后，才按该单原授权使用备用网盘。' : '不自动转交备用网盘。')
       : '停止此后的自动让位与改投。已发出的请求仍会核对结果。')) return;
     setSaving(true);
@@ -36,7 +41,7 @@ function Lane({ lane, busy, refresh }: { lane: RotationLane; busy: boolean; refr
         {lane.halted ? '连续让位后未见进展，已暂停自动让位' : lane.checking ? '正在核对空位' :
           !lane.enabled ? '自动让位未开启' : lane.backup ? '自动让位 · 按原单兜底' : '只让位'}
       </summary>
-      <p className="mt-2 max-w-prose">只处理开启后新确认的任务。后续任务由原服务依次接手。只有原网盘确认停止、该单已授权备用去向时，才允许转交这一笔。额度不足会单独等待。</p>
+      <p className="mt-2 max-w-prose">只处理开启后新确认的任务。看到后续任务在原服务开始执行，才会继续让位。只有原网盘确认停止、该单已授权备用去向时，才允许转交这一笔。额度不足会单独等待。</p>
       <div className="mt-2 flex flex-wrap gap-2">
         {(lane.enabled ? ['关闭自动让位'] : ['只让位', '让位并按原单兜底']).map((name,i) =>
           <button type="button" key={name} disabled={saving || busy || (!lane.enabled && !lane.available)}

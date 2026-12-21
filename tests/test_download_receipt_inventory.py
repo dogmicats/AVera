@@ -473,3 +473,74 @@ def test_bounded_local_recheck_after_account_restored_without_new_file(connected
     drain(ctx)
     assert saved(ctx,t["task_id"])["issue"] == "owned_unconfirmed"
     assert seen == provider.calls
+
+
+@pytest.mark.parametrize("case", [
+    "lost", "named", "exact_and_alias", "different_size", "sample", "other_number", "split", "tiny",
+    "conflict", "earlier", "offline", "no_label", "wrong_leaf", "foreign_folder", "claimed",
+])
+def test_history_directory_magnets_only_satisfy_unique_edition(connected, case):
+    client, ctx, provider = connected
+    title = KEY + "_LTX" + (".mp4" if case in ("named", "exact_and_alias") else "")
+    if case == "no_label":
+        title = KEY
+    uri = "magnet:?xt=urn:btih:" + "d" * 40 + "&dn=" + title
+    if case == "different_size":
+        uri += ".mp4&xl=1234"
+    task = uncertain(client, ctx, case != "lost", uri=uri)
+    tid = task["task_id"]
+    calls = list(provider.calls)
+    iid = _catalog(ctx, KEY)
+    leaf = "release_" + KEY + "_LTX"
+    if case in ("sample", "other_number", "split"):
+        leaf += {"sample": "_sample", "other_number": "_DOC-765", "split": "_CD1"}[case]
+    if case == "wrong_leaf":
+        leaf = "other_LTX"
+    indexed_file(ctx, iid, leaf, size=500 if case == "tiny" else 2**29,
+                 online=case != "offline", library="wrong" if case == "foreign_folder" else "sample")
+    if case == "exact_and_alias":
+        indexed_file(ctx, iid, KEY + "_LTX", size=2**29)
+    if case == "conflict":
+        indexed_file(ctx, iid, "copy_" + leaf, size=2**29)
+    if case == "earlier":
+        with ctx.db.catalog_db() as cat:
+            cat.execute("UPDATE catalog_sources SET created_at='2001-01-01T00:00:00Z'")
+    with txn(ctx) as c:
+        if case == "claimed":
+            c.execute("UPDATE download_matches SET source_id=1 WHERE task_id=?", (tid,))
+        c.execute("UPDATE download_inventory_reviews SET status='waiting',reason='intent',rule=1")
+        c.execute("DELETE FROM download_inventory_cursor")
+        c.execute("INSERT INTO download_inventory_cursor(rule,history_through,history_done) VALUES(1,999,1)")
+    drain(ctx)
+    current = saved(ctx, tid)
+    if case in ("lost", "named"):
+        assert (current["state"], current["issue"]) == ("completed", "owned_unconfirmed")
+        assert current["remote_id"] == task["remote_id"]
+        assert client.get(BASE, params={"tab":"completed"}).json()["items"][0]["receipt_uncertain"]
+    else:
+        assert current["state"] == "needs_review"
+    assert calls == provider.calls
+
+
+def test_review_filters_count_before_paging_and_only_current_revision(connected):
+    client, ctx, provider = connected
+    with txn(ctx) as c:
+        for n in range(36):
+            row = q.enqueue(c, dict(user_id=1, canonical_key=f"DOC-{300+n}", provider=LEFT,
+                                    source="manual", destination_key="manual", uri=ed(f"DOC-{300+n}")),
+                            origin="example", provider_plugin="example-"+LEFT)
+            t = q.get_task(c, 1, row["task_id"])
+            q.update(c, t, "sample", state="failed" if n == 35 else "needs_review",
+                     request_id=f"order{n}", remote_id=f"remote{n}" if n >= 7 else "")
+            c.execute("UPDATE download_inventory_reviews SET status='waiting',reason=?,revision=revision-? "
+                      "WHERE task_id=?", ("missing" if n <= 12 else "name", int(n == 12), row["task_id"]))
+    before = list(provider.calls)
+    for key, count in (("waiting", 12), ("manual", 23), ("failed", 1)):
+        page = client.get(BASE, params=dict(tab="review", queue="review-"+key, limit=1, offset=count-1)).json()
+        assert page["counts"]["review"] == 36 and page["total"] == count
+        assert page["review_counts"] == {"waiting":12, "manual":23, "failed":1}
+        assert len(page["items"]) == 1 and page["items"][0]["review_kind"] == key
+        assert "remote_id" not in page["items"][0]
+    assert client.get(BASE+"/choices").json()["review_counts"] == page["review_counts"]
+    assert client.get(BASE, params=dict(tab="review", queue="review-unknown")).status_code >= 400
+    assert before == provider.calls

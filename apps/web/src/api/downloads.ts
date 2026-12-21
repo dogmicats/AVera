@@ -28,7 +28,12 @@ export interface QueueAlert {
   observed_at: number;
   expires_at: number;
 }
+type ReviewCounts = Record<'manual' | 'waiting' | 'failed', number>;
+
 export interface DownloadTask {
+  review_kind?: keyof ReviewCounts;
+  has_remote_receipt?: boolean;
+  intermediate_released?: boolean;
   can_compare?: boolean;
   intermediate?: boolean;
   task_id: string;
@@ -122,6 +127,7 @@ export interface DownloadChoices {
   restricted?: boolean;
   selection?: SelectionPolicy | null;
   attention?: number;
+  review_counts?: ReviewCounts;
   services: { id: string; name: string }[];
   routes: Routing;
   dispatch_enabled: boolean;
@@ -152,12 +158,14 @@ export interface BatchChoice {
   last?: { name: string; count: number };
 }
 export interface RotationLane {
+  unsupported?: boolean;
   name: string; provider: string; enabled: boolean; available: boolean;
   backup: boolean; halted: boolean; revision: string; checking: boolean;
   busy?: number; waiting?: number; sampled?: number;
 }
 export interface Schedule { groups: Record<string, number>; lanes: RotationLane[] }
 export interface DownloadList {
+  review_counts?: ReviewCounts;
   schedule?: Schedule;
   server_time?: number;
   completed_view?: boolean;

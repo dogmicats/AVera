@@ -224,7 +224,7 @@ def build_downloads_router():
     @router.get("")
     def list_downloads(tab: Literal["active", "review", "completed", "all"] = "active",
                        offset: int = Query(0, ge=0, le=10_000_000), limit: int = Query(30, ge=1, le=100),
-                       queue: str = Query("", pattern="^(?:[a-f0-9]{32}|group-[a-z]+)?$"),
+                       queue: str = Query("", pattern="^(?:[a-f0-9]{32}|group-[a-z]+|review-(?:manual|waiting|failed))?$"),
                        me=Depends(_session), ctx=Depends(get_ctx)):
         return ctx.downloads.listing(me.user_id, tab=tab, limit=limit, offset=offset, queue=queue)
 
