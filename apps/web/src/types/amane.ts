@@ -7,6 +7,13 @@ export interface MediaPalette {
 }
 
 export interface MediaItem {
+  collection_kind?: 'drama' | 'creator' | 'unfiled';
+  collection_id?: string;
+  folder_hint?: string;
+  creator_suggestion?: { id: number; name: string } | null;
+  collection_size?: number;
+  collection_name?: string;
+  series_title?: string;
   file_fact?: FileMeasurement | null;
   first_source_at?: string;
   latest_source_at?: string;

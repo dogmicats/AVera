@@ -1,6 +1,7 @@
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { PublicSources, SourceReportList } from './DiscoverySources';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bell,
@@ -82,7 +83,7 @@ function normalizeCompare(text: string): string {
 
 function resolveSourceLabel(c: DiscoverProfileCompat): string {
   const kind = (c.source_kind || c.source || '').trim().toLowerCase();
-  if (kind === 'live_trend') return (c.source_name || '').trim() || '全网实时热度';
+  if (kind === 'live_trend') return '近期发布';
   if (kind === 'curated') return '基础参考';
   const raw = (c.profile_label || c.source_name || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
@@ -93,7 +94,7 @@ function resolveSourceLabel(c: DiscoverProfileCompat): string {
 
 function resolveSourceOptionLabel(opt: { key: string; label: string; kind?: string }): string {
   const kind = (opt.kind || opt.key || '').trim().toLowerCase();
-  if (kind === 'live_trend') return (opt.label || '').trim() || '全网实时热度';
+  if (kind === 'live_trend') return '近期发布';
   if (kind === 'curated') return '基础参考';
   const raw = (opt.label || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
@@ -233,14 +234,16 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   };
   useEffect(() => { closeStudioSearch(); return () => { job.current += 1; }; }, [authKey]);
 
-  const handleSniff = async (c: CreatorDiscoverProfile) => {
+  const [publicSources, setPublicSources] = useState(['sukebei']);
+  const handleSniff = async (c: Pick<CreatorDiscoverProfile, 'canonical_name'> & Partial<CreatorDiscoverProfile>) => {
 
-    if (!isAdmin || c.kind !== 'cn_studio') return;
+    if (!isAdmin || !c.canonical_name.trim()) return;
     const generation = ++job.current;
     setSniffModal({ creatorName: c.display_name || c.canonical_name, loading: true, data: null, error: '' });
     try {
       const res = await sniffDiscoveredCreatorV1({
         name: c.canonical_name,
+        public_sources: publicSources,
         aliases: c.aliases,
         handles: c.handles,
         limit: 20,
@@ -253,7 +256,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         creatorName: c.display_name || c.canonical_name,
         loading: false,
         data: null,
-        error: friendlyActionError(e, '暂时未找到厂牌资源，可稍后重试或复制搜词。'),
+        error: friendlyActionError(e, '暂时未找到资源，可稍后重试或复制搜词。'),
       });
     }
   };
@@ -475,7 +478,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         parts.push(
           res.plugins_run > 0
             ? `已同步实时热榜与 ${res.plugins_run} 个榜单插件（更新 ${res.ingested} 位创作者）`
-            : `已同步全网实时热榜（更新 ${res.ingested} 位创作者）`,
+            : `已同步近期发布（更新 ${res.ingested} 位创作者）`,
         );
       } else if (res.plugins_run > 0) {
         parts.push(`已同步 ${res.plugins_run} 个榜单插件`);
@@ -522,7 +525,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-200 border border-rose-400/35 inline-flex items-center gap-1">
-                <TrendingUp className="w-3 h-3 shrink-0" /> 热门创作者实时榜
+                <TrendingUp className="w-3 h-3 shrink-0" /> 创作者发现
               </span>
               {sourcesInfo?.last_refresh_at ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/70 border border-white/10 tabular-nums">
@@ -558,7 +561,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               <input
                 value={localQ}
                 onChange={(e) => setLocalQ(e.target.value)}
-                placeholder="搜艺名 / 风格 / 代表作…"
+                placeholder="筛选榜单或输入公开艺名" maxLength={80}
                 className="w-full sm:w-52 pl-8 pr-7 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)]"
               />
               {localQ ? (
@@ -574,6 +577,9 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
             </div>
             {isAdmin ? (
               <>
+                <GlassCapsule size="sm" disabled={!effectiveQ || effectiveQ.length > 80}
+                  onClick={() => void handleSniff({canonical_name: effectiveQ})}>搜片源</GlassCapsule>
+                <PublicSources value={publicSources} onChange={setPublicSources} />
                 <GlassCapsule
                   size="sm"
                   onClick={() => void handleRefreshBoard()}
@@ -1063,9 +1069,9 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                           <Copy className="w-3 h-3 shrink-0" /> 复制搜词
                         </GlassCapsule>
                       ) : null}
-                      {isAdmin && c.kind === 'cn_studio' ? (
+                      {isAdmin ? (
                         <GlassCapsule size="sm" onClick={() => void handleSniff(c)}>
-                          <Magnet className="w-3 h-3 shrink-0" /> 嗅探
+                          <Magnet className="w-3 h-3 shrink-0" /> 搜片源
                         </GlassCapsule>
                       ) : null}
                       {isAdmin ? (
@@ -1269,9 +1275,9 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     打开本地片库 ({currentProfile.owned_count} 部) <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                   </PrimaryCta>
                 ) : null}
-                {isAdmin && currentProfile.kind === 'cn_studio' ? (
+                {isAdmin ? (
                   <GlassCapsule size="sm" onClick={() => void handleSniff(currentProfile)}>
-                    <Magnet className="w-3.5 h-3.5 shrink-0" /> 嗅探资源
+                    <Magnet className="w-3.5 h-3.5 shrink-0" /> 搜片源
                   </GlassCapsule>
                 ) : null}
                 {activeTerms.length > 0 ? (
@@ -1323,7 +1329,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Magnet className="w-4 h-4 text-[var(--ink)] shrink-0" />
                 <h3 className="text-sm font-bold text-white truncate">
-                  跨源资源嗅探 · {sniffModal.creatorName}
+                  搜片源 · {sniffModal.creatorName}
                 </h3>
               </div>
               <button
@@ -1334,6 +1340,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <SourceReportList rows={sniffModal.data?.source_report} />
             <CreatorSourceNotice failed={sniffModal.data?.failed_sources} hasItems={!!sniffModal.data?.items?.length}/>
             {sniffModal.loading ? (
               <div className="py-10 text-center text-xs text-[var(--text-dim)]">

@@ -338,7 +338,9 @@ class AppContext:
         setattr(self.ingest_pipeline, "media_exp", self.media_exp)
         from server.media.cloud_cover_drip import CloudCoverDripWorker
 
-        self.cloud_cover_drip = CloudCoverDripWorker(self.db, self.media_exp)
+        self.cloud_cover_drip = CloudCoverDripWorker(
+            self.db, self.media_exp, playback_active=self.ingest_pipeline.playback_active,
+        )
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
 
     def reload_path_mappings(self) -> None:

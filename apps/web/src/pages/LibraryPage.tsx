@@ -186,7 +186,7 @@ export const LibraryPage: React.FC = () => {
   const seriesChannel = contentType === 'anime' || contentType === 'comic_3d';
   const urlView = searchParams.get('view') || '';
   const cnViewMode: 'creators' | 'videos' =
-    contentType === 'cn_selfie' && urlView === 'videos' ? 'videos' : 'creators';
+    contentType === 'cn_selfie' && ['videos', 'unfiled'].includes(urlView) ? 'videos' : 'creators';
   const westernViewMode: 'videos' | 'actors' | 'studios' =
     contentType === 'western'
       ? urlView === 'actors'
@@ -661,7 +661,9 @@ export const LibraryPage: React.FC = () => {
       criteria: selectedCriteria,
       q: effectiveQuery,
       contentType,
-      seriesCollapse: seriesChannel && seriesCollapse,
+      unfiled: contentType === "cn_selfie" && urlView === "unfiled",
+      seriesCollapse: (seriesChannel && seriesCollapse) || (!contentType && !effectiveQuery && !activeGroupKey
+        && !collectionId && !facetName && !savedView && !watchLaterOnly && !libraryIds.length && urlView !== 'videos'),
       prefixExact: exactPrefix,
       episodeGroup: seriesChannel && !seriesCollapse ? searchParams.get('episodes_of') || undefined : undefined,
       groupKey: activeGroupKey,
@@ -1368,7 +1370,7 @@ export const LibraryPage: React.FC = () => {
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
                 {isZeroOwnedWithMetadata
                   ? '有片源 0 部'
-                  : `${total} ${seriesCollapse ? '个系列' : '部'}`}
+                  : `${total} ${seriesCollapse ? '个系列' : browseQuery.seriesCollapse ? '项' : '部'}`}
               </span>
             ) : null}
             {canShowPicks ? (
@@ -1430,6 +1432,10 @@ export const LibraryPage: React.FC = () => {
                 </GlassCapsule>
               </div>
             ) : null}
+            {!contentType && !effectiveQuery && !libraryIds.length && !activeGroupKey && !watchLaterOnly && !savedView && !collectionId && !facetName &&
+              <GlassCapsule size="sm" active={urlView === 'videos'} onClick={() => setChannelView(urlView === 'videos' ? 'collections' : 'videos')}>
+                {urlView === 'videos' ? '按创作者和剧集归集' : '展开全部作品'}
+              </GlassCapsule>}
             {!bossMode && (cfg?.owned_counts?.comic_3d ?? 0) > 0 && !customWallActive && (
               <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧</GlassCapsule>
             )}
@@ -1552,7 +1558,7 @@ export const LibraryPage: React.FC = () => {
                   <Users className="w-3.5 h-3.5" /> 按网黄
                 </GlassCapsule>
                 <GlassCapsule size="sm" active={cnViewMode === 'videos'} onClick={() => setChannelView('videos')}>
-                  全部视频
+                  {urlView === 'unfiled' ? '其他作品 · 查看全部视频' : '全部视频'}
                 </GlassCapsule>
               </div>
             ) : contentType === 'western' ? (
@@ -2319,7 +2325,11 @@ export const LibraryPage: React.FC = () => {
                   className={layout === 'list' ? 'pb-2' : 'pb-4'}
                 >
                   {layout === 'list' ? (
-                    rowSlice.map((item) => (
+                    rowSlice.map((item) => item.collection_kind ? (
+                      <div key={item.id} className="glass-card p-3 max-w-xs">
+                        <PosterCard item={item} list={items} variant="landscape" />
+                      </div>
+                    ) : (
                       <div
                         key={item.id}
                         onClick={() => navigate(isDramaSeriesCard(item) ? `/library/dramas/item-${item.id}` : `/item/${item.id}`)}

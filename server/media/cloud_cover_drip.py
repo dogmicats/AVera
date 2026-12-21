@@ -2,11 +2,11 @@
 
 First-principles guardrails (anti-ban for 115 / CloudDrive2 / FUSE):
 1. Concurrency strictly = 1 (single daemon thread, never parallel).
-2. Single-frame fast seek only (1 FFmpeg invocation per file, near start, minimal bytes).
+2. Bounded head/index sample only, decoded by pipe.
 3. Randomized human-paced interval (30–45s jitter between files).
 4. Persisted daily hard cap (default 80/UTC-day) surviving container restarts.
 5. Strict yield whenever user playback or local transfer is active.
-6. Instant circuit breaker: 2 consecutive errors -> 6-hour persisted cooldown.
+6. Instant circuit breaker: 2 consecutive mount errors per library -> 6-hour persisted cooldown.
 7. Smart priority: series representatives & newest short-drama/domestic items first.
 """
 
@@ -19,10 +19,10 @@ import random
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media.cloud_guard import active_transfer_or_cast, get_cloud_mount_scope, is_path_on_cloud_mount
 
 logger = logging.getLogger("avera.cloud_cover_drip")
 
@@ -43,12 +43,14 @@ class CloudCoverDripWorker:
         db: DatabaseManager,
         media_exp: Any,
         *,
+        playback_active: Callable[[], bool] | None = None,
         daily_cap: int = DEFAULT_DAILY_CAP,
         interval_range: tuple[float, float] = DEFAULT_INTERVAL_RANGE,
         initial_delay_sec: float = DEFAULT_INITIAL_DELAY_SEC,
         circuit_cooldown_sec: float = DEFAULT_CIRCUIT_COOLDOWN_SEC,
     ) -> None:
         self.db = db
+        self._playback = playback_active
         self.media_exp = media_exp
         self.daily_cap = max(1, int(daily_cap))
         self.interval_range = interval_range
@@ -57,7 +59,7 @@ class CloudCoverDripWorker:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._session_failed_cks: set[str] = set()
+        self._step = threading.Lock()
 
     # ------------------------------------------------------------------
     # Persisted state & circuit breaker
@@ -89,10 +91,12 @@ class CloudCoverDripWorker:
                 if isinstance(saved, dict):
                     state.update(saved)
         except Exception:
-            pass
+            logger.warning("Cloud cover state unavailable")
+            raise
         if state.get("day") != today:
             state["day"] = today
             state["count"] = 0
+            state["attempts"] = 0
             state["consecutive_errors"] = 0
         return state
 
@@ -105,186 +109,225 @@ class CloudCoverDripWorker:
                     (STATE_SETTING_KEY, json.dumps(state, ensure_ascii=False), utc_now_iso()),
                 )
         except Exception:
-            pass
+            logger.warning("Cloud cover state unavailable")
+            raise
+
+    def _paused(self):
+        with self.db.user_db() as c:
+            return bool(c.execute("SELECT 1 FROM app_settings WHERE key=? AND value_json='true'",
+                                  (STATE_SETTING_KEY + "_paused",)).fetchone())
+
+    def pause(self, value):
+        with self.db.user_db() as c:
+            c.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                      (STATE_SETTING_KEY + "_paused", json.dumps(value), utc_now_iso()))
+        return {"paused": value}
 
     def _is_user_busy(self) -> bool:
-        """Yield immediately whenever user playback or active transfer is running."""
-        cutoff = (
-            dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=RECENT_PLAY_YIELD_SEC)
-        ).strftime("%Y-%m-%dT%H:%M:%S")
-        try:
-            with self.db.user_db() as uconn:
-                for sql in (
-                    "SELECT 1 FROM history WHERE played_at >= ? LIMIT 1",
-                    "SELECT 1 FROM play_progress WHERE at >= ? LIMIT 1",
-                ):
-                    try:
-                        if uconn.execute(sql, (cutoff,)).fetchone():
-                            return True
-                    except Exception:
-                        pass
-                try:
-                    if uconn.execute(
-                        "SELECT 1 FROM download_tasks WHERE state IN ('copying', 'sending') LIMIT 1"
-                    ).fetchone():
-                        return True
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return False
+        if (self._playback and self._playback()) or active_transfer_or_cast(self.db):
+            return True
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=RECENT_PLAY_YIELD_SEC)).strftime("%Y-%m-%dT%H:%M:%S")
+        with self.db.user_db() as c:
+            return bool(c.execute(
+                "SELECT 1 WHERE EXISTS(SELECT 1 FROM history WHERE played_at>=?) "
+                "OR EXISTS(SELECT 1 FROM play_progress WHERE at>=?)", (cutoff, cutoff)
+            ).fetchone())
 
-    # ------------------------------------------------------------------
-    # Candidate selection (series rep -> comic_3d -> newest coverless)
-    # ------------------------------------------------------------------
-
-    def pick_next_candidate(self) -> dict[str, Any] | None:
-        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
-        if not cloud_keys and not cloud_roots:
-            return None
-
-        with self.db.user_db() as uconn:
-            ready_cks = {
-                str(r[0])
-                for r in uconn.execute(
-                    "SELECT DISTINCT canonical_key FROM temp_cover WHERE ready = 1"
-                ).fetchall()
-                if r[0]
-            }
-
-        with self.db.catalog_db() as cconn:
-            # Find which series already have at least one covered item (so uncovered series go first!)
-            covered_series: set[str] = set()
-            for (ser,) in cconn.execute(
-                "SELECT DISTINCT series FROM catalog_items "
-                "WHERE series != '' AND (poster_path != '' OR fanart_path != '')"
-            ).fetchall():
-                if ser:
-                    covered_series.add(str(ser))
-            if ready_cks:
-                for ck_row in cconn.execute(
-                    "SELECT canonical_key, series FROM catalog_items WHERE series != ''"
-                ).fetchall():
-                    if str(ck_row["canonical_key"]) in ready_cks:
-                        covered_series.add(str(ck_row["series"]))
-
-            rows = cconn.execute(
-                "SELECT ci.id, ci.canonical_key, ci.content_type, ci.series, ci.runtime_sec, "
-                "cs.id AS source_id, cs.file_path, cs.library_key, cs.duration_sec, cs.is_strm "
-                "FROM catalog_items ci "
-                "JOIN catalog_sources cs ON cs.item_id = ci.id "
-                "WHERE ci.poster_path = '' AND ci.fanart_path = '' "
-                "AND cs.is_online = 1 AND cs.is_strm = 0 AND cs.file_path != '' "
-                "AND ci.content_type IN ('comic_3d', 'cn_selfie', 'cn', 'cn_studio', 'western', 'anime', 'clip') "
-                "GROUP BY ci.id "
-                "ORDER BY CASE WHEN ci.content_type = 'comic_3d' THEN 0 ELSE 1 END, ci.id DESC "
-                "LIMIT 400"
-            ).fetchall()
-
-        best_uncovered_series: dict[str, Any] | None = None
-        best_general: dict[str, Any] | None = None
-        for r in rows:
-            ck = str(r["canonical_key"])
-            if ck in ready_cks or ck in self._session_failed_cks:
+    def _queue(self, state):
+        from collections import Counter
+        from server.domains.creators import _NOT_PRIVATE
+        keys, roots = get_cloud_mount_scope(self.db)
+        if not keys and not roots:
+            return [], 0, {}
+        with self.db.user_db() as c:
+            ready = {r[0] for r in c.execute("SELECT canonical_key FROM temp_cover WHERE ready=1 AND user_id=1")}
+            ready.update(r[0] for r in c.execute(
+                "SELECT canonical_key FROM meta_override WHERE user_id=1 AND cover<>'' "
+                "UNION SELECT key FROM cover_override WHERE user_id=1 AND kind IN ('film','item') AND url<>''"))
+        with self.db.catalog_db() as c:
+            rows = c.execute(
+                "SELECT ci.id item_id,ci.canonical_key,ci.content_type,ci.series,ci.poster_path,ci.fanart_path,"
+                "ci.locked_fields_json,cs.id source_id,cs.file_path,cs.library_key,cs.file_size,cs.updated_at,"
+                "(SELECT min(actor_id) FROM item_actors WHERE item_id=ci.id) actor "
+                "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
+                "WHERE cs.is_online=1 AND cs.is_strm=0 AND cs.file_path<>'' AND "
+                "ci.content_type IN ('comic_3d','cn_selfie','cn','cn_studio','western','anime','clip') "
+                f"AND {_NOT_PRIVATE} ORDER BY ci.id DESC,cs.id").fetchall()
+        covered = Counter()
+        waiting, reasons, pending, seen = [], Counter(), set(), set()
+        for row in rows:
+            iid = row["item_id"]
+            series = row["series"]
+            group = ("series", series) if series else ("actor", row["actor"])
+            if row["canonical_key"] in ready or row["poster_path"] or row["fanart_path"]:
+                if iid not in seen:
+                    covered[group] += 1
+                    seen.add(iid)
                 continue
-            lkey = str(r["library_key"] or "")
-            fp = str(r["file_path"] or "")
-            is_cloud = (lkey in cloud_keys) or is_path_on_cloud_mount(fp, cloud_roots)
-            if not is_cloud:
+            lib = row["library_key"]
+            if lib not in keys and not is_path_on_cloud_mount(row["file_path"], roots):
                 continue
-            cand = {
-                "item_id": int(r["id"]),
-                "canonical_key": ck,
-                "content_type": str(r["content_type"] or ""),
-                "series": str(r["series"] or ""),
-                "source_id": int(r["source_id"]),
-                "file_path": fp,
-                "duration_sec": float(r["duration_sec"] or r["runtime_sec"] or 60),
-            }
-            if cand["series"] and cand["series"] not in covered_series and best_uncovered_series is None:
-                best_uncovered_series = cand
-                break
-            if best_general is None:
-                best_general = cand
-        return best_uncovered_series or best_general
+            pending.add(iid)
+            if {"poster", "cover", "poster_path", "fanart", "fanart_path"}.intersection(json.loads(row["locked_fields_json"])):
+                reasons["locked"] += 1
+                continue
+            token = str(row["source_id"]) + ":" + str(row["file_size"]) + ":" + row["updated_at"]
+            error = state.get("errors", {}).get(token, {})
+            if error.get("retry", 0) > time.time():
+                reasons[error["reason"]] += 1
+                continue
+            if state.get("cooldowns", {}).get(lib, 0) > time.time():
+                reasons["cooldown"] += 1
+                continue
+            waiting.append(dict(row, group=group, token=token))
+        def priority(r):
+            n = covered[r["group"]]
+            if r["series"] and not n:
+                return 0
+            if r["actor"] and r["content_type"] == "cn_selfie" and n < 3:
+                return 1 + n
+            return 4 if r["content_type"] in ("comic_3d", "cn_selfie") else 5
+        waiting.sort(key=priority)
+        return waiting, len(pending), dict(reasons)
 
-    # ------------------------------------------------------------------
-    # Single-frame execution step
-    # ------------------------------------------------------------------
+    def pick_next_candidate(self):
+        waiting, _, _ = self._queue(self.get_state())
+        return waiting[0] if waiting else None
 
-    def run_one_step(self, *, ignore_busy: bool = False) -> dict[str, Any]:
-        """Process at most ONE cloud-mounted coverless item with single-frame fast seek."""
+    def report(self):
+        s = self.get_state()
+        rows, missing, reasons = self._queue(s)
+        return dict(paused=self._paused(), busy=self._is_user_busy(), count=s["count"],
+                    attempts=s.get("attempts", s["count"]), cap=self.daily_cap, missing=missing,
+                    eligible=len({r["item_id"] for r in rows}), reasons=reasons,
+                    cooling=s["circuit_until"] > time.time(), status=s["last_status"])
+
+    def run_one_step(self, *, ignore_busy=False):
+        with self._step:
+            return self._step_once(ignore_busy)
+
+    def _step_once(self, ignore_busy):
+        from server.media.cloud_sample import read_sample
+        from server.media.preview_budget import Deferred
+        from tempfile import TemporaryDirectory
         state = self.get_state()
-        now_ts = time.time()
-        if float(state.get("circuit_until") or 0.0) > now_ts:
-            return {"ok": True, "action": "circuit_open", "state": state}
-        if int(state.get("count") or 0) >= self.daily_cap:
-            return {"ok": True, "action": "daily_cap_reached", "state": state}
-        if not ignore_busy and self._is_user_busy():
-            return {"ok": True, "action": "yield_busy", "state": state}
-
-        cand = self.pick_next_candidate()
-        if not cand:
-            return {"ok": True, "action": "idle", "state": state}
-
-        ck = cand["canonical_key"]
-        fid = cand["source_id"]
-        fp_str = cand["file_path"]
-        video_p = self.media_exp._local_resolver(fp_str) if callable(getattr(self.media_exp, "_local_resolver", None)) else Path(fp_str)
-        if not video_p.is_file():
-            self._session_failed_cks.add(ck)
-            state["consecutive_errors"] = int(state.get("consecutive_errors") or 0) + 1
-            if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
-                state["circuit_until"] = now_ts + self.circuit_cooldown_sec
-                state["last_status"] = "circuit_tripped_missing_file"
-            self._save_state(state)
-            return {"ok": False, "action": "file_missing", "canonical_key": ck, "state": state}
-
-        # Single fast seek near start (15% capped at 25s, minimum 3s) -> 1 frame only!
-        dur = max(10.0, float(cand["duration_sec"] or 60.0))
-        seek_sec = min(25.0, max(3.0, dur * 0.15))
-        ms = int(seek_sec * 1000.0)
-        dst = self.media_exp.frames_dir / str(fid) / f"{ms}.cover.jpg"
-        ok = False
-        try:
-            ok = bool(self.media_exp._extract_frame(video_p, ms, dst, width=720))
-        except Exception as exc:
-            logger.debug("cloud drip extract failed for %s: %s", ck, exc)
-            ok = False
-
-        now_iso = utc_now_iso()
-        if ok and dst.is_file():
-            with self.db.user_db() as uconn:
-                uconn.execute(
-                    "INSERT INTO temp_cover(user_id, canonical_key, file_id, ms, ready, updated_at) VALUES(1,?,?,?,?,?) "
-                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET file_id=excluded.file_id, ms=excluded.ms, "
-                    "ready=1, updated_at=excluded.updated_at",
-                    (ck, fid, ms, 1, now_iso),
-                )
-            state["count"] = int(state.get("count") or 0) + 1
-            state["consecutive_errors"] = 0
-            state["last_ck"] = ck
-            state["last_at"] = now_iso
-            state["last_status"] = "ok"
-            self._save_state(state)
-            return {"ok": True, "action": "extracted", "canonical_key": ck, "cover": dst.name, "state": state}
-
-        self._session_failed_cks.add(ck)
-        state["consecutive_errors"] = int(state.get("consecutive_errors") or 0) + 1
-        state["last_ck"] = ck
-        state["last_at"] = now_iso
-        if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
-            state["circuit_until"] = now_ts + self.circuit_cooldown_sec
-            state["last_status"] = "circuit_tripped"
-            logger.warning("CloudCoverDrip tripped 6h circuit breaker after %d consecutive errors", state["consecutive_errors"])
-        else:
-            state["last_status"] = "error"
+        def result(action, ok=True):
+            return dict(ok=ok, action=action, state=state, canonical_key=state["last_ck"])
+        def busy():
+            return self._stop.is_set() or self._paused() or (not ignore_busy and self._is_user_busy())
+        if busy():
+            return result("yield_busy")
+        now = time.time()
+        if state["circuit_until"] > now:
+            return result("circuit_open")
+        if state.setdefault("attempts", state["count"]) >= self.daily_cap:
+            return result("daily_cap_reached")
+        errors = state.setdefault("errors", {})
+        cool = state.setdefault("cooldowns", {})
+        for lib in list(cool):
+            if cool[lib] <= now:
+                del cool[lib]
+        for key in list(errors):
+            if errors[key]["retry"] <= now:
+                del errors[key]
+        row = self.pick_next_candidate()
+        if not row:
+            return result("circuit_open" if cool else "idle")
+        # Selection may have taken long enough for playback or a copy to start.
+        if busy():
+            return result("yield_busy")
+        ck, fid, lib = row["canonical_key"], row["source_id"], row["library_key"]
+        state.update(last_ck=ck, last_at=utc_now_iso(), attempts=state["attempts"]+1, last_status="sampling")
         self._save_state(state)
-        return {"ok": False, "action": "extract_failed", "canonical_key": ck, "state": state}
+        def yield_sample():
+            state["last_status"] = "yield_busy"
+            self._save_state(state)
+            return result("yield_busy")
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+        streaks = state.setdefault("streaks", {})
+        reason = "extract_failed"
+        directory = self.media_exp.frames_dir / str(fid)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            if busy():
+                return yield_sample()
+            path = self.media_exp._local_resolver(row["file_path"]) if callable(getattr(self.media_exp, "_local_resolver", None)) else Path(row["file_path"])
+            if busy():
+                return yield_sample()
+            with path.open("rb", buffering=0) as f:
+                data = read_sample(f, busy)
+            if busy():
+                return yield_sample()
+            with TemporaryDirectory(dir=directory) as tmp:
+                candidate = Path(tmp) / "preview.jpg"
+                if self.media_exp._extract_frame(data, 0, candidate, width=720) and candidate.is_file():
+                    if busy():
+                        return yield_sample()
+                    action = self._install(row, candidate, directory)
+                    state.update(last_status=action, count=state["count"] + int(action == "extracted"))
+                    streaks.pop(lib, None)
+                    self._save_state(state)
+                    return result(action)
+        except Deferred as exc:
+            if str(exc) in {"busy", "withdrawn", "quota"}:
+                return yield_sample()
+            reason = "unsupported"
+        except FileNotFoundError:
+            reason = "file_missing"
+        except OSError:
+            reason = "unavailable"
+        if busy():
+            return yield_sample()
+        if reason == "unsupported":
+            streaks.pop(lib, None)
+        else:
+            streaks[lib] = streaks.get(lib, 0) + 1
+            if streaks[lib] >= MAX_CONSECUTIVE_ERRORS:
+                cool[lib] = now + self.circuit_cooldown_sec
+                del streaks[lib]
+        delay = 7 * 86400 if reason == "unsupported" else 86400
+        errors[row["token"]] = dict(reason=reason, retry=now + delay)
+        state.update(last_status=reason)
+        self._save_state(state)
+        return result("file_missing" if reason == "file_missing" else "extract_failed", False)
+
+    def _install(self, row, candidate, directory):
+        # Never replace a concurrent playback frame or manual image.
+        import os
+        from server.domains.creators import _NOT_PRIVATE
+        with self.db.catalog_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = c.execute(
+                "SELECT 1 FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
+                "WHERE cs.id=? AND ci.id=? AND ci.canonical_key=? AND cs.file_path=? AND cs.updated_at=? "
+                "AND cs.library_key=? AND cs.file_size=? AND cs.is_online=1 AND cs.is_strm=0 "
+                "AND ci.poster_path='' AND ci.fanart_path='' "
+                f"AND ci.locked_fields_json=? AND {_NOT_PRIVATE}",
+                tuple(row[k] for k in ("source_id", "item_id", "canonical_key", "file_path", "updated_at",
+                                      "library_key", "file_size", "locked_fields_json"))).fetchone()
+            if not current:
+                return "changed"
+            with self.db.user_db() as u:
+                u.execute("BEGIN IMMEDIATE")
+                if u.execute("SELECT 1 FROM meta_override WHERE user_id=1 AND canonical_key=? AND cover<>'' "
+                             "UNION ALL SELECT 1 FROM cover_override WHERE user_id=1 AND kind IN ('film','item') "
+                             "AND key=? AND url<>''", (row["canonical_key"],row["canonical_key"])).fetchone():
+                    return "changed"
+                updated = u.execute(
+                    "INSERT INTO temp_cover(user_id,canonical_key,file_id,ms,ready,updated_at) VALUES(1,?,?,0,1,?) "
+                    "ON CONFLICT(user_id,canonical_key) DO UPDATE SET file_id=excluded.file_id,ms=0,ready=1,"
+                    "updated_at=excluded.updated_at WHERE temp_cover.ready=0",
+                    (row["canonical_key"], row["source_id"], utc_now_iso()))
+                if not updated.rowcount:
+                    return "changed"
+                try:
+                    os.link(candidate, directory / "0.cover.jpg")
+                except FileExistsError:
+                    u.rollback()
+                    return "changed"
+        return "extracted"
+
 
     def start(self) -> None:
         with self._lock:

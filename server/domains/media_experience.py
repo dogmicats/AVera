@@ -349,7 +349,11 @@ class MediaExperienceDomainService:
         out.sort()
         return out
 
-    def _extract_frame(self, src_path: Path, ms: int, dst: Path, *, width: int = 320, timeout: float = 25.0) -> bool:
+    def _extract_frame(self, src_path: Path | bytes, ms: int, dst: Path, *, width: int = 320, timeout: float = 25.0) -> bool:
+        if isinstance(src_path, bytes):
+            from server.media.preview_frames import decode
+            dst.write_bytes(decode(src_path))
+            return True
         if dst.is_file() and dst.stat().st_size > 500:
             return True
         ffmpeg = shutil.which("ffmpeg")

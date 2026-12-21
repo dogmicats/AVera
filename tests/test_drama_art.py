@@ -61,12 +61,12 @@ def test_signed_adapter_schema_keeps_old_and_validates_new_origins():
     p = builtin("drama.ai")
     p["board"].pop("cover_origins")
     validate(p)
-    for origins in (["https://covers.example.org"], []):
+    for origins in (["https://covers.example.org"], [], [f"https://{i}.example.org" for i in range(8)]):
         p["board"]["cover_origins"] = origins
         validate(p)
     for origins in ("test", ["https://localhost"], ["https://127.0.0.1"],
                     ["https://example.org/path"], ["https://example.org"] * 2,
-                    [f"https://{i}.example.org" for i in range(5)]):
+                    [f"https://{i}.example.org" for i in range(9)]):
         p["board"]["cover_origins"] = origins
         with pytest.raises(SiteError):
             validate(p)

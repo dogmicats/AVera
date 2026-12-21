@@ -37,21 +37,8 @@ def _admin(db, uid):
 def _busy(ctx):
     if ctx.ingest_pipeline.playback_active() or os.environ.get("AVERA_GALLERY_HOLD") == "1":
         return True
-    if os.name == "posix" and Path("/proc/self/fd").is_dir():
-        for fd in Path("/proc/self/fd").iterdir():
-            try:
-                if os.readlink(fd).endswith(".avera_transfer.part"):
-                    return True
-            except FileNotFoundError:
-                continue
-    with ctx.db.user_db() as c:
-        return bool(c.execute("SELECT 1 FROM local_copy_jobs WHERE state IN "
-                              "('planned','queued','copying','checking','indexing','pausing') LIMIT 1").fetchone()
-                    or c.execute("SELECT 1 FROM download_tasks WHERE state IN "
-                                 "('running','copying','sending','submitted','transferring') LIMIT 1").fetchone()
-                    or c.execute("SELECT 1 FROM pool_deliveries WHERE state='sending' LIMIT 1").fetchone()
-                    or c.execute("SELECT 1 FROM cast_tokens WHERE julianday(expires_at)>julianday('now') "
-                                 "LIMIT 1").fetchone())
+    from server.media.cloud_guard import active_transfer_or_cast
+    return active_transfer_or_cast(ctx.db)
 
 
 def _catalog(ctx, scope):

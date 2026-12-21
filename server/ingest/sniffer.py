@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from collections import Counter, defaultdict
+from server.ingest import discovery_search
 import datetime as dt
 import html
 import json
@@ -164,7 +166,7 @@ def _resource_tags(fname: str) -> list[str]:
     return tags
 
 
-def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[str, Any]]:
+def parse_resource_links(raw_text: str, target_canonical_key: str, *, minimum: int = MIN_VIDEO_BYTES) -> list[dict[str, Any]]:
     """Extract, validate, denoise, and rank Magnet & ED2K links matching `target_canonical_key`."""
     ck = normalize_number(target_canonical_key)
     compact = ck.replace("-", "").upper()
@@ -179,7 +181,7 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
             continue
         fname = unquote(m.group(1))
         fsize = int(m.group(2))
-        if fsize < MIN_VIDEO_BYTES or fname.lower().endswith((".exe", ".bat", ".apk", ".scr", ".url")):
+        if fsize < minimum or fname.lower().endswith((".exe", ".bat", ".apk", ".scr", ".url")):
             continue
         if compact and not code_matches_text(ck, fname):
             continue
@@ -210,7 +212,7 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
             continue
         xl_m = re.search(r"[?&]xl=(\d+)", uri)
         fsize = int(xl_m.group(1)) if xl_m else 0
-        if fsize and fsize < MIN_VIDEO_BYTES:
+        if fsize and fsize < minimum:
             continue
         if dn_m and compact and not code_matches_text(ck, fname):
             continue
@@ -240,7 +242,10 @@ _CREATOR_BADGES = {
     "4K": r"4k|2160p", "高清": r"高清|1080p|full[ -]?hd", "合集": r"合集|全套|collection",
     "露脸": r"露脸|露臉", "定制": r"定制|訂製|custom",
 }
+from server.ingest import creator_public
+
 _PUBLIC_INDEXERS = {
+    **creator_public.PROVIDERS,
     "sukebei": "https://sukebei.nyaa.si/?page=rss&q={query}",
     "btdig": "https://btdig.com/search?q={query}",
     "bt4g": "https://bt4gprx.com/search/{query}",
@@ -303,7 +308,7 @@ def _feed_resources(text: str, *, series_metadata: bool = False) -> list[dict[st
     return out
 
 
-def _creator_resource(entry: Any, source: str, queries: list[str]) -> tuple[str, dict[str, Any]] | None:
+def _creator_resource(entry: Any, source: str, queries: list[str], *, chart=False, manual=False) -> tuple[str, dict[str, Any]] | None:
     if isinstance(entry, str):
         entry = {"uri": entry}
     if not isinstance(entry, dict):
@@ -333,9 +338,12 @@ def _creator_resource(entry: Any, source: str, queries: list[str]) -> tuple[str,
     evidence = f"{title} {unquote(uri)}"
     if not nbytes:
         nbytes = _parse_size_to_bytes(title)
-    if (nbytes and nbytes < MIN_VIDEO_BYTES) or _CREATOR_SPAM.search(evidence):
+    if (nbytes and nbytes < (2 * 1024**2 if manual else MIN_VIDEO_BYTES)) or _CREATOR_SPAM.search(evidence):
         return None
-    if not source.startswith("plugin:") and not any(q.casefold() in evidence.casefold() for q in queries):
+    if re.search(r"(?i)\.(?:exe|cmd|com|apk|scr|bat|msi|url|lnk|js)(?:$|[\s?#|&])", evidence):
+        return None
+    # The page URL may simply echo the query. Require evidence in the published title.
+    if not chart and not discovery_search.matches(queries, title + " " + str(entry.get("series", ""))):
         return None
     tags = [tag for tag, pat in _CREATOR_BADGES.items() if re.search(pat, evidence, re.I)]
     score = sum({"无水印": 25, "原画": 20, "4K": 20, "高清": 10}.get(t, 8) for t in tags)
@@ -379,7 +387,8 @@ class ResourceSnifferService:
     def sniff_creator_resources(
         self, creator_name: str, *, aliases: list[str] | None = None, handles: list[str] | None = None,
         kind: str = "cn_selfie", limit: int = 20, plugin_manager: Any = None,
-        allow_public_fallback: bool = False,
+        allow_public_fallback: bool = False, user_id: int | None = None, public_sources: list[str] | None = None,
+        live_platform: str = "",
     ) -> dict[str, Any]:
         limit = max(1, min(100, int(limit)))
         unique: dict[str, str] = {}
@@ -393,6 +402,8 @@ class ResourceSnifferService:
         tried: list[str] = []
         failed: set[str] = set()
         series = kind == "short_drama"
+        chart = series and not allow_public_fallback and user_id is None
+        stats = defaultdict(Counter)
         # A file can appear on several charts, each with a different rank.
         # Keep that evidence until the series view groups the episodes.
         found: dict[tuple[str, str], dict[str, Any]] = {}
@@ -401,23 +412,49 @@ class ResourceSnifferService:
             if result is None or (isinstance(result, dict) and result.get("ok") is False):
                 failed.add(source)
                 return
+            stats[source]["responded"] += 1
             if isinstance(result, dict):
                 result = result.get("items", result.get("links", [result]))
             for entry in result if isinstance(result, list) else [result]:
                 try:
-                    parsed = _creator_resource(entry, source, queries)
+                    stats[source]["seen"] += 1
+                    parsed = _creator_resource(entry, source, queries, manual=user_id is not None,
+                                               chart=chart and source.startswith("plugin:"))
                 except (ValueError, TypeError, OverflowError):
                     continue
                 if parsed:
                     key, item = parsed
-                    identity = (source if series else "", key)
+                    stats[source]["matched"] += 1
+                    if series:
+                        item.update(discovery_search.coverage(item["title"]))
+                    if item["file_size"] and item["file_size"] < MIN_VIDEO_BYTES:
+                        item["badges"].append("短文件 · 请确认")
+                    identity = (source if chart else "", key)
                     if series and isinstance(entry, dict):
                         for field in ("series", "rank", "season", "episode"):
                             if isinstance(entry.get(field), (str, int)):
                                 item[field] = entry[field]
+                    if identity not in found:
+                        stats[source]["added"] += 1
+                    if identity in found and not chart:
+                        winner = found[identity]
+                        if winner["source"] != source:
+                            winner["also_found"] = list(dict.fromkeys([*winner.get("also_found", []), source]))
+                        item["also_found"] = [s for s in dict.fromkeys([winner["source"], *winner.get("also_found", [])]) if s != source]
+                        if winner["source"] == "saved" or winner["source"] == "chart_archive":
+                            continue
                     if identity not in found or item["score"] > found[identity]["score"]:
                         found[identity] = item
 
+        if user_id is not None:
+            tried.append("saved")
+            hints, incomplete = discovery_search.saved(self.db, user_id, queries, series)
+            collect("saved", hints)
+            if incomplete:
+                failed.add("saved")
+        if user_id is not None and allow_public_fallback and not series:
+            tried.append("chart_archive")
+            collect("chart_archive", creator_public.cached(self.db, queries))
         payload = {"creator_name": creator_name, "aliases": aliases or [], "handles": handles or [],
                    "kind": kind, "queries": queries, "limit": limit}
         hook = "sniff_creator_resources"
@@ -457,7 +494,8 @@ class ResourceSnifferService:
                 config = json.loads(env_raw)
             elif allow_public_fallback:
                 # Explicit user-triggered search on a public creator or short-drama title.
-                config = ["sukebei"]
+                config = (["sukebei"] if public_sources is None else
+                          list(dict.fromkeys(k for k in public_sources if k in _PUBLIC_INDEXERS)))
             else:
                 config = []
         except (ValueError, TypeError):
@@ -474,10 +512,15 @@ class ResourceSnifferService:
             if not template.lower().startswith(("http://", "https://")) or "@" in template.split("/", 3)[2]:
                 continue
             source = raw if raw in _PUBLIC_INDEXERS else f"indexer:{i + 1}"
+            if source in creator_public.PROVIDERS and (user_id is None or not allow_public_fallback):
+                continue
             tried.append(source)
             if str(spec.get("type", "")).lower() == "torznab" and "{query}" not in template:
                 template += ("&" if "?" in template else "?") + "t=search&q={query}"
-            for q in queries if "{query}" in template else queries[:1]:
+            terms = discovery_search.variants(queries) if user_id is not None else queries
+            if source in creator_public.PROVIDERS:
+                terms = terms[:2]
+            for q in terms if "{query}" in template else queries[:1]:
                 tasks.append((source, view.url(source, template.replace("{query}", quote_plus(q)))))
 
         def fetch(task: tuple[str, str]) -> tuple[str, list[dict[str, Any]] | None]:
@@ -492,6 +535,8 @@ class ResourceSnifferService:
                             return source, None
                         data.extend(chunk)
                     text = data.decode("utf-8", "replace")
+                    if source in creator_public.PROVIDERS:
+                        return source, list(creator_public.parse(source, text))
                     resources = _feed_resources(text, series_metadata=series)
                     if not resources:
                         # A login page, truncated response or a provider error
@@ -509,6 +554,17 @@ class ResourceSnifferService:
             with ThreadPoolExecutor(max_workers=6) as executor:
                 for source, results in executor.map(fetch, tasks):
                     collect(source, results)
+        # Some indexers tokenize artist names differently in search and in their charts.
+        # Recheck one public feed only on a successful miss, using the same enabled site.
+        if (live_platform and allow_public_fallback and user_id is not None and not series
+                and not stats["chart_archive"]["matched"] and "sukebei" in tried and "sukebei" not in failed and not stats["sukebei"]["matched"]):
+            from server.domains.creator_trends_live import _LIVE_QUERIES
+            category = next((q for q, _, label in _LIVE_QUERIES if label == live_platform), "")
+            if category:
+                url = _PUBLIC_INDEXERS["sukebei"].format(query=quote_plus(category)) + "&c=2_2"
+                tried.append("sukebei_recent")
+                _, recent = fetch(("sukebei", view.url("sukebei", url)))
+                collect("sukebei_recent", recent)
         # Quality/size scores are for creator searches. A chart's explicit
         # ordering must survive even when the link is just a detail page.
         if series:
@@ -516,9 +572,13 @@ class ResourceSnifferService:
         else:
             items = sorted(found.values(), key=lambda item: (-item["score"], -item["file_size"]))[:limit]
         note = "" if items else ("没有匹配资源，请检查索引源连接或补充别名。" if tried else "请启用创作者嗅探插件或配置索引源。")
+        if tried == ["saved"] and not items:
+            note = "已查个人收藏，未启用站外来源。可在公开搜索中确认关键词后查询。"
         return {"ok": True, "creator_name": creator_name, "queries": queries, "items": items,
+                "source_report": discovery_search.explain(tried, failed, stats),
                 "sources_tried": list(dict.fromkeys(tried)), "failed_sources": sorted(failed),
-                "note": "部分来源未查完，请检查来源连接后重试。" if failed else note}
+                "note": ("部分个人线索无法读取，已保留可用结果。请核对短剧来源和已存链接。"
+                         if failed == {"saved"} else "部分来源未查完，请检查来源连接后重试。" if failed else note)}
 
     def _lookup_release_date(self, ck: str) -> str:
         with self.db.catalog_db() as cconn:

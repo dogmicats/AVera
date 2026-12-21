@@ -26,7 +26,9 @@ from server.cache import TTLCache
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.file_facts import creator_works
+from server.db import actor_identity
 from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
+from server.domains import creator_review
 from server.domains.creator_visuals import is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 from server.domains.library_art import cached_stills, cover_hint, creator_facts, reader_art
@@ -308,17 +310,35 @@ def _with_bio(raw: Any, text: str) -> str:
     return json.dumps({**(obj if isinstance(obj, dict) else {}), "bio": text}, ensure_ascii=False)
 
 
+def _credit_key(value: str) -> str:
+    return actor_identity.key(value.strip().lstrip("@")) if value else ""
+
+
+def _credit_owners(conn, terms) -> set[int]:
+    """Recheck the current spelling index inside this write, including disabled people."""
+    if not actor_identity.available(conn):
+        return CreatorMatchIndex(conn).credit_owners(terms)
+    actor_identity.refresh(conn)
+    keys = {_credit_key(t) for t in terms if t} - {""}
+    owners = {row["id"] for k in keys for v in (k, "@" + k) for row in actor_identity.candidates(conn, v)}
+    owners.update(row[0] for row in conn.execute(
+        "SELECT id, social_handle FROM actors WHERE social_handle<>''"
+    ) if _credit_key(row[1]) in keys)
+    return owners
+
+
 class CreatorMatchIndex:
     """One scan's actor snapshot, indexed by full normalized aliases and their lengths."""
 
     _COLUMNS = ("id, canonical_name, aliases_json, social_handle, auto_match_enabled, "
-                "creator_kind, locked_fields_json, platform")
+                "creator_kind, locked_fields_json, platform, profile_source")
 
     def __init__(self, conn: sqlite3.Connection):
         self.blocked = {r[0].casefold() for r in conn.execute("SELECT token_norm FROM creator_blocklist")}
         self.rows: dict[int, sqlite3.Row] = {}
         self._canonical: dict[str, set[int]] = defaultdict(set)
         self._terms: dict[str, set[int]] = defaultdict(set)
+        self._credits: dict[str, set[int]] = defaultdict(set)
         self._by_length: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
         self._aliases: dict[int, list[str]] = {}
         for row in conn.execute(f"SELECT {self._COLUMNS} FROM actors"):
@@ -342,6 +362,7 @@ class CreatorMatchIndex:
                 terms.append(handle.lstrip("@"))
             aliases = [*terms, handle]
             buckets = [self._canonical[name.casefold()], *(self._terms[t.casefold()] for t in terms)]
+            buckets.extend(self._credits[_credit_key(t)] for t in terms if t)
             if entry["auto_match_enabled"]:
                 for alias in aliases:
                     bare = alias.strip().lower().removeprefix("@")
@@ -363,6 +384,9 @@ class CreatorMatchIndex:
             not self.rows[i]["auto_match_enabled"] or self.rows[i]["creator_kind"] not in CATALOG_KINDS
             for i in owners
         )
+
+    def credit_owners(self, terms) -> set[int]:
+        return {aid for term in terms if term for aid in self._credits.get(_credit_key(term), ())}
 
     def lookup(self, name: str, terms: set[str]) -> sqlite3.Row | None:
         matches = self._canonical.get(name.casefold())
@@ -803,6 +827,9 @@ class CreatorHubService:
 
         with self.db.catalog_db() as cconn:
             # Aggregate item stats per actor_id
+            review_mode, sep, order = sort.partition(":")
+            if sep and review_mode in ("wall", "review"):
+                sort = order
             actor_items: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for row in cconn.execute(
                 "SELECT ia.actor_id, ci.id AS item_id, ci.content_type, "
@@ -828,6 +855,11 @@ class CreatorHubService:
                 dup_by_item[int(dr["item_b_id"])] += 1
 
             actor_rows = [dict(r) for r in cconn.execute("SELECT * FROM actors").fetchall()]
+            for actor in actor_rows:
+                items = actor_items.get(actor["id"], ())
+                if (items and all(i["content_type"] == "cn_selfie" for i in items)
+                        and creator_review.declared_person(actor)):
+                    actor["creator_kind"] = "cn_selfie"
 
         kind_buckets = {
             "cn_selfie": "cn_selfie",
@@ -851,6 +883,7 @@ class CreatorHubService:
         }
 
         out: list[dict[str, Any]] = []
+        issues = creator_review.review(actor_rows, actor_items) if kind_filter == "cn_selfie" else {}
         for a in actor_rows:
             aid = int(a["id"])
             ckind = str(a.get("creator_kind") or "jav_actor")
@@ -867,7 +900,7 @@ class CreatorHubService:
             als = _parse_aliases_json(a.get("aliases_json"))
             if q_low:
                 hay = [norm_query(value) for value in (cname, sh, *als)]
-                if not any(q_low in value for value in hay):
+                if not any(q_low in value or (creator_review.compact(q_low) and creator_review.compact(q_low) in creator_review.compact(value)) for value in hay):
                     continue
 
             if ckind != "jav_actor":
@@ -901,7 +934,10 @@ class CreatorHubService:
             out.append({
                 "id": aid,
                 "updated_at": str(a.get("updated_at") or ""),
-                "name": cname,
+                "name": (creator_review.clean_name(cname) if ckind in creator_review.KINDS
+                         and a["profile_source"] in creator_review.AUTO and not _parse_aliases_json(a["locked_fields_json"])
+                         and aid not in issues else cname),
+                "review_reason": issues.get(aid, ""),
                 "creator_kind": ckind,
                 "social_handle": sh,
                 "platform": str(a.get("platform") or ""),
@@ -933,6 +969,9 @@ class CreatorHubService:
         else:
             out.sort(key=lambda x: (-x["item_count"], x["name"].lower()))
 
+        review_count = sum(bool(card["review_reason"]) for card in out)
+        if kind_filter == "cn_selfie" and sep and review_mode in ("wall", "review"):
+            out = [card for card in out if bool(card["review_reason"]) == (review_mode == "review")]
         total = len(out)
         page = out[offset : offset + limit]
         for card in page:
@@ -947,7 +986,7 @@ class CreatorHubService:
         else:
             for card in page:
                 card.pop("_works", None)
-        return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit, "kind_counts": kind_counts}
+        return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit, "kind_counts": kind_counts, "review_count": review_count}
 
     def _work_art(self, works, allowed_library_keys, *, show_folder=False):
         """Fill visible work cards from the same catalog scope, without reading source files."""
@@ -1079,7 +1118,9 @@ class CreatorHubService:
             "creator": {
                 "id": int(row["id"]),
                 "name": str(row["canonical_name"]),
-                "creator_kind": str(row["creator_kind"] or "jav_actor"),
+                "creator_kind": ("cn_selfie" if fact_items and all(
+                    item["content_type"] == "cn_selfie" for item in fact_items
+                ) and creator_review.declared_person(row) else str(row["creator_kind"] or "jav_actor")),
                 "social_handle": str(row["social_handle"] or ""),
                 "platform": str(row["platform"] or ""),
                 "auto_match_enabled": bool(row["auto_match_enabled"]),
@@ -1128,8 +1169,11 @@ class CreatorHubService:
             actors = [a for a in json.loads(row["actors_json"] or "[]")
                       if a.strip().casefold() != row["canonical_name"].strip().casefold()]
             now = utc_now_iso()
-            cconn.execute("UPDATE catalog_items SET actors_json=?, updated_at=? WHERE id=?",
-                          (json.dumps(actors, ensure_ascii=False), now, item_id))
+            locks = json.loads(cconn.execute(
+                "SELECT locked_fields_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()[0] or "[]")
+            locks = list(dict.fromkeys([*locks, "actors"]))
+            cconn.execute("UPDATE catalog_items SET actors_json=?,locked_fields_json=?,updated_at=? WHERE id=?",
+                          (json.dumps(actors, ensure_ascii=False), json.dumps(locks), now, item_id))
             cconn.execute("UPDATE actors SET updated_at=? WHERE id=?", (now, creator_id))
             refresh_local_fts(cconn, item_id)
             count = cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id=?", (creator_id,)).fetchone()[0]
@@ -1168,10 +1212,10 @@ class CreatorHubService:
         if not row:
             return False
         actors = json.loads(row["actors_json"] or "[]")
+        if not manual and {"actors", "actors_json"} & set(json.loads(row["locked_fields_json"] or "[]")):
+            return False
         changed = creator_name not in actors
         if changed:
-            if not manual and {"actors", "actors_json"} & set(json.loads(row["locked_fields_json"] or "[]")):
-                return False
             actors = [a for a in actors if a.casefold() != creator_name.casefold()]
             actors.append(creator_name)
             cconn.execute(
@@ -1226,6 +1270,22 @@ class CreatorHubService:
                     claimed_ids.add(iid)
         return claimed_ids
 
+    def _old_folder_credits(self, conn, ids, person, now):
+        from server.domains.creator_enrichment import clean_creator_folder_name
+
+        groups = defaultdict(list)
+        for row in conn.execute(
+            "SELECT s.item_id,s.file_path,s.library_key,l.root_path FROM catalog_sources s "
+            "JOIN libraries l ON l.library_key=s.library_key "
+            "WHERE s.is_online=1 AND s.item_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)
+        ):
+            folder = normalize_rel_folder(row["file_path"], row["root_path"])
+            if (row["root_path"] and folder and len(creator_review.folder_names(folder)) < 2
+                    and clean_creator_folder_name(folder.rsplit("/", 1)[-1]) == person["canonical_name"]):
+                groups[row["library_key"], folder].append(row["item_id"])
+        return sorted(iid for group in groups.values() if len(group) >= 2 for iid in group
+                      if self._bind_creator_to_item(conn, iid, person["id"], person["canonical_name"], now))
+
     def create_or_update_creator(
         self,
         *,
@@ -1258,12 +1318,55 @@ class CreatorHubService:
 
         claimed_ids: set[int] = set()
         was_created = False
+        automatic = profile_source in creator_review.AUTO and ckind in creator_review.KINDS | {"comic_creator"}
         with self.db.catalog_db() as cconn:
+            if automatic:
+                cconn.execute("BEGIN IMMEDIATE")
             existing = cconn.execute(
-                "SELECT id, aliases_json, bio_json, locked_fields_json, social_handle, platform "
-                "FROM actors WHERE lower(canonical_name) = lower(?)",
+                "SELECT id, aliases_json, bio_json, locked_fields_json, social_handle, platform, "
+                "creator_kind,profile_source,auto_match_enabled FROM actors WHERE lower(canonical_name) = lower(?)",
                 (cname,),
             ).fetchone()
+            if automatic:
+                # Recurring tokens are evidence for these files only. Do not expand them into
+                # a retroactive library-wide claim, change another identity, or undo a lock.
+                retroactive_claim = False
+                terms = [cname, *clean_aliases, sh]
+                conflicts = _credit_owners(cconn, terms)
+                if existing:
+                    conflicts.discard(existing["id"])
+                blocked = {r[0].casefold() for r in cconn.execute("SELECT token_norm FROM creator_blocklist")}
+                if explicit_item_ids:
+                    categories = ("comic_3d", "anime") if ckind == "comic_creator" else ("cn_selfie", "cn_selfie")
+                    explicit_item_ids = [iid for iid in explicit_item_ids if cconn.execute(
+                        "SELECT 1 FROM catalog_items ci WHERE ci.id=? AND ci.content_type IN (?,?) "
+                        "AND ci.actors_json IN ('','[]') AND NOT EXISTS(SELECT 1 FROM item_actors WHERE item_id=ci.id) "
+                        "AND json_valid(ci.locked_fields_json) AND NOT EXISTS (SELECT 1 FROM json_each(ci.locked_fields_json) "
+                        "WHERE value IN ('actors','actors_json')) AND (SELECT count(*) FROM catalog_sources s "
+                        f"WHERE s.item_id=ci.id)<=1 AND {_NOT_PRIVATE}", (int(iid), *categories)).fetchone()]
+                if conflicts or explicit_item_ids == [] or any(_identity(t) in blocked for t in terms if t):
+                    return dict(ok=True, created=False, creator_id=None, name=cname, creator_kind=ckind,
+                                social_handle="", aliases=[], claimed_count=0, claimed_item_ids=[], skipped=True)
+                if (existing and profile_source == "auto_folder" and ckind == "cn_selfie"
+                        and existing["creator_kind"] == "jav_actor" and existing["auto_match_enabled"]
+                        and len(set(explicit_item_ids or [])) >= 2):
+                    old = cconn.execute("SELECT * FROM actors WHERE id=?", (existing["id"],)).fetchone()
+                    # Before creator_kind existed, kind and platform lived in structured bio_json.
+                    # Bind only matching credits. Never replace the old profile or combine people.
+                    if (creator_review.declared_person(old) and old["canonical_name"] == cname
+                            and not cconn.execute(
+                                "SELECT 1 FROM item_actors a JOIN catalog_items m ON a.item_id=m.id "
+                                "WHERE a.actor_id=? AND m.content_type<>'cn_selfie' LIMIT 1", (old["id"],)).fetchone()):
+                        claimed = self._old_folder_credits(cconn, explicit_item_ids, old, now)
+                        return dict(ok=True, created=False, creator_id=old["id"], name=cname, creator_kind=ckind,
+                                    social_handle=old["social_handle"], aliases=_parse_aliases_json(old["aliases_json"]),
+                                    claimed_count=len(claimed), claimed_item_ids=claimed)
+                if existing and (existing["profile_source"] == "manual" or not existing["auto_match_enabled"]
+                                 or existing["creator_kind"] != ckind or _parse_aliases_json(existing["locked_fields_json"])):
+                    return dict(ok=True, created=False, creator_id=existing["id"], name=cname,
+                                creator_kind=existing["creator_kind"], social_handle=existing["social_handle"],
+                                aliases=_parse_aliases_json(existing["aliases_json"]), claimed_count=0,
+                                claimed_item_ids=[], skipped=True)
             if existing is None and ckind == "jav_actor":
                 from server.db import actor_identity as identity
 
@@ -1538,6 +1641,8 @@ class CreatorHubService:
         needle = (q or "").strip().lower()
         scope, params = _library_scope(allowed_library_keys)
         with self.db.catalog_db() as cconn:
+            hints = {}
+            suggested = creator_review.suggestions(cconn, scope, params, hints=hints) if ct_low == "cn_selfie" and show_folder else {}
             if allowed_library_keys is not None:
                 allowed_ids = {
                     int(r[0])
@@ -1551,7 +1656,7 @@ class CreatorHubService:
                 "FROM catalog_items ci "
                 "WHERE LOWER(COALESCE(ci.content_type,'')) = ? "
                 "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
-                "ORDER BY ci.updated_at DESC, ci.id DESC",
+                f"AND {_NOT_PRIVATE} ORDER BY ci.updated_at DESC, ci.id DESC",
                 (ct_low,),
             ).fetchall()
         filtered = []
@@ -1559,7 +1664,9 @@ class CreatorHubService:
             iid = int(r["id"])
             if allowed_ids is not None and iid not in allowed_ids:
                 continue
-            if needle and needle not in str(r["title"] or "").lower() and needle not in str(r["number"] or "").lower():
+            if needle and not any(needle in str(value or "").lower() for value in (
+                r["title"], r["number"], hints.get(iid), suggested.get(iid, {}).get("name")
+            )):
                 continue
             item = dict(r)
             if ct_low == "cn_selfie" and not locked_title(r["locked_fields_json"]):
@@ -1578,6 +1685,8 @@ class CreatorHubService:
                 "title": it["title"] or it["number"] or it["canonical_key"],
                 "release": it["release_date"] or "",
                 "content_type": ct_low,
+                "creator_suggestion": suggested.get(iid),
+                "folder_hint": hints.get(iid, ""),
                 "studio": it["studio"] or "",
                 "runtime_sec": int(it["runtime_sec"] or 0),
                 "poster": urls.get("thumb_md", "") if urls else "",
@@ -1662,6 +1771,7 @@ class CreatorHubService:
                 "library_key": g["library_key"],
                 "library_name": g["library_name"],
                 "folder": g["folder"],
+                "name_hint": creator_review.folder_hint(g["folder"]),
                 "item_count": len(ids),
                 "sample_titles": g["_titles"][:3],
                 "item_ids": ids[:5],
@@ -2102,7 +2212,7 @@ _DISCOVER_CATEGORIES = {
     "all": "全部", "onlyfans": "OnlyFans", "twitter_creator": "X / Twitter",
     "cn_selfie": "国产自拍", "cn_studio": "国产厂牌",
 }
-_TIER_SCORE = {"殿堂级": 48, "顶流热门": 41, "口碑精选": 34, "风格宝藏": 27}
+_TIER_SCORE = {"近期活跃": 34, "殿堂级": 48, "顶流热门": 41, "口碑精选": 34, "风格宝藏": 27}
 _STYLE_BRIDGES = (
     (("黑丝", "丝袜", "御姐", "高跟"), ("黑丝御姐",)),
     (("制服", "jk", "女仆", "cosplay", "角色扮演"), ("Cosplay", "制服诱惑", "纯欲氛围")),
@@ -2259,6 +2369,10 @@ def _discovery_row(row: sqlite3.Row) -> dict[str, Any]:
     for field in (*_LIST_FIELDS, "preview_images"):
         entry[field] = _parse_aliases_json(entry.pop(field + "_json"))
     entry["source"] = entry["source_kind"]
+    if entry.get("source_plugin") == "builtin_live_trends":
+        entry.update(tier="近期活跃", source_name="公开索引近期发布")
+        entry["trend_badge"] = (entry.get("trend_badge") or "").replace("实时热度", "发布热度")
+        entry["bio"] = (entry.get("bio") or "").replace("全网公开近期活跃创作者", "公开索引近期发布")
     return project_builtin(entry)
 
 
@@ -2548,6 +2662,7 @@ def discover_popular_creators(
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
         subscribed = creator_subscription_ids(conn, user_id)
+    profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
     top = [tag for tag, _ in taste.most_common(8)]
     styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))
@@ -2558,7 +2673,7 @@ def discover_popular_creators(
             continue
         if style and not any(style == s.casefold() for s in p["style_tags"]):
             continue
-        if q and not any(q in s.casefold() for s in (
+        if q and not any(q in s.casefold() or (creator_review.compact(q) and creator_review.compact(q) in creator_review.compact(s)) for s in (
             *_seed_terms(p), p["display_name"], p["bio"], *p["style_tags"],
             *p["signature_works"], *p["search_keywords"], *p["recent_highlights"], p["platform"],
         )):

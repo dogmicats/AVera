@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from server.ai.vision import public_fetch
+from server.ingest.discovery_search import coverage, span
 from server.db.connection import utc_now_iso
 from server.ingest.sniffer import (
     MIN_VIDEO_BYTES, _CREATOR_SPAM, _ED2K_RE, _MAGNET_RE, _feed_resources,
@@ -118,6 +119,11 @@ def _series(entry, title, uri):
     if marker:
         episode = episode or int(marker["num"] or marker["ep"])
         season = season or int(marker["season"] or marker["s"] or 0)
+    extent = span(title)
+    if extent:
+        season = season or extent["season"]
+        episode = 0
+        series = _label(entry.get("series")) or title[:extent["start"]].strip(_TRIM)
     if not series:
         series = title
     if not series:
@@ -129,6 +135,8 @@ def _series(entry, title, uri):
     if episode and not marker:
         title = f"{title} {ep}"
     key = _hash(unicodedata.normalize("NFKC", series).casefold())[:24]
+    if extent:
+        ep = coverage(title)["coverage_label"]
     identity = resource_identity(uri) or ("page:" + uri)
     return dict(id=int(_hash(identity)[:13], 16) or 1, key=key, title=title, series=series,
                 label=ep, season=season, number=episode, rank=rank, uri=uri)
@@ -168,7 +176,7 @@ def _entry(entry):
                 uri += f"&xl={nbytes}"
         else:
             kind = "ed2k"
-        verified = parse_resource_links(uri, "")
+        verified = parse_resource_links(uri, "", minimum=2 * 1024**2)
         if not verified or not resource_identity(uri):
             return None
         nbytes = verified[0].get("file_size") or nbytes
@@ -177,7 +185,7 @@ def _entry(entry):
         uri = _public_link(uri)
         if not uri or re.search(r"(?i)\.(?:png|jpe?g|gif|webp|avif|svg|exe|cmd|apk|bat|scr)$", urlsplit(uri).path):
             return None
-    if ((nbytes and nbytes < MIN_VIDEO_BYTES) or _CREATOR_SPAM.search(title)
+    if ((nbytes and nbytes < 2 * 1024**2) or _CREATOR_SPAM.search(title)
             or re.search(r"(?i)\.(exe|bat|apk|scr|url|cmd|msi|com)$", title)):
         return None
     result = _series(entry, title, uri)
@@ -453,6 +461,9 @@ def _group(rows, follows, saved):
             "ranked": False, "sources": [], "episodes": [],
         })
         ep = {k: it[k] for k in ("id", "title", "label", "kind", "size_text", "season", "number")}
+        ep.update(coverage(it["title"]))
+        if ep.get("format"):
+            ep.update(number=0, label=ep["coverage_label"])
         ep.update(sources=[], saved=resource_identity(it["uri"]) in saved,
                   page_url=it["uri"] if it["kind"] == "page" else "")
         group["episodes"].append(ep)

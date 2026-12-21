@@ -13,6 +13,7 @@ import type {
  * ========================================================================= */
 
 export interface CreatorV1 {
+  review_reason?: string;
   measured_seconds?: number;
   measured_count?: number;
   latest_source_at?: string;
@@ -113,6 +114,7 @@ export function fetchUnassignedItemsV1(contentType = 'cn_selfie', q = '', limit 
 }
 
 export interface UnassignedFolderV1 {
+  name_hint?: string;
   library_key: string;
   library_name: string;
   folder: string;
@@ -185,7 +187,7 @@ export function fetchCreatorsV1(params: {
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== '') query.set(key, String(value));
   }
-  return transport.request<Page<CreatorV1>>(`/api/v1/creators?${query}`);
+  return transport.request<Page<CreatorV1> & {review_count?: number}>(`/api/v1/creators?${query}`);
 }
 
 export type CreatorDetailOrder = 'default' | 'latest_source' | 'release';
@@ -1168,6 +1170,7 @@ export function keepCreatorClue(item: CreatorSniffItem) {
 }
 
 export interface CreatorSniffResponse {
+  source_report?: import("@/components/media/DiscoverySources").SourceReport[];
   failed_sources?: string[];
   ok: boolean;
   creator_id?: number;
@@ -1328,6 +1331,7 @@ export async function aiExpandCreatorDiscoverV1(payload: {
 }
 
 export async function sniffDiscoveredCreatorV1(payload: {
+  public_sources?: string[];
   name: string;
   aliases?: string[];
   handles?: string[];

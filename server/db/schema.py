@@ -1444,6 +1444,19 @@ CREATE TABLE actor_identity_merges (
 );
 """
 
+CATALOG_SCHEMA_V15 = """
+CREATE TABLE creator_claim_batches (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, created_at TEXT NOT NULL,
+ actor_id INTEGER NOT NULL, label TEXT NOT NULL, entries TEXT NOT NULL,
+ rule_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE creator_exact_rules (
+ package TEXT PRIMARY KEY, rule_id TEXT NOT NULL UNIQUE,
+ actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+ label TEXT NOT NULL, created_at TEXT NOT NULL
+);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1460,6 +1473,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (12, "Coalesced inventory changes for account-local checks", CATALOG_SCHEMA_V12),
     (13, "Invalidate measurements on repeated replacements at one path", CATALOG_SCHEMA_V13),
     (14, "Indexed performer names and targeted alias reconciliation", CATALOG_SCHEMA_V14),
+    (15, "Reversible creator credits and exact directory rules", CATALOG_SCHEMA_V15),
 ]
 
 USER_SCHEMA_V7 = """

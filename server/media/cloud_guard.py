@@ -9,7 +9,9 @@ Distinguishes local physical drives from CloudDrive2 / Rclone / 115 FUSE-mounted
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from pathlib import Path
 
 from server.db.connection import DatabaseManager
@@ -18,6 +20,30 @@ _CLOUD_HINT_RE = re.compile(
     r"(网盘|云盘|clouddrive|cd2|rclone|alist|115|pikpak|quark|aliyundrive|media2)",
     re.I,
 )
+
+
+def active_transfer_or_cast(db: DatabaseManager) -> bool:
+    """Never infer an idle transfer from its age or a missing progress sample."""
+    if sys.platform.startswith("linux"):
+        # Earlier copies have no job row. Read only symlink text, never open the mount.
+        try:
+            for fd in Path("/proc/self/fd").iterdir():
+                try:
+                    if os.readlink(fd).endswith(".avera_transfer.part"):
+                        return True
+                except FileNotFoundError:
+                    continue  # the descriptor closed between listing and inspection
+        except OSError:
+            return True
+    with db.user_db() as c:
+        return bool(c.execute(
+            "SELECT 1 WHERE EXISTS(SELECT 1 FROM local_copy_jobs WHERE state IN "
+            "('planned','queued','copying','checking','indexing','pausing')) "
+            "OR EXISTS(SELECT 1 FROM download_tasks WHERE state IN "
+            "('running','copying','sending','submitted','transferring','checking','indexing')) "
+            "OR EXISTS(SELECT 1 FROM pool_deliveries WHERE state='sending') "
+            "OR EXISTS(SELECT 1 FROM cast_tokens WHERE julianday(expires_at)>julianday('now'))"
+        ).fetchone())
 
 
 def looks_like_cloud_mount(name: str = "", root_path: str = "") -> bool:

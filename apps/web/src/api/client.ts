@@ -150,6 +150,7 @@ export async function fetchHome(fresh = false, pool?: HeroPoolFilter, dailyBatch
 export interface BrowseQueryParams {
   contentType?: string;
   seriesCollapse?: boolean;
+  unfiled?: boolean;
   episodeGroup?: string;
   prefixExact?: boolean;
   groupKey?: string;
@@ -248,6 +249,7 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   if (params.contentType) sp.set('content_type', params.contentType);
   if (params.prefixExact) sp.set('prefix_exact', '1');
   if (params.episodeGroup) sp.set('episode_group_key', params.episodeGroup);
+  if (params.unfiled) sp.set('unfiled', '1');
   if (params.seriesCollapse) sp.set('series_collapse', '1');
   if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
   if (params.sort) sp.set('sort', params.sort);

@@ -3,13 +3,28 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
-import { Bell, Check, ChevronDown, ChevronUp, Copy, Magnet, Play, RefreshCw, CheckCheck, X } from 'lucide-react';
+import { EyeOff, Bell, Check, ChevronDown, ChevronUp, Copy, Magnet, Play, RefreshCw, CheckCheck, X } from 'lucide-react';
 import { DramaPoster, LocalEpisodes, normalizeInventory, type DramaInventory } from './DramaLibrary';
 import { SaveResource, resourceLabel } from '@/components/downloads/SaveResource';
 import { copyToClipboard } from '@/utils/clipboard';
 import { useApp } from '@/state/appStore';
 
+import { PublicSources, SourceReportList, type SourceReport } from './DiscoverySources';
+
+type FoundResource = { title: string; uri: string; size_text?: string; seeders?: number; source?: string; protocol?: string;
+  coverage_label?: string; episode_range?: number[]; range_season?: number };
+function overlap(row: FoundResource, owned?: DramaInventory | null) {
+  if (!owned || owned.state !== 'ready' || row.episode_range?.length !== 2) return '';
+  const [a, b] = row.episode_range;
+  const seasons = new Set(owned.episodes.map(ep => ep.season));
+  if (!row.range_season && seasons.size !== 1) return ' · 季数待确认';
+  const count = owned.episodes.filter(ep => ep.number >= a && ep.number <= b && ep.versions.length &&
+    (!row.range_season || row.range_season === ep.season)).length;
+  return count === b-a+1 ? ' · 这些集数已在库' : ' · 与库内重叠 ' + count + ' 集';
+}
+
 export interface Series {
+  theme?: string;
   key: string;
   title: string;
   source: string;
@@ -61,6 +76,8 @@ interface Props {
   onRetryCover?: () => void;
   onSelectAlternative?: (key: string) => void;
   onSniff?: () => void;
+  onHide?: () => void;
+  hiddenHere?: boolean;
 }
 
 const LEGACY_EPISODE_LIMIT = 24;
@@ -119,6 +136,8 @@ export function SeriesRow({
   onRetryCover,
   onSelectAlternative,
   onSniff,
+  onHide,
+  hiddenHere,
 }: Props) {
   const [showAllLegacy, setShowAllLegacy] = useState(false);
 
@@ -270,7 +289,7 @@ export function SeriesRow({
       ref={cardRef}
       data-testid="drama-series"
       aria-busy={pending}
-      className={`rounded-2xl border min-w-0 scroll-mt-20 scroll-mb-24 transition-colors flex flex-col overflow-hidden ${
+      className={`relative rounded-2xl border min-w-0 scroll-mt-20 scroll-mb-24 transition-colors flex flex-col overflow-hidden ${
         expanded
           ? 'col-span-full p-3 sm:p-4 gap-3 border-[var(--stroke-hi)] bg-white/[0.05]'
           : `p-2.5 sm:p-0 gap-2.5 sm:gap-0 ${
@@ -278,6 +297,12 @@ export function SeriesRow({
             }`
       }`}
     >
+      {onHide && <button type="button" onClick={onHide}
+        className="absolute z-10 top-2 right-2 flex items-center gap-1 rounded-full p-2 text-xs bg-[var(--card)] border border-[var(--stroke)] cursor-pointer"
+        aria-label={hiddenHere ? '恢复到榜单' : '在本机隐藏这部剧'}
+        title={hiddenHere ? '恢复到榜单' : '在本机隐藏这部剧'}>
+        {hiddenHere ? '恢复' : <EyeOff className="size-4" />}
+      </button>}
       <div
         className={
           expanded
@@ -687,10 +712,34 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     next?: { item_id: number; source_id: number; position: number; episode_label: string; finished: boolean } | null;
     first?: { item_id: number; source_id: number; position: number; episode_label: string; finished: boolean } | null;
   }>>([]);
+  const [publicSources, setPublicSources] = useState(['sukebei']);
+  const [includeAll, setIncludeAll] = useState(false);
+  const { authUser } = useApp();
+  // ScopedShortDrama is remounted on an account change. Never persist titles or links.
+  const preference = authUser?.local_scope ? 'avera.drama.hidden.' + authUser.local_scope : '';
+  const [hiddenKeys, setHiddenKeys] = useState<string[]>(() => {
+    try {
+      const rows: unknown = preference && JSON.parse(localStorage.getItem(preference) || '[]');
+      return Array.isArray(rows) ? rows.filter(k => typeof k === 'string').slice(-500) : [];
+    } catch { return []; }
+  });
+  function toggleHide(key: string) {
+    const next = hiddenKeys.includes(key) ? hiddenKeys.filter(k => k !== key) : [...hiddenKeys, key].slice(-500);
+    setHiddenKeys(next);
+    if (expanded === key) setExpanded('');
+    try {
+      if (preference) {
+        localStorage.setItem(preference, JSON.stringify(next.filter(k => /^[a-f0-9]{16,64}$/i.test(k))));
+        if (/^[a-f0-9]{16,64}$/i.test(key)) return;
+      }
+    } catch { /* Restricted storage: the in-memory preference still works. */ }
+    pushToast('当前仅在本页生效', 'info');
+  }
+  const searchSeq = useRef(0);
   const [sniffModal, setSniffModal] = useState<{
     title: string;
     loading: boolean;
-    items: Array<{ title: string; uri: string; size_text?: string; seeders?: number; source?: string; protocol?: string }>;
+    items: FoundResource[]; report?: SourceReport[]; note?: string; inventory?: DramaInventory | null;
     error: string;
   } | null>(null);
   const qc = useQueryClient();
@@ -857,20 +906,25 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     return () => { alive = false; };
   }, [scope]);
 
-  const handleSniffDrama = async (dramaTitle: string) => {
+  const closeSearch = () => { ++searchSeq.current; setSniffModal(null); };
+  useEffect(() => { closeSearch(); setTerm(''); setIncludeAll(false); return () => { ++searchSeq.current; }; }, [scope]);
+  const handleSniffDrama = async (dramaTitle: string, inventory?: DramaInventory | null) => {
+    const requestNo = ++searchSeq.current;
     const cleanTitle = safeText(dramaTitle);
     if (!cleanTitle) return;
     setSniffModal({ title: cleanTitle, loading: true, items: [], error: '' });
     try {
       const res = await transport.request<{
-        items?: Array<{ title: string; uri: string; size_text?: string; seeders?: number; source?: string; protocol?: string }>;
+        items?: FoundResource[]; source_report?: SourceReport[]; note?: string;
       }>('/api/v1/short-dramas/catalog/sniff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: cleanTitle, limit: 16 }),
+        body: JSON.stringify({ title: cleanTitle, limit: 24, public_sources: publicSources }),
       });
-      setSniffModal({ title: cleanTitle, loading: false, items: Array.isArray(res?.items) ? res.items : [], error: '' });
+      if (searchSeq.current !== requestNo) return;
+      setSniffModal({ title: cleanTitle, report: res.source_report, note: res.note, inventory, loading: false, items: Array.isArray(res?.items) ? res.items : [], error: '' });
     } catch (err) {
+      if (searchSeq.current !== requestNo) return;
       setSniffModal({
         title: cleanTitle,
         loading: false,
@@ -885,7 +939,10 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const follows = data?.items.filter(it => it.following).length ?? 0;
   const list = data?.items.filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
   const q = term.trim().toLocaleLowerCase();
-  const filteredRaw = q ? list.filter(it => (safeText(it.title) + ' ' + safeText(it.source_name)).toLocaleLowerCase().includes(q)) : list;
+  const normalizeTerm = (v: string) => v.normalize('NFKC').toLocaleLowerCase().replace(/[\s._·-]/g, '');
+  const candidates = q ? list.filter(it => normalizeTerm(safeText(it.title) + ' ' + safeText(it.source_name)).includes(normalizeTerm(q))) : list;
+  const excluded = (it: Series) => it.theme === 'male_romance' || hiddenKeys.includes(it.key);
+  const filteredRaw = includeAll || tab === 'following' ? candidates : candidates.filter(it => !excluded(it));
   // Prioritize owned/followed dramas and series with real covers over blank text placeholders.
   const visible = [...filteredRaw].sort((a, b) => {
     const aOwned = Boolean(normalizeInventory(a.shelf ?? a.library)?.episodes?.some((e) => e.versions.some((v) => v.online)));
@@ -1084,8 +1141,13 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
             <h2 className="mr-auto text-base font-bold max-sm:w-full">
               {tab === 'charts' ? '黄果更新表与推荐榜' : tab === 'following' ? '我追的短剧' : '成人 AI 短剧'}
             </h2>
-            {list.length > 0 && <input type="search" aria-label="筛选当前短剧" value={term} onChange={e => setTerm(e.target.value)}
-              placeholder="找剧名、来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-28 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />}
+            <input type="search" aria-label="筛选当前短剧" value={term} onChange={e => setTerm(e.target.value)}
+              placeholder="输入剧名或筛选来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-28 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />
+            <button type="button" className={action} disabled={!term.trim()} onClick={() => void handleSniffDrama(term.trim())}>搜片源</button>
+            <PublicSources value={publicSources} onChange={setPublicSources} />
+            {tab !== 'following' && candidates.some(excluded) &&
+              <button type="button" className={action} aria-pressed={includeAll} onClick={() => setIncludeAll(v => !v)}>
+                {includeAll ? '恢复个人筛选' : '查看已隐藏和已标明的男男题材（' + (candidates.length - filteredRaw.length) + ' 部）'}</button>}
             {manage && enabled && <button type="button" className={action} disabled={busy || checking}
               onClick={() => void request('/refresh')}>查新</button>}
             {manage && <button type="button" className={action} aria-expanded={settings} onClick={() => { setRepairSite(''); setSettings(!settings); }}>站外设置</button>}
@@ -1235,7 +1297,9 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                 onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
                 onRetryCover={() => void retryItemCover(it)}
                 onSelectAlternative={selectAlternative}
-                onSniff={() => void handleSniffDrama(it.title)}
+                hiddenHere={hiddenKeys.includes(it.key)}
+                onHide={tab === 'following' ? undefined : () => toggleHide(it.key)}
+                onSniff={() => void handleSniffDrama(it.title, normalizeInventory(it.shelf ?? it.library))}
               />;
             })}
           </div> : <div className="py-8 text-center text-sm text-[var(--text-dim)]">
@@ -1254,7 +1318,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
       {sniffModal ? (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setSniffModal(null)}
+          onClick={closeSearch}
         >
           <div
             className="w-full max-w-2xl max-h-[82vh] rounded-3xl glass-bar edge-light flex flex-col overflow-hidden"
@@ -1268,17 +1332,18 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
               <button
                 type="button"
                 aria-label="关闭搜片源"
-                onClick={() => setSniffModal(null)}
+                onClick={closeSearch}
                 className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-5 space-y-2.5">
+              <SourceReportList rows={sniffModal.report} />
               {sniffModal.loading ? (
                 <div className="py-10 text-center text-[var(--text-dim)] flex flex-col items-center gap-2">
                   <RefreshCw className="w-5 h-5 animate-spin text-[var(--ink)]" />
-                  <span>正在全网公开索引里搜寻《{sniffModal.title}》片源…</span>
+                  <span>正在查询个人线索和已启用的公开来源 · 《{sniffModal.title}》片源…</span>
                 </div>
               ) : sniffModal.error ? (
                 <div className="py-6 text-center text-amber-200 space-y-2">
@@ -1287,8 +1352,8 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                 </div>
               ) : sniffModal.items.length === 0 ? (
                 <div className="py-8 text-center text-[var(--text-dim)] space-y-2">
-                  <div className="text-sm font-semibold text-white">暂未搜到公开磁力资源</div>
-                  <p className="text-xs">部分新上短剧在公开磁力站尚未放出，可先点「追更」留意更新，或在「我的来源」粘贴群组/网盘分享链接。</p>
+                  <div className="text-sm font-semibold text-white">{sniffModal.note || '没有匹配的资源'}</div>
+                  <p className="text-xs">可尝试只输入剧名，去掉集数和宣传副标题，或检查来源后再搜。</p>
                 </div>
               ) : (
                 sniffModal.items.map((res, idx) => (
@@ -1296,6 +1361,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                     <div className="text-xs font-medium text-white break-words">{resourceLabel(res.title, `资源 ${idx + 1}`)}</div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
+                        {res.coverage_label && <span className="text-[var(--gold)]">{res.coverage_label}{overlap(res, sniffModal.inventory)}</span>}
                         {res.size_text ? <span>{res.size_text}</span> : null}
                         {typeof res.seeders === 'number' && res.seeders > 0 ? <span className="text-emerald-300">热度 {res.seeders}</span> : null}
                         {res.source ? <span>来源：{res.source}</span> : null}

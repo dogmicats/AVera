@@ -205,6 +205,9 @@ _GENERIC_SELFIE_DIRS: frozenset[str] = _CLUSTER_STOPWORDS | {
 }
 
 
+from server.domains.creator_review import KINDS, declared_person, folder_names, uncertain
+
+
 def clean_creator_folder_name(raw_folder: str) -> str:
     """Clean a meaningful subfolder name into a canonical creator name (zero hardcoded list)."""
     s = strip_ad_domains(to_simplified_zh(str(raw_folder or "").strip()))
@@ -224,7 +227,7 @@ def clean_creator_folder_name(raw_folder: str) -> str:
     if len(s) < 2 or len(s) > 40:
         return ""
     low = s.casefold()
-    if low in _GENERIC_SELFIE_DIRS or is_address_token(s):
+    if low in _GENERIC_SELFIE_DIRS or is_address_token(s) or uncertain(s):
         return ""
     if re.fullmatch(r"(?:19|20)\d{2}(?:[-_.]\d{1,2})?|\d{1,6}|(?:vol|part|cd|disc|ep|s)\s*\.?\s*\d+", low):
         return ""
@@ -929,7 +932,7 @@ class AutoCreatorBootstrapService:
 
     def enrich_item_non_jav(self, item_id: int) -> dict[str, Any]:
         """Commit the offline baseline before attempting any registry connection."""
-        local = self._parse_local_item(item_id, preserve_existing=True)
+        local = self._parse_local_item(item_id, preserve_existing=True, probe_container=True)
         try:
             result = self._enrich_item_non_jav_online(item_id)
         except (httpx.HTTPError, OSError):
@@ -950,7 +953,11 @@ class AutoCreatorBootstrapService:
         directory = Directory.read(self.db)
         now = utc_now_iso()
         lkey_filter = str(library_key or "").strip()
-        rule_bound = 0
+        from server.domains.creator_batches import apply_rules
+        from server.domains.creators import _NOT_PRIVATE
+        with self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rule_bound = apply_rules(conn, lkey_filter, self.creators, rules)
         consensus_bound = 0
         creators_created = 0
         date_prefix_re = re.compile(
@@ -979,15 +986,22 @@ class AutoCreatorBootstrapService:
                 "AND cs.file_path != '' "
                 "AND (? = '' OR cs.library_key = ?) "
                 "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
-                "ORDER BY ci.id, cs.id",
+                "AND ci.actors_json='[]' AND NOT EXISTS (SELECT 1 FROM json_each(ci.locked_fields_json) "
+                "WHERE value IN ('actors','actors_json')) "
+                "AND NOT EXISTS (SELECT 1 FROM catalog_sources other WHERE other.item_id=ci.id AND other.id<>cs.id) "
+                f"AND {_NOT_PRIVATE} ORDER BY ci.id, cs.id",
                 (lkey_filter, lkey_filter),
             ).fetchall()
             items: dict[int, dict[str, Any]] = {}
+            disputed: set[int] = set()
             for r in rows:
                 iid = int(r["id"])
                 rel = normalize_rel_folder(str(r["file_path"] or ""), str(r["root_path"] or ""))
                 existing = items.get(iid)
-                if existing is not None and (existing["folder"] or not rel):
+                if (len(folder_names(rel)) > 1 or existing is not None and (
+                        existing["folder"] != rel or existing["library_key"] != r["library_key"])):
+                    disputed.add(iid)
+                if existing is not None:
                     continue
                 items[iid] = {
                     "id": iid,
@@ -999,9 +1013,11 @@ class AutoCreatorBootstrapService:
 
             remaining: dict[int, dict[str, Any]] = {}
             for iid, it in items.items():
+                if iid in disputed:
+                    continue
                 rule = match_folder_rule(rules, it["library_key"], it["folder"])
                 cid = int(rule.get("creator_id") or 0) if rule else 0
-                if cid and cid in actor_names:
+                if cid and cid in actor_names and conn.execute("SELECT 1 FROM actors WHERE id=? AND auto_match_enabled=1", (cid,)).fetchone():
                     if self.creators._bind_creator_to_item(conn, iid, cid, actor_names[cid], now):
                         rule_bound += 1
                     continue
@@ -1037,12 +1053,18 @@ class AutoCreatorBootstrapService:
                 if not counts:
                     continue
                 top_key, top_count = counts.most_common(1)[0]
-                if top_count < 3 or top_count / len(glist) < 0.6:
+                if top_count < 3 or top_count != len(glist):
                     continue
                 cand = display[top_key]
-                if not (cand.casefold() in rel_folder.casefold() or top_count >= 5):
+                if uncertain(cand) or cand.casefold() not in rel_folder.casefold():
                     continue
-                existing = cache.lookup(cand, {cand.casefold()})
+                owners = cache.credit_owners([cand])
+                if len(owners) > 1 or uncertain(cand):
+                    continue
+                existing = cache.rows[next(iter(owners))] if owners else None
+                if existing and (not existing["auto_match_enabled"] or existing["creator_kind"] not in KINDS
+                                 or existing["profile_source"] == "manual" or _parse_aliases_json(existing["locked_fields_json"])):
+                    continue
                 if existing is None:
                     cur = conn.execute(
                         "INSERT INTO actors(canonical_name, aliases_json, creator_kind, auto_match_enabled, "
@@ -1057,6 +1079,8 @@ class AutoCreatorBootstrapService:
                     cid = int(existing["id"])
                     cname = str(existing["canonical_name"])
                 for it in glist:
+                    if _valid_candidate(_candidate(it["file_path"])).casefold() != top_key:
+                        continue
                     if self.creators._bind_creator_to_item(conn, it["id"], cid, cname, now):
                         consensus_bound += 1
                 actor_names[cid] = cname
@@ -1072,7 +1096,7 @@ class AutoCreatorBootstrapService:
 
     def _parse_local_item(
         self, item_id: int, library_key: str = "", actor_cache: CreatorMatchIndex | None = None,
-        *, preserve_existing: bool = False, directory: Directory | None = None,
+        *, preserve_existing: bool = False, directory: Directory | None = None, probe_container: bool = False,
     ) -> bool:
         with self.db.catalog_db() as conn:
             row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
@@ -1086,6 +1110,8 @@ class AutoCreatorBootstrapService:
                 (item_id, library_key, library_key),
             ).fetchall()
         applied = False
+        folders = {(s["library_key"], normalize_rel_folder(s["file_path"], s["root_path"] or "")) for s in sources}
+        mixed_folders = len(folders) > 1 or any(len(folder_names(folder)) > 1 for _, folder in folders if folder)
         for source in sources:
             locks = set(_parse_json_list(row["locked_fields_json"]))
             default = normalize_content_type(_parse_json_dict(source["config_json"]).get("default_content_type", ""))
@@ -1095,15 +1121,20 @@ class AutoCreatorBootstrapService:
             if ct not in LOCAL_TYPES:
                 continue
             path = str(source["file_path"])
-            is_cloud = is_library_cloud_mount(self.db, str(source["library_key"] or ""))
+            # Catalogue replay is path-only. Only explicit single-work enrichment can
+            # inspect a local container, never a cloud mount or a stream pointer.
+            inspect_file = (probe_container and source["provider"] == "local" and source["is_online"]
+                            and not source["is_strm"] and not is_library_cloud_mount(self.db, source["library_key"]))
             metadata = parse_local_metadata(
-                path, str(source["root_path"] or ""), ct, probe_container=not is_cloud
+                path, str(source["root_path"] or ""), ct, probe_container=bool(inspect_file)
             )
             # Registry searches must compare against existing metadata. Explicit reparse
             # batches may still replace filename heuristics with newer parser results.
             preserve = preserve_existing and ct in ("western", "cn_selfie", "comic_3d")
             metadata["_credited"] = _parse_json_dict(source["media_info_json"]).get("metadata_source") in {"nfo", "social"}
             metadata["_authoritative"] = preserve or metadata["_credited"]
+            if ct == "cn_selfie" and mixed_folders:
+                metadata["_credited"] = True  # Retain these credits until the conflicting directories are reviewed.
             if ct == "cn_selfie" and directory is None:
                 directory = Directory.read(self.db)
             if not applied:
@@ -1122,7 +1153,7 @@ class AutoCreatorBootstrapService:
                     conn.execute("UPDATE catalog_items SET number=?, is_non_standard=1 WHERE id=?", (metadata.get("cn_code") or Path(path).stem[:64], item_id))
                 conn.execute("UPDATE item_completeness SET tier0_status='complete' WHERE item_id=?", (item_id,))
                 refresh_local_fts(conn, item_id)
-                if ct == "cn_selfie":
+                if ct == "cn_selfie" and not mixed_folders:
                     after = conn.execute(
                         "SELECT actors_json FROM catalog_items WHERE id=?", (item_id,)
                     ).fetchone()
@@ -1689,39 +1720,33 @@ class AutoCreatorBootstrapService:
         from server.media.metadata_common import path_context
 
         folder_groups: dict[str, tuple[str, list[int]]] = {}
-        existing_alias_to_name: dict[str, str] = {}
+        from server.domains.creators import _NOT_PRIVATE
+        by_item: dict[int, dict[str, str]] = defaultdict(dict)
+        conflicting = set()
         with self.db.catalog_db() as cconn:
             lib_roots = {
                 str(r["library_key"]): str(r["root_path"] or "")
                 for r in cconn.execute("SELECT library_key, root_path FROM libraries").fetchall()
             }
-            for arow in cconn.execute(
-                "SELECT canonical_name, aliases_json, social_handle FROM actors WHERE creator_kind != 'jav_actor'"
-            ).fetchall():
-                cname = str(arow["canonical_name"] or "").strip()
-                if not cname:
-                    continue
-                existing_alias_to_name[to_simplified_zh(cname).casefold()] = cname
-                for al in _parse_aliases_json(arow["aliases_json"]):
-                    k = to_simplified_zh(al).casefold().lstrip("@")
-                    if k:
-                        existing_alias_to_name.setdefault(k, cname)
-                sh = str(arow["social_handle"] or "").strip().lstrip("@").casefold()
-                if sh:
-                    existing_alias_to_name.setdefault(sh, cname)
-
+            index = CreatorMatchIndex(cconn)
             unclaimed_rows = cconn.execute(
                 "SELECT ci.id, cs.file_path, cs.library_key "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
                 "WHERE ci.content_type = 'cn_selfie' AND cs.is_online = 1 "
                 "AND COALESCE(ci.actors_json, '[]') IN ('', '[]') "
-                "GROUP BY ci.id"
+                "AND NOT EXISTS(SELECT 1 FROM item_actors x WHERE x.item_id=ci.id) "
+                "AND NOT EXISTS(SELECT 1 FROM catalog_sources other WHERE other.item_id=ci.id AND other.id<>cs.id) "
+                f"AND {_NOT_PRIVATE} ORDER BY ci.id,cs.id"
             ).fetchall()
             for r in unclaimed_rows:
                 root = lib_roots.get(str(r["library_key"] or ""), "")
                 _stem, parents = path_context(str(r["file_path"] or ""), root)
                 # Never climb into OS/mount/library-root directories when root_path is unknown
                 scan_parents = parents[:2] if root else parents[:1]
+                item_id = int(r["id"])
+                if len(folder_names("/".join(scan_parents))) > 1:
+                    conflicting.add(item_id)
+                    continue
                 picked_name = ""
                 for p in scan_parents:
                     cand = clean_creator_folder_name(p)
@@ -1730,12 +1755,31 @@ class AutoCreatorBootstrapService:
                         break
                 if not picked_name:
                     continue
-                norm_k = to_simplified_zh(picked_name).casefold()
-                canonical_target = existing_alias_to_name.get(norm_k, picked_name)
-                group_key = to_simplified_zh(canonical_target).casefold()
-                if group_key not in folder_groups:
-                    folder_groups[group_key] = (canonical_target, [])
-                folder_groups[group_key][1].append(int(r["id"]))
+                owners = index.credit_owners([picked_name])
+                if len(owners) > 1:
+                    conflicting.add(item_id)
+                    continue
+                owner = index.rows[next(iter(owners))] if owners else None
+                if owner and not owner["auto_match_enabled"]:
+                    conflicting.add(item_id)
+                    continue
+                if owner and owner["creator_kind"] not in KINDS:
+                    # Alias hits cannot establish an older structured role.
+                    if (owner["canonical_name"] != picked_name or not declared_person(
+                            cconn.execute("SELECT * FROM actors WHERE id=?", (owner["id"],)).fetchone())):
+                        conflicting.add(item_id)
+                        continue
+                canonical = owner["canonical_name"] if owner else picked_name
+                by_item[item_id][to_simplified_zh(canonical).casefold()] = canonical
+
+        # A joined file may have several active sources. Never let SQL row order
+        # decide its owner, or promote the same conflict as a repeated token.
+        for item_id, names in by_item.items():
+            if len(names) != 1 or item_id in conflicting:
+                conflicting.add(item_id)
+                continue
+            group_key, canonical = next(iter(names.items()))
+            folder_groups.setdefault(group_key, (canonical, []))[1].append(item_id)
 
         for _gk, (cr_name, iids) in folder_groups.items():
             if not iids:
@@ -1755,7 +1799,8 @@ class AutoCreatorBootstrapService:
         sugs = self.creators.suggest_unclaimed_creators(min_count=2, limit=30)
         for s in sugs:
             nm = str(s.get("name") or "").strip()
-            if not nm or nm.lower() in blocked:
+            item_ids = [i for i in s.get("item_ids", ()) if i not in conflicting]
+            if not nm or nm.lower() in blocked or uncertain(nm) or len(set(item_ids)) < 2:
                 continue
             res = self.creators.create_or_update_creator(
                 name=nm,
@@ -1763,7 +1808,7 @@ class AutoCreatorBootstrapService:
                 aliases=s.get("aliases") or [],
                 social_handle=str(s.get("social_handle") or ""),
                 retroactive_claim=True,
-                explicit_item_ids=s.get("item_ids") or [],
+                explicit_item_ids=item_ids,
                 profile_source="auto_extracted",
             )
             if res.get("created"):

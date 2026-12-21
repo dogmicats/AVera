@@ -26,6 +26,15 @@ def require_shared_profile_write(principal: AuthPrincipal = Depends(require_admi
     return principal
 
 
+class BatchClaim(BaseModel):
+    package: str = Field(pattern="^[a-f0-9]{64}$")
+    revision: str = Field(pattern="^[a-f0-9]{64}$")
+    creator_id: int = Field(default=0, ge=0)
+    name: str = Field(min_length=1, max_length=80)
+    remember: bool = False
+    ids: list[int] = Field(min_length=1, max_length=1000)
+
+
 class CreatorUpsertPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     creator_kind: str = Field(default="cn_selfie")
@@ -150,6 +159,63 @@ class CreatorPackImportPayload(BaseModel):
 
 def build_creators_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-creators-dedup"])
+
+    from server.domains import creator_batches as batches
+
+    @router.get("/creator-maintenance")
+    def maintenance(user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        with ctx.db.catalog_db() as conn:
+            result = batches.overview(conn, user.user_id)
+        result["rules"].extend(batches.prior_rules(ctx.db))
+        result["covers"] = ctx.cloud_cover_drip.report()
+        return result
+
+    @router.get("/creator-maintenance/packages/{key}")
+    def package(key: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        try:
+            with ctx.db.catalog_db() as conn:
+                return batches.preview(conn, key)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def change(ctx, action):
+        try:
+            with ctx.db.catalog_db() as conn:
+                result = action(conn)
+            ctx.creators._invalidate_cache()
+            return result
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/creator-maintenance/claim")
+    def batch_claim(body: BatchClaim, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.creators import load_folder_rules
+        legacy = load_folder_rules(ctx.db)
+        return change(ctx, lambda conn: batches.assign(conn, user.user_id, body, legacy))
+
+    @router.post("/creator-maintenance/undo/{bid}")
+    def undo_claim(bid: int, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return change(ctx, lambda conn: batches.undo(conn, user.user_id, bid))
+
+    @router.delete("/creator-maintenance/rules/{key}")
+    def forget_rule(key: str, user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        if key.startswith("legacy-"):
+            try:
+                return batches.forget_prior(ctx.db, key)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        with ctx.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            removed = conn.execute("DELETE FROM creator_exact_rules WHERE rule_id=?", (key,)).rowcount
+            if not removed:
+                raise HTTPException(409, "目录规则已变化，请刷新后再核对。")
+            conn.execute("UPDATE creator_claim_batches SET rule_id='' WHERE rule_id=?", (key,))
+            return {"removed": removed}
+
+    @router.post("/creator-maintenance/covers/{mode}")
+    def cover_control(mode: Literal["pause", "resume"], user: AuthPrincipal = Depends(require_admin),
+                      ctx: AppContext = Depends(get_ctx)):
+        return ctx.cloud_cover_drip.pause(mode == "pause")
 
     # --- Creator Hub (网黄 / 创作者) ---
 

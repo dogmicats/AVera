@@ -45,7 +45,7 @@ def is_asset_url(url: str) -> bool:
 def _owner_prefix(owner: str) -> str:
     # Version and owner form part of the cache key. The old unqualified URLs
     # remain readable by previous clients during an upgrade or rollback.
-    return "c3" + hashlib.sha256(owner.encode("utf-8")).hexdigest()[:12]
+    return "c4" + hashlib.sha256(owner.encode("utf-8")).hexdigest()[:12]
 
 
 def qualified_image(url: str, owner: str) -> bool:
@@ -355,8 +355,8 @@ class CreatorVisualsService:
         if not force:
             reuse_cached()
         collect([plugin_avatar, *(plugin_previews or [])])
-        if people and not plugin_avatar and not plugin_previews and not self._stop.is_set() and len(found) < 3:
-            collect(self._bing_candidates(row))
+        # A caption and a detected face do not establish ownership.
+        # Only a provider for this profile can supply new pictures.
         if force:
             reuse_cached()
         if not found or self._stop.is_set():
@@ -417,7 +417,7 @@ class CreatorVisualsService:
                         self._hints.pop(key, None)
                     continue
                 with self._lock:
-                    if row["kind"] == "cn_studio" and key not in self._hints:
+                    if key not in self._hints:
                         continue
                     if self._stop.is_set() or key in self._inflight or self._retry_after.get(key, 0) > time.monotonic():
                         continue

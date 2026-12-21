@@ -21,6 +21,8 @@ def decode(data):
     """Only the bytes already charged to the account can reach the decoder."""
     if data[4:8] in (b"ftyp", b"styp"):
         fmt = "mov"
+    elif data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        fmt = "avi"
     elif data[0:1] == data[188:189] == b"G":
         fmt = "mpegts"
     else:

@@ -1,14 +1,14 @@
+import { CreatorMaintenance, CreatorEditor } from './CreatorMaintenance';
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, FolderOpen, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   claimCreatorSuggestionV1,
-  claimFolderToCreatorV1,
   claimItemToCreatorV1,
   cropCreatorAvatarV1,
   dismissCreatorSuggestionV1,
@@ -18,11 +18,10 @@ import {
   fetchCreatorSuggestionsV1,
   fetchCreatorsV1,
   fetchDedupCandidatesV1,
-  fetchUnassignedFoldersV1,
   fetchUnassignedItemsV1,
   keepCreatorClue,
   resolveDedupCandidateV1,
-  sniffCreatorResourcesV1,
+  sniffCreatorResourcesV1, sniffDiscoveredCreatorV1,
   toggleCreatorSubscribeV1,
   unlinkCreatorWorkV1,
   type CreatorDetailOrder,
@@ -30,7 +29,6 @@ import {
   type CreatorSniffResponse,
   type CreatorV1,
   type StudioCardV1,
-  type UnassignedFolderV1,
 } from '@/api/averaV1';
 import type { MediaItem } from '@/types/amane';
 import {
@@ -48,6 +46,7 @@ import {
 import { CreatorWorkShelf } from './CreatorWorkShelf';
 import { useApp } from '@/state/appStore';
 
+import { PublicSources, SourceReportList } from './DiscoverySources';
 interface CreatorWallViewProps {
   creatorKind: 'cn_selfie' | 'western_performer' | 'creators';
   searchQuery: string;
@@ -690,7 +689,7 @@ const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           <button
             type="button"
-            disabled={subscribeBusy}
+            disabled={subscribeBusy || (!!creator.review_reason && !isSubscribed)}
             aria-pressed={isSubscribed}
             title={isSubscribed ? '点击取消追更' : '追更新作'}
             onClick={(e) => {
@@ -1147,9 +1146,14 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const prevAuthUserRef = useRef(authUser);
   useEffect(() => { clueGenRef.current += 1; clueBusyRef.current.clear(); setClueStates({}); }, [authUser, sniffModal?.creatorName, !sniffModal]);
   useEffect(() => () => { clueGenRef.current += 1; clueBusyRef.current.clear(); }, []);
+  const [publicTerm, setPublicTerm] = useState('');
+  const [publicSources, setPublicSources] = useState(['sukebei']);
+  const lookup = useRef(0);
+  const closeSearch = () => { lookup.current++; setSniffModal(null); };
   useEffect(() => {
-    if (isInfluencer && sniffModal) setSniffModal(null);
-  }, [isInfluencer, sniffModal]);
+    closeSearch(); setPublicTerm('');
+    return () => { lookup.current++; };
+  }, [selectedId, viewer, isInfluencer]);
   useEffect(() => {
     if (prevAuthUserRef.current === authUser) return;
     prevAuthUserRef.current = authUser;
@@ -1201,12 +1205,17 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   };
 
   const handleSniffCreator = async (creatorId: number, creatorName: string) => {
-    if (isInfluencer) return;
+    if (!isAdmin || !creatorName.trim()) return;
+    const seq = ++lookup.current;
+    if (creatorId) setPublicTerm('');
     setSniffModal({ creatorName, loading: true, data: null, error: '' });
     try {
-      const res = await sniffCreatorResourcesV1(creatorId, 20);
+      const res = creatorId ? await sniffCreatorResourcesV1(creatorId, 20) :
+        await sniffDiscoveredCreatorV1({name: creatorName.trim(), limit: 20, public_sources: publicSources});
+      if (seq !== lookup.current) return;
       setSniffModal({ creatorName, loading: false, data: res, error: '' });
     } catch (e) {
+      if (seq !== lookup.current) return;
       setSniffModal({
         creatorName,
         loading: false,
@@ -1247,13 +1256,6 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   };
 
   const [personSearch, setPersonSearch] = useState('');
-  const [newFolderCreator, setNewFolderCreator] = useState<Record<string, string>>({});
-  const { data: unassignedFoldersResp } = useQuery({
-    queryKey: ['v1-unassigned-folders', creatorKind, viewer],
-    queryFn: () => fetchUnassignedFoldersV1('cn_selfie'),
-    enabled: isAdmin && viewingUnassigned && creatorKind === 'cn_selfie',
-  });
-  const unassignedFolders: UnassignedFolderV1[] = unassignedFoldersResp?.folders ?? [];
   const unassigned = useInfiniteQuery({
     queryKey: ['v1-unassigned-items', 'pages', creatorKind, searchQuery.trim(), viewer],
     initialPageParam: 0,
@@ -1265,12 +1267,14 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const unassignedError = unassigned.isError && !unassigned.data;
   const searchPerson = viewingUnassigned && isAdmin;
   const term = searchPerson ? personSearch.trim() : searchQuery.trim();
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const wallSort = isInfluencer && !searchPerson && !viewingUnassigned ? (reviewOnly ? 'review:' : 'wall:') + sort : sort;
   const wall = useInfiniteQuery({
-    queryKey: ['v1-creators-wall', 'pages', creatorKind, term, sort, viewer, searchPerson],
+    queryKey: ['v1-creators-wall', 'pages', creatorKind, term, wallSort, viewer, searchPerson],
     initialPageParam: 0,
     queryFn: ({ pageParam }) => fetchCreatorsV1({
       creator_kind: creatorKind, owned_only: isInfluencer && !searchPerson || undefined,
-      q: term || undefined, sort, limit: 120, offset: pageParam,
+      q: term || undefined, sort: wallSort, limit: 120, offset: pageParam,
     }),
     getNextPageParam: (last, _, offset) => offset + 120 < last.total ? offset + 120 : undefined,
   });
@@ -1312,6 +1316,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   });
 
   const creators = Array.from(new Map(wall.data?.pages.flatMap(page => page.items.map(c => [c.id, c] as const))).values());
+  const reviewCount = wall.data?.pages[0]?.review_count ?? 0;
   const totalCreators = wall.data?.pages[0]?.total ?? creators.length;
   const duplicateNameKeys = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1372,130 +1377,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           <span className="text-xs text-[var(--text-dim)]">{isAdmin ? "可打开作品或为散片选择创作者" : "打开作品查看可用片源"}</span>
         </div>
 
-        {isAdmin && unassignedFolders.length > 0 ? (
-          <div className="glass-card p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FolderOpen className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                <h3 className="text-sm font-semibold text-white">按文件夹一键归类</h3>
-                <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-                  {unassignedFolders.length} 个目录
-                </span>
-              </div>
-              <span className="text-[11px] text-[var(--text-dim)]">
-                归入后自动记住该目录，后续新视频扫完自动归到同一创作者
-              </span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {unassignedFolders.map((f) => {
-                const fkey = `${f.library_key}::${f.folder}`;
-                const busy = busyKey === `folder-${fkey}`;
-                const draftName = newFolderCreator[fkey] ?? '';
-                return (
-                  <div
-                    key={fkey}
-                    className="rounded-xl border border-[var(--stroke)] bg-white/[0.03] p-3 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-white truncate" title={f.folder}>
-                          {f.folder}
-                        </div>
-                        <div className="text-[11px] text-[var(--text-faint)] truncate">
-                          {f.library_name || f.library_key} · {f.item_count} 部
-                        </div>
-                      </div>
-                    </div>
-                    {f.sample_titles.length > 0 ? (
-                      <div className="text-[11px] text-[var(--text-dim)] truncate">
-                        示例：{f.sample_titles.slice(0, 2).join(' / ')}
-                      </div>
-                    ) : null}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {creators.length > 0 ? (
-                        <select
-                          defaultValue=""
-                          disabled={busy}
-                          onChange={async (e) => {
-                            const cid = Number(e.target.value);
-                            if (!cid) return;
-                            setBusyKey(`folder-${fkey}`);
-                            try {
-                              const res = await claimFolderToCreatorV1({
-                                library_key: f.library_key,
-                                folder: f.folder,
-                                creator_id: cid,
-                                remember: true,
-                              });
-                              pushToast(
-                                `已将「${f.folder}」下 ${res.claimed} 部归入「${res.creator_name}」，后续自动归类`,
-                                'accent',
-                              );
-                              invalidateAll();
-                            } catch (err) {
-                              pushToast(formatFriendlyError(err, '目录归类失败，请稍后重试'), 'danger');
-                            } finally {
-                              setBusyKey('');
-                            }
-                          }}
-                          className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-white cursor-pointer"
-                        >
-                          <option value="" className="bg-[#161215]">整文件夹归给已有创作者…</option>
-                          {creators.map((c) => (
-                            <option key={c.id} value={c.id} className="bg-[#161215]">
-                              {c.name} ({c.item_count}部)
-                            </option>
-                          ))}
-                        </select>
-                      ) : null}
-                      <div className="flex items-center gap-1 flex-1 min-w-[160px]">
-                        <input
-                          type="text"
-                          value={draftName}
-                          disabled={busy}
-                          placeholder="或输入新创作者名"
-                          onChange={(e) => setNewFolderCreator((prev) => ({ ...prev, [fkey]: e.target.value }))}
-                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-white placeholder:text-[var(--text-faint)]"
-                        />
-                        <button
-                          type="button"
-                          disabled={busy || !draftName.trim()}
-                          onClick={async () => {
-                            const name = draftName.trim();
-                            if (!name) return;
-                            setBusyKey(`folder-${fkey}`);
-                            try {
-                              const res = await claimFolderToCreatorV1({
-                                library_key: f.library_key,
-                                folder: f.folder,
-                                creator_name: name,
-                                remember: true,
-                              });
-                              setNewFolderCreator((prev) => ({ ...prev, [fkey]: '' }));
-                              pushToast(
-                                `已新建「${res.creator_name}」并归入 ${res.claimed} 部，后续自动归类`,
-                                'accent',
-                              );
-                              invalidateAll();
-                            } catch (err) {
-                              pushToast(formatFriendlyError(err, '目录归类失败，请稍后重试'), 'danger');
-                            } finally {
-                              setBusyKey('');
-                            }
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg border border-[var(--accent)] bg-[var(--soft)] text-[11px] font-medium text-[var(--ink)] disabled:opacity-45 shrink-0 cursor-pointer"
-                        >
-                          归入
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
+        {isAdmin && isInfluencer && !privacyMasked && <CreatorMaintenance key={viewer} changed={invalidateAll}/>}
         {isAdmin && <div className="flex flex-wrap items-center gap-2">
           <input type="search" placeholder="按姓名或别名查找可归入的创作者" value={personSearch}
             className="w-full sm:w-72 rounded-xl px-3 py-2 text-sm bg-[var(--card)] border border-[var(--stroke)]"
@@ -1549,6 +1431,10 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                         {w.title || w.number}
                       </div>
                   ) : null}
+                    {isAdmin && !privacyMasked && w.folder_hint &&
+                      <p className="text-xs break-all text-[var(--gold)]">目录线索 · {w.folder_hint}（待核实）</p>}
+                    {isAdmin && !privacyMasked && w.creator_suggestion &&
+                      <p className="text-xs text-[var(--gold)]">可能属于 {w.creator_suggestion.name} · 请核对</p>}
                     {isAdmin && creators.length > 0 ? (
                       <select
                         defaultValue=""
@@ -1596,7 +1482,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     return (
       <div
         className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-        onClick={() => setSniffModal(null)}
+        onClick={closeSearch}
       >
         <div
           className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-5 space-y-4 max-h-[82vh] flex flex-col"
@@ -1606,7 +1492,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             <div className="min-w-0">
               <div className="text-sm font-bold text-white flex items-center gap-2">
                 <Magnet className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                <span className="truncate">自动嗅探资源 · {sniffModal.creatorName}</span>
+                <span className="truncate">搜索结果 · {sniffModal.creatorName}</span>
               </div>
               {sniffModal.data?.queries?.length ? (
                 <div className="text-[11px] text-[var(--text-faint)] mt-0.5 truncate">
@@ -1616,18 +1502,27 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => setSniffModal(null)}
+              onClick={closeSearch}
               className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] hover:text-white cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
+          {isInfluencer && isAdmin && <div className="flex flex-wrap gap-2 items-center text-xs">
+            <input aria-label="确认公开搜索词" value={publicTerm} maxLength={80}
+              className="rounded-full px-3 py-2 bg-[var(--card)] border border-[var(--stroke)] max-w-full"
+              onChange={e => setPublicTerm(e.target.value)} placeholder="仅输入要公开查询的艺名" />
+            <GlassCapsule size="sm" disabled={!publicTerm.trim() || sniffModal.loading}
+              onClick={() => void handleSniffCreator(0, publicTerm)}>公开搜片源</GlassCapsule>
+            <PublicSources value={publicSources} onChange={setPublicSources} />
+          </div>}
           <div className="overflow-y-auto space-y-2 pr-1">
+            <SourceReportList rows={sniffModal.data?.source_report} />
             <CreatorSourceNotice failed={sniffModal.data?.failed_sources} hasItems={!!sniffModal.data?.items?.length}/>
             {sniffModal.loading ? (
               <div className="py-10 text-center text-xs text-[var(--text-dim)]">
-                正在扩展别名与社交账号，跨公开索引源嗅探并过滤水印垃圾…
+                正在核对个人线索与已启用来源…
               </div>
             ) : sniffModal.error ? (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-400/25 text-xs text-rose-200">
@@ -1699,6 +1594,11 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     };
     return (
       <div className="space-y-4">
+        {isInfluencer && isAdmin && cr && !privacyMasked && <CreatorEditor key={cr.id} creator={cr} changed={invalidateAll}/>}
+        {isInfluencer && isAdmin && cr && !privacyMasked &&
+          <GlassCapsule size="sm" onClick={() => void handleSniffCreator(cr.id, cr.name)}>
+            <Magnet className="w-3.5 h-3.5" /> 搜片源
+          </GlassCapsule>}
         {isInfluencer ? (
           <LocalInfluencerProfileHeader
             creator={cr}
@@ -1951,7 +1851,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             </GlassCapsule>
           </div>
         )}
-        {!isInfluencer ? renderSniffModal() : null}
+        {renderSniffModal()}
       </div>
     );
   }
@@ -1962,7 +1862,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[var(--text-dim)] tabular-nums hidden md:inline">
-            我已收录 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
+            {reviewOnly ? '待核实档案 ' + totalCreators + ' 个' : '我已收录 ' + totalCreators + ' 位' + (creatorKind === 'western_performer' ? '欧美演员' : '创作者')}
           </span>
           <select aria-label="创作者排序" value={sort} onChange={e => updateSort(e.target.value as typeof sort)}
             className="md:hidden py-1 px-1.5 rounded-full bg-[var(--card)] border border-[var(--stroke)] text-[var(--ink)]">
@@ -2318,9 +2218,12 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         </div>
       ) : null}
 
+      {isAdmin && isInfluencer && !privacyMasked && <CreatorMaintenance key={viewer} changed={invalidateAll}/>}
+      {isInfluencer && (reviewCount > 0 || reviewOnly) && <GlassCapsule className="mr-3" size="sm" active={reviewOnly}
+        onClick={() => setReviewOnly(v => !v)}>{reviewOnly ? '返回创作者' : '待核实档案 · ' + reviewCount}</GlassCapsule>}
       {creatorKind === 'cn_selfie' && unassignedTotal > 0 && creators.length > 0 &&
         <button type="button" className="text-xs cursor-pointer text-[var(--ink)]" onClick={() => setViewingUnassigned(true)}>
-          未归属散片 · {unassignedTotal} 部 →
+          未归属作品 · {unassignedTotal} 部 →
         </button>}
       {/* Creator card grid (cn_selfie uses multi-image gallery cards; others keep avatar cards) */}
       {isLoading ? (
@@ -2355,8 +2258,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       ) : creatorKind === 'cn_selfie' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
           {creators.map((c: CreatorV1) => (
+            <div key={c.id} className="min-w-0">
+            {c.review_reason && <p className="mb-2 text-xs text-[var(--gold)]">{c.review_reason} · 保留原归属</p>}
             <LocalInfluencerCard
-              key={c.id}
               creator={c}
               isSubscribed={subscribedIds.has(c.id)}
               subscribeBusy={busyKey === `sub-${c.id}`}
@@ -2365,7 +2269,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               onToggleSubscribe={(id, name) => void handleToggleSubscribe(id, name)}
               onCopySearchTerm={(term) => void handleCopySearchTerm(term)}
               onSelect={setSelectedId}
-            />
+            /></div>
           ))}
           {unassignedTotal > 0 && creators.length === 0 ? (
             <article

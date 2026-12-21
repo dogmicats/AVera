@@ -62,6 +62,7 @@ class ToggleInput(BaseModel):
 
 
 class DramaSniffInput(BaseModel):
+    public_sources: list[str] | None = Field(default=None, max_length=5)
     title: str = Field(min_length=1, max_length=120)
     limit: int = Field(default=16, ge=1, le=50)
 
@@ -176,7 +177,7 @@ def build_short_drama_router():
             kind="short_drama",
             limit=body.limit,
             plugin_manager=ctx.plugins,
-            allow_public_fallback=True,
+            allow_public_fallback=True, user_id=user.user_id, public_sources=body.public_sources,
         )
 
     @router.post("/catalog/episodes")

@@ -219,12 +219,14 @@ def _inventory(item, matches, uncertain, libraries, identical):
 
 
 def enrich(ctx, user, response):
+    from server.ingest.discovery_search import theme
     items = response.get("items", ())
     if not items:
         return response
     by_name = defaultdict(set)
     wanted = set()
     for item in items:
+        item["theme"] = theme(item["title"])
         key = _title(item["title"])
         wanted.add(key[0])
         if not item.get("reference"):

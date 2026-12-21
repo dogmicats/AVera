@@ -46,11 +46,14 @@ _BAD_TREND_NAMES: frozenset[str] = _CLUSTER_STOPWORDS | {
 }
 
 
+from server.domains.creator_review import uncertain
+
+
 def _clean_candidate_name(raw: str) -> str:
     s = strip_ad_domains(to_simplified_zh(raw or ""))
     s = re.sub(r"\s+", " ", s).strip(" -_·•|｜:：()（）[]【】")
     s = re.sub(r"\s*(?:20\d{2}(?:[-./]\d{1,2})?|合集|全集|全套|打包|新作|最新|精选|流出|泄密|无水印|高清|原画|collection|pack|bundle|onlyfans|fansly)+$", "", s, flags=re.I).strip(" -_·•|｜")
-    if len(s) < 2 or len(s) > 28:
+    if len(s) < 2 or len(s) > 28 or uncertain(s):
         return ""
     if s.casefold() in _BAD_TREND_NAMES:
         return ""
@@ -127,6 +130,7 @@ def parse_sukebei_rss_items(xml_text: str) -> list[dict[str, Any]]:
             continue
         seeders = 0
         downloads = 0
+        digest = ""
         size_text = ""
         pub_date = (item.findtext("pubDate") or "").strip()
         for child in item:
@@ -136,6 +140,8 @@ def parse_sukebei_rss_items(xml_text: str) -> list[dict[str, Any]]:
                 seeders = int(val)
             elif tag == "downloads" and val.isdigit():
                 downloads = int(val)
+            elif tag == "infohash":
+                digest = val
             elif tag == "size":
                 size_text = val
         out.append({
@@ -144,6 +150,7 @@ def parse_sukebei_rss_items(xml_text: str) -> list[dict[str, Any]]:
             "downloads": downloads,
             "size_text": size_text,
             "pub_date": pub_date,
+            "hash": digest,
         })
     return out
 
@@ -162,6 +169,8 @@ def fetch_live_creator_trends(
     fetched_feeds = 0
     total_releases = 0
 
+    indexed = []
+    seen_releases = set()
     for query, default_kind, default_platform in _LIVE_QUERIES:
         url = view.url("sukebei", f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(query)}&c=2_2")
         kw: dict[str, Any] = {
@@ -188,11 +197,16 @@ def fetch_live_creator_trends(
             continue
 
         for rel in releases:
+            release = (rel["title"].strip().casefold(), rel["size_text"])
+            if release in seen_releases:
+                continue
+            seen_releases.add(release)
             name, aliases, kind, platform = _extract_creator_from_release(
                 rel["title"], default_kind, default_platform,
             )
             if not name:
                 continue
+            indexed.append(rel)
             key = to_simplified_zh(name).casefold()
             ent = agg.get(key)
             if ent is None:
@@ -234,8 +248,8 @@ def fetch_live_creator_trends(
     for rank_idx, (heat, ent) in enumerate(ranked[:max_creators], start=1):
         style_tags = _extract_style_tags(ent["titles"], ent["platform"])
         score = min(98.0, round(62.0 + min(36.0, heat / 12.0), 1))
-        tier = "顶流热门" if rank_idx <= 8 or ent["total_seeders"] >= 120 else ("口碑精选" if rank_idx <= 20 else "近期活跃")
-        badge = f"实时热度 #{rank_idx} · {ent['release_count']} 部近期资源"
+        tier = "近期活跃"
+        badge = f"发布热度 #{rank_idx} · {ent['release_count']} 部近期资源"
         if ent["total_seeders"] > 0:
             badge += f" · 热度 {ent['total_seeders']}"
         items.append({
@@ -246,7 +260,7 @@ def fetch_live_creator_trends(
             "kind": ent["kind"],
             "platform": ent["platform"],
             "tier": tier,
-            "bio": f"全网公开近期活跃创作者（{today_label} 更新）：近期收录 {ent['release_count']} 条热门发布，累计热度 {ent['total_seeders']}。",
+            "bio": f"公开索引近期发布（{today_label} 更新）：近期收录 {ent['release_count']} 条热门发布，累计热度 {ent['total_seeders']}。",
             "style_tags": style_tags,
             "signature_works": ent["titles"][:3],
             "recent_highlights": ent["titles"][:2],
@@ -258,6 +272,7 @@ def fetch_live_creator_trends(
     return {
         "ok": True,
         "feeds_fetched": fetched_feeds,
+        "_public_releases": indexed,
         "releases_scanned": total_releases,
         "items": items,
     }

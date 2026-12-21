@@ -191,7 +191,10 @@ def register_local_creators(
         return []
     names = []
     cache = actor_cache if actor_cache is not None else CreatorMatchIndex(conn)
+    from server.domains.creator_review import KINDS, uncertain
     for name in metadata.get("actors") or []:
+        if content_type == "cn_selfie" and uncertain(name):
+            continue
         aliases = metadata.get("creator_aliases", []) if name == metadata.get("creator_name") else []
         if is_address_token(name):
             continue
@@ -199,8 +202,26 @@ def register_local_creators(
         terms = {n.casefold() for n in [name, *aliases]}
         if terms & cache.blocked:
             continue
-        row = cache.lookup(name, terms)
-        kind = "western_star" if content_type == "western" else ("twitter_creator" if metadata.get("platform") == "twitter" else "cn_selfie")
+        if content_type in ("cn_selfie", "comic_3d"):
+            owners = cache.credit_owners(terms)
+            if len(owners) > 1:
+                continue
+            row = cache.rows[next(iter(owners))] if owners else None
+        else:
+            row = cache.lookup(name, terms)
+        if content_type == "comic_3d":
+            kind = "comic_creator"
+        elif content_type == "western":
+            kind = "western_star"
+        else:
+            kind = "twitter_creator" if metadata.get("platform") == "twitter" else "cn_selfie"
+        if row and content_type in ("cn_selfie", "comic_3d"):
+            categories = {"comic_creator", "3d_artist"} if content_type == "comic_3d" else KINDS
+            if not row["auto_match_enabled"] or row["creator_kind"] not in categories:
+                continue
+            if row["profile_source"] == "manual":
+                names.append(row["canonical_name"])
+                continue
         now = utc_now_iso()
         if row is None:
             conn.execute(

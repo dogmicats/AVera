@@ -194,6 +194,27 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   const inCover = (value?: string) => !!value && displayed.includes(value.trim());
   const cleanTitle = formatDisplayTitle(item, ['title'], true);
   // 默认模板下番号已在封面左下角、演员已在副标题行，主标题只呈现干净片名避免三重重复；自定义模板保持原样输出
+  const collection = item.collection_kind || (dramaSeries && item.series_episode_count ? 'drama' : undefined);
+  if (collection) {
+    const title = privacyMasked ? '已隐藏' : item.collection_name || item.series_title || item.series || '剧集';
+    const dest = collection === 'unfiled' ? '/library?ct=cn_selfie&view=unfiled' :
+      collection === 'creator' ? '/library?ct=cn_selfie&creator=' + item.collection_id : '/library/dramas/item-' + item.id;
+    const meta = collection === 'drama' ? (item.series_episode_count ? item.series_episode_count + ' 集' : item.collection_size + ' 个文件') :
+      item.collection_size + (collection === 'creator' ? ' 部作品' : ' 部 · 未归属、多人或待核实');
+    return <button type="button" data-item-id={item.id} onClick={() => navigate(dest)}
+      className="group w-full text-left cursor-pointer min-w-0">
+      <div className={aspectClass + ' relative overflow-hidden rounded-[var(--r-img)] border border-[var(--stroke)] bg-[var(--card)] group-hover:border-[var(--ink)]'}>
+        <CardArtwork scopeKey={scopeKey} sources={privacyMasked || collection === 'unfiled' ? [] : staticSources}
+          loading="lazy" imgClassName="object-top" fallback={
+            <div className="absolute inset-0 bg-gradient-to-br from-[var(--soft)] to-[var(--card)] px-4 flex flex-col justify-center gap-2">
+              <span className="text-xs text-[var(--ink)]">{collection === 'creator' ? '创作者' : collection === 'drama' ? '短剧' : '片库'}</span>
+              <span className="line-clamp-3 break-all font-semibold text-[var(--text-primary)]">{title}</span>
+            </div>} />
+      </div>
+      <div className="truncate mt-2 text-[13px] text-[var(--text-primary)]">{title}</div>
+      <div className="text-xs mt-1 text-[var(--text-dim)]">{meta}</div>
+    </button>;
+  }
   const belowTitle = dedupCover
     ? (inCover(cleanTitle) || cleanTitle === item.number ? '' : cleanTitle)
     : isDefaultTemplate

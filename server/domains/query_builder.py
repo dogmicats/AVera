@@ -1463,6 +1463,30 @@ class UnifiedQueryBuilder:
                 collapsed.append(rep)
             matched = collapsed
 
+        collection_info = {}
+        unfiled = params.get("unfiled") == "1"
+        if unfiled or (series_collapse and not content_types_filter and not q_raw and not ep_group_filter):
+            from server.domains.collection_cards import index
+            selected = [e["row"]["canonical_key"] for e in matched if e["row"]["content_type"] == "cn_selfie"]
+            if selected or unfiled:
+                with self.db.catalog_db() as conn:
+                    collection_info = index(conn, selected)
+                seen_people, result = set(), []
+                for entry in matched:
+                    info = collection_info.get(entry["row"]["canonical_key"])
+                    if unfiled:
+                        if info and info["collection_kind"] == "unfiled":
+                            result.append(entry)
+                        continue
+                    if info:
+                        if info["collection_id"] in seen_people:
+                            continue
+                        seen_people.add(info["collection_id"])
+                    result.append(entry)
+                matched = result
+                if unfiled:
+                    collection_info = {}
+
         total = len(matched)
         page = matched[offset : offset + limit]
 
@@ -1593,6 +1617,7 @@ class UnifiedQueryBuilder:
                     "series_title": str(r.get("series_title") or r.get("series") or ""),
                     "episode_sort_num": float(r.get("episode_sort_num") or 0.0),
                     **(series_meta_by_ck.get(ck) or {}),
+                    **(collection_info.get(ck) or {}),
                     "has_metadata": bool(r.get("has_metadata")) or bool(r.get("plot") or r.get("studio") or r.get("release_date")),
                     "scores": json.loads(r["scores_json"] or "{}"),
                     "score": e["score"],

@@ -699,7 +699,7 @@ def short_series_span(filename: str, parent_dir: str) -> tuple[str, int, tuple[i
 
 def short_series_extra(stem: str) -> bool:
     return bool(re.search(
-        r"预告|預告|花絮|片段|混剪|番外|特辑|特輯|先导|精[选選]|试看|試看|"
+        r"预告|預告|花絮|片段|混剪|精剪|剪辑|速看|高光|解说|番外|特辑|特輯|先导|精[选選]|试看|試看|"
         r"(?:^|[._ \-])(?:teaser|preview|trailer|sample|extra|special|ova|sp)(?:[._ \-\d]|$)",
         stem, re.I,
     ))

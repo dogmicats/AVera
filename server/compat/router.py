@@ -440,7 +440,22 @@ def build_compat_router() -> APIRouter:
             content_categories: list[dict[str, Any]] = []
             category_rows: list[dict[str, Any]] = []
             used_cat_cover_ids: set[int] = set()
-            samples = list({ck for values in cat_cks_map.values() for ck in values[-120:]})
+            from server.domains import collection_cards
+            special = [*cat_cks_map.get("cn_selfie", []), *cat_cks_map.get("comic_3d", [])]
+            collections = collection_cards.index(cconn, special)
+            # Select across the whole visible category before limiting the shelf.
+            shelf_keys = {}
+            for kind, keys in cat_cks_map.items():
+                if kind not in ("cn_selfie", "comic_3d"):
+                    shelf_keys[kind] = keys[-60:]
+                    continue
+                ordered = cconn.execute(
+                    "SELECT ci.canonical_key,ci.content_type,ci.poster_path FROM json_each(?) k "
+                    "CROSS JOIN catalog_items ci ON ci.canonical_key=k.value ORDER BY ci.updated_at DESC,ci.id DESC",
+                    (json.dumps(keys),))
+                shelf_keys[kind] = [r["canonical_key"] for r in collection_cards.shelf(ordered, collections, diverse=True)]
+            samples = list({ck for values in cat_cks_map.values() for ck in values[-120:]} |
+                           {ck for keys in shelf_keys.values() for ck in keys})
             covers = {}
             for start in range(0, len(samples), 800):
                 batch = samples[start:start + 800]
@@ -451,8 +466,8 @@ def build_compat_router() -> APIRouter:
                     covers[row["canonical_key"]] = row
             cat_card_ids = {
                 int(covers[ck]["id"])
-                for values in cat_cks_map.values()
-                for ck in values[-60:]
+                for values in shelf_keys.values()
+                for ck in values
                 if ck in covers
             }
             extra_cat_ids = list(cat_card_ids - set(latest_marks.keys()))
@@ -468,7 +483,7 @@ def build_compat_router() -> APIRouter:
                 custom_cat = overrides.get(f"cat-{ct_key}")
                 # Keep the wider cover pool independent of the existing recent shelf.
                 all_cat_rows = sorted(
-                    (covers[ck] for ck in cks_list[-60:] if ck in covers),
+                    (covers[ck] for ck in shelf_keys[ct_key] if ck in covers),
                     key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True,
                 )
                 content_categories.append({
@@ -631,6 +646,15 @@ def build_compat_router() -> APIRouter:
                         "banner_ok": bool(rec.get("banner_ok", False)),
                     })
 
+        recommendations = daily_cards or cards
+        daily_cards = [dict(card, **collections.get(card["canonical_key"], {}))
+                       for card in collection_cards.shelf(recommendations, collections,
+                                                          limit=len(recommendations), diverse=True)]
+        for row in [*category_rows, *lib_rows]:
+            row["items"] = collection_cards.shelf(row.get("items", []), collections)
+            for item in row["items"]:
+                if item["canonical_key"] in collections:
+                    item.update(collections[item["canonical_key"]])
         reasons = {rec["canonical_key"]: rec["reason_text"] for rec in daily_recs}
         names = {name for card in hero_pool for name in card.get("actors", [])[:3] if name}
         chips = {}

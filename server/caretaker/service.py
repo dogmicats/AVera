@@ -760,6 +760,8 @@ class CaretakerService:
                 from server.domains.creators import ingest_creator_trends
 
                 live = fetch_live_creator_trends(getattr(self, "proxy_router", None), db=self.db)
+                from server.ingest.creator_public import remember
+                remember(self.db, live.pop("_public_releases", []))
                 live_items = live.get("items") or []
                 if live_items:
                     ing = ingest_creator_trends(

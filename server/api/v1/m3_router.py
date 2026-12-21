@@ -230,6 +230,7 @@ class DiscoverDismissPayload(BaseModel):
 
 
 class DiscoverSniffPayload(CreatorSniffPayload):
+    public_sources: list[str] | None = Field(default=None, max_length=5)
     name: str = Field(min_length=1, max_length=80)
     aliases: list[str] = Field(default_factory=list, max_length=12)
     handles: list[str] = Field(default_factory=list, max_length=12)
@@ -1984,11 +1985,17 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         if not payload.name.strip() or any(len(term) > 100 for term in (*payload.aliases, *payload.handles)):
             raise HTTPException(status_code=422, detail="请检查创作者名称、别名和账号")
-        entry = discovered_profile(ctx.db, payload.name) or {}
+        try:
+            entry = discovered_profile(ctx.db, payload.name) or {}
+        except ValueError:
+            # Ambiguous alias: search only the supplied phrase, never borrow another profile.
+            entry = {}
         return ctx.sniffer.sniff_creator_resources(
             payload.name.strip(), aliases=payload.aliases or entry.get("aliases", []),
             handles=payload.handles or entry.get("handles", []), kind=entry.get("kind", "cn_selfie"),
             limit=payload.limit, plugin_manager=ctx.plugins, allow_public_fallback=True,
+            user_id=principal.user_id, public_sources=payload.public_sources,
+            live_platform=entry.get("platform", "") if entry.get("source_plugin") == "builtin_live_trends" else "",
         )
 
     @router.post("/creators/discover/subscribe")
@@ -2020,6 +2027,7 @@ def build_m3_router() -> APIRouter:
         result = ctx.sniffer.sniff_creator_resources(
             creator["name"], aliases=creator["aliases"], handles=[handle] if handle else [],
             kind=creator["creator_kind"], limit=payload.limit if payload else limit, plugin_manager=ctx.plugins,
+            user_id=principal.user_id,
         )
         return {**result, "creator_id": creator_id}
 
