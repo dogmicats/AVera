@@ -39,6 +39,7 @@ import {
   PrimaryCta,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import { IndependentFeed, Pin } from './IndependentFeed';
 import { useApp } from '@/state/appStore';
 
 export type CreatorDiscoverMode = 'recommended' | 'recent' | 'following';
@@ -73,6 +74,8 @@ const MODE_META: ReadonlyArray<{ key: CreatorDiscoverMode; label: string }> = [
 ];
 
 type DiscoverProfileCompat = CreatorDiscoverProfile & {
+  pin_key?: string;
+  pinned?: boolean;
   source_kind?: string;
   profile_label?: string;
   display_bio?: string;
@@ -145,7 +148,17 @@ function friendlyActionError(err: unknown, fallback: string): string {
   return fallback;
 }
 
-export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
+export function CreatorDiscoverView(props:CreatorDiscoverViewProps) {
+  const {authUser}=useApp();
+  const viewer=String(authUser?.id ?? 'guest')+':'+authUser?.role;
+  if(props.fetchDiscover || props.discoverMode || props.onOpenOwnedCreator) return <CreatorBoard {...props}/>;
+  return <IndependentFeed key={viewer} admin={props.isAdmin} viewer={viewer}>
+    {(group, initial)=><CreatorBoard key={group+initial} {...props} group={group} initial={initial}/>}
+  </IndependentFeed>;
+}
+
+const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:string}> = ({
+  group, initial,
   isAdmin,
   onOpenOwnedCreator,
   externalSearch = '',
@@ -177,11 +190,11 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
       : localMode;
   const canFetchMode = visibleModes.some(m => m.key === activeMode);
 
-  const [scope, setScope] = useState<'unowned' | 'owned' | 'all'>('unowned');
+  const [scope, setScope] = useState<'unowned' | 'owned' | 'all'>(initial?'all':'unowned');
   const [category, setCategory] = useState<string>('all');
   const [style, setStyle] = useState<string>('');
   const [source, setSource] = useState<string>('all');
-  const [localQ, setLocalQ] = useState<string>('');
+  const [localQ, setLocalQ] = useState<string>(initial||'');
   const [limit, setLimit] = useState<number>(PAGE_SIZE);
   const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
   const [bioExpanded, setBioExpanded] = useState<boolean>(false);
@@ -292,7 +305,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   }, [activeMode, scope, category, style, source, effectiveQ]);
 
   const { data, isLoading, isError, refetch, dataUpdatedAt } = useQuery({
-    queryKey: ['v1-creator-discover', authKey, activeMode, scope, category, style, source, effectiveQ, limit],
+    queryKey: ['v1-creator-discover', authKey, activeMode, scope, category, style, source, effectiveQ, limit, group],
     enabled: canFetchMode,
     queryFn: () =>
       fetchDiscover
@@ -308,7 +321,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
           })
         : fetchCreatorDiscoverV1({
             mode: activeMode, scope,
-            category,
+            category: group==='cn_studio'?'cn_studio':category==='all' && group?'people':category,
             style,
             source,
             q: effectiveQ,
@@ -720,7 +733,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
 
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] text-[var(--text-faint)] mr-0.5">分类：</span>
-              {categories.map((cat) => (
+              {categories.filter(cat => !group || (group==='cn_studio'?cat.key==='all':cat.key!=='cn_studio')).map((cat) => (
                 <GlassCapsule
                   key={cat.key}
                   size="sm"
@@ -1104,6 +1117,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                   {/* 底部必要主操作 */}
                   <div className="px-4 py-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 bg-black/20">
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      {group==='people' && c.pin_key && <Pin id={c.pin_key} saved={!!c.pinned}/>}
                       {isOwned && c.creator_id ? (
                         <button
                           type="button"

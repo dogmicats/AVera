@@ -2421,6 +2421,13 @@ def ingest_creator_trends(
             key = e["canonical_key"]
             row = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=?", (key,)).fetchone()
             old = _discovery_row(row) if row else {}
+            if old and e["kind"] and (old["kind"] == "cn_studio") != (e["kind"] == "cn_studio"):
+                continue
+            if old and old["handles"] and e["handles"]:
+                def handles(values):
+                    return {s.strip().lstrip("@").casefold() for s in values}
+                if handles(old["handles"]).isdisjoint(handles(e["handles"])):
+                    continue
             if row:
                 updated += 1
             else:
@@ -2460,8 +2467,9 @@ def ingest_creator_trends(
             visuals.offer_plugin_images(images)
         supplied = [k for k, (avatar, previews) in images.items() if avatar or previews]
         queued = visuals.schedule_warmup([*supplied, *images], limit=max(12, len(supplied)))
-    result = {"ok": not items or bool(entries), "added": added, "updated": updated, "ingested": len(entries),
-              "rejected": len(items) - len(entries), "visuals_queued": queued}
+    accepted = added + updated
+    result = {"ok": not items or bool(accepted), "added": added, "updated": updated, "ingested": accepted,
+              "rejected": len(items) - accepted, "visuals_queued": queued}
     if result["rejected"]:
         result["detail"] = "部分资料无效，已跳过。请检查名称、分类、字段类型和公开图片地址后重新同步"
     return result
@@ -2664,6 +2672,9 @@ def discover_popular_creators(
     allowed_library_keys: set[str] | None = None, visuals=None, mode: str = "recommended",
 ) -> dict[str, Any]:
     with db.user_db() as conn:
+        from server.domains.cn_discovery import pin_key, uid
+        from server.ingest.cn_directory import get
+        pinned = get(conn, pin_key(user_id), {})
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
         subscribed = creator_subscription_ids(conn, user_id)
@@ -2671,6 +2682,11 @@ def discover_popular_creators(
     profiles = [p for p in profiles if allowed_listing(dict(title=p["canonical_name"], category=p["style_tags"],
                 tags=p["recent_highlights"], description=p["bio"]))]
     profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
+    if category == "people" or category in creator_review.KINDS:
+        from server.ingest.cn_directory import eligible
+        profiles = [p for p in profiles if p["kind"] in creator_review.KINDS and eligible(p["canonical_name"])]
+        if category == "people":
+            category = "all"
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
     top = [tag for tag, _ in taste.most_common(8)]
     styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))
@@ -2740,6 +2756,8 @@ def discover_popular_creators(
 
         for item in page:
             item.pop("_rank")
+            item["pin_key"] = uid("person", item["canonical_key"])
+            item["pinned"] = item["pin_key"] in pinned
             local_avatar = item.pop("_avatar")
             art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
             item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art

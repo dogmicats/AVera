@@ -169,6 +169,7 @@ def fetch_live_creator_trends(
     fetched_feeds = 0
     total_releases = 0
 
+    from server.ingest.creator_public import valid_hash
     indexed = []
     seen_releases = set()
     for query, default_kind, default_platform in _LIVE_QUERIES:
@@ -197,17 +198,19 @@ def fetch_live_creator_trends(
             continue
 
         for rel in releases:
-            release = (rel["title"].strip().casefold(), rel["size_text"])
+            release = rel["hash"].lower() if valid_hash(rel.get("hash")) else (
+                rel["title"].strip().casefold(), rel["size_text"])
             if release in seen_releases:
                 continue
             seen_releases.add(release)
+            # A missing credit must not discard the publication itself.
+            indexed.append(rel)
             name, aliases, kind, platform = _extract_creator_from_release(
                 rel["title"], default_kind, default_platform,
             )
             if not name:
                 continue
-            indexed.append(rel)
-            key = to_simplified_zh(name).casefold()
+            key = (kind, to_simplified_zh(name).casefold())
             ent = agg.get(key)
             if ent is None:
                 ent = {
