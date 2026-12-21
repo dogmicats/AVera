@@ -52,7 +52,6 @@ import {
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/types/amane';
-import { R18OfflinePanel } from '@/components/admin/R18OfflinePanel';
 import { RadarRoster, checkpoint, progressText, CoverageLine } from '@/components/RadarRoster';
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import { isShelfNumber } from '@/api/radarShelf';
@@ -5218,7 +5217,6 @@ export const RadarPage: React.FC = () => {
               </div>
             );
           })()}
-          {!bossMode && isAdmin && !transport.isDemoMode() && <R18OfflinePanel key={'offline-' + authKey} radar />}
           <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
             openActor={id => {setActorId(id); setRadarTab('all');}}
             check={names => void handleSync('incremental', 0, names)} />

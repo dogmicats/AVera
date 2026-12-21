@@ -88,6 +88,7 @@ import {
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { OfflineSourceNotice } from '@/components/admin/R18OfflinePanel';
 import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
@@ -553,6 +554,7 @@ const OverviewTab: React.FC<{
   onOpenMigration,
 }) => {
   const { pushToast, bossMode } = useApp();
+  const navigate = useNavigate();
   const serverEnv = useServerEnvironment();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
@@ -671,6 +673,8 @@ const OverviewTab: React.FC<{
           </GlassCapsule>
         </div>
       </div>
+
+      {!bossMode && <OfflineSourceNotice onOpen={() => navigate('/admin?tab=scraper&sub=sources')} />}
 
       {/* 首次空片库引导：按服务端环境给出准确引导 */}
       {libs.isSuccess && libs.data.length === 0 ? (

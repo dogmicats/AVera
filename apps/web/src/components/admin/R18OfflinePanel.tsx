@@ -23,7 +23,7 @@ const isForbidden = (err: unknown) => {
 };
 const fmtTime = (v: string) => { const d = v ? new Date(v) : null; return !d ? '' : Number.isNaN(d.getTime()) ? v : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
 
-export function R18OfflinePanel({ radar = false }: { radar?: boolean } = {}) {
+export function R18OfflinePanel() {
   const scopeKey = useMemoryAccess().scope || 'default';
   const qc = useQueryClient();
   const genRef = useRef(0);
@@ -32,14 +32,12 @@ export function R18OfflinePanel({ radar = false }: { radar?: boolean } = {}) {
   const [busy, setBusy] = useState<'' | 'action' | 'upload'>('');
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [notice, setNotice] = useState('');
-  const [expanded, setExpanded] = useState(false);
   const [forbiddenScope, setForbiddenScope] = useState('');
   const [pollScope, setPollScope] = useState('');
 
   useEffect(() => {
     genRef.current += 1; lockRef.current = false;
     setBusy(''); setConfirmRemove(false); setNotice('');
-    setExpanded(false);
     if (fileRef.current) fileRef.current.value = '';
   }, [scopeKey]);
 
@@ -89,24 +87,15 @@ export function R18OfflinePanel({ radar = false }: { radar?: boolean } = {}) {
     </div>
   );
   const s = query.data;
-  if (!s) return radar ? <div className="text-xs text-[var(--text-dim)]">正在读取 R18 离线资料状态…</div> : null;
+  if (!s) return null;
 
   const uploading = busy === 'upload', locked = Boolean(busy);
   const pct = typeof s.percent === 'number' && Number.isFinite(s.percent) ? Math.min(100, Math.max(0, Math.round(s.percent))) : null;
   const stageText = STAGE[s.stage] || '处理中', checked = fmtTime(s.checked_at), indet = pct === null || uploading;
   const badge = uploading ? '上传导入中' : s.running ? stageText : s.ready ? '已就绪' : '未安装';
 
-  const prompt = s.running ? stageText : s.stage === 'failed' ? '上次未完成' :
-    s.ready ? (s.auto_update ? '已安装 · 每周更新' : '已安装 · 手动更新') : '未安装 · 下载或导入';
-  return <>
-    {radar && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
-      className="flex items-center gap-2 text-left text-xs py-1 cursor-pointer text-[var(--ink)]">
-      <strong>R18 离线资料</strong><span>{prompt}</span><span>{expanded ? '⌃' : '›'}</span>
-    </button>}
-    {(!radar || expanded) && <div className="glass-card p-4 space-y-2.5">
-      {radar && <p className="text-sm leading-relaxed">
-        在服务器本地按演员和别名查作品。安装后，下次核对时自动与在线来源合并。只下载资料，不下载影片。
-      </p>}
+  return (
+    <div className="glass-card p-4 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="text-sm font-semibold text-[var(--text-primary)]">R18.dev 离线资料</span>
@@ -145,6 +134,37 @@ export function R18OfflinePanel({ radar = false }: { radar?: boolean } = {}) {
         {query.isError ? <GlassCapsule size="sm" dim onClick={() => void query.refetch()}>重试</GlassCapsule> : null}
       </div>
       <input ref={fileRef} type="file" accept=".sql.gz,.gz" className="hidden" onChange={onPickFile} />
-    </div>}
-  </>;
+    </div>
+  );
+}
+
+export function OfflineSourceNotice({ onOpen }: { onOpen: () => void }) {
+  const { scope } = useMemoryAccess();
+  // Only persist an opaque account scope. Legacy connections stay in memory.
+  const key = scope.startsWith('scope:') ? 'avera.r18.notice.v1.' + scope : '';
+  const [hidden, setHidden] = useState(() => {
+    try { return Boolean(key) && localStorage.getItem(key) === 'ignored'; }
+    catch { return false; }
+  });
+  const state = useQuery<State>({
+    queryKey: ['r18-offline', scope], queryFn: () => transport.request<State>(API),
+    enabled: Boolean(scope) && !hidden && !transport.isDemoMode(),
+    retry: false, refetchOnWindowFocus: false,
+  });
+  if (!scope || hidden || transport.isDemoMode() || !state.data || state.isFetching || state.isError ||
+      state.data.ready !== false || state.data.running) return null;
+  return <aside aria-label="离线资料建议" className="flex flex-wrap items-center gap-3 rounded-2xl border border-[var(--stroke)] p-4">
+    <div className="grow basis-64 space-y-1">
+      <h3 className="text-sm font-medium">可选 · R18 离线资料</h3>
+      <p className="text-xs leading-5 text-[var(--text-dim)]">在本地补充影片资料和演员作品，供刮削与追更共用。需要时可在「刮削与来源」中安装。</p>
+    </div>
+    <div className="flex flex-wrap items-center gap-2">
+      <GlassCapsule size="sm" onClick={onOpen}>查看资料来源</GlassCapsule>
+      <GlassCapsule size="sm" dim onClick={() => {
+        setHidden(true);
+        try { if (key) localStorage.setItem(key, 'ignored'); }
+        catch { /* Storage unavailable. Keep dismissed for this view. */ }
+      }}>忽略提醒</GlassCapsule>
+    </div>
+  </aside>;
 }
