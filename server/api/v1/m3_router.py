@@ -2038,7 +2038,8 @@ def build_m3_router() -> APIRouter:
             return ref if is_asset_url(ref) else ctx.public_image_url(ref)
         for item in result["items"]:
             item["images"] = [url for ref in item["images"] if (url := picture(ref))]
-        return {**result, **status, "updating": ctx.creator_visuals.discovery_running()}
+        return {**result, **status, "updating": ctx.creator_visuals.discovery_running(),
+                "deferred": principal.is_admin and ctx.creator_visuals.discovery_deferred}
 
     @router.post("/creators/discover/pin")
     def creator_pin(key: str = Body(embed=True, max_length=96), selected: bool = Body(embed=True),
@@ -2055,11 +2056,13 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
 
     @router.post("/creators/discover/directory")
-    def directory_settings(enabled: bool = Body(embed=True), admin: AuthPrincipal = Depends(require_admin),
+    def directory_settings(enabled: bool = Body(embed=True), source: Literal["bluesky", "x"] = Body("bluesky"),
+                           admin: AuthPrincipal = Depends(require_admin),
                            ctx: AppContext = Depends(get_ctx)):
-        from server.ingest import cn_directory
+        from server.ingest import cn_directory, cn_archive
         with ctx.db.user_db() as conn:
-            cn_directory.put(conn, cn_directory.ENABLED, enabled)
+            key = cn_archive.ENABLED if source == "x" else cn_directory.ENABLED
+            cn_directory.put(conn, key, enabled)
         return {"enabled": enabled, "queued": enabled and ctx.creator_visuals.schedule_discovery()}
 
     @router.get("/creators/discover/sources")

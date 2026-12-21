@@ -229,3 +229,81 @@ def test_pack_cover_queue_shares_identity_and_retries_sibling(api, tmp_path):
     waiting, _, _ = worker._queue({"attempts": 4})
     assert waiting[0]["pack"] != first["pack"]
     assert any(r["pack"] == first["pack"] for r in waiting)
+
+
+def archive_row(handle="springlight", **kw):
+    data = dict(id="12345", name="SpringLight", screen_name=handle,
+                avatar_url=f"/api/media?key=avatars%2F{handle}_400x400.jpg",
+                is_blocked=0, is_suspended=0)
+    return {**data, **kw}
+
+
+def test_x_archive_rejects_conflicts_and_other_media():
+    from server.ingest.cn_archive import accounts
+    good = archive_row()
+    assert len(list(accounts([good]))) == 1
+    assert not list(accounts([good, archive_row("imposter")]))
+    assert not list(accounts([good, archive_row(id="55555")]))
+    for change in (dict(name="名字工作室"), dict(is_suspended=1), dict(is_blocked=1),
+                   dict(avatar_url="https://example.org/p.png"), dict(screen_name="swapped"),
+                   dict(avatar_url="/api/media?key=avatars%2F..%2Fprivate")):
+        assert not list(accounts([archive_row(**change)]))
+
+
+def test_archive_overlay_and_withdrawal(api, monkeypatch):
+    import io
+    import time
+    from PIL import Image
+    from server.domains.creators import ingest_creator_trends
+    from server.ingest import cn_archive as arc
+    client, ctx = api
+    service = ctx.creator_visuals
+    body = io.BytesIO()
+    Image.new("RGB", (320, 320), (40, 90, 110)).save(body, "JPEG")
+    calls = []
+
+    def fetch(url, limit):
+        calls.append(url)
+        if url == arc.URL:
+            return 200, {}, json.dumps([archive_row()]).encode()
+        assert url == arc.CDN + "avatars/springlight_400x400.jpg"
+        return 200, {"content-type": "image/jpeg"}, body.getvalue()
+
+    monkeypatch.setattr(service, "_fetch", fetch)
+    monkeypatch.setattr(service, "schedule_discovery", lambda: True)
+    assert arc.refresh(ctx.db, service)["state"] == "off" and not calls
+    assert client.post(BASE+"directory", json={"source":"x", "enabled":True}).is_success
+    assert client.post(BASE+"directory", json={"source":"evil", "enabled":True}).status_code == 422
+    ingest_creator_trends(ctx.db,[dict(canonical_name="SpringLight", handles=["@springlight"], kind="twitter_creator")])
+    now = time.time()
+    assert arc.refresh(ctx.db, service)["confirmed"] == 1
+    assert client.get(BASE+"stream?tab=account").json()["total"] == 1
+    url = BASE[:-1]+"?category=people&q=SpringLight"
+    assert client.get(client.get(url).json()["items"][0]["avatar_url"]).is_success
+    with ctx.db.user_db() as c:
+        assert c.execute("SELECT avatar_url FROM creator_discover_entries WHERE canonical_name='SpringLight'").fetchone()[0] == ""
+        c.execute("UPDATE creator_discover_entries SET handles_json='[]' WHERE canonical_name='SpringLight'")
+    assert not client.get(url).json()["items"][0]["avatar_url"]
+    assert arc.refresh(ctx.db, service, clock=lambda:now+3700)["confirmed"] == 0
+    monkeypatch.setattr(service, "_fetch", lambda *a:(503, {}, b""))
+    assert arc.refresh(ctx.db, service, clock=lambda:now+7400)["state"] == "failed"
+    assert client.get(BASE+"stream?tab=account").json()["total"] == 1
+    assert client.post(BASE+"directory", json={"source":"x", "enabled":False}).is_success
+    assert not client.get(BASE+"stream?tab=account").json()["items"]
+
+
+def test_archive_disable_during_fetch(api,monkeypatch):
+    from server.ingest import cn_archive as arc
+    _, ctx = api
+    with ctx.db.user_db() as c:
+        directory.put(c, arc.ENABLED, True)
+
+    def withdraw(*args):
+        with ctx.db.user_db() as c:
+            directory.put(c, arc.ENABLED, False)
+        return 200, {}, json.dumps([archive_row()]).encode()
+
+    monkeypatch.setattr(ctx.creator_visuals, "_fetch", withdraw)
+    assert arc.refresh(ctx.db, ctx.creator_visuals)["state"] == "off"
+    with ctx.db.user_db() as c:
+        assert not directory.get(c, arc.INDEX, {})

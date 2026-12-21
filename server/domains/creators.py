@@ -2754,13 +2754,16 @@ def discover_popular_creators(
             return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
 
+        from server.ingest.cn_archive import image_map
+        with db.user_db() as user_conn:
+            archive = image_map(user_conn, visuals, page)
         for item in page:
             item.pop("_rank")
             item["pin_key"] = uid("person", item["canonical_key"])
             item["pinned"] = item["pin_key"] in pinned
             local_avatar = item.pop("_avatar")
             art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
-            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art
+            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art or archive.get(item["canonical_key"], "")
             item["preview_images"] = [u for u in item["preview_images"] if cached(u, item["canonical_key"])][:3]
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
