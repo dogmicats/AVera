@@ -1,3 +1,4 @@
+import { ScrapeHealth } from '@/components/FieldRefresh';
 import { R18OfflinePanel } from './R18OfflinePanel';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import React, { useEffect, useState } from 'react';
@@ -240,7 +241,8 @@ export const ScraperCenterPanel: React.FC<{
 }> = ({ libs, inboxItems, refetchInbox, inboxLoading, inboxFailed }) => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
+  const scrapeHealthScope = authUser && authUser.role === 'admin' ? `${String(('id' in authUser ? authUser.id : undefined) ?? ('user_id' in authUser ? authUser.user_id : undefined) ?? '')}:${authUser.username ?? ''}:${authUser.role}` : '';
 
   const [params, setParams] = useSearchParams();
   const activeTab = scraperTabs.find((key) => key === params.get('sub')) ??
@@ -691,6 +693,7 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
+      {activeTab === 'timeline' && !transport.isDemoMode() && !!scrapeHealthScope && <ScrapeHealth key={scrapeHealthScope} />}
       {(activeTab === 'timeline' || activeTab === 'automation') && (
         <section className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] text-xs">
           <h3 className="font-semibold text-sm">自动监控与目录健康</h3>

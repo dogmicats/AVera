@@ -333,7 +333,8 @@ def old_receipt(c, uid, wk, rk):
         (uid,),
     ):
         try:
-            if work_key(key) == wk:
+            from server.db.number_alias import sibling
+            if work_key(key) in (wk, sibling(wk).replace("-", "")):
                 return state
         except (ValueError, AttributeError):
             pass
@@ -404,6 +405,8 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
     value = payload.get("canonical_key")
     ck = value.strip() if isinstance(value, str) else ""
     wk = work_key(ck)
+    from server.db.number_alias import protect_receipts
+    protect_receipts(c, uid, wk, additional_copy=additional_copy)
     provider = identifier(payload.get("provider"))
     if provider == "bridge" and origin != "bridge":
         raise ValueError("请通过原接收工具交付。")
@@ -574,6 +577,11 @@ def mutate(c, *, user_id: int, task_id: str, action: str, revision=None):
 def reserve_bridge(c, *, user_id, item_id, canonical_key, title, links, action, retry):
     """Use the same durable reservation for two pool channels and all other entry points."""
     wk = work_key(canonical_key)
+    from server.db.number_alias import protect_receipts
+    try:
+        protect_receipts(c, user_id, wk)
+    except ValueError:
+        return None, "unknown"
     valid = tuple(dict.fromkeys(resource_key(uri) for uri in links if resource_identity(uri)))
     # This bridge admits a single, explicitly selected resource. Other tools can
     # accept an unstructured recommendation, in which case the work still locks.

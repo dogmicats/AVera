@@ -40,6 +40,12 @@ class ScrapeRequest(BaseModel):
     only_sources: list[str] | None = None
 
 
+class SelectedFields(BaseModel):
+    model_config = {"extra": "forbid"}
+    fields: list[str] = Field(min_length=1, max_length=14)
+    preview_id: str = Field(default="", max_length=64)
+
+
 class ItemRescrapePayload(BaseModel):
     number: str = ""
     learn_affix: bool = True
@@ -239,6 +245,28 @@ def build_m2_router() -> APIRouter:
         if res.get("ok") and payload.persist:
             _refresh_catalog(ctx, [res.get("canonical_key", "")])
         return res
+
+    @router.get("/scraper/quality-check")
+    def quality_check(after: int = Query(0, ge=0), admin: AuthPrincipal = Depends(require_admin),
+                      ctx: AppContext = Depends(get_ctx)):
+        from server.scraper.field_refresh import health
+        return health(ctx, admin.user_id, after)
+
+    @router.post("/items/{item_id}/scrape-preview")
+    def preview_fields(item_id: int, payload: SelectedFields, admin: AuthPrincipal = Depends(require_admin),
+                       ctx: AppContext = Depends(get_ctx)):
+        from server.scraper.field_refresh import preview
+        assert_item_allowed(ctx, admin, item_id=item_id)
+        return preview(ctx, admin.user_id, item_id, payload.fields)
+
+    @router.post("/items/{item_id}/scrape-apply")
+    def apply_fields(item_id: int, payload: SelectedFields, admin: AuthPrincipal = Depends(require_admin),
+                     ctx: AppContext = Depends(get_ctx)):
+        from server.scraper.field_refresh import commit
+        assert_item_allowed(ctx, admin, item_id=item_id)
+        result = commit(ctx, admin.user_id, item_id, payload.preview_id, payload.fields)
+        _refresh_catalog(ctx, [result["canonical_key"]])
+        return result
 
     @router.post("/items/{item_id}/rescrape")
     def rescrape_item(

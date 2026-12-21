@@ -29,7 +29,8 @@ _YUNET_UNAVAILABLE = False
 
 def is_placeholder_url(url: str, patterns: Iterable[str]) -> bool:
     low = (url or "").strip().lower()
-    if not low:
+    from server.scraper.source_checks import portrait_asset
+    if not low or portrait_asset(low):
         return True
     return any(p.lower() in low for p in patterns if p)
 
@@ -176,7 +177,11 @@ def smart_crop_poster(
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     mode_tag = "dvd" if allow_dvd_spine_lock else "free"
-    sig = hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}|{mode_tag}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(f"{mode_tag}|{aspect_ratio}|".encode())
+    with src.open("rb") as raw:
+        for chunk in iter(lambda: raw.read(131072), b""):
+            digest.update(chunk)
+    sig = digest.hexdigest()[:20]
     prefix = filename_prefix or f"v{POSTER_CROP_VERSION}_poster_"
     out_path = dst_dir / f"{prefix}{sig}.webp"
     if out_path.is_file() and out_path.stat().st_size > 200:

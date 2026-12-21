@@ -21,6 +21,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from server.scraper.source_checks import structured_plot
 from server.plugins.site_adapters import sites
 
 from server.config import ProxyRouter
@@ -69,6 +70,7 @@ class ScrapedRawRecord:
     community_score: float = 0.0
     trailer_urls: list[str] = field(default_factory=list)
     source_url: str = ""
+    verified_synopsis: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +80,7 @@ class ScrapedRawRecord:
             "title": self.title,
             "original_title": self.original_title,
             "plot": self.plot,
+            "verified_synopsis": self.verified_synopsis,
             "actors": self.actors,
             "tags": self.tags,
             "giga_tags": self.giga_tags,
@@ -104,6 +107,7 @@ class ScrapedRawRecord:
             title=str(d.get("title") or ""),
             original_title=str(d.get("original_title") or ""),
             plot=str(d.get("plot") or ""),
+            verified_synopsis=d.get("verified_synopsis") is True,
             actors=list(d.get("actors") or []),
             tags=list(d.get("tags") or []),
             giga_tags=list(d.get("giga_tags") or []),
@@ -465,6 +469,7 @@ class JavBusAdapter(BaseScraperAdapter):
                     source_id=self.source_id,
                     canonical_key=canonical_key,
                     number=canonical_key,
+                    plot=structured_plot(html, title, canonical_key),
                     title=title,
                     actors=[html_lib.unescape(a).strip() for a in actors if a.strip()],
                     tags=[html_lib.unescape(t).strip() for t in tags if t.strip()],
@@ -651,6 +656,7 @@ class JavDBAdapter(BaseScraperAdapter):
             source_id=self.source_id,
             canonical_key=canonical_key,
             number=canonical_key,
+            plot=structured_plot(html, title, canonical_key),
             title=title,
             original_title=original_title,
             actors=actors,
@@ -719,21 +725,15 @@ class Jav321Adapter(BaseScraperAdapter):
         # Cover image inside col-md-3
         cover_m = re.search(r'<div class="col-md-3">[\s\S]*?<img[^>]*src="([^"]+)"', html, re.I)
         cover = _abs_url(base, cover_m.group(1)) if cover_m else ""
-        # Sample stills inside right-hand column
-        stills = [
+        from server.scraper.source_checks import cover_variant, jav321_plot, portrait_asset
+        if portrait_asset(cover):
+            cover = ""
+        stills = list(dict.fromkeys(
             _abs_url(base, u)
             for u in re.findall(r'<img[^>]*class="img-responsive"[^>]*src="([^"]+)"', html, re.I)
-            if u and u != cover
-        ]
-        # Plot block (filter out ad scripts)
-        plot = ""
-        for blk in re.findall(r'<div class="row">\s*<div class="col-md-12">([\s\S]*?)</div>', html, re.I):
-            if "adsbyjuicy" in blk or "script" in blk.lower():
-                continue
-            cleaned = _strip_tags(blk)
-            if len(cleaned) >= 18 and cleaned != title:
-                plot = cleaned
-                break
+            if u and _abs_url(base, u) != cover and not portrait_asset(u)
+        ))
+        plot = structured_plot(html, title, canonical_key) or jav321_plot(html, title, canonical_key)
 
         return ScrapedRawRecord(
             source_id=self.source_id,
@@ -749,7 +749,8 @@ class Jav321Adapter(BaseScraperAdapter):
             release_date=rel_m.group(1) if rel_m else "",
             runtime_sec=int(len_m.group(1)) * 60 if len_m else 0,
             poster_url=cover,
-            fanart_url=stills[0] if stills else cover,
+            fanart_url=cover_variant(cover),
+            verified_synopsis=bool(plot),
             extrafanart=stills[:12],
             community_score=float(score_m.group(1)) if score_m else 0.0,
             source_url=str(resp.url),
@@ -880,6 +881,7 @@ class JavTrailersAdapter(BaseScraperAdapter):
             source_id=self.source_id,
             canonical_key=canonical_key,
             number=canonical_key,
+            plot=structured_plot(html, _strip_tags(h1_m.group(1)), canonical_key),
             title=_strip_tags(h1_m.group(1)),
             poster_url=cover_m.group(1) if cover_m else "",
             fanart_url=cover_m.group(1) if cover_m else "",

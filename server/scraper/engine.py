@@ -132,9 +132,11 @@ class ScraperEngine:
         use_cache: bool = True,
         cache_results: bool = True,
         only_sources: list[str] | None = None,
+        learn_prefix: bool = True,
     ) -> tuple[dict[str, ScrapedRawRecord], dict[str, str]]:
         records, errors, _telemetry = self.fetch_sources_with_telemetry(
-            canonical_key, tiers=tiers, use_cache=use_cache, cache_results=cache_results, only_sources=only_sources
+            canonical_key, tiers=tiers, use_cache=use_cache, cache_results=cache_results,
+            only_sources=only_sources, learn_prefix=learn_prefix,
         )
         return records, errors
 
@@ -229,6 +231,7 @@ class ScraperEngine:
         cache_results: bool = True,
         only_sources: list[str] | None = None,
         hint_sources: set[str] | None = None,
+        learn_prefix: bool = True,
     ) -> tuple[dict[str, ScrapedRawRecord], dict[str, str], list[dict[str, Any]]]:
         """Query enabled, healthy adapters respecting circuit breaker & brand routing with live telemetry."""
         records: dict[str, ScrapedRawRecord] = {}
@@ -401,7 +404,8 @@ class ScraperEngine:
                     if cache_results:
                         self._save_cached_raw(g_rec)
                     records["giga"] = g_rec
-                    self._learn_giga_prefix(canonical_key)
+                    if learn_prefix:
+                        self._learn_giga_prefix(canonical_key)
                     telemetry.append({
                         "source_id": "giga",
                         "tier": giga_ad.tier,
@@ -472,6 +476,7 @@ class ScraperEngine:
         poster_url: str,
         *,
         backup_urls: list[str] | None = None,
+        output_dir: Path | None = None,
     ) -> dict[str, Any] | None:
         """Download high-res cover via ProxyRouter + Referer and run face-aware smart_crop_poster."""
         if not self.assets_dir or self._transport is not None:
@@ -487,14 +492,20 @@ class ScraperEngine:
         if not urls:
             return None
 
-        posters_dir = self.assets_dir / "posters"
-        posters_dir.mkdir(parents=True, exist_ok=True)
-        safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", canonical_key)
-        raw_path = posters_dir / f"raw_{safe_key}.jpg"
+        import hashlib
+        import io
+        import tempfile
+        from PIL import Image
+        from server.scraper.source_checks import portrait_asset
+        from server.media.media_optimizer import transcode_image_to_webp
 
-        downloaded = False
-        used_url = ""
+        posters_dir = output_dir or self.assets_dir / "posters"
+        posters_dir.mkdir(parents=True, exist_ok=True)
+        best = None
+        rank = 0
         for u in urls:
+            if portrait_asset(u):
+                continue
             view = sites(self.proxy_router)
             u = view.asset(u)
             parsed = urlparse(u)
@@ -515,35 +526,54 @@ class ScraperEngine:
             try:
                 site = view.match(u, view.overrides)
                 with httpx.Client(**view.client_options(site, u, kwargs)) as client:
-                    resp = client.get(u)
-                if resp.status_code == 200 and len(resp.content) >= 3000:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "image" in ct or resp.content[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF"):
-                        raw_path.write_bytes(resp.content)
-                        downloaded = True
-                        used_url = u
+                    with client.stream("GET", u) as resp:
+                        if resp.status_code != 200 or portrait_asset(resp.url):
+                            continue
+                        data = bytearray()
+                        for block in resp.iter_bytes(65536):
+                            data.extend(block)
+                            if len(data) > 16 * 1024 * 1024:
+                                break
+                if not 0 < len(data) <= 16 * 1024 * 1024:
+                    continue
+                with Image.open(io.BytesIO(data)) as im:
+                    width, height = im.size
+                    if (min(im.size) < 300 or height < 440 or width * height > 24000000
+                            or not 0.45 <= width / height <= 2.25):
+                        continue
+                    im.load()
+                    lo, hi = im.convert("L").getextrema()
+                    if lo == hi:
+                        continue
+                    score = min(height, int(width * 1.5))
+                    if score > rank:
+                        best, rank = (data, u), score
+                    if rank >= 720:
                         break
             except Exception:
                 continue
-
-        if not downloaded or not raw_path.is_file():
+        if best is None:
             return None
-
-        try:
-            crop_res = smart_crop_poster(raw_path, posters_dir)
-            from server.media.media_optimizer import transcode_image_to_webp
-
-            fanart_webp = posters_dir / f"fanart_{safe_key}.webp"
-            ok_w, final_fanart, _, _ = transcode_image_to_webp(raw_path, fanart_webp, max_edge=1280, quality=82)
-            if ok_w and final_fanart.is_file():
-                raw_path.unlink(missing_ok=True)
-                crop_res["raw_fanart_path"] = str(final_fanart)
-            else:
-                crop_res["raw_fanart_path"] = str(raw_path)
-            crop_res["source_url"] = used_url
-            return crop_res
-        except Exception:
-            return {"ok": False, "raw_fanart_path": str(raw_path), "output_path": str(raw_path), "source_url": used_url}
+        data, used_url = best
+        digest = hashlib.sha256(data).hexdigest()[:24]
+        with tempfile.TemporaryDirectory(dir=posters_dir) as stage:
+            raw = Path(stage) / "cover.jpg"
+            raw.write_bytes(data)
+            try:
+                result = smart_crop_poster(raw, Path(stage))
+                ok, wide, _, _ = transcode_image_to_webp(
+                    raw, Path(stage) / f"fanart_{digest}.webp", max_edge=1920, quality=88)
+                if not ok or not wide.is_file() or wide == raw:
+                    return None
+                for key, path in (("output_path", Path(result["output_path"])), ("raw_fanart_path", wide)):
+                    dest = posters_dir / path.name
+                    if not dest.exists():
+                        path.replace(dest)
+                    result[key] = str(dest)
+                result["source_url"] = used_url
+                return result
+            except (ValueError, OSError, KeyError):
+                return None
 
     def _localize_stills_webp(self, canonical_key: str, still_urls: list[str]) -> list[str]:
         """Download ALL deduplicated stills from the single best source as crisp local WebP (0ms offline + CLIP ready)."""
@@ -563,7 +593,9 @@ class ScraperEngine:
             if not u.startswith(("http://", "https://")):
                 localized.append(u)
                 continue
-            dst_webp = out_dir / f"{safe_key}_{idx:02d}.webp"
+            import hashlib
+            asset_id = hashlib.sha256(u.encode()).hexdigest()[:16]
+            dst_webp = out_dir / f"{safe_key}_{idx:02d}_{asset_id}.webp"
             if dst_webp.is_file() and dst_webp.stat().st_size > 100:
                 localized.append(str(dst_webp).replace("\\", "/"))
                 continue
@@ -584,7 +616,7 @@ class ScraperEngine:
             }
             if proxy:
                 kwargs["proxy"] = proxy
-            tmp_raw = out_dir / f".{safe_key}_{idx:02d}.raw.jpg"
+            tmp_raw = out_dir / f".{safe_key}_{idx:02d}_{asset_id}.raw.jpg"
             try:
                 site = view.match(u, view.overrides)
                 with httpx.Client(**view.client_options(site, u, kwargs)) as client:
@@ -642,6 +674,11 @@ class ScraperEngine:
     ) -> dict[str, Any]:
         """Scrape, normalize through 6 stages, persist to catalog.db, or route failure to Triage Inbox."""
         ck = normalize_number(raw_number)
+        if persist and ck:
+            from server.db.number_alias import catalog_pairs, sibling
+            if sibling(ck):
+                with self.db.catalog_db() as catalog:
+                    ck = catalog_pairs(catalog, [ck]).get(ck, ck)
         if not ck:
             return self._record_triage(
                 file_path=file_path or raw_number,
@@ -727,13 +764,16 @@ class ScraperEngine:
         triage_state = "yellow" if merged.fallback_substituted else "green"
 
         poster_crop: dict[str, Any] | None = None
-        poster_to_save = merged.poster_url
-        fanart_to_save = merged.fanart_url
+        validate = self.assets_dir and self._transport is None
+        poster_to_save = "" if validate else merged.poster_url
+        fanart_to_save = "" if validate else merged.fanart_url
         if persist:
             cover_candidates = self._collect_cover_candidates(merged, records)
             poster_crop = self._download_and_crop_cover(
                 ck, merged.fanart_url, merged.poster_url, backup_urls=cover_candidates,
             )
+            if validate and not poster_crop:
+                tier1.update(poster_url="pending_enrich", fanart_url="pending_enrich")
             if poster_crop and poster_crop.get("output_path"):
                 poster_to_save = str(poster_crop["output_path"])
                 fanart_to_save = str(poster_crop.get("raw_fanart_path") or merged.fanart_url)
@@ -746,7 +786,7 @@ class ScraperEngine:
                     conn,
                     canonical_key=ck,
                     number=merged.number,
-                    title=merged.title,
+                    title=merged.title if merged.title != merged.canonical_key else "",
                     original_title=merged.original_title,
                     plot=merged.plot,
                     actors=merged.actors,
@@ -798,12 +838,18 @@ class ScraperEngine:
                         loc = self._localize_stills_webp(c_key, urls)
                         if loc and loc != urls:
                             with self.db.catalog_db() as c2:
+                                c2.execute("BEGIN IMMEDIATE")
+                                current = c2.execute("SELECT locked_fields_json,extrafanart_json FROM catalog_items "
+                                                     "WHERE id=?", (iid,)).fetchone()
+                                if (not current or json.loads(current[1] or "[]") != urls or
+                                        set(json.loads(current[0] or "[]")) & {"stills","extrafanart","extrafanart_json"}):
+                                    return
                                 c2.execute(
                                     "UPDATE catalog_items SET extrafanart_json = ?, updated_at = ? WHERE id = ?",
                                     (json.dumps(loc, ensure_ascii=False), utc_now_iso(), iid),
                                 )
-                    except Exception:
-                        pass
+                    except (ValueError, OSError):
+                        return
 
                 threading.Thread(
                     target=_bg_localize_stills,
@@ -864,8 +910,9 @@ class ScraperEngine:
                     "SELECT poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?",
                     (canonical_key,),
                 ).fetchone()
-                poster_to_save = merged.poster_url
-                fanart_to_save = merged.fanart_url
+                # A cached URL is not a verified replacement for current artwork.
+                poster_to_save = "" if existing else merged.poster_url
+                fanart_to_save = "" if existing else merged.fanart_url
                 if existing:
                     ex_poster = str(existing["poster_path"] or "")
                     ex_fanart = str(existing["fanart_path"] or "")
@@ -878,7 +925,7 @@ class ScraperEngine:
                     conn,
                     canonical_key=canonical_key,
                     number=merged.number,
-                    title=merged.title,
+                    title=merged.title if merged.title != merged.canonical_key else "",
                     original_title=merged.original_title,
                     plot=merged.plot,
                     actors=merged.actors,

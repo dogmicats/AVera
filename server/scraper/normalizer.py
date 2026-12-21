@@ -153,6 +153,11 @@ class CanonicalNormalizer:
                 if src not in records_by_source:
                     continue
                 value = (getattr(records_by_source[src], field_name) or "").strip()
+                if field_name == "plot" and src in ("jav321", "javdb", "javbus", "javtrailers"):
+                    from server.scraper.source_checks import risky_plot
+                    rec = records_by_source[src]
+                    if (src == "jav321" and not rec.verified_synopsis) or risky_plot(value, rec.title, canonical_key):
+                        continue
                 if field_name == "title":
                     value = clean_title(value, canonical_key, actors)
                 if value:

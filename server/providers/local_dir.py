@@ -1229,6 +1229,21 @@ class LocalDirProvider:
                     "SELECT * FROM catalog_items WHERE canonical_key = ?",
                     (eff_ck,),
                 ).fetchone()
+                padding_match = None
+                if (existing_row is None and not has_nfo and not social_meta and not is_strm
+                        and not cls.should_triage and not healed_item_id and not identity.is_non_standard
+                        and not ep_no and cls.content_type == "jav" and eff_ck == eff_number):
+                    from server.db.number_alias import catalog_pairs
+                    alt = catalog_pairs(conn, [eff_ck]).get(eff_ck)
+                    if alt and (not existing_source or existing_source["canonical_key"] == alt):
+                        padding_match = conn.execute(
+                            "SELECT ci.* FROM catalog_items ci WHERE ci.canonical_key=? AND "
+                            "EXISTS(SELECT 1 FROM catalog_sources WHERE item_id=ci.id AND library_key=?) "
+                            "AND NOT EXISTS(SELECT 1 FROM group_members gm JOIN smart_groups gr ON gr.id=gm.group_id "
+                            "WHERE gm.item_id=ci.id AND gr.visibility_mode='private')", (alt, library_key)).fetchone()
+                        if padding_match:
+                            existing_row = padding_match
+                            eff_ck = eff_number = alt
                 is_new_item = existing_row is None
                 is_new_source = existing_source is None
                 authoritative = bool(existing_row and json.loads(existing_row["external_ids_json"] or "{}")) and not has_nfo and not social_meta
@@ -1307,7 +1322,8 @@ class LocalDirProvider:
                     nfo.get("plot") or merged_actors or resolved_studio or nfo.get("release_date") or bool(social_meta)
                     or structured.get("title") or structured.get("tags")
                 )
-                item_id = upsert_catalog_item(
+                # A second spelling can add a source but must never rewrite the existing record.
+                item_id = int(padding_match["id"]) if padding_match else upsert_catalog_item(
                     conn,
                     canonical_key=eff_ck,
                     number=eff_number,
@@ -1389,7 +1405,7 @@ class LocalDirProvider:
                             "has_nfo": has_nfo,
                             "is_non_standard": bool(cls.should_triage),
                             "content_type": cls.content_type,
-                            "needs_jav_scrape": bool(cls.should_scrape_jav),
+                            "needs_jav_scrape": bool(cls.should_scrape_jav and not padding_match),
                             "is_strm": is_strm,
                             "source_count": src_cnt,
                         })

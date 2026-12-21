@@ -9,6 +9,7 @@ import json
 import time
 
 from server.db.connection import utc_now_iso
+from server.db.number_alias import expand, other_receipt, sibling
 from server.downloads import editions, order_routes, queue as q
 from server.downloads.directories import DECISIONS, PURPOSES, digest, source_code
 from server.downloads.links import Resource, pool_resource, filename, file_marks
@@ -42,21 +43,21 @@ def _preview_reason(error):
     return "原资源或目录已变化，请重新选择。"
 
 
-def _review_evidence(c, uid, key, prior, stage):
+def _review_evidence(c, uid, keys, prior, stage):
     """Bind the preview to the exact evidence. Observation time is not a delivery receipt."""
-    rows = c.execute(
-        "SELECT reference,stage,observed_at FROM work_prior_choices "
-        "WHERE user_id=? AND canonical_key=? ORDER BY reference", (uid, key),
-    ).fetchall()
-    facts = [(r[0], r[1], r[2]) for r in rows]
-    active = []
-    for row in (prior or {}).get(key, ()):
-        kind = work_index.historical_stage([row])
-        if kind:
-            stamp = row.get("observed_at")
-            active.append((str(row["reference"]), kind, stamp if isinstance(stamp, str) else ""))
+    facts, active, revisions = [], [], []
+    for key in keys:
+        revisions.append((key, work_index.current_revision(c, uid, key)))
+        facts.extend((key, *row) for row in c.execute(
+            "SELECT reference,stage,observed_at FROM work_prior_choices "
+            "WHERE user_id=? AND canonical_key=? ORDER BY reference", (uid, key)))
+        for row in (prior or {}).get(key, ()):
+            kind = work_index.historical_stage([row])
+            if kind:
+                stamp = row.get("observed_at")
+                active.append((key, str(row["reference"]), kind, stamp if isinstance(stamp, str) else ""))
     observed = []
-    for _, kind, stamp in facts + active:
+    for _, _, kind, stamp in facts + active:
         if kind != stage:
             continue
         try:
@@ -66,7 +67,7 @@ def _review_evidence(c, uid, key, prior, stage):
         except (TypeError, ValueError, OverflowError):
             continue
     when = max(observed).isoformat().replace("+00:00", "Z") if observed else ""
-    return when, digest(facts, sorted(active), work_index.current_revision(c, uid, key))
+    return when, digest(facts, sorted(active), revisions)
 
 
 @dataclass(frozen=True)
@@ -210,7 +211,7 @@ class Planning:
                 "(SELECT value FROM json_each(?)) UNION SELECT canonical_key FROM download_saved_links "
                 "WHERE user_id=? AND id IN (SELECT value FROM json_each(?))",
                 (uid, json.dumps(ids), uid, json.dumps(saved)))]
-        return history(uid, keys)
+        return history(uid, sorted(expand(keys)))
 
     def plan(self, c, uid, entries, *, provider, item_id=None, selected_uri="", link_id="", prior=None, single=True,
              use_route=False, selection_revision="", folder_key="", once_folder_id="", session=None):
@@ -225,14 +226,20 @@ class Planning:
             res = pool_resource(c, uid, item_id, selected_uri, sending=True)
         # The ordinary pool route keeps its original history veto. A saved
         # bookmark can show a review action only after all other checks pass.
+        other = sibling(res.key)
+        spellings = (res.key, other) if other else (res.key,)
         history = ""
         if link_id:
-            history = work_index.pending_history(c, uid, res.key, prior)
+            stages = {work_index.pending_history(c, uid, k, prior) for k in spellings} - {""}
+            if stages:
+                history = (next(iter(stages)) if len(stages) == 1 else
+                           "verify" if stages == {"queued", "verify"} else "uncertain")
         else:
-            work_index.guard_history(c, uid, res.key, prior)
+            for k in spellings:
+                work_index.guard_history(c, uid, k, prior)
         self.center.links.check(uid, res)
         proof, slot, entry, approval = self._service(c, uid, provider, res, use_route, selection_revision, entries)
-        seen = editions.inspect(self.center, uid, res.key, res.marks)
+        seen = editions.inspect(self.center, uid, res.key, res.marks, check_spelling=True)
         # An explicit upgrade target is evidence of purpose only for an owned
         # work. It never grants the right to use a background upgrade route.
         upgrades = set()
@@ -264,9 +271,11 @@ class Planning:
                 status = "片库已有该版本" + ("" if seen.online else "，暂时离线") + "，不会重复提交。"
         elif route["needs_review"]:
             status = route["rule"]
-        elif c.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
-                       (uid, res.key)).fetchone():
+        elif c.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key IN (?,?)",
+                       (uid, res.key, other or res.key)).fetchone():
             status = "请先核对之前的忽略记录。"
+        elif other_receipt(c, uid, res.key, additional_copy=None if history else seen.item_id):
+            status = "同一番号的另一种写法已有任务或回执，请先在下载中心核对。"
         elif q.old_receipt(c, uid, q.work_key(res.key), rk):
             status = "已有接收记录，请先核对原回执。"
         elif res.fulfilled:
@@ -303,7 +312,7 @@ class Planning:
                 elif state not in BOUND or not route["folder"]:
                     status += "请先连接服务并选好文件夹。"
                 else:
-                    when, evidence = _review_evidence(c, uid, res.key, prior, history)
+                    when, evidence = _review_evidence(c, uid, spellings, prior, history)
                     review = dict(stage=history, observed_at=when)
             elif history == "ignored":
                 status = "旧版曾忽略这部作品，请先核对之前的忽略记录。"

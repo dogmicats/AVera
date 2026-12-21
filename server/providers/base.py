@@ -290,6 +290,10 @@ def upsert_catalog_item(
             "poster": "poster_path",
             "cover": "poster_path",
             "fanart": "fanart_path",
+            "wide": "fanart_path",
+            "stills": "extrafanart_json",
+            "extrafanart": "extrafanart_json",
+            "runtime": "runtime_sec",
             "content_type": "content_type",
         }
         locked_cols = {lock_col_map.get(f, f) for f in locked}
@@ -317,10 +321,15 @@ def upsert_catalog_item(
                 (*updates.values(), item_id),
             )
 
+    refresh_item_index(conn, item_id, actors, locked_cols, now)
+    return item_id
+
+
+def refresh_item_index(conn, item_id, actors, locked_cols, now, *, sync_actors=True):
     # Sync actors table & item_actors join cleanly (resolve existing aliases_json before creating new actor rows)
     cur_actors_row = conn.execute("SELECT actors_json FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
     authoritative_actors = json.loads(cur_actors_row["actors_json"] or "[]") if cur_actors_row else (actors or [])
-    if authoritative_actors or (actors is not None and "actors_json" not in locked_cols):
+    if sync_actors and (authoritative_actors or (actors is not None and "actors_json" not in locked_cols)):
         conn.execute("DELETE FROM item_actors WHERE item_id = ?", (item_id,))
         from server.db.actor_identity import credits
         dedup_resolved = credits(conn, item_id, authoritative_actors, now, locked="actors_json" in locked_cols)

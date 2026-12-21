@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from server.db.number_alias import catalog_pairs
 from server.downloads.links import file_marks
 from server.ingest.inventory import inventory_scope, source_condition
 
@@ -44,7 +45,7 @@ class Evidence:
         return "仅资料，尚无片源" if self.metadata_only else "尚未入库"
 
 
-def inspect(center, uid, key, marks, *, original=None):
+def inspect(center, uid, key, marks, *, original=None, check_spelling=False):
     if not key:
         return Evidence(ambiguous=True)
     visible, args = source_condition(inventory_scope(center.db, uid))
@@ -53,6 +54,14 @@ def inspect(center, uid, key, marks, *, original=None):
             "SELECT id,canonical_key FROM catalog_items WHERE canonical_key=? OR (number=? AND number<>'') LIMIT 2",
             (key, key),
         ).fetchall()
+        if not records and (check_spelling or original is not None):
+            alt = catalog_pairs(cat, [key]).get(key)
+            if alt:
+                key = alt
+                records = cat.execute(
+                    "SELECT id,canonical_key FROM catalog_items WHERE canonical_key=? OR number=? LIMIT 2",
+                    (key, key),
+                ).fetchall()
         if not records:
             return Evidence(ambiguous=original is not None)
         iid = records[0]["id"]

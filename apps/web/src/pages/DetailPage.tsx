@@ -1,3 +1,4 @@
+import { FieldRefresh } from '@/components/FieldRefresh';
 import { SubtitleFinder } from '@/components/SubtitleFinder';
 import { ResourceFinder } from '@/components/ResourceFinder';
 import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
@@ -244,10 +245,11 @@ function isRawFileKeyLabel(label: string, fileKey?: string): boolean {
   return /^f[1-9]\d*$/.test(trimmed);
 }
 
-function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
+function RescrapePanel({ detail, canonicalKey, needsScrape, canFieldRefresh = false, onClose }: {
   detail: ItemDetail;
   canonicalKey: string;
   needsScrape: boolean;
+  canFieldRefresh?: boolean;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -256,6 +258,13 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
   const metaId = detail.id;
   const [number, setNumber] = useState(detail.suggested_number || (canonicalKey.startsWith('NONSTD-') ? '' : detail.number));
   const [learnAffix, setLearnAffix] = useState(needsScrape);
+  const [search] = useSearchParams();
+  const initial = canFieldRefresh ? (search.get('repair') || '') : '';
+  const [partial, setPartial] = useState(!!initial);
+  const fieldBusy = useIsMutating({mutationKey: ['item-rescrape', metaId]}) > 0;
+  React.useEffect(() => {
+    if (initial || !needsScrape) document.getElementById('item-rescrape')?.scrollIntoView({block:'center'});
+  }, [initial, needsScrape]);
   const recognized = detail.suggested_number && detail.suggested_number !== detail.number;
 
   const operation = useMutation({
@@ -300,7 +309,7 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
       className="glass-card p-4 md:px-6 space-y-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!busy) operation.mutate('scrape', {
+        if (!partial && !busy) operation.mutate('scrape', {
           // Only navigate if the user is still looking at this film.
           onSuccess: (res) => {
             if (res && res.item_id !== metaId) navigate('/item/' + res.item_id, { replace: true });
@@ -323,6 +332,11 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
           </span>
         )}
       </div>
+      {canFieldRefresh && <div className="flex flex-wrap gap-2">
+        <GlassCapsule type="button" active={!partial} disabled={fieldBusy} onClick={() => setPartial(false)}>整部刮削</GlassCapsule>
+        <GlassCapsule type="button" active={partial} disabled={fieldBusy} onClick={() => setPartial(true)}>按字段刮削</GlassCapsule>
+      </div>}
+      {canFieldRefresh && partial ? <FieldRefresh id={metaId} number={canonicalKey} initial={initial} close={onClose}/> : <>
       {detail.triage_reason && <p className="text-xs text-[var(--text-dim)]">{detail.triage_reason}</p>}
       <div className="flex flex-wrap items-center gap-3">
         <input
@@ -351,6 +365,7 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
         </button>
       </div>
       {error && <p role="alert" className="text-sm text-rose-300 break-words">{error}</p>}
+      </>}
     </form>
   );
 }
@@ -856,6 +871,7 @@ export const DetailPage: React.FC = () => {
   const needsScrape = !unnumberedWork && Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
     (!posterUrl && !detail.plot && !detail.actors?.length));
   const canRescrape = canEditMeta && !transport.isDemoMode();
+  const canFieldRefresh = canRescrape && authUser?.role === 'admin';
   const hasForeignText = /[\u3041-\u3096\u30a1-\u30fa]/.test((detail.title || '') + (detail.plot || ''));
   const canTranslate = canEditMeta && expCap.translate && !transport.isDemoMode() && hasForeignText;
   const hasCachedStory = Boolean(detail.has_story || expCap.cached_story_styles.length > 0);
@@ -863,7 +879,7 @@ export const DetailPage: React.FC = () => {
   const hasExistingChapters = Boolean((chapters?.chapters?.length ?? 0) > 0 || (detail.chapter_count ?? 0) > 0);
   const canPlotSplit = expCap.plot_split;
   const showChaptersTab = hasExistingChapters || canPlotSplit || tab === 'chapters';
-  const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
+  const showRescrape = canRescrape && (rescrapeOpen ?? (needsScrape || (canFieldRefresh && params.has('repair'))));
   const findSource = detail.is_online === false || detail.source_count === 0;
   const canResume = !findSource && (detail.position || 0) > 10;
   const detailResume = detail as ItemDetail & {
@@ -2153,8 +2169,8 @@ export const DetailPage: React.FC = () => {
       </section>
 
       {showRescrape && (
-        <RescrapePanel key={detail.id} detail={detail} canonicalKey={canonicalKey}
-          needsScrape={needsScrape} onClose={() => setRescrapeOpen(false)} />
+        <RescrapePanel key={detailAccessScope} detail={detail} canonicalKey={canonicalKey}
+          needsScrape={needsScrape} canFieldRefresh={canFieldRefresh} onClose={() => setRescrapeOpen(false)} />
       )}
 
       <div className="flex flex-wrap items-center gap-2">

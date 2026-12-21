@@ -1854,6 +1854,7 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         from server.db.personal_catalog import FIRST_PERSONAL_ID
+        from server.media.thumbs import revised_urls
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_for_user(principal.user_id) as cconn:
@@ -2012,7 +2013,7 @@ def build_v1_router() -> APIRouter:
                 canonical_key, user_id=principal.user_id, allowed_library_keys=allowed_libs,
             )["items"],
             "palette": dict(palette) if palette else None,
-            "urls": ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None),
+            "urls": revised_urls(ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None), r),
         }
 
         if detail["content_type"] in ("cn", "cn_studio", "cn_selfie"):
@@ -2043,10 +2044,16 @@ def build_v1_router() -> APIRouter:
         vtags_by_ck: dict[str, list[str]] = {}
         ext_sub_by_ck: dict[str, bool] = {}
         with ctx.db.catalog_db() as cconn:
+            from server.db.number_alias import catalog_pairs
+            pairs = catalog_pairs(cconn, cks)
+            lookup = sorted(set(cks).union(pairs.values()))
+            marks_sql = ",".join("?" * len(lookup))
             for source in cconn.execute(
                 "SELECT ci.canonical_key, cs.item_id, cs.version_tags_json, cs.has_external_sub "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
-                f"WHERE ci.canonical_key IN ({ph}) AND {visible}", (*cks, *scope),
+                f"WHERE ci.canonical_key IN ({marks_sql}) AND {visible} AND NOT EXISTS ("
+                "SELECT 1 FROM group_members gm JOIN smart_groups gr ON gr.id=gm.group_id "
+                "WHERE gm.item_id=ci.id AND gr.visibility_mode='private')", (*lookup, *scope),
             ):
                 ck = source["canonical_key"]
                 owned_ids[ck] = int(source["item_id"])
@@ -2070,6 +2077,11 @@ def build_v1_router() -> APIRouter:
                 )
             }
 
+        for incoming, stored in pairs.items():
+            if stored in owned_ids:
+                owned_ids[incoming] = owned_ids[stored]
+                vtags_by_ck[incoming] = vtags_by_ck[stored]
+                ext_sub_by_ck[incoming] = ext_sub_by_ck.get(stored, False)
         for ck in cks:
             if ck in owned_ids:
                 status = "owned"

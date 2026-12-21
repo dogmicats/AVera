@@ -447,6 +447,15 @@ class TriageInboxService:
         fallback = "" if old_ck.startswith("NONSTD-") else str(row["number"] or old_ck)
         target_raw = manual or _suggested_number(first_fp, fallback)
         target_num = normalize_number(target_raw)
+        from server.db.number_alias import catalog_pairs, sibling
+        if target_num and sibling(old_ck) == target_num:
+            with self.db.catalog_db() as conn:
+                if catalog_pairs(conn, [target_num]).get(target_num) != old_ck:
+                    reason = "两种番号写法可能属于不同档案，请先核对影片。未合并或修改资料。"
+                    return {"ok": False, "item_id": item_id, "canonical_key": old_ck,
+                            "error": reason, "reason_human": reason}
+            target_num = old_ck
+            learn_affix = False
         if not target_num or target_num.startswith("NONSTD-") or target_raw.upper().startswith("NONSTD-"):
             reason = "未能识别有效番号，请手动输入正确番号"
             self._log_scrape_task("scrape", "detail_rescrape", target_raw or old_ck,

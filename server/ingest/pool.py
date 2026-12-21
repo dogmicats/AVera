@@ -15,6 +15,7 @@ import sqlite3
 from typing import Any, Callable
 
 from server.db.canonical import normalize_number
+from server.db.number_alias import catalog_pairs, sibling, expand
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest import pool_sources, work_cards, work_index, work_records as works
 from server.ingest.inventory import Edition, OwnedEdition, inventory_scope, library_aliases, remote_key, source_condition
@@ -383,6 +384,8 @@ class SubscriptionPoolService:
         # number-only lists retain the indexed lookup without scanning the library.
         aliases: dict[str, set[str]] = {}
         with self.db.catalog_db() as conn:
+            for incoming, stored in catalog_pairs(conn, keys).items():
+                aliases.setdefault(stored, set()).add(incoming)
             if any(remote_key(key) for key in keys):
                 for row in conn.execute(
                     "SELECT canonical_key,external_ids_json,episode_no,studio,release_date,title,content_type "
@@ -390,7 +393,7 @@ class SubscriptionPoolService:
                 ):
                     matches = keys & library_aliases(row)
                     if matches:
-                        aliases[row["canonical_key"]] = matches
+                        aliases.setdefault(row["canonical_key"], set()).update(matches)
             for row in conn.execute(
                 "SELECT ci.canonical_key, ci.title, ci.number, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online,"
                 "cs.item_id,cs.id AS source_id,cs.provider,cs.library_key,cs.file_path,cs.is_strm,cs.video_width,cs.created_at,"
@@ -409,7 +412,7 @@ class SubscriptionPoolService:
                 score, label = quality_score_of(tags, int(row["file_size"] or 0), sub)
                 evidence = OwnedEdition.from_source(row, Edition.from_tags(tags, sub), score, cloud_keys, cloud_roots)
                 for ck in ({key} | aliases.get(key, set())) & keys:
-                    entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False,
+                    entry = snap.setdefault(ck, {"stored_key": key, "item_id": row["item_id"], "score": -1, "editions": [], "is_online": False,
                                                   "title": row["title"], "number": row["number"]})
                     if row["created_at"] and (not entry.get("available_at") or row["created_at"] < entry["available_at"]):
                         entry["available_at"] = row["created_at"]
@@ -554,9 +557,13 @@ class SubscriptionPoolService:
         personal_added = 0
         unresolved = 0
         keys = {ck for _, numbers, _ in candidates for ck in numbers}
+        inv = self._inventory_snapshot(user_id, keys)
+        spelling = {k: v["stored_key"] for k, v in inv.items() if sibling(k) == v["stored_key"]}
+        keys = expand(keys)
         # Read external history before taking the writer lock; no callbacks during the transaction.
         prior = self.reviews.ctx.plugins.review_history(user_id, keys) if self.reviews else {}
-        inv = self._inventory_snapshot(user_id, keys)
+        for original, stored in spelling.items():
+            inv.setdefault(stored, inv[original])
         with self.db.catalog_db() as catalog:
             existing = {r[0] for r in catalog.execute(
                 "SELECT canonical_key FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
@@ -591,6 +598,9 @@ class SubscriptionPoolService:
                 "SELECT canonical_key FROM work_decisions WHERE user_id=?", (user_id, user_id),
             )}
             protected = work_index.prior_stages(uconn, user_id, keys, prior)
+            tombstones = expand(tombstones)
+            paused = expand(paused)
+            guarded_spellings = expand(explicitly_chosen | set(protected))
             for entry, numbers, mixed in candidates:
                 title = str(entry.get("title") or "").strip()
                 body = str(entry.get("body") or "").strip()
@@ -640,7 +650,15 @@ class SubscriptionPoolService:
                                       creator_clue=clue_origin in ("creator", "drama"), links=dedup_links(entry_links)[:48])
                     if clue_origin == "drama":
                         meta_extra["drama_clue"] = True
-                for ck in numbers:
+                for original in numbers:
+                    ck = spelling.get(original, original)
+                    # Keep a multi-work post or a conflicting supplied identity out of the archive.
+                    if ck != original and (mixed or set(extract_all_numbers(title)) - {ck, original}
+                                           or (entry.get("canonical_key") and
+                            normalize_number(str(entry["canonical_key"])) not in (original, ck))):
+                        unresolved += 1
+                        results.append({"canonical_key": original, "status": "needs_review"})
+                        continue
                     verified = works.valid_key(ck)
                     info = works.normalized_fields(entry, ck) if verified else {}
                     if verified:
@@ -739,7 +757,8 @@ class SubscriptionPoolService:
                     # Per-channel auto_push evaluation with safety filters
                     auto_push_reason = ""
                     promoted_auto = False
-                    if (not review_only and not is_legacy and not mixed and not historical
+                    if (not review_only and ck == original and ck not in guarded_spellings
+                            and sibling(ck) not in existing and not is_legacy and not mixed and not historical
                             and ck not in explicitly_chosen and ck not in protected
                             and dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available")):
                         if skip_compilations and is_compilation:

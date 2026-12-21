@@ -56,7 +56,8 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
         if val:
             score = val
             break
-    urls = ctx.sign_media_urls(iid)
+    from server.media.thumbs import revised_urls
+    urls = revised_urls(ctx.sign_media_urls(iid), row)
     from server.media.live_portrait import get_live_cover_path, poster_revision
 
     lc_p = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=False)

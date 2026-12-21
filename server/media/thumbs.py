@@ -157,3 +157,11 @@ class ThumbnailPipeline:
                 freed_bytes += sz
 
         return {"total_bytes_after": total, "evicted_files": evicted, "freed_bytes": freed_bytes}
+
+
+def revised_urls(urls, row):
+    """Change the browser cache key only. The signed tier and asset version remain intact."""
+    import hashlib
+    token = hashlib.sha256(str((row["poster_path"], row["fanart_path"])).encode()).hexdigest()[:16]
+    return {k: (v + "&rev=" + token if k.startswith("thumb_") and v and "?" in v else v)
+            for k, v in urls.items()}

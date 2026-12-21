@@ -107,7 +107,8 @@ def _install_fake_external_transports(ctx, tmp_path: Path, srt_bytes: bytes) -> 
     Image.new("RGB", (800, 450), (195, 70, 120)).save(fanart_img, format="JPEG")
 
     # 1. Deterministic external Tier 0 scraper responder for PRED-777
-    def _fake_fetch(ck: str, *, use_cache: bool = True, only_sources: list[str] | None = None):
+    def _fake_fetch(ck: str, *, use_cache: bool = True, only_sources: list[str] | None = None,
+                    hint_sources: set[str] | None = None):
         if ck == "PRED-777":
             rec = ScrapedRawRecord(
                 source_id="javdb",
@@ -608,7 +609,7 @@ def test_llm_graceful_skip_stage_policies_restart_and_ai_warmup(tmp_path: Path) 
             s4_2 = json.loads(r2_after["stage_results_json"])["stage4"]
             assert s4_2["chapters_status"] in ("fuse_skipped", "fuse_tripped")
 
-        # 4) Restore healthy LLM -> Caretaker `ai_warmup` cursor backfills historical chapters (and NEVER runs Story Mode!)
+        # 4) Restoring a model must not opt the user into historical backfill.
         ctx.llm._circuit_tripped = False
         ctx.llm.save_config(
             LLMConfig(
@@ -652,6 +653,16 @@ def test_llm_graceful_skip_stage_policies_restart_and_ai_warmup(tmp_path: Path) 
                 },
             )
         )
+        assert ctx.subtitles.get_chapters_policy()["warm_mode"] == "on_demand"
+        cold = ctx.caretaker.run_job("ai_warmup")
+        assert cold["ok"] and cold["stats"]["chapters_analyzed"] == 0
+        # Save the opt-in while the automatic starter is gated, so its
+        # separate worker cannot race this deterministic caretaker run.
+        ctx.llm._circuit_tripped = True
+        try:
+            assert ctx.subtitles.save_chapters_policy(warm_mode="backfill")["warm_mode"] == "backfill"
+        finally:
+            ctx.llm._circuit_tripped = False
         warm = ctx.caretaker.run_job("ai_warmup")
         assert warm["ok"] is True
         assert int(warm["stats"]["chapters_analyzed"]) >= 2

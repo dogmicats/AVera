@@ -1545,7 +1545,8 @@ class UnifiedQueryBuilder:
             ck = str(r["canonical_key"])
             sinfo = e["sinfo"]
             marks = compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])
-            urls = sign_fn(iid) if sign_fn else {}
+            from server.media.thumbs import revised_urls
+            urls = revised_urls(sign_fn(iid), r) if sign_fn else {}
             h = hist_map.get(ck)
             # P1-8 cover priority: cover_override > meta_override.cover > poster_path > temp_cover > series/creator fallback
             cov_ov = cover_ov_map.get(ck)

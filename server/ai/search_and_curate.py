@@ -22,6 +22,7 @@ from collections import Counter
 from typing import Any, Callable
 
 from server.ai import radar_coverage as coverage
+from server.db.number_alias import catalog_pairs, expand
 from server.ai.radar_sources import (
     LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, secondary_actor, response_reason,
 )
@@ -1756,6 +1757,9 @@ class SearchAndCurateService:
                     owned.setdefault(_norm_number(r["number"]), item)
                 for alias in library_aliases(r):
                     owned.setdefault(alias, item)
+            for alternate, stored in catalog_pairs(cconn, expand(owned) - owned.keys()).items():
+                if stored in owned:
+                    owned[alternate] = owned[stored]
         with self.db.user_db() as uconn:
             follows = [
                 r["actor_key"]
@@ -2324,6 +2328,10 @@ class SearchAndCurateService:
                 if r["studio"] and r["release_date"]:
                     owned_west_sigs.add(self._western_scene_dedup_sig(str(r["studio"]), str(r["release_date"]), str(r["title"] or "")))
 
+            for alternate, stored in catalog_pairs(cconn, expand(owned) - owned).items():
+                if stored in owned:
+                    owned.add(alternate)
+        tombstones = expand(tombstones)
         failed = partial_results = checked = ingested = folded = filtered_out = enqueued = 0
         enqueued_cks: set[str] = set()
         examined = 0
