@@ -307,3 +307,93 @@ def test_archive_disable_during_fetch(api,monkeypatch):
     assert arc.refresh(ctx.db, ctx.creator_visuals)["state"] == "off"
     with ctx.db.user_db() as c:
         assert not directory.get(c, arc.INDEX, {})
+
+
+def test_public_avatar_crosscheck(api, monkeypatch):
+    import io
+    import time
+    from PIL import Image
+    from server.ingest import cn_identity as identity
+    from server.domains.creators import ingest_creator_trends
+    client, ctx = api
+    service = ctx.creator_visuals
+    monkeypatch.setattr(service, "schedule_discovery", lambda: False)
+    monkeypatch.setattr(identity, "PUBLIC", {})
+    image = io.BytesIO()
+    Image.new("RGB", (320, 320), (43, 66, 88)).save(image, "JPEG")
+    calls = []
+    status = {"uid": "123456", "fail": False}
+
+    def fetch(url, limit):
+        calls.append(url)
+        if url.startswith("https://cdn3.fansly.com/"):
+            return 200, {"content-type": "image/jpeg"}, image.getvalue()
+        assert url == "https://api.fansly.com/api/v1/account?usernames=springlight"
+        if status["fail"]:
+            return 503, {}, b""
+        uid = status["uid"]
+        photo = dict(id="654321", accountId=uid, status=1, type=1,
+                     locations=[dict(location=f"https://cdn3.fansly.com/{uid}/654321.jpg?temporary=1")])
+        user = dict(username="SpringLight", id=uid, statusId=3, avatar=photo,
+                    profileSocials=[dict(providerId="1", handle="springlight")])
+        return 200, {}, json.dumps(dict(success=True, response=[user])).encode()
+
+    monkeypatch.setattr(service, "_fetch", fetch)
+    ingest_creator_trends(ctx.db, [dict(canonical_name=n, kind="onlyfans", platform="Fansly")
+                                   for n in ("SpringLight", "NeverSent")],
+                           source_kind="live_trend", source_plugin="builtin_live_trends")
+    def release(idx):
+        return dict(hash=str(idx)*40, title=f"Fansly - SpringLight - Season {idx}", size_text="", pub_date="")
+    creator_public.remember(ctx.db, [release(1), release(1)])
+    assert identity.refresh(ctx.db, service)["state"] == "off" and not calls
+    assert client.post(BASE+"directory", json={"source": "identity", "enabled": True}).is_success
+    now = int(time.time())
+    def run(day):
+        return identity.refresh(ctx.db, service, clock=lambda: now+identity.DAY*day)
+
+    assert run(0)["confirmed"] == 0 and not calls
+    creator_public.remember(ctx.db, [release(2)])
+    assert identity.refresh(ctx.db, service, clock=lambda: now+4000, stop=lambda: True)["state"] == "paused"
+    assert not calls and run(1)["confirmed"] == 1
+    assert run(1)["state"] == "cooldown" and len(calls) == 2
+
+    def picture():
+        return client.get(BASE.rstrip("/"), params={"q": "SpringLight"}).json()["items"][0]["avatar_url"]
+
+    img = picture()
+    assert img and client.get(img).is_success
+    with ctx.db.user_db() as conn:
+        assert "temporary" not in str(directory.get(conn, identity.INDEX, {}))
+        assert conn.execute("select count(*) from download_tasks").fetchone()[0] == 0
+    status["fail"] = True
+    assert run(2)["confirmed"] == 1 and picture() == img
+    status.update(uid="111111", fail=False)
+    assert run(3)["confirmed"] == run(4)["confirmed"] == 0 and not picture()
+    status.update(uid="123456")
+    assert run(5)["confirmed"] == 1
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE creator_discover_entries SET handles_json='[\"@different\"]' "
+                     "WHERE canonical_name='SpringLight'")
+    assert not picture() and run(6)["confirmed"] == 0
+
+
+def test_public_avatar_id_and_media_boundaries(api, monkeypatch):
+    from server.ingest import cn_identity as identity
+    _, ctx = api
+    service = ctx.creator_visuals
+    user = dict(id="123456", screen_name="springlight", protected=False,
+                avatar_url="https://pbs.twimg.com/profile_images/1234/avatar_normal.jpg")
+    monkeypatch.setattr(identity, "_request", lambda *_: dict(user=user))
+    assert identity._twitter(service, "SpringLight", "123456", "SpringLight")[1].endswith("_400x400.jpg")
+    for change in (dict(id="123457"), dict(protected=True), dict(screen_name="someoneelse"),
+                   dict(avatar_url="https://pbs.twimg.com.example.org/profile_images/1234/avatar.jpg")):
+        monkeypatch.setattr(identity, "_request", lambda *_: dict(user={**user, **change}))
+        with pytest.raises(identity.Conflict):
+            identity._twitter(service, "SpringLight", "123456", "SpringLight")
+    profile = dict(id="123456", username="springlight", statusId=3,
+                   profileSocials=[dict(providerId="1", handle="springlight")],
+                   avatar=dict(accountId="123456", id="654321", status=1, type=1,
+                               locations=[dict(location="https://cdn3.fansly.com/222222/654321.png")]))
+    monkeypatch.setattr(identity, "_request", lambda *_: dict(success=True, response=[profile]))
+    with pytest.raises(identity.Conflict):
+        identity._fansly(service, "springlight", "123456", "springlight")

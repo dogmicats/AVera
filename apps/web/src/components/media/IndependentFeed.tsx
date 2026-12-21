@@ -13,7 +13,7 @@ const tabs = [
 const pill = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs border border-[var(--stroke)] hover:border-[var(--accent)] transition-colors';
 type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; members:number[];
   pinned:boolean; url?:string; role?:boolean };
-type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
+type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; identity:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
 
 export function Pin({id, saved}: {id:string; saved:boolean}) {
   const qc = useQueryClient();
@@ -52,14 +52,15 @@ export function IndependentFeed({admin, viewer, children}: {
     refetchInterval: query=>tab==='account' && query.state.data?.updating ? 4000 : false,
   });
   const config=useMutation({
-    mutationFn:(source:'bluesky'|'x')=>transport.request(base+'directory',{
-      method:'POST',body:JSON.stringify({source,enabled:source==='x'?!data?.archive:!data?.enabled})}),
+    mutationFn:(source:'bluesky'|'x'|'identity')=>transport.request(base+'directory',{
+      method:'POST',body:JSON.stringify({source,enabled:source==='identity'?!data?.identity:source==='x'?!data?.archive:!data?.enabled})}),
     onSuccess:async ()=>{
       setOffset(0);
       await Promise.all(['cn-feed','v1-creator-discover'].map(key=>qc.invalidateQueries({queryKey:[key]})));
     },
   });
   function switchTab(next:string, query='') {
+    if(next==='people') void qc.invalidateQueries({queryKey:['v1-creator-discover']});
     setTab(next); setName(query); setShuffle(0); setOffset(0); setOpened(''); setText(''); setRole(false);
   }
   return <section className="space-y-4">
@@ -81,21 +82,22 @@ export function IndependentFeed({admin, viewer, children}: {
           <Shuffle size={14}/>换一批</button>}
       </div>
       {admin&&tab==='account'&&data&&<details className="text-xs text-[var(--text-dim)]">
-        <summary className="cursor-pointer">公开账号来源 · {data.enabled||data.archive?'已开启':'未开启'}</summary>
-        <p className="my-2">随榜单检查新账号和头像。片库和个人搜索记录留在本机。X 使用女菩萨公开归档，资料可能有延迟。</p>
+        <summary className="cursor-pointer">公开账号来源 · {data.enabled||data.archive||data.identity?'已开启':'未开启'}</summary>
+        <p className="my-2">自动补图会定期向 Fansly 和 FxEmbed 核对公开账号。不会发送片库或搜索记录。</p>
         <div className="flex flex-wrap gap-2">
+          <button disabled={config.isPending} aria-pressed={data.identity} className={pill} onClick={()=>config.mutate('identity')}>{data.identity?'关闭':'开启'}自动补图</button>
           <button disabled={config.isPending} className={pill} onClick={()=>config.mutate('bluesky')}>{data.enabled?'关闭':'开启'} Bluesky</button>
           <button disabled={config.isPending} className={pill} onClick={()=>config.mutate('x')}>{data.archive?'关闭':'开启'} X 归档</button>
         </div>
         {config.isError&&<span role="alert"> 保存失败，请稍后重试</span>}
       </details>}
-      {tab==='account'&&data?.deferred&&(data.enabled||data.archive)&&<p role="status">已暂停补图，下一轮榜单更新时自动重试。</p>}
+      {tab==='account'&&data?.deferred&&(data.enabled||data.archive||data.identity)&&<p role="status">已暂停补图，下一轮榜单更新时自动重试。</p>}
       {tab==='account'&&data?.updating&&<p role="status">正在检查新账号和头像…</p>}
       {tab==='account'&&!data?.updating&&data?.failed&&<p role="status">暂时无法更新，保留上次结果。</p>}
       {isError?<button className={pill} onClick={()=>void refetch()}>加载失败，重试</button>:isLoading?<p>正在整理…</p>:
         !data?.total?<p className="text-sm text-[var(--text-dim)] py-10 text-center">
           {tab==='saved'?'收藏创作者或作品后，可在这里找回。':tab==='match'?'当前范围没有同名同大小的作品。':
-           tab==='account'&&!data?.enabled&&!data?.archive?'暂未开启公开账号来源。':'暂时没有匹配的内容。'}</p>:<>
+           tab==='account'&&!data?.enabled&&!data?.archive?'开启 Bluesky 或 X 归档，可在这里发现新面孔。':'暂时没有匹配的内容。'}</p>:<>
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
           {data.items.map(item=><article key={item.key} className="glass-card overflow-hidden flex flex-col min-w-0">
             {item.images.length>0&&<div className="flex aspect-[2/1] overflow-hidden">
