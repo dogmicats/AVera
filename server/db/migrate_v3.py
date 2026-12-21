@@ -2678,25 +2678,38 @@ class LegacyMigrationEngine:
                 mig += 1
             rec("llm_usage_log", len(rows), mig, 0, len(rows) - mig)
 
+        def still_owner(d):
+            ck = media_key(d)
+            mid = d.get("metadata_id", d.get("item_id"))
+            if d.get("canonical_key") and mid is not None:
+                mapped, unresolved = resolve_ck(mid)
+                if not unresolved and mapped != ck:
+                    return ""
+            return ck
+
         if "still_embeddings" in tbls:
-            rows = lconn.execute("SELECT * FROM still_embeddings").fetchall()
-            for r in rows:
+            total = migrated = 0
+            for r in lconn.execute("SELECT * FROM still_embeddings"):
+                total += 1
                 d = dict(r)
-                ck = str(d.get("canonical_key") or "") or resolve_ck(d.get("metadata_id"))[0]
-                uconn.execute(
+                ck = still_owner(d)
+                ref = str(d.get("still_ref") or "")
+                if not ck or not ref.strip():
+                    continue
+                migrated += uconn.execute(
                     "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
-                    (ck, self._local_still_ref(str(d.get("still_ref") or "")), str(d.get("model") or ""), d.get("vector_blob"), str(d.get("updated_at") or now)),
-                )
-            rec("still_embeddings", len(rows), len(rows))
+                    (ck, self._local_still_ref(ref), str(d.get("model") or ""), d.get("vector_blob"), str(d.get("updated_at") or now)),
+                ).rowcount
+            rec("still_embeddings", total, migrated, 0, total - migrated)
 
         if "still_attrs" in tbls:
             total = migrated = 0
             for r in lconn.execute("SELECT * FROM still_attrs"):
                 total += 1
                 d = dict(r)
-                ck = media_key(d)
+                ck = still_owner(d)
                 ref = str(d.get("still_ref") or d.get("still_key") or d.get("url") or "")
-                if not ck or orphan(ck) or not ref:
+                if not ck or orphan(ck) or not ref.strip():
                     continue
                 ref = self._local_still_ref(ref)
                 updated = d.get("updated_at") or now

@@ -81,21 +81,39 @@ class Neighbours:
             return self._scores[refs]
         if not all(pid in self.photos and self.photos[pid].current() for pid in refs):
             return {}, "参考图已移除或无权查看，请换一张。"
+        try:
+            if not all(library.confirm(self.ctx, self.photos, self.photos[pid]) for pid in refs):
+                return {}, "参考图内容已变化，请重新选图。"
+        except OSError:
+            return {}, "参考图暂时无法读取，请刷新后重试。"
         lookup, grids = _index(self.ctx, self.photos)
-        model = lookup.get(refs[0])
-        if not model or any(lookup.get(pid) != model for pid in refs):
-            return self._observed(refs)
-        ids, index, matrix = grids[model]
+        model = None
+        queries = []
+        for pid in refs:
+            current = lookup.get(pid)
+            if current:
+                _, index, matrix = grids[current]
+                vector = matrix[index[pid]]
+            else:
+                source = library.recovered_reference(self.ctx, self.photos, self.photos[pid])
+                if source is None:
+                    return self._observed(refs)
+                current = archive.space(source.model)
+                vector = _vector(current, source.blob)
+            if vector is None or current not in grids or (model and current != model):
+                return self._observed(refs)
+            model = current
+            queries.append(vector)
+        ids, _, matrix = grids[model]
         # Each reference contributes equally. Keep the grids disjoint and avoid
         # filling a sparse result with zero/negative similarities.
         np = still_index.np
-        positions = [index[r] for r in refs]
         if np is None:
-            values = still_index._scores(matrix, [matrix[i] for i in positions])
+            values = still_index._scores(matrix, queries)
             ranked = [(pid, math.fsum(row) / len(refs)) for pid, row in zip(ids, values)
                       if min(row) > 0 or pid in refs]
         else:
-            scores = np.einsum("ij,kj->ik", matrix, matrix[positions])
+            scores = np.einsum("ij,kj->ik", matrix, np.asarray(queries, dtype="float32"))
             avg = scores.mean(axis=1)
             ranked = [(pid, float(avg[i])) for i, pid in enumerate(ids)
                       if scores[i].min() > 0 or pid in refs]

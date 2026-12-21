@@ -117,6 +117,7 @@ class Photo:
     pending_digest: str = ""
     cover_digest: str = ""
     indexed: bool = False
+    stale_vector: bool = False
 
     def current(self):
         try:
@@ -169,11 +170,14 @@ def _evidence(data, path, stamp, *, direct):
     proof = data.get("gallery_v1")
     pending = ""
     observed = 0
+    stale = False
     if (isinstance(proof, dict) and proof.get("method") == "verified_still"
             and isinstance(proof.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", proof["sha256"])):
         if direct and _indexed_proof(data, proof, stamp):
             pending = proof["sha256"]
-        if pending or proof["sha256"] == _sha(path, stamp):
+        matched = bool(pending) or proof["sha256"] == _sha(path, stamp)
+        stale = not matched or data.get("content_sha256", proof["sha256"]) != proof["sha256"]
+        if matched:
             observed = proof.get("first_verified")
             if isinstance(proof.get("labels"), list):
                 labels.extend(proof["labels"][:40])
@@ -187,12 +191,17 @@ def _evidence(data, path, stamp, *, direct):
                     multiple = ("pair", "crowd", "group", "threesome", "women", "two-shot", "group-shot")
                     if "alone" not in labels or any(t in labels for t in multiple):
                         subjects = [[tag] for row in subjects for tag in row]
+    elif (isinstance(data.get("semantic_proof"), dict) and isinstance(data.get("content_sha256"), str)
+          and re.fullmatch("[a-f0-9]{64}", data["content_sha256"])):
+        # An indexed image can predate theme review. Check its bytes only when
+        # it is selected or shown, even if the replacement retained the mtime.
+        pending = data["content_sha256"]
     width, height = data.get("w"), data.get("h")
     if (type(width) is int and type(height) is int and width != height and
             width >= 148 and height >= 100 and width*height <= 32_000_000 and
             _current_at(stamp, data.get("_index_time"))):
         labels.append("portrait" if height > width else "landscape")
-    return Observation.checked(labels, subjects), observed if type(observed) is int else 0, pending
+    return Observation.checked(labels, subjects), observed if type(observed) is int else 0, pending, stale
 
 
 def _current_at(stamp, when):
@@ -368,7 +377,7 @@ def _load(ctx, scope, iid=None):
         try:
             # Never open every image to count a shelf. Use indexed geometry
             # when current and validate headers only when serving a real picture.
-            flags, observed, pending = _evidence(attr, path, stamp, direct=ref == raw == str(path))
+            flags, observed, pending, stale = _evidence(attr, path, stamp, direct=ref == raw == str(path))
             quality = float(attr.get("clean_score", .65))
         except (ValueError, OSError, TypeError, ArithmeticError):
             continue
@@ -378,7 +387,7 @@ def _load(ctx, scope, iid=None):
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
                             observed, solo_actor, pending,
-                            attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr)
+                            attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr, stale)
         seen.add((mid, location))
         represented.add(mid)
     return photos
@@ -416,7 +425,8 @@ def confirm(ctx, photos, p):
     with _LOCK:
         index = getattr(ctx.vision, "_picture_observations", None)
         if index and index[2] is photos:
-            clean = replace(p, derived=Observation.checked([ALL_PICTURES], []), observed=0, pending_digest="", cover_digest="")
+            clean = replace(p, derived=Observation.checked([ALL_PICTURES], []), observed=0,
+                            pending_digest="", cover_digest="", stale_vector=True)
             ctx.vision._picture_observations = (*index[:2], {**photos, p.id: clean})
     return False
 
@@ -463,7 +473,7 @@ def vectors(ctx, photos):
         for key, ref, model, data, when in c.execute(
                 "SELECT canonical_key,still_ref,model,vector_blob,updated_at FROM still_embeddings"):
             p = by_ref.get((key, ref))
-            if not p or not archive.space(model):
+            if not p or p.stale_vector or not archive.space(model):
                 continue
             if p.attributes:
                 proof = p.semantic_proof
@@ -477,3 +487,56 @@ def vectors(ctx, photos):
                 # of an exact tag or a re-import of a more recently written file.
                 continue
             yield p.id, archive.space(model), data
+
+
+def recovered_reference(ctx, photos, picture):
+    """Compare a selected, visible reference with that work's archived proofs.
+
+    Only the selected photo may be opened. Do not search disk for a moved file,
+    read a path from the archive or attach a tag to an unindexed picture.
+    """
+    if picture.stale_vector or photos.get(picture.id) is not picture:
+        return None
+    revision = ctx.db.version(*_ALBUM)
+    with ctx.db.catalog_db() as c:
+        row = c.execute("SELECT extrafanart_json FROM catalog_items WHERE id=? AND canonical_key=?",
+                        (picture.iid, picture.key)).fetchone()
+    album = set(still_refs(row[0])) if row else set()
+    if picture.original not in album:
+        return None
+    sources = []
+    with ctx.db.user_db() as c:
+        for ref, model, blob, raw in c.execute(
+            "SELECT e.still_ref,e.model,e.vector_blob,a.attrs_json FROM still_embeddings e "
+            "LEFT JOIN still_attrs a USING(canonical_key,still_ref) WHERE e.canonical_key=?",
+            (picture.key,),
+        ):
+            if ref in (picture.original, picture.vector_ref):
+                return None  # even a native vector in another space takes priority
+            if ref in album or not raw:
+                continue
+            try:
+                attrs = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            entry = archive.recorded(picture.key, ref, model, blob, attrs)
+            if entry:
+                sources.append(entry)
+    if not sources:
+        return None
+    # An incomplete album or a same-size sibling could hide a duplicate. Do
+    # not widen the caller's scope or hash other files to resolve uncertainty.
+    peers = [p for p in photos.values() if p.iid == picture.iid and p.key == picture.key]
+    if (album != {p.original for p in peers}
+            or any(p is not picture and p.stamp[3] == picture.stamp[3] for p in peers)
+            or not all(p.current() for p in peers)):
+        return None
+    try:
+        digest = _sha(picture.path, picture.stamp)
+    except (OSError, ValueError):
+        return None
+    target = archive.Picture(picture.key, picture.original, digest)
+    plan = archive.reconcile([target], sources, {})
+    if ctx.db.version(*_ALBUM) != revision or not all(p.current() for p in peers):
+        return None
+    return plan.matches.get(target)

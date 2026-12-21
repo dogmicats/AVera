@@ -60,6 +60,24 @@ class Encoding:
     usable: bool = True
 
 
+def recorded(key, source, model, blob, attrs):
+    """Read the encoder's original evidence. Never derive a digest from the new path."""
+    if not isinstance(blob, bytes) or not space(model) or not isinstance(attrs, dict):
+        return None
+    proof = attrs.get("semantic_proof")
+    image = attrs.get("content_sha256")
+    if (not _sha(image) or not isinstance(proof, dict) or proof.get("image") != image
+            or proof.get("model") != model or not _sha(proof.get("digest"))):
+        return None
+    # Versioned native model IDs pin their image weights. The generic migration
+    # label alone carries no such guarantee for a new association.
+    weights = proof.get("weights", _WEIGHTS.get(model))
+    if not weights or weights != _WEIGHTS[space(model)]:
+        return None
+    return Encoding(key, source, image, model, weights, proof["digest"], blob,
+                    verified_owner=True, usable=still_index.usable(attrs))
+
+
 @dataclass(slots=True)
 class Plan:
     matches: dict[Picture, Encoding] = field(default_factory=dict)
