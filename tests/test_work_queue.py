@@ -175,3 +175,65 @@ def test_linked_worktree_shares_live_checkout_location(tmp_path):
     assert queue_path(root) == queue_path(second) == root.resolve() / ".avera-local/dispatch/queue.sqlite3"
     run("add shared backend --by main --ref spec --note test".split(), queue_path(root))
     assert ids(run(["show"], queue_path(second))) == ["shared"]
+
+
+def test_summary_full_and_legacy_followup(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    path = tmp_path / "old.db"
+    def command(line):
+        return run(line.split(), path, 100)
+    for key in ("one", "two"):
+        command(f"add {key} backend --by desk --ref spec --note scope --event window")
+    command("block one --by lead --event window --note saved")
+    with closing(sqlite3.connect(path)) as db:
+        for key, body in db.execute("SELECT id,body FROM tasks").fetchall():
+            row = json.loads(body)
+            row.pop("followup_by", None)
+            db.execute("UPDATE tasks SET body=? WHERE id=?", (json.dumps(row), key))
+        db.commit()
+    before = path.read_bytes()
+    data = command("show --full")
+    assert [r["followup_by"] for r in data["waiting"]] == ["lead", "desk"]
+    assert "1 种事件" in report(data) and "saved" not in report(data)
+    assert "window ×2" in report(data)
+    assert "saved" in report(data, full=True) and "lead" in report(data, full=True)
+    assert path.read_bytes() == before
+    assert ids(command("signal window --by lead --note confirmed")) == ["one", "two"]
+
+
+def test_messages_do_not_release_due_work(q):
+    q("add old backend --at 1970-01-01T00:02:00Z")
+    q("add next frontend")
+    state = q("note next --by side --note handoff", 125)
+    assert ids(state, "waiting") == ["old"]
+    assert "handoff" in report(state)
+    assert "old" in ids(q("tick", 125))
+
+
+def test_explicit_stall_reminder_is_not_permission(q):
+    q("add copy backend")
+    q("claim copy")
+    assert not q("show", 9999)["alerts"]
+    q("block copy --stalled --event checked --note stuck", 10000)
+    with pytest.raises(ValueError, match="负责人"):
+        q("note copy --by other --progress --note false", 10001)
+    q("note copy --stalled --note still", 10200)
+    assert not q("show", 10899)["alerts"]
+    assert "排查" in report(q("show", 10900))
+    data = q("tick", 11800)
+    assert "主动报告" in report(data) and ids(data, "waiting") == ["copy"]
+    assert not q("note copy --progress --note moving", 11801)["alerts"]
+    assert ids(q("show", 20000), "waiting") == ["copy"]
+    assert "progress" in report(q("history copy"))
+
+def test_latest_checkpoint_wins_over_old_message(q):
+    q("add urgent merge --priority 1 --why blocked")
+    q("claim urgent")
+    q("note urgent --by peer --note oldmessage")
+    data = q("block urgent --event safe --note checkpoint")
+    assert "紧急阻塞 · urgent" in report(data)
+    ready = q("signal safe --note reviewed")
+    assert "checkpoint" in report(ready) and "oldmessage" in report(ready, full=True)
+    assert "newmessage" in report(q("note urgent --note newmessage"))
