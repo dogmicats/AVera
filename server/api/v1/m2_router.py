@@ -46,6 +46,11 @@ class SelectedFields(BaseModel):
     preview_id: str = Field(default="", max_length=64)
 
 
+class FieldPreviewRequest(SelectedFields):
+    source: str = Field(default="", max_length=96)
+    detail_url: str = Field(default="", max_length=512)
+
+
 class ItemRescrapePayload(BaseModel):
     number: str = ""
     learn_affix: bool = True
@@ -253,11 +258,11 @@ def build_m2_router() -> APIRouter:
         return health(ctx, admin.user_id, after)
 
     @router.post("/items/{item_id}/scrape-preview")
-    def preview_fields(item_id: int, payload: SelectedFields, admin: AuthPrincipal = Depends(require_admin),
+    def preview_fields(item_id: int, payload: FieldPreviewRequest, admin: AuthPrincipal = Depends(require_admin),
                        ctx: AppContext = Depends(get_ctx)):
         from server.scraper.field_refresh import preview
         assert_item_allowed(ctx, admin, item_id=item_id)
-        return preview(ctx, admin.user_id, item_id, payload.fields)
+        return preview(ctx, admin.user_id, item_id, payload.fields, payload.source, payload.detail_url)
 
     @router.post("/items/{item_id}/scrape-apply")
     def apply_fields(item_id: int, payload: SelectedFields, admin: AuthPrincipal = Depends(require_admin),
@@ -348,6 +353,7 @@ def build_m2_router() -> APIRouter:
                 "tier": int(cfg.get("tier", 0)),
                 "channel": str(cfg.get("channel") or "scraper_proxy"),
                 "enabled": bool(cfg.get("enabled", True)),
+                "pending_opt_in": bool(cfg.get("pending_opt_in") and not cfg.get("enabled")),
                 "domains": list(cfg.get("domains") or []),
                 "route_prefixes": list(cfg.get("route_prefixes") or []),
                 "state": str((health_by_source.get(sid) or {}).get("state") or "healthy"),
@@ -378,7 +384,18 @@ def build_m2_router() -> APIRouter:
                 "suspect_changed": bool(h.get("suspect_changed", False)),
                 "is_plugin": True,
             })
+        for item in source_meta:
+            h = health_by_source.get(item["source_id"], {})
+            item["last_ok_at"] = h.get("last_ok_at") or ""
+        coverage = []
+        if _user.is_admin:
+            with ctx.db.user_db() as c:
+                coverage = [dict(site=s, actors=n, latest_date=latest or "", updated_at=updated or "")
+                            for s, n, latest, updated in c.execute(
+                                "SELECT site,COUNT(DISTINCT target),MAX(released),MAX(updated_at) "
+                                "FROM radar_catalogue WHERE user_id=? GROUP BY site", (_user.user_id,))]
         return {
+            "radar_coverage": coverage,
             "rule_pack_version": ctx.rule_packs.active.get("version", ""),
             "configured_sources": list(src_map.keys()),
             "sources_meta": source_meta,
@@ -386,6 +403,30 @@ def build_m2_router() -> APIRouter:
             "health_by_source": health_by_source,
             "field_priority": dict(ctx.rule_packs.active.get("field_priority") or {}),
         }
+
+    @router.post("/scraper/sources/enable-new")
+    def enable_new_sources(_admin: AuthPrincipal = Depends(require_admin),
+                           ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        import copy
+        pack = copy.deepcopy(ctx.rule_packs.active)
+        defaults = ctx.rule_packs._load_builtin()["sources"]
+        changed = []
+        for sid, entry in pack["sources"].items():
+            if not (sid.startswith("official_") or sid == "javdatabase"):
+                continue
+            if not entry.get("pending_opt_in") or entry.get("enabled") or sid not in defaults:
+                continue
+            if entry.get("domains") != defaults[sid]["domains"]:
+                continue
+            entry.pop("pending_opt_in")
+            entry["enabled"] = True
+            changed.append(sid)
+        if changed:
+            try:
+                ctx.rule_packs.hot_reload(pack)
+            except RulePackValidationError as exc:
+                raise HTTPException(400, "未能更新来源，已保留原设置") from exc
+        return {"enabled": changed}
 
     @router.put("/scraper/sources/{source_id}")
     def scraper_source_update(
@@ -401,6 +442,7 @@ def build_m2_router() -> APIRouter:
         if source_id not in sources:
             raise HTTPException(status_code=404, detail=f"未知刮削源：{source_id}")
         entry = dict(sources[source_id])
+        entry.pop("pending_opt_in", None)
         if payload.enabled is not None:
             entry["enabled"] = bool(payload.enabled)
         if payload.domains is not None:

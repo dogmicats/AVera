@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 19:13:09 香港 · 来源管理与追更版本核对
+
+> 影响前序版本：新增来源新装可用，升级保留原开关并提供选择。追更中证据齐全的同作版本合卡，原编号和决定独立。详情的订阅明细移入文件与版本。
+
+SRC21 五段及三处前端补差。隔离核过旧库增量、冲突保护、人工撤回、两档 243 卡片局部恢复和错误简介核对。用户资料、网络来源与日常下载不作验收写入。
+
 ## 开发中 · 2026-12-21 19:06:38 香港 · 首页与分类的剧情桥段
 
 > 影响前序版本：剧情分类默认混排，作品最多仍可手动选择。首页增加换一批。

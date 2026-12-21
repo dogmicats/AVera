@@ -98,7 +98,29 @@ def _preview_images(engine, key, merged, records, selected):
         return {k: Path(result[v]).read_bytes() for k, v in IMAGES.items() if k in selected}, source
 
 
-def preview(ctx, uid, iid, fields):
+def select_source(engine, key, source, detail_url):
+    # A pasted URL identifies a registered provider. Never fetch browser supplied URLs.
+    if not source and not detail_url:
+        return {}
+    matches = []
+    for sid, adapter in engine._adapters.items():
+        if source and sid != source:
+            continue
+        if not adapter.is_enabled() or not adapter.applies_to(key):
+            continue
+        if detail_url:
+            slug = key.lower().replace("-", "")
+            if not sid.startswith("official_") or not any(
+                    detail_url.rstrip("/") == domain.rstrip("/") + "/works/detail/" + slug
+                    for domain in adapter.source_config().get("domains", []) if domain.startswith("https://")):
+                continue
+        matches.append(sid)
+    if len(matches) != 1:
+        raise HTTPException(422, "请核对来源和番号。网址仅支持已启用片商的本片详情页。")
+    return {"only_sources": matches}
+
+
+def preview(ctx, uid, iid, fields, source="", detail_url=""):
     if not fields or set(fields) - FIELDS.keys():
         raise HTTPException(422, "请重新选择要更新的资料。")
     with ctx.db.catalog_db() as conn:
@@ -110,7 +132,8 @@ def preview(ctx, uid, iid, fields):
     selected = set(fields) - locked
     engine = ctx.scraper
     records, errors = engine.fetch_sources(
-        key, use_cache=False, cache_results=False, learn_prefix=False) if selected else ({}, {})
+        key, use_cache=False, cache_results=False, learn_prefix=False,
+        **select_source(engine, key, source, detail_url)) if selected else ({}, {})
     valid = {s: r for s, r in records.items()
              if r.source_id == s and r.canonical_key == key and r.number in ("", key)}
     if "plot" in selected:
@@ -179,6 +202,7 @@ def commit(ctx, uid, iid, token, fields):
         if not entry or entry[1:3] != (uid, iid):
             raise HTTPException(409, "预览已失效，请重新预览。")
         _, _, _, before, changes = entry
+        restoring = token.startswith("undo.")
         if not fields or not set(fields).issubset(changes):
             raise HTTPException(422, "仅可应用预览中可更新的资料。")
         del store[token]
@@ -198,7 +222,7 @@ def commit(ctx, uid, iid, token, fields):
         updates = {}
         for k in fields:
             value = changes[k]
-            if k in IMAGES:
+            if k in IMAGES and not restoring:
                 root = ctx.scraper.assets_dir / "posters"
                 root.mkdir(parents=True, exist_ok=True)
                 dest = root / f"{k}_{hashlib.sha256(value).hexdigest()}.webp"
@@ -214,7 +238,19 @@ def commit(ctx, uid, iid, token, fields):
         sql = ", ".join(f"{col}=?" for col in updates)
         conn.execute(f"UPDATE catalog_items SET {sql} WHERE id=?", (*updates.values(), iid))
         refresh_item_index(conn, iid, None, set(), now, sync_actors="actors" in fields)
-    return dict(ok=True, canonical_key=row["canonical_key"], changed=sorted(set(fields)))
+        after = _read(conn, iid)
+    undo_id = ""
+    if not restoring:
+        # The previous values never leave the server. The same account, revision,
+        # item scope, expiry and lock checks apply to the inverse operation.
+        undo_id = "undo." + secrets.token_urlsafe(24)
+        prior = {k: before[FIELDS[k]] for k in fields}
+        with _lock:
+            store = _cache(ctx)
+            while len(store) >= 12:
+                del store[next(iter(store))]
+            store[undo_id] = (time.monotonic()+300, uid, iid, after, prior)
+    return dict(ok=True, canonical_key=row["canonical_key"], changed=sorted(set(fields)), undo_id=undo_id)
 
 
 def health(ctx, uid, after):
@@ -266,7 +302,10 @@ def health(ctx, uid, after):
                 row["plot"] in (legacy, ctx.translator.lookup_cache(legacy, "plot"))):
             issues["plot"] = "旧来源未核实正文，请对照原文"
         elif row["plot"] and risky_plot(row["plot"], row["title"], key):
-            issues["plot"] = "可能截断或含其他作品编号"
+            issues["plot"] = "版本、编号或正文不符，请核对原文"
+        from server.scraper.source_checks import retail_title
+        if row["title"] and retail_title(row["title"]) != row["title"]:
+            issues["title"] = "疑似包含限定商品信息，请核对作品名"
         if issues:
             try:
                 protected = _protected(ctx, uid, row)

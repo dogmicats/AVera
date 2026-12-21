@@ -4,7 +4,7 @@ import type { RadarSubscription } from '@/api/averaV1';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
 const sources: Record<string, string> = {
-  avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', plugin: '扩展来源',
+  avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', fanza: 'FANZA 离线', javdatabase: 'JavDatabase', plugin: '扩展来源',
 };
 const outcomes: Record<string, string> = {
   no_match: '未匹配到演员', pending: '已保存进度', checked: '本轮未返回可计数作品', not_ready: '索引未就绪', deferred: '主来源翻页结束后再查',

@@ -262,7 +262,13 @@ class WorkReview:
                     merged.append(("离线资料", works.normalized_fields(radar_shelf.credits("r18dev", k, offline), k)))
             if deferred_still_cover:
                 merged.append(("片库", {"cover": deferred_still_cover}))
+            from server.scraper.source_checks import safe_facts
             for via, values in merged:
+                if via != "本人修订":
+                    cleaned = safe_facts(values, k)
+                    if via == "片库":
+                        cleaned.update({f: values[f] for f in locked if f in values})
+                    values = cleaned
                 for name, v in values.items():
                     if (not v or name not in _LABELS or fields.get(name)
                             or (name in locked and via not in ("本人修订", "片库"))):
@@ -274,6 +280,8 @@ class WorkReview:
                     if v:
                         fields[name] = v
                         providers[name] = credit.get(name, via) if via == "片库" else via
+                        if via == lookup_prev.get("credit"):
+                            providers[name] = (lookup_prev.get("field_sources") or {}).get(name, via)
             if not fields.get("cover") and fields.get("stills") and "cover" not in locked:
                 fields["cover"] = fields["stills"][0]
                 providers["cover"] = providers["stills"]
@@ -498,6 +506,14 @@ class WorkReview:
             if data:
                 status = "ok"
                 data["credit"] = " · ".join(sorted(valid))
+                data["field_sources"] = dict(merged.field_sources)
+                if data.get("stills") and merged.field_sources.get("extrafanart"):
+                    data["field_sources"]["stills"] = merged.field_sources["extrafanart"]
+                if data.get("cover"):
+                    origin = next((s for s, r in valid.items()
+                                   if data["cover"] in (r.poster_url, r.fanart_url)), "")
+                    if origin:
+                        data["field_sources"]["cover"] = origin
                 data["art_v"] = 2
             elif errors and any(e != "未命中该番号" for e in errors.values()):
                 status = "error"
@@ -512,7 +528,8 @@ class WorkReview:
                 fields = works.normalized_fields(data, key)
                 if data.get("scores"):
                     fields["scores"] = data["scores"]
-                works.remember(c, uid, key, fields, data["credit"], utc_now_iso(), existing_only=True)
+                works.remember(c, uid, key, fields, data["credit"], utc_now_iso(), existing_only=True,
+                               field_sources=data.get("field_sources"))
                 # Re-run compilation/noise detection once full metadata (runtime, cast, tags) arrives.
                 from server.ai.search_and_curate import detect_noise
                 noise_reason = detect_noise(

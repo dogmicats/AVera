@@ -278,6 +278,30 @@ def _hydrate(conn: sqlite3.Connection, key: str, matches: list[dict]) -> dict | 
     return best
 
 
+def card_records(path: Path, keys) -> dict:
+    """One read-only connection per view. No alias expansion or ambiguous fallback."""
+    result = {}
+    codes = sorted(set(keys))
+    with closing(open_index(path)) as conn:
+        for start in range(0, len(codes), 200):
+            chunk = codes[start:start+200]
+            by_code = {}
+            marks = ",".join("?" for _ in chunk)
+            for code, body in conn.execute(f"SELECT code,body FROM movies WHERE code IN ({marks})", chunk):
+                values = by_code.setdefault(code, [])
+                if len(values) <= 12:
+                    values.append(_unpack(body))
+            for code, values in by_code.items():
+                if len(values) > 12:
+                    continue
+                best = max(values, key=lambda v: (bool(v["jacket_full_url"]), bool(v["title_ja"])))
+                if any(v["dvd_id"].upper() != code or (v is not best and not _same_title(best, v))
+                       for v in values):
+                    continue
+                result[code] = best
+    return result
+
+
 def lookup(path: Path, code: str) -> dict | None:
     key = str(code or "").strip().upper()
     if not key.isascii() or not _code(key.encode()):

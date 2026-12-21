@@ -3,7 +3,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 
-SOURCES = ("avbase", "javdb", "javbus", "r18dev_local", "plugin")
+SOURCES = ("avbase", "javdb", "javbus", "r18dev_local", "plugin", "fanza", "javdatabase")
 CONTINUATION = "仍有较早的作品未查完"
 
 
@@ -21,7 +21,7 @@ def merge_sources(old, new):
 
 
 def positions(scope):
-    return {name: pos["page"] for name in ("avbase", "javdb", "javbus")
+    return {name: pos["page"] for name in ("avbase", "javdb", "javbus", "javdatabase")
             if isinstance((pos := scope.get(name)), dict)
             and type(pos.get("page")) is int and 1 < pos["page"] < 1000000}
 
@@ -114,7 +114,7 @@ class Scan:
         self.statuses.update(details.get("statuses", {}))
         self.head = details.get("head") or self.head
         phase = "continuing" if (positions(scope) and error.startswith(CONTINUATION)) else "incomplete" if error or self.problems else "checked"
-        report = dict(phase=phase, unique=len(self.seen), batches=self.batches,
+        report = dict(phase=phase, unique=len(self.seen.union(*self.counts.values())), batches=self.batches,
                       counts={k: len(v) for k, v in self.counts.items()}, problems=self.problems,
                       **self.decisions)
         occurrences = Counter(k for numbers in self.counts.values() for k in numbers)

@@ -112,6 +112,21 @@ def artwork(value, key):
         host = (urlsplit(raw).hostname or "").lower()
         if host in _UPGRADE_HTTP_ART_HOSTS:
             raw = "https://" + raw[7:]
+    if raw.startswith("https://image.mgstage.com/images/"):
+        # The package template contains "pake-03" and "sp-502". These are not
+        # titles. Accept only the exact matching directory and file identifier.
+        pack = re.fullmatch(r"https://image\.mgstage\.com/images/[a-zA-Z0-9_-]+/sp/([a-z0-9]+)/"
+                            r"([0-9]+)/(?:pake-03|h1-06)_sp-\1-\2\.jpg", raw)
+        if pack:
+            return raw if (pack[1].upper() + "-" + pack[2]) == key else ""
+    if raw.startswith("https://www.javdatabase.com/covers/thumb/"):
+        # Require the exact product path, never an actor photo, ad or a guessed URL.
+        code = re.fullmatch(r"([A-Z]{2,8})-([0-9]{2,6})", key or "")
+        if not code:
+            return ""
+        prefix, digits = code[1].lower(), code[2]
+        path = rf"https://www\.javdatabase\.com/covers/thumb/{prefix[:2]}/[0-9]{{0,4}}{prefix}0{{0,3}}{digits}ps\.webp"
+        return raw if re.fullmatch(path, raw) else ""
     if len(raw) > 1024 or not _ART.fullmatch(raw):
         return ""
     path = urlsplit(raw).path
@@ -201,7 +216,8 @@ def normalized_fields(entry, key):
     title = text(entry.get("title"), 480)
     if set(extract_all_numbers(title)) - {key}:
         return {}
-    rec = _record(entry)
+    from server.scraper.source_checks import safe_facts
+    rec = _record(safe_facts(entry, key))
     for k in ("actors", "tags"):
         rec[k] = [v for v in rec[k] if text(v)]
     for k in ("title", "plot", "studio", "publisher", "director", "original_title", "series"):
@@ -226,7 +242,7 @@ def normalized_fields(entry, key):
     return {k: v for k, v in rec.items() if v}
 
 
-def remember(c, uid, key, fields, credit, now, *, historical=False, existing_only=False, reused=False):
+def remember(c, uid, key, fields, credit, now, *, historical=False, existing_only=False, reused=False, field_sources=None):
     """A single transaction retains stable identity, acquisition time and field provenance."""
     if not c.in_transaction:
         raise RuntimeError("请在同一笔收录中保存作品和来源。")
@@ -266,7 +282,7 @@ def remember(c, uid, key, fields, credit, now, *, historical=False, existing_onl
                 continue
             value = paths[0] if k == "cover" else paths
         info[k] = value
-        sources[k] = credit
+        sources[k] = (field_sources or {}).get(k) or credit
         changed = True
     if row and not changed:
         return False

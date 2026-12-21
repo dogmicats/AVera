@@ -63,6 +63,8 @@ def clean_title(raw_title: str, canonical_key: str, actors: list[str]) -> str:
     # Strip duplicated leading code (e.g. "SSIS-406 Title..." -> "Title...")
     compact = canonical_key.replace("-", "")
     t = re.sub(rf"^(?:{re.escape(canonical_key)}|{re.escape(compact)})[\s\-:：]+", "", t, flags=re.I).strip()
+    from server.scraper.source_checks import retail_title
+    t = retail_title(t)
     # Strip duplicated trailing actor name if appended at very end after whitespace
     for act in actors:
         if act and len(t) > len(act) + 4 and t.endswith(" " + act):
@@ -111,6 +113,10 @@ class CanonicalNormalizer:
         canonical_key: str,
         records_by_source: dict[str, ScrapedRawRecord],
     ) -> NormalizedMetadata:
+        records_by_source = {sid: rec for sid, rec in records_by_source.items()
+                             if rec.canonical_key == canonical_key and rec.number in ("", canonical_key)
+                             and rec.source_id == sid}
+        from server.scraper.source_policy import corroborated
         prio = self.rules.active.get("field_priority") or {}
         placeholders = self.rules.active.get("placeholder_image_patterns") or []
 
@@ -129,6 +135,7 @@ class CanonicalNormalizer:
         ) -> Any:
             chain = source_chain(field_name)
             preferred_head = chain[0] if chain else ""
+            candidates = []
             for src_id in chain:
                 rec = records_by_source.get(src_id)
                 if not rec:
@@ -137,11 +144,14 @@ class CanonicalNormalizer:
                 if transform is not None:
                     val = transform(val)
                 if val not in (None, "", 0, []):
-                    field_sources[field_name] = src_id
-                    if preferred_head and src_id != preferred_head:
-                        fallback_sub[field_name] = {"preferred": preferred_head, "used": src_id}
-                    return val
-            return default
+                    candidates.append((src_id, val))
+            if not candidates:
+                return default
+            src_id, val = corroborated(candidates)[0]
+            field_sources[field_name] = src_id
+            if preferred_head and src_id != preferred_head:
+                fallback_sub[field_name] = {"preferred": preferred_head, "used": src_id}
+            return val
 
         raw_actors = pick_scalar("actors", [])
         actors, actor_map = self.canonicalize_actors(raw_actors)
@@ -153,26 +163,34 @@ class CanonicalNormalizer:
                 if src not in records_by_source:
                     continue
                 value = (getattr(records_by_source[src], field_name) or "").strip()
-                if field_name == "plot" and src in ("jav321", "javdb", "javbus", "javtrailers"):
+                if field_name == "plot":
                     from server.scraper.source_checks import risky_plot
                     rec = records_by_source[src]
-                    if (src == "jav321" and not rec.verified_synopsis) or risky_plot(value, rec.title, canonical_key):
+                    if (src == "jav321" and not rec.verified_synopsis) or risky_plot(
+                            value, rec.title if "VR" not in (rec.original_title or "").upper() else rec.original_title,
+                            canonical_key):
                         continue
                 if field_name == "title":
                     value = clean_title(value, canonical_key, actors)
                 if value:
                     values.append((src, value))
-            return values
+            return corroborated(values)
 
         def pick_text(field_name: str, values: list[tuple[str, str]]) -> str:
             if not values:
                 return ""
+            # Among corroborated candidates, prefer the pitch-free title and
+            # a verified maker synopsis. Explicit source ordering breaks ties.
+            if field_name == "plot":
+                values = sorted(values, key=lambda pair: not (
+                    pair[0].startswith("official_") and records_by_source[pair[0]].verified_synopsis))
             # Stable selection keeps the rule-pack order within each language.
             if field_name == "original_title":
                 preferred = ((s, v) for s, v in values if needs_translation(v, "title"))
             else:
                 preferred = ((s, v) for s, v in values if HAN_RE.search(v) and not needs_translation(v, field_name))
-            src, value = next(preferred, values[0])
+            src, value = (values[0] if field_name == "plot" and values[0][0].startswith("official_")
+                          else next(preferred, values[0]))
             field_sources[field_name] = src
             head = (prio.get(field_name) or list(records_by_source))[0]
             if src != head:
@@ -206,11 +224,19 @@ class CanonicalNormalizer:
         ]
         poster_url = select_best_image_url(poster_candidates, placeholders)
         fanart_url = select_best_image_url(fanart_candidates, placeholders)
+        for kind, url in (("poster_url", poster_url), ("fanart_url", fanart_url)):
+            if url:
+                for sid in source_chain(kind):
+                    record = records_by_source.get(sid)
+                    if record and getattr(record, kind) == url:
+                        field_sources[kind] = sid
+                        break
 
         # Single-best-source extrafanart selection: keeps ALL unique stills from the best source
         # (ZERO count cap, ZERO 3x multi-site bloat!).
         stills_all: list[str] = []
         best_still_lists: list[list[str]] = []
+        still_sites = []
         for s in source_chain("extrafanart"):
             rec = records_by_source.get(s)
             if not rec or not rec.extrafanart:
@@ -226,6 +252,7 @@ class CanonicalNormalizer:
                     cleaned_src.append(u)
             if cleaned_src:
                 best_still_lists.append(cleaned_src)
+                still_sites.append(s)
         if best_still_lists:
             chosen = best_still_lists[0]
             if len(chosen) <= 2:
@@ -233,6 +260,7 @@ class CanonicalNormalizer:
                 if len(richest) >= 4:
                     chosen = richest
             stills_all = chosen
+            field_sources["extrafanart"] = still_sites[best_still_lists.index(chosen)]
 
         # Stage 5: Combine and denoise tags + Tier 2 brand-specific giga_tags
         raw_tags: list[str] = []

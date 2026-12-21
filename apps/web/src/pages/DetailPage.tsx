@@ -469,6 +469,7 @@ export const DetailPage: React.FC = () => {
   const [commentListNotice, setCommentListNotice] = useState<string | null>(null);
   const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const [analyzing, setAnalyzing] = useState(false);
+  const [plotReviewRequest, setPlotReviewRequest] = useState(0);
   const [rescrapeOpen, setRescrapeOpen] = useState<boolean | null>(null);
   const rescrapeBusy = useIsMutating({ mutationKey: ['item-rescrape', metaId] }) > 0;
   const translation = useMutation({
@@ -728,7 +729,7 @@ export const DetailPage: React.FC = () => {
     enabled: canQueryDetailChildren,
   });
 
-  const { data: similar = [] } = useQuery({
+  const { data: allSimilar = [] } = useQuery({
     queryKey: ['similar', metaId],
     queryFn: () => fetchItemSimilar(metaId),
     enabled: canQueryDetailChildren,
@@ -825,11 +826,24 @@ export const DetailPage: React.FC = () => {
     hadActiveCopyJobRef.current = false;
   }, [metaId]);
 
-  const { data: siblings = [] } = useQuery({
+  const { data: allSiblings = [] } = useQuery({
     queryKey: ['siblings', canonicalKey],
     queryFn: () => fetchItemSiblingsV1(canonicalKey),
     enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
   });
+
+  const shownIds = new Set([String(metaId), String(detail?.id ?? metaId)]);
+  const shownKeys = new Set([canonicalKey]);
+  function unseen(item: {id?: unknown; canonical_key?: unknown}) {
+    const id = String(item.id ?? '');
+    const key = String(item.canonical_key ?? '');
+    if ((id && shownIds.has(id)) || (key && shownKeys.has(key))) return false;
+    if (id) shownIds.add(id);
+    if (key) shownKeys.add(key);
+    return true;
+  }
+  const siblings = allSiblings.filter(unseen);
+  const similar = allSimilar.filter(unseen);
 
   const { data: itemFacets } = useQuery({
     queryKey: ['item-facets', canonicalKey],
@@ -1856,7 +1870,7 @@ export const DetailPage: React.FC = () => {
             <h1 className="break-words text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
               {detail.display_title || detail.title}
             </h1>
-            <WorkIntent itemId={detail.id} onOpenVersion={(sourceId) => {
+            <WorkIntent placement={tab === 'files' ? 'hidden-owned' : 'summary'} onManage={() => setTab('files')} itemId={detail.id} onOpenVersion={(sourceId) => {
               const next = new URLSearchParams(params);
               next.set('tab', 'files');
               next.set('via', 'wish');
@@ -2176,7 +2190,7 @@ export const DetailPage: React.FC = () => {
       </section>
 
       {showRescrape && (
-        <RescrapePanel key={detailAccessScope} detail={detail} canonicalKey={canonicalKey}
+        <RescrapePanel key={JSON.stringify([detailAccessScope, params.get('repair'), plotReviewRequest])} detail={detail} canonicalKey={canonicalKey}
           needsScrape={needsScrape} canFieldRefresh={canFieldRefresh} onClose={() => setRescrapeOpen(false)} />
       )}
 
@@ -2197,7 +2211,7 @@ export const DetailPage: React.FC = () => {
             <Star className="w-3.5 h-3.5" /> 高光 ({highlights?.items?.length || 0})
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
-            <HardDrive className="w-3.5 h-3.5" /> {hasSegmentedParts ? '分段与文件' : '文件'} ({streams.length || detail.files?.length || 0})
+            <HardDrive className="w-3.5 h-3.5" /> {hasSegmentedParts ? '分段与文件' : '文件与版本'} ({streams.length || detail.files?.length || 0})
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'reviews'} onClick={() => setTab('reviews')}>
             <MessageSquare className="w-3.5 h-3.5" /> 评价 ({(detail.comments?.length || 0) + annotations.length})
@@ -2226,9 +2240,24 @@ export const DetailPage: React.FC = () => {
                   </GlassCapsule>
                 ) : undefined}
               />
-              <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
+              {detail.plot_review && !detail.plot ? (
+                <details className="text-sm text-[var(--text-dim)]">
+                  <summary className="cursor-pointer">{detail.plot_review.reason} 查看旧简介</summary>
+                  <div className="mt-2 rounded-lg bg-[var(--card)] p-3">
+                    <p className="text-xs text-[var(--text-dim)]">保留的旧简介原文</p>
+                    <p className="mt-1 break-words whitespace-pre-wrap text-[var(--text-primary)]/90">{detail.plot_review.original}</p>
+                  </div>
+                  {canFieldRefresh && <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1"><button type="button" disabled={rescrapeBusy} className="text-[var(--ink)] underline underline-offset-4" onClick={() => {
+                    const next = new URLSearchParams(params);
+                    next.set('repair', 'plot');
+                    setPlotReviewRequest(n => n + 1);
+                    setParams(next);
+                    setRescrapeOpen(true);
+                  }}>重新核对简介 ›</button><span className="text-xs">仅打开核对，不会立即覆盖原文</span></div>}
+                </details>
+              ) : <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
                 {detail.plot || detail.plot_summary || '暂无剧情简介'}
-              </p>
+              </p>}
 
               {(chapters?.tags?.length || 0) > 0 ? (
                 <div className="pt-2 space-y-2">
@@ -3024,6 +3053,13 @@ export const DetailPage: React.FC = () => {
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
           <div id="item-files" />
+            <WorkIntent placement="files" itemId={detail.id} onOpenVersion={(sourceId) => {
+              const next = new URLSearchParams(params);
+              next.set('tab', 'files');
+              next.set('via', 'wish');
+              next.set('arrival', String(sourceId));
+              setParams(next);
+            }} />
           <SectionHeader
             title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
             badge={`${findSource || hasSegmentedParts ? playableStreams.length : onlineVersionCount} ${hasSegmentedParts ? '份' : '个'}`}

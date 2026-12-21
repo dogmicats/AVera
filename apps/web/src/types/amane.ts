@@ -296,6 +296,7 @@ export interface ActorDetail {
 }
 
 export interface ItemDetail extends MediaItem {
+  plot_review?: {reason: string; original: string};
   removal_revision?: string;
   needs_scrape?: boolean;
   suggested_number?: string;
@@ -791,6 +792,8 @@ export interface RadarItemMatch {
 }
 
 export interface RadarItem {
+  edition_of?: string;
+  base_owned?: boolean;
   collection?: boolean;
   pick_state?: string;
   pick_reason?: string;

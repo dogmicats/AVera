@@ -960,7 +960,11 @@ def build_compat_router() -> APIRouter:
                 data["chapter_count"] = 0
             from server.ai.subtitles import novel_styles_by_key
             data["has_story"] = ck in novel_styles_by_key(uconn, [ck])
+        from server.scraper.source_checks import review_display
         ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
+        manual = (ov or {}).get("fields") or {}
+        if not any(field in manual for field in ("title", "plot")):
+            review_display(data, dict(row), ck)
         ctx.query_builder.apply_overrides_to_card(data, ov)
         apply_detail_art(ctx, data, row, srcs, principal.user_id, ov, bool(raw_stills))
         return data

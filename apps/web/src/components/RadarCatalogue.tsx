@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
-const names: Record<string, string> = { avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', plugin: '其他来源', library: '仅片库', alert: '仅旧提醒' };
+const names: Record<string, string> = { avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', fanza: 'FANZA 离线', javdatabase: 'JavDatabase', plugin: '其他来源', library: '仅片库', alert: '仅旧提醒' };
 const views: Record<string, string> = {
   all: '全部编号', history: '历史缺片候选', recent: '近期候选', upcoming: '即将发行', owned: '已收普通作品',
   folded: '合集与特殊版本', review: '待核对', undated: '日期待核', ignored: '已排除或暂缓',

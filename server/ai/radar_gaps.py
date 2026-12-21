@@ -1,5 +1,6 @@
 """Actor collection is a read model. Only a specific user click admits a work for picking."""
 import json
+import re
 
 from server.ai.radar_catalogue import directory
 from server.db.connection import utc_now_iso
@@ -15,7 +16,7 @@ def selection(db, uid, name, conn=None):
     return directory(db, uid, name, "all", 0, None, "", "", transaction=conn)
 
 
-def _metadata(conn, uid, name, keys):
+def _metadata(conn, uid, name, keys, hidden=None):
     found = {}
     for table, column in (("personal_works", "fields_json"), ("work_review_cache", "data_json")):
         for key, raw in conn.execute(
@@ -36,7 +37,94 @@ def _metadata(conn, uid, name, keys):
             "SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
             "AND canonical_key IN (SELECT value FROM json_each(?))", args):
         found.pop(key, None)
+        if hidden is not None:
+            hidden.add(key)
     return found
+
+
+def offline_cards(index, entries, hidden):
+    """Fill presentation only. A bundle suggestion never changes ownership or identity."""
+    from server.scraper.r18_index import _image
+    if not callable(getattr(index, "card_records", None)):
+        return {}
+    dates = {r["number"]: r["released"] for r in entries
+             if "r18dev_local" in r.get("sources", ()) and r["number"] not in hidden
+             and r["state"] in (*BUCKET, "owned")}
+    owned = {r["number"] for r in entries if r["state"] == "owned"}
+    facts = {k: v for k, v in index.card_records(dates).items()
+             if k in dates and dates[k] and v.get("release_date", "")[:4] == dates[k][:4]}
+    cards = {}
+    for key, row in facts.items():
+        if key in owned:
+            continue
+        images = [work_records.artwork(_image(row.get(field, "")), key) for field in
+                  ("jacket_full_url", "jacket_thumb_url", "gallery_full_first", "gallery_full_last")]
+        cards[key] = dict(cover=images[0] or images[1], stills=list(filter(None, images[2:])))
+        match = re.fullmatch(r"(?:F|Z|J|SR)?TKT([A-Z]{2,4}-[0-9]{2,5})", key)
+        if not match:
+            continue
+        base = facts.get(match[1])
+        if not base or any(not row.get(k) or row[k] != base.get(k)
+                           for k in ("actress", "maker_id", "release_date", "runtime_mins")):
+            continue
+        plain = str(base.get("title_ja") or "").strip()
+        special = re.sub(r"^【(?:FANZA限定|数量限定)】\s*", "", row.get("title_ja", ""))
+        if len(plain) >= 5 and special.startswith(plain) and "特典" in special[len(plain):]:
+            cards[key]["edition_of"] = match[1]
+            cards[key]["base_owned"] = match[1] in owned
+    return cards
+
+
+def repair_covers(service, uid, name, current):
+    """One manual actor update only. Never place a network request under a DB lock."""
+    from time import monotonic
+    from urllib.parse import urlsplit
+    from server.scraper.adapters import SourceUnavailableError, SourceBlockedError
+    engine = getattr(service, "scraper", None)
+    if not getattr(engine, "_adapters", None):
+        return {}
+    try:
+        rows = selection(service.db, uid, name)["items"]
+    except LookupError:
+        return {}
+    candidates = [r for r in rows if r["state"] in ("recent", "history")
+                  and r["number"] not in current and "r18dev_local" not in r["sources"]
+                  and re.fullmatch(r"[A-Z0-9]{2,8}-[0-9]{2,6}", r["number"])]
+    if not candidates:
+        return {}
+    with service.db.user_db() as c:
+        hidden = set()
+        existing = _metadata(c, uid, name, [r["number"] for r in candidates], hidden)
+        covered = {k for k, in c.execute(
+            "SELECT canonical_key FROM radar_items WHERE user_id=? AND kind='actor' AND actor_key=? "
+            "AND json_valid(meta_json) AND coalesce(json_extract(meta_json,'$.cover_url'),'')<>''",
+            (uid, name))}
+    result = {}
+    deadline, calls, failed = monotonic() + 12, 0, set()
+    for row in candidates:
+        key = row["number"]
+        if key in covered or key in hidden or any(existing.get(key, {}).get(k) for k in ("cover", "poster_url")):
+            continue
+        sid = "avbase" if key[0].isdigit() or key.startswith("SIRO-") else "javbus"
+        adapter = engine._adapters.get(sid)
+        if (not adapter or sid in failed or not adapter.is_enabled() or not adapter.applies_to(key)
+                or not engine.breaker.is_available(sid) or not service._provider_ok(sid)):
+            continue
+        if calls >= 8 or monotonic() >= deadline:
+            break
+        calls += 1
+        try:
+            record = adapter.fetch(key)
+            if (not record or record.number != key or record.canonical_key != key or record.source_id != sid
+                    or record.release_date != row["released"] or name not in record.actors
+                    or urlsplit(record.source_url).path.rstrip("/").split("/")[-1].upper() != key):
+                continue
+            cover = work_records.artwork(record.fanart_url, key) or work_records.artwork(record.poster_url, key)
+            if cover:
+                result[key] = work_records.dumps(dict(cover=cover, stills=[], runtime_sec=0))
+        except (SourceUnavailableError, SourceBlockedError, ValueError, OSError, RuntimeError):
+            failed.add(sid)
+    return result
 
 
 def collection(ctx, uid, follow, alerts, groups):
@@ -46,7 +134,13 @@ def collection(ctx, uid, follow, alerts, groups):
     originals = {item["canonical_key"]: item for item in alerts}
     with ctx.db.user_db() as c:
         keys = [r["number"] for r in entries]
-        meta = _metadata(c, uid, name, keys)
+        hidden = set()
+        reference_keys = [r["number"] for r in data["items"] if r["state"] == "owned"]
+        meta = _metadata(c, uid, name, keys, hidden)
+        hidden.update(k for k, in c.execute(
+            "SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
+            "AND canonical_key IN (SELECT value FROM json_each(?))", (uid, json.dumps(reference_keys))))
+
         deliveries = {}
         for code, state in c.execute(
                 "SELECT canonical_key,state FROM download_tasks WHERE user_id=? "
@@ -57,6 +151,7 @@ def collection(ctx, uid, follow, alerts, groups):
             elif state in WAIT or state in SUBMITTED:
                 deliveries.setdefault(code, "queued")
     tabs = {key: [] for key in ("all", "missing_old", "missing_new", "upcoming", "wanted")}
+    offline = offline_cards(getattr(getattr(ctx, "scraper", None), "r18", None), data["items"], hidden)
     for row in entries:
         key, bucket = row["number"], BUCKET[row["state"]]
         original = originals.get(key, {})
@@ -66,10 +161,12 @@ def collection(ctx, uid, follow, alerts, groups):
         if delivery:
             stage = delivery
         extra = meta.get(key, {})
-        stills = extra.get("stills")
+        fallback = offline.get(key, {})
+        stills = extra.get("stills") or fallback.get("stills")
         art = [work_records.artwork(x, key) for x in stills[:12]] if isinstance(stills, list) else []
         poster = work_records.artwork(extra.get("cover") or extra.get("poster_url"), key)
         seconds = str(extra.get("runtime_sec") or "")
+        poster = poster or fallback.get("cover")
         card = dict(original, number=key, canonical_key=key, actor_key=name, actor_name=name,
                     actor_id=follow["actor_id"], kind="actor", owned=False, bucket=bucket,
                     title=work_records.text(extra.get("title")) or original.get("title") or row["title"],
@@ -78,6 +175,8 @@ def collection(ctx, uid, follow, alerts, groups):
                     cover=original.get("cover") or (ctx.public_image_url(poster) if poster else ""),
                     stills=original.get("stills") or [ctx.public_image_url(x) for x in art if x],
                     state=original.get("state", "new"), pick_state=stage)
+        if fallback.get("edition_of"):
+            card.update(edition_of=fallback["edition_of"], base_owned=fallback["base_owned"])
         if not work_records.valid_key(key) and not delivery:
             card.update(pick_state="uncertain", pick_reason="编号格式待核对，保留完整编号")
         tabs[bucket].append(card)

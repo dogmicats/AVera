@@ -8,6 +8,8 @@ import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 
 export interface WorkIntentProps {
+  placement?: 'summary' | 'hidden-owned' | 'files';
+  onManage?: () => void;
   itemId: number;
   onOpenVersion?: (sourceId: number) => void;
 }
@@ -213,7 +215,7 @@ function formatChoiceError(err: unknown): { message: string; shouldRefresh: bool
   return { message: safeChinese || '提交未成功，已保留当前选择，请稍后重试。', shouldRefresh: false };
 }
 
-export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion }) => {
+export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion, placement, onManage }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { authUser, transportCfg, bossMode, connected, pushToast } = useApp();
@@ -500,6 +502,15 @@ export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion })
   );
 
   // 克制态：普通已有片源且无订阅/等待上下文，仅按需展开「等其他版本」。
+  if (placement === 'files' && !data.owned) return null;
+  if (data.owned && placement && placement !== 'files') {
+    if (placement === 'hidden-owned') return null;
+    const active = jobs.find(j => ['进行中', '排队中', '已暂停'].includes(formatJobState(j.state).label));
+    const hint = hasReviewJob ? '下载需处理' : active ? '下载' + formatJobState(active.state).label
+      : targetArrivedOffline ? '目标版本离线' : hasSavedTarget && !data.target_met ? '等待其他版本' : '';
+    if (!hint) return null;
+    return <button type="button" className="text-xs text-[var(--ink)]" onClick={onManage}>{hint} ›</button>;
+  }
   if (isMinimalOwned) {
     return (
       <section aria-label="版本等待" className="min-w-0">
@@ -651,9 +662,9 @@ export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion })
           <ul className="space-y-1">
             {jobs.map((job, idx) => {
               const st = formatJobState(job.state);
-              const provider = sanitizeText(job.provider);
+              const provider = sanitizeText(job.provider) === 'thunder' ? '迅雷' : sanitizeText(job.provider);
               const mark = sanitizeText(job.target_mark);
-              const prog = formatJobProgress(job.progress);
+              const prog = st.label === '进行中' ? formatJobProgress(job.progress) : '';
               return (
                 <li
                   key={`${String(job.task_id ?? idx)}-${idx}`}

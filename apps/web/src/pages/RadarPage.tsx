@@ -1343,7 +1343,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                         {countText ? ` · ${countText}` : ''}
                         {okTime ? ` · 上次 ${okTime}` : ''}
                         {fetchedText ? ` · ${fetchedText}` : ''}
-                        {entry.meta.coverage?.incremental && ' · 仅核对更新'}
+                        {entry.meta.coverage?.incremental && <span> · 仅核对更新</span>}
                         {entry.meta.lastSources.length > 0 ? ` · 有结果来源：${entry.meta.lastSources.join('、')}` : ''}
                       </span>
                     </li>
@@ -1492,13 +1492,19 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
 }
 
 function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean }) {
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  const urls = [item.cover, ...(item.stills ?? []).slice(0, 2)];
+  const url = urls.find(src => src && !failed.has(src));
   return (
     <span className={`relative grid place-items-center overflow-hidden bg-[var(--bg-root)]/65 ${full ? 'rounded-2xl' : 'aspect-[16/9]'}`}>
-      <span className="col-start-1 row-start-1 font-bold tracking-wider text-[var(--text-dim)]">{item.number}</span>
-      {item.cover && <img key={item.cover} src={transport.resolveMediaUrl(item.cover)} alt={item.number}
-        loading={full ? 'eager' : 'lazy'} onError={e => { e.currentTarget.hidden = true; }}
+      {!url && <span className="px-3 py-10 text-xs text-[var(--text-dim)]">
+        {failed.size ? '图片暂时无法加载' : '暂无封面'}
+      </span>}
+      {/* 换图时整体替换容器，图片被外部包装后也无需从原父级移除 img。 */}
+      {url && <span key={url} className="contents"><img src={transport.resolveMediaUrl(url)} alt={item.number}
+        loading={full ? 'eager' : 'lazy'} onError={() => setFailed(prev => new Set(prev).add(url))}
         className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
-          'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} />}
+          'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} /></span>}
     </span>
   );
 }
@@ -1510,7 +1516,32 @@ const fromPicks = (it: RadarItem) => it.state !== 'wanted' &&
   ['wanted', 'queued', 'verify'].includes(it.pick_state || '');
 const viewWish = (it: RadarItem) => '/library/picks?state=wanted&key=' + encodeURIComponent(it.canonical_key || it.number);
 
-function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
+// 只重建展示网格。版本选择、查询与写操作均留在边界外。
+class RadarGridBoundary extends React.Component<{ children: React.ReactNode }> {
+  state = { failed: false, retried: false };
+
+  static getDerivedStateFromError(error: unknown) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError'
+      && /removeChild|insertBefore/.test(error.message))) throw error;
+    return { failed: true };
+  }
+
+  componentDidCatch() {
+    if (!this.state.retried) this.setState({ failed: false, retried: true });
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm">
+        <span>卡片显示受到干扰，当前筛选和版本选择已保留。若反复出现，请暂停网页翻译或扩展后重试。</span>
+        <GlassCapsule onClick={() => this.setState({ failed: false })}>重新显示卡片</GlassCapsule>
+      </div>
+    );
+  }
+}
+
+export function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   items: RadarItem[];
   noise?: boolean;
   busy: boolean;
@@ -1519,9 +1550,22 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
   copy: (value: string) => void;
 }) {
   const navigate = useNavigate();
+  const [editions, setEditions] = useState<Record<string, string>>({});
+  const groups = new Map<string, RadarItem[]>();
+  for (const item of items) {
+    const code = item.edition_of || item.canonical_key || item.number;
+    const key = JSON.stringify([item.actor_name ?? item.actor_id, item.bucket, code || item.id]);
+    const group = groups.get(key) ?? [];
+    group.push(item);
+    groups.set(key, group);
+  }
   return (
+    <RadarGridBoundary>
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-      {items.map(it => {
+      {[...groups].map(([cardKey, versions]) => {
+        const it = versions.find(v => v.number === editions[cardKey]) ??
+          versions.find(v => v.state === 'wanted' || fromPicks(v)) ??
+          versions.find(v => !v.edition_of) ?? versions[0];
         const wanted = it.state === 'wanted' || fromPicks(it);
         const pickLabels: Record<string,string> = {
           queued: '已有任务', verify: '回执待核对', unlisted: '尚未进入挑选', ignored: '此前已跳过', uncertain: '待核对',
@@ -1533,7 +1577,6 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
           : it.bucket === 'upcoming' ? ['即将发售', 'bg-[var(--soft)] text-[var(--ink)]']
           : it.bucket === 'missing_new' ? ['新作未收', 'bg-[var(--accent)] text-[var(--on-accent)]']
           : [it.owned ? '已入库' : '待补档', 'bg-[var(--bg-root)]/75'];
-        const cardKey = it.canonical_key || it.number || `${it.actor_id}-${it.id ?? ''}`;
         const metaText = [
           hitBadges.length === 0 ? actorLabel : '',
           it.runtime && it.runtime > 0 ? `${it.runtime} 分钟` : '',
@@ -1543,7 +1586,7 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
           <article key={cardKey} className={`glass-card flex flex-col overflow-hidden ${wanted ? 'ring-1 ring-[var(--ink)]' : ''}`}>
             <button aria-haspopup="dialog" className="group w-full flex-1 text-left cursor-pointer" onClick={() => preview(it)}>
               <span className="block relative">
-                <RadarCover item={it} />
+                <RadarCover key={it.number} item={it} />
                 <span className={`absolute top-3 left-3 max-w-[75%] truncate rounded-full px-2.5 py-1 text-xs font-semibold shadow-lg backdrop-blur-md ${color}`}>{badge}</span>
                 {wanted && <span className="absolute top-3 right-3 text-[var(--ink)] rounded-full bg-[var(--bg-root)]/75 px-2">♥</span>}
                 <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[var(--bg-root)]/90 to-transparent pt-10 p-3 flex items-end justify-between gap-2 tabular-nums">
@@ -1583,10 +1626,21 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
                 )}
               </span>
             </button>
-            <div className="flex gap-1.5 p-3">
-              {canChoose(it) && <GlassCapsule size="sm" active disabled={busy}
-                aria-label={`挑选 ${it.number}`} onClick={() => change(it, 'pick')}>挑选</GlassCapsule>}
-              <GlassCapsule size="sm" className="flex-1" active={wanted} disabled={busy || it.pick_state === 'uncertain'}
+            {it.base_owned && <span className="px-3 pt-2 text-xs text-[var(--gold)]">普通版 {it.edition_of} 已收录</span>}
+            {versions.length > 1 && <label className="mx-3 mt-2 flex flex-col gap-1 text-xs">
+              <span className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"><span className="shrink-0 text-[var(--text-dim)]">{versions.length} 个版本</span><span className="min-w-0 break-all font-medium text-[var(--text-primary)]">当前：{it.number} · {it.edition_of ? '附赠版' : '普通版'}</span></span>
+              <select aria-label="切换作品版本" value={it.number} disabled={busy}
+                className="w-full min-w-0 rounded-lg bg-[var(--card)] p-2"
+                onChange={e => setEditions({...editions, [cardKey]:e.target.value})}>
+                {versions.map(v => <option key={v.number} value={v.number}>
+                  {v.number} · {v.edition_of ? '附赠版' : '普通版'}{v.state === 'wanted' ? ' · 已想看' : ''}
+                </option>)}
+              </select>
+            </label>}
+            <div className="flex flex-wrap gap-1.5 p-3">
+              {canChoose(it) && <GlassCapsule size="sm" active disabled={busy} className="min-w-0 max-w-full"
+                aria-label={`挑选 ${it.number}`} onClick={() => change(it, 'pick')}><span className="block truncate">{versions.length > 1 ? `挑选 ${it.number}` : '挑选'}</span></GlassCapsule>}
+              <GlassCapsule size="sm" className="min-w-[5.5rem] flex-1" active={wanted} disabled={busy || it.pick_state === 'uncertain'}
                 onClick={() => !noise && fromPicks(it) ? navigate(viewWish(it)) : change(it, noise ? 'legit' : wanted ? 'new' : 'wanted')}>
                 {noise ? '标为正片' : fromPicks(it) ? '查看想看' : wanted ? '♥ 想看' : '♡ 想看'}
               </GlassCapsule>
@@ -1597,6 +1651,7 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
         );
       })}
     </div>
+    </RadarGridBoundary>
   );
 }
 
@@ -5648,7 +5703,7 @@ export const RadarPage: React.FC = () => {
             : radarItems.length ? <>
                 <CinemaGrid items={collection ? radarItems.slice(0, visibleCards) : radarItems} {...gridProps} />
                 {collection && radarItems.length > visibleCards && <div className="flex justify-center">
-                  <GlassCapsule onClick={() => setVisibleCards(n => n + 36)}>加载更多 · 已显示 {visibleCards} / {radarItems.length}</GlassCapsule>
+                  <GlassCapsule onClick={() => setVisibleCards(n => n + 36)}>加载更多 · 已加载 {visibleCards} / {radarItems.length} 个编号</GlassCapsule>
                 </div>}
               </>
             : collection && !radarFailed && !isScopeSyncing ? <EmptyGlassState icon={<RadarIcon className="size-6" />}
@@ -5781,7 +5836,7 @@ export const RadarPage: React.FC = () => {
                 {[preview.release_date, preview.runtime ? `${preview.runtime} 分钟` : ''].filter(Boolean).join(' · ')}
               </span>}>
               <div className="space-y-4">
-                <RadarCover item={preview} full />
+                <RadarCover key={preview.number} item={preview} full />
                 <div className="space-y-2">
                   <h3 className="font-semibold leading-relaxed break-words">{preview.title || preview.number}</h3>
                   {preview.pick_state === 'folded_compilation' && <GlassCapsule size="sm" onClick={() => {

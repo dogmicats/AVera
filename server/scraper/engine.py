@@ -76,6 +76,8 @@ class ScraperEngine:
         self.translator = translator
         self.r18 = OfflineR18(db, proxy_router)
         self.registry = FieldRegistry()
+        from server.scraper.source_policy import SourcePolicy
+        self.policy = SourcePolicy()
         self.breaker = SourceCircuitBreaker(db)
         self.affix = AffixLearner(db)
         self.normalizer = CanonicalNormalizer(rules)
@@ -104,7 +106,10 @@ class ScraperEngine:
         if row["expires_at"] and row["expires_at"] < now:
             return None
         try:
-            return ScrapedRawRecord.from_dict(json.loads(row["payload_json"]))
+            rec = ScrapedRawRecord.from_dict(json.loads(row["payload_json"]))
+            if rec.source_id == source_id and rec.canonical_key == canonical_key and rec.number in ("", canonical_key):
+                return rec
+            return None
         except Exception:
             return None
 
@@ -243,7 +248,7 @@ class ScraperEngine:
         if pfx_m and pfx_m.group(1).upper() in self._load_learned_giga_prefixes():
             hinted.add("giga")
 
-        for src_id, adapter in self._adapters.items():
+        for src_id, adapter in list(self._adapters.items()):
             if only_sources and src_id not in only_sources:
                 continue
             if adapter.tier not in tiers:
@@ -304,20 +309,31 @@ class ScraperEngine:
                     rec = adapter.fetch(canonical_key, force_apply=True)  # type: ignore[call-arg]
                 else:
                     rec = adapter.fetch(canonical_key)
+                if rec and (rec.canonical_key != canonical_key or rec.source_id != src_id
+                            or rec.number not in ("", canonical_key)):
+                    raise ValueError("来源返回的作品编号不符，已跳过")
                 return src_id, adapter, rec, int(round((time.perf_counter() - t0) * 1000)), None
             except Exception as exc:
                 return src_id, adapter, None, int(round((time.perf_counter() - t0) * 1000)), exc
 
-        # Run sequentially under mock transport for deterministic tests; concurrently on live network for <3s Tier 0
+        # Keep mock runs deterministic. Even one live automatic lookup needs a deadline.
         results: list[tuple[str, BaseScraperAdapter, Any, int, Exception | None]] = []
-        if self._transport is not None or len(to_fetch) <= 1:
+        if self._transport is not None or not to_fetch:
             for src_id, adapter in to_fetch:
                 results.append(_run_one(src_id, adapter))
         else:
-            with ThreadPoolExecutor(max_workers=min(5, len(to_fetch))) as pool:
-                futs = [pool.submit(_run_one, sid, ad) for sid, ad in to_fetch]
-                for fut in as_completed(futs):
-                    results.append(fut.result())
+            if not only_sources and cache_results:
+                results, deferred = self.policy.fetch(to_fetch, _run_one, canonical_key)
+                for sid in deferred:
+                    telemetry.append(dict(source_id=sid, status="deferred", from_cache=False, latency_ms=0,
+                                          tier=dict(to_fetch)[sid].tier, channel="scraper_proxy"))
+                    if not records and not any(r[2] for r in results):
+                        errors[sid] = "本轮未能完成查询，保留现有资料"
+            else:
+                with ThreadPoolExecutor(max_workers=min(5, len(to_fetch))) as pool:
+                    futs = [pool.submit(_run_one, sid, ad) for sid, ad in to_fetch]
+                    for fut in as_completed(futs):
+                        results.append(fut.result())
 
         silent_miss_sources: list[str] = []
         for src_id, adapter, rec, latency_ms, exc in results:
@@ -709,7 +725,7 @@ class ScraperEngine:
             blocked_sources = [
                 sid for sid, err in errors.items()
                 if self.breaker.is_suspect_changed(sid)
-                or any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out", "改版"))
+                or any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out", "改版", "本轮未能完成"))
             ]
             # Only classify as SOURCES_BLOCKED when NO healthy source completed a normal lookup
             if blocked_sources and not healthy_miss_sources:
@@ -896,11 +912,14 @@ class ScraperEngine:
             ).fetchall()
         for r in rows:
             try:
-                records[r["source_id"]] = ScrapedRawRecord.from_dict(json.loads(r["payload_json"]))
+                rec = ScrapedRawRecord.from_dict(json.loads(r["payload_json"]))
+                if (rec.source_id == r["source_id"] and rec.canonical_key == canonical_key
+                        and rec.number in ("", canonical_key)):
+                    records[r["source_id"]] = rec
             except Exception:
                 continue
         if not records:
-            return {"ok": False, "canonical_key": canonical_key, "detail": "原始抓取缓存为空，无法零请求重算"}
+            return {"ok": False, "canonical_key": canonical_key, "detail": "没有与该作品匹配的有效缓存，请重新刮削"}
         merged = self.normalizer.merge_records(canonical_key, records)
         if persist:
             with self.db.catalog_db() as conn:

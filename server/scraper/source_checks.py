@@ -1,4 +1,5 @@
 """Validate source evidence before selecting fields, including legacy cache hits."""
+import json
 import re
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
@@ -70,7 +71,6 @@ def jav321_plot(html, title, key):
 
 def structured_plot(html, title, key):
     """A related movie's description must not become this movie's synopsis."""
-    import json
     compact = lambda x: re.sub(r"[-\s_]", "", str(x)).upper()
     for script in re.findall(r"""<script\b[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
                              html, re.I | re.S):
@@ -90,3 +90,46 @@ def structured_plot(html, title, key):
                     and "<" not in text and not risky_plot(text.strip(), title, key)):
                 return text.strip()
     return ""
+
+
+def retail_title(title):
+    """Keep the untouched sale title in raw evidence. Never strip edition/VR markers."""
+    text = re.sub(r"^【FANZA限定】\s*", "", title, flags=re.I)
+    if text == title:
+        return title
+    text = re.sub(r"(?<=[。！!？?])\s*(?:生写真(?:与|和|＆|&|と)(?:内裤套装|パンティーセット))\s*$", "", text)
+    return text.strip() or title
+
+
+def safe_facts(data, key):
+    """Only automatic evidence passes here, never manual overrides."""
+    if not data:
+        return data
+    data = dict(data)
+    title = str(data.get("title") or "")
+    original = str(data.get("original_title") or "")
+    if data.get("plot") and risky_plot(str(data["plot"]), original if "VR" in original.upper() else title, key):
+        data.pop("plot")
+    if title:
+        data["title"] = retail_title(title)
+    return data
+
+
+def review_display(data, row, key):
+    """Read-only correction, before personal overrides. Keep disputed text for review."""
+    try:
+        locked = json.loads(row.get("locked_fields_json") or "[]")
+    except (ValueError, TypeError):
+        return
+    if not isinstance(locked, list) or not all(isinstance(k, str) for k in locked):
+        return
+    title = row.get("title") or ""
+    if "title" not in locked and retail_title(title) != title:
+        for field in ("title", "display_title"):
+            if data.get(field) == title:
+                data[field] = retail_title(title)
+    plot = row.get("plot") or ""
+    if ("plot" not in locked and plot.startswith("【VR】")
+            and "VR" not in (title + (row.get("original_title") or "")).upper()):
+        data["plot_review"] = {"reason": "简介标注 VR，与标题不符，需核对版本。", "original": plot}
+        data["plot"] = ""

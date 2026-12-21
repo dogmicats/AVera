@@ -750,6 +750,10 @@ export async function speedTestScraperMirrors(source = 'all', autoSwitch = true)
   });
 }
 
+export async function enableNewScraperSources(): Promise<{enabled: string[]}> {
+  return transport.request('/api/v1/scraper/sources/enable-new', { method: 'POST' });
+}
+
 export async function updateScraperSourceConfig(
   sourceId: string,
   patch: { enabled?: boolean; domains?: string[]; channel?: string },

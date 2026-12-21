@@ -114,6 +114,15 @@ class OfflineR18:
     def ready(self):
         return bool(self._total) and not self.root.is_symlink() and self.index.is_file() and not self.index.is_symlink()
 
+    def card_records(self, keys):
+        if not keys or not self.ready:
+            return {}
+        try:
+            return index.card_records(self.index, keys)
+        except (OSError, sqlite3.Error, ValueError, IndexError, KeyError):
+            # A concurrent index replacement must not blank the catalogue.
+            return {}
+
     def lookup(self, code: str):
         with self._lock:
             if not self.ready:

@@ -65,6 +65,20 @@ class RulePackManager:
 
                     # Preserve user settings, including custom domains and priority order.
                     for source_id, config in builtin["sources"].items():
+                        if source_id.startswith("official_") or source_id == "javdatabase":
+                            # Upgrade never opts an existing library into contacting new hosts.
+                            if source_id not in sources:
+                                sources[source_id] = dict(config, enabled=False, pending_opt_in=True)
+                                continue
+                            current = sources[source_id]
+                            # Replace only the unmodified preview routes. Custom settings survive.
+                            if loaded["version"] == "2026.12.21.1":
+                                old = {"official_mvg": ["MIAA", "MIMK"], "official_rookie": ["ROE", "RKI"]}
+                                if source_id in old and current.get("route_prefixes") == old[source_id]:
+                                    current["route_prefixes"] = config["route_prefixes"]
+                                if source_id in ("official_madonna", "official_wanz") and current.get(
+                                        "domains") == [config["domains"][0].replace("https://", "https://www.")]:
+                                    current["domains"] = config["domains"]
                         existing_src = sources.setdefault(source_id, config)
                         # Additively merge newly added built-in brand route_prefixes (e.g. expanded GIGA series)
                         builtin_pfxs = config.get("route_prefixes")

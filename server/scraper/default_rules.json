@@ -1,8 +1,170 @@
 {
   "schema_version": 1,
   "pack_name": "avera-official-default",
-  "version": "2026.12.20.1",
+  "version": "2026.12.21.2",
   "sources": {
+    "official_madonna": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://madonna-av.com"
+      ],
+      "route_prefixes": [
+        "JUR",
+        "JUQ",
+        "JUL",
+        "JUX",
+        "JUC",
+        "JUSD",
+        "ROE"
+      ],
+      "label": "MADONNA 官网"
+    },
+    "official_moodyz": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://moodyz.com"
+      ],
+      "route_prefixes": [
+        "MIDE",
+        "MIDV",
+        "MIFD",
+        "MIAA",
+        "MIMK"
+      ],
+      "label": "MOODYZ 官网"
+    },
+    "official_s1": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://s1s1s1.com"
+      ],
+      "route_prefixes": [
+        "SONE",
+        "SSIS",
+        "SSNI",
+        "SNIS"
+      ],
+      "label": "S1 官网"
+    },
+    "official_attackers": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://attackers.net"
+      ],
+      "route_prefixes": [
+        "ADN",
+        "ATID"
+      ],
+      "label": "ATTACKERS 官网"
+    },
+    "official_ideapocket": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://ideapocket.com"
+      ],
+      "route_prefixes": [
+        "IPX",
+        "IPZZ",
+        "IPZ"
+      ],
+      "label": "IDEAPOCKET 官网"
+    },
+    "official_premium": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://premium-beauty.com"
+      ],
+      "route_prefixes": [
+        "PRED",
+        "PGD"
+      ],
+      "label": "PREMIUM 官网"
+    },
+    "official_honnaka": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://honnaka.jp"
+      ],
+      "route_prefixes": [
+        "HMN",
+        "HND"
+      ],
+      "label": "HONNAKA 官网"
+    },
+    "official_wanz": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://wanz-factory.com"
+      ],
+      "route_prefixes": [
+        "WAAA",
+        "WANZ"
+      ],
+      "label": "WANZ 官网"
+    },
+    "official_kawaii": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://kawaiikawaii.jp"
+      ],
+      "route_prefixes": [
+        "CAWD",
+        "KAWD"
+      ],
+      "label": "KAWAII 官网"
+    },
+    "official_mvg": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://mvg.jp"
+      ],
+      "route_prefixes": [
+        "MVSD",
+        "MVBD"
+      ],
+      "label": "MVG 官网"
+    },
+    "official_das": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://dasdas.jp"
+      ],
+      "route_prefixes": [
+        "DASS",
+        "DASD"
+      ],
+      "label": "DAS 官网"
+    },
+    "official_rookie": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://rookie-av.jp"
+      ],
+      "route_prefixes": [
+        "RKI",
+        "RBB"
+      ],
+      "label": "ROOKIE 官网"
+    },
+    "javdatabase": {
+      "enabled": true,
+      "tier": 1,
+      "domains": ["https://www.javdatabase.com"],
+      "route_regex": "^[A-Z]{2,8}-[0-9]{2,6}$",
+      "label": "JavDatabase（影片资料与演员目录）"
+    },
     "javdb": {
       "enabled": true,
       "tier": 0,

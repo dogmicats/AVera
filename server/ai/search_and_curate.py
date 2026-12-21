@@ -2075,7 +2075,22 @@ class SearchAndCurateService:
             batches.extend(self._fetch_plugin_radar_actor(ak, candidate_names))
         # Preserve each site's actual dates before an enrichment or another site fills gaps.
         from server.ai.radar_catalogue import capture
-        sample["_rows"] = capture(batches, getattr(getattr(self, "scraper", None), "r18", None), conflicts)
+        # Additional local catalogue evidence is visible to the user only. Never
+        # feed imports into the release notification / automatic selection path.
+        from server.ai.fanza_catalogue import from_snapshot
+        anchors = {r.get("number") for lane in batches for r in lane or [] if isinstance(r, dict)}
+        anchors.intersection_update(local_nums or ())
+        anchors.difference_update(conflicts)
+        extra, issue = from_snapshot(ak, anchors) if first else ([], "")
+        if issue:
+            sample["problems"]["fanza"] = issue
+            sample["statuses"]["fanza"] = "unavailable"
+        elif extra:
+            sample["statuses"]["fanza"] = "checked"
+        from server.ai.fanza_catalogue import read_directory
+        secondary = read_directory(self, ak, anchors, cursor, first, sample, continuations)
+        sample["_card_only"] = {row["number"]: row for row in secondary if row.get("cover")}
+        sample["_rows"] = capture([*batches, extra, secondary], getattr(getattr(self, "scraper", None), "r18", None), conflicts)
         items = [item for item in self._merge_actor_release_sources(*batches)
                  if item["number"] not in conflicts]
         if continuations:
@@ -2152,6 +2167,12 @@ class SearchAndCurateService:
                 store(conn, uid, target, rule["_catalogue"], now)
                 if rule.get("_card_media"):
                     store_media(conn, uid, target, rule["_card_media"])
+            if kind == "actor" and rule.get("_gap_covers"):
+                conn.executemany(
+                    "INSERT OR IGNORE INTO radar_card_media(user_id,target,number,data_json) "
+                    "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM personal_hidden_metadata "
+                    "WHERE user_id=? AND canonical_key=?)",
+                    ((uid, target, key, media, uid, key) for key, media in rule.pop("_gap_covers").items()))
             # Partial results are usable, but not a new recovery point.
             conn.execute(
                 "INSERT INTO radar_checks(user_id,kind,target_value,last_attempt,last_sync,last_status,last_error,"
@@ -2406,7 +2427,7 @@ class SearchAndCurateService:
                 if not bootstrap or before:
                     scope["_previous"] = dict(prior, _explicit_full=mode == "full" or bootstrap)
                 if bootstrap and not before:
-                    for lane in ("avbase", "javdb", "javbus"):
+                    for lane in ("avbase", "javdb", "javbus", "javdatabase"):
                         scope.pop(lane, None)
                 for source in ("avbase", "javdb", "javbus"):
                     if source in scope and not isinstance(scope[source],dict):
@@ -2600,15 +2621,25 @@ class SearchAndCurateService:
             if scan:
                 scan.added += added
                 sub_rule["_catalogue"] = scope.get("_sample", {}).pop("_rows", [])
+                for code, site, *_ in sub_rule["_catalogue"]:
+                    if site in ("fanza", "javdatabase"):
+                        scan.counts.setdefault(site, set()).add(code)
                 from server.ai.radar_catalogue import card_media
                 sub_rule["_card_media"] = card_media(found, sub_rule["_catalogue"])
+                secondary = scope.get("_sample", {}).pop("_card_only", {})
+                supplemental = card_media(secondary, sub_rule["_catalogue"])
+                for key, media in supplemental.items():
+                    sub_rule["_card_media"].setdefault(key, media)
+                if sub_rule.pop("_fill_card_media", False):
+                    from server.ai.radar_gaps import repair_covers
+                    sub_rule["_gap_covers"] = repair_covers(self, user_id, actor, sub_rule["_card_media"])
                 report = scan.finish(scope, error)
                 report["catalogue_v1"] = True
                 if prior.get("card_media_v1") or (not before and (fill_media or not previous)):
                     report["card_media_v1"] = True
                 report["prefix_missing"] = prefix_missing
                 more = report["phase"] == "continuing"
-                self._record_radar_poll(sub_rule, user_id, len(scan.seen), error, scan.added, set(scan.counts))
+                self._record_radar_poll(sub_rule, user_id, report["unique"], error, scan.added, set(scan.counts))
             else:
                 self._record_radar_poll(sub_rule, user_id, len(found), error, added, sources)
 

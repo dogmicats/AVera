@@ -1531,6 +1531,127 @@ class MetaTubeAdapter(BaseScraperAdapter):
         )
 
 
+RE_TITLE = re.compile(r'<h2[^>]*class="[^"]*p-workPage__title[^"]*"[^>]*>(.*?)</h2>', re.S)
+RE_PLOT = re.compile(r'<p[^>]*class="[^"]*p-workPage__text[^"]*"[^>]*>(.*?)</p>', re.S)
+
+
+def parse_official(html: str) -> tuple[str, str]:
+    """返回 (标题, 日文剧情). 模板不认识时返回空串, 由上层记 empty."""
+    mt = RE_TITLE.search(html)
+    mp = RE_PLOT.search(html)
+    title = _strip_tags(mt.group(1)) if mt else ""
+    plot = _strip_tags(mp.group(1)) if mp else ""
+    return title, plot
+
+
+class JavDatabaseAdapter(BaseScraperAdapter):
+    source_id = "javdatabase"
+    tier = 1
+
+    def product(self, key):
+        from urllib.parse import urlsplit
+        if not self.applies_to(key):
+            return None, set()
+        base = self.source_config()["domains"][0].rstrip("/")
+        url = base + "/movies/" + key.lower() + "/"
+        res = self._get(url, timeout=5)
+        page = res.text
+        if (str(res.url) != url or not re.search(
+                r'<link rel="canonical"\s+href="' + re.escape(url) + r'"', page, re.I)):
+            return None, set()
+
+        def field(label):
+            found = re.search(r"<b>" + label + r":\s*</b>(.*?)</p>", page, re.I | re.S)
+            return _strip_tags(found.group(1)).strip() if found else ""
+
+        title = field("Title")
+        if field("DVD ID").upper() != key or not title:
+            return None, set()
+        runtime = re.fullmatch(r"(\d{1,3}) min\.?", field("Runtime"))
+        art = re.search(r'<meta property="og:image" content="([^"]+)"', page)
+        cover = art.group(1) if art and urlsplit(art.group(1)).netloc in (
+            "pics.dmm.co.jp", "pics.dmm.com") and art.group(1).startswith("https://") else ""
+        links = set(re.findall(re.escape(base) + r'/idols/([a-z0-9-]+)/"', page))
+        return ScrapedRawRecord(self.source_id, key, number=key, title=title,
+                                release_date=field("Release Date"), studio=field("Studio"),
+                                runtime_sec=int(runtime[1]) * 60 if runtime else 0,
+                                fanart_url=cover, source_url=self._source_url(url)), links
+
+    def fetch(self, canonical_key):
+        return self.product(canonical_key)[0]
+
+    def directory(self, slug, name, page):
+        if not re.fullmatch("[a-z0-9-]{1,96}", slug) or not 1 <= page <= 200:
+            raise ValueError("演员标识或页码无效")
+        base = self.source_config()["domains"][0].rstrip("/")
+        url = base + "/idols/" + slug + "/"
+        target = url + (f"?ipage={page}" if page > 1 else "")
+        result = self._get(target, timeout=5)
+        html = result.text
+        names = re.findall(r"<b>JP:</b>\s*([^<]+)", html)
+        if (str(result.url) != target or len(names) != 1 or names[0].rstrip(" -\t") != name
+                or not re.search(r'<link rel="canonical"\s+href="' + re.escape(target) + r'"', html, re.I)):
+            raise ValueError("同名演员，需确认身份")
+        cards = re.split(r'<p class="display-6 pcard">', html)[1:]
+        cards = [c for c in cards if c.lstrip().startswith('<a href="' + base + '/movies/')]
+        items = {}
+        for chunk in cards:
+            card = chunk.split("<!-- card-body -->", 1)[0]
+            links = re.findall(r'<a href="' + re.escape(base) +
+                               r'/movies/([a-z]+-[0-9]+)/" class="cut-text">\s*([^<]+)</a>', card)
+            if not links:
+                continue
+            key = links[0][0].upper()
+            if key != links[0][1].strip().upper() or len({link for link, _ in links}) != 1:
+                continue
+            date_match = re.search(r"\b(20\d\d-\d\d-\d\d)\b", _strip_tags(card))
+            from server.ingest.work_records import artwork
+            covers = re.findall(r'<a href="' + re.escape(base + "/movies/" + key.lower() + "/")
+                                + r'">\s*<img src="([^"]+)"', card)
+            cover = artwork(covers[0], key) if len(covers) == 1 else ""
+            items[key] = dict(number=key, cover=cover, title=_strip_tags(links[-1][1]).strip() if len(links)>1 else key,
+                              release_date=date_match[1] if date_match else "", source=self.source_id)
+        if not items:
+            raise ValueError("演员目录项目需核对")
+        return list(items.values()), f'href="{url}?ipage={page+1}"' in html, len(cards) - len(items)
+
+
+class BrandOfficialAdapter(BaseScraperAdapter):
+    """Amane manufacturer template. Never use a fuzzy match or a search result."""
+    tier = 1
+
+    def __init__(self, source_id, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.source_id = source_id
+
+    def fetch(self, canonical_key):
+        from urllib.parse import urlsplit
+        from server.scraper.source_checks import risky_plot
+        if not self.applies_to(canonical_key) or not re.fullmatch(r"[A-Z]+-[0-9]+", canonical_key):
+            return None
+        slug = canonical_key.lower().replace("-", "")
+        path = "/works/detail/" + slug
+        domain = self.source_config()["domains"][0].rstrip("/")
+        response = self._get(domain + path, timeout=5.0)
+        final = urlsplit(str(response.url))
+        if final.hostname != urlsplit(domain).hostname or final.path.rstrip("/") != path:
+            return None
+        text = response.text
+        title, plot = parse_official(text)
+        # Require the page itself to identify this exact product too.
+        codes = re.findall(r'(?i)/works/detail/([a-z]+[0-9]+)', ' '.join(
+            tag for tag in re.findall(r"(?i)<(?:link|meta)\b[^>]*>", text)
+            if re.search(r"""(?i)["'](?:canonical|og:url)["']""", tag)))
+        codes.extend(re.findall(r"(?i)<span\b[^>]*>\s*DVD\s*</span>\s*([a-z]+[0-9]+)\s*</p>", text))
+        if not title or not codes or {c.lower() for c in codes} != {slug}:
+            return None
+        if risky_plot(plot, title, canonical_key):
+            plot = ""
+        return ScrapedRawRecord(self.source_id, canonical_key, number=canonical_key, title=title,
+                                original_title=title, plot=plot, verified_synopsis=bool(plot),
+                                source_url=self._source_url(str(response.url)))
+
+
 def build_default_adapters(
     rules: RulePackManager,
     proxy_router: ProxyRouter,
@@ -1540,6 +1661,7 @@ def build_default_adapters(
     """Instantiate built-in MIT adapters in deterministic scheduling order."""
     return [
         JavDBAdapter(rules, proxy_router, transport=transport),
+        JavDatabaseAdapter(rules, proxy_router, transport=transport),
         JavBusAdapter(rules, proxy_router, transport=transport),
         Jav321Adapter(rules, proxy_router, transport=transport),
         AVBaseAdapter(rules, proxy_router, transport=transport),
@@ -1557,4 +1679,6 @@ def build_default_adapters(
         TokyoHotAdapter(rules, proxy_router, transport=transport),
         HeyzoAdapter(rules, proxy_router, transport=transport),
         MetaTubeAdapter(rules, proxy_router, transport=transport),
+        *(BrandOfficialAdapter(sid, rules, proxy_router, transport=transport)
+          for sid in rules.active["sources"] if sid.startswith("official_")),
     ]

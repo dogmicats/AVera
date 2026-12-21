@@ -84,7 +84,9 @@ def store_media(conn, uid, target, media):
     conn.executemany(
         "INSERT INTO radar_card_media(user_id,target,number,data_json) VALUES(?,?,?,?) "
         "ON CONFLICT(user_id,target,number) DO UPDATE SET data_json=excluded.data_json "
-        "WHERE data_json<>excluded.data_json AND json_array_length(excluded.data_json,'$.stills')"
+        "WHERE data_json<>excluded.data_json AND ("
+        "json_extract(excluded.data_json,'$.cover') NOT LIKE 'https://www.javdatabase.com/covers/thumb/%' "
+        "OR coalesce(json_extract(data_json,'$.cover'),'')='') AND json_array_length(excluded.data_json,'$.stills')"
         ">=json_array_length(data_json,'$.stills')",
         ((uid, target, key, raw) for key, raw in media.items()))
 
