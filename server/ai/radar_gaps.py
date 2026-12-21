@@ -1,0 +1,150 @@
+"""Actor collection is a read model. Only a specific user click admits a work for picking."""
+import json
+
+from server.ai.radar_catalogue import directory
+from server.db.connection import utc_now_iso
+from server.db.number_alias import expand, sibling
+from server.downloads.queue import REVIEW, SUBMITTED, WAIT
+from server.ingest import work_cards, work_index, work_records
+from server.ingest.pool import apply_radar_choice
+
+BUCKET = {"history": "missing_old", "recent": "missing_new", "upcoming": "upcoming"}
+
+
+def selection(db, uid, name, conn=None):
+    return directory(db, uid, name, "all", 0, None, "", "", transaction=conn)
+
+
+def _metadata(conn, uid, name, keys):
+    found = {}
+    for table, column in (("personal_works", "fields_json"), ("work_review_cache", "data_json")):
+        for key, raw in conn.execute(
+                f"SELECT canonical_key,{column} FROM {table} WHERE user_id=? "
+                "AND canonical_key IN (SELECT value FROM json_each(?))", (uid, json.dumps(keys))):
+            data = work_cards.loads(raw)
+            if isinstance(data, dict):
+                entry = found.setdefault(key, {})
+                for field in ("cover", "poster_url", "stills", "runtime_sec", "title"):
+                    if not entry.get(field) and data.get(field):
+                        entry[field] = data[field]
+    args = (uid, json.dumps(keys))
+    for key, raw in conn.execute(
+            "SELECT number,data_json FROM radar_card_media WHERE user_id=? "
+            "AND number IN (SELECT value FROM json_each(?)) AND target=?", (*args, name)):
+        found[key] = {**work_cards.loads(raw), **found.get(key, {})}
+    for (key,) in conn.execute(
+            "SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
+            "AND canonical_key IN (SELECT value FROM json_each(?))", args):
+        found.pop(key, None)
+    return found
+
+
+def collection(ctx, uid, follow, alerts, groups):
+    name = follow["actor_name"]
+    data = selection(ctx.db, uid, name)
+    entries = [r for r in data["items"] if r["state"] in BUCKET]
+    originals = {item["canonical_key"]: item for item in alerts}
+    with ctx.db.user_db() as c:
+        keys = [r["number"] for r in entries]
+        meta = _metadata(c, uid, name, keys)
+        deliveries = {}
+        for code, state in c.execute(
+                "SELECT canonical_key,state FROM download_tasks WHERE user_id=? "
+                "AND canonical_key IN (SELECT value FROM json_each(?)) AND state!='cancelled'",
+                (uid, json.dumps(sorted(expand(keys))))):
+            if state in REVIEW or state == "completed":
+                deliveries[code] = "verify"
+            elif state in WAIT or state in SUBMITTED:
+                deliveries.setdefault(code, "queued")
+    tabs = {key: [] for key in ("all", "missing_old", "missing_new", "upcoming", "wanted")}
+    for row in entries:
+        key, bucket = row["number"], BUCKET[row["state"]]
+        original = originals.get(key, {})
+        group = groups.get(key)
+        stage = (group.history or group.state) if group else "unlisted"
+        delivery = deliveries.get(key) or deliveries.get(sibling(key))
+        if delivery:
+            stage = delivery
+        extra = meta.get(key, {})
+        stills = extra.get("stills")
+        art = [work_records.artwork(x, key) for x in stills[:12]] if isinstance(stills, list) else []
+        poster = work_records.artwork(extra.get("cover") or extra.get("poster_url"), key)
+        seconds = str(extra.get("runtime_sec") or "")
+        card = dict(original, number=key, canonical_key=key, actor_key=name, actor_name=name,
+                    actor_id=follow["actor_id"], kind="actor", owned=False, bucket=bucket,
+                    title=work_records.text(extra.get("title")) or original.get("title") or row["title"],
+                    release_date=row["released"], collection=True,
+                    runtime=original.get("runtime") or (int(seconds) // 60 if seconds.isascii() and seconds.isdigit() and len(seconds) < 8 else 0),
+                    cover=original.get("cover") or (ctx.public_image_url(poster) if poster else ""),
+                    stills=original.get("stills") or [ctx.public_image_url(x) for x in art if x],
+                    state=original.get("state", "new"), pick_state=stage)
+        if not work_records.valid_key(key) and not delivery:
+            card.update(pick_state="uncertain", pick_reason="编号格式待核对，保留完整编号")
+        tabs[bucket].append(card)
+        if bucket != "upcoming":
+            tabs["all"].append(card)
+        if card["state"] == "wanted" or stage in ("wanted", "queued", "verify"):
+            tabs["wanted"].append(card)
+    owned = data["counts"]["owned"]
+    follow.update(owned_count=owned, missing_count=len(tabs["all"]), total_count=data["released_regular"])
+    return tabs, dict(owned=owned, total=data["released_regular"], baseline=data["baseline"],
+                      review=data["counts"]["review"] + data["counts"]["undated"], folded=data["counts"]["folded"])
+
+
+def admit(ctx, uid, name, key, action):
+    """No auto-push, source requests or task writes. Recheck under the same lock as the choice."""
+    if action not in ("pick", "new", "wanted", "ignored") or not name or not key or len(key) > 80:
+        raise ValueError("请选择一部作品后重试。")
+    if action != "ignored" and not work_records.valid_key(key):
+        raise ValueError("编号需要核对，未加入挑选。")
+    keys = expand({key})
+    prior = ctx.plugins.review_history(uid, keys)
+    with ctx.db.user_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM users WHERE id=? AND is_disabled=0", (uid,)).fetchone():
+            raise LookupError
+        data = selection(ctx.db, uid, name, c)
+        item = next((i for i in data["items"] if i["number"] == key), None)
+        if not item or item["state"] not in BUCKET or item["owned"]:
+            raise ValueError("这部作品已收录、已处理或待核对，请刷新作品列表。")
+        if action == "pick" and item["state"] == "upcoming":
+            raise ValueError("尚未发行，可先加入想看。")
+        args = (uid, json.dumps(sorted(keys)))
+        if c.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND state!='cancelled' AND canonical_key IN "
+                     "(SELECT value FROM json_each(?)) LIMIT 1", args).fetchone():
+            raise ValueError("已有下载记录，请到下载中心核对。")
+        if work_index.prior_stages(c, uid, keys, prior):
+            raise ValueError("已有历史决定，请先核对原记录。")
+        for table in ("subscription_pool_items", "tombstone_ledger", "work_decisions"):
+            if c.execute(f"SELECT 1 FROM {table} WHERE user_id=? AND canonical_key IN "
+                         "(SELECT value FROM json_each(?)) AND canonical_key<>?", (*args, key)).fetchone():
+                raise ValueError("相近编号已有记录，请先核对。")
+        existing = work_index.WorkIndex(c, uid, only=key).groups.get(key)
+        if existing and (existing.history or existing.state not in ("new", "pending", "wanted")):
+            raise ValueError("已有处理记录，请先到挑选页核对。")
+        if action == "pick" and existing:
+            return {"ok": True, "created": False}
+        if c.execute("SELECT 1 FROM work_decisions WHERE user_id=? AND canonical_key=?", (uid, key)).fetchone():
+            raise ValueError("已在挑选页做过选择，请从挑选页调整。")
+        if action == "new" and not (existing and existing.state == "wanted"):
+            raise ValueError("想看状态已变化，请刷新。")
+        now = utc_now_iso()
+        meta = dict(number=key, title=item["title"], release_date=item["released"], actors=[name])
+        media = _metadata(c, uid, name, [key]).get(key, {})
+        if media:
+            meta.update(work_records.normalized_fields(media, key))
+        raw = work_records.dumps(meta)
+        if existing and action != "pick" and not any(r["channel"] == "actor_radar" for r in existing.rows):
+            raise ValueError("已有其他来源的记录，请在挑选页调整。")
+        if action != "ignored" and not existing:
+            c.execute("INSERT INTO subscription_pool_items(user_id,canonical_key,channel,decision,"
+                      "ingest_note,meta_json,created_at,updated_at) VALUES(?,?,'actor_radar',?,?,?,?,?)",
+                      (uid, key, "wanted" if action == "wanted" else "pending", "追更手动挑选", raw, now, now))
+        c.execute("INSERT OR IGNORE INTO radar_items(user_id,kind,canonical_key,actor_key,source,"
+                  "meta_json,state,updated_at) VALUES(?,'actor',?,?,?,?,?,?)",
+                  (uid, key, name, ",".join(item["sources"]), raw, "new", now))
+        if action != "pick":
+            c.execute("UPDATE radar_items SET state=?,updated_at=? WHERE user_id=? AND canonical_key=? "
+                      "AND state NOT IN ('ignored','folded_compilation')", (action, now, uid, key))
+            apply_radar_choice(c, uid, key, action, now)
+        return {"ok": True, "created": not existing and action != "ignored"}

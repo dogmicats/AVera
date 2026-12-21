@@ -2562,6 +2562,21 @@ BEGIN
 END;
 """
 
+USER_SCHEMA_V45 = """
+BEGIN IMMEDIATE;
+CREATE TABLE radar_card_media (
+    user_id INTEGER NOT NULL, target TEXT NOT NULL, number TEXT NOT NULL,
+    data_json TEXT NOT NULL CHECK(length(data_json)<=12288),
+    PRIMARY KEY(user_id,target,number)
+) WITHOUT ROWID;
+CREATE TRIGGER radar_media_removed AFTER DELETE ON radar_catalogue
+WHEN NOT EXISTS(SELECT 1 FROM radar_catalogue
+    WHERE user_id=OLD.user_id AND target=OLD.target AND number=OLD.number)
+BEGIN
+    DELETE FROM radar_card_media WHERE user_id=OLD.user_id AND target=OLD.target AND number=OLD.number;
+END;
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2607,4 +2622,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (42, "Bind cached sidecar tracks to their library and source", USER_SCHEMA_V42),
     (43, "Reversible gallery evidence and owner maintenance", USER_SCHEMA_V43),
     (44, "Keep actor catalogue evidence separate from alert decisions", USER_SCHEMA_V44),
+    (45, "Retain bounded actor card artwork with the source catalogue", USER_SCHEMA_V45),
 ]

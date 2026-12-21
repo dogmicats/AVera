@@ -2147,9 +2147,11 @@ class SearchAndCurateService:
             if not self._still_followed(conn, rule, uid):
                 return
             if kind == "actor" and rule.get("_catalogue"):
-                from server.ai.radar_catalogue import store
+                from server.ai.radar_catalogue import store, store_media
                 # Keep the pending rows until both the catalogue and resume point commit.
                 store(conn, uid, target, rule["_catalogue"], now)
+                if rule.get("_card_media"):
+                    store_media(conn, uid, target, rule["_card_media"])
             # Partial results are usable, but not a new recovery point.
             conn.execute(
                 "INSERT INTO radar_checks(user_id,kind,target_value,last_attempt,last_sync,last_status,last_error,"
@@ -2169,6 +2171,7 @@ class SearchAndCurateService:
                 )
 
         rule.pop("_catalogue", None)
+        rule.pop("_card_media", None)
 
     @staticmethod
     def _still_followed(conn, rule, uid):
@@ -2238,7 +2241,8 @@ class SearchAndCurateService:
             due = self._due_targets(due_at)
             rules = [r for r in rules if (user_id, r["kind"], r.get("creator_key") or r["target_value"]) in due]
         if actor_name:
-            rules = [r for r in rules if r["kind"] == "actor" and r["target_value"].casefold() == actor_name.casefold()]
+            rules = [dict(r, _fill_card_media=manual) for r in rules
+                     if r["kind"] == "actor" and r["target_value"].casefold() == actor_name.casefold()]
         if selected_names is not None:
             requested = set(selected_names)
             rules = [dict(r, _review_only=True) for r in rules
@@ -2392,6 +2396,11 @@ class SearchAndCurateService:
                 # Finish the saved tail, then re-read from page one on the next cycle.
                 prefix_missing = bool(before and (not prior.get("catalogue_v1") or prior.get("prefix_missing")))
                 bootstrap = not prior.get("catalogue_v1") or bool(prior.get("prefix_missing"))
+                # One manual single-actor refresh may need the old prefix for covers. Never
+                # expand a scheduled check or restart an in-progress cursor.
+                fill_media = sub_rule.get("_fill_card_media") and not prior.get("card_media_v1")
+                if fill_media and not before:
+                    bootstrap = True
                 if bootstrap and previous:
                     sub_rule["_catalogue_review"] = True
                 if not bootstrap or before:
@@ -2591,8 +2600,12 @@ class SearchAndCurateService:
             if scan:
                 scan.added += added
                 sub_rule["_catalogue"] = scope.get("_sample", {}).pop("_rows", [])
+                from server.ai.radar_catalogue import card_media
+                sub_rule["_card_media"] = card_media(found, sub_rule["_catalogue"])
                 report = scan.finish(scope, error)
                 report["catalogue_v1"] = True
+                if prior.get("card_media_v1") or (not before and (fill_media or not previous)):
+                    report["card_media_v1"] = True
                 report["prefix_missing"] = prefix_missing
                 more = report["phase"] == "continuing"
                 self._record_radar_poll(sub_rule, user_id, len(scan.seen), error, scan.added, set(scan.counts))

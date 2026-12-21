@@ -1,4 +1,5 @@
 """Per-user actor catalogue. Evidence is recorded before notification filters, never delivered here."""
+from contextlib import nullcontext
 import datetime as dt
 import re
 from collections import Counter, defaultdict
@@ -56,6 +57,36 @@ def store(conn, uid, actor, rows, now):
         "WHERE (excluded.title<>'' AND title<>excluded.title) OR (excluded.released<>'' AND released<>excluded.released) "
         "OR folded<>excluded.folded OR version<>excluded.version",
         ((uid, actor, *row, now) for row in rows))
+
+
+def card_media(found, rows):
+    """Retain only public provider artwork, never links, credentials or media files."""
+    from server.ingest.work_records import artwork, dumps
+    keys = {row[0] for row in rows if row[4] == 0}
+    result = {}
+    for key, item in found.items():
+        if key not in keys:
+            continue
+        images = item.get("stills")
+        stills = [artwork(url, key) for url in images[:8]] if isinstance(images, list) else []
+        stills = list(dict.fromkeys(filter(None, stills)))
+        cover = artwork(item.get("cover_url") or item.get("cover"), key)
+        seconds = str(item.get("runtime_sec") or "")
+        minutes = str(item.get("runtime") or "")
+        runtime = (int(seconds) if seconds.isascii() and seconds.isdigit() and len(seconds) <= 6
+                   else int(minutes) * 60 if minutes.isascii() and minutes.isdigit() and len(minutes) <= 4 else 0)
+        if cover or stills:
+            result[key] = dumps(dict(cover=cover or stills[0], stills=stills, runtime_sec=runtime))
+    return result
+
+
+def store_media(conn, uid, target, media):
+    conn.executemany(
+        "INSERT INTO radar_card_media(user_id,target,number,data_json) VALUES(?,?,?,?) "
+        "ON CONFLICT(user_id,target,number) DO UPDATE SET data_json=excluded.data_json "
+        "WHERE data_json<>excluded.data_json AND json_array_length(excluded.data_json,'$.stills')"
+        ">=json_array_length(data_json,'$.stills')",
+        ((uid, target, key, raw) for key, raw in media.items()))
 
 
 def _ambiguous_codes(numbers):
@@ -171,11 +202,11 @@ def supplement(rows, alerts, linked, normalize, noise):
     return choices
 
 
-def directory(db, uid, name, view, offset, limit, query, site):
+def directory(db, uid, name, view, offset, limit, query, site, *, transaction=None):
     from server.ai.search_and_curate import _norm_number, detect_noise
     from server.ingest.inventory import inventory_scope, owned_condition
     from server.ingest.pool import radar_paused
-    with db.user_db() as conn:
+    with (nullcontext(transaction) if transaction is not None else db.user_db()) as conn:
         sub = conn.execute("SELECT mode,baseline_date,created_at FROM radar_subscriptions "
                            "WHERE user_id=? AND kind='actor' AND target_value=?", (uid, name)).fetchone()
         if not sub:
@@ -231,4 +262,4 @@ def directory(db, uid, name, view, offset, limit, query, site):
                 mode=sub[0], baseline=baseline, counts=counts, sites=sites, total=len(items), matched=len(visible),
                 phase="backfill" if report.get("prefix_missing") else report.get("phase") or ("continuing" if report.get("next_pages") else "pending"),
                 pages=report.get("next_pages", {}), checked_at=check[1] if check else "",
-                items=visible[offset:offset+limit])
+                items=visible[offset:offset+limit] if limit is not None else visible[offset:])

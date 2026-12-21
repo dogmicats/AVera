@@ -125,6 +125,20 @@ def prior_stages(c, uid, keys, active):
             for k in set(result).union(active).intersection(keys)}
 
 
+def radar_conflicts(c, uid, only=""):
+    """Reclassify old actor picks on read without changing saved decisions or deliveries."""
+    clause = " AND r.number=?" if only else ""
+    return {r[0] for r in c.execute(
+        "SELECT r.number FROM radar_catalogue r JOIN subscription_pool_items p "
+        "ON p.user_id=r.user_id AND p.canonical_key=r.number AND p.channel='actor_radar' "
+        "LEFT JOIN radar_subscriptions s ON s.user_id=r.user_id AND s.kind='actor' AND s.target_value=r.target "
+        "WHERE r.user_id=? AND p.decision IN ('pending','new','upgrade_available')" + clause +
+        " GROUP BY r.target,r.number HAVING min(r.folded)<0 OR "
+        "min(substr(nullif(r.released,''),1,4))<>max(substr(nullif(r.released,''),1,4)) OR "
+        "(min(nullif(r.released,''))<s.baseline_date AND max(r.released)>=s.baseline_date)",
+        (uid, only) if only else (uid,))}
+
+
 def pending_history(c, uid, key, hints=None):
     """Return exactly the prior-only stage that blocks a new work choice."""
     if not key or c.execute("SELECT 1 FROM work_decisions WHERE user_id=? AND canonical_key=?",
@@ -133,7 +147,8 @@ def pending_history(c, uid, key, hints=None):
     if c.execute("SELECT 1 FROM subscription_pool_items WHERE user_id=? AND canonical_key=? AND "
                  "decision NOT IN ('new','pending','upgrade_available')", (uid, key)).fetchone():
         return ""
-    return prior_stages(c, uid, {key}, hints or {}).get(key, "")
+    previous = prior_stages(c, uid, {key}, hints or {}).get(key, "")
+    return previous or ("uncertain" if radar_conflicts(c, uid, key) else "")
 
 
 def guard_history(c, uid, key, hints=None):
@@ -295,6 +310,9 @@ class WorkIndex:
                    and all(r["decision"] in REVIEW for r in rows)}
         active = plugin.review_history(uid, look_up) if plugin and look_up else {}
         old = prior_stages(c, uid, look_up, active)
+        if look_up:
+            for key in radar_conflicts(c, uid, only) & look_up:
+                old.setdefault(key, "uncertain")
         for key, rows in by_work.items():
             choice = choices.get(key)
             best = max(rows, key=lambda v: (PRIORITY.get(v["decision"], 2), v["updated_at"], v["id"]))

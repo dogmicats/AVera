@@ -64,7 +64,7 @@ const control = 'rounded-xl border border-[var(--stroke-hi)] bg-[var(--bg-root)]
 type RosterPanel = 'roster' | 'sources' | null;
 
 export function RadarRoster({ actors, busy, demo, openActor, check }: {
-  actors: Actor[]; busy: boolean; demo: boolean; openActor: (id: number) => void; check: (names: string[]) => void;
+  actors: Actor[]; busy: boolean; demo: boolean; openActor: (id: number, name: string) => void; check: (names: string[]) => void;
 }) {
   const [panel, setPanel] = useState<RosterPanel>(null);
   const [query, setQuery] = useState('');
@@ -371,10 +371,10 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
                             type="button"
                             className="min-w-0 flex-1 truncate text-left text-sm font-medium text-[var(--ink)] enabled:cursor-pointer hover:underline disabled:text-[var(--text-primary)] disabled:no-underline"
                             title={name}
-                            disabled={!f.actor_id}
-                            onClick={() => { openActor(f.actor_id); setPanel(null); setChosen([]); }}
+                            disabled={!f.actor_id && demo}
+                            onClick={() => { openActor(f.actor_id, name); setPanel(null); setChosen([]); }}
                           >
-                            {name}{f.actor_id ? ' ›' : ''}
+                            {name} ›
                           </button>
                           <span className="shrink-0 text-xs tabular-nums text-[var(--text-dim)]">
                             在库 {f.owned_count} · 缺 {f.missing_count}

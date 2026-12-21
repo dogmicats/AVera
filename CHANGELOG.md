@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 17:21:35 香港 · N36 · 演员追更全目录缺片
+
+> 影响前序版本：选中演员默认展示已发行普通缺片，区分新旧作和即将发行。全部关注保留提醒。新增演员默认只提醒新作，保留已有范围。
+
+用户库 45 仅补目录图片引用。脱敏隔离回放 232 个编号，117 部已发行缺片，已收 27/144。宽窄屏核对，封面预览无写入，明确挑选才入待选，冲突日期和后缀歧义保留核对。迁移失败回滚及重入通过。跨端和自然周期另验。
+
 ## 开发中 · 2026-12-21 17:11:59 香港 · 片源核对 · 推广短片
 
 > 影响前序版本：管理员可确认后清理广告及花絮索引。手动保留优先，不删除磁盘文件。

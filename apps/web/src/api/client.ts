@@ -1863,8 +1863,10 @@ export async function addSearchAlias(alias: string, target: string, kind = 'tag'
   });
 }
 
-export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarResponse> {
+export async function fetchRadar(tab = 'all', actorId = 0, collection = false, actorName = ''): Promise<RadarResponse> {
   const sp = new URLSearchParams({ tab, include_picks: 'true' });
+  if ((actorId > 0 || actorName) && collection) sp.set('collection', 'true');
+  if (actorName) sp.set('actor_name', actorName);
   if (actorId > 0) sp.set('actor_id', String(actorId));
   const res: RadarResponse & {
     regular_items?: RadarResponse['items'];
@@ -1878,7 +1880,7 @@ export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarRespons
 
   // noise_items 只含前 80 部，展开时沿用同一次响应中的完整合集和当前演员范围。
   if (res.folded_compilations && (res.noise_count ?? 0) > (res.noise_items?.length ?? 0)) {
-    res.noise_items = res.folded_compilations.filter(it => !actorId || it.actor_id === actorId)
+    res.noise_items = res.folded_compilations.filter(it => actorName ? it.actor_name === actorName : !actorId || it.actor_id === actorId)
       .sort((a, b) => (b.release_date || '').localeCompare(a.release_date || '') || b.number.localeCompare(a.number));
   }
   // 旧兼容层把已入库也计入 all，并同时下发未分桶全集。新版直接采用服务端的精确计数。
@@ -1914,6 +1916,12 @@ export async function toggleRadarFollow(actorId: number, follow: boolean, name?:
   await transport.request('/api/user/radar/follow', {
     method: 'POST',
     body: JSON.stringify({ actor_id: actorId, name, action: follow ? 'add' : 'remove' }),
+  });
+}
+
+export async function chooseActorWork(actor: string, number: string, action: 'pick' | 'ignored' | 'wanted' | 'new') {
+  return transport.request<{ ok: boolean }>('/api/user/radar/collection-choice', {
+    method: 'POST', body: JSON.stringify({ actor, number, action }),
   });
 }
 

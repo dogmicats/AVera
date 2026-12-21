@@ -3204,6 +3204,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         actor_id: int = 0,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
+        collection: bool = False,
+        actor_name: str = "",
     ) -> dict[str, Any]:
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id, group=False)
         followed_names = res["follows"]
@@ -3285,11 +3287,22 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "coverage": progress[nm].get("coverage"),
                 "owned_count": owned, "missing_count": missing, "total_count": owned + missing,
             })
-        items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]
-        noise_items = [it for it in folded if not actor_id or it["actor_id"] == actor_id]
+        def in_scope(it):
+            if collection and actor_name:
+                return it["kind"] == "actor" and it["actor_key"] == actor_name
+            return not actor_id or it["actor_id"] == actor_id
+
+        items = [it for it in regular if in_scope(it)]
+        noise_items = [it for it in folded if in_scope(it)]
         items = ctx.search_curate.merge_matches(items)
         noise_items = ctx.search_curate.merge_matches(noise_items)
-        if include_picks and items:
+        focus = next((f for f in follows_objs if f["actor_id"] == actor_id), None) if collection and actor_id else None
+        if collection and actor_name:
+            focus = next((f for f in follows_objs if f["actor_name"] == actor_name), None)
+            if not focus:
+                raise HTTPException(404, "订阅已变化，请刷新名单。")
+        groups = {}
+        if (include_picks and items) or focus:
             from server.ingest.work_cards import index
             with ctx.db.user_db() as uconn:
                 uconn.execute("BEGIN")
@@ -3306,6 +3319,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "missing_new", "missing_old")}
         tabs.update(all=[it for it in items if not it["owned"]], wanted=[it for it in items if it["state"] == "wanted"
                     or it.get("pick_state") in ("wanted", "queued", "verify")])
+        if focus:
+            from server.ai.radar_gaps import collection as actor_collection
+            try:
+                tabs, res["collection"] = actor_collection(ctx, principal.user_id, focus, items, groups)
+            except LookupError as exc:
+                raise HTTPException(404, "订阅已变化，请刷新名单。") from exc
         counts = {k: len(group) for k, group in tabs.items()}
         tabs.update(new=tabs["missing_new"], missing=tabs["all"], noise=noise_items,
                     owned=[it for it in items if it["owned"]])
@@ -3336,7 +3355,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/radar/actor/{aid}")
     def radar_actor(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
-        feed = compat_ai_radar("all", aid, principal, ctx)
+        feed = compat_ai_radar("all", actor_id=aid, principal=principal, ctx=ctx, collection=True)
         row = next((f for f in feed["follows"] if f["actor_id"] == aid), None)
         if row:
             return {"ok": True, "following": True, **row}
@@ -3379,6 +3398,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             return dict(ok=True, followed=True, following=True, actor=actor_key, actor_id=aid, actor_name=actor_key)
         ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
         return dict(ok=True, followed=False, following=False, actor=actor_key, actor_id=aid, actor_name=actor_key)
+
+    @router.post("/radar/collection-choice")
+    def radar_collection_choice(payload: dict[str, str], principal: AuthPrincipal = Depends(require_user),
+                                ctx: AppContext = Depends(get_ctx)):
+        from server.ai.radar_gaps import admit
+        try:
+            return admit(ctx, principal.user_id, payload.get("actor", "").strip(),
+                         payload.get("number", "").strip(), payload.get("action", ""))
+        except LookupError as exc:
+            raise HTTPException(404, "订阅已变化，请刷新名单。") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.post("/radar/state")
     @router.post("/radar/item-state")

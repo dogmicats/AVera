@@ -787,6 +787,7 @@ export interface RadarItemMatch {
 }
 
 export interface RadarItem {
+  collection?: boolean;
   pick_state?: string;
   pick_reason?: string;
   canonical_key?: string;
@@ -810,6 +811,7 @@ export interface RadarItem {
 }
 
 export interface RadarResponse {
+  collection?: { owned: number; total: number; baseline: string; review: number; folded: number };
   ok: boolean;
   syncing?: boolean;
   sync_state?: {

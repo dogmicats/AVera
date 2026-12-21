@@ -54,7 +54,7 @@ import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/types/amane';
 import { RadarRoster, checkpoint, progressText, CoverageLine } from '@/components/RadarRoster';
-import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
+import { fetchRadar, chooseActorWork, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import { isShelfNumber } from '@/api/radarShelf';
 import {
   createRadarSubscription,
@@ -858,8 +858,15 @@ function ignoredReason(reason: unknown) {
   return /^[a-z]+(_[a-z]+)+$/i.test(value) ? '已忽略' : value;
 }
 
-const RADAR_TABS = [
+const COLLECTION_TABS = [
   { key: 'all', label: '全部缺片' },
+  { key: 'missing_new', label: '新作' },
+  { key: 'missing_old', label: '旧作' },
+  { key: 'upcoming', label: '即将发行' },
+  { key: 'wanted', label: '想看' },
+];
+const RADAR_TABS = [
+  { key: 'all', label: '全部提醒' },
   { key: 'upcoming', label: '即将发售' },
   { key: 'missing_new', label: '近期新作' },
   { key: 'missing_old', label: '往期提醒' },
@@ -1496,7 +1503,9 @@ function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean })
   );
 }
 
-type RadarAction = 'wanted' | 'new' | 'ignored' | 'legit';
+const canChoose = (item: RadarItem) => item.collection && item.bucket !== 'upcoming'
+  && ['new', 'pending', 'unlisted', 'wanted'].includes(item.pick_state ?? '');
+type RadarAction = 'pick' | 'wanted' | 'new' | 'ignored' | 'legit';
 const fromPicks = (it: RadarItem) => it.state !== 'wanted' &&
   ['wanted', 'queued', 'verify'].includes(it.pick_state || '');
 const viewWish = (it: RadarItem) => '/library/picks?state=wanted&key=' + encodeURIComponent(it.canonical_key || it.number);
@@ -1520,7 +1529,7 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
         };
         const pickLabel = it.pick_state && (pickLabels[it.pick_state] || STATE_LABELS[it.pick_state]);
         const { actorLabel, hitBadges } = getItemAttribution(it);
-        const [badge, color] = noise ? [it.noise_reason || '合集 / VR', 'bg-[var(--gold)] text-[var(--bg-root)]']
+        const [badge, color] = it.pick_state === 'uncertain' ? ['待核对', 'bg-[var(--gold)] text-[var(--bg-root)]'] : noise ? [it.noise_reason || '合集 / VR', 'bg-[var(--gold)] text-[var(--bg-root)]']
           : it.bucket === 'upcoming' ? ['即将发售', 'bg-[var(--soft)] text-[var(--ink)]']
           : it.bucket === 'missing_new' ? ['新作未收', 'bg-[var(--accent)] text-[var(--on-accent)]']
           : [it.owned ? '已入库' : '待补档', 'bg-[var(--bg-root)]/75'];
@@ -1575,12 +1584,14 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
               </span>
             </button>
             <div className="flex gap-1.5 p-3">
-              <GlassCapsule size="sm" className="flex-1" active={wanted} disabled={busy}
+              {canChoose(it) && <GlassCapsule size="sm" active disabled={busy}
+                aria-label={`挑选 ${it.number}`} onClick={() => change(it, 'pick')}>挑选</GlassCapsule>}
+              <GlassCapsule size="sm" className="flex-1" active={wanted} disabled={busy || it.pick_state === 'uncertain'}
                 onClick={() => !noise && fromPicks(it) ? navigate(viewWish(it)) : change(it, noise ? 'legit' : wanted ? 'new' : 'wanted')}>
                 {noise ? '标为正片' : fromPicks(it) ? '查看想看' : wanted ? '♥ 想看' : '♡ 想看'}
               </GlassCapsule>
               <GlassCapsule size="sm" onClick={() => copy(it.number)}>复制</GlassCapsule>
-              <GlassCapsule size="sm" disabled={busy} aria-label={`忽略 ${it.number}`} title="忽略" onClick={() => change(it, 'ignored')}>✕</GlassCapsule>
+              <GlassCapsule size="sm" disabled={busy || ['queued', 'verify'].includes(it.pick_state ?? '')} aria-label={`忽略 ${it.number}`} title="忽略" onClick={() => change(it, 'ignored')}>✕</GlassCapsule>
             </div>
           </article>
         );
@@ -1754,7 +1765,13 @@ export const RadarPage: React.FC = () => {
 
   // Actor radar state (support ?actor_id= deep-link from Actor Detail)
   const [radarTab, setRadarTab] = useState('all');
-  const [actorId, setActorId] = useState(() => Number(searchParams.get('actor_id') || 0) || 0);
+  const [visibleCards, setVisibleCards] = useState(36);
+  const [actorId, setActorNumber] = useState(() => Number(searchParams.get('actor_id') || 0) || 0);
+  const [actorName, setActorName] = useState('');
+  const setActorId = (id: number, name = '') => {
+    setActorNumber(id);
+    setActorName(id ? '' : name);
+  };
   const [startingSync, setStartingSync] = useState(false);
   const [syncLabel, setSyncLabel] = useState('');
   const [batchNames, setBatchNames] = useState<string[]>([]);
@@ -2120,8 +2137,8 @@ export const RadarPage: React.FC = () => {
     isFetching: fetchingRadar,
     dataUpdatedAt: radarUpdatedAt,
   } = useQuery({
-    queryKey: ['radar', 'feed', radarTab, actorId, authKey],
-    queryFn: () => fetchRadar(radarTab, actorId),
+    queryKey: ['radar', 'feed', radarTab, actorId, authKey, actorName],
+    queryFn: () => fetchRadar(radarTab, actorId, true, actorName),
     enabled: mode === 'radar',
     staleTime: 0,
     refetchInterval: ({ state: { data } }) => startingSync || data?.syncing || data?.sync_state?.running ? 1800 : false,
@@ -3221,7 +3238,9 @@ export const RadarPage: React.FC = () => {
       const ownerKey = authKeyRef.current;
       const legacy = radarData?.legacyBuckets;
       const itemKey = item.canonical_key?.trim() || item.number;
-      await setRadarItemState(
+      if (item.collection && action !== 'legit') {
+        await chooseActorWork(item.actor_name || '', itemKey, action);
+      } else if (action !== 'pick') await setRadarItemState(
         itemKey,
         item.actor_id,
         legacy && action === 'legit' ? 'promoted_regular' : action,
@@ -3230,6 +3249,12 @@ export const RadarPage: React.FC = () => {
     },
     onSuccess: async (ownerKey, { item, action }) => {
       if (ownerKey !== authKeyRef.current) return;
+      if (action === 'pick') {
+        setPreview(null);
+        await refreshPoolAndRadar();
+        if (ownerKey === authKeyRef.current) navigate('/library/picks?state=all&key=' + encodeURIComponent(item.number));
+        return;
+      }
       setPreview(current => current && isSameRadarItem(current, item) ? { ...current, state: action, pick_state: action } : current);
       pushToast({ wanted: '已加入想看', new: '已取消想看', ignored: '已忽略', legit: '已还原为正片' }[action], 'accent');
       await refreshPoolAndRadar();
@@ -3258,7 +3283,9 @@ export const RadarPage: React.FC = () => {
           return resolveSubStatus(kind, priorSub, priorFollow);
         };
         const priorByInput = findPriorMeta(cleanedTarget);
-        const created = await createRadarSubscription({ kind, target_value: cleanedTarget, mode: policy });
+        const mode = kind === 'actor' ? subscriptions.find(s => s.kind === kind &&
+          matchKey(s.target_value) === matchKey(cleanedTarget))?.mode ?? 'new_only' : policy;
+        const created = await createRadarSubscription({ kind, target_value: cleanedTarget, mode });
         if (saveReqIdRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
         const savedTarget = created?.target_value?.trim() || cleanedTarget;
         const priorBySaved = findPriorMeta(savedTarget) ?? priorByInput;
@@ -3276,7 +3303,7 @@ export const RadarPage: React.FC = () => {
           kind,
           target: savedTarget,
           inputTarget: cleanedTarget,
-          mode: policy,
+          mode,
           subscriptionId: created?.id,
           initialMeta,
         });
@@ -3392,15 +3419,20 @@ export const RadarPage: React.FC = () => {
       meta: resolveSubStatus('creator', sub),
     })),
   ];
-  const radarItems = dedupeRadarItems(radarData?.items ?? []);
+  useEffect(() => { setVisibleCards(36); }, [actorId, actorName, radarTab, authKey]);
+  const collection = radarData?.collection;
+  const tabs = collection || actorId || actorName ? COLLECTION_TABS : RADAR_TABS;
+  const radarItems = collection ? radarData?.items ?? [] : dedupeRadarItems(radarData?.items ?? []);
   const noiseItems = dedupeRadarItems(radarData?.noise_items ?? []);
   const noiseCount = radarData?.noise_count ?? noiseItems.length;
-  const selectedActorEntry = actorId ? actorEntries.find(e => e.follow.actor_id === actorId) : undefined;
+  const selectedActorEntry = actorName ? actorEntries.find(e => e.name === actorName)
+    : actorId ? actorEntries.find(e => e.follow.actor_id === actorId) : undefined;
   const selected = selectedActorEntry?.follow ?? (actorId ? follows.find(f => f.actor_id === actorId) : undefined);
   const selectedMeta = selectedActorEntry?.meta ?? (selected ? resolveSubStatus('actor', undefined, selected) : undefined);
   const effectiveActorId = selected ? selected.actor_id : (loadingRadar ? actorId : 0);
+  const byName = actorName ? [actorName] : undefined;
   const scopedEntries = selected
-    ? trackedEntries.filter(e => e.kind === 'actor' && e.actorId === selected.actor_id)
+    ? trackedEntries.filter(e => e.kind === 'actor' && e.label === selected.actor_name)
     : trackedEntries;
   const scopedOkCount = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'ok').length;
   const scopedPartialEntries = scopedEntries.filter(e => !checkpoint(e.meta) && e.meta.status === 'partial');
@@ -3443,10 +3475,11 @@ export const RadarPage: React.FC = () => {
     change: (item: RadarItem, action: RadarAction) => updateItem.mutate({ item, action }),
     preview: setPreview, copy,
   };
-  const links = preview && sniffedMap[preview.number];
+  const blockedPreview = ['queued', 'verify', 'uncertain'].includes(preview?.pick_state ?? '');
+  const links = preview && !blockedPreview ? sniffedMap[preview.number] : undefined;
   const results = React.useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!preview || transport.isDemoMode()) return;
+    if (!preview || ['queued', 'verify', 'uncertain'].includes(preview.pick_state ?? '') || transport.isDemoMode()) return;
     const ck = preview.number;
     if (sniffedMap[ck]) return;
     let alive = true;
@@ -4077,12 +4110,12 @@ export const RadarPage: React.FC = () => {
                 <Plus className="size-3.5" /> 追更
               </GlassCapsule>
               <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
-                title={effectiveActorId > 0 ? `自动检查「${selected?.actor_name || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
+                title={effectiveActorId > 0 || actorName ? `自动检查「${selected?.actor_name || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
                 onClick={() => {
                   const autoMode = effectiveActorId > 0 && selected && !selected.last_sync && selectedActorEntry?.subscription?.mode === 'full_backfill' ? 'full' : 'incremental';
-                  void handleSync(autoMode, effectiveActorId);
+                  void handleSync(autoMode, effectiveActorId, byName);
                 }}>
-                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '更新此演员' : '立即更新'}
+                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 || actorName ? '更新此演员' : '立即更新'}
               </PrimaryCta>
               {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
               <div ref={radarMenuRef} className="relative">
@@ -4133,10 +4166,10 @@ export const RadarPage: React.FC = () => {
                       type="button"
                       role="menuitem"
                       disabled={syncing || transport.isDemoMode()}
-                      onClick={() => { setRadarMenuOpen(false); void handleSync('full', effectiveActorId); }}
+                      onClick={() => { setRadarMenuOpen(false); void handleSync('full', effectiveActorId, byName); }}
                       className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer disabled:opacity-50"
                     >
-                      {effectiveActorId > 0 ? '强制全量重查此演员' : '强制全量重查全部'}
+                      {effectiveActorId > 0 || actorName ? '强制全量重查此演员' : '强制全量重查全部'}
                     </button>
                     <button
                       type="button"
@@ -4174,11 +4207,11 @@ export const RadarPage: React.FC = () => {
               </select>
               <input required aria-label="订阅名称" value={target} onChange={e => setTarget(e.target.value)}
                 className={`flex-1 min-w-40 ${inputClass}`} placeholder={KIND_PLACEHOLDERS[kind]} />
-              <select aria-label="追更范围" className={inputClass} value={policy}
+              {kind !== 'actor' && <select aria-label="追更范围" className={inputClass} value={policy}
                 onChange={e => setPolicy(e.target.value as RadarSubscription['mode'])}>
                 <option value="new_only">仅追新作</option>
                 <option value="full_backfill">补齐历史</option>
-              </select>
+              </select>}
             </> : (
               <textarea rows={3} required aria-label="想看番号或帖子" className={`w-full ${inputClass}`}
                 value={post} onChange={e => setPost(e.target.value)} placeholder="粘贴多个番号或整段帖子，自动拆分去重。例如 ABC-123、DEF-456" />
@@ -5230,7 +5263,7 @@ export const RadarPage: React.FC = () => {
         <section className="relative space-y-2.5 scroll-mt-24">
           {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
           {activeJustSaved && (() => {
-            const savedModeText = activeJustSaved.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
+            const savedModeText = activeJustSaved.kind === 'actor' ? '全部作品' : activeJustSaved.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
             const savedStatus = justSavedMeta?.status ?? 'never';
             const savedOkTime = formatSyncTime(justSavedMeta?.lastAttempt || justSavedMeta?.lastSync);
             const savedAttemptTime = formatSyncTime(justSavedMeta?.lastAttempt);
@@ -5271,14 +5304,14 @@ export const RadarPage: React.FC = () => {
             );
           })()}
           <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
-            openActor={id => {setActorId(id); setRadarTab('all');}}
+            openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
             check={names => void handleSync('incremental', 0, names)} />
           <div ref={actorRail} className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
             <GlassCapsule
-              active={!actorId}
+              active={!actorId && !actorName}
               className="shrink-0"
               title={`全部追更（${actors.size} 位演员${workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项其他订阅` : ''}）`}
-              onClick={() => setActorId(0)}
+              onClick={() => { setActorId(0); setRadarTab('all'); }}
             >
               <span>全部追更</span>
               <span className="tabular-nums opacity-75">
@@ -5286,8 +5319,8 @@ export const RadarPage: React.FC = () => {
               </span>
             </GlassCapsule>
             {actorEntries.map(({ name, follow: f, subscription, meta }) => {
-              const active = actorId > 0 && actorId === f.actor_id;
-              const modeText = subscription?.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
+              const active = actorName ? actorName === name : actorId > 0 && actorId === f.actor_id;
+              const modeText = subscription?.mode === 'full_backfill' ? '提醒含旧作' : '新作提醒';
               const savedPage = checkpoint(meta);
               const cardSyncing = syncing && (!batchNames.length || batchNames.includes(name)) && (
                 syncTargetActorId === 0 || (syncTargetActorId !== null && syncTargetActorId > 0 && syncTargetActorId === f.actor_id)
@@ -5300,7 +5333,7 @@ export const RadarPage: React.FC = () => {
               const syncTitle = [
                 name,
                 modeText,
-                hasKnown ? `在库 ${f.owned_count} · 缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
+                hasKnown ? `${active && collection ? '已收' : '在库'} ${f.owned_count} · ${active && collection ? '缺' : '提醒'} ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
                 savedPage ? progressText(meta.coverage!) : cardSyncing
                   ? '正在检查'
                   : meta.status === 'never'
@@ -5318,7 +5351,7 @@ export const RadarPage: React.FC = () => {
                 (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
               const metricsText = hasKnown
-                ? `在库 ${f.owned_count} · 缺 ${f.missing_count}`
+                ? `${active && collection ? '已收' : '在库'} ${f.owned_count} · ${active && collection ? '缺' : '提醒'} ${f.missing_count}`
                 : hasOwned
                   ? `在库 ${f.owned_count}`
                   : cardSyncing
@@ -5366,9 +5399,9 @@ export const RadarPage: React.FC = () => {
                           ? 'border-[var(--gold)]/40 bg-[var(--card)]/75 hover:border-[var(--gold)]/65'
                           : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
                 }`}>
-                  <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id}
+                  <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id && transport.isDemoMode()}
                     title={syncTitle} aria-pressed={active}
-                    onClick={() => setActorId(f.actor_id)}>
+                    onClick={() => { setActorId(f.actor_id, name); setRadarTab('all'); }}>
                     <span className="relative grid place-items-center rounded-full size-8 shrink-0 bg-[var(--bg-root)]/70 text-xs font-medium">
                       {name.slice(0, 1)}
                       {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
@@ -5546,6 +5579,11 @@ export const RadarPage: React.FC = () => {
           )}
 
           <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {collection && <span className="text-sm font-medium tabular-nums">
+              已收集 {collection.owned} / {collection.total} 部
+              {collection.total > 0 && <span className="ml-2 text-[var(--ink)]">{(collection.owned * 100 / collection.total).toFixed(1)}%</span>}
+              <span className="ml-2 text-xs text-[var(--text-dim)]">已发行普通作品 · 估计进度</span>
+            </span>}
             {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
               <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}
                 name={selected.actor_name} stamp={selectedMeta?.lastAttempt} busy={syncing}
@@ -5561,7 +5599,7 @@ export const RadarPage: React.FC = () => {
               demoMode={transport.isDemoMode()}
               isAdmin={isAdmin}
               resetKey={authKey}
-              onRetry={(targetId) => void handleSync('incremental', targetId)}
+              onRetry={(targetId) => void handleSync('incremental', targetId, byName)}
               onContinue={name => void handleSync('incremental', 0, [name])}
             />
           </div>
@@ -5571,7 +5609,7 @@ export const RadarPage: React.FC = () => {
               aria-label="缺片分类"
               className="grid grid-cols-5 min-w-0 max-w-full flex-1 sm:flex sm:flex-none items-center gap-0.5 rounded-2xl sm:rounded-full glass-bar edge-light-subtle p-0.5 text-xs whitespace-nowrap"
             >
-              {RADAR_TABS.map(t => {
+              {tabs.map(t => {
                 const active = radarTab === t.key;
                 return (
                   <button
@@ -5594,20 +5632,29 @@ export const RadarPage: React.FC = () => {
                 );
               })}
             </div>
-            {!transport.isDemoMode() && !bossMode && !!radarData?.tab_counts?.all && (
+            {!transport.isDemoMode() && !bossMode && !actorName && !!radarData?.tab_counts?.all && (
               <GlassCapsule
                 size="sm"
                 className="shrink-0"
-                title="前往片库挑选页集中处理缺片"
+                title={collection ? "查看已进入挑选的缺片" : "前往片库挑选页集中处理缺片"}
                 onClick={() => navigate('/library/picks?state=all&gaps=' + actorId)}
               >
-                去挑选 <span aria-hidden="true">›</span>
+                {collection ? '已选作品' : '去挑选'} <span aria-hidden="true">›</span>
               </GlassCapsule>
             )}
           </div>
           {radarFailed && <GlassCapsule onClick={() => void refetchRadar()}>雷达加载失败，请检查连接后重试</GlassCapsule>}
           {loadingRadar ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载雷达" />
-            : radarItems.length ? <CinemaGrid items={radarItems} {...gridProps} />
+            : radarItems.length ? <>
+                <CinemaGrid items={collection ? radarItems.slice(0, visibleCards) : radarItems} {...gridProps} />
+                {collection && radarItems.length > visibleCards && <div className="flex justify-center">
+                  <GlassCapsule onClick={() => setVisibleCards(n => n + 36)}>加载更多 · 已显示 {visibleCards} / {radarItems.length}</GlassCapsule>
+                </div>}
+              </>
+            : collection && !radarFailed && !isScopeSyncing ? <EmptyGlassState icon={<RadarIcon className="size-6" />}
+                title={radarTab === 'all' ? '当前没有已确认的缺片' : '当前没有' + tabs.find(t => t.key === radarTab)?.label + '作品'}
+                desc={collection.review ? `还有 ${collection.review} 个编号待核对，可在作品目录查看。` : '可切换分类或更新此演员。'}
+                action={radarTab !== 'all' && <GlassCapsule onClick={() => setRadarTab('all')}>全部缺片</GlassCapsule>} />
             : !radarFailed && (() => {
               const hasAllItems = radarTab !== 'all' && (radarData?.tab_counts?.all ?? 0) > 0;
               if (isScopeSyncing) {
@@ -5708,7 +5755,7 @@ export const RadarPage: React.FC = () => {
                     )}
                   </div>} />;
               }
-              const activeTabLabel = RADAR_TABS.find(t => t.key === radarTab)?.label || '当前筛选';
+              const activeTabLabel = tabs.find(t => t.key === radarTab)?.label || '当前筛选';
               const selectedZeroKnown = Boolean(selected && selected.total_count === 0 && selected.owned_count === 0);
               return <EmptyGlassState icon={<CheckCircle2 className="size-6" />}
                 title={radarTab === 'all'
@@ -5769,14 +5816,17 @@ export const RadarPage: React.FC = () => {
                   ))}
                 </div>}
                 <div className="flex flex-wrap gap-2">
-                  <PrimaryCta size="lg" disabled={gridProps.busy} onClick={() => fromPicks(preview) ? navigate(viewWish(preview)) : gridProps.change(preview, preview.state === 'wanted' ? 'new' : 'wanted')}>
+                  {blockedPreview && <span className="text-xs text-[var(--gold)]">{preview.pick_reason || (preview.pick_state === 'uncertain' ? '来源记录待核对，暂不挑选' : '已有任务，可在下载中心查看')}</span>}
+                  {canChoose(preview) && <PrimaryCta size="lg" disabled={gridProps.busy}
+                    onClick={() => gridProps.change(preview, 'pick')}>挑选</PrimaryCta>}
+                  <PrimaryCta size="lg" disabled={gridProps.busy || preview.pick_state === 'uncertain'} onClick={() => fromPicks(preview) ? navigate(viewWish(preview)) : gridProps.change(preview, preview.state === 'wanted' ? 'new' : 'wanted')}>
                     {fromPicks(preview) ? '查看想看' : preview.state === 'wanted' ? '♥ 已标想看' : '♡ 加入想看'}
                   </PrimaryCta>
                   <GlassCapsule size="lg" onClick={() => void copy(preview.number)}>复制番号</GlassCapsule>
-                  <GlassCapsule size="lg" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
+                  <GlassCapsule size="lg" disabled={blockedPreview || !!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
                     <Magnet className="size-4" /> {sniffing === preview.number ? '查找中…' : links?.length ? '重新查找' : '查找资源'}
                   </GlassCapsule>
-                  {canOpenPreviewShelf && (
+                  {canOpenPreviewShelf && (!preview.collection || preview.pick_state !== 'unlisted') && !blockedPreview && (
                     <GlassCapsule
                       size="lg"
                       onClick={() => {

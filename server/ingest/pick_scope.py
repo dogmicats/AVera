@@ -30,6 +30,14 @@ def gap_scope(ctx, uid, actor_id):
             return "", {}
         name = row[0]
         rows = [it for it in rows if it["kind"] == "actor" and it["actor_key"].lower() == name.lower()]
+        if name in feed["follows"]:
+            from server.ai.radar_gaps import selection
+            try:
+                items = selection(ctx.db, uid, name)["items"]
+            except LookupError:
+                return "", {}
+            return name, {item["number"]: item["released"] for item in items
+                          if item["state"] in ("recent", "history")}
         if not rows and name not in feed["follows"]:
             name = ""
     return name, {it["canonical_key"]: it.get("release_date") for it in ctx.search_curate.merge_matches(rows)}
