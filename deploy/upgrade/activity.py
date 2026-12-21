@@ -146,6 +146,11 @@ class Admission:
         # tick can hand off a reservation and return before its thread runs.
         # Read the reservations, not Thread.is_alive() or a network timeout.
         dispatch = self.ctx.downloads.dispatch
+        # The queue tick starts a rotation worker before returning. Its first
+        # read and its last commit need protection even outside a provider call.
+        rotator = getattr(dispatch, "_rotator", None)
+        if rotator is not None and rotator.is_alive():
+            out["receipt"] = max(out["receipt"], 1)
         if hasattr(dispatch, "_flight_lock"):
             with dispatch._flight_lock:
                 out["transfer"] = max(out["transfer"], len(dispatch._sending))

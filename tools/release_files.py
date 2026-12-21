@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import sys
 import zipfile
 
 if __package__:
@@ -228,9 +229,58 @@ def standalone(root: Path) -> dict[str, bytes]:
     return files
 
 
-def bundle(root: Path, target: Path):
+def _match_examples(files: dict[str, bytes], previous: Path, public_key: Path, arch: str):
+    """Retain the installed set of optional public examples for an upgrade.
+
+    A previous artifact supplies no executable content or paths to copy.
+    The only possible change is omission of a *new* optional example pair.
+    Missing existing components and unknown layouts need a compatibility review.
+    """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from deploy.upgrade.packages import digest, inspect_bundle, read_release, regular
+
+    if previous.suffix != ".zip" or not arch:
+        raise ValueError("Choose a signed previous release and its architecture")
+    regular(public_key, 32)
+    key = Ed25519PublicKey.from_public_bytes(public_key.read_bytes())
+    # Expiry bars adoption as a *new* release. An installed predecessor can
+    # be older than that deadline and supplies only signed names and hashes.
+    edition, release = read_release(previous.parent, previous.stem, key, arch, installed=True)
+    old = inspect_bundle(release.artifact, edition.version)
+    if digest(release.artifact) != edition.target:
+        raise ValueError("Previous release changed during inspection")
+    # Core receivers are mandatory in both releases. Never infer a different
+    # account adapter or add a new receiver to compensate for an unknown layout.
+    prefix = "server/plugins/available/"
+    required = {prefix + name + "/" + leaf for name in PLUGINS for leaf in ("manifest.json", "plugin.py")}
+    for source in (files, old):
+        entries = {p for p in source if p.startswith(prefix) and p.endswith(("/manifest.json", "/plugin.py"))}
+        if entries != required:
+            raise ValueError("Incompatible built-in receivers")
+    pairs = [{f"plugins-examples/{name}/{leaf}" for leaf in ("manifest.json", "plugin.py")}
+             for name in EXAMPLES]
+    examples = {p for p in old if p.startswith("plugins-examples/")}
+    keep = set().union(*(pair for pair in pairs if pair <= examples))
+    if examples != keep or not keep <= files.keys():
+        raise ValueError("Incomplete or unknown installed example")
+    for path in required | keep:
+        if path.endswith("/manifest.json"):
+            # A familiar directory can mask a changed ID, slot or grant.
+            # Only checkout line endings can differ without explicit review.
+            body = files[path].replace(b"\r\n", b"\n")
+            if old[path] not in {hashlib.sha256(data).hexdigest()
+                                 for data in (body, body.replace(b"\n", b"\r\n"))}:
+                raise ValueError("Installed component manifest changed")
+    return {p: data for p, data in files.items() if not p.startswith("plugins-examples/") or p in keep}
+
+
+def bundle(root: Path, target: Path, *, previous=None, public_key=None, arch=None):
     """Create an unsigned application payload. Signing remains a separate decision."""
     files = application_files(root)
+    if any(x is not None for x in (previous, public_key, arch)):
+        if not (previous and public_key and arch):
+            raise ValueError("Previous release, verification key and architecture are required together")
+        files = _match_examples(files, previous, public_key, arch)
     for rel, body in {**notices(root, {MODEL: MODEL_HASH}), **browser_notices(root)}.items():
         files["server/" + rel] = body
     with zipfile.ZipFile(target, "x") as archive:
@@ -242,15 +292,23 @@ def bundle(root: Path, target: Path):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("bundle", "stage", "docker"))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--previous", type=Path, help="Match optional examples in a signed installed <digest>.zip")
+    parser.add_argument("--public-key", type=Path, help="Trusted raw public verification key for --previous")
+    parser.add_argument("--arch", help="Expected architecture of --previous")
     args = parser.parse_args()
+    if any(x is not None for x in (args.previous, args.public_key, args.arch)):
+        if args.action != "bundle" or not (args.previous and args.public_key and args.arch):
+            parser.error("Use bundle with --previous, --public-key and --arch together")
     out = args.output.absolute()
     if out.resolve() != out or out.exists():
         parser.error("Choose a fresh output")
     if args.action == "bundle":
-        bundle(ROOT, out)
+        bundle(ROOT, out, previous=args.previous.absolute() if args.previous else None,
+               public_key=args.public_key.absolute() if args.public_key else None, arch=args.arch)
     elif args.action == "docker":
         write_files(out, docker_context(ROOT))
     else:

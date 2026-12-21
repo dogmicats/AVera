@@ -18,6 +18,16 @@ _CATALOG = {
     "inventory_changes": (12, "seq", "item_id"),
 }
 _PERSONAL = {
+    # Partial exports predate the complete user schema. Compare available
+    # rows there too, and require these journals in a full installation.
+    "user_comments": (23, "id", "user_id canonical_key body created_at updated_at"),
+    "story_scripts": (23, "canonical_key style", "pages_json updated_at"),
+    "subtitle_choice": (23, "user_id canonical_key", "subtitle_id updated_at"),
+    "subtitle_item": (23, "subtitle_id canonical_key", "created_at"),
+    "subtitle_owned": (23, "canonical_key filename", "source provider analysis_only created_at"),
+    "subtitle_version": (23, "id", "canonical_key filename source provider sid action created_at"),
+    "organize_ledger": (23, "id", "batch_id library_key canonical_key source_id src_path dst_path "
+                         "sidecars_json created_files_json mode status error executed_at rolled_back_at"),
     "download_receipts": (23, "user_id task_id revision", "state event occurred_at"),
     "download_accounts": (23, "user_id provider", "account_ref plugin_id state"),
     "download_destinations": (23, "user_id provider account_ref destination_key", "folder_id"),
@@ -66,6 +76,15 @@ _PERSONAL = {
                           "link_count held losses"),
     "work_sync_pending": (39, "scope ordinal", "payload"),
     "work_sync_undo": (39, "scope canonical_key", "before_image after_hash"),
+    "download_rotation_rules": (40, "user_id provider", "pin after_id backup enabled next_check strikes "
+                                   "last_flow last_task successors token"),
+    "download_lane_samples": (40, "user_id provider", "pin sampled since flow busy waiting members"),
+    "download_rotations": (40, "task_id", "user_id provider binding pin requested outcome backup "
+                              "previous_attempt remote_digest original_id original_request original_folder checked"),
+    "download_stop_evidence": (40, "task_id", "cloud_digest observed receipt_digest"),
+    "local_copy_batches": (41, "id", "user_id created_at target_name selection_json"),
+    "local_copy_interruptions": (41, "user_id job_id generation", "failure happened_at"),
+    "subtitle_sidecars": (42, "subtitle_id canonical_key source_id filename", "library_key path_tag"),
 }
 
 
@@ -157,11 +176,38 @@ def _staged_batches(c):
 
 def personal_journal(c, version):
     result = dict(_journal(c, version, _PERSONAL))
+    # Earlier partial exports contain just the original four-column receipt.
+    # Its compact summary is still retained separately by reconcile.
+    result["reading_progress"] = _digest(c.execute(
+        "SELECT ticket,user_id,canonical_key,style,chapter,revision,state,written,total,started_at,"
+        "updated_at,seen FROM reading_jobs ORDER BY ticket") if version >= 29 else ())
     if version >= 38:
         _require_triggers(c, dict.fromkeys(
             ("inventory_task_new", "inventory_task_changed", "inventory_task_closed"), "download_tasks"))
     if version >= 39:
         _staged_batches(c)
+    if version >= 41:
+        _require_triggers(c, dict.fromkeys(
+            ("local_copy_interruption", "local_copy_forget_interruptions"), "local_copy_jobs"))
+    # Losing the high-water mark can recycle a batch id after a user cleared
+    # their completed batches. A newly created empty table has no sequence.
+    batch_seq = c.execute("SELECT seq FROM sqlite_sequence WHERE name='local_copy_batches'").fetchone() \
+        if version >= 41 else None
+    result["local_copy_batches"]["latest"] = batch_seq[0] if batch_seq else 0
+    result["account_grants"] = _digest(c.execute(
+        "SELECT id,role,is_disabled,hidden_on_login,allowed_library_ids_json,can_download,can_use_ai,"
+        "ai_daily_budget_usd,can_cast,can_edit_meta,max_concurrent_sessions FROM users ORDER BY id")
+        if version >= 6 else ())
+    result["playback_sources"] = _digest(c.execute(
+        "SELECT user_id,canonical_key,position,duration,played_at,client_ts,finished,plays,file_key,"
+        "source_stamp FROM history ORDER BY user_id,canonical_key") if version >= 12 else ())
+    # Before v28 a local save had no method column. Its migration default is
+    # the empty string, including for existing paused jobs.
+    method = "method" if version >= 28 else "''"
+    result["local_copy_progress"] = _digest(c.execute(
+        "SELECT job_id,identity,user_id,item_id,source_id,target_key,choice,label,title,target_name,state,"
+        "failure,bytes_done,bytes_total,local_source_id,generation,manifest_json,created_at,updated_at,"
+        + method + " FROM local_copy_jobs ORDER BY job_id") if version >= 13 else ())
     # The first schema included these tables. Partial older export formats
     # predate the full subscription and queue contract.
     result.update(_journal(c, version, {

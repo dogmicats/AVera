@@ -41,6 +41,73 @@ def package(repo, key, version, *, source=(), expires=None, extra=None, arch=Non
     return target
 
 
+@pytest.mark.parametrize("n", [0, 1, None])
+def test_upgrade_keeps_only_the_signed_predecessors_examples(tmp_path, n):
+    from tools.release_files import EXAMPLES, PLUGINS, _match_examples
+
+    key = Ed25519PrivateKey.generate()
+    pub = tmp_path / "public.key"
+    pub.write_bytes(key.public_key().public_bytes_raw())
+    core = {f"server/plugins/available/{name}/{leaf}": b"required"
+            for name in PLUGINS for leaf in ("manifest.json", "plugin.py")}
+    optional = {f"plugins-examples/{name}/{leaf}": b"new"
+                for name in EXAMPLES for leaf in ("manifest.json", "plugin.py")}
+    selected = {p for p in optional if p.split("/")[1] in EXAMPLES[:n]}
+    old = {**core, **{p: optional[p] if p.endswith(".json") else b"never copy the old data"
+                     for p in selected}}
+    label = f"server/plugins/available/{PLUGINS[0]}/manifest.json"
+    old[label] = b'{"id":"test"}\r\n'
+    core[label] = b'{"id":"test"}\n'
+    target = package(tmp_path, key, "1.0", extra=old, expires=int(time.time()) - 10)
+    path = tmp_path / (target + ".zip")
+    candidate = {**core, **optional, "server/main.py": b"new"}
+    result = _match_examples(candidate, path, pub, architecture())
+    assert set(result) == set(core) | selected | {"server/main.py"}
+    assert all(result[p] == candidate[p] for p in result)
+    assert candidate.keys() >= optional.keys()
+    with pytest.raises(ValueError):
+        _match_examples(candidate, path, pub, "other-platform")
+    changed = pub.read_bytes()
+    pub.write_bytes(Ed25519PrivateKey.generate().public_key().public_bytes_raw())
+    with pytest.raises(InvalidSignature):
+        _match_examples(candidate, path, pub, architecture())
+    pub.write_bytes(changed)
+    path.write_bytes(path.read_bytes() + b"changed")
+    with pytest.raises(ValueError):
+        _match_examples(candidate, path, pub, architecture())
+
+
+@pytest.mark.parametrize("fault", ["missing", "incomplete", "unknown", "new-receiver", "changed-id",
+                                   "changed-grant"])
+def test_unverified_component_layouts_do_not_silently_change(tmp_path, fault):
+    from tools.release_files import PLUGINS, _match_examples
+
+    key = Ed25519PrivateKey.generate()
+    pub = tmp_path / "public.key"
+    pub.write_bytes(key.public_key().public_bytes_raw())
+    candidate = {f"server/plugins/available/{name}/{leaf}": b"fixture"
+                 for name in PLUGINS for leaf in ("manifest.json", "plugin.py")}
+    previous = dict(candidate)
+    if fault == "missing":
+        previous.pop(next(iter(previous)))
+    elif fault == "incomplete":
+        previous["plugins-examples/ok_rating/manifest.json"] = b"unpaired"
+    elif fault == "unknown":
+        previous["plugins-examples/unknown/plugin.py"] = b"unknown"
+    elif fault == "changed-id":
+        previous[f"server/plugins/available/{PLUGINS[0]}/manifest.json"] = b'{"id":"other"}'
+    elif fault == "changed-grant":
+        for target in (previous, candidate):
+            target["plugins-examples/ok_rating/plugin.py"] = b"example"
+        previous["plugins-examples/ok_rating/manifest.json"] = b'{"default_enabled":false}'
+        candidate["plugins-examples/ok_rating/manifest.json"] = b'{"default_enabled":true}'
+    else:
+        candidate["server/plugins/available/another/plugin.py"] = b"alternative"
+    target = package(tmp_path, key, "1.0", extra=previous)
+    with pytest.raises(ValueError):
+        _match_examples(candidate, tmp_path / (target + ".zip"), pub, architecture())
+
+
 def fill(root):
     for name in DATABASES:
         with closing(sqlite3.connect(root / "db" / name)) as db:

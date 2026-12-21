@@ -13,13 +13,116 @@ import pytest
 from deploy.upgrade.activity import in_flight
 from deploy.upgrade.reconcile import ReconciliationError, capture_basis, verify_reconciliation
 from deploy.upgrade.snapshot import capture_pair, verify_pair
-from server.downloads import reconcile
+from server.downloads import reconcile, rotation
 from server.ingest import source_changes
 from server.plugins.manager import PluginManager
 from test_download_receipt_inventory import KEY, _catalog, connected, drain, indexed_file, saved, uncertain
+from test_d2_rotation import setup_orders
+from test_download_selection import scoped, sent
 from test_subscription_inventory import api
 from test_upgrade_activity import gate_for
 from test_work_source_sync import Source, check_no_sends, envelope, work
+
+
+def test_rotation_keeps_handoff_open_until_the_worker_returns(api, tmp_path, monkeypatch):
+    _, ctx = api
+    dispatch = ctx.downloads.dispatch
+    gate = gate_for(api, tmp_path)
+    active, release = threading.Event(), threading.Event()
+    calls = []
+
+    def pending(center):
+        calls.append(center is ctx.downloads)
+        active.set()
+        release.wait(8)
+
+    monkeypatch.setattr(rotation, "service", pending)
+    monkeypatch.setattr(dispatch, "upgrades_only", True)
+    dispatch.tick(background=True)
+    try:
+        assert active.wait(3)
+        assert not any(gate.running.values())
+        assert gate.observe(freeze=True)["receipt"] and not gate.blocked
+    finally:
+        release.set()
+        dispatch._rotator.join(5)
+    assert not any(gate.observe(freeze=True).values()) and gate.blocked
+    dispatch.tick(background=True)
+    assert calls == [True]
+
+
+def _changed_in_copy(tmp_path, mutations):
+    """Separate one-row faults from an unchanged recovery point and compare both directions."""
+    before = capture_basis(tmp_path)
+    candidate = tmp_path / "changed"
+    candidate.mkdir()
+    capture_pair(tmp_path / "db", candidate / "db")
+    verify_reconciliation(before, capture_basis(candidate), mode="rollback")
+    for update in mutations:
+        with closing(sqlite3.connect(candidate / "db/user.db")) as db:
+            assert db.execute(update).rowcount > 0
+            db.commit()
+        current = capture_basis(candidate)
+        for mode in ("upgrade", "rollback"):
+            with pytest.raises(ReconciliationError):
+                verify_reconciliation(before, current, mode=mode)
+        before = current
+    return json.dumps(before)
+
+
+def test_terminal_evidence_and_fallback_authority_survive_handoff(scoped, tmp_path):
+    _, ctx, primary, _ = scoped
+    ids, _, calls, secondary = setup_orders(scoped)
+    rotation.service(ctx.downloads)
+    previous = list(calls)
+    assert len(sent(primary)) == 2 and not sent(secondary)
+    summary = _changed_in_copy(tmp_path, (
+        "UPDATE download_stop_evidence SET receipt_digest='different'",
+        "UPDATE download_rotations SET original_request='different-request'",
+        "UPDATE download_rotation_rules SET enabled=0, after_id=after_id+1",
+        "UPDATE download_lane_samples SET members='different-sample'",
+    ))
+    assert not any(value in summary for value in (*ids, 'different-request', 'different-sample'))
+    assert calls == previous and len(sent(primary)) == 2 and not sent(secondary)
+
+
+def test_personal_batches_subtitles_and_last_edits_survive_handoff(api, tmp_path):
+    _, ctx = api
+    with ctx.db.user_db() as c:
+        c.executescript("""
+            INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,choice,
+                label,title,target_name,state,bytes_done,bytes_total,created_at,updated_at,method)
+            VALUES('local-example','proof',1,15,6,'dest','video','test','example','target','copying',
+                2048,8192,'a','b','paired');
+            UPDATE local_copy_jobs SET state='paused',failure='network' WHERE job_id='local-example';
+            INSERT INTO local_copy_batches(user_id,created_at,target_name,selection_json)
+            VALUES(1,'a','target','["local-example"]');
+            INSERT INTO subtitle_item VALUES('track','SAMPLE-801','a');
+            INSERT INTO subtitle_sidecars VALUES('track','SAMPLE-801',6,'lib','proof','synthetic-name.srt');
+            INSERT INTO subtitle_choice VALUES(1,'SAMPLE-801','track','a');
+            INSERT INTO user_comments(user_id,canonical_key,body,created_at,updated_at)
+            VALUES(1,'SAMPLE-801','personal comment','a','a');
+            INSERT INTO story_scripts VALUES('SAMPLE-801','classic','["fresh page"]','a');
+            INSERT INTO reading_jobs(ticket,user_id,canonical_key,style,state,written,started_at,updated_at)
+            VALUES('local-ticket',1,'SAMPLE-801','classic','ready',4,'a','b');
+            INSERT INTO history(user_id,canonical_key,position,played_at,file_key,source_stamp)
+            VALUES(1,'SAMPLE-801',13.5,'a','f6','original');
+        """)
+    summary = _changed_in_copy(tmp_path, (
+        "UPDATE local_copy_jobs SET bytes_done=1",
+        "UPDATE local_copy_jobs SET method='other'",
+        "UPDATE local_copy_jobs SET manifest_json='{} '",
+        "UPDATE local_copy_batches SET selection_json='[]'",
+        "UPDATE local_copy_interruptions SET generation=generation+1",
+        "UPDATE subtitle_sidecars SET source_id=8",
+        "UPDATE subtitle_choice SET subtitle_id='off'",
+        "UPDATE reading_jobs SET written=0",
+        "UPDATE story_scripts SET pages_json='[]'",
+        "UPDATE user_comments SET body='latest private text'",
+        "UPDATE history SET source_stamp='changed'",
+        "UPDATE users SET allowed_library_ids_json='[]' WHERE id=1",
+    ))
+    assert not any(v in summary for v in ('SAMPLE-801', 'synthetic-name.srt', 'latest private text', 'local-ticket'))
 
 
 def test_source_reader_before_any_new_work_delays_handoff(api, tmp_path):
@@ -138,6 +241,8 @@ def test_completed_with_unconfirmed_receipt_protected_by_ownership(connected, tm
 
 
 @pytest.mark.parametrize("file,trigger", [("user", "inventory_task_closed"),
+                                          ("user", "local_copy_interruption"),
+                                          ("user", "local_copy_forget_interruptions"),
                                           ("catalog", "inventory_source_changed")])
 def test_recovery_rejects_losing_future_notifications(api, tmp_path, file, trigger):
     capture_basis(tmp_path)
