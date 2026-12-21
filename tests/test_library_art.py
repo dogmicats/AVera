@@ -272,23 +272,45 @@ def test_limited_account_sees_only_its_works_even_after_admin_loaded_same_page(a
     limited = _login(client, credentials)
     detail = f"/api/v1/creators/{aid}"
     board = "/api/v1/creators?creator_kind=cn_selfie&owned_only=true"
+
+    def check_browse(response, *, folded, admin):
+        rows = response.json()["items"]
+        visible = {a, b, hidden} if admin else {a, b}
+        if folded:
+            # A collection represents only the works visible to this account.
+            assert len(rows) == 2
+            groups = {row["collection_kind"]: row for row in rows}
+            creator, unfiled = groups["creator"], groups["unfiled"]
+            assert creator["collection_id"] == str(aid) and creator["id"] in visible
+            assert creator["collection_size"] == len(visible)
+            assert unfiled["id"] == loose and unfiled["collection_size"] == 1
+        else:
+            assert {row["id"] for row in rows} == visible | {loose}
+            assert len(rows) == len(visible) + 1
+            if admin:
+                assert "管理专属" in response.text and "未公开" in response.text
+        if admin:
+            assert "散片秘密" in response.text
+        else:
+            assert all(not card["cover_hint"]["group"] for card in rows)
+
     for url in ("/api/user/browse", "/api/user/browse?series_collapse=1", "/api/v1/catalog/items",
                 board, detail, "/api/v1/creators/unassigned"):
+        folded = "series_collapse=1" in url
         admin = client.get(url)
         assert admin.is_success
         if url.startswith("/api/user/"):
-            assert "管理专属" in admin.text and "未公开" in admin.text
+            check_browse(admin, folded=folded, admin=True)
         for _ in range(2):
             result = client.get(url, headers=limited)
             assert result.is_success
             assert all(label not in result.text for label in ("管理专属", "散片秘密", "未公开", "PRIVATE", "sample-remote"))
             if url.startswith("/api/user/"):
-                assert len(result.json()["items"]) == 3
-                assert all(not card["cover_hint"]["group"] for card in result.json()["items"])
+                check_browse(result, folded=folded, admin=False)
             if url in (board, detail):
                 assert "2 部" in result.text and "2020–2022" in result.text
         if url.startswith("/api/user/"):
-            assert "管理专属" in client.get(url).text
+            check_browse(client.get(url), folded=folded, admin=True)
     assert not attempts
 
 def test_creator_serials_are_readable_sorted_and_paged_without_rewriting_the_library(api, monkeypatch):
