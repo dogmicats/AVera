@@ -91,6 +91,7 @@ export interface BrowseRequest {
 }
 
 export interface BrowseResponse {
+  can_review?: boolean;
   coverage?: { works: number; themed: number; unthemed: number } | null;
   revision: string;
   tabs: BrowseTab[];

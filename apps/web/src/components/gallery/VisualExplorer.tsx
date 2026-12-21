@@ -1778,6 +1778,39 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   }, [view, mode, response?.tabs]);
 
   const coverage = response?.coverage;
+  const [reviewText, setReviewText] = useState('');
+  const [reviewing, setReviewing] = useState(false);
+  const reviewBusy = useRef(false);
+  const reviewExisting = async (first = false) => {
+    if (incognito || !response?.can_review || reviewBusy.current) return;
+    reviewBusy.current = true;
+    const startSeq = requestSeqRef.current;
+    setReviewing(true);
+    setReviewText(first ? '正在本机分析没有索引的作品…' : '正在核对本机已有的图像索引…');
+    try {
+      const data = await transport.request<{ok:boolean; reason:string; tagged:number; labeled:number; remaining:number; other_space?:boolean}>(
+        first ? '/api/v1/gallery/first-pictures' : '/api/v1/gallery/tag-existing',
+        {method:'POST', body:JSON.stringify(first ? {} : {review:true,limit:192})});
+      if (startSeq !== requestSeqRef.current) return;
+      if (!data.ok) {
+        setReviewText(data.reason || '此时无法核对，已有主题仍可查看。');
+        return;
+      }
+      const summary = data.tagged
+        ? '本批核对 ' + data.tagged + ' 张，' + data.labeled + ' 张有明确主题。' +
+          (data.remaining ? '还有候选可继续核对。' : '')
+        : first ? '没有可新增的作品。已有记录的作品会跳过。'
+          : '没有可继续核对的同模型索引。未分析的画面仍可在「未归类」浏览。';
+      setReviewText(summary + (data.other_space ? ' 其他模型的旧索引已保留，需用对应模型核对。' : ''));
+      if (data.tagged) await runBrowse({nextView:view,nextQuery:query,nextFocus:focus,
+        offset:0,limit:PAGE_SIZE,append:false,nextMode:mode});
+    } catch {
+      if (startSeq === requestSeqRef.current) setReviewText('暂时无法确认本批结果。请先刷新查看，不会自动重试。');
+    } finally {
+      reviewBusy.current = false;
+      setReviewing(false);
+    }
+  };
   const browsingCollection = (singleActiveTermId === 'without-theme' || singleActiveTermId === 'all-stills')
     && !query.actor && !query.exclude_actor && !query.text && !query.refs.length && !query.exclude.length;
   const showCollection = (term: string) => {
@@ -2194,7 +2227,23 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-xs">
               {view === 'featured' && coverage && coverage.works > 0 && (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-dim)]">
-                  <span>画廊收录 {coverage.works} 部 · {coverage.themed} 部有主题</span>
+                  <span>可浏览 {coverage.works} 部 · {coverage.themed} 部有主题</span>
+                  {response?.can_review && !incognito && (
+                    <details className="basis-full order-last max-w-xl">
+                      <summary className="cursor-pointer py-1">补充与校正主题</summary>
+                      <p className="leading-relaxed">优先补未归类的剧照，再校正旧版自动标签。每次最多 192 张，只用本机已有索引，不重新编码。人工标记保留。</p>
+                      <button type="button" disabled={reviewing || loading} onClick={() => void reviewExisting()}
+                        className="my-1 rounded-full px-3 py-1.5 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50">
+                        {reviewing ? '核对中…' : '核对一批'}
+                      </button>
+                      <p className="mt-1 leading-relaxed">没有索引的作品可单独补图。仅在本机分析，每部一张，每次最多 16 部。已有索引的作品跳过。</p>
+                      <button type="button" disabled={reviewing || loading} onClick={() => void reviewExisting(true)}
+                        className="my-1 rounded-full px-3 py-1.5 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50">
+                        分析新作品首图
+                      </button>
+                      <p role="status" className="leading-relaxed">{reviewText}</p>
+                    </details>
+                  )}
                   <button type="button" onClick={() => showCollection('all-stills')}
                     className="py-1 text-[var(--ink)] hover:underline cursor-pointer">全部剧照</button>
                   {coverage.unthemed > 0 && (

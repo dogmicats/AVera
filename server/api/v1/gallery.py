@@ -37,10 +37,16 @@ class Browse(BaseModel):
     incognito: StrictBool = False
 
 
+class FirstPicturesRequest(BaseModel):
+    # A separate, explicit action. Its work and byte limits are server-owned.
+    model_config = ConfigDict(extra="forbid")
+
+
 class TagExistingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     limit: int = Field(default=1000, ge=1, le=5000)
     force: StrictBool = False
+    review: StrictBool = False
 
 
 class Action(BaseModel):
@@ -73,13 +79,24 @@ def build_gallery_router():
 
     @router.post("/browse")
     def browse(body: Browse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
-        return explorer.Gallery(ctx, user, incognito=body.incognito).browse(body)
+        result = explorer.Gallery(ctx, user, incognito=body.incognito).browse(body)
+        if user.role == "admin" and not body.incognito:
+            result["can_review"] = True
+        return result
 
     @router.post("/manage")
     def manage(body: Action, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
         needs_pictures = body.photo or (body.query and body.query.refs)
         photos = library.visible(ctx, user) if needs_pictures else {}
         return personal.manage(ctx, user, body, photos)
+
+    @router.post("/first-pictures")
+    def first_pictures(body: FirstPicturesRequest, user: AuthPrincipal = Depends(_owner),
+                       ctx: AppContext = Depends(get_ctx)):
+        if user.role != "admin":
+            raise HTTPException(403, "只有管理员可以执行此操作。")
+        from server.ai.gallery import supplement
+        return supplement.first_pictures(ctx, user)
 
     @router.post("/tag-existing")
     def tag_existing(body: TagExistingRequest | None = None, user: AuthPrincipal = Depends(_owner),
@@ -88,6 +105,10 @@ def build_gallery_router():
             raise HTTPException(403, "只有管理员可以执行此操作。")
         limit = body.limit if body is not None else 1000
         force = body.force if body is not None else False
+        if body is not None and body.review:
+            if force:
+                raise HTTPException(400, "补充主题不能与强制重算一起使用。")
+            return tagger.review_existing(ctx, user, limit)
         return tagger.tag_existing_stills(ctx, limit=limit, force=force)
 
     @router.get("/images/{iid}/{pid}")

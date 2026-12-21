@@ -161,7 +161,16 @@ def _create_session(onnx_path: str, hw: dict[str, Any], tiers: list[str]) -> tup
                 sess_opts.enable_mem_pattern = False
                 sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             request = (provider, {"device_type": "GPU"}) if tier == "openvino_gpu" else provider
-            sess = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=[request])
+            try:
+                sess = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=[request])
+            except Exception as exc:
+                # A CPU graph rewrite in some ORT builds references a removed
+                # fp16 constant. Retry the same verified model without that pass.
+                if (tier != "cpu" or not str(onnx_path).endswith("_fp16.onnx")
+                        or "SimplifiedLayerNormFusion" not in str(exc)):
+                    raise
+                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                sess = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=[request])
             # ORT can transparently select CPU even if a GPU provider was requested.
             used = next(iter(sess.get_providers()), "")
             actual = next((k for k, v in _PROVIDERS.items() if v == used), "")

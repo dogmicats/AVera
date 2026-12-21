@@ -22,6 +22,7 @@ import os
 import time
 import threading
 import urllib.parse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, wait
 from PIL import Image, ImageOps
 from server.cache import TTLCache
@@ -693,6 +694,7 @@ class VisionIntelligenceService:
         self._vc_summary_cache: tuple[float, int | None, list[dict[str, Any]]] | None = None
         self._auto_backfill_kicked = False
         self._vision_start_lock = threading.Lock()
+        self._gallery_reviewing = False
         self.browse_priority = lambda: ([], [])
         self.hidden_gallery_items = lambda uid: set()
         self.yield_to_playback = lambda: None
@@ -2509,6 +2511,23 @@ class VisionIntelligenceService:
             "done": int(batch.get("done", 0)), "total": int(batch.get("total", 0)),
         }
 
+    @contextmanager
+    def gallery_review_slot(self):
+        # Reserve a batch without holding the start/stop gate during inference.
+        granted = False
+        if self._vision_start_lock.acquire(blocking=False):
+            try:
+                if not self._gallery_reviewing and not getattr(self, "_vision_bf_running", False):
+                    self._gallery_reviewing = granted = True
+            finally:
+                self._vision_start_lock.release()
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self._vision_start_lock:
+                    self._gallery_reviewing = False
+
     def start_vision_backfill(self, *, limit: int = 50, stop: bool = False,
                               automatic: bool = False) -> dict[str, Any]:
         import threading
@@ -2519,6 +2538,11 @@ class VisionIntelligenceService:
                 ev.set()
             return {"ok": True, "stop_requested": True, **self.vision_status()}
         with self._vision_start_lock:
+            if self._gallery_reviewing:
+                if automatic:
+                    self._auto_backfill_kicked = False
+                return {"ok": False, "scheduled": 0, "already_running": True,
+                        "reason": "画廊正在核对剧照，请稍后再试。"}
             if getattr(self, "_vision_bf_running", False):
                 return {"ok": True, "already_running": True, **self.vision_status()}
             if automatic and not self.get_vision_engine_settings()["idle_warmup"]:

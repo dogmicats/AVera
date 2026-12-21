@@ -335,6 +335,16 @@ def _rows(ctx, scope, iid=None):
             for key in albums:
                 for url in sorted(refs(key)):
                     pending[key].setdefault(url, (url, {}))
+        # A partially populated index must not hide every unindexed work.
+        # Add one real local representative per missing work. No remote reads,
+        # image decoding or guessed tags. Per-item queries still use the album.
+        if indexed and iid is None:
+            for key in sorted(albums.keys() - pending.keys()):
+                for url in sorted(refs(key)):
+                    if (key, url) not in ignored and isinstance(url, str) and "://" not in url and Path(url).is_absolute():
+                        pending[key][url] = (url, {"_sample": True})
+                        if len(pending[key]) == 3:
+                            break
         for key, entries in pending.items():
             mid, title, number, _, solo_actor = albums[key]
             for raw, (ref, info) in entries.items():
@@ -347,8 +357,10 @@ def _load(ctx, scope, iid=None):
     _, clouds = get_cloud_mount_scope(ctx.db)
     if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
         return {}
-    folders, seen, photos = set(), set(), {}
+    folders, seen, photos, represented = set(), set(), {}, set()
     for mid, key, title, number, raw, ref, attr, solo_actor in _rows(ctx, scope, iid):
+        if attr.get("_sample") and mid in represented:
+            continue
         location = _picture(root, raw, clouds, folders)
         if not location or (mid, location) in seen:
             continue
@@ -368,6 +380,7 @@ def _load(ctx, scope, iid=None):
                             observed, solo_actor, pending,
                             attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr)
         seen.add((mid, location))
+        represented.add(mid)
     return photos
 
 

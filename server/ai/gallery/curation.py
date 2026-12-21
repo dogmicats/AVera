@@ -72,7 +72,7 @@ class Covers:
         self.works = Counter()
 
     def select(self, ranked, cid, words, focus="", *, rotate=True):
-        rotate = rotate and len(ranked) >= 12
+        diversify = rotate and len(ranked) >= 12
         candidates = []
         for rank, h in enumerate(ranked):
             p = self.photos[h.id]
@@ -83,9 +83,10 @@ class Covers:
             risk = 0
             if rotate:
                 risk = ambiguity(words, frozenset().union(*h.tags.bundles()))
+            if diversify:
                 tie = hashlib.blake2s((self.view + cid + h.id).encode(), digest_size=4).digest()
-            key = (h.id != focus, identity in self.used, self.works[h.iid],
-                   -int(h.quality * 5) if rotate else 0, risk, rank // 8 if rotate else rank, tie, rank)
+            key = (h.id != focus, identity in self.used, risk, self.works[h.iid],
+                   -int(h.quality * 5) if diversify else 0, rank // 8 if diversify else rank, tie, rank)
             candidates.append((key, h, identity))
         chosen, works, images = [], set(), set()
         for _, h, identity in sorted(candidates):

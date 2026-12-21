@@ -35,6 +35,7 @@ from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mou
 from server.media.scene_art import still_refs
 
 TAGGER_VER = 3
+POLICY = 2
 FAMILY_MARGIN = 0.004
 _DEBIAS_MIN_BATCH = 32
 _DEBIAS_Z_POS = 1.65
@@ -95,8 +96,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "car": Concept(
         "car",
-        ("the interior of a car with seats and windows", "inside a vehicle cabin with dashboard and car seats"),
-        ("a room with a bed and furniture", "an outdoor street scene viewed from far away"),
+        ("the interior of a car with seats and windows", "inside a vehicle cabin with dashboard and car seats", "a car window and vehicle seat or headrest in a car interior"),
+        ("a room with a bed and furniture", "an outdoor street scene viewed from far away", "an indoor room with furniture"),
         0.035, 0.020, "scene_place",
     ),
     "kitchen": Concept(
@@ -143,8 +144,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "effects": Concept(
         "effects",
-        ("a tokusatsu special effects scene with a costumed hero and set", "a japanese special effects superhero costume and miniature set"),
-        ("a plain bedroom portrait with no costume", "a casual street snapshot", "two people eating at a restaurant table"),
+        ("a tokusatsu special effects scene with a costumed hero and set", "a japanese special effects superhero costume and miniature set", "a costumed armored hero on a fantasy action set"),
+        ("a plain bedroom portrait with no costume", "a casual street snapshot", "two people eating at a restaurant table", "an audience watching a live stage performance with glow sticks"),
         0.040, 0.022,
     ),
     # outfit --------------------------------------------------------------
@@ -156,14 +157,14 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "ol": Concept(
         "ol",
-        ("an office lady outfit with a blazer and blouse", "a professional office woman in formal business attire"),
-        ("casual sportswear or pajamas", "a swimsuit at a beach"),
+        ("an office lady outfit with a blazer and blouse", "a professional office woman in formal business attire", "a fitted office blazer worn over a buttoned collared shirt"),
+        ("casual sportswear or pajamas", "a swimsuit at a beach", "fantasy armor with a full face mask"),
         0.072, 0.014,
     ),
     "uniform": Concept(
         "uniform",
-        ("a uniform with matching jacket and skirt or pants", "a person wearing a formal work uniform"),
-        ("casual everyday t-shirt and jeans", "a bikini by the pool"),
+        ("a uniform with matching jacket and skirt or pants", "a person wearing a formal work uniform", "people in matching uniforms with identical jackets and collars"),
+        ("casual everyday t-shirt and jeans", "a bikini by the pool", "a science fiction armored combat costume"),
         0.080, 0.014,
     ),
     "maid": Concept(
@@ -186,8 +187,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "swimsuit": Concept(
         "swimsuit",
-        ("a swimsuit worn for swimming at a pool or beach", "a person in a one piece swimsuit"),
-        ("a formal business suit", "winter sweater and long pants"),
+        ("a swimsuit worn for swimming at a pool or beach", "a person in a one piece swimsuit", "swimwear worn for swimming"),
+        ("a formal business suit", "winter sweater and long pants", "a superhero wearing a bright patterned combat costume"),
         0.060, 0.012,
     ),
     "bikini": Concept(
@@ -234,8 +235,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "suit": Concept(
         "suit",
-        ("a business suit with blazer and trousers", "a formal suit jacket and dress pants"),
-        ("a bikini swimsuit", "casual sportswear and sneakers", "a superhero in rigid armor wearing a helmet"),
+        ("a business suit with blazer and trousers", "a formal suit jacket and dress pants", "a tailored blazer with lapels and a formal collar"),
+        ("a bikini swimsuit", "casual sportswear and sneakers", "a superhero in rigid armor wearing a helmet", "a spandex bodysuit or metallic superhero costume"),
         0.068, 0.013,
     ),
     "black-stockings": Concept(
@@ -246,8 +247,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "white-stockings": Concept(
         "white-stockings",
-        ("white stockings on legs", "a person wearing white thigh high stockings"),
-        ("bare legs without stockings", "black stockings on legs"),
+        ("white stockings on legs", "a person wearing white thigh high stockings", "white opaque tights worn on both legs"),
+        ("bare legs without stockings", "black stockings on legs", "uncovered bare legs"),
         0.072, 0.012,
     ),
     "fishnets": Concept(
@@ -264,8 +265,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "glasses": Concept(
         "glasses",
-        ("a person wearing eyeglasses on the face", "glasses frames worn over the eyes"),
-        ("a face without any glasses", "a person wearing only a hat"),
+        ("a person wearing eyeglasses on the face", "glasses frames worn over the eyes", "visible black framed eyeglasses on a face"),
+        ("a face without any glasses", "a person wearing only a hat", "dark eyeliner around eyes without eyeglass frames"),
         0.070, 0.012,
     ),
     "cosplay": Concept(
@@ -289,8 +290,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "short-hair": Concept(
         "short-hair",
-        ("short hair cut above the shoulders", "a person with a short bob haircut"),
-        ("long hair flowing past the shoulders", "a ponytail with long hair", "a full helmet hiding the head and hair"),
+        ("short hair cut above the shoulders", "a person with a short bob haircut", "a visible bob haircut ending by the chin"),
+        ("long hair flowing past the shoulders", "a ponytail with long hair", "a full helmet hiding the head and hair", "a metal mask and a helmet covering the hair"),
         0.062, 0.013, "hair_style",
     ),
     "ponytail": Concept(
@@ -301,20 +302,20 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "pigtails": Concept(
         "pigtails",
-        ("hair tied in two pigtails twin tails", "a person with twin pigtails hairstyle"),
-        ("loose long hair without ties", "short cropped hair"),
+        ("hair tied in two pigtails twin tails", "a person with twin pigtails hairstyle", "two matching bunches of hair tied on either side of the head"),
+        ("loose long hair without ties", "short cropped hair", "a single ponytail"),
         0.068, 0.014, "hair_style",
     ),
     "updo": Concept(
         "updo",
-        ("hair styled up in a bun updo", "a person with hair tied up in a bun"),
-        ("long hair hanging loose down the back", "short hair", "cropped frame with the head out of view"),
+        ("hair styled up in a bun updo", "a person with hair tied up in a bun", "the back of a head with hair in a visible bun"),
+        ("long hair hanging loose down the back", "short hair", "cropped frame with the head out of view", "only the torso is visible, no head"),
         0.066, 0.014, "hair_style",
     ),
     "red-lips": Concept(
         "red-lips",
-        ("bright red lipstick on the lips", "a close up of red painted lips"),
-        ("natural bare lips without lipstick", "pale colorless lips", "red clothing or a red background without visible lipstick"),
+        ("bright red lipstick on the lips", "a close up of red painted lips", "a face with visible lips wearing bright red lip color"),
+        ("natural bare lips without lipstick", "pale colorless lips", "red clothing or a red background without visible lipstick", "a colorful superhero outfit with a face mask"),
         0.062, 0.014,
     ),
     "slim": Concept(
@@ -387,8 +388,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "crowd": Concept(
         "crowd",
-        ("a group of many people together in the frame", "several people crowded together in one scene"),
-        ("a single person alone in the frame", "an empty room with no people"),
+        ("a group of many people together in the frame", "several people crowded together in one scene", "a photo of a group of several people standing together"),
+        ("a single person alone in the frame", "an empty room with no people", "a single face filling the image"),
         0.050, 0.015, "headcount",
     ),
     "kiss": Concept(
@@ -405,14 +406,14 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "seated": Concept(
         "seated",
-        ("a person sitting down on a chair or sofa", "a seated pose with bent knees"),
-        ("a person standing upright on their feet", "a person running in the street"),
+        ("a person sitting down on a chair or sofa", "a seated pose with bent knees", "a person sitting on the edge of a seat"),
+        ("a person standing upright on their feet", "a person running in the street", "a person standing upright on two feet"),
         0.040, 0.013, "pose",
     ),
     "standing": Concept(
         "standing",
-        ("a person standing upright on their feet", "a standing full body pose"),
-        ("a person sitting down in a chair", "a person lying down in bed"),
+        ("a person standing upright on their feet", "a standing full body pose", "a person standing upright on their feet"),
+        ("a person sitting down in a chair", "a person lying down in bed", "lying flat on the floor"),
         0.040, 0.013, "pose",
     ),
     "lying": Concept(
@@ -430,8 +431,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "mirror-selfie": Concept(
         "mirror-selfie",
-        ("a mirror selfie taken in a mirror reflection", "a person photographing themselves in a mirror with a phone"),
-        ("a photo taken directly by another person without a mirror", "a landscape view with no mirror"),
+        ("a mirror selfie taken in a mirror reflection", "a person photographing themselves in a mirror with a phone", "a camera or phone in the foreground photographing a mirror reflection"),
+        ("a photo taken directly by another person without a mirror", "a landscape view with no mirror", "a normal portrait facing the viewer with no devices"),
         0.055, 0.015,
     ),
     "close": Concept(
@@ -442,8 +443,8 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "half-body": Concept(
         "half-body",
-        ("a half body shot from the waist up", "a medium shot showing the upper body and torso"),
-        ("a full body shot from head to toe", "a distant wide shot showing a tiny figure"),
+        ("a half body shot from the waist up", "a medium shot showing the upper body and torso", "a portrait framed from waist to head"),
+        ("a full body shot from head to toe", "a distant wide shot showing a tiny figure", "a photograph of a face only"),
         0.040, 0.012, "framing",
     ),
     "full-body": Concept(
@@ -628,8 +629,16 @@ def _score(engine: Any, active_space: str, vectors: list[Any]) -> list[list[str]
                     z_margin = centered_margin / m_std
                     # A relative outlier can still lose against the negative example.
                     # Compare family members in the same raw units as FAMILY_MARGIN.
-                    if (pscore >= min_pos and margin >= min_margin
-                            and z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN
+                    # A frequent subject can have strong corroborating phrases
+                    # while narrowly missing one of the two outlier cutoffs.
+                    # Never bypass the absolute positive or negative tests.
+                    clear = z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN
+                    if (not clear and family in ("headcount", "pose", "scene_place")
+                            and min(z_pos, z_margin) >= 1.35 and z_pos + z_margin >= 3.35
+                            and len(_pidx) >= 2):
+                        runner = sorted(float(positive[i, j]) for j in _pidx)[-2]
+                        clear = runner >= min_pos and runner - (pscore - margin) >= min_margin
+                    if (clear and pscore >= min_pos and margin >= min_margin
                             and centered_margin >= _DEBIAS_MIN_CENTERED_MARGIN):
                         passing.append((term, group, margin, family))
                 elif pscore >= min_pos and margin >= min_margin:
@@ -700,7 +709,7 @@ def _first_verified(previous: Any) -> int:
 
 def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                         assets_dir: Any = None, limit: int = 500, force: bool = False,
-                        stop_event: threading.Event | None = None) -> dict[str, Any]:
+                        stop_event: threading.Event | None = None, review: bool = False, owner: Any = None) -> dict[str, Any]:
     """Tag existing stills from already stored vectors without encoding any image."""
     if ctx is not None:
         if db is None:
@@ -720,10 +729,18 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
     if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
         return _result(True, active_space)
 
-    with db.user_db() as conn:
-        keys = [str(row[0]) for row in conn.execute("SELECT DISTINCT canonical_key FROM still_embeddings")]
     current: dict[str, set[str]] = {}
-    if keys:
+    if review:
+        if ctx is None or owner is None or owner.role != "admin":
+            return _result(False, active_space, reason="请用管理员账号重新打开。")
+        membership = library._scope(ctx, owner), db.version(*library._MEMBERSHIP)
+        visible = library.visible(ctx, owner, membership=membership)
+        for photo in visible.values():
+            if photo.indexed:
+                current.setdefault(photo.key, set()).add(photo.original)
+    else:
+        with db.user_db() as conn:
+            keys = [str(row[0]) for row in conn.execute("SELECT DISTINCT canonical_key FROM still_embeddings")]
         with db.catalog_db() as conn:
             for key, raw in conn.execute(
                     "SELECT canonical_key, extrafanart_json FROM catalog_items "
@@ -735,6 +752,9 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
 
     limit = max(0, int(limit))
     scanned = skipped = remaining = 0
+    other_space = False
+    if review:
+        limit = min(limit, 192)
     # Bound memory by the caller's batch size. New works get a turn before
     # the next picture of a work already represented in the batch.
     queue = []
@@ -753,7 +773,10 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
             "SELECT e.canonical_key, e.still_ref, e.model, e.vector_blob, e.updated_at, a.attrs_json "
             "FROM still_embeddings e LEFT JOIN still_attrs a "
             "ON a.canonical_key=e.canonical_key AND a.still_ref=e.still_ref "
-            "ORDER BY e.canonical_key, e.still_ref"
+            + ("ORDER BY (json_extract(CASE WHEN json_valid(a.attrs_json) THEN a.attrs_json ELSE '{}' END,"
+               "'$.gallery_v1.method') IS NOT NULL),"
+               "row_number() OVER (PARTITION BY e.canonical_key ORDER BY e.still_ref),"
+               "e.canonical_key, e.still_ref" if review else "ORDER BY e.canonical_key, e.still_ref")
         )
         while True:
             if stop_event is not None and stop_event.is_set():
@@ -764,7 +787,11 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
             for key, ref, model, blob, emb_updated_at, attrs_raw in chunk:
                 key = str(key or "")
                 ref = str(ref or "")
-                if key not in current or archive.space(str(model or "")) != active_space:
+                if key not in current:
+                    continue
+                if archive.space(str(model or "")) != active_space:
+                    if review and archive.space(str(model or "")):
+                        other_space = True
                     continue
                 if not attrs_raw:
                     continue
@@ -774,10 +801,24 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                     continue
                 if not isinstance(attr_data, dict):
                     continue
+                previous = attr_data.get("gallery_v1")
+                if review and previous is not None:
+                    # Only revisit machine output. Do not replace edits, newer
+                    # policies or proofs in another model's coordinate system.
+                    if (not isinstance(previous, dict) or previous.get("method") != "verified_still"
+                            or previous.get("ver") not in (2, TAGGER_VER)
+                            or previous.get("model") != active_space
+                            or previous.get("policy", 0) not in (0, 1)):
+                        skipped += 1
+                        continue
                 original = still_index.resolve(ref, attr_data, current[key])
                 if not original or not still_index.usable(attr_data):
                     continue
                 if (key, original) in seen:
+                    continue
+                # Never hash an entire library to refresh a small selection.
+                if review and len(queue) >= limit:
+                    remaining += 1
                     continue
                 location = library._picture(root, original, clouds, folders)
                 if not location:
@@ -807,7 +848,10 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                 valid = (isinstance(previous, dict) and previous.get("method") == "verified_still"
                          and previous.get("sha256") == sha and previous.get("model") == active_space)
                 # A policy upgrade is not permission to rewrite the previous collection.
-                if valid and not force and previous.get("ver") in (2, TAGGER_VER):
+                if review and previous is not None and not valid:
+                    skipped += 1
+                    continue
+                if valid and not force and not review and previous.get("ver") in (2, TAGGER_VER):
                     skipped += 1
                     continue
                 bucket = (key, valid)
@@ -830,8 +874,10 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
 
     tagged = labeled = 0
     if pending:
-        scored = _score(engine, active_space, [item["vector"] for item in pending])
-        if scored is None:
+        vectors = [item["vector"] for item in pending]
+        scored = (review_scores(db, engine, active_space, vectors, visible) if review
+                  else _score(engine, active_space, vectors))
+        if scored is None or len(scored) != len(pending) or (review and _active_engine(vision)[1] != active_space):
             return _result(False, active_space, scanned=scanned, skipped=skipped,
                            remaining=remaining + len(pending), reason=_NOT_READY)
         updated_at = datetime.now(timezone.utc).isoformat()
@@ -851,23 +897,44 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                 "sha256": item["sha"],
                 "model": active_space,
                 "ver": TAGGER_VER,
+                "policy": POLICY,
                 "labels": labels,
                 "subjects": [people] if people else [],
                 "subject_scope": "frame",
                 "first_verified": item["first_verified"],
             }
-            payload = json.dumps({"gallery_v1": proof}, ensure_ascii=False)
+            patch = {"gallery_v1": proof}
+            if review:
+                prior = json.loads(item["attrs"]).get("gallery_v1")
+                if prior:
+                    patch["gallery_previous"] = prior
+            payload = json.dumps(patch, ensure_ascii=False)
             updates.append((item, payload, bool(labels or people)))
         if stop_event is not None and stop_event.is_set():
             return _result(True, active_space, scanned=scanned, skipped=skipped,
                            remaining=remaining + len(updates))
+        if review:
+            library.check_access(ctx, owner, membership)
         with db.user_db() as conn:
+            if review:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND is_disabled=0",
+                                    (owner.user_id,)).fetchone():
+                    return _result(False, active_space, reason="请用管理员账号重新打开。")
             # Scoring runs outside a write lock. A newer review, a replaced
             # vector or a removed picture wins over this in-flight batch.
             for index, (item, payload, has_labels) in enumerate(updates):
                 if stop_event is not None and stop_event.is_set():
                     remaining += len(updates) - index
                     break
+                if review:
+                    try:
+                        if library._stamp(item["path"].lstat()) != item["stamp"]:
+                            skipped += 1
+                            continue
+                    except OSError:
+                        skipped += 1
+                        continue
                 affected = conn.execute(
                     "UPDATE still_attrs SET attrs_json=json_patch(attrs_json, ?), updated_at=? "
                     "WHERE canonical_key=? AND still_ref=? AND attrs_json=? "
@@ -887,5 +954,47 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                 vision._picture_neighbours = None
             except Exception:
                 pass
-    return _result(True, active_space, scanned=scanned, tagged=tagged, labeled=labeled,
-                   skipped=skipped, remaining=remaining)
+    result = _result(True, active_space, scanned=scanned, tagged=tagged, labeled=labeled,
+                     skipped=skipped, remaining=remaining)
+    if review:
+        result["other_space"] = other_space
+    return result
+
+
+def review_scores(db, engine, space, vectors, visible):
+    # On a small last page do not suddenly lower the bar. Use a bounded
+    # reference population of matching, byte-bound vectors in the same grid.
+    population = list(vectors)
+    if len(population) < _DEBIAS_MIN_BATCH:
+        eligible = {(p.key, p.vector_ref) for p in visible.values() if p.indexed}
+        with db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT e.canonical_key,e.still_ref,e.vector_blob,a.attrs_json FROM still_embeddings e JOIN still_attrs a "
+                "USING(canonical_key,still_ref) WHERE e.model=? ORDER BY e.canonical_key,e.still_ref LIMIT 256",
+                (space,))
+            for key, ref, blob, raw in rows:
+                if (key, ref) not in eligible:
+                    continue
+                try:
+                    attr = json.loads(raw)
+                    proof = attr.get("semantic_proof")
+                    if (not proof or proof.get("model") != space or not attr.get("content_sha256")
+                            or proof.get("image") != attr["content_sha256"] or not isinstance(blob, bytes)
+                            or proof.get("digest") != hashlib.sha256(blob).hexdigest()):
+                        continue
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                vec = similarity._vector(space, blob)
+                if vec is not None:
+                    population.append(vec)
+                if len(population) >= 96:
+                    break
+    results = _score(engine, space, population)
+    return results[:len(vectors)] if results and len(results) == len(population) else None
+
+
+def review_existing(ctx, owner, limit):
+    with ctx.vision.gallery_review_slot() as granted:
+        if not granted:
+            return _result(False, "", reason="已有一批正在核对或预热，请稍后再看。")
+        return tag_existing_stills(ctx, limit=limit, review=True, owner=owner)
