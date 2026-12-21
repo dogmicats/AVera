@@ -60,7 +60,7 @@ FANART_CANDIDATES = ("fanart.jpg", "fanart.jpeg", "fanart.png", "fanart.webp", "
 _DISC_SUFFIX_RE = re.compile(r"(?:[-_\s.]?(?:cd|disc|disk|part)\s*\d+|[-_\s.](?:[a-d]))$", re.I)
 
 # Standard Emby/Jellyfin/Kodi/NAS sidecar & system directories that NEVER contain main feature films
-IGNORED_SUBDIR_NAMES = {
+_SYSTEM_DIR_NAMES = {
     ".avera_recycle",
     "@eadir",
     "#recycle",
@@ -68,6 +68,10 @@ IGNORED_SUBDIR_NAMES = {
     ".trash",
     ".trash-1000",
     ".git",
+    "bdmv",
+    "certificate",
+}
+IGNORED_SUBDIR_NAMES = _SYSTEM_DIR_NAMES | {
     "behind the scenes",
     "extrafanart",
     "extrathumbs",
@@ -86,8 +90,6 @@ IGNORED_SUBDIR_NAMES = {
     "sample",
     "samples",
     "metadata",
-    "bdmv",
-    "certificate",
 }
 
 _SIDECAR_VIDEO_STEM_RE = re.compile(
@@ -101,10 +103,15 @@ def is_ignored_subdir(dirname: str) -> bool:
     return not low or low.startswith(".") or low in IGNORED_SUBDIR_NAMES
 
 
-def is_sidecar_video_file(file_path: Path) -> bool:
-    """Return True for Emby/Kodi sidecar clips (e.g. behind the scenes/fanart1.mp4, *-trailer.mp4)."""
-    for part in file_path.parts[:-1]:
-        if part.strip().lower() in IGNORED_SUBDIR_NAMES:
+def is_sidecar_video_file(file_path: Path, library_root: Path | str | None = None) -> bool:
+    """Treat bonus folders as relative to the selected library, never a mount's display name."""
+    # Only compare components. A cleanup or watch check must not touch the mount.
+    # Unknown ownership and paths outside the library retain the conservative rule.
+    start = 0
+    if library_root and ".." not in file_path.parts and file_path.is_relative_to(library_root):
+        start = len(Path(library_root).parts)
+    for index, part in enumerate(file_path.parts[:-1]):
+        if part.strip().lower() in (_SYSTEM_DIR_NAMES if index < start else IGNORED_SUBDIR_NAMES):
             return True
     stem = file_path.stem.strip()
     if stem and _SIDECAR_VIDEO_STEM_RE.match(stem):
@@ -123,13 +130,15 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     removed_items = 0
     with db.catalog_db() as conn:
         rows = conn.execute(
-            "SELECT id, item_id, file_path FROM catalog_sources WHERE provider IN ('local', 'strm') AND file_path != ''"
+            "SELECT s.id,s.item_id,s.file_path,l.root_path FROM catalog_sources s "
+            "LEFT JOIN libraries l ON l.library_key=s.library_key AND l.provider IN ('local','strm') "
+            "WHERE s.provider IN ('local', 'strm') AND s.file_path != ''"
         ).fetchall()
         bad_src_ids: list[int] = []
         affected_item_ids: set[int] = set()
         for r in rows:
             fp = str(r["file_path"] or "")
-            if r["id"] not in preserved and fp and is_sidecar_video_file(Path(fp)):
+            if r["id"] not in preserved and fp and is_sidecar_video_file(Path(fp), r["root_path"]):
                 bad_src_ids.append(int(r["id"]))
                 affected_item_ids.add(int(r["item_id"]))
         for sid in bad_src_ids:
@@ -242,7 +251,7 @@ class _DirSnapshot:
     main_video_stems: list[str] = field(default_factory=list)
 
 
-def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapshot:
+def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot], library_root: Path | None = None) -> _DirSnapshot:
     snap = cache.get(parent)
     if snap is not None:
         return snap
@@ -259,7 +268,8 @@ def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapsho
                         suf = p.suffix.lower()
                         if suf in SUBTITLE_EXTS:
                             snap.subtitle_stems.append(p.stem.lower())
-                        elif suf in VIDEO_EXTS and not is_junk_ad_video(entry.name) and not is_sidecar_video_file(p):
+                        elif (suf in VIDEO_EXTS and not is_junk_ad_video(entry.name)
+                              and not is_sidecar_video_file(p, library_root)):
                             snap.main_video_stems.append(p.stem.lower())
                     elif name_low == "extrafanart" and entry.is_dir(follow_symlinks=False):
                         has_extrafanart = True
@@ -574,12 +584,13 @@ class LocalDirProvider:
                 watch_snapshot.files_lower[name.lower()] = fp
                 if fp.suffix.lower() in SUBTITLE_EXTS:
                     watch_snapshot.subtitle_stems.append(fp.stem.lower())
-                elif fp.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(name) and not is_sidecar_video_file(fp):
+                elif (fp.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(name)
+                      and not is_sidecar_video_file(fp, root)):
                     video_files.append(fp)
                     watch_snapshot.main_video_stems.append(fp.stem.lower())
         elif is_targeted and scan_root.is_file():
             if (scan_root.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(scan_root.name)
-                    and not is_sidecar_video_file(scan_root)):
+                    and not is_sidecar_video_file(scan_root, root)):
                 video_files = [scan_root]
 
         # stat() may succeed even when opening a directory is denied. os.walk
@@ -633,12 +644,22 @@ class LocalDirProvider:
                         if is_cloud_mount:
                             continue
                         # A small text file can change without changing the parent mtime.
-                        # Revisit only the local placeholders, never the videos in this folder.
+                        # Revisit placeholders, confirmed copies, offline rows, AND any valid video
+                        # missing from catalog_sources (zero extra disk I/O since os.walk already read `files`).
                         seen_paths.update(canonical_source_path(dp / name) for name in files
                                           if Path(name).suffix.lower() in VIDEO_EXTS)
-                        files = [fn for fn in files if fn.lower().endswith(".strm")
-                                 or canonical_source_path(dp / fn) in confirmed_copies
-                                 or canonical_source_path(dp / fn) in needs_revisit]
+                        files = [
+                            fn for fn in files
+                            if fn.lower().endswith(".strm")
+                            or canonical_source_path(dp / fn) in confirmed_copies
+                            or canonical_source_path(dp / fn) in needs_revisit
+                            or (
+                                Path(fn).suffix.lower() in VIDEO_EXTS
+                                and not is_junk_ad_video(fn)
+                                and not is_sidecar_video_file(dp / fn, root)
+                                and canonical_source_path(dp / fn) not in known_local_paths
+                            )
+                        ]
                         if not files:
                             continue
                         unchanged.add(norm_dir)
@@ -651,7 +672,7 @@ class LocalDirProvider:
                         return
                     fp = dp / fname
                     if fp.suffix.lower() in VIDEO_EXTS:
-                        if is_junk_ad_video(fname) or is_sidecar_video_file(fp):
+                        if is_junk_ad_video(fname) or is_sidecar_video_file(fp, root):
                             skipped_sidecar_files += 1
                             continue
                         candidate_index += 1
@@ -704,6 +725,12 @@ class LocalDirProvider:
             needs_revisit = {
                 r[0] for r in conn.execute(
                     "SELECT cs.file_path FROM catalog_sources cs WHERE cs.library_key=? AND cs.is_online=0",
+                    (library_key,),
+                )
+            } if prev_dir_mtimes and not is_cloud_mount else set()
+            known_local_paths = {
+                str(r[0]) for r in conn.execute(
+                    "SELECT file_path FROM catalog_sources WHERE library_key=?",
                     (library_key,),
                 )
             } if prev_dir_mtimes and not is_cloud_mount else set()
@@ -851,7 +878,7 @@ class LocalDirProvider:
                 if not is_cloud_mount:
                     oshash = compute_oshash(file_path)
 
-            parent_snap = _scan_dir_once(file_path.parent, dir_cache)
+            parent_snap = _scan_dir_once(file_path.parent, dir_cache, root)
             nfo_path = _find_companion_nfo(file_path, parent_snap)
             exact_nfo = (is_strm and not is_cloud_mount and nfo_path and nfo_path.stem == file_path.stem)
             nfo = (parse_nfo_file(nfo_path, reference=stream_ref) if exact_nfo else
@@ -959,18 +986,25 @@ class LocalDirProvider:
             healed_ck: str = ""
             with self.db.catalog_db() as conn:
                 existing_source = conn.execute(
-                    "SELECT catalog_sources.id, item_id, ci.canonical_key, file_size, oshash, media_info_json "
+                    "SELECT catalog_sources.id, item_id, ci.canonical_key, ci.legacy_metadata_id, "
+                    "file_size, oshash, media_info_json, version_tags_json, catalog_sources.updated_at "
                     "FROM catalog_sources "
                     "JOIN catalog_items ci ON ci.id = catalog_sources.item_id "
                     "WHERE provider = ? AND library_key = ? AND file_path = ? AND external_id = ?",
                     (source_provider, library_key, norm_path, norm_path),
                 ).fetchone()
-                assignment = existing_source and json.loads(existing_source["media_info_json"] or "{}").get("manual_assignment")
+                prior_info = json.loads(existing_source["media_info_json"] or "{}") if existing_source else {}
+                if not isinstance(prior_info, dict):
+                    prior_info = {}
+                prior_replacement = prior_info.get("replaced_legacy_file")
+                if isinstance(prior_replacement, dict) and source_provider == "local" and not is_cloud_mount:
+                    media_info["replaced_legacy_file"] = prior_replacement
+                assignment = prior_info.get("manual_assignment")
+                replaced = bool(existing_source and (
+                    (oshash and existing_source["oshash"] and oshash != existing_source["oshash"])
+                    or (file_size and existing_source["file_size"] and file_size != existing_source["file_size"])
+                ))
                 if isinstance(assignment, dict) and assignment.get("to") == existing_source["item_id"]:
-                    replaced = (
-                        (oshash and existing_source["oshash"] and oshash != existing_source["oshash"])
-                        or (file_size and existing_source["file_size"] and file_size != existing_source["file_size"])
-                    )
                     if not replaced:
                         # A manual file match authorises the file, not the old
                         # NFO, artwork or actors. Keep the target metadata intact.
@@ -987,6 +1021,32 @@ class LocalDirProvider:
                         continue
                     # A replacement must never rename the manually selected work.
                     existing_source = None
+                if replaced and "replaced_legacy_file" in media_info:
+                    # Returning an old cut must not rename the intervening work
+                    # or move that work's new personal records.
+                    existing_source = None
+                # A promoted source records an explicit old-library relationship.
+                # Never re-key that work (and its other cuts) based on a short
+                # duration, a generic filename or a folder classification.
+                migrated = (existing_source is not None and source_provider == "local" and not is_cloud_mount
+                            and existing_source["legacy_metadata_id"] is not None and "legacy_library_id" in prior_info)
+                if migrated:
+                    old_hash = existing_source["oshash"]
+                    old_size = existing_source["file_size"]
+                    if replaced:
+                        # Re-identify a replacement without renaming the previous work.
+                        # Keep the old evidence across rescans. A later incremental
+                        # import knows the path, but that no longer proves identity.
+                        media_info["replaced_legacy_file"] = {
+                            "metadata_id": existing_source["legacy_metadata_id"],
+                            "library_id": prior_info["legacy_library_id"],
+                            "size": old_size, "oshash": old_hash,
+                        }
+                        migrated = False
+                        existing_source = None
+                    else:
+                        media_info = {**prior_info, **media_info}
+                        vtags.extend(json.loads(existing_source["version_tags_json"] or "[]"))
                 prev_srcs = []
                 if not existing_source and oshash and not is_cloud_mount and not is_strm:
                     prev_srcs = conn.execute(
@@ -1129,6 +1189,29 @@ class LocalDirProvider:
                         "WHERE id=? AND updated_at=? AND item_id=? AND stream_ref=?",
                         (now, previous["id"], previous["updated_at"], previous["item_id"], previous["stream_ref"]),
                     )
+                continue
+            if migrated and existing_source["canonical_key"] != eff_ck:
+                # Keep the imported edition and metadata. Do record the physical
+                # identity so future replacements at the same path are observable.
+                with self.db.catalog_db() as conn:
+                    updated = conn.execute(
+                        "UPDATE catalog_sources SET is_online=1,updated_at=?,rel_path=?,"
+                        "oshash=COALESCE(NULLIF(?,''),oshash),file_size=COALESCE(NULLIF(?,0),file_size),"
+                        "version_tags_json=?,has_external_sub=? "
+                        "WHERE id=? AND item_id=? AND library_key=? AND file_path=? AND updated_at=? "
+                        "AND oshash=? AND file_size=? AND media_info_json=?",
+                        (now, rel_path, oshash, file_size, json.dumps(sorted(set(vtags))), int(has_sub),
+                         existing_source["id"], existing_source["item_id"], library_key, norm_path,
+                         existing_source["updated_at"], existing_source["oshash"], existing_source["file_size"],
+                         existing_source["media_info_json"]),
+                    )
+                    if not updated.rowcount:
+                        incomplete_dirs.add(canonical_source_path(file_path.parent))
+                        continue
+                    evidence.remember(conn, existing_source["id"], file_path, file_stat)
+                seen_paths.add(norm_path)
+                items_seen.add(int(existing_source["item_id"]))
+                scanned += 1
                 continue
             if non_jav_identity and existing_source and existing_source["canonical_key"] != eff_ck:
                 if not rekey_local_item(self.db, int(existing_source["item_id"]), eff_ck):

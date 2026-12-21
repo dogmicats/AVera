@@ -20,6 +20,50 @@ def provider(tmp_path):
     return LocalDirProvider(db)
 
 
+def test_sidecars_are_relative_to_the_selected_library(tmp_path, provider):
+    from server.providers.local_dir import is_sidecar_video_file
+    from server.scraper.triage import TriageInboxService
+
+    root = tmp_path / "Samples" / "movies"
+    bonus = root / "extras"
+    bonus.mkdir(parents=True)
+    main = root / "TEST-501.mp4"
+    trailer = root / "TEST-501-trailer.mp4"
+    scene = bonus / "TEST-502.mp4"
+    for f in (main, trailer, scene):
+        f.write_bytes(b"movie")
+    with provider.db.catalog_db() as c:
+        c.execute("INSERT INTO libraries(library_key,name,provider,root_path,created_at,updated_at) "
+                  "VALUES('films','Films','local',?,'','')", (root.as_posix(),))
+    for options in ({}, {"subpath": main.name}, {"watch_files": [main.name, trailer.name]}, {}):
+        result = provider.scan_library("films", root, **options)
+        assert result["scanned"] == 1
+    for options in ({"subpath": "extras"}, {"subpath": "extras/TEST-502.mp4"},
+                    {"subpath": "extras", "watch_files": [scene.name]}):
+        assert provider.scan_library("films", root, **options)["scanned"] == 0
+    with provider.db.catalog_db() as c:
+        assert [r[0] for r in c.execute("SELECT file_path FROM catalog_sources")] == [main.as_posix()]
+        for f in (main, trailer, scene):
+            c.execute("INSERT INTO scrape_triage_inbox(library_key,file_path,created_at,updated_at) "
+                      "VALUES('films',?,'','')", (f.as_posix(),))
+    summary = TriageInboxService(provider.db, None).batch_action([], "purge_sidecars")
+    assert summary["purged_inbox"] == 2 and summary["purged_catalog_sources"] == 0
+    with provider.db.catalog_db() as c:
+        assert c.execute("SELECT file_path FROM scrape_triage_inbox WHERE status='red'").fetchone()[0] == main.as_posix()
+        assert c.execute("SELECT count(*) FROM catalog_sources").fetchone()[0] == 1
+    assert all(f.read_bytes() == b"movie" for f in (main, trailer, scene))
+    # Never consult or resolve remote paths when evaluating a cleanup record.
+    assert is_sidecar_video_file(main)
+    assert is_sidecar_video_file(main, tmp_path / "other")
+    assert is_sidecar_video_file(root / ".." / "feature.mp4", root)
+    assert not is_sidecar_video_file(main, root)
+    assert not is_sidecar_video_file(root.parent / "feature.mp4", root.parent)
+    assert is_sidecar_video_file(trailer, root)
+    for system in ("#recycle", ".avera_recycle", ".trash", "$RECYCLE.BIN", "BDMV"):
+        selected = tmp_path / system / "films"
+        assert is_sidecar_video_file(selected / main.name, selected)
+
+
 def test_publish_before_visiting_next_folder(tmp_path, provider, monkeypatch):
     root = tmp_path / "media"
     slow = root / "slow"

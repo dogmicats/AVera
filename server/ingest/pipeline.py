@@ -959,6 +959,15 @@ class AutoIngestPipeline:
                             self._bump_daily(auto_scraped=1)
                 except Exception:
                     pass
+            # Automatic smart-frame fallback cover for local non-cloud domestic/short-drama items missing a poster
+            mexp = getattr(self, "media_exp", None)
+            if mexp is not None and item is not None and not str(item["poster_path"] or "").strip():
+                try:
+                    tc = mexp.ensure_temp_cover(ck)
+                    if tc is not None:
+                        out["temp_cover_created"] = True
+                except Exception:
+                    pass
         elif tombstone:
             out["triage_state"] = tombstone["status"]
         elif is_ns:
@@ -1661,6 +1670,33 @@ class AutoIngestPipeline:
                              error=result.get("note", "") if status != "watching" else "",
                              hint="请检查挂载和目录读取权限后重试扫描" if status != "watching" else "")
 
+    def _auto_bind_creator_folders_after_scan(self, library_key: str, result: dict[str, Any]) -> None:
+        """Offline folder->creator binding after a cn_selfie scan (pure DB/string, never raises)."""
+        try:
+            ce = getattr(self, "creator_enrichment", None)
+            if ce is None or not hasattr(ce, "auto_bind_creator_folders"):
+                return
+            ct = ""
+            with self.db.catalog_db() as cconn:
+                lrow = cconn.execute(
+                    "SELECT config_json FROM libraries WHERE library_key = ?", (library_key,)
+                ).fetchone()
+            if lrow:
+                try:
+                    ct = str(json.loads(lrow["config_json"] or "{}").get("default_content_type") or "").strip().lower()
+                except Exception:
+                    ct = ""
+            entries = (result or {}).get("new_entries") or []
+            has_selfie = any(
+                isinstance(e, dict) and str(e.get("content_type") or "").strip().lower() == "cn_selfie"
+                for e in entries
+            )
+            if ct != "cn_selfie" and not has_selfie:
+                return
+            ce.auto_bind_creator_folders(library_key=library_key)
+        except Exception:
+            pass
+
     def _scan_local_directory(self, key: str, root: str, *, start_async: bool, progressive: bool = False,
                               stop_event: threading.Event | None = None):
         self._last_auto_scan_ts[key] = time.time()
@@ -1695,6 +1731,7 @@ class AutoIngestPipeline:
             if not progressive:
                 enq = self.enqueue_from_scan(result, start_async=start_async)
             self.record_local_result(key, result)
+            self._auto_bind_creator_folders_after_scan(key, result)
             return result, enq
         except OSError as exc:
             self._monitor_update(key, mode, "offline", error=f"本地目录暂不可用：{exc}",
@@ -1806,6 +1843,8 @@ class AutoIngestPipeline:
             **({"stop_event": stop_event} if stop_event is not None else {}),
         )
         enq = self.enqueue_from_scan(sres, start_async=start_async and not (stop_event and stop_event.is_set()))
+        if sres.get("ok") and sres.get("root_online", True) and not sres.get("interrupted"):
+            self._auto_bind_creator_folders_after_scan(library_key, sres)
         return {
             "interrupted": bool(sres.get("interrupted")),
             "ok": bool(sres.get("ok") and sres.get("root_online", True)),

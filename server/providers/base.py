@@ -317,25 +317,59 @@ def upsert_catalog_item(
                 (*updates.values(), item_id),
             )
 
-    # Sync actors table & item_actors join cleanly (remove stale actor links when actors_json changed)
+    # Sync actors table & item_actors join cleanly (resolve existing aliases_json before creating new actor rows)
     cur_actors_row = conn.execute("SELECT actors_json FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
     authoritative_actors = json.loads(cur_actors_row["actors_json"] or "[]") if cur_actors_row else (actors or [])
     if authoritative_actors or (actors is not None and "actors_json" not in locked_cols):
         conn.execute("DELETE FROM item_actors WHERE item_id = ?", (item_id,))
+        resolved_names: list[str] = []
         for name in authoritative_actors:
             cname = str(name or "").strip()
             if not cname:
                 continue
-            conn.execute(
-                "INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?, ?)",
-                (cname, now),
-            )
-            arow = conn.execute("SELECT id FROM actors WHERE canonical_name = ?", (cname,)).fetchone()
+            arow = conn.execute(
+                "SELECT id, canonical_name FROM actors WHERE lower(canonical_name) = lower(?) LIMIT 1",
+                (cname,),
+            ).fetchone()
+            if arow is None:
+                # Resolve via recorded aliases_json (pick canonical actor with most works when multiple exist)
+                alias_hits = conn.execute(
+                    "SELECT a.id, a.canonical_name, a.aliases_json, "
+                    "(SELECT COUNT(*) FROM item_actors ia WHERE ia.actor_id = a.id) AS work_cnt "
+                    "FROM actors a WHERE a.aliases_json LIKE ? ORDER BY work_cnt DESC, a.id ASC",
+                    (f'%"{cname}"%',),
+                ).fetchall()
+                low_cname = cname.casefold()
+                for cand in alias_hits:
+                    try:
+                        als = json.loads(cand["aliases_json"] or "[]")
+                    except Exception:
+                        als = []
+                    if any(str(a).strip().casefold() == low_cname for a in als):
+                        arow = cand
+                        break
+            if arow is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?, ?)",
+                    (cname, now),
+                )
+                arow = conn.execute(
+                    "SELECT id, canonical_name FROM actors WHERE canonical_name = ?",
+                    (cname,),
+                ).fetchone()
             if arow:
+                canon_name = str(arow["canonical_name"])
+                resolved_names.append(canon_name)
                 conn.execute(
                     "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
                     (item_id, int(arow["id"])),
                 )
+        dedup_resolved = list(dict.fromkeys(resolved_names))
+        if dedup_resolved and dedup_resolved != authoritative_actors and "actors_json" not in locked_cols:
+            conn.execute(
+                "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(dedup_resolved, ensure_ascii=False), now, item_id),
+            )
 
     # Refresh FTS row
     row = conn.execute(

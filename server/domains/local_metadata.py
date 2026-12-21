@@ -13,7 +13,63 @@ from server.media.cn_parser import parse_cn_metadata
 from server.media.metadata_common import ascii_tag_matches, is_address_token
 from server.media.western_parser import parse_western_metadata
 
-LOCAL_TYPES = {"western", "cn", "cn_studio", "cn_selfie"}
+LOCAL_TYPES = {"western", "cn", "cn_studio", "cn_selfie", "comic_3d"}
+
+_JUNK_CONTAINER_TITLE_RE = None
+
+
+def extract_container_metadata(file_path: str) -> dict[str, str]:
+    """Read embedded container tags (title/artist/album/comment) from a local video via ffprobe (zero network)."""
+    import re
+    import subprocess
+
+    p = Path(file_path or "")
+    if not p.is_file():
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_entries",
+                "format_tags=title,artist,author,album_artist,album,show,comment,description,date,creation_time",
+                str(p),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        data = json.loads(proc.stdout)
+        raw_tags = (data.get("format") or {}).get("tags") or {}
+        tags = {str(k).lower(): str(v).strip() for k, v in raw_tags.items() if str(v or "").strip()}
+    except Exception:
+        return {}
+
+    out: dict[str, str] = {}
+    junk_re = re.compile(r"^(?:lavf|ffmpeg|handbrake|untitled|video|clip|movie|\d{6,}|[a-f0-9]{16,})$", re.I)
+    title = tags.get("title") or ""
+    if title and len(title) >= 2 and not junk_re.match(title) and title.casefold() != p.stem.casefold():
+        out["title"] = title[:160]
+    artist = tags.get("artist") or tags.get("author") or tags.get("album_artist") or ""
+    if artist and len(artist) >= 2 and not junk_re.match(artist):
+        out["artist"] = artist[:80]
+    series = tags.get("show") or tags.get("album") or ""
+    if series and len(series) >= 2 and not junk_re.match(series):
+        out["series"] = series[:100]
+    plot = tags.get("description") or tags.get("comment") or ""
+    if plot and len(plot) >= 6 and not junk_re.match(plot):
+        out["plot"] = plot[:600]
+    date_raw = tags.get("date") or tags.get("creation_time") or ""
+    dm = re.search(r"(\d{4}-\d{2}-\d{2})", date_raw)
+    if dm:
+        out["release_date"] = dm.group(1)
+    return out
 
 
 def migrate_group_keys(conn: sqlite3.Connection, old_key: str, new_key: str) -> None:
@@ -65,12 +121,65 @@ def rekey_local_item(db: Any, item_id: int, new_key: str) -> bool:
     return True
 
 
-def parse_local_metadata(path: str, root: str, content_type: str) -> dict[str, Any]:
+def parse_local_metadata(
+    path: str, root: str, content_type: str, *, probe_container: bool = False
+) -> dict[str, Any]:
+    import re
+
     if content_type == "western":
-        return parse_western_metadata(path, root)
-    if content_type in LOCAL_TYPES:
-        return parse_cn_metadata(path, root)
-    return {}
+        meta = parse_western_metadata(path, root)
+    elif content_type in LOCAL_TYPES:
+        meta = parse_cn_metadata(path, root)
+    else:
+        return {}
+
+    # For comic_3d / short drama: also infer studio from 【工作室】 or series cleanly (never clobbering season dirs)
+    if content_type == "comic_3d":
+        from server.media.classifier import short_series_parts, short_series_span
+
+        p = Path(path)
+        stem = p.stem
+        if not meta.get("studio"):
+            sm = re.search(r"[【\[]([^】\]]{2,28})[】\]]", stem)
+            if sm:
+                cand = sm.group(1).strip()
+                if not re.fullmatch(r"(?:4k|1080p|720p|60fps|hd|mp4|mkv|uncensored|无修正|中字)", cand, re.I):
+                    meta["studio"] = cand
+        if not meta.get("series"):
+            ep = short_series_span(p.name, str(p.parent))
+            if ep and ep[0]:
+                series_clean = short_series_parts(ep[0])[0].strip()
+                if series_clean:
+                    meta["series"] = series_clean[:80]
+                    cur_title = str(meta.get("title") or "").strip()
+                    if (not cur_title or re.fullmatch(r"(?:season\s*\d+|s\d{1,2}|第[一二三四五六七八九十百零\d]+季|\d{1,4})", cur_title, re.I)):
+                        meta["title"] = (
+                            f"{series_clean} S{ep[1]:02d}E{ep[2][0]:02d}" if ep[1] else f"{series_clean} 第{ep[2][0]}集"
+                        )
+            if not meta.get("series"):
+                parent_name = p.parent.name.strip()
+                root_name = Path(root).name.strip() if root else ""
+                is_season_dir = bool(re.fullmatch(r"(?:season\s*\d+|s\d{1,2}|第[一二三四五六七八九十百零\d]+季)", parent_name, re.I))
+                if parent_name and parent_name != root_name and len(parent_name) >= 2 and not is_season_dir:
+                    meta["series"] = parent_name[:80]
+        if not meta.get("title"):
+            clean_title = re.sub(r"^[【\[][^】\]]+[】\]]\s*", "", stem).strip()
+            meta["title"] = clean_title or stem
+
+    if probe_container and path:
+        ctags = extract_container_metadata(path)
+        if ctags:
+            if ctags.get("title") and (not meta.get("title") or meta.get("title") == Path(path).stem):
+                meta["title"] = ctags["title"]
+            if ctags.get("artist") and not meta.get("actors"):
+                meta["actors"] = [ctags["artist"]]
+            if ctags.get("series") and not meta.get("series"):
+                meta["series"] = ctags["series"]
+            if ctags.get("plot") and not meta.get("plot"):
+                meta["plot"] = ctags["plot"]
+            if ctags.get("release_date") and not meta.get("release_date"):
+                meta["release_date"] = ctags["release_date"]
+    return meta
 
 
 def register_local_creators(
@@ -161,7 +270,7 @@ def apply_local_metadata(
     updates: dict[str, Any] = {}
     # A successful registry/NFO enrichment has precedence over filename heuristics.
     authoritative = bool(json.loads(row["external_ids_json"] or "{}")) or bool(metadata.get("_authoritative"))
-    for field in ("title", "studio", "series", "release_date"):
+    for field in ("title", "plot", "studio", "series", "release_date"):
         if field in locks or (field == "release_date" and "release" in locks):
             continue
         if metadata.get(field) and (not row[field] or not authoritative):

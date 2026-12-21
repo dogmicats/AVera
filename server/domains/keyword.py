@@ -9,6 +9,7 @@ from functools import lru_cache
 from itertools import product
 import re
 
+from server.db.canonical import code_search_variants
 from server.db.text_norm import _char_map, norm_query
 
 
@@ -85,7 +86,15 @@ def override_text(fields: dict) -> tuple[str, str]:
 
 class KeywordMatch:
     def __init__(self, tokens, expansions, *, any_word=False):
-        self.terms = [(t, _NON_CODE.sub("", t), tuple(norm_query(v) for v in expansions[t] if v.strip())) for t in tokens]
+        self.terms = []
+        for t in tokens:
+            compact = _NON_CODE.sub("", t)
+            compact_forms = [compact] if compact else []
+            for var in code_search_variants(t, max_variants=3):
+                cvar = _NON_CODE.sub("", norm_query(var))
+                if cvar and cvar not in compact_forms:
+                    compact_forms.append(cvar)
+            self.terms.append((t, tuple(compact_forms), tuple(norm_query(v) for v in expansions[t] if v.strip())))
         self.any_word = any_word
         self.probe = None if any_word else next((v for t, _, more in self.terms if (v := spellings((t, *more)))), None)
 
@@ -101,10 +110,11 @@ class KeywordMatch:
         num, title, cast, series, hay = index
         reasons = []
         rank = 4
-        for word, compact, variants in self.terms:
-            if compact and compact in num:
+        for word, compacts, variants in self.terms:
+            matched_compact = next((c for c in compacts if c in num), "")
+            if matched_compact:
                 field = "番号"
-                rank = min(rank, 0 if num == compact else 1 if num.startswith(compact) else 3)
+                rank = min(rank, 0 if num == matched_compact else 1 if num.startswith(matched_compact) else 3)
             elif word in cast:
                 field = "演员"
             elif word in title:

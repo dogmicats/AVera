@@ -18,7 +18,7 @@ from server.media.cn_parser import strip_ad_domains
 from server.media.creator_titles import locked_title, presentation_title
 from server.media.metadata_common import is_address_token
 
-_DOMESTIC = frozenset(("cn", "cn_studio", "cn_selfie"))
+_DOMESTIC = frozenset(("cn", "cn_studio", "cn_selfie", "comic_3d"))
 _URL = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]*://|www[.])\S+")
 _EXTENSION = re.compile(r"(?i)[.](?:mp4|mov|mkv|wmv|avi|webm|m4v|strm)$")
 _PRIVATE = re.compile(r"(?i)(?:^|[\s?&])(token|pass(?:word)?|cookie|key|sign(?:ature)?|auth|expires?)\s*=")
@@ -70,7 +70,10 @@ def reader_art(db, user_id: int, key: str | list[str] | None = None) -> dict[str
     args = (user_id, *(keys or []))
     with db.user_db() as conn:
         for row in conn.execute(
-            "SELECT canonical_key,updated_at FROM temp_cover WHERE user_id=? AND ready=1" + clause, args,
+            "SELECT canonical_key,updated_at FROM temp_cover WHERE user_id IN (?, 1) AND ready=1"
+            + clause
+            + " ORDER BY CASE WHEN user_id=? THEN 1 ELSE 0 END ASC",
+            (user_id, *(keys or []), user_id),
         ):
             ck, when = row
             cv = re.sub(r"\D", "", str(when))[-10:]
@@ -186,7 +189,26 @@ def style_domestic_cards(db, qb, items, *, user_id, allowed_library_keys):
             item["fanart"] = qb._pub_url(selected[1])
         elif iid in stills and not (item.get("poster") or item.get("fanart")):
             item["poster"] = item["fanart"] = qb._pub_url(stills[iid])
-        if hint := cover_hint(item, cloud=all_cloud.get(iid, False), size=sizes.get(iid, 0)):
+    remaining = [item for item in cards if not item.get("poster") and not item.get("fanart")]
+    if remaining:
+        fallback = resolve_fallback_covers(
+            db,
+            [{
+                "canonical_key": str(item.get("canonical_key") or ""),
+                "series": str(item.get("series") or item.get("series_title") or ""),
+                "actors": item.get("actors") or [],
+                "content_type": str(item.get("content_type") or ""),
+            } for item in remaining],
+            user_id=user_id,
+            pub_url_fn=qb._pub_url,
+        )
+        for item in remaining:
+            hit = fallback.get(str(item.get("canonical_key") or ""))
+            if hit:
+                item["poster"] = item["fanart"] = hit[0]
+                item["cover_fallback"] = hit[1]
+    for item in cards:
+        if hint := cover_hint(item, cloud=all_cloud.get(item["id"], False), size=sizes.get(item["id"], 0)):
             item["cover_hint"] = hint
 
 
@@ -280,6 +302,118 @@ def cached_stills(db, ids: list[int]) -> dict[int, str]:
     return hits
 
 
+def resolve_fallback_covers(
+    db,
+    missing_items: list[dict[str, Any]],
+    *,
+    user_id: int = 1,
+    sign_fn: Any = None,
+    pub_url_fn: Any = None,
+) -> dict[str, tuple[str, str]]:
+    """Zero-mount-read transitional cover resolver (Layer 1):
+    1) Same-series sibling cover inheritance (poster_path or ready temp_cover);
+    2) Primary creator avatar / representative work cover for domestic & short-drama works.
+    Returns ``{canonical_key: (url, fallback_kind)}``.
+    """
+    from urllib.parse import quote
+
+    if not missing_items:
+        return {}
+    pub = pub_url_fn if callable(pub_url_fn) else (lambda u: str(u or ""))
+    out: dict[str, tuple[str, str]] = {}
+
+    series_needed = {
+        str(it.get("series") or "").strip()
+        for it in missing_items
+        if str(it.get("series") or "").strip()
+        and str(it.get("content_type") or "").lower() == "comic_3d"
+    }
+    actors_needed: set[str] = set()
+    for it in missing_items:
+        ct = str(it.get("content_type") or "").lower()
+        if ct in ("cn", "cn_studio", "cn_selfie", "comic_3d"):
+            for a in (it.get("actors") or [])[:2]:
+                nm = str(a or "").strip()
+                if nm:
+                    actors_needed.add(nm)
+
+    # Preload ready temp_cover timestamps once (only needed for multi-episode comic_3d series)
+    ready_tc: dict[str, str] = {}
+    if series_needed:
+        with db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT canonical_key, updated_at FROM temp_cover "
+                "WHERE user_id IN (?, 1) AND ready = 1 "
+                "ORDER BY CASE WHEN user_id = ? THEN 1 ELSE 0 END ASC",
+                (user_id, user_id),
+            ).fetchall():
+                if r[0]:
+                    ready_tc[str(r[0])] = str(r[1] or "")
+
+    def _tc_url(ck: str) -> str:
+        cv = re.sub(r"\D", "", ready_tc.get(ck, ""))[-10:]
+        raw = f"/api/v1/media/tempcover/{quote(ck, safe='')}.jpg" + (f"?cv={cv}" if cv else "")
+        return pub(raw)
+
+    series_cover: dict[str, str] = {}
+    actor_cover: dict[str, str] = {}
+    with db.catalog_db() as cconn:
+        # 1. Series sibling cover lookup (strictly for multi-episode comic_3d dramas,
+        # never copy one standalone domestic video's frame onto another unrelated video)
+        if series_needed:
+            s_list = sorted(series_needed)
+            ph = ",".join("?" * len(s_list))
+            for r in cconn.execute(
+                f"SELECT id, canonical_key, series, poster_path, fanart_path FROM catalog_items "
+                f"WHERE content_type = 'comic_3d' AND series IN ({ph}) "
+                f"ORDER BY CASE WHEN poster_path != '' THEN 0 ELSE 1 END, id ASC",
+                tuple(s_list),
+            ).fetchall():
+                ser = str(r["series"] or "").strip()
+                if not ser or ser in series_cover:
+                    continue
+                sck = str(r["canonical_key"])
+                if r["poster_path"] or r["fanart_path"]:
+                    if callable(sign_fn):
+                        u = sign_fn(int(r["id"])).get("thumb_md") or ""
+                        if u:
+                            series_cover[ser] = u
+                            continue
+                    series_cover[ser] = pub(str(r["poster_path"] or r["fanart_path"]))
+                elif sck in ready_tc:
+                    series_cover[ser] = _tc_url(sck)
+
+        # 2. Explicit creator portrait avatar ONLY — never borrow another video's temp_cover/poster,
+        # otherwise an entire page of coverless cloud videos shows one unrelated video's screenshot.
+        if actors_needed:
+            a_list = sorted(actors_needed)
+            ph = ",".join("?" * len(a_list))
+            for r in cconn.execute(
+                f"SELECT canonical_name, avatar_path FROM actors WHERE canonical_name IN ({ph})",
+                tuple(a_list),
+            ).fetchall():
+                nm = str(r["canonical_name"])
+                av = str(r["avatar_path"] or "").strip()
+                if av:
+                    actor_cover[nm] = pub(av)
+
+    for it in missing_items:
+        ck = str(it.get("canonical_key") or "")
+        if not ck:
+            continue
+        ct = str(it.get("content_type") or "").lower()
+        ser = str(it.get("series") or "").strip()
+        if ct == "comic_3d" and ser and ser in series_cover:
+            out[ck] = (series_cover[ser], "series")
+            continue
+        for a in (it.get("actors") or [])[:2]:
+            nm = str(a or "").strip()
+            if nm and nm in actor_cover:
+                out[ck] = (actor_cover[nm], "creator")
+                break
+    return out
+
+
 def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | None, has_stills: bool) -> None:
     """Present the same per-account title and artwork on both detail APIs."""
     ck = row["canonical_key"]
@@ -288,7 +422,7 @@ def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | 
         clean = presentation_title(data["title"], data.get("actors") or [])
         if clean and clean != data["title"]:
             data["display_title"] = clean
-    if row["content_type"] in ("cn", "cn_studio", "cn_selfie"):
+    if row["content_type"] in ("cn", "cn_studio", "cn_selfie", "comic_3d"):
         selected = reader_art(ctx.db, user_id, ck).get(ck)
         if selected and (selected[2] or not (data.get("poster") or data.get("fanart"))):
             data["poster"] = ctx.public_image_url(selected[0])
@@ -298,6 +432,23 @@ def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | 
             still = cached_stills(ctx.db, [data["id"]]).get(data["id"])
             if still:
                 data["poster"] = ctx.public_image_url(still)
+        if not data.get("poster") and not data.get("fanart"):
+            fb = resolve_fallback_covers(
+                ctx.db,
+                [{
+                    "canonical_key": ck,
+                    "series": data.get("series") or "",
+                    "actors": data.get("actors") or [],
+                    "content_type": row["content_type"],
+                }],
+                user_id=user_id,
+                sign_fn=getattr(ctx, "sign_media_urls", None),
+                pub_url_fn=ctx.public_image_url,
+            ).get(ck)
+            if fb:
+                data["poster"] = fb[0]
+                data["fanart"] = fb[0]
+                data["cover_fallback"] = fb[1]
         from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
         keys, roots = get_cloud_mount_scope(ctx.db)
         cloud = bool(srcs) and all(

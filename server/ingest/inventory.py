@@ -118,6 +118,9 @@ def measured_resolution(width, height, fallback: int) -> int:
     return 2160 if longest >= 3840 else 1080 if longest >= 1920 else 720 if longest >= 1280 else 0
 
 
+_EDITION_QUALITY = {"": 0, "cracked": 1, "ltx": 2, "uncensored": 3}
+
+
 @dataclass(frozen=True)
 class OwnedEdition:
     """Evidence from exactly one visible file, never the union of a title's marks."""
@@ -157,6 +160,10 @@ class OwnedEdition:
         if advanced.get("require_local") and not self.local:
             return False
         # Selecting advanced conditions does not discard a quality tag on the original clue.
-        requested = Edition(target.quality, max(target.resolution, int(advanced.get("min_resolution") or 0)),
-                            target.subtitled or bool(advanced.get("subtitled")))
+        min_q = _EDITION_QUALITY.get(str(advanced.get("min_edition") or ""), 0)
+        requested = Edition(
+            max(target.quality, min_q),
+            max(target.resolution, int(advanced.get("min_resolution") or 0)),
+            target.subtitled or bool(advanced.get("subtitled")),
+        )
         return self.measured.meets(requested)

@@ -230,6 +230,99 @@ def test_verify_media_path_smart_child_and_post_migration_auto_reconnect(tmp_pat
         assert r_play.content == b"LATER-MOUNTED-ABP-777"
 
 
+def test_legacy_versions_survive_renamed_files_and_repeated_scans(tmp_path: Path) -> None:
+    """A short nonstandard filename must not steal a migrated source from an old favourite."""
+    from server.db.connection import DatabaseManager
+    from server.db.migrate_v3 import LegacyMigrationEngine
+    from server.providers.local_dir import LocalDirProvider
+
+    root = tmp_path / "小视频"
+    root.mkdir()
+    first, second = root / "剪辑一.mp4", root / "剪辑二.mp4"
+    first.write_bytes(b"a" * 2048)
+    second.write_bytes(b"b" * 2048)
+    legacy = tmp_path / "old"
+    old = _create_legacy_amane_db(legacy, lib_root_in_db=root.as_posix(), rel_files=[first.name, second.name])
+    conn = sqlite3.connect(old)
+    try:
+        conn.executescript("""
+            UPDATE libraries SET name='本地';
+            UPDATE media_files SET metadata_id=100;
+            DELETE FROM metadata WHERE id=101;
+            UPDATE metadata SET number='DEMO-701',title='旧库名称';
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+    conn = sqlite3.connect(legacy / "user.db")
+    try:
+        conn.executescript("""
+            CREATE TABLE favorites(metadata_id INTEGER PRIMARY KEY,created_at TEXT);
+            INSERT INTO favorites VALUES(100,'2026-01-01');
+            CREATE TABLE history(metadata_id INTEGER PRIMARY KEY,position REAL,duration REAL,
+                                 played_at TEXT,finished INTEGER,file_key TEXT);
+            INSERT INTO history VALUES(100,39,157,'2026-01-02',0,'f2');
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+    originals = {p: p.read_bytes() for p in legacy.glob("*.db")}
+    db = DatabaseManager(tmp_path / "db", tmp_path / "backups")
+    db.init_and_migrate()
+    migrate = LegacyMigrationEngine(db, tmp_path / "assets")
+    scanner = LocalDirProvider(db)
+    def rows():
+        with db.catalog_db() as c:
+            return [tuple(row) for row in c.execute(
+                "SELECT s.id,s.item_id,i.canonical_key,s.is_online,s.file_size,s.oshash FROM catalog_sources s "
+                "JOIN catalog_items i ON i.id=s.item_id ORDER BY s.id")]
+    dry = migrate.dry_run(legacy)
+    receipts = [migrate.migrate(legacy)]
+    with db.catalog_db() as c:
+        key = c.execute("SELECT library_key FROM libraries").fetchone()[0]
+    original = [r[:4] for r in rows()]
+    assert len(original) == 2 and {r[2] for r in original} == {"DEMO-701"}
+    for i in range(3):
+        if i:
+            receipts.append(migrate.migrate(legacy, incremental=True))
+        assert scanner.scan_library(key, root)["scanned"] == 2
+        assert [r[:4] for r in rows()] == original
+        assert all(r[4] == 2048 and r[5] for r in rows())
+        with db.catalog_db() as c:
+            assert c.execute("SELECT count(*) FROM catalog_items").fetchone()[0] == 1
+        with db.user_db() as u:
+            assert u.execute("SELECT canonical_key FROM favorites").fetchone()[0] == "DEMO-701"
+            assert tuple(u.execute("SELECT canonical_key,file_key,position FROM history").fetchone()) == (
+                "DEMO-701", f"f{original[1][0]}", 39)
+    assert all(r["catalog_items"] == r["catalog"]["items_imported"] == dry["catalog_items"] == 1 for r in receipts)
+    assert dry["tables"]["favorites"] == dry["user_tables"]["favorites"] == 1
+    assert all(p.read_bytes() == data for p, data in originals.items())
+    # Same filename and same length but a different fingerprint. The other cut is unchanged.
+    second.write_bytes(b"c" * 2048)
+    scanner.scan_library(key, root)
+    assert rows()[0][:4] == original[0]
+    assert rows()[1][1] != original[1][1]
+    assert rows()[1][2] != "DEMO-701"
+    replaced = rows()
+    with db.user_db() as c:
+        c.execute("INSERT INTO favorites(user_id,canonical_key,created_at) VALUES(1,?,'2026-02-01')",
+                  (replaced[1][2],))
+    for _ in range(2):
+        scanner.scan_library(key, root)
+        receipt = migrate.migrate(legacy, incremental=True)
+        assert receipt["catalog"]["replaced_sources"] == 1
+        assert receipt["catalog"]["sources_imported"] == 1
+        assert rows() == replaced
+    # The original edition can be reconnected once its actual bytes return.
+    second.write_bytes(b"b" * 2048)
+    scanner.scan_library(key, root)
+    assert not migrate.migrate(legacy, incremental=True)["catalog"]["replaced_sources"]
+    assert [r[:4] for r in rows()] == original
+    with db.user_db() as c:
+        assert {r[0] for r in c.execute("SELECT canonical_key FROM favorites")} == {"DEMO-701", replaced[1][2]}
+    assert all(p.read_bytes() == data for p, data in originals.items())
+
+
 def test_async_migration_progress_polling(tmp_path: Path) -> None:
     """Async dry-run & full run expose live percentage & phase progress via GET /api/v1/migration/progress."""
     import time

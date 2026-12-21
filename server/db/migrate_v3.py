@@ -1240,6 +1240,7 @@ class LegacyMigrationEngine:
             "auto_path_mappings": auto_path_mappings,
             "translations_ok": translations_count,
             "user_tables": table_counts,
+            "tables": {**table_counts, "translations_backfill": translations_count},
             "user_records_total": sum(table_counts.values()),
             "disk_assets": disk_assets,
             "estimated_seconds": est_seconds,
@@ -1405,15 +1406,18 @@ class LegacyMigrationEngine:
                 "items_imported": cat_res["items_imported"],
                 "personal_tags_imported": cat_res["personal_tags_imported"],
                 "sources_imported": cat_res["sources_imported"],
+                "replaced_sources": cat_res.get("replaced_sources", 0),
                 "comments_imported": cat_res["comments_imported"],
                 "libraries_created": cat_res["libraries_created"],
                 "libraries": cat_res["libraries"],
                 "promoted_to_native": cat_res["promoted_to_native"],
             }
+            changed = catalog_summary["replaced_sources"]
+            warning = (f" · {changed} 个原路径的文件已更换，保留现有归属，请在片源中核对" if changed else "")
             self._set_stage(
                 "catalog",
                 "done",
-                f"已落库 {cat_res['items_imported']:,} 部影片 · {cat_res['libraries_created']} 个媒体库",
+                f"已落库 {cat_res['items_imported']:,} 部影片 · {cat_res['libraries_created']} 个媒体库{warning}",
             )
             with open_legacy_ro(paths["amane_db"]) as lconn:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -2240,6 +2244,7 @@ class LegacyMigrationEngine:
             "resources_mode": eff_res_mode,
             "skipped_stages": skipped_stages_applied,
             "catalog": catalog_summary,
+            "catalog_items": catalog_summary["items_imported"],
             "reconciliation": reconciliation,
             "files": files_summary,
             "completed_at": utc_now_iso(),

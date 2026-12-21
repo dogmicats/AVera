@@ -1331,6 +1331,63 @@ CREATE TABLE IF NOT EXISTS source_locations (
 """
 
 
+CATALOG_SCHEMA_V12 = """
+-- One monotonic change per existing work, regardless of the number of scans,
+-- versions or accounts. No user preferences or links in the shared catalog.
+CREATE TABLE IF NOT EXISTS inventory_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL UNIQUE REFERENCES catalog_items(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS inventory_source_new AFTER INSERT ON catalog_sources
+BEGIN
+    INSERT INTO inventory_changes(item_id) VALUES(NEW.item_id)
+    ON CONFLICT(item_id) DO UPDATE SET seq=excluded.seq;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_source_changed
+AFTER UPDATE OF item_id,library_key,provider,file_path,file_size,is_online,is_strm,
+    stream_ref,external_id,version_tags_json,has_external_sub,created_at ON catalog_sources
+WHEN NEW.item_id IS NOT OLD.item_id OR NEW.library_key IS NOT OLD.library_key
+    OR NEW.provider IS NOT OLD.provider OR NEW.file_path IS NOT OLD.file_path
+    OR NEW.file_size IS NOT OLD.file_size OR NEW.is_online IS NOT OLD.is_online
+    OR NEW.is_strm IS NOT OLD.is_strm OR NEW.stream_ref IS NOT OLD.stream_ref
+    OR NEW.external_id IS NOT OLD.external_id OR NEW.version_tags_json IS NOT OLD.version_tags_json
+    OR NEW.has_external_sub IS NOT OLD.has_external_sub OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    INSERT INTO inventory_changes(item_id)
+    SELECT id FROM catalog_items WHERE id IN (NEW.item_id, OLD.item_id)
+    ON CONFLICT(item_id) DO UPDATE SET seq=excluded.seq;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_source_removed AFTER DELETE ON catalog_sources
+BEGIN
+    INSERT INTO inventory_changes(item_id)
+    SELECT id FROM catalog_items WHERE id=OLD.item_id
+    ON CONFLICT(item_id) DO UPDATE SET seq=excluded.seq;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_work_changed AFTER UPDATE OF canonical_key,number ON catalog_items
+WHEN NEW.canonical_key IS NOT OLD.canonical_key OR NEW.number IS NOT OLD.number
+BEGIN
+    INSERT INTO inventory_changes(item_id) VALUES(NEW.id)
+    ON CONFLICT(item_id) DO UPDATE SET seq=excluded.seq;
+END;
+"""
+
+# An outer UPSERT can override INSERT OR REPLACE in a trigger. Explicitly
+# invalidate only the replaced file's measurements, including on a second swap.
+# The migration runner commits the version record in this transaction.
+CATALOG_SCHEMA_V13 = """
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS catalog_source_replaced;
+CREATE TRIGGER catalog_source_replaced AFTER UPDATE OF file_size,oshash ON catalog_sources
+WHEN (OLD.file_size>0 AND NEW.file_size>0 AND OLD.file_size!=NEW.file_size)
+ OR (OLD.oshash!='' AND NEW.oshash!='' AND OLD.oshash!=NEW.oshash)
+BEGIN
+    DELETE FROM source_observations WHERE source_id=NEW.id;
+    INSERT INTO source_observations(source_id,replaced_at)
+    VALUES(NEW.id,strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END;
+"""
+
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1344,6 +1401,8 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (9, "Recover missing LTX marks from registered source names", ""),
     (10, "Per-file measurements and independent catalog activity dates", CATALOG_SCHEMA_V10),
     (11, "Local source identity for conservative missing-file review", CATALOG_SCHEMA_V11),
+    (12, "Coalesced inventory changes for account-local checks", CATALOG_SCHEMA_V12),
+    (13, "Invalidate measurements on repeated replacements at one path", CATALOG_SCHEMA_V13),
 ]
 
 USER_SCHEMA_V7 = """
@@ -2208,6 +2267,116 @@ CREATE TABLE IF NOT EXISTS download_recoveries (
 """
 
 
+USER_SCHEMA_V37 = """
+-- One bounded rolling observation per order. No links, external names or provider payloads.
+CREATE TABLE IF NOT EXISTS download_observations (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    binding TEXT NOT NULL, phase TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'unknown',
+    checked INTEGER NOT NULL DEFAULT 0, sampled INTEGER NOT NULL DEFAULT 0,
+    advanced INTEGER NOT NULL DEFAULT 0, baseline INTEGER NOT NULL DEFAULT 0,
+    percent REAL, received INTEGER, misses INTEGER NOT NULL DEFAULT 0,
+    retry_after INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0
+);
+-- One latest complete snapshot per declared execution queue, scoped to a single principal.
+CREATE TABLE IF NOT EXISTS download_queue_evidence (
+    user_id INTEGER NOT NULL, provider TEXT NOT NULL, scope TEXT NOT NULL,
+    sampled INTEGER NOT NULL, since INTEGER NOT NULL, flow TEXT NOT NULL,
+    capacity INTEGER NOT NULL, occupied INTEGER NOT NULL, members TEXT NOT NULL,
+    PRIMARY KEY(user_id,provider),
+    FOREIGN KEY(user_id,provider) REFERENCES download_accounts(user_id,provider) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS download_cancel_requests (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    binding TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL,
+    requested INTEGER NOT NULL
+);
+"""
+
+USER_SCHEMA_V38 = """
+-- Separate ownership evidence from download_matches: an independent import
+-- satisfies a goal, but cannot acknowledge who delivered that file.
+CREATE TABLE IF NOT EXISTS download_inventory_reviews (
+    task_id TEXT PRIMARY KEY REFERENCES download_tasks(task_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    rule INTEGER NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+    source_id INTEGER, item_id INTEGER, evidence TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '', outcome_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_review_due ON download_inventory_reviews(status,due,checked,user_id,task_id);
+CREATE INDEX IF NOT EXISTS idx_download_review_key ON download_tasks(canonical_key,user_id)
+    WHERE state='needs_review';
+CREATE INDEX IF NOT EXISTS idx_download_review_history ON download_tasks(id) WHERE state='needs_review';
+CREATE INDEX IF NOT EXISTS idx_download_claimed_source ON download_matches(source_id) WHERE source_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS download_inventory_cursor (
+    rule INTEGER PRIMARY KEY, catalog_seq INTEGER NOT NULL DEFAULT 0,
+    history_id INTEGER NOT NULL DEFAULT 0, history_through INTEGER NOT NULL, history_done INTEGER NOT NULL DEFAULT 0
+);
+-- The original intent can be created after the work was already indexed.
+CREATE TRIGGER IF NOT EXISTS inventory_task_new AFTER INSERT ON download_tasks
+WHEN NEW.state='needs_review' AND NEW.migration_hold=0 AND NEW.paused=0 AND NEW.request_id<>''
+BEGIN
+    INSERT INTO download_inventory_reviews(task_id,user_id,rule,revision)
+    VALUES(NEW.task_id,NEW.user_id,1,NEW.revision) ON CONFLICT(task_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_task_changed
+AFTER UPDATE OF state,revision,paused,migration_hold,request_id ON download_tasks
+WHEN NEW.state='needs_review' AND NEW.migration_hold=0 AND NEW.paused=0 AND NEW.request_id<>''
+BEGIN
+    INSERT INTO download_inventory_reviews(task_id,user_id,rule,revision)
+    VALUES(NEW.task_id,NEW.user_id,1,NEW.revision)
+    ON CONFLICT(task_id) DO UPDATE SET rule=1,revision=NEW.revision,status='pending',failures=0,due=0
+      WHERE status!='archived';
+END;
+CREATE TRIGGER IF NOT EXISTS inventory_task_closed AFTER UPDATE OF state,paused,migration_hold ON download_tasks
+WHEN OLD.state='needs_review' AND (NEW.state!='needs_review' OR NEW.paused OR NEW.migration_hold)
+     AND NEW.issue!='owned_unconfirmed'
+BEGIN
+    DELETE FROM download_inventory_reviews WHERE task_id=NEW.task_id AND status!='archived';
+END;
+"""
+
+USER_SCHEMA_V39 = """
+-- A checked subscription snapshot is personal, independent of the download queue.
+CREATE TABLE IF NOT EXISTS work_sync_sources (
+    scope TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    plugin_id TEXT NOT NULL, job_id TEXT NOT NULL, origin TEXT NOT NULL,
+    health TEXT NOT NULL DEFAULT 'cache_only', observed INTEGER NOT NULL DEFAULT 0,
+    upstream INTEGER NOT NULL DEFAULT 0, returned INTEGER NOT NULL DEFAULT 0,
+    complete INTEGER NOT NULL DEFAULT 0, imported INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0,
+    refresh_after INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0, snapshot TEXT NOT NULL DEFAULT '',
+    receipt TEXT NOT NULL DEFAULT '{}', generation INTEGER NOT NULL DEFAULT 0,
+    progress TEXT NOT NULL DEFAULT '{}', last_job TEXT NOT NULL DEFAULT '',
+    UNIQUE(user_id,origin), UNIQUE(plugin_id,job_id)
+);
+CREATE TABLE IF NOT EXISTS work_sync_entries (
+    scope TEXT NOT NULL REFERENCES work_sync_sources(scope) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, outcome TEXT NOT NULL,
+    historical INTEGER NOT NULL, changed INTEGER NOT NULL, missing_since INTEGER NOT NULL DEFAULT 0,
+    link_count INTEGER NOT NULL, held INTEGER NOT NULL, losses TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(scope,canonical_key)
+);
+CREATE INDEX IF NOT EXISTS idx_work_sync_changed ON work_sync_entries(scope,historical,changed DESC);
+-- One verified but unfinished delivery per subscription. Resumption never
+-- depends on being able to fetch the same network page a second time.
+CREATE TABLE IF NOT EXISTS work_sync_pending (
+    scope TEXT NOT NULL REFERENCES work_sync_sources(scope) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(scope,ordinal)
+);
+-- Keep only the most recent bounded change set. A rollback must compare each
+-- post-image, with newer decisions taking precedence.
+CREATE TABLE IF NOT EXISTS work_sync_undo (
+    scope TEXT NOT NULL REFERENCES work_sync_sources(scope) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL, before_image BLOB NOT NULL, after_hash TEXT NOT NULL,
+    PRIMARY KEY(scope,canonical_key)
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2245,4 +2414,7 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (34, "Scoped subscription works, origins and independent personal decisions", USER_SCHEMA_V34),
     (35, "Trace unresolved source identities without importing ambiguous metadata", USER_SCHEMA_V35),
     (36, "Retain prior receipts on owner-confirmed cloud failure", USER_SCHEMA_V36),
+    (37, "Per-attempt progress, live queue evidence and explicit remote cancellation", USER_SCHEMA_V37),
+    (38, "Durable local checks for unresolved cloud requests", USER_SCHEMA_V38),
+    (39, "Verified subscription snapshots and resumable scoped discovery", USER_SCHEMA_V39),
 ]

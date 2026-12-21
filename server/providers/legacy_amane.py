@@ -375,6 +375,7 @@ class LegacyAmaneProvider:
         id_to_ck: dict[int, str] = {}
         items_imported = 0
         sources_imported = 0
+        replaced_sources = 0
         comments_imported = 0
 
         with open_legacy_ro(amane_db_path) as lconn:
@@ -649,6 +650,23 @@ class LegacyAmaneProvider:
                     if promote_to_native:
                         src_provider = "strm" if is_strm else "local"
                         src_external_id = mapped_path or f"legacy-mf-{mf['id']}"
+                        if mapped_path and not is_strm:
+                            # A local scan proved the path was reused. Do not replay
+                            # old ownership or edition tags onto the new file.
+                            current = cconn.execute(
+                                "SELECT file_size,oshash,media_info_json FROM catalog_sources "
+                                "WHERE provider='local' AND library_key=? AND file_path=? AND external_id=? "
+                                "AND instr(media_info_json,'replaced_legacy_file')>0",
+                                (resolved_lib_key, mapped_path, src_external_id),
+                            ).fetchone()
+                            if current:
+                                old = json.loads(current["media_info_json"]).get("replaced_legacy_file")
+                                if (isinstance(old, dict) and old.get("metadata_id") == mid
+                                        and old.get("library_id") == mf_lib_id
+                                        and not (old.get("oshash") and old["oshash"] == current["oshash"]
+                                                 and old.get("size") == current["file_size"])):
+                                    replaced_sources += 1
+                                    continue
                         # Upgrade/clean any older pre-promotion legacy_amane stub pointing to the same file
                         if mapped_path:
                             cconn.execute(
@@ -670,7 +688,9 @@ class LegacyAmaneProvider:
                         is_online=True,
                         is_strm=is_strm,
                         disc_part=ident.disc_part,
-                        file_size=int(mf["size"] or 0) if "size" in mf_cols else 0,
+                        file_size=int(mf["size"] or 0) if "size" in mf_cols else (
+                            int(mf["file_size"] or 0) if "file_size" in mf_cols else 0
+                        ),
                         duration_sec=int(mf["duration"] or 0) if "duration" in mf_cols else 0,
                         version_tags=vtags,
                         media_info={
@@ -717,6 +737,7 @@ class LegacyAmaneProvider:
             "personal_tags_imported": labels_imported,
             "items_imported": items_imported,
             "sources_imported": sources_imported,
+            "replaced_sources": replaced_sources,
             "comments_imported": comments_imported,
             "actors_synced": actors_synced,
             "libraries_created": len(created_libraries),

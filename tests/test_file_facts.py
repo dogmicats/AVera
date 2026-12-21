@@ -29,6 +29,48 @@ def browse(client, **opts):
     return res.json()["items"]
 
 
+def test_repeat_replacement_survives_catalog_upgrade_and_resets_only_its_own_facts(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from server.db.connection import DatabaseManager, SchemaUpgradeError
+    from server.db.schema import CATALOG_MIGRATIONS, CATALOG_SCHEMA_V13
+
+    db = DatabaseManager(tmp_path / "db", tmp_path / "backups")
+    original = [m for m in CATALOG_MIGRATIONS if m[0] <= 12]
+    db.init_and_migrate(catalog_migrations=original)
+    with db.catalog_db() as c:
+        library(c, "home")
+        mid = upsert_catalog_item(c, canonical_key="DEMO-831")
+        left = media(c, mid, "one.mp4", 200, 10, oshash="a")
+        right = media(c, mid, "two.mp4", 200, 10, oshash="z")
+        c.executemany("INSERT INTO source_observations(source_id,duration_sec,codec) VALUES(?,10,'test')",
+                      [(left,), (right,)])
+
+    def check_original(c):
+        assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
+        assert c.execute("SELECT COUNT(*) FROM source_observations WHERE codec='test'").fetchone()[0] == 2
+        assert "INSERT OR REPLACE" in c.execute(
+            "SELECT sql FROM sqlite_master WHERE name='catalog_source_replaced'").fetchone()[0]
+
+    with pytest.raises(SchemaUpgradeError):
+        db.init_and_migrate(catalog_migrations=original + [(13, "interrupted", CATALOG_SCHEMA_V13 + "INVALID;")])
+    with db.catalog_db() as c:
+        check_original(c)
+    db.init_and_migrate()
+    snapshot = next(db.backups_dir.glob("pre_upgrade_catalog_v12_*.db"))
+    with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as c:
+        check_original(c)
+    with db.catalog_db() as c:
+        for size, digest in [(200, "b"), (202, "b"), (200, "a")]:
+            assert media(c, mid, "one.mp4", size, 10, oshash=digest) == left
+            row = c.execute("SELECT * FROM source_observations WHERE source_id=?", (left,)).fetchone()
+            assert row["replaced_at"] and row["duration_sec"] == 0 and not row["codec"]
+            c.execute("UPDATE source_observations SET duration_sec=30 WHERE source_id=?", (left,))
+            media(c, mid, "one.mp4", size, 10, oshash=digest)
+            assert c.execute("SELECT duration_sec FROM source_observations WHERE source_id=?", (left,)).fetchone()[0] == 30
+            assert c.execute("SELECT codec FROM source_observations WHERE source_id=?", (right,)).fetchone()[0] == "test"
+
+
 def test_query_measures_same_visible_file_no_mixed_editions_stable_pages(api):
     client, ctx = api
     with ctx.db.catalog_db() as c:

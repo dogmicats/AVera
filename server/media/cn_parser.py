@@ -23,6 +23,15 @@ _BAD_CREATOR_TOKENS: frozenset[str] = frozenset({
     "hd", "uhd", "4k", "2k", "ai", "mp4", "mkv", "mov", "avi", "raw", "full", "new", "hot", "sex", "xxx", "porn",
     "onlyfans", "fansly", "twitter", "telegram", "video", "videos", "collection", "part", "vol", "ep", "ova",
 })
+_GENERIC_TANHUA: frozenset[str] = frozenset({
+    "极品探花", "高端探花", "全国探花", "午夜探花", "约炮探花", "大神探花", "精品探花", "国产探花",
+    "顶级探花", "经典探花", "真实探花", "老司机探花", "酒店探花", "外围探花", "重磅探花", "最新探花",
+    "高清探花", "热门探花", "精选探花", "全网探花", "独家探花",
+})
+_GENERIC_91: frozenset[str] = frozenset({
+    "91大神", "91原创", "91制片厂", "91精品", "91国产", "91自拍", "91系列", "91合集",
+    "91视频", "91资源", "91泄密", "91流出", "91精选", "91传媒",
+})
 _T2S_MAP = str.maketrans(
     "網推薦資源夥愛強導多個絕對妳劉玥國際極騷貨留學級視頻傳畫質滿體經典臉門絲襪壓裝攝錄選編檔專區內軟華語說話課藝術樂號碼頭髮腳褲處婦妹姐媽師醫院館店廳場園街省市縣鎮鄉村樓層室",
     "网推荐资源伙爱强导多个绝对你刘玥国际极骚货留学级视频传画质满体经典脸门丝袜压装摄录选编档专区内软华语说话课艺术乐号码头发脚裤处妇妹姐妈师医院馆店厅场园街省市县镇乡村楼层室",
@@ -82,6 +91,12 @@ def _creator(text: str) -> tuple[str, list[str], str]:
         return "Mr.rich", [], platform
     m = re.search(r"(探花郎[\u4e00-\u9fff]{2,5})(?=\d|[-_ ]|$)", simp)
     if m:
+        return m[1], [], platform
+    m = re.search(r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]{2,5}探花)", simp)
+    if m and m[1] not in _GENERIC_TANHUA:
+        return m[1], [], platform
+    m = re.search(r"(?<![A-Za-z0-9])(91[\u4e00-\u9fff]{2,4})(?=[\s_\-【\[\(（]|$)", simp)
+    if m and m[1] not in _GENERIC_91:
         return m[1], [], platform
     m = re.search(r"(?<![A-Za-z0-9.])@([A-Za-z][A-Za-z0-9_]{2,31})", text)
     if m and m[1].lower() not in _BAD_CREATOR_TOKENS:

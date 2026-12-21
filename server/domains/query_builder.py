@@ -1502,16 +1502,42 @@ class UnifiedQueryBuilder:
                         )
                     for tcr in uconn.execute(
                         f"SELECT canonical_key, updated_at FROM temp_cover "
-                        f"WHERE user_id = ? AND ready = 1 AND canonical_key IN ({ph})",
-                        (user_id, *chunk),
+                        f"WHERE user_id IN (?, 1) AND ready = 1 AND canonical_key IN ({ph}) "
+                        f"ORDER BY CASE WHEN user_id = ? THEN 1 ELSE 0 END ASC",
+                        (user_id, *chunk, user_id),
                     ):
                         temp_cov_map[str(tcr["canonical_key"])] = str(tcr["updated_at"] or "")
 
         stills = cached_stills(self.db, [
             int(r["id"]) for e in page if (r := e["row"]).get("has_stills")
             and not (r["poster_path"] or r["fanart_path"] or r["canonical_key"] in temp_cov_map)
-            and r["content_type"] in {"cn", "cn_selfie", "cn_studio"}
+            and r["content_type"] in {"cn", "cn_selfie", "cn_studio", "comic_3d"}
         ])
+        from server.domains.library_art import resolve_fallback_covers
+
+        missing_for_fb = [
+            {
+                "canonical_key": str(e["row"]["canonical_key"]),
+                "series": str(e["row"]["series"] or ""),
+                "actors": list(e["actors"]),
+                "content_type": str(e["row"].get("content_type") or ""),
+            }
+            for e in page
+            if not (
+                cover_ov_map.get(str(e["row"]["canonical_key"]))
+                or e["row"]["poster_path"]
+                or e["row"]["fanart_path"]
+                or str(e["row"]["canonical_key"]) in temp_cov_map
+                or int(e["row"]["id"]) in stills
+            )
+        ]
+        fallback_covers = resolve_fallback_covers(
+            self.db,
+            missing_for_fb,
+            user_id=user_id,
+            sign_fn=sign_fn,
+            pub_url_fn=self._pub_url,
+        ) if missing_for_fb else {}
         items_out: list[dict[str, Any]] = []
         for e in page:
             r = e["row"]
@@ -1521,8 +1547,9 @@ class UnifiedQueryBuilder:
             marks = compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])
             urls = sign_fn(iid) if sign_fn else {}
             h = hist_map.get(ck)
-            # P1-8 cover priority: cover_override > meta_override.cover > poster_path > temp_cover
+            # P1-8 cover priority: cover_override > meta_override.cover > poster_path > temp_cover > series/creator fallback
             cov_ov = cover_ov_map.get(ck)
+            cover_fb_kind = ""
             if cov_ov and cov_ov[0]:
                 cv_tag = re.sub(r"[^0-9]", "", cov_ov[2])[-10:]
                 poster_url = self._pub_url(cov_ov[0], cache_v=cv_tag)
@@ -1537,6 +1564,9 @@ class UnifiedQueryBuilder:
             elif ck in temp_cov_map:
                 tc_tag = re.sub(r"[^0-9]", "", temp_cov_map[ck])[-10:]
                 poster_url = self._pub_url(f"/api/v1/media/tempcover/{ck}.jpg", cache_v=tc_tag)
+                fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else poster_url
+            elif ck in fallback_covers:
+                poster_url, cover_fb_kind = fallback_covers[ck]
                 fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else poster_url
             else:
                 poster_url = ""
@@ -1575,6 +1605,7 @@ class UnifiedQueryBuilder:
                     "cast_total": e["cast_total"],
                     "poster": poster_url,
                     "fanart": fanart_url,
+                    **({"cover_fallback": cover_fb_kind} if cover_fb_kind else {}),
                     "urls": urls,
                     "updated_at": r["updated_at"] or "",
                 }
@@ -1596,6 +1627,7 @@ class UnifiedQueryBuilder:
                     "score": e["score"],
                     "poster": poster_url,
                     "fanart": fanart_url,
+                    **({"cover_fallback": cover_fb_kind} if cover_fb_kind else {}),
                     "updated_at": r["updated_at"] or "",
                     "marks": marks,
                     "versions": sinfo["count"],

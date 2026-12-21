@@ -192,6 +192,101 @@ def normalize_number(raw: str) -> str:
     return cleaned
 
 
+_LEADING_ZERO_CODE_RE = re.compile(
+    r"^\s*(\d{3}[A-Za-z]{3,5}|T28|S2MBD|3DSVR|550ENE|[A-Za-z]{2,8})[-_\s]?(\d{1,5})\s*$",
+    re.I,
+)
+
+
+def _split_prefix_number(raw: str) -> tuple[str, str] | None:
+    """Split a standard prefix+number code like GHMT-036 / GHMT-36 / T28-09."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if _FC2_RE.fullmatch(s) or _DATE_UNCENSORED_RE.fullmatch(s) or _BARE_DATE_UNCENSORED_RE.fullmatch(s):
+        return None
+    m = _LEADING_ZERO_CODE_RE.fullmatch(s)
+    if not m:
+        return None
+    prefix = m.group(1).upper()
+    if prefix in _GENERIC_NON_CODE_WORDS:
+        return None
+    return prefix, m.group(2)
+
+
+def code_equivalence_key(raw: str) -> str:
+    """Return a leading-zero-invariant identity for prefix+number codes (e.g. GHMT-036 == GHMT-36)."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    parts = _split_prefix_number(s)
+    if parts:
+        prefix, digits = parts
+        stripped = digits.lstrip("0") or "0"
+        return f"{prefix}:{stripped}"
+    return re.sub(r"[^A-Z0-9]", "", s.upper())
+
+
+def codes_equivalent(a: str, b: str) -> bool:
+    """True when two catalog codes refer to the same work, allowing leading-zero differences."""
+    ka = code_equivalence_key(a)
+    kb = code_equivalence_key(b)
+    return bool(ka and kb and ka == kb)
+
+
+def code_search_variants(raw: str, *, max_variants: int = 2) -> list[str]:
+    """Return primary code plus leading-zero sibling spelling(s) when number < 100 or zero-padded.
+
+    Examples:
+      - GHMT-036 -> ['GHMT-036', 'GHMT-36']
+      - GHMT-36  -> ['GHMT-36', 'GHMT-036']
+      - GHMT-005 -> ['GHMT-005', 'GHMT-05'] (or + 'GHMT-5' when max_variants >= 3)
+      - ABF-403  -> ['ABF-403'] (no extra queries for standard >= 100 codes)
+    """
+    s = (raw or "").strip()
+    if not s:
+        return []
+    parts = _split_prefix_number(s)
+    if not parts:
+        return [s]
+    prefix, digits = parts
+    num = int(digits)
+    primary = f"{prefix}-{digits}"
+    if num <= 0 or (num >= 100 and not digits.startswith("0")):
+        return [primary]
+    out: list[str] = [primary]
+    candidates: list[str] = []
+    unpadded = str(num)
+    two_digit = f"{num:02d}"
+    three_digit = f"{num:03d}"
+    if len(digits) >= 3:
+        candidates.extend([f"{prefix}-{two_digit}", f"{prefix}-{unpadded}"])
+    elif len(digits) == 2:
+        candidates.extend([f"{prefix}-{three_digit}", f"{prefix}-{unpadded}"])
+    else:
+        candidates.extend([f"{prefix}-{three_digit}", f"{prefix}-{two_digit}"])
+    for cand in candidates:
+        if cand not in out:
+            out.append(cand)
+        if len(out) >= max(1, max_variants):
+            break
+    return out
+
+
+def code_matches_text(target_code: str, text: str) -> bool:
+    """Check whether `text` mentions `target_code` (or a leading-zero variant) with digit boundaries."""
+    if not target_code or not text:
+        return False
+    parts = _split_prefix_number(target_code)
+    if not parts:
+        compact = re.sub(r"[^A-Za-z0-9]", "", target_code).upper()
+        return bool(compact and compact in re.sub(r"[^A-Za-z0-9]", "", text).upper())
+    prefix, digits = parts
+    stripped = digits.lstrip("0") or "0"
+    pat = rf"(?<![A-Za-z0-9]){re.escape(prefix)}[-_\s\.]*0*{re.escape(stripped)}(?!\d)"
+    return re.search(pat, text, re.I) is not None
+
+
 def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]:
     tags = list(ltx_filename_tags(filename if filename is not None else text))
     for label, pat in _VERSION_RULES:
