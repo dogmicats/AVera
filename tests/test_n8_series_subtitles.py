@@ -79,6 +79,9 @@ def test_quick_save_verifies_and_saves_unverified_candidate(api, monkeypatch):
     for provider in svc.providers.all():
         monkeypatch.setattr(provider, "search", lambda _q: [])
     javzimu = svc.providers.get("javzimu")
+    # This case needs an on-demand source. Unmetered providers now check
+    # candidates immediately, covered separately by test_subtitle_auto_score_all.
+    monkeypatch.setattr(javzimu, "daily_quota", True, raising=False)
     monkeypatch.setattr(javzimu, "search", lambda _q: [
         SubtitleCandidate(
             provider="javzimu",
@@ -93,7 +96,8 @@ def test_quick_save_verifies_and_saves_unverified_candidate(api, monkeypatch):
         f"{i + 1}\n00:{i:02d}:02,000 --> 00:{i:02d}:06,000\n{lines}\n"
         for i in (0, 1, 2, 4, 50, 51)
     ).encode("utf-8")
-    monkeypatch.setattr(javzimu, "download", lambda _ref: subtitle)
+    downloads = []
+    monkeypatch.setattr(javzimu, "download", lambda _ref: downloads.append(1) or subtitle)
 
     started = client.post("/api/v1/subtitles/explore", json={"item_id": iid, "q": ck, "lang": "all"})
     assert started.status_code == 200, started.text
@@ -107,6 +111,7 @@ def test_quick_save_verifies_and_saves_unverified_candidate(api, monkeypatch):
         time.sleep(0.03)
     row = current["items"][0]
     assert row["state"] == "found" and row["score_kind"] == "meta", row
+    assert not downloads
 
     saved = client.post(
         f"/api/v1/subtitles/explore/{sid}/action",
@@ -128,3 +133,4 @@ def test_quick_save_verifies_and_saves_unverified_candidate(api, monkeypatch):
             "SELECT provider FROM subtitle_owned WHERE canonical_key = ?", (ck,)
         ).fetchone()
         assert owned is not None and owned["provider"] == "javzimu"
+    assert downloads == [1]

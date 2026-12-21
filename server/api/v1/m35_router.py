@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 
 from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
+from server.ai.subtitle_access import SubtitleAccess
 from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
@@ -1449,9 +1450,7 @@ def build_m35_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        if canonical_key:
-            assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        return ctx.subtitles.list_owned(canonical_key, q=q, limit=limit)
+        return SubtitleAccess(ctx, principal).owned(canonical_key, q=q, limit=limit)
 
     @router.delete("/subtitles/owned")
     def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1489,15 +1488,17 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/subtitles/versions")
     def v1_sub_versions(canonical_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.list_versions(canonical_key=canonical_key)
+        return SubtitleAccess(ctx, _u).versions(canonical_key)
 
     @router.post("/subtitles/local")
     async def v1_sub_local(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        try:
-            return ctx.subtitles.load_local_subtitle_to_cache(str(body.get("canonical_key") or ""), str(body.get("filename") or ""))
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        source = str(body.get("source_id", 0))
+        if not source.isdecimal() or len(source) > 18:
+            raise HTTPException(422, "请重新选择播放版本。")
+        return SubtitleAccess(ctx, _u).load(
+            str(body.get("canonical_key") or ""), str(body.get("filename") or ""), int(source),
+        )
 
     @router.post("/subtitles/import")
     async def v1_sub_import(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1521,20 +1522,19 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/subtitles/choice")
     def v1_sub_choice_get(canonical_key: str = Query(...), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.get_choice(canonical_key, user_id=principal.user_id)
+        return SubtitleAccess(ctx, principal).choice(canonical_key)
 
     @router.put("/subtitles/choice")
     async def v1_sub_choice_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        return ctx.subtitles.set_choice(str(body.get("canonical_key") or ""), str(body.get("subtitle_id") or ""), user_id=principal.user_id)
+        return SubtitleAccess(ctx, principal).select(
+            str(body.get("canonical_key") or ""), str(body.get("subtitle_id") or ""),
+            disabled=body.get("disabled") is True,
+        )
 
     @router.get("/subtitle/{sid}")
     @router.head("/subtitle/{sid}", include_in_schema=False)
     def v1_sub_content(sid: str, format: str = "", _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        try:
-            text, mt = ctx.subtitles.get_subtitle_content(sid, fmt=format)
-            return Response(content=text.encode("utf-8"), media_type=mt, headers={"Cache-Control": "private, max-age=86400"})
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return SubtitleAccess(ctx, _u).content(sid, format)
 
     return router

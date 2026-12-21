@@ -165,6 +165,25 @@ function createEmptyPlaybackSession(
   };
 }
 
+function attachSubtitleTrackRef(el: HTMLTrackElement | null): (() => void) | void {
+  if (!el) return;
+  const trackEl = el;
+  return () => {
+    const track = trackEl.track;
+    if (!track) return;
+    const cues = track.cues ? Array.from(track.cues) : [];
+    track.mode = 'disabled';
+    for (const cue of new Set(cues)) {
+      if (cue.track === null || (cue.track && cue.track !== track)) continue;
+      try {
+        track.removeCue(cue);
+      } catch (err) {
+        if (!(err && typeof err === 'object' && 'name' in err && err.name === 'NotFoundError')) throw err;
+      }
+    }
+  };
+}
+
 export const PlayerPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
@@ -209,6 +228,8 @@ export const PlayerPage: React.FC = () => {
 
   const [selectedSubId, setSelectedSubId] = useState('');
   const [rawVtt, setRawVtt] = useState('');
+  const [savingSub, setSavingSub] = useState(false);
+  const savingSubRef = useRef(false);
   const [subOffset, setSubOffset] = useState(0);
   const [subBlobUrl, setSubBlobUrl] = useState('');
   const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
@@ -263,12 +284,6 @@ export const PlayerPage: React.FC = () => {
   const { data: chaptersData } = useQuery({
     queryKey: ['chapters', metaId],
     queryFn: () => fetchChapters(metaId),
-    enabled: metaId > 0,
-  });
-
-  const { data: subtitles = [] } = useQuery({
-    queryKey: ['subtitles', metaId],
-    queryFn: () => fetchSubtitles(metaId),
     enabled: metaId > 0,
   });
 
@@ -349,6 +364,11 @@ export const PlayerPage: React.FC = () => {
   const primarySourceId = typeof primarySource?.id === 'number' && Number.isFinite(primarySource.id) && primarySource.id > 0
     ? primarySource.id
     : 0;
+  const { data: subtitles = [], isSuccess: subtitlesLoaded } = useQuery({
+    queryKey: ['subtitles', metaId, primarySourceId, ...copyScope],
+    queryFn: () => fetchSubtitles(metaId, primarySourceId),
+    enabled: metaId > 0 && !detailLoading && !v1Loading && !savedStreamLoading && (transport.isDemoMode() || !effectiveKey || Boolean(matchedSource) || v1Sources.length === 0),
+  });
   const { data: previewMeta } = useQuery({
     queryKey: ['preview-meta', metaId, primarySourceId, ...copyScope],
     queryFn: () => fetchPreviewMeta(metaId, primarySourceId),
@@ -1248,28 +1268,49 @@ export const PlayerPage: React.FC = () => {
   }, []);
 
   // Only initialise once per film. A new translated track must not override playback.
-  const initializedFor = useRef(0);
+  const subScopeKey = `${metaId}:${primarySourceId}:${copyScope.join(':')}`;
+  const subScopeRef = useRef(subScopeKey);
+  subScopeRef.current = subScopeKey;
+  const initializedFor = useRef('');
   useEffect(() => {
-    if (initializedFor.current !== metaId && subtitles.length > 0) {
-      initializedFor.current = metaId;
-      const def = subtitles.find((s) => s.selected) ?? subtitles[0];
-      if (def) setSelectedSubId(def.id);
+    if (initializedFor.current === subScopeKey) return;
+    setSelectedSubId(''); setRawVtt('');
+    if (!subtitlesLoaded) return;
+    initializedFor.current = subScopeKey;
+    const def = subtitles.some((s) => s.playback_disabled) ? undefined : (subtitles.find((s) => s.selected) ?? subtitles[0]);
+    if (def) setSelectedSubId(def.id);
+  }, [subtitles, subtitlesLoaded, subScopeKey]);
+  const selectSubtitle = async (nextSub?: (typeof subtitles)[number]) => {
+    if (savingSubRef.current) return;
+    const nextId = nextSub?.id ?? '';
+    if (nextSub && nextId.startsWith('local:') && !(nextSub.source_id && nextSub.source_id > 0)) { setSelectedSubId(nextId); return; }
+    const [reqScope, reqMetaId] = [subScopeKey, metaId];
+    savingSubRef.current = true; setSavingSub(true);
+    try {
+      await saveSubtitleChoice(reqMetaId, nextId);
+      if (subScopeRef.current === reqScope) setSelectedSubId(nextId);
+      void qc.invalidateQueries({ queryKey: ['subtitles', reqMetaId] });
+    } catch {
+      pushToast('字幕首选未保存，请刷新后重试', 'danger');
+    } finally {
+      savingSubRef.current = false; setSavingSub(false);
     }
-  }, [subtitles, metaId]);
+  };
 
   useEffect(() => {
     let active = true;
     const loadSub = async () => {
-      if (!selectedSubId || transport.isDemoMode()) {
+      if (!selectedSubId || !subtitlesLoaded || transport.isDemoMode()) {
         setRawVtt('');
         return;
       }
       const sub = subtitles.find((s) => s.id === selectedSubId);
+      if (!sub) { setRawVtt(''); return; }
       let resolvedId = selectedSubId;
       try {
-        if (sub?.source === 'local' && selectedSubId.startsWith('local:')) {
-          const sid = await loadLocalSubtitle(metaId, sub.name || selectedSubId.slice(6));
-          if (!active || !sid) return;
+        if (selectedSubId.startsWith('local:')) {
+          const sid = await loadLocalSubtitle(metaId, sub.name || selectedSubId.slice(6), sub.source_id ?? primarySourceId);
+          if (!active || !sid) { if (active) setRawVtt(''); return; }
           resolvedId = sid;
         }
         const explicitUrl = sub?.url && !selectedSubId.startsWith('local:') ? sub.url : undefined;
@@ -1287,7 +1328,7 @@ export const PlayerPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [selectedSubId, subtitles, metaId, useNativeMpv]);
+  }, [selectedSubId, subtitles, subtitlesLoaded, metaId, primarySourceId, useNativeMpv]);
 
   // 字幕偏移实时生效（Web + libmpv 双向同步）
   useEffect(() => {
@@ -2192,7 +2233,7 @@ export const PlayerPage: React.FC = () => {
               }
             >
               {subBlobUrl ? (
-                <track kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
+                <track key={subBlobUrl} ref={attachSubtitleTrackRef} kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
               ) : null}
               </video>
               {buffering && !playError ? (
@@ -2611,10 +2652,8 @@ export const PlayerPage: React.FC = () => {
             <div className="space-y-1">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedSubId('');
-                  void saveSubtitleChoice(metaId, '');
-                }}
+                disabled={savingSub}
+                onClick={() => void selectSubtitle()}
                 className={`w-full px-3 py-1.5 rounded-xl text-left text-xs cursor-pointer ${
                   selectedSubId === '' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.04] text-[var(--text-dim)]'
                 }`}
@@ -2625,10 +2664,8 @@ export const PlayerPage: React.FC = () => {
                 <button
                   key={s.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedSubId(s.id);
-                    if (!s.id.startsWith('local:')) void saveSubtitleChoice(metaId, s.id);
-                  }}
+                  disabled={savingSub}
+                  onClick={() => void selectSubtitle(s)}
                   className={`w-full px-3 py-1.5 rounded-xl text-left text-xs truncate cursor-pointer ${
                     selectedSubId === s.id
                       ? 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]'

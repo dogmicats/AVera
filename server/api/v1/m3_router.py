@@ -22,6 +22,7 @@ from server.domains.creators import (
     get_creator_discover_sources, ingest_creator_trends, set_discovered_creator_dismissed,
 )
 from server.auth import AuthPrincipal
+from server.ai.subtitle_access import SubtitleAccess
 from server.context import AppContext
 from server.plugins import purposes
 from server.plugins.manager import PluginManifestError
@@ -465,7 +466,7 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        items = ctx.subtitles.discover_subtitles(canonical_key)
+        items = SubtitleAccess(ctx, principal).discover(canonical_key)
         return {"ok": True, "canonical_key": canonical_key, "items": items}
 
     @router.post("/ai/subtitles/{canonical_key}/upload")

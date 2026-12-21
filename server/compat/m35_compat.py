@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.ai import chapter_voice, story_shelf
+from server.ai.subtitle_access import SubtitleAccess
 from server.auth import AuthPrincipal, SESSION_COOKIE_NAME
 from server.config import VERSION
 from server.context import AppContext
@@ -2271,7 +2272,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=422, detail="item_id 必填")
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, _user, canonical_key=ck)
-        res = ctx.subtitles.list_owned(ck)
+        res = SubtitleAccess(ctx, _user).owned(ck)
         return {**res, "item_id": cid}
 
     @router.delete("/subtitles/owned")
@@ -2337,15 +2338,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/subtitles/versions")
     def compat_sub_vers(item_id: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         ck = resolve_ck_by_id(ctx, item_id)[1] if item_id > 0 else ""
-        return ctx.subtitles.list_versions(canonical_key=ck)
+        return SubtitleAccess(ctx, _user).versions(ck)
 
     @router.get("/subtitles/local")
-    def compat_sub_local(item_id: int = 0, name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_sub_local(item_id: int = 0, name: str = "", source_id: int = 0,
+                         _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        try:
-            return ctx.subtitles.load_local_subtitle_to_cache(ck, name)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return SubtitleAccess(ctx, _user).load(ck, name, source_id)
 
     @router.post("/subtitles/import")
     async def compat_sub_import(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2372,33 +2371,27 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/subtitles/choice")
     def compat_sub_choice_get(item_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        res = ctx.subtitles.get_choice(ck, user_id=principal.user_id)
+        res = SubtitleAccess(ctx, principal).choice(ck)
         return {**res, "item_id": cid} if res else {}
 
     @router.put("/subtitles/choice")
     async def compat_sub_choice_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         _, ck = resolve_ck_by_id(ctx, int(body.get("item_id") or 0))
-        return ctx.subtitles.set_choice(ck, str(body.get("subtitle_id") or ""), user_id=principal.user_id)
+        return SubtitleAccess(ctx, principal).select(
+            ck, str(body.get("subtitle_id") or ""), disabled=body.get("disabled") is True
+        )
 
     @router.get("/subtitles")
-    def compat_sub_list(item_id: int = 0, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_sub_list(item_id: int = 0, source_id: int = 0,
+                        principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        assert_item_allowed(ctx, principal, canonical_key=ck)
-        return ctx.subtitles.list_item_subtitles(ck, user_id=principal.user_id)
+        return SubtitleAccess(ctx, principal).inventory(ck, source_id)
 
     @router.get("/subtitle/{sid}")
     @router.head("/subtitle/{sid}", include_in_schema=False)
     def compat_sub_get(sid: str, format: str = "", _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        try:
-            text, mt = ctx.subtitles.get_subtitle_content(sid, fmt=format)
-            return Response(
-                content=text.encode("utf-8"),
-                media_type=mt,
-                headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
-            )
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return SubtitleAccess(ctx, _user).content(sid, format)
 
     # ==================================================================
     # M3.5c: Search Intelligence, 14-Report Watch Stats, Tier Lists, Storage, Cast & Ops

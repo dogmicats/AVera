@@ -1314,7 +1314,9 @@ class SubtitlePlotService:
             "summary": f"零 AI 消耗扫描 {films_scanned} 部已拆解影片、核对 {len(target_tags)} 个剧情标签，新增归属 {inserted} 条（耗时 {elapsed_ms}ms）",
         }
 
-    def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False) -> list[dict[str, Any]]:
+    def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False,
+                           source_ids: set[int] | None = None, local_only: bool = False,
+                           cached_ids: set[str] | None = None) -> list[dict[str, Any]]:
         """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
         found: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -1324,13 +1326,23 @@ class SubtitlePlotService:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT id, library_key, file_path, is_online, is_strm, version_tags_json FROM catalog_sources WHERE item_id = ?",
+                    "SELECT s.id,s.library_key,s.file_path,s.is_online,s.is_strm,s.version_tags_json,l.root_path "
+                    "FROM catalog_sources s LEFT JOIN libraries l ON l.library_key=s.library_key WHERE s.item_id=?",
                     (row["id"],),
                 ).fetchall()
                 if row
                 else []
             )
 
+        # If two cuts share a folder, the longest matching video stem owns the
+        # sidecar. Use only catalog metadata to rule out a hidden sibling.
+        sibling_stems: dict[Path, set[str]] = {}
+        for video in srcs:
+            if video["file_path"]:
+                path = Path(video["file_path"])
+                sibling_stems.setdefault(path.parent, set()).add(path.stem.casefold())
+        if source_ids is not None:
+            srcs = [s for s in srcs if int(s["id"]) in source_ids]
         hardsub = any("中字" in json.loads(s["version_tags_json"] or "[]") for s in srcs)
 
         # A local text sidecar can be used without resolving or opening its STRM target.
@@ -1338,34 +1350,51 @@ class SubtitlePlotService:
             if not s["file_path"] or (not s["is_online"] and not s["is_strm"]):
                 continue
             vp = Path(s["file_path"])
+            if not vp.is_absolute() or ".." in vp.parts or str(vp).startswith(("//", "\\\\")):
+                continue
+            root = Path(s["root_path"]) if s["root_path"] else None
+            if root and not vp.is_relative_to(root):
+                continue
             if (not include_cloud or s["is_strm"]) and (
                 str(s["library_key"] or "") in cloud_keys or is_path_on_cloud_mount(vp, cloud_roots)
             ):
                 continue
-            stem_low = vp.stem.lower()
+            stem_low = vp.stem.casefold()
+            stems = sibling_stems[vp.parent]
             try:
+                parent = vp.parent.resolve()
+                if (not include_cloud or s["is_strm"]) and is_path_on_cloud_mount(parent, cloud_roots):
+                    continue
+                if root and not parent.is_relative_to(root.resolve()):
+                    continue
                 if not vp.parent.is_dir():
                     continue
                 with os.scandir(vp.parent) as it:
                     for entry in it:
-                        if not entry.is_file():
-                            continue
                         ep = Path(entry.path)
-                        if ep.suffix.lower() not in SUB_EXTS:
+                        if ep.suffix.lower() not in SUB_EXTS or not entry.is_file(follow_symlinks=False):
                             continue
-                        same = ep.stem.lower() == stem_low or ep.stem.lower().startswith((stem_low + ".", stem_low + "_"))
-                        if same or (not s["is_strm"] and canonical_key.lower() in ep.stem.lower()):
+                        stem = ep.stem.casefold()
+                        owner = max((v for v in stems if stem == v or stem.startswith((v + ".", v + "_"))),
+                                    default="", key=len)
+                        alternative = not s["is_strm"] and len(stems) == 1 and canonical_key and re.search(
+                            rf"(?<![a-z0-9]){re.escape(canonical_key.casefold())}(?![a-z0-9])", stem
+                        )
+                        if owner == stem_low or (not owner and alternative):
                             if str(ep) not in seen:
                                 seen.add(str(ep))
                                 found.append({
                                     "source": "local",
+                                    "source_id": int(s["id"]),
                                     "path": str(ep),
                                     "filename": ep.name,
                                     "analysis_only": False,
                                 })
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
 
+        if local_only:
+            return found
         # Tier 2: AVera /data/assets/subtitles/ cached subtitles (from migration, upload, or analysis_only)
         with self.db.user_db() as uconn:
             owned = uconn.execute(
@@ -1374,7 +1403,9 @@ class SubtitlePlotService:
             ).fetchall()
         for o in owned:
             p = self.subtitles_dir / o["filename"]
-            if p.is_file() and str(p) not in seen:
+            if cached_ids is not None and p.stem not in cached_ids:
+                continue
+            if p.parent == self.subtitles_dir and not p.is_symlink() and p.is_file() and str(p) not in seen:
                 seen.add(str(p))
                 found.append({
                     "source": o["source"] or "cached",
@@ -1383,6 +1414,8 @@ class SubtitlePlotService:
                     "analysis_only": bool(o["analysis_only"]) or hardsub,
                 })
 
+        if cached_ids is not None:
+            return found
         # Also check direct canonical_key filename in subtitles_dir
         try:
             with os.scandir(self.subtitles_dir) as it:
@@ -1619,8 +1652,9 @@ class SubtitlePlotService:
         if sid:
             with self.db.user_db() as uconn:
                 vr = uconn.execute(
-                    "SELECT filename, provider FROM subtitle_version WHERE sid = ? AND filename != '' ORDER BY id DESC LIMIT 1",
-                    (sid,),
+                    "SELECT filename, provider FROM subtitle_version WHERE sid = ? AND canonical_key = ? "
+                    "AND filename != '' ORDER BY id DESC LIMIT 1",
+                    (sid, canonical_key),
                 ).fetchone()
             if vr and vr["filename"]:
                 cand = str(vr["filename"]).strip()
@@ -1654,6 +1688,9 @@ class SubtitlePlotService:
         2. Ranked local sidecar & cached subtitles: video-stem match + Chinese filename/content + complete cues
         3. Local non-cloud embedded soft subtitle extraction via ffmpeg
         """
+        from server.ai.subtitle_access import reader_tracks
+
+        scope = reader_tracks(self.db, canonical_key, user_id)
         # 1. Explicit user-pinned subtitle_choice
         with self.db.user_db() as uconn:
             ch_row = uconn.execute(
@@ -1662,7 +1699,7 @@ class SubtitlePlotService:
             ).fetchone()
         if ch_row and ch_row["subtitle_id"]:
             sid = str(ch_row["subtitle_id"]).strip()
-            p_pinned = self._find_cached_file(sid)
+            p_pinned = self._find_cached_file(sid) if scope is None or sid in scope.cached else None
             if p_pinned and p_pinned.is_file():
                 txt, _ = decode_subtitle_bytes(p_pinned.read_bytes())
                 cues = parse_subtitle_cues(txt)
@@ -1681,18 +1718,20 @@ class SubtitlePlotService:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ?",
+                    "SELECT id, library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ?",
                     (row["id"],),
                 ).fetchall()
                 if row
                 else []
             )
+        if scope is not None:
+            srcs = [s for s in srcs if s["id"] in scope.sources]
         for s in srcs:
             if s["file_path"]:
                 video_stems.add(Path(str(s["file_path"])).stem.lower())
 
         # 2. Rank discovered local sidecars + cached/owned subtitles
-        subs = self.discover_subtitles(canonical_key)
+        subs = self.discover_subtitles(canonical_key, **self._discovery_scope(scope))
         scored_cands: list[tuple[int, int, list[SubtitleCue], str, bool, dict[str, Any]]] = []
         for order_i, s in enumerate(subs):
             p = Path(s["path"])
@@ -1761,9 +1800,13 @@ class SubtitlePlotService:
                     }
         return [], "", False, {"source": "", "filename": "", "rule": "未找到可用字幕"}
 
-    def load_cues(self, canonical_key: str) -> tuple[list[SubtitleCue], str, bool]:
+    @staticmethod
+    def _discovery_scope(scope):
+        return {} if scope is None else {"source_ids": set(scope.sources), "cached_ids": scope.cached}
+
+    def load_cues(self, canonical_key: str, *, user_id: int = 1) -> tuple[list[SubtitleCue], str, bool]:
         """Return (cues, sha256, analysis_only) across the deterministic 3-tier cascade."""
-        cues, sha, analysis_only, src = self.load_cues_with_source(canonical_key)
+        cues, sha, analysis_only, src = self.load_cues_with_source(canonical_key, user_id=user_id)
         if not hasattr(self, "_last_sub_used"):
             self._last_sub_used: dict[str, dict[str, Any]] = {}
         self._last_sub_used[canonical_key] = src
@@ -1832,7 +1875,7 @@ class SubtitlePlotService:
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Split subtitle into exact-ms chapters via line-number indexing (1:1 legacy prompt & narrative quality)."""
-        cues, sha, analysis_only = self.load_cues(canonical_key)
+        cues, sha, analysis_only = self.load_cues(canonical_key, user_id=user_id)
         sub_used = getattr(self, "_last_sub_used", {}).get(canonical_key) or {"source": "cached", "filename": "", "rule": "默认字幕"}
         now = utc_now_iso()
 
@@ -2164,7 +2207,7 @@ class SubtitlePlotService:
                 return out_single
         return result
 
-    def _story_cues(self, canonical_key: str, chapter_data: dict, user_id: int) -> list[SubtitleCue]:
+    def _story_cues(self, canonical_key: str, chapter_data: dict, user_id: int, *, scope=None) -> list[SubtitleCue]:
         """Reuse the subtitles that the visible timeline was actually cut from.
         A different translation or edit may put the same line in another scene.
         """
@@ -2184,7 +2227,7 @@ class SubtitlePlotService:
         # Imported records may never have had a real hash.
         if not re.fullmatch("[0-9a-fA-F]{64}", digest) or digest.lower() == sha.lower():
             return current
-        for candidate in self.discover_subtitles(canonical_key):
+        for candidate in self.discover_subtitles(canonical_key, **self._discovery_scope(scope)):
             try:
                 text, _ = decode_subtitle_bytes(Path(candidate["path"]).read_bytes())
             except OSError:
@@ -2853,8 +2896,11 @@ class SubtitlePlotService:
 
         chapters = list(ch_data["chapters"])
         summary = str(ch_data.get("summary") or "")
-        local_cues = (self._story_cues(canonical_key, ch_data, user_id)
-                      if prompt_style in novel.LONG_STYLES else self.load_cues(canonical_key)[0])
+        from server.ai.subtitle_access import reader_tracks
+
+        local_cues = (self._story_cues(canonical_key, ch_data, user_id,
+                                      scope=reader_tracks(self.db, canonical_key, user_id))
+                      if prompt_style in novel.LONG_STYLES else self.load_cues(canonical_key, user_id=user_id)[0])
         # Even for already-split legacy chapters, drop opening intro/OP/preview montages
         # and trailing ED/bloopers before planning or writing the Visual Novel.
         chapters = filter_non_story_edge_chapters(chapters, cues=local_cues, meta=meta_info, re_index=False)
@@ -3197,18 +3243,18 @@ class SubtitlePlotService:
         # P1-4: Auto-mark analysis_only=1 when item has Chinese hardsub (-C / 中字 with no external sub)
         eff_analysis_only = self._item_has_hardsub_zh(canonical_key) if analysis_only is None else bool(analysis_only)
         now = utc_now_iso()
-        with self._cached_write(dst, text.encode("utf-8"), check_active, preserve=source == "online") as uconn:
+        with self._cached_write(dst, text.encode("utf-8"), check_active, preserve=source in ("online", "local")) as uconn:
             if canonical_key:
                 uconn.execute(
                     "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
                     (sid, canonical_key, now),
                 )
-                # Re-saving an identical online track must not rewrite an import, a selection,
+                # Re-opening a sidecar or re-saving an identical online track must not rewrite an import, a selection,
                 # or a later manual analysis-only change. Reuse the receipt in this transaction.
                 existing = uconn.execute(
                     "SELECT source,provider,analysis_only FROM subtitle_owned WHERE canonical_key=? AND filename=?",
                     (canonical_key, stored_name),
-                ).fetchone() if source == "online" else None
+                ).fetchone() if source in ("online", "local") else None
                 if existing:
                     source, provider, eff_analysis_only = existing[0], existing[1], bool(existing[2])
                 else:
@@ -3761,9 +3807,10 @@ class SubtitlePlotService:
         raise ValueError("远程字幕重定向次数过多")
 
     def list_item_subtitles(
-        self, canonical_key: str, *, user_id: int = 1, include_cloud: bool = True
+        self, canonical_key: str, *, user_id: int = 1, include_cloud: bool = True,
+        source_ids: set[int] | None = None, cached_ids: set[str] | None = None,
     ) -> dict[str, Any]:
-        disc = self.discover_subtitles(canonical_key, include_cloud=include_cloud)
+        disc = self.discover_subtitles(canonical_key, include_cloud=include_cloud, source_ids=source_ids, local_only=True)
         local_list = []
         for d in disc:
             if d["source"] == "local":
@@ -3772,7 +3819,8 @@ class SubtitlePlotService:
                     sz = p.stat().st_size if p.is_file() else 0
                 except OSError:
                     continue
-                local_list.append({"name": d["filename"], "size": sz, "lang": lang_tag_of("", d["filename"])})
+                local_list.append({"name": d["filename"], "size": sz, "lang": lang_tag_of("", d["filename"]),
+                                   "source_id": d["source_id"]})
 
         cached_list = []
         with self.db.user_db() as uconn:
@@ -3788,6 +3836,8 @@ class SubtitlePlotService:
                 (user_id, canonical_key),
             ).fetchone()
         for sid, cat in sids:
+            if cached_ids is not None and sid not in cached_ids:
+                continue
             p = self._find_cached_file(sid)
             if p and p.is_file():
                 with self.db.user_db() as uconn:
@@ -3809,6 +3859,8 @@ class SubtitlePlotService:
                     "created_at": cat,
                 })
         choice = {"subtitle_id": str(ch_row["subtitle_id"]), "updated_at": str(ch_row["updated_at"])} if ch_row else None
+        if choice and cached_ids is not None and choice["subtitle_id"] and choice["subtitle_id"] not in cached_ids:
+            choice = None
         return {
             "local": local_list,
             "cached": cached_list,
@@ -3822,16 +3874,30 @@ class SubtitlePlotService:
             return None
         for ext in SUB_EXTS:
             p = self.subtitles_dir / f"{sid}{ext}"
-            if p.is_file():
+            if not p.is_symlink() and p.is_file():
                 return p
         return None
 
-    def load_local_subtitle_to_cache(self, canonical_key: str, filename: str) -> dict[str, Any]:
-        for d in self.discover_subtitles(canonical_key, include_cloud=True):
-            if d["source"] == "local" and d["filename"] == filename:
-                raw = Path(d["path"]).read_bytes()
-                return self._store_cached_subtitle(raw, canonical_key=canonical_key, filename=filename, source="local")
-        raise FileNotFoundError(f"未找到本地字幕文件：{filename}")
+    def load_local_subtitle_to_cache(self, canonical_key: str, filename: str, *,
+                                     source_ids: set[int] | None = None, on_cached=None,
+                                     include_cloud: bool = True, check_active=None) -> dict[str, Any]:
+        matches = [d for d in self.discover_subtitles(
+            canonical_key, include_cloud=include_cloud, source_ids=source_ids, local_only=True
+        ) if d["filename"] == filename]
+        if not matches:
+            raise FileNotFoundError("该版本下找不到这份字幕，请刷新后重选。")
+        if len(matches) != 1:
+            raise ValueError("不同版本有同名字幕，请选定播放版本后重试。")
+        match = matches[0]
+        path = Path(match["path"])
+        if path.is_symlink() or not 0 < path.stat().st_size <= max(MAX_SUB_BYTES, 5 * 1024 * 1024):
+            raise ValueError("本地字幕不可读，请核对文件大小与位置。")
+        with path.open("rb") as file:
+            raw = file.read(max(MAX_SUB_BYTES, 5 * 1024 * 1024) + 1)
+        return self._store_cached_subtitle(
+            raw, canonical_key=canonical_key, filename=filename, source="local", check_active=check_active,
+            on_cached=(lambda db, sid: on_cached(db, sid, match)) if on_cached else None,
+        )
 
     def get_subtitle_content(self, sid: str, *, fmt: str = "") -> tuple[str, str]:
         p = self._find_cached_file(sid)
@@ -3857,10 +3923,10 @@ class SubtitlePlotService:
             return {}
         return {"canonical_key": canonical_key, "subtitle_id": str(r["subtitle_id"]), "updated_at": str(r["updated_at"]), "detail": None}
 
-    def set_choice(self, canonical_key: str, subtitle_id: str, *, user_id: int = 1) -> dict[str, Any]:
+    def set_choice(self, canonical_key: str, subtitle_id: str, *, user_id: int = 1, disabled: bool = False) -> dict[str, Any]:
         sid = (subtitle_id or "").strip()
         with self.db.user_db() as uconn:
-            if not sid:
+            if not sid and not disabled:
                 uconn.execute("DELETE FROM subtitle_choice WHERE user_id = ? AND canonical_key = ?", (user_id, canonical_key))
             else:
                 uconn.execute(
@@ -3870,7 +3936,8 @@ class SubtitlePlotService:
                 )
         return {"ok": True}
 
-    def list_owned(self, canonical_key: str = "", *, q: str = "", limit: int = 200) -> dict[str, Any]:
+    def list_owned(self, canonical_key: str = "", *, q: str = "", limit: int = 200,
+                   allow_track=None) -> dict[str, Any]:
         lim = max(1, min(500, int(limit or 200)))
         ck_clean = str(canonical_key or "").strip()
         q_low = str(q or "").strip().lower()
@@ -3899,8 +3966,10 @@ class SubtitlePlotService:
         seen_disp: dict[tuple[str, str], int] = {}
         for r in rows:
             fn = str(r["filename"])
+            if allow_track and not allow_track(r["canonical_key"], Path(fn).stem):
+                continue
             p = self.subtitles_dir / fn
-            exists = p.is_file()
+            exists = p.parent == self.subtitles_dir and not p.is_symlink() and p.is_file()
             cues_n = 0
             sample = ""
             enc = ""
@@ -3937,7 +4006,7 @@ class SubtitlePlotService:
             items.append(entry)
         return {
             "canonical_key": ck_clean,
-            "total": len(items) if ck_clean else total_owned,
+            "total": len(items) if ck_clean or allow_track else total_owned,
             "items": items,
             "dirs": 1,
             "hint": "所有在线保存的字幕均托管于独立目录，绝不改动原盘。",

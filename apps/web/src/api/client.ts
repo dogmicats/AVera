@@ -886,7 +886,7 @@ export async function fetchPreviewMeta(id: number, sourceId = 0): Promise<Previe
 }
 
 /** 对齐 subtitles/server_ext.py: GET /api/user/subtitles?item_id=<id> */
-export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
+export async function fetchSubtitles(itemId: number, sourceId = 0): Promise<SubtitleItem[]> {
   if (demo()) {
     return [
       { id: 'demo-zh', label: '简体中文 · 自动匹配 (98分)', lang: 'zh', source: 'local', format: 'srt', selected: true },
@@ -897,10 +897,10 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
     items?: SubtitleItem[];
     local?: SubtitleItem[];
     cached?: SubtitleItem[];
-    choice?: { subtitle_id?: string };
-  }>(`/api/user/subtitles?item_id=${itemId}`);
+    choice?: { subtitle_id?: string; disabled?: boolean };
+  }>(`/api/user/subtitles?item_id=${itemId}${sourceId > 0 ? `&source_id=${sourceId}` : ''}`);
   if (Array.isArray(res.items)) {
-    return res.items.map((s) => ({ ...s, label: s.label || s.name || s.id }));
+    return res.items.filter((s) => !s.analysis_only).map((s) => ({ ...s, label: s.label || s.name || s.id }));
   }
   const locals = (res.local ?? []).map((s) => ({
     ...s,
@@ -913,12 +913,14 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
     source: s.source || 'cache',
     label: s.label || s.name || s.id,
   }));
-  return [...locals, ...cached].map(s => ({ ...s, selected: res.choice?.subtitle_id === s.id }));
+  return [...locals, ...cached].filter((s) => !s.analysis_only).map((s) => ({ ...s, selected: !res.choice?.disabled && res.choice?.subtitle_id === s.id }));
 }
 
-export async function loadLocalSubtitle(itemId: number, name: string): Promise<string> {
+export async function loadLocalSubtitle(itemId: number, name: string, sourceId = 0): Promise<string> {
   if (demo()) return '';
-  const res = await transport.request<{ id?: string; data?: { id?: string } }>('/api/user/subtitles/local?' + new URLSearchParams({item_id: String(itemId), name}));
+  const params = new URLSearchParams({ item_id: String(itemId), name });
+  if (sourceId > 0) params.set('source_id', String(sourceId));
+  const res = await transport.request<{ id?: string; data?: { id?: string } }>('/api/user/subtitles/local?' + params.toString());
   return String(res.id ?? res.data?.id ?? '');
 }
 
@@ -931,14 +933,10 @@ export async function fetchSubtitleText(subId: string, explicitUrl?: string): Pr
 
 export async function saveSubtitleChoice(itemId: number, subId: string): Promise<void> {
   if (demo()) return;
-  try {
-    await transport.request('/api/user/subtitles/choice', {
-      method: 'PUT',
-      body: JSON.stringify({ item_id: itemId, subtitle_id: subId }),
-    });
-  } catch {
-    // non-fatal
-  }
+  await transport.request('/api/user/subtitles/choice', {
+    method: 'PUT',
+    body: JSON.stringify({ item_id: itemId, subtitle_id: subId, disabled: !subId?.trim() }),
+  });
 }
 
 export async function deleteOwnedSubtitle(itemId: number, subId: string): Promise<void> {

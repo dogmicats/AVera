@@ -126,20 +126,24 @@ def model_info(service):
     return "test", bool(llm and llm.is_configured())
 
 
-def tracks(service, ck, *, local=True):
+def tracks(service, ck, *, local=True, user=None):
+    from server.ai.subtitle_access import reader_tracks
+
+    scope = reader_tracks(service.db, ck, user) if user is not None else None
     with service.db.user_db() as db:
         rows = db.execute("""SELECT si.subtitle_id, so.source FROM subtitle_item si
             LEFT JOIN subtitle_owned so ON so.canonical_key=si.canonical_key AND so.filename=si.subtitle_id||'.srt'
             WHERE si.canonical_key=? ORDER BY si.created_at DESC""", (ck,)).fetchall()
     sources = []
     for sid, origin in rows:
-        if origin == "ai_translate":
+        if origin == "ai_translate" or (scope is not None and sid not in scope.cached):
             continue
         path = service._find_cached_file(sid)
         if path:
             sources.append((sid, path, service._resolve_display_name(ck, sid, path.name)))
     if local:
-        for track in service.discover_subtitles(ck, include_cloud=False):
+        for track in service.discover_subtitles(ck, include_cloud=False, local_only=True,
+                                                 source_ids=set(scope.sources) if scope is not None else None):
             if track["source"] == "local":
                 p = Path(track["path"])
                 sources.append(("local:"+p.name, p, p.name))
@@ -250,7 +254,7 @@ def public(job):
 
 
 def status(service, user, ck, *, local=True):
-    found = tracks(service,ck,local=local)
+    found = tracks(service,ck,local=local,user=user)
     job = _get(service,user,ck)
     if job:
         original = found.get(job["source_sid"])
@@ -320,7 +324,7 @@ def translate(service, ck, user, sid, mode, *, allow_retry=False, background=Tru
     try:
         if authorize:
             authorize()
-        found = tracks(service,ck,local=local)
+        found = tracks(service,ck,local=local,user=user)
         track = found.get(sid)
         if not track or track["language"] in ("中文或汉字为主","未识别对白"):
             raise ValueError("请指定本片可核验的外语字幕。")
@@ -371,7 +375,7 @@ def translate(service, ck, user, sid, mode, *, allow_retry=False, background=Tru
                     job["done"] = len(lines)
                     persist(service,user,ck,job)
             if len(lines) == len(required):
-                if tracks(service,ck,local=local).get(sid,{}).get("digest") != track["digest"]:
+                if tracks(service,ck,local=local,user=user).get(sid,{}).get("digest") != track["digest"]:
                     raise ValueError("原轨变动")
                 result = publish(service,user,ck,job,cues)
                 job.update(result)

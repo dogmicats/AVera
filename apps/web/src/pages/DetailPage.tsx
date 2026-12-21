@@ -4185,8 +4185,9 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const { authUser: subtitleUser } = useApp();
   const { data: owned = [], refetch } = useQuery({
-    queryKey: ['subtitles', itemId],
+    queryKey: ['subtitles', itemId, subtitleUser ?? ''],
     queryFn: () => fetchSubtitles(itemId),
   });
 
@@ -4244,7 +4245,12 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                         <button
                           type="button"
                           onClick={async () => {
-                            await saveSubtitleChoice(itemId, s.id);
+                            try {
+                              await saveSubtitleChoice(itemId, s.id);
+                            } catch {
+                              pushToast('字幕首选未保存，请刷新后重试', 'danger');
+                              return;
+                            }
                             pushToast('已设为默认字幕', 'accent');
                             await refetch();
                           }}

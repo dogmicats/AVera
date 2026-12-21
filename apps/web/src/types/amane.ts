@@ -969,6 +969,9 @@ export interface SubtitleItem {
   format?: string;
   url?: string;
   selected?: boolean;
+  source_id?: number;
+  playback_disabled?: boolean;
+  analysis_only?: boolean;
 }
 
 export interface SubtitleSearchResult {
