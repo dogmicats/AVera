@@ -7,6 +7,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../core/api_client.dart';
+import '../core/playback_subtitles.dart';
 import '../core/app_state.dart';
 import '../core/experience_focus.dart';
 import '../core/formatters.dart';
@@ -125,7 +126,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   int _bookmarkSeq = 0;
 
   // External subtitles discovered from server
-  List<Map<String, dynamic>> _serverSubs = const [];
+  final _captions = PlaybackSubtitles();
   final List<StreamSubscription<dynamic>> _subs = [];
   StreamSubscription<void>? _screenOffSub;
 
@@ -700,15 +701,11 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   Future<void> _loadServerSubtitles(int gen) async {
     final app = _boundApp;
     if (app == null || !_isOpActive(gen)) return;
-    try {
-      final res = await app.api.getSubtitlesForItem(widget.canonicalKey);
-      final list = (res['items'] as List?) ?? const [];
-      if (_isOpActive(gen)) {
-        setState(() {
-          _serverSubs = list.whereType<Map<String, dynamic>>().toList();
-        });
-      }
-    } catch (_) {}
+    await _captions.bind(
+      api: app.api, player: _player, canonicalKey: widget.canonicalKey,
+      itemId: _confirmedItemId, sourceId: _confirmedSourceId,
+      active: () => _isOpActive(gen), message: _flashHud,
+    );
   }
 
   Future<void> _applySubStyle(SubStyleConfig cfg) async {
@@ -1218,6 +1215,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   void dispose() {
     _disposed = true;
     _finalizeOnExit();
+    _captions.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _hideControlsTimer?.cancel();
     _saveProgressTimer?.cancel();
@@ -2247,36 +2245,42 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                     const SizedBox(height: 12),
                     const Text('内置 / 外挂字幕轨', style: TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),
                     const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        GlassCapsule(
-                          label: '关闭字幕',
-                          onTap: () => _player.setSubtitleTrack(SubtitleTrack.no()),
-                        ),
-                        for (final t in tracks)
-                          if (t.id != 'no' && t.id != 'auto')
-                            GlassCapsule(
-                              label: t.title ?? t.language ?? '轨道 ${t.id}',
-                              active: _player.state.track.subtitle.id == t.id,
-                              onTap: () {
-                                _player.setSubtitleTrack(t);
-                                setModal(() {});
-                              },
+                    ListenableBuilder(
+                      listenable: _captions,
+                      builder: (ctx, _) {
+                        final busy = _captions.busy;
+                        final currentId = _player.state.track.subtitle.id;
+                        const cap = BoxConstraints(maxWidth: 220);
+                        return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                          Wrap(spacing: 8, runSpacing: 8, children: [
+                            GlassCapsule(label: '关闭字幕', active: _captions.disabled, onTap: busy ? null : () => _captions.turnOff()),
+                            for (final t in tracks)
+                              if (t.id != 'no' && t.id != 'auto' && !_captions.owns(t))
+                                ConstrainedBox(
+                                  constraints: cap,
+                                  child: GlassCapsule(
+                                    label: t.title ?? t.language ?? '轨道 ${t.id}',
+                                    active: !_captions.disabled && _captions.selectedId.isEmpty && currentId == t.id,
+                                    onTap: busy ? null : () => _captions.internal(t),
+                                  ),
+                                ),
+                            for (final s in _captions.items)
+                              ConstrainedBox(
+                                constraints: cap,
+                                child: GlassCapsule(
+                                  label: s.label,
+                                  active: !_captions.disabled && _captions.selectedId == s.id,
+                                  onTap: busy ? null : () => _captions.select(s),
+                                ),
+                              ),
+                          ]),
+                          if (_captions.problem.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Text(_captions.problem, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),
                             ),
-                        for (final s in _serverSubs)
-                          GlassCapsule(
-                            label: '${s['filename'] ?? s['name'] ?? '外挂字幕'}',
-                            onTap: () {
-                              final sid = s['id'];
-                              if (sid != null) {
-                                final subUrl = app.api.resolveUrl('/api/v1/subtitle/$sid');
-                                _player.setSubtitleTrack(SubtitleTrack.uri(subUrl));
-                              }
-                            },
-                          ),
-                      ],
+                        ]);
+                      },
                     ),
                     const SizedBox(height: 14),
                     const Text('字号', style: TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),

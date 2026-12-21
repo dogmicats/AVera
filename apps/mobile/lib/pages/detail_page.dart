@@ -1278,6 +1278,7 @@ class _DetailPageState extends State<DetailPage> {
     final d = _detail;
     if (d == null || _rescraping) return;
     final app = AveraAppScope.of(context);
+    if (!app.isAdmin) return;
     setState(() => _rescraping = true);
     try {
       await app.api.postJson(
@@ -2521,7 +2522,7 @@ class _DetailPageState extends State<DetailPage> {
                                                     ),
                                                   ),
                                                 ),
-                                              GlassCapsule(
+                                              if (app.isAdmin) GlassCapsule(
                                                 label: _rescraping ? '重刮中…' : '3秒重刮',
                                                 fontSize: 10.5,
                                                 padH: 9,
