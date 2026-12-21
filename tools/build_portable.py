@@ -6,12 +6,15 @@ or runtime logs enter the archive. A new output folder is mandatory.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import zipfile
 from importlib import metadata
@@ -20,11 +23,16 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
+if __package__:
+    from . import release_files
+else:
+    import release_files
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def copy(src: Path, dst: Path):
-    if not src.is_file() or src.is_symlink():
+    if not src.is_file() or src.is_symlink() or src.resolve() != src.absolute():
         raise RuntimeError(f"Expected regular input file: {src.name}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
@@ -79,57 +87,134 @@ def wheels(dst: Path):
             if "tests" in rel.parts and not rel.parts[0].endswith(".dist-info"):
                 continue
             source = Path(distribution.locate_file(item))
-            copy(source, dst / rel)
+            destination = dst / rel
+            if destination.exists():
+                raise RuntimeError(f"Overlapping wheel content: {rel}")
+            copy(source, destination)
+            verify_wheel_file(destination, item.hash)
     (dst.parent / "versions.json").write_text(
         json.dumps({"python": sys.version.split()[0], **installed}, sort_keys=True, indent=2), encoding="utf-8"
     )
 
 
+def verify_wheel_file(path: Path, expected):
+    if expected is None or expected.mode not in ("sha256", "sha384", "sha512"):
+        raise RuntimeError(f"Missing wheel digest: {path.name}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, expected.mode).digest()
+    if base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii") != expected.value:
+        raise RuntimeError(f"Wheel content changed: {path.name}")
+
+
 def application(dst: Path):
-    tracked = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", "server", "plugins-examples", "apps/legacy-dev"], cwd=ROOT,
-    ).decode("utf-8").strip("\0").split("\0")
-    assets = {
-        "VERSION", "LICENSE", "deploy/windows/launcher.py", "apps/userscript/avera-companion.user.js",
-        "packages/design-tokens/tokens.json", "packages/design-tokens/generated/tokens.css",
-        "packages/design-tokens/assets/avera-icon-1024.png", "apps/web/index.html",
-        "apps/web/dist/index.html", "apps/web/dist/app-icon.png", "apps/web/dist/assets/avera-app.js",
-        "apps/web/dist/assets/avera-app.css", "server/domains/playback_history.py", "server/ai/radar_sources.py",
-        "server/providers/strm.py", "server/ingest/copy_files.py", "server/ingest/local_copies.py",
-        "server/domains/still_exploration.py",
-        "server/domains/local_samples.py", "server/domains/personal_memory.py", "server/api/v1/personal_memory.py",
-        "server/ingest/edition_alerts.py", "server/domains/personal_updates.py", "server/api/v1/personal_updates.py",
-        "server/ingest/source_clues.py", "server/api/v1/local_copies.py", "server/plugins/available/owned_http_export/plugin.py",
-        "server/plugins/available/owned_http_export/manifest.json",
-    }
-    assets.update(rel for rel in tracked if Path(rel).suffix in {".py", ".js", ".css", ".html", ".json", ".onnx"})
-    for rel in sorted(assets):
+    if dst.exists() or dst.resolve() != dst:
+        raise ValueError("Expected a new application directory")
+    files = release_files.standalone(ROOT)
+    files["deploy/windows/launcher.py"] = release_files.checked(ROOT, "deploy/windows/launcher.py")
+    release_files.write_files(dst, files)
+
+
+def signed_application(dst: Path, repo: Path, target: str, key: bytes, zone: str, feed: str | None):
+    """Use the exact signed release. A channel-less build is for disconnected tests only."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from deploy.upgrade.feed import location
+    from deploy.upgrade.installer import architecture, NightWindow
+    from deploy.upgrade.packages import inspect_bundle, read_release
+
+    if dst.exists() or dst.resolve() != dst:
+        raise ValueError("Expected a new application directory")
+    if feed is not None:
+        location(feed)
+    NightWindow(zone, 60, 300).bounds(time.time())
+    public = Ed25519PublicKey.from_public_bytes(key)
+    edition, release = read_release(repo, target, public, architecture())
+    for ext in (".zip", ".json", ".sig"):
+        copy(repo / (target + ext), dst / "initial" / (target + ext))
+    edition, release = read_release(dst / "initial", target, public, architecture())
+    contents = inspect_bundle(release.artifact, edition.version, extract=dst)
+    if not {"server/upgrade_enrollment.py", "server/upgrade_wire.py"} <= contents.keys():
+        raise ValueError("Release lacks managed desktop support")
+    for name in ("activity", "admission", "adopt", "cache", "child", "continuity", "control", "diagnose",
+                 "feed", "installer", "locations", "locks", "packages", "plugins", "reconcile",
+                 "recovery", "remote_orders", "runtime", "slots", "snapshot", "supervisor", "windows"):
+        rel = "deploy/upgrade/" + name + ".py"
         copy(ROOT / rel, dst / rel)
-    for package in ("react", "react-dom", "react-router", "react-router-dom", "lucide-react", "scheduler",
-                    "@tanstack/query-core", "@tanstack/react-query", "@tanstack/virtual-core", "@tanstack/react-virtual"):
-        for notice in (ROOT / "apps/web/node_modules" / package).glob("LICENSE*"):
-            if notice.is_file():
-                copy(notice, dst / "notices" / package / notice.name)
+    for rel in ("deploy/windows/launcher.py", "deploy/windows/managed.py", "LICENSE"):
+        copy(ROOT / rel, dst / rel)
+    release_files.write_files(dst, release_files.notices(ROOT, contents))
+    (dst / "portable.json").write_text(json.dumps(dict(
+        target=target, key=key.hex(), feed=feed, zone=zone, format="avera-portable-v1", offline=feed is None,
+    )), encoding="utf-8")
 
 
-def compile_launcher(folder: Path):
-    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
-                    "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/out:" + str(folder / "AVera.exe"),
-                    "/win32icon:" + str(ROOT / "apps/desktop/src-tauri/icons/icon.ico"), str(ROOT / "deploy/windows/AVera.cs")], check=True, cwd=ROOT)
+def _pins(folder: Path) -> bytes:
+    records = []
+    for name in ("runtime", "app"):
+        root = folder / name
+        if root.resolve() != root or not root.is_dir():
+            raise ValueError("Unexpected bundle placement")
+        for path in sorted(root.rglob("*")):
+            if path.resolve() != path or path.is_symlink() or path.is_junction():
+                raise ValueError("Linked input in application")
+            if path.is_dir():
+                continue
+            if not path.is_file() or path.suffix.lower() in (".env", ".db", ".log", ".pyc", ".pyo"):
+                raise ValueError("Unexpected input in application")
+            with path.open("rb") as stream:
+                records.append(hashlib.file_digest(stream, "sha256").hexdigest()
+                               + " " + path.relative_to(folder).as_posix() + "\n")
+    return "".join(records).encode("utf-8")
 
 
-def build(output: Path, *, archive: bool = True):
+def compile_launcher(folder: Path, *, managed=False):
+    framework = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+    # A fixed compiler and deterministic PE output allow an independent rebuild.
+    studio = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio"
+    compiler = studio / "2022/BuildTools/MSBuild/Current/Bin/Roslyn/csc.exe"
+    flags = []
+    if compiler.is_file():
+        flags = ["/deterministic+", "/noconfig", "/nostdlib+", "/r:" + str(framework / "mscorlib.dll"),
+                 "/r:" + str(framework / "System.dll"), "/r:" + str(framework / "System.Core.dll")]
+    else:
+        compiler = framework / "csc.exe"
+    with tempfile.TemporaryDirectory() as temporary:
+        resource = []
+        if managed:
+            pins = Path(temporary) / "files.txt"
+            pins.write_bytes(_pins(folder))
+            resource = ["/resource:" + str(pins) + ",AVera.Pins"]
+        subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
+                        *flags, "/r:" + str(framework / "System.Windows.Forms.dll"),
+                        "/r:" + str(framework / "System.Drawing.dll"), "/out:" + str(folder / "AVera.exe"),
+                        "/win32icon:" + str(ROOT / "apps/desktop/src-tauri/icons/icon.ico"),
+                        *resource, str(ROOT / "deploy/windows/AVera.cs")], check=True, cwd=ROOT)
+
+
+def build(output: Path, *, archive: bool = True, managed=None):
     if os.name != "nt" or sys.maxsize <= 2**32 or sys.version_info < (3, 12):
         raise RuntimeError("Build on Windows with 64-bit CPython 3.12 or later")
-    if output.exists() or (archive and output.with_suffix(".zip").exists()):
+    if output.resolve() != output or output.exists() or (archive and any(
+            output.with_suffix(ext).exists() for ext in (".zip", ".sha256"))):
         raise FileExistsError("Choose a fresh output path. Existing data is protected.")
     output.mkdir(parents=True)
-    compile_launcher(output)
-    application(output / "app")
+    if managed is not None:
+        signed_application(output / "app", **managed)
+        if not (output / "app/server/notices").is_dir():
+            release_files.write_files(output / "app", release_files.browser_notices(ROOT))
+    else:
+        application(output / "app")
     runtime = output / "runtime"
     interpreter(runtime)
     wheels(runtime / "vendor")
+    compile_launcher(output, managed=managed is not None)
+    update = (
+        "首次启动会配置本机更新服务。用管理员账号打开「版本与更新」即可安排升级或查看恢复结果。\r\n"
+        "关闭网页不会中断更新。如任务尚未结束，退出会等待，可从托盘取消等待。\r\n"
+        "如果网页无法打开，按住 Ctrl 双击 AVera.exe 可以只读检查恢复资料，不会覆盖数据。\r\n"
+        "请把整个目录放在仅自己可访问、可以写入的固定位置，保留 data 及相邻的更新和恢复文件。\r\n"
+        "拖入的旧资料保留原有更新方式。请勿用解压覆盖的方式替换正在使用的程序。\r\n\r\n"
+        if managed is not None else ""
+    )
     (output / "使用说明.txt").write_text(
         "AVera · 本机版\r\n\r\n"
         "请将整个文件夹解压到可写位置，双击 AVera.exe。首次打开请自己创建管理员账号。\r\n"
@@ -137,13 +222,15 @@ def build(output: Path, *, archive: bool = True):
         "AVera 仅在本机提供服务。关闭网页后仍可从右下角托盘打开或退出。\r\n"
         "程序使用系统中的 FFmpeg 和 FFprobe。缺少它们会影响截帧、探测和转封装。\r\n\r\n"
         "data 文件夹保留账号、进度、缓存和私密信息，请勿分享。更换或还原程序前先从托盘退出。\r\n"
-        "升级或恢复请先退出旧程序，解压到新文件夹。首次运行前把旧 data 文件夹拖到新的 AVera.exe，确认后会复制、检查并打开。只使用自己的可信备份，保留原目录备用。\r\n"
+        + update + "手动升级或恢复请先退出旧程序，解压到新文件夹。首次运行前把旧 data 文件夹拖到新的 AVera.exe，确认后会复制、检查并打开。只使用自己的可信备份，保留原目录备用。\r\n"
         "回退时退出新程序，再从原目录启动旧程序。新版本期间产生的记录仍在新目录中。\r\n",
         encoding="utf-8-sig", newline="",
     )
     # Isolated Python must import even where no Python or Node environment exists.
     subprocess.run([str(runtime / "python.exe"), "-I", "-B", "-c",
-                    "import cv2,numpy,sqlite3,ssl,uvicorn,PIL,server.app,server.ai.radar_sources,python_multipart"],
+                    "import cv2,numpy,sqlite3,ssl,uvicorn,PIL,server.app,server.ai.radar_sources,python_multipart;"
+                    "from pathlib import Path; "
+                    "assert Path(server.app.__file__).resolve()==Path('app/server/app.py').resolve()"],
                    check=True, cwd=output)
     if archive:
         target = output.with_suffix(".zip")
@@ -153,10 +240,16 @@ def build(output: Path, *, archive: bool = True):
                     rel = f.relative_to(output)
                     if rel.parts[0] not in ("runtime", "app", "AVera.exe", "使用说明.txt") or f.suffix in (".db", ".log", ".env"):
                         raise RuntimeError("Unexpected file in staging")
-                    z.write(f, "AVera/" + rel.as_posix())
+                    item = zipfile.ZipInfo("AVera/" + rel.as_posix(), (1980, 1, 1, 0, 0, 0))
+                    item.create_system = 3
+                    item.external_attr = 0o100644 << 16
+                    item.compress_type = zipfile.ZIP_DEFLATED
+                    with f.open("rb") as src, z.open(item, "w") as out:
+                        shutil.copyfileobj(src, out, length=1024 * 1024)
         with target.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
-        target.with_suffix(".sha256").write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+        with target.with_suffix(".sha256").open("x", encoding="utf-8") as stream:
+            stream.write(f"{digest}  {target.name}\n")
         print(f"{target.name} {target.stat().st_size} bytes sha256 {digest}")
 
 
@@ -164,5 +257,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--no-archive", action="store_true")
+    parser.add_argument("--repository", type=Path, help="Directory with the signed initial edition")
+    parser.add_argument("--public-key", type=Path, help="Pinned raw Ed25519 verification key")
+    parser.add_argument("--edition", help="Digest of the signed initial edition")
+    parser.add_argument("--feed", help="Fixed HTTPS directory containing signed updates")
+    parser.add_argument("--zone", help="Installation time zone for idle hours")
     args = parser.parse_args()
-    build(args.output.resolve(), archive=not args.no_archive)
+    options = None
+    managed_args = (args.repository, args.public_key, args.edition, args.feed, args.zone)
+    if any(value is not None for value in managed_args):
+        if not all(managed_args):
+            parser.error("Managed builds require --repository, --public-key, --edition, --feed and --zone together")
+        sys.path.insert(0, str(ROOT))
+        options = dict(repo=args.repository.resolve(strict=True), target=args.edition,
+                       key=args.public_key.read_bytes(), zone=args.zone, feed=args.feed)
+    build(args.output.resolve(), archive=not args.no_archive, managed=options)

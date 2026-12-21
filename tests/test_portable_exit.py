@@ -39,7 +39,7 @@ def test_quitting_during_subtitle_lookup_stops_at_the_source_and_resumes(tmp_pat
     import threading
     from server.app import create_app
     from server.config import AveraSettings
-    from server.providers.base import upsert_catalog_item
+    from server.providers.base import upsert_catalog_item, upsert_catalog_source
 
     ctx = create_app(AveraSettings(
         db_dir=tmp_path / "db", assets_dir=tmp_path / "assets", plugins_dir=tmp_path / "plugins",
@@ -47,7 +47,10 @@ def test_quitting_during_subtitle_lookup_stops_at_the_source_and_resumes(tmp_pat
     )).state.ctx
     with ctx.db.catalog_db() as conn:
         for name in ("TEST-991", "TEST-992"):
-            upsert_catalog_item(conn, canonical_key=name, number=name, title=name)
+            # An undecided, metadata-only item is intentionally excluded from background work.
+            item = upsert_catalog_item(conn, canonical_key=name, number=name, title=name)
+            upsert_catalog_source(conn, item_id=item, provider="local", library_key="test",
+                                  file_path=str(tmp_path / (name + ".mp4")))
     with ctx.db.user_db() as conn:
         conn.execute("UPDATE caretaker_jobs SET enabled=(job_id='subtitle_backfill'),schedule_mode='auto'")
     stop = threading.Event()
@@ -67,6 +70,8 @@ def test_quitting_during_subtitle_lookup_stops_at_the_source_and_resumes(tmp_pat
     assert ctx.caretaker.run_due_scheduled_jobs(stop_event=stop) == []
     assert calls == [("one", "TEST-991")]
     assert ctx.caretaker._get_job_cursor("subtitle_backfill") == 0
+    with ctx.db.user_db() as conn:
+        assert "TEST-991" not in ctx.subtitles._subtitle_cooldown_map(conn)
     stop.clear()
     result = ctx.caretaker.run_due_scheduled_jobs(stop_event=stop)
     assert result[0]["job_id"] == "subtitle_backfill" and result[0]["ok"]

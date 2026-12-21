@@ -9,7 +9,23 @@ COPY packages/design-tokens /src/packages/design-tokens
 COPY apps/web /src/apps/web
 RUN npm run build
 
-# Stage 2: Lightweight Python runtime image (no Node/node_modules in final image)
+# Select the same import graph, offline tables, browser licenses and model
+# attribution as the portable app. Do not copy the build tree into the final image.
+FROM python:3.12-slim AS public-inputs
+WORKDIR /src
+COPY tools/release_files.py tools/check_secrets.py /src/tools/
+COPY VERSION LICENSE /src/
+COPY publishing/licenses/YuNet-MIT.txt /src/publishing/licenses/
+COPY deploy/licenses/tokenizers-Apache-2.0.txt /src/deploy/licenses/
+COPY server /src/server
+COPY plugins-examples /src/plugins-examples
+COPY apps/legacy-dev /src/apps/legacy-dev
+COPY apps/userscript/avera-companion.user.js /src/apps/userscript/
+COPY --from=web-builder /src/packages/design-tokens /src/packages/design-tokens
+COPY --from=web-builder /src/apps/web /src/apps/web
+RUN python -B tools/release_files.py stage /public
+
+# Lightweight Python runtime image (no Node/node_modules in final image)
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -31,16 +47,13 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY pyproject.toml VERSION AGENTS.md /app/
-COPY server /app/server
-COPY packages /app/packages
-COPY apps/web/index.html /app/apps/web/index.html
-COPY --from=web-builder /src/apps/web/dist /app/apps/web/dist
-COPY apps/legacy-dev /app/apps/legacy-dev
-COPY apps/userscript /app/apps/userscript
-COPY plugins-examples /app/plugins-examples
+COPY pyproject.toml AGENTS.md /app/
+COPY --from=public-inputs /public/ /app/
 
-RUN pip install --no-cache-dir ".[vision]"
+RUN pip install --no-cache-dir ".[vision]" && \
+    pip list --disable-pip-version-check --format=json > /app/notices/python-packages.json && \
+    dpkg-query -W > /app/notices/system-packages.txt && \
+    ffmpeg -version > /app/notices/ffmpeg-build.txt
 
 VOLUME ["/data/db", "/data/assets", "/plugins"]
 EXPOSE 8780 8781/udp
