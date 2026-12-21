@@ -28,13 +28,24 @@ _AD_SUFFIX_RE = re.compile(
     r"|[-_](?:HD|FHD|whole|gg5|uncensored|cracked|leaked)\b", re.I,
 )
 _JUNK_VIDEO_RE = re.compile(
-    r"直播盒子|最新情报|最新位址|最新地址|注册免费送|房间火爆|美女荷官|妹妹直播|精彩直播|澳门威尼斯|葡京赌场"
-    r"|uur76\.mp4|uur93\.com\.mp4|广告视频", re.I,
+    r"直播盒子|美少女直播|美女直播|秀[场場]直播|妹妹直播|精彩直播|直播[间間]"
+    r"|最新情[报報]|社[区區]最新|最新位址|最新地址|最新[网網]址|永久地址|永久域名|防失[联聯]|防屏蔽|回家地址"
+    r"|信[誉譽]保[证證]|服[务務]全球|[注註][册冊]免[费費]送|房[间間]火爆|美女荷官|真人[视視][讯訊]"
+    r"|澳[门門]威尼斯|葡京[赌賭][场場]|新葡京|澳[门門][银銀]河|太[阳陽]城|[开開]元棋牌|博彩|首存送|彩金"
+    r"|18\+[游遊][戏戲]|[游遊][戏戲]大全|手[游遊]大全|[黄黃]油大全"
+    r"|uur76\.mp4|uur93\.com\.mp4|[广廣]告[视視][频頻]",
+    re.I,
 )
 
 
 def is_junk_ad_video(filename: str) -> bool:
-    return bool(_JUNK_VIDEO_RE.search(filename))
+    """Detect bundled torrent spam/promo video clips (including spaced-out & Traditional variants)."""
+    raw = unicodedata.normalize("NFKC", str(filename or ""))
+    # Never misclassify a real numbered work whose title happens to mention a keyword.
+    if re.search(r"(?<![A-Za-z0-9])(?:FC2[-_\s]?PPV[-_\s]?\d{5,8}|HEYZO[-_\s]?\d{4}|[A-Za-z]{2,6}-\d{2,6})(?![A-Za-z0-9])", raw, re.I):
+        return False
+    compact = re.sub(r"\s+", "", raw)
+    return bool(_JUNK_VIDEO_RE.search(raw) or _JUNK_VIDEO_RE.search(compact))
 
 
 # Strip common download-site ad prefixes such as "hhd800.com@", "[site.cc]", "www.xxx.com-"

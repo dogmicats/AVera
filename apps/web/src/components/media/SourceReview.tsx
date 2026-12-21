@@ -183,6 +183,7 @@ function ScopedSourceReview() {
   const [data, setData] = useState<ReviewPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState(0);
+  const [purgingAds, setPurgingAds] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -272,7 +273,7 @@ function ScopedSourceReview() {
   }, [data]);
 
   const submitAction = async (row: ReviewItem, action: ReviewAction) => {
-    if (!enabled || !data?.can_manage || busyId !== 0 || loading) return;
+    if (!enabled || !data?.can_manage || purgingAds || busyId !== 0 || loading) return;
     ctrlRef.current?.abort();
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
@@ -304,6 +305,33 @@ function ScopedSourceReview() {
       }
     }
   };
+
+  const purgeKnownAds = useCallback(async () => {
+    if (!enabled || !data?.can_manage || purgingAds || busyId !== 0 || loading) return;
+    if (!window.confirm('清理所有片库中已识别的广告和花絮索引？这会影响所有用户，不限于当前筛选。已手动保留的记录和磁盘文件都不会删除。')) return;
+    setPurgingAds(true);
+    setNotice('');
+    try {
+      const res = await transport.request<{ ok?: boolean; purged_catalog_sources: number; purged_inbox: number }>(
+        '/api/v1/triage/batch',
+        { method: 'POST', body: JSON.stringify({ ids: [], action: 'purge_sidecars' }) },
+      );
+      if (!res?.ok || !Number.isInteger(res.purged_catalog_sources) || !Number.isInteger(res.purged_inbox)) {
+        setNotice('暂时无法确认清理结果，请刷新片源列表核对。');
+        return;
+      }
+      const removed = res.purged_catalog_sources;
+      setNotice(removed || res.purged_inbox
+        ? `已移除 ${removed} 条片源索引，忽略 ${res.purged_inbox} 条待处理记录。磁盘文件未动。`
+        : '未发现可自动清理的已知广告或花絮记录。');
+      if (offset) setOffset(0);
+      else await fetchList(group, query, 0);
+    } catch {
+      setNotice('清理已知广告记录失败，请稍后重试。');
+    } finally {
+      setPurgingAds(false);
+    }
+  }, [enabled, data, purgingAds, busyId, loading, fetchList, group, query, offset]);
 
   const backToLibrary = () => {
     if (location.key !== 'default') navigate(-1);
@@ -353,9 +381,20 @@ function ScopedSourceReview() {
         </div>
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {canManage ? (
-            <button type="button" onClick={() => navigate('/admin?tab=sources')} className={`${PILL} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.09] text-[var(--text-dim)] hover:text-white`}>
-              <Settings2 className="w-3.5 h-3.5" /> 管理片源
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={purgingAds || busyId !== 0 || loading}
+                onClick={() => void purgeKnownAds()}
+                title="仅从片库索引中移除已知推广小广告与花絮记录，不删除磁盘上的任何文件，已手动保留的记录不受影响"
+                className={`${PILL} border-[var(--stroke-hi)] bg-[var(--soft)] hover:bg-[rgba(var(--accent-rgb),0.26)] text-[var(--ink)]`}
+              >
+                <EyeOff className="w-3.5 h-3.5" /> {purgingAds ? '清理中…' : '清理已知广告'}
+              </button>
+              <button type="button" onClick={() => navigate('/admin?tab=sources')} className={`${PILL} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.09] text-[var(--text-dim)] hover:text-white`}>
+                <Settings2 className="w-3.5 h-3.5" /> 管理片源
+              </button>
+            </>
           ) : null}
           <button type="button" onClick={backToLibrary} className={`${PILL} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.10] text-[var(--text-primary)]`}>
             <ArrowLeft className="w-3.5 h-3.5" /> 返回片库
@@ -373,7 +412,7 @@ function ScopedSourceReview() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                disabled={busyId !== 0}
+                disabled={purgingAds || busyId !== 0}
                 onClick={() => switchGroup(g.key)}
                 className={`${PILL} ${active ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold' : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'}`}
               >
@@ -399,13 +438,13 @@ function ScopedSourceReview() {
                 }
               }}
               placeholder="搜文件名、片名、番号或片库…"
-              maxLength={180} disabled={busyId !== 0} aria-label="搜索待核对片源"
+              maxLength={180} disabled={purgingAds || busyId !== 0} aria-label="搜索待核对片源"
               className="[&::-webkit-search-cancel-button]:hidden w-full h-9 pl-9 pr-8 rounded-xl bg-[var(--bg-root)] border border-[var(--stroke)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
             />
             {input ? (
               <button
                 type="button"
-                disabled={busyId !== 0} aria-label="清空搜索"
+                disabled={purgingAds || busyId !== 0} aria-label="清空搜索"
                 onClick={() => { setInput(''); setQuery(''); setOffset(0); }}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-dim)] hover:text-white cursor-pointer"
               >
@@ -415,7 +454,7 @@ function ScopedSourceReview() {
           </div>
           <button
             type="button"
-            disabled={loading || busyId !== 0}
+            disabled={purgingAds || loading || busyId !== 0}
             onClick={() => void fetchList(group, query, offset)}
             className={`${PILL} min-h-9 border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.10] text-[var(--text-primary)]`}
           >
@@ -539,7 +578,7 @@ function ScopedSourceReview() {
                     isArchived ? (
                       <button
                         type="button"
-                        disabled={busyId !== 0}
+                        disabled={purgingAds || busyId !== 0}
                         title="恢复到待核对状态"
                         onClick={() => void submitAction(row, 'reset')}
                         className={`${PILL} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.10] text-[var(--text-dim)] hover:text-white`}
@@ -551,7 +590,7 @@ function ScopedSourceReview() {
                         {!row.missing ? (
                           <button
                             type="button"
-                            disabled={busyId !== 0}
+                            disabled={purgingAds || busyId !== 0}
                             title="保留正常片源且以后不再提示"
                             onClick={() => void submitAction(row, 'keep')}
                             className={`${PILL} bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium hover:bg-white/[0.12]`}
@@ -561,7 +600,7 @@ function ScopedSourceReview() {
                         ) : null}
                         <button
                           type="button"
-                          disabled={busyId !== 0}
+                          disabled={purgingAds || busyId !== 0}
                           title="仅忽略核对或失效提醒，保留片源和文件"
                           onClick={() => void submitAction(row, 'ignore')}
                           className={`${PILL} border-[var(--stroke)] bg-white/[0.04] hover:bg-white/[0.10] text-[var(--text-dim)] hover:text-white`}

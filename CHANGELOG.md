@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 17:11:59 香港 · 片源核对 · 推广短片
+
+> 影响前序版本：管理员可确认后清理广告及花絮索引。手动保留优先，不删除磁盘文件。
+
+接收推广文件识别和核对入口。回读采用实际清理字段，限定新识别的广告记录须为同作同目录正片旁的小文件。临时库确认取消零变化，确认后两条留一，宽窄屏与原片保护通过。未操作真实片库。
+
 ## 开发中 · 2026-12-21 17:11:52 香港 · 网页分步加载与传输
 
 > 影响前序版本：保留首页、详情与片库入口，次级页面按需加载。能力状态短时复用，设置变化继续刷新。

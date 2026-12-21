@@ -190,3 +190,44 @@ def test_repeated_attachment_is_a_lead_not_a_deletion(api):
     assert purge_misclassified_sidecar_items(ctx.db)=={"removed_items":0,"removed_sources":0}
     assert review(client,"small")["total"]==7
     assert len(review(client,"kept")["items"])==1
+
+
+def test_junk_ad_videos_detected_and_purged(api):
+    from server.db.canonical import is_junk_ad_video
+    from server.providers.local_dir import purge_misclassified_sidecar_items
+
+    assert is_junk_ad_video("社区最新情报.mp4") is True
+    assert is_junk_ad_video("社區 最 新 情 報.mp4") is True
+    assert is_junk_ad_video("台湾uu美少女直播 20年信誉保证服务全球.mp4") is True
+    assert is_junk_ad_video("18+游戏大全(996gg.cc)-七龍珠H版-三國志H版-三國群淫傳等.mp4") is True
+    assert is_junk_ad_video("WAAA-720-C.mp4") is False
+    assert is_junk_ad_video("WAAA-720 美少女直播.mp4") is False
+
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "cloud")
+        iid = upsert_catalog_item(c, canonical_key="WAAA-720", title="real", content_type="jav")
+        media(c, iid, "/cloud/WAAA-720/WAAA-720.mp4", 4_000_000_000, 7200)
+        media(c, iid, "/cloud/WAAA-720/社區 最 新 情 報.mp4", 14_000_000, 0)
+        media(c, iid, "/cloud/WAAA-720/台湾uu美少女直播 20年信誉保证服务全球.mp4", 13_000_000, 0)
+        media(c, iid, "/cloud/WAAA-720/18+游戏大全(996gg.cc)-七龍珠H版-三國志H版-三國群淫傳等.mp4", 1_900_000, 0)
+
+    res = purge_misclassified_sidecar_items(ctx.db)
+    assert res["removed_sources"] == 3
+    assert res["removed_items"] == 0
+    with ctx.db.catalog_db() as c:
+        left = [r[0] for r in c.execute("SELECT file_path FROM catalog_sources WHERE item_id=?", (iid,)).fetchall()]
+    assert left == ["/cloud/WAAA-720/WAAA-720.mp4"]
+
+
+def test_junk_phrase_alone_does_not_remove_a_feature_or_standalone_clip(api):
+    from server.providers.local_dir import purge_misclassified_sidecar_items
+
+    _, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "cloud")
+        iid = upsert_catalog_item(c, canonical_key="TEST-812", title="sample", content_type="jav")
+        media(c, iid, "/cloud/main/社区最新情报.mp4", 500_000_000, 1800)
+        media(c, iid, "/cloud/other/社区最新情报.mp4", 5_000_000, 60)
+        media(c, iid, "/cloud/main/TEST-812.mp4", 420_000_000, 1600)
+    assert purge_misclassified_sidecar_items(ctx.db) == {"removed_items": 0, "removed_sources": 0}

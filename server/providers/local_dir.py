@@ -124,21 +124,39 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     # A user who deliberately kept a file must be able to find it after a rescan.
     with db.user_db() as conn:
         preserved = {r[0] for r in conn.execute(
-            "SELECT DISTINCT source_id FROM personal_source_checks WHERE choice='kept' AND topic='clip'"
+            "SELECT DISTINCT source_id FROM personal_source_checks WHERE choice='kept'"
         )}
     removed_sources = 0
     removed_items = 0
     with db.catalog_db() as conn:
         rows = conn.execute(
-            "SELECT s.id,s.item_id,s.file_path,l.root_path FROM catalog_sources s "
+            "SELECT s.id,s.item_id,s.file_path,s.file_size,s.library_key,l.root_path FROM catalog_sources s "
             "LEFT JOIN libraries l ON l.library_key=s.library_key AND l.provider IN ('local','strm') "
-            "WHERE s.provider IN ('local', 'strm') AND s.file_path != ''"
+            "WHERE s.provider IN ('local', 'strm', 'legacy_amane') AND s.file_path != ''"
         ).fetchall()
         bad_src_ids: list[int] = []
         affected_item_ids: set[int] = set()
         for r in rows:
             fp = str(r["file_path"] or "")
-            if r["id"] not in preserved and fp and is_sidecar_video_file(Path(fp), r["root_path"]):
+            if r["id"] in preserved or not fp:
+                continue
+            p = Path(fp)
+            fsize = int(r["file_size"] or 0)
+            # A keyword alone must not remove a standalone title. Require
+            # a small attachment alongside a larger, playable sibling.
+            ad = 0 < fsize <= 64 * 1024**2 and (is_junk_ad_video(p.name) or is_domain_companion(fp, fsize))
+            if ad:
+                ad = any(
+                    Path(sibling[0]).parent == p.parent
+                    and not is_junk_ad_video(Path(sibling[0]).name)
+                    and not is_sidecar_video_file(Path(sibling[0]), r["root_path"])
+                    for sibling in conn.execute(
+                        "SELECT file_path FROM catalog_sources WHERE item_id=? AND library_key=? "
+                        "AND is_online=1 AND is_strm=0 AND file_size>?",
+                        (r["item_id"], r["library_key"], 64 * 1024**2),
+                    )
+                )
+            if is_sidecar_video_file(p, r["root_path"]) or ad:
                 bad_src_ids.append(int(r["id"]))
                 affected_item_ids.add(int(r["item_id"]))
         for sid in bad_src_ids:
