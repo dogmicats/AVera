@@ -97,6 +97,35 @@ export const ActorsPage: React.FC = () => {
   const [birthplace, setBirthplace] = useState(saved?.birthplace ?? '');
   const [debouncedBirthplace, setDebouncedBirthplace] = useState(saved?.birthplace ?? '');
   const [hoveredActorId, setHoveredActorId] = useState<number | null>(null);
+  const { key: navKey } = useLocation();
+  const [livePrefEnabled, setLivePrefEnabled] = useState(() => { try { return window.localStorage.getItem('avera.livePortrait.enabled') !== '0'; } catch { return true; } });
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(() => { try { return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { return false; } });
+  const allowLivePortrait = livePrefEnabled && !prefersReducedMotion;
+  useEffect(() => {
+    const syncPref = () => { try { setLivePrefEnabled(window.localStorage.getItem('avera.livePortrait.enabled') !== '0'); } catch { setLivePrefEnabled(true); } };
+    const onStorage = (e: StorageEvent) => { if (e.key === null || e.key === 'avera.livePortrait.enabled') syncPref(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') syncPref(); };
+    let mq: MediaQueryList | null = null;
+    try { mq = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null; } catch { mq = null; }
+    const onMotion = () => setPrefersReducedMotion(Boolean(mq?.matches));
+    syncPref();
+    onMotion();
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', syncPref);
+    window.addEventListener('pageshow', syncPref);
+    document.addEventListener('visibilitychange', onVisible);
+    if (typeof mq?.addEventListener === 'function') mq.addEventListener('change', onMotion);
+    else mq?.addListener?.(onMotion);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', syncPref);
+      window.removeEventListener('pageshow', syncPref);
+      document.removeEventListener('visibilitychange', onVisible);
+      if (typeof mq?.removeEventListener === 'function') mq.removeEventListener('change', onMotion);
+      else mq?.removeListener?.(onMotion);
+    };
+  }, [navKey]);
+  useEffect(() => { if (!allowLivePortrait) setHoveredActorId(null); }, [allowLivePortrait]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQ(q.trim()), 250);
@@ -373,9 +402,11 @@ export const ActorsPage: React.FC = () => {
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
             {items.map((actor) => {
-              const avatar = transport.resolveMediaUrl(actor.image || actor.avatar);
-              const livePortrait = actor.live_portrait ? transport.resolveMediaUrl(actor.live_portrait) : '';
-              const showLive = Boolean(livePortrait && hoveredActorId === actor.id);
+              const livePortrait = actor.live_portrait?.trim() ? transport.resolveMediaUrl(actor.live_portrait.trim()) : '';
+              const avatar = [actor.image, actor.avatar]
+                .map((src) => (src?.trim() ? transport.resolveMediaUrl(src.trim()) : ''))
+                .find((url) => Boolean(url) && (!livePortrait || url !== livePortrait)) || '';
+              const showLive = Boolean(allowLivePortrait && livePortrait && hoveredActorId === actor.id);
               const extra = actor as typeof actor & { myRating?: number; bust?: number; waist?: number; hip?: number; height?: number };
               const bwh =
                 extra.bust && extra.waist && extra.hip
@@ -388,7 +419,7 @@ export const ActorsPage: React.FC = () => {
                   role="link" tabIndex={0}
                   onKeyDown={(e) => { if (e.key === 'Enter') navigate(`/actors/${actor.id}`); }}
                   onClick={() => navigate(`/actors/${actor.id}`)}
-                  onMouseEnter={() => livePortrait && setHoveredActorId(actor.id)}
+                  onMouseEnter={() => allowLivePortrait && livePortrait && setHoveredActorId(actor.id)}
                   onMouseLeave={() => setHoveredActorId((cur) => (cur === actor.id ? null : cur))}
                   className="group glass-card p-3 flex flex-col items-center text-center cursor-pointer"
                 >
@@ -416,7 +447,7 @@ export const ActorsPage: React.FC = () => {
                     ) : null}
                     {livePortrait ? (
                       <span
-                        title="悬停预览动态肖像"
+                        title={allowLivePortrait ? '悬停预览动态肖像' : '已有动态肖像，当前按静态显示'}
                         className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-[9px] font-semibold tracking-wider uppercase text-white/90 inline-flex items-center gap-1"
                       >
                         <span className={`w-1.5 h-1.5 rounded-full bg-[var(--accent)] ${showLive ? 'animate-pulse' : 'opacity-80'}`} />

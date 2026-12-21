@@ -2601,12 +2601,40 @@ class DiscoveryDomainService:
                 rotated += 1
         return {"ok": True, "rotated": rotated, "checked": checked, "stale_candidates": len(stale)}
 
+    def _portrait_avatar_revision(self, raw, cloud_roots):
+        """Local change signal only. No downloads, image decoding or identity claims."""
+        from server.media.cloud_guard import is_path_on_cloud_mount
+        from server.media.portrait_evidence import unambiguous_file
+        from server.media.portrait_verify import component_revision
+
+        if not isinstance(raw, str) or not raw:
+            return ""
+        if raw.startswith(("https://", "http://")):
+            path = self.vision.portrait_cache_path(raw)
+        elif raw.startswith("/api/user/photo/"):
+            name = raw.split("?", 1)[0].removeprefix("/api/user/photo/")
+            if not name or Path(name).name != name or ":" in name:
+                return ""
+            path = self.assets_dir / "photos" / name
+        else:
+            path = Path(raw)
+        if (path.suffix.lower() not in ALLOWED_IMAGE_EXTS or not path.is_relative_to(self.assets_dir)
+                or is_path_on_cloud_mount(path, cloud_roots)):
+            return ""
+        try:
+            if not unambiguous_file(path, self.assets_dir):
+                return ""
+            stamp = component_revision(path)
+        except (OSError, ValueError, RuntimeError):
+            return ""
+        return hashlib.sha256(repr((raw, stamp)).encode()).hexdigest() if stamp else ""
+
     def _prewarm_live_portraits(self) -> None:
         from server.media.cloud_guard import get_cloud_mount_scope
 
         if self.warmup.paused("portraits"):
             return
-        cloud, _ = get_cloud_mount_scope(self.db)
+        cloud, cloud_roots = get_cloud_mount_scope(self.db)
         with self.db.user_db() as conn:
             preferred = {r[0] for r in conn.execute(
                 "SELECT actor_key FROM actor_favorites UNION "
@@ -2617,7 +2645,8 @@ class DiscoveryDomainService:
             ))
         with self.db.catalog_db() as conn:
             rows = conn.execute(
-                "SELECT a.id,a.canonical_name FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
+                "SELECT a.id,a.canonical_name,a.avatar_path,group_concat(DISTINCT ia.item_id) "
+                "FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
                 "JOIN catalog_sources s ON s.item_id=ia.item_id JOIN libraries l ON l.library_key=s.library_key "
                 "WHERE lower(a.gender)='female' AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
                 "AND s.provider IN ('local','legacy_amane') AND l.provider IN ('local','legacy_amane') "
@@ -2629,29 +2658,45 @@ class DiscoveryDomainService:
         from server.media.portrait_storage import deferred, preflight
         if not preflight(self.db, self.assets_dir):
             return
-        active = self.warmup.recent(now-86400) | deferred(self.db, self.assets_dir)
+        recent = self.warmup.recent(now-86400)
+        waiting = recent & self.warmup.waiting_for_material()
+        held = deferred(self.db, self.assets_dir)
         # Rank all locally eligible actors. A failed start must not consume
         # one of the first slots on every subsequent cycle.
         candidates = []
-        for aid, name in rows:
+        for aid, name, avatar, ids in rows:
             record = state.get(str(aid)) or {}
-            if aid in active or record.get("protected"):
+            if aid in held or record.get("protected") or (aid in recent and aid not in waiting):
                 continue
             last = float(record.get("attempted_at", 0))
-            if last and now-last < 86400:
+            if aid not in recent and last and now-last < 86400:
                 continue
-            candidates.append((name not in preferred and str(aid) not in preferred, last, aid, name))
-        candidates.sort(key=lambda row: row[:2])
+            candidates.append((name not in preferred and str(aid) not in preferred, last, aid, name,
+                               avatar, ids))
+        # Check recent new evidence before a large untouched backlog can
+        # evict its completed job from the bounded history.
+        candidates.sort(key=lambda row: (row[2] not in waiting, *row[:2]))
         enqueued = 0
-        for _, _, aid, name in candidates:
+        for _, _, aid, name, avatar, ids in candidates:
             if enqueued >= 8 or self._prewarm_stop.is_set() or self.warmup.paused("portraits"):
                 break
             if self._gallery_autofill_inflight or self.warmup.is_playing():
                 break
+            works = frozenset(map(int, ids.split(",")))
+            retry = None
+            if aid in recent:
+                revision = self._portrait_avatar_revision(avatar, cloud_roots)
+                retry = self.warmup.reconsider(aid, revision, works)
+                if retry is None:
+                    continue
             if self._live_portrait(aid, gifs.get(name) or gifs.get(str(aid), ""))[0]:
                 continue
-            if local_actor_films(self.db, aid):
-                result = self.warmup.enqueue(aid, automatic=True)
+            check = {"exclude": retry[1]} if retry and retry[1] else {}
+            if local_actor_films(self.db, aid, **check):
+                if retry is None:
+                    revision = self._portrait_avatar_revision(avatar, cloud_roots)
+                result = self.warmup.enqueue(aid, automatic=True, avatar_revision=revision,
+                                             works=works, reconsider=retry)
                 if result["state"] == "full":
                     break
                 if result.get("auto") and result["state"] in ("pending", "running"):

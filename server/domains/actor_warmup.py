@@ -165,6 +165,12 @@ class ActorWarmup:
                     if j["state"] in OPEN and sum(k["state"] in OPEN for k in self._jobs.values()) >= MAX_JOBS:
                         continue
                     j["visited"] = j["visited"][:500]
+                    previous = j.get("previous_works")
+                    if previous is not None and (
+                            not isinstance(previous, list) or len(previous) > 500
+                            or any(type(v) is not int or v <= 0 for v in previous)):
+                        j.pop("previous_works")
+                        j.pop("avatar_revision", None)
                     j["tried"] = j["tried"][:500]
                     j["skips"] = _counts(j.get("skips"))
                     j["window"] = _window(j.get("window"))
@@ -245,6 +251,36 @@ class ActorWarmup:
         with self._gate:
             return {aid for aid, j in self._jobs.items() if j["updated"] >= since or j["state"] in OPEN}
 
+    @staticmethod
+    def _can_reconsider(job):
+        return bool(job and job["auto"] and not job["regenerate"]
+                    and isinstance(job.get("avatar_revision"), str)
+                    and re.fullmatch(r"(?:[a-f0-9]{64})?", job["avatar_revision"])
+                    and (job["state"] == "miss" or
+                         (job["state"] == "error" and job.get("reason") == "no_reference")))
+
+    def waiting_for_material(self):
+        with self._gate:
+            return {aid for aid, job in self._jobs.items() if self._can_reconsider(job)}
+
+    def reconsider(self, aid, avatar, works):
+        """Return the finished attempt and previously checked works to exclude.
+
+        This is a scheduling hint, never evidence of a person's identity. An
+        unverified upload, changed bio or an unrelated job cannot wake a scan.
+        """
+        with self._gate:
+            job = self._jobs.get(aid)
+            if not self._can_reconsider(job):
+                return None
+            if avatar and avatar != job["avatar_revision"]:
+                return job["updated"], set()
+            seen = set(job["visited"]).union(job.get("previous_works", ()))
+            if (job["state"] == "miss" and len(seen) == job.get("work_count")
+                    and seen and len(seen) < 500 and seen < works):
+                return job["updated"], seen
+            return None
+
     def forget(self, aid):
         with self._gate:
             if self._active == aid:
@@ -259,11 +295,16 @@ class ActorWarmup:
                                for lane in LANES}, jobs=[p for j in jobs if (p := self._public(j, details=True))["state"] != "idle"],
                         scheduled=not self._disabled)
 
-    def enqueue(self, aid: int, *, regenerate=False, automatic=False, requester=None):
+    def enqueue(self, aid: int, *, regenerate=False, automatic=False, requester=None,
+                avatar_revision=None, works=frozenset(), reconsider=None):
         with self._gate:
             if self._closed:
                 return dict(state="error", message="服务正在重启，原头像已保留，请稍后重试。")
             job = self._jobs.get(aid)
+            if reconsider is not None and (
+                not automatic or self.reconsider(aid, avatar_revision, works) != reconsider
+            ):
+                return self._public(job)
             if job and job["state"] in OPEN:
                 if not automatic:
                     if job["auto"] and requester is not None:
@@ -274,7 +315,8 @@ class ActorWarmup:
                     self._save()
                     self.start()
                 return self._public(job)
-            if automatic and (self._disabled or self.paused("portraits") or (job and time.time()-job["updated"] < 86400)):
+            if automatic and (self._disabled or self.paused("portraits")
+                              or (job and reconsider is None and time.time()-job["updated"] < 86400)):
                 return self._public(job)
             open_jobs = [j for j in self._jobs.values() if j["state"] in OPEN]
             if len(open_jobs) >= (MAX_JOBS // 2 if automatic else MAX_JOBS):
@@ -285,6 +327,10 @@ class ActorWarmup:
                        tried=[], round=0, busy=False, errors=0)
             if requester is not None:
                 job["requester"] = requester
+            if automatic and avatar_revision is not None:
+                job.update(avatar_revision=avatar_revision, work_count=len(works))
+                if reconsider is not None and reconsider[1]:
+                    job["previous_works"] = sorted(reconsider[1])
             self._jobs[aid] = job
             self._save()
             self.start()
@@ -396,7 +442,7 @@ class ActorWarmup:
 
         previous_n = len(job["tried"])
         window = _window(job.get("window"))
-        exclude = set(job["tried"])
+        exclude = set(job["tried"]).union(job.get("previous_works", ()))
         if window:
             exclude.difference_update(window["ids"])
         if self.is_playing():
