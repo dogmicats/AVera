@@ -414,6 +414,37 @@ def resolve_fallback_covers(
     return out
 
 
+def stills_pending(conn, row, visible_sources: list, user_id: int) -> bool:
+    """Hint only for the visible video already queued for local frame extraction."""
+    if (not user_id or row["content_type"] not in ("clip", "cn", "cn_selfie", "comic_3d")
+            or row["poster_path"] or row["extrafanart_json"] not in ("", "[]", None)
+            or not visible_sources):
+        return False
+    job = conn.execute(
+        "SELECT j.library_key, j.file_path, j.state, j.stage, l.provider, l.name, l.root_path, l.config_json "
+        "FROM personal.ingest_pipeline_jobs j JOIN libraries l ON l.library_key=j.library_key "
+        "WHERE j.canonical_key=? AND l.provider IN ('local','legacy_amane')",
+        (row["canonical_key"],),
+    ).fetchone()
+    if not job or not any(
+        src["is_online"] and not src["is_strm"] and src["provider"] in ("local", "legacy_amane")
+        and src["library_key"] == job["library_key"] and src["file_path"] == job["file_path"]
+        for src in visible_sources
+    ):
+        return False
+    from server.media.cloud_guard import configured_cloud_mount
+    if configured_cloud_mount(job["provider"], job["name"], job["root_path"], json.loads(job["config_json"] or "{}")):
+        return False
+    if job["stage"] < 2 and job["state"] in ("pending", "running"):
+        return True
+    # The worker can publish between reading the item and checking the job.
+    # Request one fresh detail snapshot only if this account can now see stills.
+    return conn.execute(
+        "SELECT 1 FROM catalog_items WHERE id=? AND canonical_key=? AND extrafanart_json NOT IN ('','[]')",
+        (row["id"], row["canonical_key"]),
+    ).fetchone() is not None
+
+
 def apply_detail_art(ctx, data: dict, row, srcs: list, user_id: int, ov: dict | None, has_stills: bool) -> None:
     """Present the same per-account title and artwork on both detail APIs."""
     ck = row["canonical_key"]

@@ -302,6 +302,7 @@ export interface ItemDetail extends MediaItem {
   sources?: MediaSourceItem[];
   marks: string[];
   stills: string[];
+  stills_pending?: boolean;
   still_ratios?: number[];
   still_likes?: string[];
   watch_later?: boolean;

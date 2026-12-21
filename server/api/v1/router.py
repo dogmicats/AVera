@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from server.domains import catalog_visibility, playback_history
 from server.domains.catalog_origin import attach_origins
-from server.domains.library_art import apply_detail_art
+from server.domains.library_art import apply_detail_art, stills_pending
 from server.domains.catalog_removal import MetadataRemoval, removal_revision
 from server.domains.source_parts import order_parts, part_fields
 from server.auth import AuthPrincipal, is_lan_ip
@@ -1875,6 +1875,7 @@ def build_v1_router() -> APIRouter:
             ]
             from server.scraper.recycle_state import visible_sources
             srcs = visible_sources(cconn, r["canonical_key"], srcs)
+            awaiting_stills = stills_pending(cconn, r, srcs, principal.user_id)
             availability = {"id": int(r["id"]), "source_count": len(srcs)}
             attach_origins(cconn, [availability])
             if not srcs and int(r["id"]) < FIRST_PERSONAL_ID and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
@@ -2016,6 +2017,8 @@ def build_v1_router() -> APIRouter:
             "urls": revised_urls(ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None), r),
         }
 
+        if awaiting_stills:
+            detail["stills_pending"] = True
         if detail["content_type"] in ("cn", "cn_studio", "cn_selfie"):
             ov = ctx.query_builder.load_overrides_map([canonical_key], user_id=principal.user_id).get(canonical_key)
             ctx.query_builder.apply_overrides_to_card(detail, ov)

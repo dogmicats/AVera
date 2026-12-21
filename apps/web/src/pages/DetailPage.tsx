@@ -666,6 +666,13 @@ export const DetailPage: React.FC = () => {
     enabled: metaId > 0 && detailVisitReady,
     ...(isProtectedDetail ? { gcTime: 0, refetchOnMount: 'always' as const } : {}),
     retry: (failureCount, err) => !(isProtectedDetail && isDetailAccessDeniedStatus(getErrorStatus(err))) && failureCount < 1,
+    refetchInterval: (q) => {
+      if (!isProtectedDetail || !detailVisitReady || tab !== 'stills' || q.state.status !== 'success') return false;
+      const d = q.state.data;
+      if (!d || d.id !== metaId || !d.stills_pending || d.stills?.length) return false;
+      return [2000, 2000, 2000, 4000, 6000, 8000, 10000][q.state.dataUpdateCount - 1] ?? false;
+    },
+    refetchIntervalInBackground: false,
   });
   const detailAccessRevoked = isProtectedDetail && detailQuery.isError && isDetailAccessDeniedStatus(getErrorStatus(detailQuery.error));
   const detail = detailVisitReady && !detailAccessRevoked ? detailQuery.data : undefined;
@@ -2831,7 +2838,18 @@ export const DetailPage: React.FC = () => {
       {tab === 'stills' ? (
         <section>
           <SectionHeader title="剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，悬停可赞或找相似画面）" />
-          {!detail.stills?.length && <EmptyGlassState title="暂无剧照" />}
+          {!detail.stills?.length && (detail.stills_pending ? (
+            <EmptyGlassState
+              title="剧照尚未就绪"
+              action={(
+                <button type="button" disabled={detailFetching} onClick={() => void detailQuery.refetch({ cancelRefetch: false })}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{ background: 'var(--soft)', color: 'var(--ink)' }}>
+                  查看最新结果
+                </button>
+              )}
+            />
+          ) : <EmptyGlassState title="暂无剧照" />)}
           <div
             className="gap-3.5 space-y-3.5"
             style={{

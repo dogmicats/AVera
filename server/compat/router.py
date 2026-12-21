@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from server.domains import playback_history
 from server.domains.catalog_origin import attach_origins
-from server.domains.library_art import apply_detail_art
+from server.domains.library_art import apply_detail_art, stills_pending
 from server.media.creator_titles import folder_label
 from server.domains.catalog_removal import removal_revision, retired
 from server.domains.source_parts import order_parts, part_fields
@@ -800,6 +800,7 @@ def build_compat_router() -> APIRouter:
             ]
             from server.scraper.recycle_state import visible_sources
             srcs = visible_sources(cconn, row["canonical_key"], srcs)
+            awaiting_stills = stills_pending(cconn, row, srcs, principal.user_id)
             from server.domains.file_facts import details as file_details
             facts = file_details(
                 cconn, int(row["id"]), srcs, allowed_libs,
@@ -874,6 +875,8 @@ def build_compat_router() -> APIRouter:
         raw_stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
         stills = [ctx.public_image_url(u) for u in raw_stills]
         data["stills"] = stills
+        if awaiting_stills:
+            data["stills_pending"] = True
         data["still_ratios"] = [0.0] * len(stills)
         raw_trailers = [str(u) for u in json.loads(row["trailer_urls_json"] or "[]") if u]
         data["trailers"] = ctx.sign_trailer_urls(ck, raw_trailers)

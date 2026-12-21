@@ -32,6 +32,58 @@ def _work(c, number, *, folder="青瓷系列", title="风筝", tags=None, year="
     return iid
 
 
+def test_stills_pending_follows_only_the_visible_local_job(api):
+    client, ctx = api
+    with ctx.db.catalog_db() as c:
+        _register(c)
+        c.execute("INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at) "
+                  "VALUES('drive','Drive','local','/other','{}','','')")
+        iid = _work(c, "FRAME-01", key="drive")
+        cloud_id = _work(c, "FRAME-02")
+        c.execute("UPDATE catalog_items SET content_type='clip' WHERE id=?", (iid,))
+        sources = c.execute("SELECT * FROM catalog_sources ORDER BY id").fetchall()
+        row = c.execute("SELECT * FROM catalog_items WHERE id=?", (iid,)).fetchone()
+    routes = (f"/api/user/item/{iid}", "/api/v1/catalog/items/FRAME-01")
+
+    def check(pending, count=0):
+        for route in routes:
+            response = client.get(route)
+            assert response.status_code == 200
+            detail = response.json()
+            assert detail.get("stills_pending", False) is pending
+            assert len(detail["stills"]) == count
+
+    check(False)
+    with ctx.db.user_db() as c:
+        for key, src in zip(("FRAME-01", "FRAME-02"), sources):
+            c.execute("INSERT INTO ingest_pipeline_jobs(canonical_key,library_key,file_path,stage,state,"
+                      "created_at,updated_at) VALUES(?,?,?,1,'pending','','')",
+                      (key, src["library_key"], src["file_path"]))
+    check(True)
+    assert not client.get(f"/api/user/item/{cloud_id}").json().get("stills_pending")
+    with ctx.db.catalog_for_user(1) as c:
+        assert not art.stills_pending(c, row, [], 1)
+        assert not art.stills_pending(c, row, sources[1:], 1)
+        for change in ({"is_online": 0}, {"is_strm": 1}, {"file_path": "/replaced.mp4"}):
+            assert not art.stills_pending(c, row, [dict(sources[0], **change)], 1)
+    for state, stage, expected in (("failed", 1, False), ("deferred_night", 1, False),
+                                   ("running", 2, False), ("running", 1, True)):
+        with ctx.db.user_db() as c:
+            c.execute("UPDATE ingest_pipeline_jobs SET state=?, stage=? WHERE canonical_key='FRAME-01'",
+                      (state, stage))
+        check(expected)
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_items SET extrafanart_json=? WHERE id=?",
+                  (json.dumps(["/stills/one.webp", "/stills/two.webp"]), iid))
+    check(False, 2)
+    with ctx.db.user_db() as c:
+        c.execute("UPDATE ingest_pipeline_jobs SET state='done', stage=4")
+    with ctx.db.catalog_for_user(1) as c:
+        # A request started with an empty item before the last job commit.
+        assert art.stills_pending(c, row, sources[:1], 1)
+    check(False, 2)
+
+
 def _creator(c, ids, **options):
     aid = c.execute("INSERT INTO actors(canonical_name,creator_kind,profile_source,updated_at) "
                     "VALUES('小岚','cn_selfie','local_parser','')").lastrowid
