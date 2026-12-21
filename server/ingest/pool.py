@@ -155,6 +155,14 @@ def normalize_auto_push_filters(raw: Any) -> dict[str, Any]:
     return out
 
 
+_NON_NUMBER_PREFIXES = frozenset({
+    "LTX", "VFI", "FHD", "UHD", "HDR", "FPS", "AVC", "HEVC",
+    "X264", "X265", "H264", "H265", "AAC", "FLAC", "DTS",
+    "WEB", "RIP", "BD", "DVD", "RAW", "SUB", "CHS", "CHT",
+    "MP4", "MKV", "WM", "SDR", "BIT",
+})
+
+
 def extract_all_numbers(text: str) -> list[str]:
     """Extract all distinct canonical movie numbers in text appearance order from a multi-movie post."""
     if not text:
@@ -164,6 +172,9 @@ def extract_all_numbers(text: str) -> list[str]:
         for m in pat.finditer(text):
             ck = normalize_number(m.group(0))
             if ck and len(ck) >= 4:
+                prefix = ck.split("-")[0].upper()
+                if prefix in _NON_NUMBER_PREFIXES:
+                    continue
                 hits.append((m.start(), ck))
     hits.sort(key=lambda pair: pair[0])
     found: list[str] = []
@@ -685,6 +696,21 @@ class SubscriptionPoolService:
                     # A periodic refresh is not another user decision. Keep the chosen
                     # edition, even when a subsequent post omits the version tags.
                     if previous and previous["decision"] in ("wanted", "deferred", "tombstoned", "cancelled"):
+                        if previous["decision"] == "wanted" and trusted:
+                            old_meta = json.loads(previous["meta_json"] or "{}")
+                            merged_links = dedup_links([*(old_meta.get("links") or []), *trusted])[:96]
+                            if merged_links != (old_meta.get("links") or []):
+                                old_meta["links"] = merged_links
+                                uconn.execute(
+                                    "UPDATE subscription_pool_items SET meta_json=?, updated_at=? "
+                                    "WHERE user_id=? AND canonical_key=? AND channel=?",
+                                    (json.dumps(old_meta, ensure_ascii=False), now, user_id, ck, storage),
+                                )
+                            else:
+                                uconn.execute(
+                                    "UPDATE subscription_pool_items SET updated_at=? WHERE user_id=? AND canonical_key=? AND channel=?",
+                                    (now, user_id, ck, storage),
+                                )
                         skipped_filtered += 1
                         results.append({"canonical_key": ck, "status": previous["decision"]})
                         continue
@@ -815,9 +841,12 @@ class SubscriptionPoolService:
         user_id: int = 1,
         offset: int = 0,
         search: str = "",
+        actor_id: int = 0,
     ) -> dict[str, Any]:
         self.reconcile_fulfilled(user_id=user_id)
-        return work_cards.listing(self, user_id, source_channel, state, limit, max(0, offset), search)
+        return work_cards.listing(
+            self, user_id, source_channel, state, limit, max(0, offset), search, actor_id=max(0, int(actor_id or 0)),
+        )
 
     def summary(self, uid: int):
         self.reconcile_fulfilled(user_id=uid)
@@ -855,7 +884,7 @@ class SubscriptionPoolService:
     ) -> dict[str, Any]:
         """Swipe Triage decision: Y ('want') | N ('tombstone') | S ('defer')."""
         decision = self._normalize_decision(decision)
-        if decision not in ("want", "tombstone", "defer", "cancel", "undo", "revert"):
+        if decision not in ("want", "tombstone", "defer", "cancel", "undo", "revert", "promote"):
             raise ValueError("请选择想看、跳过、稍后决定或撤销。")
         prior = {}
         if self.reviews:
@@ -893,6 +922,30 @@ class SubscriptionPoolService:
                 raise ValueError("这部作品的状态已改变，请刷新后查看最新选择。")
             if decision == "revert":
                 work_index.revert(uconn, user_id, ck, item_id, revision, now)
+                return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision,
+                        "revision": work_index.current_revision(uconn, user_id, ck)}
+            if decision == "promote":
+                uconn.execute(
+                    "UPDATE radar_items SET state='promoted_regular', "
+                    "meta_json=json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END,"
+                    "'$.is_compilation',json('false'),'$.legit',json('true')), updated_at=? "
+                    "WHERE user_id=? AND canonical_key=?",
+                    (now, user_id, ck),
+                )
+                if not uconn.execute(
+                    "SELECT 1 FROM radar_items WHERE user_id=? AND canonical_key=? AND state IN ('promoted_regular','legit')",
+                    (user_id, ck),
+                ).fetchone():
+                    uconn.execute(
+                        "INSERT INTO radar_items(user_id,kind,canonical_key,actor_key,source,meta_json,state,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (user_id, "actor", ck, "", "user_promote", '{"is_compilation":false,"legit":true}', "promoted_regular", now),
+                    )
+                uconn.execute(
+                    "UPDATE subscription_pool_items SET decision='pending', updated_at=? "
+                    "WHERE user_id=? AND canonical_key=? AND decision IN ('new','pending')",
+                    (now, user_id, ck),
+                )
                 return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision,
                         "revision": work_index.current_revision(uconn, user_id, ck)}
             previous = work_index.before_choice(uconn, user_id, ck)

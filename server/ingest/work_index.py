@@ -11,7 +11,7 @@ from server.ingest import pool_sources
 from server.ingest.work_records import dumps
 
 REVIEW = {"pending", "new", "upgrade_available"}
-INACTIVE = {"owned_sufficient", "tombstoned"}
+INACTIVE = {"owned_sufficient", "tombstoned", "folded_compilation"}
 PRIORITY = {"tombstoned": 9, "wanted": 7, "deferred": 6, "upgrade_available": 5, "fulfilled": 4,
             "pending": 3, "new": 3, "owned_sufficient": 1}
 
@@ -148,6 +148,7 @@ class Group:
     backfill: bool
     version: int
     history: str = ""
+    noise_reason: str = ""
 
     def matches(self, state):
         if state == "review":
@@ -160,7 +161,8 @@ class Group:
 
 
 class WorkIndex:
-    def __init__(self, c, uid, *, plugin=None, denied=(), search="", only=""):
+    def __init__(self, c, uid, *, plugin=None, denied=(), search="", only="",
+                 actor_keys=None, actor_names=None):
         self.groups = {}
         self.counts = Counter()
         self.per_channel = defaultdict(Counter)
@@ -179,19 +181,107 @@ class WorkIndex:
                 UNION SELECT canonical_key FROM personal_works WHERE user_id=? AND
                   (match_text(json_extract(fields_json,'$.actors')) OR match_text(json_extract(fields_json,'$.title'))
                     OR match_text(json_extract(fields_json,'$.series')))""", (uid, uid))}
+        if actor_keys is not None or actor_names is not None:
+            names_cf = {str(n).strip().casefold() for n in (actor_names or ()) if str(n or "").strip()}
+            sub_names = [n for n in names_cf if len(n) >= 2]
+            actor_matched = set(actor_keys or ())
+            if names_cf:
+                for k, fj in c.execute("SELECT canonical_key,fields_json FROM personal_works WHERE user_id=?", (uid,)):
+                    if k in actor_matched:
+                        continue
+                    try:
+                        acts = json.loads(fj or "{}").get("actors") or []
+                    except (TypeError, ValueError):
+                        acts = []
+                    if any(str(a).strip().casefold() in names_cf for a in acts if a):
+                        actor_matched.add(k)
+                for k, dj in c.execute("SELECT canonical_key,data_json FROM work_review_cache WHERE user_id=?", (uid,)):
+                    if k in actor_matched:
+                        continue
+                    try:
+                        acts = json.loads(dj or "{}").get("actors") or []
+                    except (TypeError, ValueError):
+                        acts = []
+                    if any(str(a).strip().casefold() in names_cf for a in acts if a):
+                        actor_matched.add(k)
+                for k, akey in c.execute("SELECT canonical_key,actor_key FROM radar_items WHERE user_id=? AND kind='actor'", (uid,)):
+                    if k not in actor_matched and str(akey or "").strip().casefold() in names_cf:
+                        actor_matched.add(k)
+                for k, mj in c.execute("SELECT canonical_key,meta_json FROM subscription_pool_items WHERE user_id=?", (uid,)):
+                    if k in actor_matched or not mj:
+                        continue
+                    try:
+                        meta = json.loads(mj)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(meta, dict):
+                        continue
+                    m_acts = [a for a in (meta.get("actors") or []) if isinstance(a, str)]
+                    if isinstance(meta.get("actor_name"), str) and meta["actor_name"]:
+                        m_acts.append(meta["actor_name"])
+                    if any(a.strip().casefold() in names_cf for a in m_acts):
+                        actor_matched.add(k)
+                        continue
+                    if sub_names:
+                        title_cf = str(meta.get("title") or "").casefold()
+                        if title_cf and any(n in title_cf for n in sub_names):
+                            actor_matched.add(k)
+            self.matches = actor_matched if self.matches is None else (self.matches & actor_matched)
         where = " WHERE user_id=?" + (" AND canonical_key=?" if only else "")
         args = (uid, only) if only else (uid,)
         choices = {row["canonical_key"]: row for row in c.execute(
             "SELECT canonical_key,item_id,version FROM work_decisions" + where, args)}
         archived = {k: (t, bool(h)) for k, t, h in c.execute(
             "SELECT canonical_key,created_at,historical FROM personal_works" + where + " AND reused=0", args)}
+        # A new edition on an older work is fresh in its source. It must not
+        # change the library's original date, or the time of the user's choice.
+        incoming = {}
+        for key, moment, backlog, outcome in c.execute(
+                "SELECT e.canonical_key,e.changed,e.historical,e.outcome FROM work_sync_entries e "
+                "JOIN work_sync_sources s USING(scope) WHERE s.user_id=? AND e.outcome IN "
+                "('visible','tracking','owned')"+(" AND e.canonical_key=?" if only else "")+
+                " ORDER BY e.historical DESC,e.changed", args):
+            from server.ingest.source_changes import stamp
+            incoming[key] = (stamp(moment), bool(backlog), outcome)
         ignored = {x[0] for x in c.execute("SELECT canonical_key FROM tombstone_ledger" + where, args)}
         by_work = defaultdict(list)
         for row in c.execute(
-            "SELECT id,canonical_key,decision,channel,updated_at FROM subscription_pool_items" + where, args,
+            "SELECT id,canonical_key,decision,channel,updated_at,meta_json FROM subscription_pool_items" + where, args,
         ):
             if row["canonical_key"] not in denied:
                 by_work[row["canonical_key"]].append(row)
+        radar_folded = {}
+        radar_promoted = set()
+        for rkey, rstate, rmeta in c.execute(
+            "SELECT canonical_key,state,meta_json FROM radar_items" + where
+            + " AND state IN ('folded_compilation','promoted_regular','legit')", args,
+        ):
+            if rstate in ("promoted_regular", "legit"):
+                radar_promoted.add(rkey)
+            elif rstate == "folded_compilation" and rkey not in radar_folded:
+                try:
+                    radar_folded[rkey] = str(json.loads(rmeta or "{}").get("noise_reason") or "合集/特典")
+                except (TypeError, ValueError):
+                    radar_folded[rkey] = "合集/特典"
+        review_meta_by_key = {}
+        for k, fj in c.execute("SELECT canonical_key,fields_json FROM personal_works" + where, args):
+            try:
+                review_meta_by_key[k] = json.loads(fj or "{}")
+            except (TypeError, ValueError):
+                pass
+        for k, dj in c.execute("SELECT canonical_key,data_json FROM work_review_cache" + where, args):
+            try:
+                d = json.loads(dj or "{}")
+            except (TypeError, ValueError):
+                continue
+            cur_d = review_meta_by_key.get(k) or {}
+            review_meta_by_key[k] = {
+                "title": cur_d.get("title") or d.get("title") or "",
+                "runtime_sec": max(int(cur_d.get("runtime_sec") or 0), int(d.get("runtime_sec") or 0)),
+                "actors": cur_d.get("actors") if len(cur_d.get("actors") or []) >= len(d.get("actors") or []) else (d.get("actors") or []),
+                "tags": list(dict.fromkeys([*(cur_d.get("tags") or []), *(d.get("tags") or [])])),
+            }
+        from server.ai.search_and_curate import detect_noise
         look_up = {key for key, rows in by_work.items() if key not in choices and key not in ignored
                    and all(r["decision"] in REVIEW for r in rows)}
         active = plugin.review_history(uid, look_up) if plugin and look_up else {}
@@ -206,6 +296,7 @@ class WorkIndex:
                     best = chosen
             state = best["decision"]
             previous = old.get(key, "")
+            noise_reason = ""
             if key in ignored or previous == "ignored":
                 state = "tombstoned"
             elif previous in ("queued", "verify"):
@@ -213,10 +304,49 @@ class WorkIndex:
             elif previous == "uncertain":
                 state = "needs_review"
                 self.issues += 1
+            elif state in REVIEW and key not in choices and key not in radar_promoted:
+                if key in radar_folded:
+                    noise_reason = radar_folded[key]
+                else:
+                    rm = review_meta_by_key.get(key) or {}
+                    p_title = ""
+                    p_rt = int(rm.get("runtime_sec") or 0)
+                    p_actors = list(rm.get("actors") or [])
+                    p_tags = list(rm.get("tags") or [])
+                    for r in rows:
+                        try:
+                            pm = json.loads(r["meta_json"] or "{}")
+                        except (TypeError, ValueError):
+                            pm = {}
+                        if not isinstance(pm, dict):
+                            continue
+                        if not p_title and pm.get("title") and pm.get("title") != key:
+                            p_title = str(pm["title"])
+                        p_rt = max(p_rt, int(pm.get("runtime_sec") or 0))
+                        if len(pm.get("actors") or []) > len(p_actors):
+                            p_actors = list(pm["actors"])
+                        if pm.get("tags"):
+                            p_tags = list(dict.fromkeys([*p_tags, *pm["tags"]]))
+                    noise_reason = detect_noise(
+                        key, p_title or str(rm.get("title") or ""), p_rt // 60, p_tags, len(p_actors),
+                    )
+                if noise_reason:
+                    state = "folded_compilation"
             channels = {self.archive.source(r, {})[0] for r in rows}
             first, backlog = archived.get(key, ("", False))
-            entry = Group(key, rows, state, best["id"], channels, max(r["updated_at"] for r in rows),
-                          first, backlog, choice["version"] if choice else 0, previous)
+            updated = max(r["updated_at"] for r in rows)
+            if key in incoming:
+                event_at, is_history, outcome = incoming[key]
+                if not first or not is_history or backlog:
+                    first, backlog = event_at, is_history
+                    updated = event_at if backlog else max(event_at, updated)
+                if not choice and not previous and state in REVIEW:
+                    if outcome == "tracking":
+                        state = "wanted"
+                    elif outcome == "owned":
+                        state = "fulfilled"
+            entry = Group(key, rows, state, best["id"], channels, updated,
+                          first, backlog, choice["version"] if choice else 0, previous, noise_reason)
             self.groups[key] = entry
             self.counts[state] += 1
             for bucket in ("review", "recent", "history"):
@@ -224,7 +354,7 @@ class WorkIndex:
                     self.counts[bucket] += 1
             for ch in channels:
                 self.per_channel[ch][state] += 1
-        for name in ("review", "recent", "history", "wanted"):
+        for name in ("review", "recent", "history", "wanted", "folded_compilation"):
             self.counts.setdefault(name, 0)
 
     def view(self, channel="", state=""):

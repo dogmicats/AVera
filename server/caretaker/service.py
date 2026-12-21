@@ -11,9 +11,10 @@ from typing import Any
 
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
-from server.ai.subtitles import MIN_PLOT_LINES, SubtitlePlotService, is_auto_plot_split_eligible
+from server.ai.subtitles import MIN_PLOT_LINES, NATIVE_CN_TYPES, SubtitlePlotService, is_auto_plot_split_eligible
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.classifier import catalog_content_type
 from server.media.cloud_guard import get_cloud_mount_scope
 from server.scraper.engine import sanitize_diagnostics
 from server.scraper.quality import QualityVersionManager
@@ -150,6 +151,7 @@ def _result(job_id: str, stats: dict, fallback: str = "") -> str:
         return f"{n} 部影片有多个版本" if n else "没发现重复版本"
     if job_id == "ai_warmup":
         return _changes(stats, (("palettes_warmed", "提取配色", "部"), ("stills_indexed", "处理剧照", "张"),
+                                ("stills_tagged", "标注剧照", "张"),
                                 ("chapters_analyzed", "生成章节", "部")), "没有新增图片或章节")
     if job_id == "file_organizer" and "enabled_libraries" in stats:
         if not stats["enabled_libraries"]:
@@ -302,7 +304,7 @@ class CaretakerService:
                 "state, consecutive_failures, fix_hint, updated_at"
                 ") VALUES(?, ?, 'plugin', ?, 1, ?, ?, 'healthy', 0, ?, ?) "
                 "ON CONFLICT(job_id) DO UPDATE SET name=excluded.name, description=excluded.description, "
-                "sla_minutes=excluded.sla_minutes, fix_hint=excluded.fix_hint, updated_at=excluded.updated_at",
+                "fix_hint=excluded.fix_hint, updated_at=excluded.updated_at",
                 (job_id, name or f"{plugin_id}:{job_id}", description, schedule_mode, int(sla_minutes), fix_hint, now),
             )
 
@@ -327,15 +329,20 @@ class CaretakerService:
                     ),
                 )
 
-    def list_jobs(self) -> list[dict[str, Any]]:
+    def list_jobs(self, *, user_id=None) -> list[dict[str, Any]]:
+        from server.ingest import source_health
         self.evaluate_sla_watchdog()
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT * FROM caretaker_jobs ORDER BY CASE category WHEN 'builtin' THEN 0 ELSE 1 END, job_id ASC"
             ).fetchall()
+            sources = source_health.bindings(self.plugin_manager)
+            hidden = source_health.restricted(uconn, self.plugin_manager, user_id)
+            health = {r["job_id"]: source_health.status(uconn, sources[r["job_id"]], user_id, r)
+                      for r in rows if r["job_id"] in sources and r["job_id"] not in hidden}
         out = []
         for r in rows:
-            if not self._available(r):
+            if r["job_id"] in hidden or not self._available(r):
                 continue
             d = dict(r)
             d["enabled"] = bool(d["enabled"])
@@ -349,6 +356,14 @@ class CaretakerService:
             d["schedule_label"] = _schedule_label(d)
             d["can_run"] = d["category"] in ("builtin", "plugin")
             d["run_label"] = _RUN_LABELS.get(d["job_id"], "运行一次") if d["can_run"] else ""
+            if d["job_id"] in health:
+                d["health"] = data = health[d["job_id"]]
+                d["last_ok_at"] = data["source_ok_at"]
+                d["last_summary"] = data["message"]
+                d["can_run"] = source_health.may_sync(d, data)
+                d["run_label"] = "验证后同步" if data["status"] == "verification_required" else "立即同步"
+                if data["status"] not in ("ok", "expiring"):
+                    d["state"] = "degraded"
             out.append(d)
         return out
 
@@ -366,10 +381,11 @@ class CaretakerService:
             updates.append("enabled = ?")
             params.append(1 if enabled else 0)
         if schedule_mode is not None:
-            if schedule_mode not in ("immediate", "night_only", "manual"):
+            mode = "immediate" if str(schedule_mode).strip().lower() == "auto" else schedule_mode
+            if mode not in ("immediate", "night_only", "manual"):
                 raise ValueError("schedule_mode 仅支持 immediate / night_only / manual")
             updates.append("schedule_mode = ?")
-            params.append(schedule_mode)
+            params.append(mode)
         if sla_minutes is not None:
             updates.append("sla_minutes = ?")
             params.append(max(1, int(sla_minutes)))
@@ -384,19 +400,209 @@ class CaretakerService:
         return {"ok": True, "job_id": job_id}
 
     def scan_actor_dedupe_candidates(self) -> list[dict[str, Any]]:
+        """Detect duplicate actors across BOTH rule-pack alias maps AND mutual/recorded aliases_json."""
         amap = self.rules.actor_alias_map()
         with self.db.catalog_db() as cconn:
-            rows = cconn.execute("SELECT id, canonical_name, aliases_json FROM actors ORDER BY id ASC").fetchall()
-        by_target: dict[str, list[str]] = {}
+            rows = cconn.execute(
+                "SELECT a.id, a.canonical_name, a.aliases_json, a.avatar_path, "
+                "(SELECT COUNT(*) FROM item_actors ia WHERE ia.actor_id = a.id) AS work_cnt "
+                "FROM actors a ORDER BY a.id ASC"
+            ).fetchall()
+
+        names_by_low: dict[str, str] = {str(r["canonical_name"]).casefold(): str(r["canonical_name"]) for r in rows}
+        meta_by_name: dict[str, tuple[int, int, int]] = {
+            str(r["canonical_name"]): (
+                int(r["work_cnt"] or 0),
+                1 if str(r["avatar_path"] or "").strip() else 0,
+                -int(r["id"]),
+            )
+            for r in rows
+        }
+
+        parent: dict[str, str] = {str(r["canonical_name"]): str(r["canonical_name"]) for r in rows}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: str, b: str) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        # 1. Static rule-pack alias links
+        by_rule: dict[str, list[str]] = {}
         for r in rows:
             nm = str(r["canonical_name"])
             target = amap.get(nm.lower(), nm)
-            by_target.setdefault(target, []).append(nm)
-        return [
-            {"target": target, "duplicates": [n for n in names if n != target], "total_variants": len(names)}
-            for target, names in by_target.items()
-            if len(names) > 1
-        ]
+            by_rule.setdefault(target, []).append(nm)
+        for group in by_rule.values():
+            for nm in group[1:]:
+                union(group[0], nm)
+
+        # 2. Recorded aliases_json links between existing actor rows
+        for r in rows:
+            nm = str(r["canonical_name"])
+            try:
+                als = json.loads(r["aliases_json"] or "[]")
+            except Exception:
+                als = []
+            for a in als:
+                other = names_by_low.get(str(a or "").strip().casefold())
+                if other and other != nm:
+                    union(nm, other)
+
+        clusters: dict[str, list[str]] = {}
+        for r in rows:
+            nm = str(r["canonical_name"])
+            clusters.setdefault(find(nm), []).append(nm)
+
+        out: list[dict[str, Any]] = []
+        for group in clusters.values():
+            if len(group) <= 1:
+                continue
+            # Prefer rule-pack target if present in cluster; otherwise pick actor with most works / avatar / earliest id
+            rule_targets = [amap.get(n.lower()) for n in group if amap.get(n.lower()) in group]
+            if rule_targets:
+                target = rule_targets[0]
+            else:
+                target = max(group, key=lambda n: meta_by_name.get(n, (0, 0, 0)))
+            out.append({
+                "target": target,
+                "duplicates": [n for n in group if n != target],
+                "total_variants": len(group),
+            })
+        return out
+
+    def repair_concatenated_and_alias_actors(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Safely split space-concatenated CJK co-star rows (e.g. GIGA scrape bug) and merge alias-linked duplicates."""
+        import re as _re
+
+        cjk_tok = _re.compile(r"^[\u3040-\u30ff\u3400-\u9fff々ー]{2,10}$")
+        split_actions: list[dict[str, Any]] = []
+        now = utc_now_iso()
+
+        with self.db.catalog_db() as cconn:
+            all_rows = cconn.execute("SELECT id, canonical_name, aliases_json FROM actors ORDER BY id ASC").fetchall()
+            existing_low = {str(r["canonical_name"]).casefold() for r in all_rows}
+            alias_low: set[str] = set()
+            for r in all_rows:
+                try:
+                    for a in json.loads(r["aliases_json"] or "[]"):
+                        alias_low.add(str(a or "").strip().casefold())
+                except Exception:
+                    pass
+            known_low = existing_low | alias_low
+
+            for r in all_rows:
+                raw_name = str(r["canonical_name"] or "").strip()
+                if " " not in raw_name and "\u3000" not in raw_name:
+                    continue
+                parts = [p.strip() for p in _re.split(r"[\s\u3000]+", raw_name) if p.strip()]
+                if len(parts) < 2 or len(parts) > 6:
+                    continue
+                if not all(cjk_tok.match(p) for p in parts):
+                    continue
+                # Safety guardrail: only auto-split when at least one part already matches a known actor/alias
+                # (prevents splitting legitimate 2-part CJK stage names like "蒼井 そら" into unknown fragments)
+                if not any(p.casefold() in known_low for p in parts):
+                    continue
+                split_actions.append({"actor_id": int(r["id"]), "raw": raw_name, "parts": parts})
+                if dry_run:
+                    continue
+
+                part_ids: list[tuple[int, str]] = []
+                for p in parts:
+                    prow = cconn.execute(
+                        "SELECT id, canonical_name FROM actors WHERE lower(canonical_name) = lower(?) LIMIT 1",
+                        (p,),
+                    ).fetchone()
+                    if prow is None:
+                        ahits = cconn.execute(
+                            "SELECT a.id, a.canonical_name, a.aliases_json, "
+                            "(SELECT COUNT(*) FROM item_actors ia WHERE ia.actor_id = a.id) AS work_cnt "
+                            "FROM actors a WHERE a.aliases_json LIKE ? ORDER BY work_cnt DESC, a.id ASC",
+                            (f'%"{p}"%',),
+                        ).fetchall()
+                        for cand in ahits:
+                            try:
+                                als = json.loads(cand["aliases_json"] or "[]")
+                            except Exception:
+                                als = []
+                            if any(str(a).strip().casefold() == p.casefold() for a in als):
+                                prow = cand
+                                break
+                    if prow is None:
+                        cconn.execute("INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?,?)", (p, now))
+                        prow = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name = ?", (p,)).fetchone()
+                    if prow:
+                        part_ids.append((int(prow["id"]), str(prow["canonical_name"])))
+
+                linked_items = cconn.execute(
+                    "SELECT item_id FROM item_actors WHERE actor_id = ?", (int(r["id"]),)
+                ).fetchall()
+                item_ids = {int(x["item_id"]) for x in linked_items}
+                for f in cconn.execute(
+                    "SELECT id FROM catalog_items WHERE actors_json LIKE ?", (f'%"{raw_name}"%',)
+                ).fetchall():
+                    item_ids.add(int(f["id"]))
+
+                resolved_part_names = [nm for _, nm in part_ids]
+                for iid in item_ids:
+                    for pid, _ in part_ids:
+                        cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (iid, pid))
+                    frow = cconn.execute(
+                        "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+                        "FROM catalog_items WHERE id = ?",
+                        (iid,),
+                    ).fetchone()
+                    if frow:
+                        cur_acts = json.loads(frow["actors_json"] or "[]")
+                        new_acts: list[str] = []
+                        for a in cur_acts:
+                            if a == raw_name:
+                                new_acts.extend(resolved_part_names)
+                            else:
+                                new_acts.append(a)
+                        new_acts = list(dict.fromkeys(new_acts))
+                        cconn.execute(
+                            "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(new_acts, ensure_ascii=False), now, iid),
+                        )
+                        cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (iid,))
+                        cconn.execute(
+                            "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)",
+                            (
+                                iid, frow["canonical_key"] or "", frow["number"] or "",
+                                frow["title"] or "", frow["plot"] or "", " ".join(new_acts),
+                                " ".join(json.loads(frow["tags_json"] or "[]")),
+                                frow["studio"] or "", frow["series"] or "",
+                            ),
+                        )
+                cconn.execute("DELETE FROM actors WHERE id = ?", (int(r["id"]),))
+
+        candidates = self.scan_actor_dedupe_candidates()
+        merged_actions: list[dict[str, Any]] = []
+        for cand in candidates:
+            target = cand["target"]
+            for dup in cand["duplicates"]:
+                if dry_run:
+                    merged_actions.append({"source": dup, "target": target, "dry_run": True})
+                else:
+                    res = self.merge_actor_duplicates(dup, target)
+                    merged_actions.append({"source": dup, "target": target, "updated_films": res["updated_films"]})
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "split_count": len(split_actions),
+            "split_actions": split_actions,
+            "merged_count": len(merged_actions),
+            "merged_actions": merged_actions,
+        }
 
     def merge_actor_duplicates(self, source_name: str, target_name: str) -> dict[str, Any]:
         """Reversible lossless actor merge updating catalog_items, item_actors, catalog_fts & user.db actor assets (P1-1)."""
@@ -537,16 +743,51 @@ class CaretakerService:
 
     def refresh_creator_trends(self, *, visual_limit: int = 12) -> dict[str, Any]:
         visuals = self.creator_visuals
+        live_ingested = 0
+        live_report: dict[str, Any] = {}
         with visuals.batch_warmup() if visuals else nullcontext([]) as keys:
+            # 1. Built-in live public release/seeder trend aggregator (works out of the box, zero fake fixture!)
+            try:
+                from server.domains.creator_trends_live import fetch_live_creator_trends
+                from server.domains.creators import ingest_creator_trends
+
+                live = fetch_live_creator_trends(getattr(self, "proxy_router", None), db=self.db)
+                live_items = live.get("items") or []
+                if live_items:
+                    ing = ingest_creator_trends(
+                        self.db,
+                        live_items,
+                        source_name="全网实时热度",
+                        source_kind="live_trend",
+                        source_plugin="builtin_live_trends",
+                        visuals=visuals,
+                    )
+                    live_ingested = int(ing.get("ingested") or len(live_items))
+                    live_report = {
+                        "source": "全网实时热度",
+                        "feeds_fetched": live.get("feeds_fetched", 0),
+                        "releases_scanned": live.get("releases_scanned", 0),
+                        "ingested": live_ingested,
+                    }
+            except Exception:
+                pass
+            # 2. Also run any plugin-contributed creator trend providers
             result = self.plugin_manager.run_creator_trend_providers() if self.plugin_manager else {
                 "ok": True, "plugins_run": 0, "ingested": 0, "source_reports": [],
             }
+            if live_report:
+                result = {
+                    **result,
+                    "ingested": int(result.get("ingested") or 0) + live_ingested,
+                    "source_reports": [live_report, *(result.get("source_reports") or [])],
+                }
         queued = 0
         if visuals and visual_limit > 0:
             with self.db.user_db() as conn:
                 keys.extend(r[0] for r in conn.execute(
                     "SELECT canonical_key FROM creator_discover_entries WHERE dismissed=0 "
-                    "ORDER BY visuals_updated_at,trend_score DESC,canonical_key"
+                    "ORDER BY CASE WHEN source_kind IN ('live_trend','plugin') THEN 0 ELSE 1 END, "
+                    "visuals_updated_at, trend_score DESC, canonical_key"
                 ))
             queued = visuals.schedule_warmup(keys, limit=visual_limit)
         return {**result, "visuals_queued": queued}
@@ -591,19 +832,24 @@ class CaretakerService:
         stats: dict[str, Any] = {}
 
         if job_id == "subtitle_backfill":
+            from server.domains.queue_scope import auto_queue_eligible_keys
+
             cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+            eligible_keys = auto_queue_eligible_keys(self.db)
             cursor = self._get_job_cursor(job_id)
-            batch_size = 50
-            max_online_attempts = 8
+            batch_size = 80
+            max_online_attempts = 25
+            with self.db.user_db() as uconn:
+                cooldown_map = self.subtitles._subtitle_cooldown_map(uconn)
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
-                    "SELECT id, canonical_key FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    "SELECT id, canonical_key, content_type FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT ?",
                     (cursor, batch_size),
                 ).fetchall()
                 if not rows and cursor > 0:
                     cursor = 0
                     rows = cconn.execute(
-                        "SELECT id, canonical_key FROM catalog_items ORDER BY id ASC LIMIT ?",
+                        "SELECT id, canonical_key, content_type FROM catalog_items ORDER BY id ASC LIMIT ?",
                         (batch_size,),
                     ).fetchall()
             next_cursor = int(rows[-1]["id"]) if rows else 0
@@ -611,10 +857,20 @@ class CaretakerService:
             extracted_n = 0
             online_matched_n = 0
             online_attempts = 0
+            skipped_unowned = 0
+            skipped_cooldown = 0
             for r in rows:
                 if stop_event is not None and stop_event.is_set():
                     return interrupted
-                ck = r["canonical_key"]
+                ck = str(r["canonical_key"])
+                if ck not in eligible_keys:
+                    skipped_unowned += 1
+                    continue
+                if catalog_content_type(r["content_type"]) in NATIVE_CN_TYPES:
+                    continue
+                if ck in cooldown_map:
+                    skipped_cooldown += 1
+                    continue
                 # Strictly skips cloud_mount libraries (`include_cloud=False`) to prevent CD2/115 QPS spikes
                 subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
                 if subs:
@@ -642,6 +898,23 @@ class CaretakerService:
                             online_matched_n += 1
                             found_n += 1
                             details.append({"canonical_key": ck, "action": "online_matched", "provider": mres.get("provider", "")})
+                        else:
+                            reason_code = str((mres or {}).get("reason_code") or "")
+                            if not reason_code:
+                                reason_txt = str((mres or {}).get("reason") or "")
+                                if "综合分" in reason_txt or "未达" in reason_txt or "分线" in reason_txt:
+                                    reason_code = "low_score"
+                                elif "no_candidate" in reason_txt or "暂无" in reason_txt:
+                                    reason_code = "no_candidates"
+                            if reason_code in ("no_candidates", "low_score"):
+                                with self.db.user_db() as uconn:
+                                    self.subtitles._record_miss_cooldown(
+                                        uconn, ck,
+                                        reason_code=reason_code,
+                                        error=str((mres or {}).get("error") or (mres or {}).get("reason") or ""),
+                                        best_candidate=(mres or {}).get("best_candidate"),
+                                        days=14,
+                                    )
                     except Exception:
                         pass
             if stop_event is not None and stop_event.is_set():
@@ -653,6 +926,7 @@ class CaretakerService:
                 "extracted_soft_sub": extracted_n,
                 "online_matched": online_matched_n,
                 "skipped_cloud_libraries": len(cloud_keys),
+                "skipped_cooldown": skipped_cooldown,
                 "cursor_id": next_cursor,
             }
 
@@ -804,10 +1078,11 @@ class CaretakerService:
 
                 # Step A: If missing vertical poster OR currently using a temporary fanart crop, try AVera's own
                 # scraper first to backfill an official vertical poster (gentle batch cap)!
-                if (not p or is_temp_crop) and r["can_scrape"] and self.scraper is not None and scraper_attempts < max_scraper_attempts:
+                scraper_obj = getattr(self, "scraper", None)
+                if (not p or is_temp_crop) and r["can_scrape"] and scraper_obj is not None and scraper_attempts < max_scraper_attempts:
                     scraper_attempts += 1
                     try:
-                        sres = self.scraper.scrape_number(ck, use_cache=True, persist=False)
+                        sres = scraper_obj.scrape_number(ck, use_cache=True, persist=False)
                         off_url = str((sres.get("merged") or {}).get("poster_url") or "").strip() if sres.get("ok") else ""
                         if off_url and off_url.startswith(("http://", "https://")):
                             from server.media.media_optimizer import WEBP_MAX_EDGE, WEBP_QUALITY, transcode_image_to_webp
@@ -909,8 +1184,22 @@ class CaretakerService:
                 if p and not p.startswith(("http://", "https://")) and Path(p).is_file():
                     local_ok += 1
                 else:
-                    needs_polish += 1
-                    details.append({"canonical_key": ck, "status": "missing_local_crop"})
+                    # Step C: Smart multi-frame local fallback cover for coverless local non-cloud works (e.g. cn_selfie / comic_3d)
+                    mexp = getattr(self, "media_exp", None)
+                    tc_ok = False
+                    if mexp is not None and not p and not fanart:
+                        try:
+                            tc_path = mexp.ensure_temp_cover(ck)
+                            if tc_path is not None and tc_path.is_file():
+                                tc_ok = True
+                                polished_n += 1
+                                local_ok += 1
+                                details.append({"canonical_key": ck, "action": "temp_frame_cover", "poster_path": tc_path.name})
+                        except Exception:
+                            pass
+                    if not tc_ok:
+                        needs_polish += 1
+                        details.append({"canonical_key": ck, "status": "missing_local_crop"})
             affected = polished_n
             stats = {
                 "polished": polished_n,
@@ -937,7 +1226,10 @@ class CaretakerService:
             details = [{"canonical_key": g["canonical_key"], "reclaimable_bytes": g["reclaimable_bytes"]} for g in scan["groups"][:10]]
 
         elif job_id == "ai_warmup":
+            from server.domains.queue_scope import auto_queue_eligible_keys
+
             w_pal = self.palettes.warm_missing(limit=40)
+            eligible_keys = auto_queue_eligible_keys(self.db)
             cursor = self._get_job_cursor(job_id)
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
@@ -952,43 +1244,66 @@ class CaretakerService:
             next_cursor = int(rows[-1]["id"]) if rows else 0
             stills_n = 0
             chapters_n = 0
+            cpol = self.subtitles.get_chapters_policy()
+            chapters_backfill_on = cpol.get("warm_mode") == "backfill"
+            ignore_window = not bool(cpol.get("offpeak_only", False))
             llm = getattr(self.subtitles, "llm", None)
-            llm_ok = bool(llm and llm.is_configured("plot_split") and not llm.cfg.paused and not llm._circuit_tripped)
-            existing_ch_cks: set[str] = set()
+            llm_ok = bool(
+                chapters_backfill_on
+                and llm
+                and llm.is_configured("plot_split")
+                and not llm.cfg.paused
+                and not llm._circuit_tripped
+            )
+            skip_ch_cks: set[str] = set()
             if llm_ok and rows:
                 with self.db.user_db() as uconn:
-                    existing_ch_cks = {
-                        str(x[0])
-                        for x in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'").fetchall()
-                    }
+                    done_ok, no_plot, no_sub_recent = self.subtitles._chapters_cooldown_keys(uconn)
+                    skip_ch_cks = done_ok | no_plot | no_sub_recent
             for r in rows:
                 if stop_event is not None and stop_event.is_set():
                     return interrupted
                 ck = str(r["canonical_key"])
+                if ck not in eligible_keys:
+                    continue
                 res = self.vision.index_item_stills(ck)
                 stills_n += int(res.get("indexed") or 0)
-                # Historical chapter backfill cursor (bounded to 5/run; strictly skips unconfigured/tripped LLM; NEVER pre-runs Story Mode!)
-                if (llm_ok and chapters_n < 5 and ck not in existing_ch_cks
+                # Historical chapter backfill cursor (bounded to 8/run when chapters_backfill_policy.warm_mode == 'backfill'; NEVER pre-runs Story Mode!)
+                if (llm_ok and chapters_n < 8 and ck not in skip_ch_cks
                         and is_auto_plot_split_eligible(r["content_type"])):
                     try:
                         cues, _sha, _ao = self.subtitles.load_cues(ck)
                         if len(cues) >= MIN_PLOT_LINES:
-                            cres = self.subtitles.analyze_chapters(ck, ignore_window=False)
+                            cres = self.subtitles.analyze_chapters(ck, ignore_window=ignore_window)
                             if cres.get("fuse_tripped"):
                                 llm_ok = False
                             elif cres.get("ok") and cres.get("status") == "ok":
                                 chapters_n += 1
-                                existing_ch_cks.add(ck)
+                                skip_ch_cks.add(ck)
                                 details.append({"canonical_key": ck, "action": "chapters_analyzed"})
                     except LLMFuseTrippedError:
                         llm_ok = False
                     except Exception:
                         pass
             affected = int(w_pal["warmed"]) + stills_n + chapters_n
+            tagged_n = 0
+            try:
+                from server.ai.gallery import tagger as gallery_tagger
+
+                tag_res = gallery_tagger.tag_existing_stills(
+                    db=self.db, vision=self.vision, assets_dir=self.vision.assets_dir,
+                    limit=400, stop_event=stop_event,
+                )
+                tagged_n = int(tag_res.get("tagged") or 0) if tag_res.get("ok") else 0
+            except Exception:
+                tagged_n = 0
+            affected += tagged_n
             stats = {
                 "palettes_warmed": w_pal["warmed"],
                 "stills_indexed": stills_n,
+                "stills_tagged": tagged_n,
                 "chapters_analyzed": chapters_n,
+                "chapters_warm_mode": cpol.get("warm_mode"),
                 "cursor_id": next_cursor,
             }
 
@@ -1039,7 +1354,11 @@ class CaretakerService:
 
         elif self.plugin_manager is not None and self.plugin_manager.has_schedule(job_id):
             try:
-                pres = self.plugin_manager.run_schedule(job_id)
+                pres = (self.plugin_manager.run_schedule(job_id, stop_event=stop_event) if stop_event is not None
+                        else self.plugin_manager.run_schedule(job_id))
+                if pres.get("busy") or pres.get("interrupted"):
+                    return {"ok": False, "job_id": job_id, "interrupted": bool(pres.get("interrupted")),
+                            "summary": "本次同步已在处理中。" if pres.get("busy") else interrupted["summary"]}
                 if pres.get("ok") is False or pres.get("status") in ("failed", "error"):
                     return self._plugin_failed(job_id, started)
                 affected = int(pres.get("affected") or pres.get("inserted_new") or 0)
@@ -1403,10 +1722,12 @@ class CaretakerService:
             "mcp_hint": "可直接发给连接了 AVera MCP 的 AI 助手，执行诊断与配置自愈。",
         }
 
-    def get_digest(self) -> dict[str, Any]:
+    def get_digest(self, *, user_id=None) -> dict[str, Any]:
         """Calm Caretaker Digest Card + detail runs + open incidents (DESIGN_CARETAKER_ECOSYSTEM.md §1.3)."""
-        jobs = self.list_jobs()
+        from server.ingest import source_health
+        jobs = self.list_jobs(user_id=user_id)
         with self.db.user_db() as uconn:
+            hidden = source_health.restricted(uconn, self.plugin_manager, user_id)
             runs = [
                 dict(r)
                 for r in uconn.execute("SELECT * FROM caretaker_runs ORDER BY id DESC LIMIT 12").fetchall()
@@ -1417,6 +1738,8 @@ class CaretakerService:
                     "SELECT * FROM caretaker_incidents WHERE status = 'open' ORDER BY id DESC LIMIT 20"
                 ).fetchall()
             ]
+        runs = [r for r in runs if r["job_id"] not in hidden]
+        incidents = [i for i in incidents if i["job_id"] not in hidden]
         by_key = {job["job_id"]: job for job in jobs}
         for inc in incidents:
             inc["actionable_fixes"] = json.loads(inc.pop("actionable_fixes", "[]") or "[]")

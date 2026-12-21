@@ -20,7 +20,7 @@ import httpx
 from server.plugins.site_adapters import sites
 
 from server.config import ProxyRouter
-from server.db.canonical import extract_version_tags, normalize_number
+from server.db.canonical import code_matches_text, code_search_variants, extract_version_tags, normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.scraper.quality import quality_score_of
 
@@ -106,7 +106,7 @@ def parse_javdb_magnets_html(html: str, target_canonical_key: str) -> list[str]:
             suffix_tags.append("HD")
         if ("破解" in tags_txt or "无码" in tags_txt or "無碼" in tags_txt) and not re.search(r"(-U|破解|无码|UC)", name, re.I):
             suffix_tags.append("破解")
-        if ck.replace("-", "").upper() not in re.sub(r"[^A-Za-z0-9]", "", name).upper():
+        if not code_matches_text(ck, name):
             name = f"{ck} {name}".strip()
         if suffix_tags:
             name = f"{name} [{' '.join(suffix_tags)}]"
@@ -140,7 +140,7 @@ def parse_javbus_ajax_magnets_html(html: str, target_canonical_key: str) -> list
             suffix_tags.append("中字")
         if ("高清" in row_txt or "HD" in row_txt.upper()) and "HD" not in name.upper() and "1080" not in name:
             suffix_tags.append("HD")
-        if ck.replace("-", "").upper() not in re.sub(r"[^A-Za-z0-9]", "", name).upper():
+        if not code_matches_text(ck, name):
             name = f"{ck} {name}".strip()
         if suffix_tags:
             name = f"{name} [{' '.join(suffix_tags)}]"
@@ -155,6 +155,15 @@ def parse_javbus_ajax_magnets_html(html: str, target_canonical_key: str) -> list
     return out
 
 
+def _resource_tags(fname: str) -> list[str]:
+    tags = list(extract_version_tags(fname))
+    if ("中字" in fname or "字幕" in fname) and "中字" not in tags:
+        tags.append("中字")
+    if ("破解" in fname or "无码" in fname) and "破解" not in tags:
+        tags.append("破解")
+    return tags
+
+
 def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[str, Any]]:
     """Extract, validate, denoise, and rank Magnet & ED2K links matching `target_canonical_key`."""
     ck = normalize_number(target_canonical_key)
@@ -163,18 +172,20 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
     seen: set[str] = set()
     seen_btih: set[str] = set()
 
+    position = {}
     for m in _ED2K_RE.finditer(raw_text or ""):
         uri = m.group(0)
         if uri in seen:
             continue
         fname = unquote(m.group(1))
         fsize = int(m.group(2))
-        if fsize < MIN_VIDEO_BYTES:
+        if fsize < MIN_VIDEO_BYTES or fname.lower().endswith((".exe", ".bat", ".apk", ".scr", ".url")):
             continue
-        if compact and compact not in re.sub(r"[^A-Za-z0-9]", "", fname).upper():
+        if compact and not code_matches_text(ck, fname):
             continue
         seen.add(uri)
-        vtags = extract_version_tags(fname)
+        position[uri] = m.start()
+        vtags = _resource_tags(fname)
         sc, lbl = quality_score_of(vtags, fsize)
         badges = sorted(set(vtags + ["ED2K"]))
         out.append(_format_link_entry({
@@ -183,7 +194,7 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
             "uri": uri,
             "file_size": fsize,
             "badges": badges,
-            "quality_score": sc + 20,  # Slight tie-break for direct ED2K 115-friendly links
+            "quality_score": sc,
             "quality_label": lbl,
         }))
 
@@ -201,15 +212,12 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
         fsize = int(xl_m.group(1)) if xl_m else 0
         if fsize and fsize < MIN_VIDEO_BYTES:
             continue
-        if dn_m and compact and compact not in re.sub(r"[^A-Za-z0-9]", "", fname).upper():
+        if dn_m and compact and not code_matches_text(ck, fname):
             continue
         seen.add(uri)
         seen_btih.add(btih)
-        vtags = extract_version_tags(fname)
-        if ("中字" in fname or "字幕" in fname) and "中字" not in vtags:
-            vtags.append("中字")
-        if ("破解" in fname or "无码" in fname) and "破解" not in vtags:
-            vtags.append("破解")
+        position[uri] = m.start()
+        vtags = _resource_tags(fname)
         sc, lbl = quality_score_of(vtags, fsize)
         badges = sorted(set(vtags + ["Magnet"]))
         out.append(_format_link_entry({
@@ -222,7 +230,7 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
             "quality_label": lbl,
         }))
 
-    out.sort(key=lambda x: (-x["quality_score"], -x["file_size"]))
+    out.sort(key=lambda x: (-x["quality_score"], -x["file_size"], position[x["uri"]]))
     return out
 
 
@@ -282,14 +290,16 @@ def _feed_resources(text: str, *, series_metadata: bool = False) -> list[dict[st
         uri = fields.get("magneturl") or fields.get("magnet")
         if not uri and fields.get("infohash"):
             uri = "magnet:?xt=urn:btih:" + fields["infohash"]
-        if not uri:
-            body = html.unescape(fields.get("description", ""))
-            match = _MAGNET_RE.search(body) or _ED2K_RE.search(body)
-            uri = match[0] if match else fields.get("url") or fields.get("link")
-        item = {"title": title, "uri": uri, "size": size}
-        if series_metadata:
-            item.update({k: fields[k] for k in ("series", "rank", "season", "episode") if k in fields})
-        out.append(item)
+        body = html.unescape(fields.get("description", ""))
+        matches = [m for pattern in (_ED2K_RE, _MAGNET_RE) for m in pattern.finditer(body)]
+        resources = [uri, *(m[0] for m in sorted(matches, key=lambda m: m.start())),
+                     fields.get("url"), fields.get("link")]
+        direct = list(dict.fromkeys(v for v in resources if v and v.lower().startswith(("ed2k:", "magnet:"))))
+        for value in direct[:96] or [fields.get("url") or fields.get("link")]:
+            item = {"title": title, "uri": value, "size": size if len(direct) <= 1 else ""}
+            if series_metadata:
+                item.update({k: fields[k] for k in ("series", "rank", "season", "episode") if k in fields})
+            out.append(item)
     return out
 
 
@@ -355,10 +365,21 @@ class ResourceSnifferService:
         self.db = db
         self.proxy_router = proxy_router
         self._transport = transport
+        self._plugin_sniffers: dict[str, dict[str, Any]] = {}
+
+    def register_plugin_sniffer(self, source_id: str, fn: Any, *, name: str = "") -> None:
+        sid = str(source_id or "").strip()
+        if not sid or not callable(fn):
+            raise ValueError("插件资源嗅探源需要有效的 source_id 和可调用函数")
+        self._plugin_sniffers[sid] = {"source_id": sid, "name": name or sid, "fn": fn}
+
+    def unregister_plugin_sniffer(self, source_id: str) -> None:
+        self._plugin_sniffers.pop(str(source_id or "").strip(), None)
 
     def sniff_creator_resources(
         self, creator_name: str, *, aliases: list[str] | None = None, handles: list[str] | None = None,
         kind: str = "cn_selfie", limit: int = 20, plugin_manager: Any = None,
+        allow_public_fallback: bool = False,
     ) -> dict[str, Any]:
         limit = max(1, min(100, int(limit)))
         unique: dict[str, str] = {}
@@ -428,8 +449,17 @@ class ResourceSnifferService:
             row = conn.execute(
                 "SELECT value_json FROM app_settings WHERE key='creator_sniff_indexers' AND is_secret=0"
             ).fetchone()
+        env_raw = os.getenv("AVERA_CREATOR_SNIFF_INDEXERS")
         try:
-            config = json.loads(row[0] if row else os.getenv("AVERA_CREATOR_SNIFF_INDEXERS", "[]"))
+            if row is not None:
+                config = json.loads(row[0])
+            elif env_raw is not None:
+                config = json.loads(env_raw)
+            elif allow_public_fallback:
+                # Explicit user-triggered search on a public creator or short-drama title.
+                config = ["sukebei"]
+            else:
+                config = []
         except (ValueError, TypeError):
             config = []
         view = sites(self.db)
@@ -526,7 +556,7 @@ class ResourceSnifferService:
                 for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', page, re.S | re.I):
                     href = card_m.group(1)
                     body_txt = _clean_html_text(card_m.group(2))
-                    if compact and compact in re.sub(r"[^A-Za-z0-9]", "", body_txt).upper():
+                    if compact and code_matches_text(ck, body_txt):
                         detail_href = href
                         break
                 if not detail_href:
@@ -594,7 +624,7 @@ class ResourceSnifferService:
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Active on-demand Magnet/ED2K sniffer (JavDB + JavBus AJAX + Sukebei RSS) with proxy & unreleased guard."""
-        if source and (extra_urls or source not in {"javdb", "javbus", "sukebei"}):
+        if source and (extra_urls or (source not in {"javdb", "javbus", "sukebei"} and source not in self._plugin_sniffers)):
             raise ValueError("不支持该来源。")
         ck = normalize_number(canonical_key) or canonical_key.strip().upper()
         rel = (release_date or self._lookup_release_date(ck) or "").strip()
@@ -657,22 +687,66 @@ class ResourceSnifferService:
 
         def lookup(key):
             try:
+                variants = code_search_variants(ck, max_variants=2) or [ck]
                 if key == "sukebei":
-                    return feed(view.url(key, f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(ck)}&c=2_2"))
+                    all_parts: list[str] = []
+                    last_check: dict[str, Any] = {"source": key, "status": 0}
+                    for vq in variants:
+                        parts, check = feed(view.url(key, f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(vq)}&c=2_2"))
+                        all_parts.extend(parts)
+                        last_check = check
+                        if len(variants) > 1 and parts and parse_resource_links("\n".join(parts), ck):
+                            break
+                    return all_parts, last_check
                 fn = self._sniff_javdb if key == "javdb" else self._sniff_javbus
-                return fn(ck, headers, timeout_sec)
+                mags, check = fn(variants[0], headers, timeout_sec)
+                if not mags and len(variants) > 1:
+                    alt_mags, alt_check = fn(variants[1], headers, timeout_sec)
+                    if alt_mags:
+                        return alt_mags, alt_check
+                return mags, check
             except Exception:
                 return [], {"source": key, "status": 0, "error": "没有读完这个来源。"}
 
+        def lookup_plugin(key: str) -> tuple[list[str], dict[str, Any]]:
+            spec = self._plugin_sniffers.get(key)
+            if not spec:
+                return [], {"source": key, "status": 0, "error": "插件来源未注册。"}
+            try:
+                raw = spec["fn"](ck)
+                lines: list[str] = []
+                for entry in (raw or []):
+                    if isinstance(entry, str) and entry.strip():
+                        lines.append(entry.strip())
+                    elif isinstance(entry, dict):
+                        link = str(entry.get("link") or entry.get("uri") or entry.get("url") or "").strip()
+                        if not link:
+                            continue
+                        title = str(entry.get("title") or entry.get("name") or "").strip()
+                        size = str(entry.get("size") or "").strip()
+                        if link.lower().startswith("magnet:?") and title and "dn=" not in link.lower():
+                            link = f"{link}&dn={quote_plus(title)}"
+                        lines.append(" ".join(p for p in (link, title, size) if p))
+                return lines, {"source": key, "status": 200, "found": len(lines)}
+            except Exception:
+                return [], {"source": key, "status": 0, "error": "插件来源暂时无法读取。"}
+
         # A slow or unavailable public directory must not consume the full request budget
         # before the other directories even start. Keep the original source order for scoring.
+        plugin_keys = list(self._plugin_sniffers.keys())
         if extra_urls:
             responses = [feed(url) for url in extra_urls]
         elif source:
-            responses = [lookup(source)]
+            responses = [lookup_plugin(source) if source in self._plugin_sniffers else lookup(source)]
         else:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                responses = list(pool.map(lookup, ("javdb", "javbus", "sukebei")))
+            all_keys = [("builtin", k) for k in ("javdb", "javbus", "sukebei")] + [("plugin", k) for k in plugin_keys]
+            with ThreadPoolExecutor(max_workers=min(6, max(3, len(all_keys)))) as pool:
+                responses = list(
+                    pool.map(
+                        lambda item: lookup(item[1]) if item[0] == "builtin" else lookup_plugin(item[1]),
+                        all_keys,
+                    )
+                )
         failed = []
         for payload, check in responses:
             blobs.extend(payload)
@@ -688,14 +762,50 @@ class ResourceSnifferService:
             source_plugin="active_sniffer",
             release_date=rel, user_id=user_id,
         )
-        all_items = self.list_resources(ck, limit=8, user_id=user_id)
+        all_items = self.list_resources(ck, limit=24, user_id=user_id)
+        checked_at = utc_now_iso()
+        if all_items:
+            sniff_status = "found"
+        elif sources_checked and len(failed) >= len(sources_checked):
+            sniff_status = "error"
+        else:
+            sniff_status = "empty"
+        self.record_sniff_check(user_id, ck, len(all_items), sniff_status, checked_at)
         return {
             **saved_res,
             "links": all_items,
             "items": all_items,
             "sources_checked": sources_checked,
             "failed_sources": failed,
+            "sniff_status": sniff_status,
+            "sniffed_at": checked_at,
         }
+
+    def record_sniff_check(
+        self,
+        user_id: int,
+        canonical_key: str,
+        found_count: int,
+        status: str,
+        checked_at: str | None = None,
+    ) -> None:
+        ck = normalize_number(canonical_key) or canonical_key.strip().upper()
+        if not ck:
+            return
+        now = checked_at or utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "CREATE TABLE IF NOT EXISTS pool_sniff_checks("
+                "user_id INTEGER NOT NULL, canonical_key TEXT NOT NULL, "
+                "checked_at TEXT NOT NULL, found_count INTEGER NOT NULL DEFAULT 0, "
+                "status TEXT NOT NULL DEFAULT 'empty', PRIMARY KEY(user_id, canonical_key))"
+            )
+            uconn.execute(
+                "INSERT INTO pool_sniff_checks(user_id, canonical_key, checked_at, found_count, status) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                "checked_at=excluded.checked_at, found_count=excluded.found_count, status=excluded.status",
+                (user_id, ck, now, max(0, int(found_count)), status),
+            )
 
     def ingest_links_for_item(
         self,
@@ -755,19 +865,27 @@ class ResourceSnifferService:
             "items": parsed[:8],
         }
 
-    def list_resources(self, canonical_key: str, *, limit: int = 8, user_id: int = 1) -> list[dict[str, Any]]:
+    def list_resources(self, canonical_key: str, *, limit: int = 24, user_id: int = 1) -> list[dict[str, Any]]:
         ck = normalize_number(canonical_key) or canonical_key
+        variants = list(dict.fromkeys([ck, *code_search_variants(ck, max_variants=3)]))
+        ph = ",".join("?" for _ in variants)
         with self.db.user_db() as uconn:
+            # Old rows included a protocol bonus. Re-evaluate only this work,
+            # before LIMIT, without rewriting saved resources or prior choices.
+            uconn.create_function("rank_resource", 2,
+                                  lambda name, size: quality_score_of(_resource_tags(name or ""), int(size or 0))[0])
             rows = uconn.execute(
-                "SELECT * FROM sniff_scoped WHERE user_id=? AND canonical_key=? "
-                "ORDER BY quality_score DESC, file_size DESC LIMIT ?",
-                (user_id, ck, limit),
+                f"SELECT * FROM sniff_scoped WHERE user_id=? AND canonical_key IN ({ph}) "
+                "ORDER BY rank_resource(title,file_size) DESC, file_size DESC, id LIMIT ?",
+                (user_id, *variants, limit),
             ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
             d.pop("user_id", None)
             d["badges"] = json.loads(d.pop("badges_json", "[]") or "[]")
+            d["quality_score"], d["quality_label"] = quality_score_of(
+                _resource_tags(d["title"] or ""), int(d["file_size"] or 0))
             out.append(_format_link_entry(d))
         return out
 

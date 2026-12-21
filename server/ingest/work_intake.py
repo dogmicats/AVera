@@ -30,23 +30,160 @@ def _rev(uid, row):
 
 
 def _sources(c, uid):
-    return c.execute("SELECT channel,origin,canonical_key FROM work_origins WHERE user_id=? "
+    return c.execute("SELECT channel,origin,canonical_key,last_seen FROM work_origins WHERE user_id=? "
                      "ORDER BY channel,origin,canonical_key", (uid,))
 
 
 def source_groups(c, uid, view):
     buckets = {}
-    for channel, label, key in _sources(c, uid):
+    for channel, label, key, last_seen in _sources(c, uid):
         group = view.groups.get(key)
         if not group or not group.matches("") or not works.text(label):
             continue
         pair = channel, label
         if pair not in buckets:
-            buckets[pair] = dict(key=source_key(uid, *pair), channel=channel, label=label, total=0, review=0)
+            buckets[pair] = dict(key=source_key(uid, *pair), channel=channel, label=label, total=0, review=0, last_seen="")
         data = buckets[pair]
         data["total"] += 1
         data["review"] += int(group.matches("review"))
+        if last_seen and str(last_seen) > data["last_seen"]:
+            data["last_seen"] = str(last_seen)
     return sorted(buckets.values(), key=lambda d: (-d["review"], -d["total"], d["label"], d["key"]))
+
+
+def _attach_sync_status(ctx, c, uid, feeds, view):
+    from server.ingest import source_health
+    if not feeds:
+        return source_health.feeds(c, ctx.plugins, uid, feeds, view)
+    u_row = c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
+    is_admin = bool(u_row and str(u_row["role"] or "") == "admin")
+
+    # Map plugin display name -> scheduled caretaker job (if any)
+    plugin_jobs_by_name = {}
+    sched_handlers = getattr(ctx.plugins, "_schedule_handlers", None) or {}
+    if sched_handlers:
+        by_pid = {}
+        for jid, meta in sched_handlers.items():
+            if meta.get("work_source"):
+                # Scoped subscriptions are attached by identity after this
+                # backwards-compatible lookup, never by a display-name match.
+                continue
+            pid = str(meta.get("plugin_id") or "")
+            if pid and pid not in by_pid:
+                by_pid[pid] = jid
+        if by_pid:
+            job_rows = {
+                r["job_id"]: dict(r)
+                for r in c.execute(
+                    "SELECT job_id,name,category,enabled,schedule_mode,sla_minutes,state,"
+                    "last_run_at,last_ok_at,last_summary,last_error FROM caretaker_jobs WHERE category='plugin'"
+                )
+            }
+            for r in c.execute("SELECT plugin_id,name FROM plugin_registry WHERE enabled=1"):
+                pid = str(r["plugin_id"] or "")
+                pname = str(r["name"] or "").strip()
+                jid = by_pid.get(pid)
+                if pname and jid and jid in job_rows:
+                    plugin_jobs_by_name[pname] = (pid, job_rows[jid])
+
+    # Map actor target_value (casefolded) -> radar_subscriptions + radar_checks row for this user
+    radar_subs = {}
+    has_checks = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_checks'").fetchone())
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_subscriptions'").fetchone():
+        if has_checks:
+            sql = (
+                "SELECT s.id,s.kind,s.target_value,"
+                "coalesce(rc.last_sync,'') AS last_sync,coalesce(rc.last_attempt,'') AS last_attempt,"
+                "coalesce(rc.last_status,'never') AS last_status,coalesce(rc.last_error,'') AS last_error,"
+                "coalesce(rc.last_fetched,0) AS last_fetched,coalesce(rc.last_added,0) AS last_added "
+                "FROM radar_subscriptions s LEFT JOIN radar_checks rc USING(user_id,kind,target_value) "
+                "WHERE s.user_id=? AND s.kind='actor'"
+            )
+        else:
+            sql = (
+                "SELECT id,kind,target_value,'' AS last_sync,'' AS last_attempt,'never' AS last_status,"
+                "'' AS last_error,0 AS last_fetched,0 AS last_added "
+                "FROM radar_subscriptions WHERE user_id=? AND kind='actor'"
+            )
+        for r in c.execute(sql, (uid,)):
+            tv = str(r["target_value"] or "").strip()
+            if tv:
+                radar_subs[tv.casefold()] = dict(r)
+    if has_checks:
+        for r in c.execute(
+            "SELECT 0 AS id,kind,target_value,coalesce(last_sync,'') AS last_sync,"
+            "coalesce(last_attempt,'') AS last_attempt,coalesce(last_status,'never') AS last_status,"
+            "coalesce(last_error,'') AS last_error,coalesce(last_fetched,0) AS last_fetched,"
+            "coalesce(last_added,0) AS last_added FROM radar_checks WHERE user_id=? AND kind='actor'",
+            (uid,),
+        ):
+            tv = str(r["target_value"] or "").strip()
+            if tv and tv.casefold() not in radar_subs:
+                radar_subs[tv.casefold()] = dict(r)
+
+    for feed in feeds:
+        label = str(feed.get("label") or "").strip()
+        if label in plugin_jobs_by_name:
+            pid, job = plugin_jobs_by_name[label]
+            feed["sync"] = {
+                "kind": "plugin_job",
+                "job_id": job["job_id"],
+                "plugin_id": pid,
+                "last_sync_at": job.get("last_run_at") or "",
+                "last_ok_at": job.get("last_ok_at") or "",
+                "last_summary": job.get("last_summary") or "",
+                "last_error": job.get("last_error") or "",
+                "schedule_mode": job.get("schedule_mode") or "night_only",
+                "sla_minutes": int(job.get("sla_minutes") or 360),
+                "state": job.get("state") or "healthy",
+                "enabled": bool(job.get("enabled")),
+                "can_sync": is_admin,
+                "can_configure": is_admin,
+            }
+            continue
+        actor_name = ""
+        for pfx in ("演员追更 · ", "演员追更·"):
+            if label.startswith(pfx):
+                actor_name = label[len(pfx):].strip()
+                break
+        if actor_name and actor_name.casefold() in radar_subs:
+            sub = radar_subs[actor_name.casefold()]
+            fetched = sub.get("last_fetched")
+            added = sub.get("last_added")
+            summary = ""
+            if fetched is not None or added is not None:
+                summary = f"上次查到 {int(fetched or 0)} 条，新增 {int(added or 0)} 部"
+            feed["sync"] = {
+                "kind": "actor_radar",
+                "sub_id": sub["id"],
+                "actor_name": sub["target_value"],
+                "last_sync_at": sub.get("last_attempt") or sub.get("last_sync") or "",
+                "last_ok_at": sub.get("last_sync") or "",
+                "last_summary": summary,
+                "last_error": sub.get("last_error") or "",
+                "last_status": sub.get("last_status") or "never",
+                "schedule_mode": "night_only",
+                "sla_minutes": 1440,
+                "state": "needs_attention" if sub.get("last_status") == "error" else "healthy",
+                "enabled": True,
+                "can_sync": True,
+                "can_configure": False,
+            }
+            continue
+        feed["sync"] = {
+            "kind": "passive",
+            "last_sync_at": feed.get("last_seen") or "",
+            "last_ok_at": feed.get("last_seen") or "",
+            "last_summary": "",
+            "last_error": "",
+            "schedule_mode": "",
+            "sla_minutes": 0,
+            "state": "healthy",
+            "enabled": True,
+            "can_sync": False,
+            "can_configure": False,
+        }
+    return source_health.feeds(c, ctx.plugins, uid, feeds, view)
 
 
 def source_key(uid, channel, origin):
@@ -63,6 +200,16 @@ def filter_feed(c, uid, view, selected):
         return ""
     keys = {k for k, in c.execute(
         "SELECT canonical_key FROM work_origins WHERE user_id=? AND channel=? AND origin=?", (uid, *pair))}
+    if pair[0] == "rss_forum":
+        from server.ingest.source_changes import stamp
+        for key, at, historical in c.execute(
+                "SELECT e.canonical_key,e.changed,e.historical FROM work_sync_entries e "
+                "JOIN work_sync_sources s USING(scope) WHERE s.user_id=? AND s.origin=? "
+                "AND e.outcome IN ('visible','tracking','owned')", (uid, pair[1])):
+            group = view.groups.get(key)
+            if group and key in keys:
+                group.stamp = group.first = stamp(at)
+                group.backfill = bool(historical)
     view.matches = keys if view.matches is None else view.matches.intersection(keys)
     return works.text(pair[1], 80)
 
@@ -78,7 +225,7 @@ def filtered_counts(view, channel):
         for state in ("recent", "history", "review"):
             if group.matches(state):
                 counts[state] += 1
-    for state in ("recent", "history", "review", "wanted"):
+    for state in ("recent", "history", "review", "wanted", "folded_compilation"):
         counts.setdefault(state, 0)
     return counts
 
@@ -97,7 +244,8 @@ def describe(ctx, uid, offset, limit):
                               source=works.text(row["origin"], 80) or works.label(row["channel"]),
                               suggested=row["suggested"] or "", can_confirm=can,
                               message=_MESSAGES.get(row["reason"], "请核对作品编号后再收录。")))
-        return dict(feeds=source_groups(c, uid, view), items=items, total=total, has_more=offset + len(items) < total,
+        feeds = _attach_sync_status(ctx, c, uid, source_groups(c, uid, view), view)
+        return dict(feeds=feeds, items=items, total=total, has_more=offset + len(items) < total,
                     history_conflicts=view.counts["needs_review"])
 
 

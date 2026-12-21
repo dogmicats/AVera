@@ -288,3 +288,77 @@ def test_permissions_and_user_skips_also_gate_issue_recovery(api):
     protected = dict(req, ref=row["ref"], revision=row["revision"])
     assert c.post(url, json=protected).status_code == 409
     assert check(c)["total"] == 0 and check(c, "tombstoned")["total"] == 1
+
+
+def test_artwork_allowlist_prefers_hd_cover_and_prewarms_on_lookup(api, gateway, monkeypatch, tmp_path):
+    from server.ingest import work_records
+    c, ctx = api
+    # Verify http->https upgrade, expanded CDN hosts, actor-headshot rejection, and number guard
+    assert work_records.artwork(
+        "http://pics.dmm.co.jp/digital/video/maan01056/maan01056ps.jpg", "MAAN-1056"
+    ) == "https://pics.dmm.co.jp/digital/video/maan01056/maan01056ps.jpg"
+    assert work_records.artwork("https://www.javbus.com/pics/cover/b6xh_b.jpg", "MAAN-1056")
+    assert work_records.artwork("https://images.javtrailers.com/digital/video/avsa00409/avsa00409pl.w800.webp", "AVSA-409")
+    assert not work_records.artwork("https://pics.dmm.co.jp/mono/actjpgs/aoyama_aina.jpg", "MAAN-1056")
+    assert not work_records.artwork("https://www.jav321.com/images/prestige/abf/372/pf_o1_abf-372.jpg", "ABF-373")
+    assert not work_records.artwork("https://evil.example/cover.jpg", "MAAN-1056")
+
+    # Verify _lookup pre-warms cover candidates and skips broken 302/404 covers
+    img = tmp_path / "hd.webp"
+    img.write_bytes(b"RIFF" + b"0" * 64)
+    broken = "https://images.javtrailers.com/digital/video/pier301/pier301pl.w800.webp"
+    working = "https://www.javbus.com/pics/cover/p301_b.jpg"
+    warmed = []
+
+    def fake_fetch(url, context, *, public_art_only):
+        assert public_art_only and context is ctx
+        warmed.append(url)
+        return (img, "image/webp") if url == working else None
+
+    monkeypatch.setattr("server.media.image_proxy.fetch_remote_image_cached", fake_fetch)
+    gateway.respond = lambda k: (
+        {
+            "javbus": ScrapedRawRecord(
+                "javbus", k, k, title="海湾夜行", actors=["林岚"],
+                poster_url=working, fanart_url=broken,
+                extrafanart=["https://pics.dmm.co.jp/digital/video/pier00301/pier00301jp-1.jpg"],
+            )
+        },
+        {},
+    )
+    feed(c, [{"number": "PIER-301"}])
+    row, = check(c)["items"]
+    assert review(c, "refresh", row["id"]).json()["queued"] == 1
+    idle(ctx)
+    assert warmed == [broken, working]
+    updated, = check(c)["items"]
+    assert updated["cover"] and updated["cover"].startswith("/api/v1/pool/art/")
+    assert c.get(updated["cover"]).is_success
+
+    # Verify legacy still-cover cache row (no art_v) auto-backfills once and upgrades personal_works cover
+    still_url = "https://pics.dmm.co.jp/digital/video/pier00302/pier00302jp-1.jpg"
+    hd_url = "https://www.javbus.com/pics/cover/p302_b.jpg"
+    feed(c, [dict(full("PIER-302"), poster_url=still_url)])
+    with ctx.db.user_db() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO work_review_cache VALUES(1,'PIER-302','ok',?,?,?)",
+            (f'{{"title":"旧资料","cover":"{still_url}"}}', 1, 9999999999),
+        )
+    assert review(c, "enable").is_success
+    before = next(i for i in check(c)["items"] if i["canonical_key"] == "PIER-302")
+    assert before["review"]["auto"] is True
+    warmed.clear()
+    gateway.respond = lambda k: (
+        {"javbus": ScrapedRawRecord("javbus", k, k, title="旧资料", actors=["林岚"], poster_url=hd_url)},
+        {},
+    )
+    monkeypatch.setattr(
+        "server.media.image_proxy.fetch_remote_image_cached",
+        lambda u, context, *, public_art_only: (img, "image/webp") if u == hd_url else None,
+    )
+    assert review(c, "visible", before["id"], confirm=False).json()["queued"] == 1
+    idle(ctx)
+    after = next(i for i in check(c)["items"] if i["canonical_key"] == "PIER-302")
+    assert after["cover"] and after["cover"] != before["cover"]
+    assert after["review"]["auto"] is False
+    assert c.get(after["cover"]).is_success

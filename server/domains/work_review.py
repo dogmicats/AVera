@@ -50,7 +50,7 @@ def _settings(c, uid, sources):
 def _local_data(ctx, uid, keys):
     """Only indexed, caller-visible fields. No implicit metadata-only inserts or remote fetches."""
     if not keys:
-        return {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, set()
     args = uid, json.dumps(keys)
     with ctx.db.user_db() as c:
         c.execute("BEGIN")
@@ -69,9 +69,19 @@ def _local_data(ctx, uid, keys):
             "AND canonical_key IN (SELECT value FROM json_each(?))", args)}
         hidden = {k for k, in c.execute("SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
                                         "AND canonical_key IN (SELECT value FROM json_each(?))", args)}
-        provenance = {k: loads(enc) for k, enc in c.execute(
-            "SELECT canonical_key,credits_json FROM personal_works WHERE user_id=? "
-            "AND canonical_key IN (SELECT value FROM json_each(?))", args)}
+        provenance = {}
+        still_cover_keys = set()
+        for k, enc, f_enc in c.execute(
+            "SELECT canonical_key,credits_json,fields_json FROM personal_works WHERE user_id=? "
+            "AND canonical_key IN (SELECT value FROM json_each(?))", args):
+            provenance[k] = loads(enc)
+            pfields = loads(f_enc)
+            pcov = pfields.get("cover") or ""
+            if isinstance(pcov, str) and pcov.startswith("/api/v1/pool/art/"):
+                tok = pcov.rsplit("/", 1)[-1]
+                raw_pic = (pfields.get("pictures") or {}).get(tok, "")
+                if raw_pic and works.is_still_artwork_url(raw_pic):
+                    still_cover_keys.add(k)
     hidden.update(denied_keys(ctx.db, uid))
     catalog = {}
     cached = defaultdict(list)
@@ -88,7 +98,9 @@ def _local_data(ctx, uid, keys):
             ):
                 if source in ctx.scraper._adapters and key not in hidden:
                     cached[key].append((source, works.normalized_fields(loads(encoded), key)))
-    return catalog, radar, cached, manual, lookup, provenance
+            for key, entries in cached.items():
+                entries.sort(key=lambda pair: works.cover_rank(pair[1].get("cover", "")))
+    return catalog, radar, cached, manual, lookup, provenance, still_cover_keys
 
 
 def _rating(scores, sources):
@@ -208,7 +220,7 @@ class WorkReview:
         with self._condition:
             generation = self._generation[uid]
         keys = list(metas)
-        catalog, radar, cached, manual, lookups, provenance = _local_data(self.ctx, uid, keys)
+        catalog, radar, cached, manual, lookups, provenance, still_cover_keys = _local_data(self.ctx, uid, keys)
         extras = self.ctx.plugins.review_metadata(uid, keys)
         with self._condition:
             pending, active = set(self._pending), self._active
@@ -225,16 +237,20 @@ class WorkReview:
             rating, rating_site = _rating(loads(row["scores_json"]) if row else {}, sources)
             if existing.get("title") == k:
                 existing.pop("title", None)
+            deferred_still_cover = ""
+            if k in still_cover_keys and "cover" not in locked and existing.get("cover"):
+                deferred_still_cover = existing.pop("cover")
             overrides = {_MANUAL.get(field, field): value for field, value in manual.get(k, {}).items()}
             local = works.normalized_fields(overrides, k)
             merged = [("本人修订", local), ("片库", existing)]
             merged.extend(cached.get(k, ()))
             merged.extend(("追更资料", r) for r in radar.get(k, ()))
+            lookup_prev = {}
             if lookup:
-                previous = loads(lookup["data_json"])
+                lookup_prev = loads(lookup["data_json"])
                 if not rating and "scores_json" not in locked:
-                    rating, rating_site = _rating(previous.get("scores"), sources)
-                merged.append((previous.get("credit") or "已核对", works.normalized_fields(previous, k)))
+                    rating, rating_site = _rating(lookup_prev.get("scores"), sources)
+                merged.append((lookup_prev.get("credit") or "已核对", works.normalized_fields(lookup_prev, k)))
             for m in metas[k]:
                 for f in [m.get("shelf"), m]:
                     if isinstance(f, dict):
@@ -244,6 +260,8 @@ class WorkReview:
                 offline = self.ctx.scraper.r18.lookup(k)
                 if offline:
                     merged.append(("离线资料", works.normalized_fields(radar_shelf.credits("r18dev", k, offline), k)))
+            if deferred_still_cover:
+                merged.append(("片库", {"cover": deferred_still_cover}))
             for via, values in merged:
                 for name, v in values.items():
                     if (not v or name not in _LABELS or fields.get(name)
@@ -283,10 +301,16 @@ class WorkReview:
                 message = "当前账号不能新建资料，请联系管理员检查片库权限。"
             elif not ready and not prefs["can_manage"]:
                 message = "这里只显示已有资料，可先稍后决定。" if sources else "没有已启用的资料源，可稍后决定。"
+            old_cover_url = lookup_prev.get("cover") if isinstance(lookup_prev.get("cover"), str) else ""
+            needs_cover_backfill = bool(
+                lookup and lookup["status"] == "ok" and not lookup_prev.get("art_v")
+                and (not fields.get("cover") or k in still_cover_keys or works.is_still_artwork_url(old_cover_url))
+            )
             can_check = bool(prefs["can_manage"] and radar_shelf.number_key(k) == k
                              and item["state"] not in ("tombstoned", "cancelled", "fulfilled", "needs_review"))
-            automatic = bool(prefs["enabled"] and can_check and item["state"] in REVIEW and not ready
-                             and (not lookup or lookup["next_check"] <= time.time()))
+            automatic = bool(prefs["enabled"] and can_check and item["state"] in REVIEW
+                             and ((not ready and (not lookup or lookup["next_check"] <= time.time()))
+                                  or needs_cover_backfill))
             with self._condition:
                 ref = (uid, item["id"])
                 self._eligible.pop(ref, None)
@@ -294,8 +318,11 @@ class WorkReview:
                     self._eligible[ref] = (k, work["revision"], time.monotonic() + 600)
                     while len(self._eligible) > _ART_LIMIT:
                         self._eligible.popitem(last=False)
-            if not work["progress_label"] and not work["resource_count"] and fields.get("release_date", "") > date.today().isoformat():
-                work["progress_label"] = "待发行"
+            if not work["resource_count"] and fields.get("release_date", "") > date.today().isoformat():
+                if not work["progress_label"]:
+                    work["progress_label"] = "待发行"
+                if work.get("resource_state") in ("unsearched", "searched_empty"):
+                    work["resource_state"] = "upcoming"
             if rating:
                 review["rating"] = rating
                 providers["rating"] = rating_site
@@ -344,14 +371,21 @@ class WorkReview:
                 generation = self._generation[uid]
                 eligible = {iid: self._eligible.get((uid, iid)) for iid in ids}
             for row in c.execute(
-                "SELECT p.id,p.canonical_key,p.decision,w.checked_at,w.next_check FROM subscription_pool_items p "
+                "SELECT p.id,p.canonical_key,p.decision,w.checked_at,w.next_check,w.status AS cache_status,w.data_json "
+                "FROM subscription_pool_items p "
                 "LEFT JOIN work_review_cache w ON w.user_id=p.user_id AND w.canonical_key=p.canonical_key "
                 "WHERE p.user_id=? AND p.id IN (SELECT value FROM json_each(?))", (uid, json.dumps(ids)),
             ):
                 key = row["canonical_key"]
                 if key in forbidden or not radar_shelf.number_key(key) or row["decision"] in ("tombstoned", "cancelled", "fulfilled"):
                     continue
-                if automatic and (row["decision"] not in REVIEW or (row["next_check"] or 0) > now):
+                cache_data = loads(row["data_json"]) if row["data_json"] else {}
+                cached_cov = cache_data.get("cover") if isinstance(cache_data.get("cover"), str) else ""
+                cover_backfill = bool(
+                    row["cache_status"] == "ok" and not cache_data.get("art_v")
+                    and (not cached_cov or works.is_still_artwork_url(cached_cov))
+                )
+                if automatic and (row["decision"] not in REVIEW or ((row["next_check"] or 0) > now and not cover_backfill)):
                     continue
                 if not automatic and (row["checked_at"] or 0) + 5 > now:
                     raise ValueError("刚刚核对过，可稍后重试。")
@@ -416,7 +450,7 @@ class WorkReview:
                 with self._condition:
                     self._active = None
                     self._condition.notify_all()
-                    self._condition.wait_for(lambda: self._stop, timeout=1.5)
+                    self._condition.wait_for(lambda: self._stop, timeout=0.15)
 
     def _lookup(self, uid, key, revision, sources, auto, generation):
         with self.ctx.db.user_db() as c:
@@ -434,6 +468,29 @@ class WorkReview:
                 merged = self.ctx.scraper.normalizer.merge_records(key, valid)
                 if merged:
                     data = works.normalized_fields(vars(merged), key)
+                    # Collect ranked cover candidates across every valid source so we
+                    # never settle for a broken still when a live HD cover exists.
+                    cover_cands = []
+                    for obj in valid.values():
+                        od = vars(obj)
+                        for raw_u in (od.get("cover_url"), od.get("fanart_url"), od.get("poster_url"), od.get("cover")):
+                            clean_u = works.artwork(raw_u, key)
+                            if clean_u and clean_u not in cover_cands:
+                                cover_cands.append(clean_u)
+                    if data.get("cover") and data["cover"] not in cover_cands:
+                        cover_cands.append(data["cover"])
+                    cover_cands.sort(key=works.cover_rank)
+                    if cover_cands:
+                        from server.media.image_proxy import fetch_remote_image_cached
+                        picked = ""
+                        for cand in cover_cands[:3]:
+                            try:
+                                if fetch_remote_image_cached(cand, self.ctx, public_art_only=True):
+                                    picked = cand
+                                    break
+                            except (ValueError, OSError, PermissionError):
+                                continue
+                        data["cover"] = picked or cover_cands[0]
                     scores = {source: works.rating(score) for source, score in vars(merged).get("scores", {}).items()
                               if source in valid and not isinstance(score, bool) and works.rating(score)}
                     if scores:
@@ -441,6 +498,7 @@ class WorkReview:
             if data:
                 status = "ok"
                 data["credit"] = " · ".join(sorted(valid))
+                data["art_v"] = 2
             elif errors and any(e != "未命中该番号" for e in errors.values()):
                 status = "error"
         except Exception:
@@ -455,6 +513,23 @@ class WorkReview:
                 if data.get("scores"):
                     fields["scores"] = data["scores"]
                 works.remember(c, uid, key, fields, data["credit"], utc_now_iso(), existing_only=True)
+                # Re-run compilation/noise detection once full metadata (runtime, cast, tags) arrives.
+                from server.ai.search_and_curate import detect_noise
+                noise_reason = detect_noise(
+                    key,
+                    str(fields.get("title") or data.get("title") or ""),
+                    int(fields.get("runtime_sec") or data.get("runtime_sec") or 0) // 60,
+                    fields.get("tags") or data.get("tags") or [],
+                    len(fields.get("actors") or data.get("actors") or []),
+                )
+                if noise_reason:
+                    c.execute(
+                        "UPDATE radar_items SET state='folded_compilation', "
+                        "meta_json=json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END,"
+                        "'$.is_compilation',json('true'),'$.noise_reason',?), updated_at=? "
+                        "WHERE user_id=? AND canonical_key=? AND state='new'",
+                        (noise_reason, utc_now_iso(), uid, key),
+                    )
             delay = {"error": 300, "miss": 6 * 3600, "ok": 86400}[status]
             c.execute("INSERT INTO work_review_cache VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key) "
                       "DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,next_check=excluded.next_check,"

@@ -9,7 +9,7 @@ from server.domains.source_parts import part_fields
 from server.ingest import copy_files as files
 from server.ingest.copy_files import CopyIssue
 from server.ingest.local_copies import MAX_PLANNED, ISSUES, _display, _target_stamp, valid_choice
-from server.providers.base import source_filename
+from server.providers.base import MARK_ORDER, source_edition_marks, source_filename
 
 
 def _rows(service, *, q="", actor_id=0, requested=None):
@@ -46,21 +46,32 @@ def _proposed(service, rows, libraries, targets, target_key, owner):
         saved = {(s["origin_source_id"], s["library_key"]) for s in sources if s["origin_source_id"]}
         entries = []
         has_local = False
+        has_target_local = False
+        target_set = {target_key} if target_key else set(targets)
         for src in sources:
             entry = service._entry(src, libraries, targets, True, owner)[0]
             if entry["kind"] == "local" and entry["available"]:
                 has_local = True
+                if src["library_key"] in target_set:
+                    has_target_local = True
             allowed = [k for k in entry["target_keys"] if (not target_key or target_key == k)
                        and (src["id"], k) not in saved]
             if allowed:
+                try:
+                    raw_marks = source_edition_marks(src)
+                    src_marks = [m for m in MARK_ORDER if m in raw_marks]
+                except (ValueError, TypeError, KeyError):
+                    src_marks = []
                 # A segment title, the actual filename and the original edition
                 # label are all useful when the same work has different cuts.
                 entries.append(dict(entry, target_keys=allowed,
+                                    library_key=src["library_key"],
+                                    marks=src_marks,
                                     filename=source_filename(src["file_path"])[:240],
                                     **parts.get(src["id"], {})))
         if entries:
             yield {"item_id": iid, "number": _display(sources[0]["number"]), "title": _display(sources[0]["title"]),
-                   "has_local": has_local, "sources": entries}
+                   "has_local": has_local, "has_target_local": has_target_local, "sources": entries}
 
 
 def preview(service, owner, *, q="", actor_id=0, target_key="", offset=0):

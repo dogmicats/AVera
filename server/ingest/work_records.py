@@ -18,7 +18,26 @@ from server.ingest.source_clues import dedup_links, public_notes
 
 _UNSAFE = re.compile(r"(?i)(?:\w+://|magnet:|(?:\btoken|[?&](?:key|auth|sign))\s*=|cookie\s*:|"
                      r"\b[A-F0-9]{32,}\b|[a-z]:[\\/]|(?:^|\s)/(?:mnt|media|data|home|vol\d+)[/\\])")
-_ART = re.compile(r"^https://(?:pics\.dmm\.co\.jp|c0\.jdbstatic\.com)/[a-zA-Z0-9_./-]+\.(?:jpe?g|png|webp)$", re.I)
+_ART = re.compile(
+    r"^https://(?:"
+    r"(?:pics|awsimgsrc)\.dmm\.co\.jp|"
+    r"c\d+\.jdbstatic\.com|"
+    r"(?:www\.)?javbus\.com|"
+    r"images\.javtrailers\.com|"
+    r"image\.mgstage\.com|"
+    r"(?:www\.)?jav321\.com|"
+    r"(?:www\.)?prestige-av\.com|"
+    r"pics\.r18\.com|"
+    r"(?:www\.)?giga-web\.jp|"
+    r"ec\.sod\.co\.jp"
+    r")/[a-zA-Z0-9_./-]+\.(?:jpe?g|png|webp)$",
+    re.I,
+)
+_UPGRADE_HTTP_ART_HOSTS = frozenset({
+    "pics.dmm.co.jp", "awsimgsrc.dmm.co.jp", "www.jav321.com", "image.mgstage.com",
+})
+_STILL_PATH_RE = re.compile(r"(?:jp-\d+\.|\bcap_e_|/samples?/|/extrafanart/)", re.I)
+_LANDSCAPE_COVER_RE = re.compile(r"(?:pl\.(?:jpe?g|png|webp)|pl\.w\d+\.webp|/pics/cover/[^/]+_b\.|pb_e_)", re.I)
 _NAMES = {"rss_forum": "RSS 订阅", "manual_mcp": "手动添加", "userscript_import": "浏览器伴侣",
           "actor_radar": "演员与系列追更", "western_radar": "演员与厂牌追更",
           "quality_upgrade": "版本更新", "@history": "历史导入"}
@@ -47,19 +66,63 @@ def label(channel, source=""):
     return pool_sources.feed_label(source) or _NAMES.get(channel, "订阅来源")
 
 
+def is_still_artwork_url(value: str) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    return bool(_STILL_PATH_RE.search(urlsplit(value).path))
+
+
+def cover_rank(value: str) -> tuple[int, int]:
+    """Lower tuple = better cover for 16:9 pool cards (HD landscape > portrait cover > still)."""
+    if not isinstance(value, str) or not value:
+        return (9, 9)
+    parsed = urlsplit(value)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if _STILL_PATH_RE.search(path):
+        tier = 3
+    elif _LANDSCAPE_COVER_RE.search(path) or host in ("images.javtrailers.com", "www.javbus.com", "javbus.com"):
+        tier = 0
+    elif host in ("image.mgstage.com", "www.prestige-av.com", "prestige-av.com") and "pf_" not in path.lower():
+        tier = 1
+    else:
+        tier = 2
+    host_pref = {
+        "images.javtrailers.com": 0,
+        "pics.dmm.co.jp": 1,
+        "awsimgsrc.dmm.co.jp": 1,
+        "www.javbus.com": 2,
+        "javbus.com": 2,
+        "image.mgstage.com": 3,
+        "www.prestige-av.com": 3,
+        "c0.jdbstatic.com": 4,
+        "www.jav321.com": 5,
+    }.get(host, 6)
+    return (tier, host_pref)
+
+
 def artwork(value, key):
     """A source can provide public artwork, never its credentials or an arbitrary fetch URL."""
+    from server.db.canonical import codes_equivalent
     from server.ingest.pool import extract_all_numbers
-    if not isinstance(value, str) or len(value) > 1024 or not _ART.fullmatch(value):
+    if not isinstance(value, str):
         return ""
-    path = urlsplit(value).path
+    raw = value.strip()
+    if raw.lower().startswith("http://"):
+        host = (urlsplit(raw).hostname or "").lower()
+        if host in _UPGRADE_HTTP_ART_HOSTS:
+            raw = "https://" + raw[7:]
+    if len(raw) > 1024 or not _ART.fullmatch(raw):
+        return ""
+    path = urlsplit(raw).path
     if "//" in path or any(v in (".", "..") for v in path.split("/")):
         return ""
-    if any(t in path.lower() for t in ("now_printing", "nowprinting", "noimage", "no_image", "placeholder")):
+    low_path = path.lower()
+    if any(t in low_path for t in ("now_printing", "nowprinting", "noimage", "no_image", "placeholder", "/actjpgs/")):
         return ""
-    if any(n != key for n in extract_all_numbers(path)):
+    if any(n != key and not codes_equivalent(n, key) for n in extract_all_numbers(path)):
         return ""
-    return value
+    return raw
 
 
 def valid_key(key):
@@ -87,6 +150,7 @@ def split_entry(entry):
 
 
 def checked_links(values, key):
+    from server.db.canonical import codes_equivalent
     from server.downloads.links import filename
     from server.ingest.pool import extract_all_numbers
     if not isinstance(values, list):
@@ -103,7 +167,7 @@ def checked_links(values, key):
         # A code in its display filename does not turn it into a different movie.
         exact_clue = key.startswith("CR-") and key == "CR-" + hashlib.sha256(
             resource_identity(value).encode()).hexdigest()[:24].upper()
-        if exact_clue or not names or set(names) == {key}:
+        if exact_clue or not names or all(codes_equivalent(n, key) for n in names):
             valid.append(value)
     return dedup_links(valid)[:96]
 
@@ -144,8 +208,19 @@ def normalized_fields(entry, key):
         rec[k] = text(rec[k], 8000 if k == "plot" else 480)
     if number_key(title) == key or title.casefold() in ("n/a", "unknown", "未知", "暂无标题", key.casefold()):
         rec["title"] = ""
-    rec["cover"] = artwork(rec["cover"], key)
-    rec["stills"] = [u for u in rec["stills"] if artwork(u, key)]
+    cover_candidates = []
+    for raw_u in (entry.get("cover_url"), entry.get("fanart_url"), entry.get("poster_url"), entry.get("cover")):
+        clean_u = artwork(raw_u, key)
+        if clean_u and clean_u not in cover_candidates:
+            cover_candidates.append(clean_u)
+    cover_candidates.sort(key=cover_rank)
+    rec["cover"] = cover_candidates[0] if cover_candidates else ""
+    stills_out = []
+    for u in rec["stills"]:
+        clean_u = artwork(u, key)
+        if clean_u and clean_u not in stills_out:
+            stills_out.append(clean_u)
+    rec["stills"] = stills_out
     if not rec["cover"] and rec["stills"]:
         rec["cover"] = rec["stills"][0]
     return {k: v for k, v in rec.items() if v}
@@ -163,17 +238,29 @@ def remember(c, uid, key, fields, credit, now, *, historical=False, existing_onl
     iid = row["id"] if row else new_id()
     changed = False
     for k, value in fields.items():
-        if not value or info.get(k):
+        if not value:
             continue
+        existing_val = info.get(k)
+        if existing_val:
+            # Allow upgrading a legacy broken still fallback (jp-N.jpg) to a real HD cover.
+            if k == "cover" and isinstance(existing_val, str) and existing_val.startswith("/api/v1/pool/art/"):
+                old_tok = existing_val.rsplit("/", 1)[-1]
+                old_raw = (info.get("pictures") or {}).get(old_tok, "")
+                new_norm = artwork(value, key)
+                if not (old_raw and is_still_artwork_url(old_raw) and new_norm and not is_still_artwork_url(new_norm)):
+                    continue
+            else:
+                continue
         # The standard catalog view gets only opaque, account-checked media paths.
         if k in ("cover", "stills"):
             urls = [value] if k == "cover" else value
             paths = []
             for url in urls:
-                if not artwork(url, key):
+                norm_url = artwork(url, key)
+                if not norm_url:
                     continue
-                token = hashlib.sha256(url.encode()).hexdigest()[:32]
-                info.setdefault("pictures", {})[token] = url
+                token = hashlib.sha256(norm_url.encode()).hexdigest()[:32]
+                info.setdefault("pictures", {})[token] = norm_url
                 paths.append(f"/api/v1/pool/art/{iid}/{token}")
             if not paths:
                 continue
@@ -213,7 +300,7 @@ def note_origin(c, uid, key, channel, origin, note, reason, links, now):
     )
 
 
-def issue(c, uid, channel, entry, why, now, *, origin=""):
+def issue_reference(uid, channel, entry, why, *, origin=""):
     title = text(entry.get("title") or entry.get("number"), 180) or "缺少可靠作品编号"
     raw = str(entry.get("number") or entry.get("canonical_key") or "").strip()
     safe_origin = text(origin, 80) or label(channel)
@@ -221,6 +308,11 @@ def issue(c, uid, channel, entry, why, now, *, origin=""):
     # Save neither the raw message nor any URL passed along with it.
     proof = [uid, channel, safe_origin, entry.get("title"), raw, entry.get("body"), why]
     ref = hashlib.sha256(dumps(proof).encode()).hexdigest()
+    return ref, title, safe_origin
+
+
+def issue(c, uid, channel, entry, why, now, *, origin=""):
+    ref, title, safe_origin = issue_reference(uid, channel, entry, why, origin=origin)
     keys, mixed = split_entry(entry)
     suggested = keys[0] if not mixed and len(keys) == 1 and valid_key(keys[0]) else ""
     if c.execute("SELECT 1 FROM work_issue_details WHERE user_id=? AND reference=? "

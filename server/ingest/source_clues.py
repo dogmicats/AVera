@@ -138,14 +138,16 @@ def delivery_info(state: str, decision: str) -> dict | None:
     return {"state": state, "message": REPORT[state], "can_retry": state == "failed"}
 
 
-def chosen_resource(conn, user_id: int, key: str, meta: dict, *, uri: str = "", prior: str = "") -> tuple[str, str]:
+def chosen_resource(conn, user_id: int, key: str, meta: dict, *, uri: str = "", prior: str = "",
+                    include_history: bool = True) -> tuple[str, str]:
     """Resolve a selection against the live entry, including its account's sniff results."""
     digest = prior or hashlib.sha256(uri.encode()).hexdigest()
     def known_links():
         yield from (meta.get("links") or [])
-        for row in conn.execute("SELECT resources_json FROM work_origins WHERE user_id=? AND canonical_key=?",
-                                (user_id, key)):
-            yield from json.loads(row["resources_json"])
+        if include_history:
+            for row in conn.execute("SELECT resources_json FROM work_origins WHERE user_id=? AND canonical_key=?",
+                                    (user_id, key)):
+                yield from json.loads(row["resources_json"])
         for row in conn.execute("SELECT uri FROM sniff_scoped WHERE user_id=? AND canonical_key=?", (user_id, key)):
             yield row["uri"]
     for candidate in known_links():
@@ -184,8 +186,10 @@ def send_to_tool(db, user_id: int, item_id: int, runner: Callable, *, action: st
         if selected_uri or prior_choice or action.startswith("download_bridge:"):
             # A saved choice is addressed by its digest. A replacement result in
             # the first position must not redirect a retry to a different file.
+            # Historical channel evidence may still contain a link that disappeared from
+            # the current entry and its live clues. It cannot re-authorize a retry.
             picked, digest = chosen_resource(conn, user_id, row["canonical_key"], meta, uri=selected_uri,
-                                             prior=prior_choice or "")
+                                             prior=prior_choice or "", include_history=not retry)
             links = [picked]
             meta["delivery_link_digest"] = digest
         else:

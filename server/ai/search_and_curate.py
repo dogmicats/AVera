@@ -124,15 +124,34 @@ def _parse_js_date(raw: str) -> str:
 _JAVDB_RESERVED = {"censored", "uncensored", "western", "fc2", "ranking", "list", "search", "actors", "makers", "series"}
 
 
+_REISSUE_BASE_SERIES = (
+    "IPX|IPZ|IPZZ|SSNI|SSIS|SONE|MIDV|MIDE|MIDA|JUQ|JUR|JUL|STARS|SDDE|"
+    "ABP|ABF|ABW|PRED|SNIS|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
+    "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|RBD|NSFS|ROE|MVSD|ROYD"
+)
+_REISSUE_PREFIX_RE = re.compile(rf"^(?:K|TK|9|BD)(?:{_REISSUE_BASE_SERIES})-\d+$", re.I)
+_VR_PREFIX_RE = re.compile(r"^(?:[A-Z0-9]{1,5}VR(?:SS|T)?|VR[A-Z]{2,4})$", re.I)
+
+
 def _radar_defaults():
     return {
         "avbase_base": "https://www.avbase.net",
         "javdb_mirrors": ["https://javdb.com"],
         "javbus_mirrors": ["https://www.javbus.com"],
         "r18dev_base": "https://r18.dev",
-        "noise_prefixes": ["OFJE", "MIZD", "IDBD", "PBD", "ATFB", "JUSD", "SIVR", "DSVR", "SAVR"],
-        "noise_tags": ["ベスト・総集編", "4時間以上作品", "オムニバス", "VR専用", "総集編", "ベスト"],
-        "noise_title_regex": r"(BEST|総集編|ベスト|4時間|8時間|12時間|COMPLETE|BOX|\bVR\b|【VR】)",
+        "noise_prefixes": [
+            "OFJE", "MIZD", "IDBD", "PBD", "ATFB", "JUSD", "SIVR", "DSVR", "SAVR",
+            "WICP", "IPOK", "RBB", "KCKC", "CKCK", "PPBD", "ONSD", "KIBD", "MIBD", "ONBD",
+            "MBD", "BAZX", "BKD", "SHMO", "REBD", "REBDB",
+            "PRVR", "PRVRSS", "IPVR", "KSVR", "MDVR", "WVR", "VRKM", "NHVR",
+            "CRVR", "EXVR", "TMAVR", "KBVR", "KMPVR", "OVVR", "SVVRT",
+        ],
+        "noise_tags": ["ベスト・総集編", "4時間以上作品", "オムニバス", "VR専用", "総集編", "ベスト", "合集", "总集篇", "精选集"],
+        "noise_title_regex": (
+            r"(BEST|総集編|总集篇|ベスト|合集|精选|精選|4時間|6時間|8時間|12時間|4小时|8小时|"
+            r"\d+人\d+時間|COMPLETE|BOX|オムニバス|Special\s*DVD|スペシャルDVD|キャンペーン|"
+            r"生写真\d*枚付き|特典付き|カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
+        ),
     }
 
 
@@ -141,6 +160,10 @@ def detect_noise(number: str, title: str, runtime: int = 0,
     mf = _radar_defaults()
     norm = _norm_number(number)
     prefix = norm.split("-")[0] if "-" in norm else norm
+    if _REISSUE_PREFIX_RE.fullmatch(norm):
+        return f"特典/重发版前缀({prefix})"
+    if _VR_PREFIX_RE.fullmatch(prefix):
+        return f"VR厂牌前缀({prefix})"
     for p in mf.get("noise_prefixes") or []:
         pu = str(p).upper()
         if prefix == pu or norm.startswith(pu):
@@ -156,7 +179,7 @@ def detect_noise(number: str, title: str, runtime: int = 0,
             return f"标题合集词({m.group(0)})"
     if runtime and runtime > 180:
         return f"超长片长({runtime}分钟)"
-    if cast_count >= 4 and "単体作品" not in t_set:
+    if cast_count >= 4 and not t_set.intersection({"単体作品", "单体作品"}):
         return f"多人拼盘({cast_count}人)"
     return ""
 
@@ -185,6 +208,43 @@ class SearchAndCurateService:
         self._active_job = None
         self._worker_running = False
         self._poll_lock = threading.Lock()
+        self._plugin_radar_sources: dict[str, dict[str, Any]] = {}
+
+    def register_plugin_radar_source(self, source_id: str, fn: Any, *, name: str = "") -> None:
+        sid = str(source_id or "").strip()
+        if not sid or not callable(fn):
+            raise ValueError("插件追更源需要有效的 source_id 和可调用函数")
+        self._plugin_radar_sources[sid] = {"source_id": sid, "name": name or sid, "fn": fn}
+
+    def unregister_plugin_radar_source(self, source_id: str) -> None:
+        self._plugin_radar_sources.pop(str(source_id or "").strip(), None)
+
+    def _fetch_plugin_radar_actor(self, actor_name: str, candidate_names: list[str]) -> list[list[dict[str, Any]]]:
+        lists: list[list[dict[str, Any]]] = []
+        for sid, spec in list(self._plugin_radar_sources.items()):
+            try:
+                raw_items = spec["fn"](actor_name, list(candidate_names))
+            except Exception:
+                continue
+            normalized: list[dict[str, Any]] = []
+            for entry in (raw_items or []):
+                if not isinstance(entry, dict):
+                    continue
+                num = _norm_number(str(entry.get("number") or entry.get("canonical_key") or ""))
+                if not num:
+                    continue
+                normalized.append({
+                    "number": num,
+                    "title": str(entry.get("title") or num).strip(),
+                    "release_date": str(entry.get("release_date") or "").strip(),
+                    "cover_url": str(entry.get("cover_url") or entry.get("poster_url") or "").strip(),
+                    "actors": [str(a).strip() for a in (entry.get("actors") or []) if str(a).strip()] or [actor_name],
+                    "tags": [str(t).strip() for t in (entry.get("tags") or []) if str(t).strip()],
+                    "source": sid,
+                })
+            if normalized:
+                lists.append(normalized)
+        return lists
 
     @staticmethod
     def _new_sync_state() -> dict[str, Any]:
@@ -322,10 +382,12 @@ class SearchAndCurateService:
         date_iso: str = "",
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
+        batch: int = 0,
     ) -> list[dict[str, Any]]:
         day = date_iso or dt.date.today().isoformat()
+        eff_batch = max(0, int(batch or 0))
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs)
+        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs, eff_batch)
         # Limit affects the quota allocation, not just the final slice.
         version = (limit, self.db.version(
             "favorites", "history", "user_ratings", "tombstone_ledger", "media_plot_tags",
@@ -334,7 +396,7 @@ class SearchAndCurateService:
         return self._daily_cache.get_or_create(
             key, lambda: self._compute_daily_recommendations(
                 limit=limit, preset=preset, explore_ratio=explore_ratio, date_iso=day,
-                user_id=user_id, allowed_library_keys=allowed_library_keys,
+                user_id=user_id, allowed_library_keys=allowed_library_keys, batch=eff_batch,
             ), version=version,
         )
 
@@ -347,6 +409,7 @@ class SearchAndCurateService:
         date_iso: str = "",
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
+        batch: int = 0,
     ) -> list[dict[str, Any]]:
         """Inherited legacy logic.py:4316 daily recommender fused with AVera dual-axis taste (Plot × Visual)."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
@@ -488,20 +551,55 @@ class SearchAndCurateService:
         if not candidates:
             return []
 
+        eff_batch = max(0, int(batch or 0))
+
+        def _seed_rng(salt: str) -> random.Random:
+            token = f"{day}:{user_id}:{preset}:{salt}" if eff_batch == 0 else f"{day}:{user_id}:{preset}:b{eff_batch}:{salt}"
+            seed_int = int(hashlib.sha256(token.encode("utf-8")).hexdigest()[:12], 16)
+            return random.Random(seed_int)
+
         def _det_shuffle(pool: list[dict[str, Any]], salt: str) -> list[dict[str, Any]]:
-            seed_int = int(hashlib.sha256(f"{day}:{user_id}:{preset}:{salt}".encode("utf-8")).hexdigest()[:12], 16)
             out_list = list(pool)
-            random.Random(seed_int).shuffle(out_list)
+            _seed_rng(salt).shuffle(out_list)
             return out_list
 
+        def _det_weighted_order(ranked: list[dict[str, Any]], salt: str) -> list[dict[str, Any]]:
+            """Daily deterministic weighted rotation over the high-affinity top window.
+
+            Same day + batch stays 100% deterministic, while consecutive days rotate
+            across the top high-affinity pool instead of locking the exact same front cards.
+            """
+            if len(ranked) <= 1:
+                return list(ranked)
+            win_n = min(len(ranked), max(48, limit * 5))
+            head = ranked[:win_n]
+            tail = ranked[win_n:]
+            rng = _seed_rng(salt)
+            scored_head = [
+                (
+                    (0.35 + 0.65 * (1.0 - idx / max(1, win_n))) * (0.20 + rng.random()),
+                    idx,
+                    item,
+                )
+                for idx, item in enumerate(head)
+            ]
+            scored_head.sort(key=lambda t: (-t[0], t[1]))
+            return [t[2] for t in scored_head] + tail
+
         def _taste_score(item: dict[str, Any]) -> float:
-            s = sum(actor_w.get(a, 0.0) * 2.0 for a in item["actors"])
-            s += sum(tag_w.get(t, 0.0) for t in item["tags"])
-            s += sum(plot_w.get(pt, 0.0) * 1.5 for pt in item["ptags"])
+            # Cap actor & tag contributions so multi-actor compilations cannot hijack slot #1 forever.
+            act_scores = sorted((actor_w.get(a, 0.0) for a in item["actors"]), reverse=True)
+            s = (act_scores[0] * 2.0 if act_scores else 0.0) + (act_scores[1] * 0.7 if len(act_scores) > 1 else 0.0)
+            tag_scores = sorted((tag_w.get(t, 0.0) for t in item["tags"]), reverse=True)[:4]
+            s += sum(tag_scores)
+            plot_scores = sorted((plot_w.get(pt, 0.0) for pt in item["ptags"]), reverse=True)[:3]
+            s += sum(plot_scores) * 1.5
             if item["mood"]:
                 s += mood_w.get(item["mood"], 0.0) * 0.8
             s += era_w[item["era"]] * 0.3 + prefix_w[item["prefix"]] * 0.6
             s += item["rating_val"] * 0.5
+            if len(item["actors"]) >= 6:
+                s *= 0.6
             return s
 
         quotas = self.compute_daily_quotas(limit, preset=preset, explore_ratio=explore_ratio)
@@ -573,7 +671,8 @@ class SearchAndCurateService:
                 got += 1
             return got
 
-        taste_pool = sorted(_det_shuffle(candidates, "taste"), key=lambda x: -_taste_score(x))
+        ranked_taste = sorted(candidates, key=lambda x: (-_taste_score(x), x["canonical_key"]))
+        taste_pool = _det_weighted_order(ranked_taste, "taste")
         if quotas.get("taste", 0):
             _take(
                 taste_pool,
@@ -583,7 +682,8 @@ class SearchAndCurateService:
             )
         if quotas.get("similar", 0):
             top_tags = {t for t, w in tag_w.most_common(6) if w > 0}
-            sim_pool = [x for x in taste_pool if set(x["tags"]) & top_tags] or taste_pool
+            sim_ranked = [x for x in ranked_taste if set(x["tags"]) & top_tags] or ranked_taste
+            sim_pool = _det_weighted_order(sim_ranked, "similar")
             _take(sim_pool, "similar", taste_reason, quotas["similar"])
         if quotas.get("series", 0):
             top_ser = {s for s, w in series_w.most_common(4) if w > 0}
@@ -1089,8 +1189,167 @@ class SearchAndCurateService:
             pass
 
 
-    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None) -> tuple[list[dict], str]:
-        """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量 1 页与全量多页）。"""
+    def _catalog_actor_names(self, actor_name: str, extra_aliases: list[str] | None = None) -> tuple[int, list[str]]:
+        """Resolve canonical name + split aliases from catalog.db, ordering Japanese kana names first."""
+        raw_target = str(actor_name or "").strip()
+        if not raw_target:
+            return 0, []
+        aid = 0
+        collected: list[str] = []
+        target_cf = raw_target.casefold()
+
+        def _add_raw(val: str) -> None:
+            for part in re.split(r"[,，、/|]+", str(val or "")):
+                p = part.strip()
+                if p:
+                    collected.append(p)
+
+        with self.db.catalog_db() as conn:
+            row = conn.execute(
+                "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name)=lower(?) LIMIT 1",
+                (raw_target,),
+            ).fetchone()
+            if not row:
+                for cand in conn.execute(
+                    "SELECT id, canonical_name, aliases_json FROM actors WHERE aliases_json LIKE ? LIMIT 20",
+                    (f"%{raw_target}%",),
+                ).fetchall():
+                    try:
+                        als = json.loads(cand["aliases_json"] or "[]")
+                    except Exception:
+                        als = []
+                    parts = [
+                        p.strip().casefold()
+                        for a in (als if isinstance(als, list) else [])
+                        for p in re.split(r"[,，、/|]+", str(a or ""))
+                        if p.strip()
+                    ]
+                    if target_cf in parts:
+                        row = cand
+                        break
+            if row:
+                aid = int(row["id"] or 0)
+                _add_raw(str(row["canonical_name"] or ""))
+                try:
+                    als = json.loads(row["aliases_json"] or "[]")
+                except Exception:
+                    als = []
+                if isinstance(als, list):
+                    for a in als:
+                        _add_raw(str(a or ""))
+
+        _add_raw(raw_target)
+        for a in (extra_aliases or []):
+            _add_raw(str(a or ""))
+
+        dedup: list[str] = []
+        seen_cf: set[str] = set()
+        for nm in collected:
+            k = nm.casefold()
+            if k not in seen_cf:
+                seen_cf.add(k)
+                dedup.append(nm)
+
+        def _rank(name: str) -> tuple[int, int]:
+            has_kana = bool(re.search(r"[\u3040-\u30ff]", name))
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", name))
+            if has_kana:
+                return (0, 0 if name.casefold() == target_cf else 1)
+            if has_cjk:
+                return (1, 0 if name.casefold() == target_cf else 1)
+            return (2, 0 if name.casefold() == target_cf else 1)
+
+        dedup.sort(key=_rank)
+        return aid, dedup
+
+    def _fetch_r18_offline_actor(self, candidate_names: list[str]) -> list[dict]:
+        """Zero-network filmography discovery from the installed local r18.dev offline index."""
+        offline = getattr(getattr(self, "scraper", None), "r18", None)
+        if not (offline and getattr(offline, "ready", False) and hasattr(offline, "works_by_actress")):
+            return []
+        raw_works = offline.works_by_actress(candidate_names)
+        if not raw_works:
+            return []
+        from server.domains.radar_shelf import credits
+
+        items: list[dict] = []
+        seen: set[str] = set()
+        for data in raw_works:
+            num = _norm_number(str(data.get("dvd_id") or ""))
+            if not num or num in seen:
+                continue
+            seen.add(num)
+            title = str(data.get("title_ja") or data.get("title_en") or "").strip()
+            rdate = str(data.get("release_date") or "").strip()[:10]
+            cover = str(data.get("jacket_full_url") or data.get("jacket_thumb_url") or "").strip()
+            stills = [
+                str(g.get("image_full") or g.get("image_thumb") or "").strip()
+                for g in (data.get("gallery") or [])
+                if isinstance(g, dict)
+            ]
+            stills = [u for u in stills if u][:8]
+            tags = [
+                str(c.get("name_ja") or c.get("name_en") or "").strip()
+                for c in (data.get("categories") or [])
+                if isinstance(c, dict)
+            ]
+            tags = [t for t in tags if t]
+            acts = data.get("actresses") or []
+            cast_cnt = len(acts) if isinstance(acts, list) and len(acts) > 0 else 1
+            runtime = int(data.get("runtime_mins") or 0) if str(data.get("runtime_mins") or "").isdigit() else 0
+            items.append({
+                "number": num,
+                "title": title,
+                "release_date": rdate,
+                "credits": credits("r18dev", num, data),
+                "cover": cover,
+                "stills": stills,
+                "runtime": runtime,
+                "tags": tags,
+                "cast_count": cast_cnt,
+                "source": "r18dev_local",
+            })
+        return items
+
+    @staticmethod
+    def _merge_actor_release_sources(*batches: list[dict]) -> list[dict]:
+        """Union-merge filmography batches from multiple sources by normalized DVD number."""
+        merged: dict[str, dict] = {}
+        for batch in batches:
+            for item in (batch or []):
+                num = _norm_number(str(item.get("number") or item.get("canonical_key") or ""))
+                if not num:
+                    continue
+                cur = merged.get(num)
+                if cur is None:
+                    merged[num] = dict(item, number=num)
+                    continue
+                if item.get("title") and (not cur.get("title") or cur.get("title") == num):
+                    cur["title"] = item["title"]
+                if item.get("release_date") and not cur.get("release_date"):
+                    cur["release_date"] = item["release_date"]
+                if item.get("cover") and not cur.get("cover"):
+                    cur["cover"] = item["cover"]
+                if item.get("stills") and len(item.get("stills") or []) > len(cur.get("stills") or []):
+                    cur["stills"] = list(item["stills"])
+                if int(item.get("runtime") or 0) > int(cur.get("runtime") or 0):
+                    cur["runtime"] = int(item["runtime"])
+                if item.get("tags"):
+                    cur["tags"] = list(dict.fromkeys([*(cur.get("tags") or []), *item["tags"]]))
+                if int(item.get("cast_count") or 0) > int(cur.get("cast_count") or 0):
+                    cur["cast_count"] = int(item["cast_count"])
+                if item.get("credits"):
+                    cur["credits"] = {**(item.get("credits") or {}), **(cur.get("credits") or {})}
+                if item.get("source") and item["source"] != cur.get("source"):
+                    cur_srcs = [s.strip() for s in str(cur.get("source") or "").split(",") if s.strip()]
+                    if item["source"] not in cur_srcs:
+                        cur["source"] = ", ".join([*cur_srcs, item["source"]])
+        out = list(merged.values())
+        out.sort(key=lambda x: (str(x.get("release_date") or ""), str(x.get("number") or "")), reverse=True)
+        return out
+
+    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None, candidate_names: list[str] | None = None) -> tuple[list[dict], str]:
+        """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量与断点续查，自动优先尝试日文原名/别名）。"""
         if not self._provider_ok("avbase"):
             return [], "AVBase 处于失败冷却期"
         mf = self._manifest()
@@ -1098,9 +1357,12 @@ class SearchAndCurateService:
         urls = []
         if hints.get("avbase_url"):
             urls.append(hints["avbase_url"].split("?")[0].rstrip("/"))
-        by_name = f"{base}/talents/{urllib.parse.quote(actor_name)}"
-        if by_name not in urls:
-            urls.append(by_name)
+        name_pool = candidate_names or [actor_name]
+        non_ascii_names = [n for n in name_pool if any(ord(ch) >= 128 for ch in n)]
+        for nm in (non_ascii_names or name_pool):
+            by_name = f"{base}/talents/{urllib.parse.quote(nm)}"
+            if by_name not in urls:
+                urls.append(by_name)
 
         last_err = ""
         max_pages = max(1, min(int(max_pages), 10))
@@ -1193,10 +1455,12 @@ class SearchAndCurateService:
                         "cover": cover, "stills": stills, "runtime": runtime,
                         "tags": tags, "cast_count": cast_cnt, "source": "avbase",
                     })
-                if not page_new or len(numbers) != len(works):
+                if not page_new:
+                    if numbers:
+                        break
                     interrupted = True
                     break
-                if known and all(num in known for num in numbers):
+                if known and numbers and all(num in known for num in numbers):
                     break
                 if resume > 2:
                     if page == 1:
@@ -1205,13 +1469,15 @@ class SearchAndCurateService:
                         cursor.clear()
                         interrupted = True
                         break
-                covered += page_new
+                covered += len(works)
                 if total_reported and covered >= total_reported:
                     break
                 cursor.update(page=page + 1, numbers=numbers, count=covered)
             else:
                 continuation = True
             if items:
+                if actor_id and base_u != hints.get("avbase_url"):
+                    self._save_provider_id(actor_id, "avbase", base_u)
                 error = "后续页面读取失败，请稍后重试补齐" if interrupted else ""
                 if continuation:
                     error = "仍有较早的作品未查完，可继续核对。"
@@ -1226,7 +1492,7 @@ class SearchAndCurateService:
         return [], err_msg
 
 
-    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 4, *, cursor=None, known=None) -> tuple[list[dict], str]:
+    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 8, *, cursor=None, known=None, candidate_names: list[str] | None = None) -> tuple[list[dict], str]:
         if not self._provider_ok("javdb"):
             return [], "JavDB 处于失败冷却期"
         mf = self._manifest()
@@ -1235,34 +1501,36 @@ class SearchAndCurateService:
         last_err = ""
         if ext_id.lower() in _JAVDB_RESERVED:
             ext_id = ""
+        search_names = [n for n in (candidate_names or [actor_name]) if any(ord(ch) >= 128 for ch in n)] or [actor_name]
 
         access_problem = ""
         for base in mirrors:
             base = base.rstrip("/")
             if not ext_id:
-                code, html = self._http_fetch(f"{base}/search?q={urllib.parse.quote(actor_name)}&f=actor")
-                if code != 200 or not html:
-                    last_err = f"JavDB 搜索 · {response_reason(code, html)}"
-                    continue
-                if "登入 | JavDB" in html or 'action="/users/sign_in"' in html:
-                    access_problem = "JavDB 的演员搜索需要登录，已关联的演员仍可单独检查。"
-                    continue
-                # 仅从演员搜索结果卡片提取，跳过导航栏 /actors/censored 等保留路径
-                found_id = ""
-                for cand in re.findall(r'href="/actors/([A-Za-z0-9]+)"', html):
-                    if cand.lower() not in _JAVDB_RESERVED:
-                        found_id = cand
+                for qname in search_names[:3]:
+                    code, html = self._http_fetch(f"{base}/search?q={urllib.parse.quote(qname)}&f=actor")
+                    if code != 200 or not html:
+                        last_err = f"JavDB 搜索 · {response_reason(code, html)}"
                         break
-                if found_id:
-                    ext_id = found_id
-                    self._save_provider_id(actor_id, "javdb", ext_id)
-                else:
+                    if "登入 | JavDB" in html or 'action="/users/sign_in"' in html:
+                        access_problem = "JavDB 的演员搜索需要登录，已关联的演员仍可单独检查。"
+                        break
+                    # 仅从演员搜索结果卡片提取，跳过导航栏 /actors/censored 等保留路径
+                    found_id = ""
+                    for cand in re.findall(r'href="/actors/([A-Za-z0-9]+)"', html):
+                        if cand.lower() not in _JAVDB_RESERVED:
+                            found_id = cand
+                            break
+                    if found_id:
+                        ext_id = found_id
+                        self._save_provider_id(actor_id, "javdb", ext_id)
+                        break
                     last_err = "JavDB 未检索到该演员"
             if not ext_id:
                 continue
             items, last_err = read_pages(
                 self._http_fetch, base, f"{base}/actors/{ext_id}", _norm_number,
-                max_pages=max(1, min(int(max_pages), 4)), known=known, cursor=cursor,
+                max_pages=max(1, min(int(max_pages), 10)), known=known, cursor=cursor,
             )
             if items or not last_err:
                 self._provider_mark("javdb", not last_err or bool(cursor), last_err)
@@ -1750,23 +2018,31 @@ class SearchAndCurateService:
         out.sort(key=lambda x: x.get("release_date") or "", reverse=True)
         return out[:limit]
 
-    def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None):
+    def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None, *, extra_aliases=None):
         cursor = cursor if cursor is not None else {}
         known = None if full else known
+        resolved_aid, candidate_names = self._catalog_actor_names(ak, extra_aliases=extra_aliases)
+        aid = aid or resolved_aid
         # Route Western / OF / English-named performers to StashDB / FansDB / TPDB first!
         is_non_jav_actor = False
         with self.db.catalog_db() as cconn:
-            arow = cconn.execute(
-                "SELECT creator_kind, external_ids_json FROM actors WHERE lower(canonical_name) = lower(?)",
-                (ak,),
-            ).fetchone()
+            arow = (
+                cconn.execute("SELECT creator_kind, external_ids_json FROM actors WHERE id = ?", (aid,)).fetchone()
+                if aid
+                else cconn.execute(
+                    "SELECT creator_kind, external_ids_json FROM actors WHERE lower(canonical_name) = lower(?)",
+                    (ak,),
+                ).fetchone()
+            )
             if arow:
                 ckind = str(arow["creator_kind"] or "jav_actor")
                 eids = json.loads(arow["external_ids_json"] or "{}") if arow["external_ids_json"] else {}
                 if ckind != "jav_actor" or any(k in eids for k in ("stashdb", "fansdb", "tpdb")):
                     is_non_jav_actor = True
         confirmed_western = is_non_jav_actor
-        if not is_non_jav_actor and all(ord(ch) < 128 for ch in ak):
+        if not is_non_jav_actor and all(ord(ch) < 128 for ch in ak) and not any(
+            any(ord(ch) >= 128 for ch in nm) for nm in candidate_names
+        ):
             # Pure ASCII English name (e.g. "Lana Rhoades") -> try Western registries first
             is_non_jav_actor = True
 
@@ -1774,31 +2050,73 @@ class SearchAndCurateService:
             west_res, west_error, resolved = self._fetch_western_creator_releases(
                 ak, limit=limit, cursor=cursor.setdefault("western", {}), known=known,
             )
+            plugin_west = self._fetch_plugin_radar_actor(ak, candidate_names)
+            if plugin_west:
+                west_res = self._merge_actor_release_sources(west_res, *plugin_west)
             if west_res or resolved or confirmed_western:
-                return west_res, west_error or ("" if resolved else "未匹配到已配置的来源。")
+                return west_res, west_error or ("" if resolved or west_res else "未匹配到已配置的来源。")
 
         hints = self._actor_source_hints(aid, ak)
         avbase, javdb = cursor.setdefault("avbase", {}), cursor.setdefault("javdb", {})
-        items, err1 = [], ""
-        if not javdb:
-            items, err1 = self._fetch_avbase_actor(
+
+        # 1. Local offline r18.dev index (zero network, complete FANZA/DMM filmography across all aliases)
+        local_r18_items = self._fetch_r18_offline_actor(candidate_names)
+
+        # 2. AVBase (structured JSON; try Japanese kana aliases first, never stay trapped on an old JavDB fallback cursor when a kana alias is now available)
+        has_kana_alias = any(bool(re.search(r"[\u3040-\u30ff]", nm)) for nm in candidate_names)
+        av_items, err1 = [], ""
+        if not javdb or (not avbase and (hints.get("avbase_url") or has_kana_alias)):
+            av_items, err1 = self._fetch_avbase_actor(
                 aid, ak, local_nums, hints, max_pages=10, cursor=avbase, known=known,
+                candidate_names=candidate_names,
             )
-        error = err1
-        err2 = err3 = ""
-        if not items and (javdb or (error and not avbase)):
-            items, err2 = self._fetch_javdb_actor(
-                aid, ak, local_nums, hints, max_pages=4, cursor=javdb, known=known,
+            if av_items and not err1 and javdb:
+                javdb.clear()
+
+        # 3. JavDB: fallback when AVBase returned nothing, resume active JavDB cursor, or union when a JavDB actor ID is already linked on full backfill
+        jdb_items, err2 = [], ""
+        if (not av_items and (javdb or (err1 and not avbase))) or (full and hints.get("javdb_id") and not avbase):
+            jdb_items, err2 = self._fetch_javdb_actor(
+                aid, ak, local_nums, hints, max_pages=8 if full else 4, cursor=javdb, known=known,
+                candidate_names=candidate_names,
             )
-            error = err2
-        if not items and error and not (avbase or javdb):
-            items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
-            error = err3
+
+        # 4. Plugin-contributed actor radar sources (fault-isolated union)
+        plugin_lists = self._fetch_plugin_radar_actor(ak, candidate_names)
+
+        # 5. JavBus fallback only if none of AVBase / JavDB / local r18 / plugins returned works
+        bus_items, err3 = [], ""
+        if not av_items and not jdb_items and not local_r18_items and not plugin_lists and (err1 or err2) and not (avbase or javdb):
+            bus_items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
+
+        items = self._merge_actor_release_sources(av_items, local_r18_items, *plugin_lists, jdb_items, bus_items)
         if not items:
-            return [], " / ".join(x for x in (err1, err2, err3) if x) if error else ""
+            error = " / ".join(x for x in (err1, err2, err3) if x)
+            return [], error
+
+        # Determine truthful residual error (e.g. AVBase/JavDB pagination continuation or partial failure)
+        error = ""
+        if av_items:
+            error = err1
+        elif jdb_items:
+            error = err2
+        elif local_r18_items:
+            # Local offline r18.dev succeeded cleanly; only surface continuation if online source is mid-pagination
+            error = err1 if avbase else (err2 if javdb else "")
+        else:
+            error = err3
+
+        offline = getattr(getattr(self, "scraper", None), "r18", None)
+        offline_ready = bool(offline and getattr(offline, "ready", False))
         missing = [it for it in items if it["number"] not in local_nums and not it.get("stills")]
-        for item in missing[:8]:
-            self._enrich_r18dev(item)
+        if offline_ready:
+            # Local offline lookup is free: enrich every discovered work for exact runtime, tags, cast_count & gallery.
+            for item in items:
+                if item.get("source") != "r18dev_local":
+                    self._enrich_r18dev(item)
+        else:
+            for item in missing[:8]:
+                self._enrich_r18dev(item)
         return items, error
 
     def _target_releases(self, kind, target, full, known, cursor=None):
@@ -1948,8 +2266,35 @@ class SearchAndCurateService:
                 state = self._sync_states[uid]
                 state.update(current_actor=target, last_message=f"正在核对{LABELS[kind]}「{target}」")
             try:
-                result = self.poll_followed_actors(user_id=uid, pool_service=pool, _only=rule, _mode=mode)
-                saved, error = result["discovered"], result["error"]
+                saved = 0
+                error = ""
+                max_batches = 4 if (kind == "actor" and (mode == "full" or rule.get("mode") == "full_backfill")) else 1
+                for batch_i in range(max_batches):
+                    result = self.poll_followed_actors(user_id=uid, pool_service=pool, _only=rule, _mode=mode)
+                    batch_saved = int(result.get("discovered") or 0)
+                    saved += batch_saved
+                    error = str(result.get("error") or "")
+                    if not error or not batch_saved or batch_i + 1 >= max_batches:
+                        break
+                    # Continue only when there is an active pagination cursor from a clean page-budget checkpoint.
+                    with self.db.user_db() as uconn:
+                        rrow = uconn.execute(
+                            "SELECT resume_json FROM radar_checks WHERE user_id=? AND kind=? AND target_value=?",
+                            (uid, kind, rule.get("creator_key") or target),
+                        ).fetchone()
+                    has_cursor = False
+                    if rrow and rrow[0]:
+                        try:
+                            parsed = json.loads(rrow[0])
+                            has_cursor = any(
+                                isinstance(v, dict) and any(bool(sub) for sub in v.values())
+                                for v in parsed.values()
+                            ) if isinstance(parsed, dict) else False
+                        except Exception:
+                            has_cursor = False
+                    if not has_cursor:
+                        break
+                    time.sleep(0.35)
             except Exception:
                 saved, error = 0, "同步中断，已保留原有记录，请稍后重试。"
             with self._sync_lock:
@@ -2029,33 +2374,51 @@ class SearchAndCurateService:
             error = ""
             sources: set[str] = set()
             # Aliases share a target, its filters, and its success watermark.
-            names = [actor] + (sub_rule.get("aliases", []) if kind == "actor" else [])
-            for name in dict.fromkeys(names):
+            sub_aliases = sub_rule.get("aliases", []) if kind == "actor" else []
+            if kind == "actor" and not callable(fetcher):
                 try:
-                    if callable(fetcher):
-                        batch, reason = list(fetcher(name) or []), ""
-                    elif kind == "actor":
-                        batch, reason = self._actor_releases(
-                            self._actor_id(name), name, owned_numbers, full, 300 if full else 12,
-                            sub_rule["_resume"].setdefault(name, {}), known,
-                        )
-                    elif kind == "creator":
-                        batch, reason = creator_releases(self, sub_rule, user_id)
-                    else:
-                        batch, reason = self._target_releases(kind, name, full, known, sub_rule["_resume"])
+                    call_kwargs = {"extra_aliases": sub_aliases} if sub_aliases else {}
+                    batch, reason = self._actor_releases(
+                        self._actor_id(actor), actor, owned_numbers, full, 300 if full else 12,
+                        sub_rule["_resume"].setdefault(actor, {}), known,
+                        **call_kwargs,
+                    )
                     if reason:
-                        # Actor clients may include transport details. The other
-                        # adapters only return fixed, user-facing explanations.
-                        error = ("未能查完该来源，已保留查到的内容。请核对订阅名称与来源连接后重试。"
-                                 if kind == "actor" else reason)
+                        error = "未能查完该来源，已保留查到的内容。请核对订阅名称与来源连接后重试。"
                     for item in batch:
                         ck = str(item.get("canonical_key") or item.get("number") or "").strip().upper()
                         if ck:
                             found.setdefault(ck, item)
                             if item.get("source"):
-                                sources.add(str(item["source"])[:48])
+                                for src_tok in str(item["source"]).split(","):
+                                    st = src_tok.strip()[:48]
+                                    if st:
+                                        sources.add(st)
                 except Exception:
                     error = "来源访问失败，已保留原有记录，请检查连接后重试。"
+            else:
+                names = [actor] + sub_aliases
+                for name in dict.fromkeys(names):
+                    try:
+                        if callable(fetcher):
+                            batch, reason = list(fetcher(name) or []), ""
+                        elif kind == "creator":
+                            batch, reason = creator_releases(self, sub_rule, user_id)
+                        else:
+                            batch, reason = self._target_releases(kind, name, full, known, sub_rule["_resume"])
+                        if reason:
+                            # Actor clients may include transport details. The other
+                            # adapters only return fixed, user-facing explanations.
+                            error = ("未能查完该来源，已保留查到的内容。请核对订阅名称与来源连接后重试。"
+                                     if kind == "actor" else reason)
+                        for item in batch:
+                            ck = str(item.get("canonical_key") or item.get("number") or "").strip().upper()
+                            if ck:
+                                found.setdefault(ck, item)
+                                if item.get("source"):
+                                    sources.add(str(item["source"])[:48])
+                    except Exception:
+                        error = "来源访问失败，已保留原有记录，请检查连接后重试。"
 
             with self.db.user_db() as conn:
                 # A name, filter or subscription may have changed during the request.
@@ -2377,6 +2740,13 @@ class SearchAndCurateService:
                     **{key: lf[key] for key in ("last_sync", "last_status", "last_error", "last_fetched",
                                                 "last_attempt", "last_added", "last_sources")},
                 })
+        for item in out:
+            if item.get("kind") == "actor":
+                tv = str(item.get("target_value") or "").strip()
+                _, cat_names = self._catalog_actor_names(tv, extra_aliases=item.get("aliases") or [])
+                merged_aliases = [n for n in cat_names if n.casefold() != tv.casefold()]
+                if merged_aliases:
+                    item["aliases"] = merged_aliases
         return {
             "ok": True,
             "items": out,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 
 from server.db.personal_catalog import account, can_archive
@@ -45,14 +46,55 @@ def denied_keys(db, uid):
     return denied
 
 
-def index(pool, conn, uid, search="", *, only=""):
+def _actor_scope(pool, uid: int, actor_id: int) -> tuple[set[str], set[str]]:
+    if actor_id <= 0:
+        return set(), set()
+    allowed = inventory_scope(pool.db, uid)
+    denied = denied_keys(pool.db, uid)
+    with pool.db.catalog_for_user(uid) as cat:
+        row = cat.execute("SELECT id,canonical_name,aliases_json FROM actors WHERE id=?", (actor_id,)).fetchone()
+        if not row:
+            return set(), set()
+        names = {str(row["canonical_name"]).strip()} if row["canonical_name"] else set()
+        for alias in loads(row["aliases_json"], []):
+            if isinstance(alias, str) and alias.strip():
+                names.add(alias.strip())
+        if allowed is not None:
+            cond, params = owned_condition(allowed)
+            keys = {
+                r[0]
+                for r in cat.execute(
+                    f"SELECT DISTINCT ci.canonical_key FROM catalog_items ci JOIN item_actors ia ON ia.item_id=ci.id "
+                    f"WHERE ia.actor_id=? AND {cond}",
+                    (actor_id, *params),
+                )
+                if r[0] not in denied
+            }
+        else:
+            keys = {
+                r[0]
+                for r in cat.execute(
+                    "SELECT DISTINCT ci.canonical_key FROM catalog_items ci JOIN item_actors ia ON ia.item_id=ci.id "
+                    "WHERE ia.actor_id=?",
+                    (actor_id,),
+                )
+                if r[0] not in denied
+            }
+    return keys, names
+
+
+def index(pool, conn, uid, search="", *, only="", actor_keys=None, actor_names=None):
     # A privately received recommendation may be viewed even if an unrelated shared source is denied.
-    return WorkIndex(conn, uid, plugin=pool.reviews.ctx.plugins if pool.reviews else None, search=search, only=only)
+    return WorkIndex(
+        conn, uid, plugin=pool.reviews.ctx.plugins if pool.reviews else None,
+        search=search, only=only, actor_keys=actor_keys, actor_names=actor_names,
+    )
 
 
 def _work_data(c, uid, keys):
     arg = uid, json.dumps(keys)
     origins, resources, jobs = defaultdict(list), defaultdict(list), defaultdict(list)
+    sniff_checks = {}
     for row in c.execute("SELECT * FROM work_origins WHERE user_id=? AND canonical_key IN "
                          "(SELECT value FROM json_each(?)) ORDER BY first_seen,origin", arg):
         origins[row["canonical_key"]].append(row)
@@ -63,7 +105,13 @@ def _work_data(c, uid, keys):
                          "FROM download_tasks WHERE user_id=? AND canonical_key IN (SELECT value FROM json_each(?)) "
                          "AND state!='cancelled' ORDER BY updated_at DESC,id DESC", arg):
         jobs[row["canonical_key"]].append(dict(row))
-    return origins, resources, jobs
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pool_sniff_checks'").fetchone():
+        for row in c.execute(
+            "SELECT canonical_key,checked_at,found_count,status FROM pool_sniff_checks "
+            "WHERE user_id=? AND canonical_key IN (SELECT value FROM json_each(?))", arg,
+        ):
+            sniff_checks[row["canonical_key"]] = dict(row)
+    return origins, resources, jobs, sniff_checks
 
 
 HISTORY_LABELS = {"queued": "此前已选择 · 原任务排队中", "verify": "此前已选择 · 原回执待核实",
@@ -91,20 +139,101 @@ def _progress(group, item, jobs, count):
     return ""
 
 
+_VERSION_ORDER = ("流出", "无码", "LTX", "破解", "中字", "4K", "1080P", "720P", "HDR", "60FPS")
+_CRACKED_MARKS = frozenset({"破解", "LTX", "流出", "无码"})
+
+
+def link_matches_wait_target(marks: list[str] | set[str], wait_target: dict | None) -> bool:
+    if not wait_target or not isinstance(wait_target, dict):
+        return True
+    mset = set(marks or ())
+    min_ed = str(wait_target.get("min_edition") or "")
+    if min_ed == "cracked" and not (mset & _CRACKED_MARKS):
+        return False
+    if min_ed == "ltx" and not (mset & {"LTX", "流出", "无码"}):
+        return False
+    if min_ed == "uncensored" and not (mset & {"流出", "无码"}):
+        return False
+    if wait_target.get("subtitled") and "中字" not in mset:
+        return False
+    min_res = int(wait_target.get("min_resolution") or 0)
+    if min_res >= 2160 and "4K" not in mset:
+        return False
+    if min_res >= 1080 and not (mset & {"4K", "1080P"}):
+        return False
+    return True
+
+
+def _link_size_bytes(uri: str) -> int:
+    low = uri.lower()
+    if low.startswith("ed2k:"):
+        parts = uri.split("|")
+        if len(parts) > 3 and parts[3].isdigit():
+            return int(parts[3])
+        return 0
+    m = re.search(r"[?&]xl=(\d+)", uri, re.I)
+    return int(m.group(1)) if m else 0
+
+
+def _fmt_size_text(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.2f} GB"
+    if num_bytes >= 1024**2:
+        return f"{num_bytes / (1024**2):.0f} MB"
+    return f"{num_bytes / 1024:.0f} KB"
+
+
 def _links(key, metas, origins, sniffed):
+    from server.downloads.links import file_marks, filename
+    from server.scraper.quality import quality_score_of
+
     values = {}
+    order = 0
     for name, links in [*((m.get("feed_name") or "", m.get("links")) for m in metas),
                         *((r["origin"], loads(r["resources_json"], [])) for r in origins),
                         ("资源记录", sniffed)]:
         for link in records.checked_links(links, key):
             identity = queue.resource_key(link)
-            it = values.setdefault(identity, {"uri": link, "sources": []})
+            it = values.get(identity)
+            if it is None:
+                proto = "ed2k" if link.lower().startswith("ed2k:") else "magnet"
+                try:
+                    leaf = filename(link)
+                except ValueError:
+                    leaf = ""
+                marks_set = set(file_marks(leaf)) if leaf else set()
+                ordered_marks = [m for m in _VERSION_ORDER if m in marks_set] + sorted(marks_set - set(_VERSION_ORDER))
+                fsize = _link_size_bytes(link)
+                q_score, _ = quality_score_of(ordered_marks, fsize)
+                version_key = "|".join(ordered_marks)
+                version_label = " · ".join(ordered_marks) if ordered_marks else "普通版"
+                it = {
+                    "uri": link,
+                    "protocol": proto,
+                    "label": leaf,
+                    "size_text": _fmt_size_text(fsize),
+                    "marks": ordered_marks,
+                    "version_key": version_key,
+                    "version_label": version_label,
+                    "quality_score": q_score,
+                    "sources": [],
+                    "_size": fsize,
+                    "_order": order,
+                }
+                values[identity] = it
+                order += 1
             if name and name not in it["sources"] and records.text(name, 80):
                 it["sources"].append(records.text(name, 80))
-    return list(values.values())
+    ranked = sorted(values.values(), key=lambda x: (-x["quality_score"], -x["_size"], x["_order"]))
+    for entry in ranked:
+        entry.pop("_size", None)
+        entry.pop("_order", None)
+    return ranked
 
 
-def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs):
+def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs, sniff_check=None):
     entry = rows[0].copy()
     uid = entry["user_id"]
     key = entry["canonical_key"]
@@ -138,6 +267,26 @@ def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs):
     entry["payload"] = payload
     origin_names = list(dict.fromkeys([r["origin"] for r in origins] or
                          [older.source(r, m)[1] or records.label(r["channel"]) for r, m in zip(rows, metas)]))
+    wait_target = entry.get("wait_target")
+    avail_marks_set: set[str] = set()
+    cracked_count = 0
+    matching_count = 0
+    for v in values:
+        vm = set(v.get("marks") or ())
+        avail_marks_set.update(vm)
+        if vm & _CRACKED_MARKS:
+            cracked_count += 1
+        if link_matches_wait_target(vm, wait_target):
+            matching_count += 1
+    avail_marks = [m for m in _VERSION_ORDER if m in avail_marks_set]
+    sniff_status = str((sniff_check or {}).get("status") or "")
+    sniffed_at = str((sniff_check or {}).get("checked_at") or "")
+    if values:
+        resource_state = "ready" if (not wait_target or matching_count > 0) else "edition_missing"
+    elif sniff_status == "empty":
+        resource_state = "searched_empty"
+    else:
+        resource_state = "unsearched"
     entry["work"] = {
         "archived": bool(group.first or current), "item_id": entry.get("matched_item_id"),
         "availability": "online" if entry["is_online"] else "offline" if entry["owned"] else "none",
@@ -148,6 +297,13 @@ def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs):
         "marks": list((current or {}).get("marks", [])),
         "new_marks": sorted({v for m in metas for v in m.get("version_tags", []) if records.text(v)}
                             .difference((current or {}).get("marks", []))),
+        "available_marks": avail_marks,
+        "cracked_resource_count": cracked_count,
+        "matching_resource_count": matching_count,
+        "resource_state": resource_state,
+        "sniffed_at": sniffed_at,
+        "sniff_status": sniff_status,
+        "noise_reason": group.noise_reason,
     }
     reasons = [r["description"] for r in origins if r["description"]]
     # Keep release, source arrival, archive creation and subscription evidence separate.
@@ -157,16 +313,19 @@ def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs):
     return entry, metas, values
 
 
-def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, only=""):
+def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, only="", actor_id=0):
+    actor_keys, actor_names = (None, None)
+    if actor_id > 0:
+        actor_keys, actor_names = _actor_scope(pool, uid, actor_id)
     with pool.db.user_db() as c:
         c.execute("BEGIN")
         from server.ingest.work_intake import filter_feed, filtered_counts
-        idx = index(pool, c, uid, search, only=only)
+        idx = index(pool, c, uid, search, only=only, actor_keys=actor_keys, actor_names=actor_names)
         specific = channel.startswith("@feed.")
         selected_source = filter_feed(c, uid, idx, channel) if specific else ""
         if specific:
             channel = ""
-        counts = filtered_counts(idx, channel) if (channel or search or specific) else idx.counts
+        counts = filtered_counts(idx, channel) if (channel or search or specific or actor_id > 0) else idx.counts
         if only:
             page = list(idx.groups.values())
             total = len(page)
@@ -189,7 +348,7 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
             "SELECT item_id,state FROM pool_deliveries WHERE user_id=? AND item_id IN "
             "(SELECT value FROM json_each(?))", args)}
         keys = [e.key for e in page]
-        origins, resources, jobs = _work_data(c, uid, keys)
+        origins, resources, jobs, sniff_checks = _work_data(c, uid, keys)
         can_write = can_archive(account(c, uid))
     inv = pool._inventory_snapshot(uid, set(keys))
     items = []
@@ -197,7 +356,7 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
     for group, rows in groups:
         k = group.key
         entry, metas, values = card(group, rows, idx.archive, deliveries, inv.get(k), pool,
-                                    origins[k], resources[k], jobs[k])
+                                    origins[k], resources[k], jobs[k], sniff_checks.get(k))
         if reveal is not None:
             return {"items": values, "canonical_key": k}
         items.append(entry)
@@ -241,7 +400,7 @@ def library_status(ctx, uid: int, iid: int):
         old = prior_stages(conn, uid, {key}, history).get(key)
         skipped = conn.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
                                (uid, key)).fetchone()
-        origins, resources, jobs = _work_data(conn, uid, [key])
+        origins, resources, jobs, sniff_checks = _work_data(conn, uid, [key])
     state = ("tombstoned" if skipped or old == "ignored" else "wanted" if old in ("queued", "verify")
              else "needs_review" if old else "untracked")
     fact = ctx.pool._availability(existing, {})
