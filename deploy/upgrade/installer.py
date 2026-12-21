@@ -25,7 +25,7 @@ from .feed import Repository, location
 from .locks import exclusive
 from .packages import atomic, read_release, regular
 from .runtime import ManagedRuntime, _data
-from .supervisor import Supervisor, _TERMINAL
+from .supervisor import PortInUse, Supervisor, _TERMINAL
 from .windows import NightWindow
 
 
@@ -79,7 +79,7 @@ def initialize(root: Path, pubkey: bytes, origin: Path, target: str, *, host="12
 
 
 class Installation:
-    def __init__(self, root, *, executable=sys.executable):
+    def __init__(self, root, *, executable=sys.executable, plugin_attest=None, order_attest=None):
         self.root = root
         if root.resolve() != root or os.name == "posix" and root.stat().st_mode & 0o077:
             raise ValueError("installation")
@@ -94,7 +94,10 @@ class Installation:
         self.night = NightWindow(conf["zone"], conf["start"], conf["end"])
         state = _data(self.root / "active.json")
         edition, release = read_release(self.repo, state["target"], self.key, self.arch, installed=True)
-        self.runtime = ManagedRuntime(root, [edition], {edition.target: release}, executable=executable)
+        # Only the trusted launcher can supply these read-only witnesses.
+        # No adapter path, arguments or bypass bits are accepted from the app.
+        self.runtime = ManagedRuntime(root, [edition], {edition.target: release}, executable=executable,
+                                      plugin_attest=plugin_attest, order_attest=order_attest)
         self.engine = Supervisor(root, conf["instance"], self.key, self.arch, self.runtime.releases, self.runtime)
         self.controls = Controls(self.engine, conf["name"], self.night, [edition],
                                  lambda actor, session: administrator(self.runtime.live / "db/user.db", actor, session),
@@ -180,7 +183,15 @@ class Installation:
         job = self.engine.status()
         version = rt.current()
         pending = job["target"] if job and job["state"] not in _TERMINAL else None
-        status = rt.attach((version, pending))
+        trial_job = job["id"] if job and job["state"] in {"trial", "restoring"} else ""
+        try:
+            status = rt.attach((version, pending), trial_job=trial_job)
+        except PortInUse:
+            if not trial_job:
+                raise
+            # Only the journaled trial can enter pre-admission recovery.
+            self.engine.tick()
+            return
         if job and job["state"] in {"fencing", "snapshot", "trial", "restoring", "committed", "rescue"}:
             self.engine.tick()
             return
@@ -202,7 +213,7 @@ class Installation:
 
 def main():
     parser = argparse.ArgumentParser(description="AVera managed installation")
-    parser.add_argument("action", choices=("init", "run", "status", "inspect", "adopt"))
+    parser.add_argument("action", choices=("init", "run", "status", "inspect", "adopt", "recovery-check"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--edition")
     parser.add_argument("--repository", type=Path)
@@ -241,6 +252,9 @@ def main():
         adjacent = companion(root)
         if (adjacent / "installation.json").is_file():
             root = adjacent
+    if args.action == "recovery-check":
+        from .diagnose import inspect, output
+        raise SystemExit(output(inspect(root)))
     if args.action == "status":
         # Offline inspection never starts or switches a server.
         with contextlib.closing(sqlite3.connect((root / "upgrade.sqlite").as_uri() + "?mode=ro", uri=True)) as conn:

@@ -50,6 +50,13 @@ def in_flight(root):
         result["transfer"] += count("download_tasks WHERE state IN ('sending','submitted','running') AND migration_hold=0")
         result["receipt"] = count("download_tasks WHERE state='needs_review' AND migration_hold=0")
         result["receipt"] += count("pool_deliveries WHERE state='sending'")
+        # A cancellation may still be outstanding after the UI stops tracking
+        # the transfer. A timeout never turns it into a confirmed cancellation.
+        if "download_cancel_requests" in tables:
+            result["receipt"] += count(
+                "download_cancel_requests r WHERE r.status NOT IN ('confirmed','downloaded') "
+                "AND NOT EXISTS (SELECT 1 FROM download_tasks t WHERE t.task_id=r.task_id "
+                "AND t.state='needs_review' AND t.migration_hold=0)")
         result["receipt"] += count("""local_copy_jobs WHERE state NOT IN ('ready','cancelled')
                                   AND json_extract(manifest_json,'$.mounted_request')=1""")
         result["generation"] = count("reading_jobs WHERE state IN ('queued','running','writing')")
@@ -57,6 +64,10 @@ def in_flight(root):
         if "subtitle_progress" in tables:
             result["generation"] += count("subtitle_progress WHERE json_extract(payload,'$.state') IN ('queued','running')")
         result["maintenance"] = count("ingest_pipeline_jobs WHERE state IN ('pending','running')")
+        if "work_sync_sources" in tables:
+            # Only the owner releases the running marker. Its age cannot prove
+            # that a slow reader returned. Staged, released batches are durable.
+            result["maintenance"] += count("work_sync_sources WHERE last_job<>''")
     return result
 
 
@@ -119,7 +130,7 @@ class Admission:
     def bind(self):
         ctx = self.ctx
         for service, names in (
-            (ctx.caretaker, ("evaluate_sla_watchdog", "run_due_scheduled_jobs")),
+            (ctx.caretaker, ("evaluate_sla_watchdog", "run_due_scheduled_jobs", "run_job")),
             (ctx.ingest_pipeline, ("run_incremental_local_scans", "process_next_pending")),
             (ctx.ingest_pipeline.measurements, ("tick",)), (ctx, ("run_periodic_maintenance",)),
             (ctx.drama_tracker, ("tick",)), (ctx.site_rules, ("tick",)), (ctx.scraper.r18, ("tick",)),
@@ -128,12 +139,29 @@ class Admission:
                 self.track(service, name, "maintenance")
         self.track(ctx.downloads.dispatch, "tick", "transfer")
         self.track(ctx.downloads.dispatch, "reconcile_indexed", "transfer")
+        if inventory := getattr(ctx.downloads, "reconciliation", None):
+            self.track(inventory, "tick", "receipt")
+
+    def _background_downloads(self, out):
+        # tick can hand off a reservation and return before its thread runs.
+        # Read the reservations, not Thread.is_alive() or a network timeout.
+        dispatch = self.ctx.downloads.dispatch
+        if hasattr(dispatch, "_flight_lock"):
+            with dispatch._flight_lock:
+                out["transfer"] = max(out["transfer"], len(dispatch._sending))
+                out["receipt"] = max(out["receipt"], len(dispatch._checking))
+        # The caller may have timed out while the provider is still running.
+        calls = getattr(dispatch, "calls", None)
+        if calls is not None:
+            with calls._lock:
+                out["receipt"] = max(out["receipt"], len(calls._inflight))
 
     def observe(self, *, freeze=False):
         with self.lock:
             out = in_flight(self.root)
             for k, v in self.running.items():
                 out[k] = max(v, out[k])
+            self._background_downloads(out)
             if time.monotonic() < self.recent_media or self.ctx.ingest_pipeline.playback_active():
                 out["playback"] = max(1, out["playback"])
             # A task may own a file after a database error. Account for the writer independently.

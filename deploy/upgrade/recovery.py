@@ -22,7 +22,7 @@ _KEYS = {"assets", "db", "plugins"}
 _PAIR = {Path("db", name + suffix) for name in DATABASES for suffix in ("", "-wal", "-shm", "-journal")}
 
 
-def check_layout(root: Path):
+def check_layout(root: Path, *, immutable=False):
     assert_private_tree(root)
     if (root.resolve() != root or not root.is_dir()
             or {p.name for p in root.iterdir()} != _KEYS
@@ -30,7 +30,9 @@ def check_layout(root: Path):
         raise ValueError("layout")
     for name in DATABASES:
         regular(root / "db" / name)
-    with closing(sqlite3.connect((root / "db/catalog.db").as_uri() + "?mode=ro", uri=True)) as c:
+    uri = (root / "db/catalog.db").as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True)) as c:
+        c.execute("PRAGMA trusted_schema=OFF")
         for provider, raw in c.execute("SELECT provider,root_path FROM libraries"):
             if provider not in ("local", "strm"):
                 continue
@@ -125,8 +127,8 @@ def clone_live(root: Path, dest: Path):
     check_layout(dest)
 
 
-def fingerprint(root: Path):
-    check_layout(root)
+def fingerprint(root: Path, *, immutable=False):
+    check_layout(root, immutable=immutable)
     # No file names or account data are exposed by the public status route.
     return {p.as_posix(): [digest(root / p), info.st_size, stat.S_IMODE(info.st_mode)] if info else None
             for p, info in _entries(root) if not (p.parent == Path("db") and p.name.endswith("-shm"))}
@@ -140,12 +142,12 @@ def seal(directory: Path, data: Path, target: str, settings: dict):
     return digest(directory / "seal.json")
 
 
-def verify(directory: Path, data: Path, checksum: str):
+def verify(directory: Path, data: Path, checksum: str, *, immutable=False):
     record = directory / "seal.json"
     if digest(record) != checksum:
         raise ValueError("seal")
     before = json.loads(record.read_bytes())
-    if before["files"] != fingerprint(data):
+    if before["files"] != fingerprint(data, immutable=immutable):
         raise ValueError("recovery changed")
     return before
 

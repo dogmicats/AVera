@@ -28,3 +28,30 @@ def writer_active(root):
             return False
     except OSError:
         return True
+
+
+class InUse(Exception):
+    """Inspection has no right to stop another writer."""
+
+
+@contextmanager
+def inspect_idle(root, *, writer=False):
+    """Take a shared lock without creating, truncating or updating the lock file."""
+    from .packages import regular
+    p = root / ("writer.lock" if writer else "service.lock")
+    info = regular(p, 1)
+    with p.open("rb") as f:
+        if info.st_size != 1 or not os.path.samestat(info, os.fstat(f.fileno())):
+            raise ValueError("unknown lock")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBRLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise InUse() from exc
+        yield
+        if not os.path.samestat(info, regular(p, 1)):
+            raise ValueError("changed lock")

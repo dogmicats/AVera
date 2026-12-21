@@ -55,7 +55,7 @@ class Slots:
         assert_private_tree(self.home)
         self._mark(path)
 
-    def _verified(self, path):
+    def _verified(self, path, *, immutable=False):
         self._owned(path)
         if {p.name for p in path.iterdir()} != {".owned", "seal.json", "expected", "original", "confirmed"}:
             raise ValueError("unexpected slot")
@@ -66,7 +66,7 @@ class Slots:
         stamp = expected.read_text("ascii")
         if not hmac.compare_digest(proof.read_bytes(), self._proof(path.name + "/" + stamp)):
             raise ValueError("confirmation")
-        return verify(path, path / "original", stamp)
+        return verify(path, path / "original", stamp, immutable=immutable)
 
     def confirm(self, slot):
         self._owned(slot)

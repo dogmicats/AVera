@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,11 +21,13 @@ from . import admission
 from .activity import in_flight
 from .control import administrator
 from .packages import atomic, digest, prepare_tree, regular, sync_dir
-from .recovery import assert_private_tree, clone_live, seal, size, verify
-from .locks import writer_active
+from .plugins import PluginUnverified, verify_plugin_copy, verify_plugins
+from .reconcile import capture_basis, verify_reconciliation
+from .recovery import _clone_file, _entries, assert_private_tree, clone_live, seal, size, verify
+from .locks import exclusive, writer_active
 from .locations import live_data, enrolled_environment
 from .slots import Slots
-from .supervisor import Deferred
+from .supervisor import Deferred, PortInUse, RestoreSpace
 from .snapshot import DATABASES
 
 
@@ -32,12 +36,52 @@ def _data(path):
     return json.loads(path.read_bytes())
 
 
+def _probe_recovery(slots):
+    """Exercise the actual directory and file permissions before draining the running app."""
+    try:
+        assert_private_tree(slots)
+        probe = Path(tempfile.mkdtemp(prefix=".write-test-", dir=slots))
+        identity = probe.lstat()
+        try:
+            with tempfile.TemporaryFile(dir=probe) as stream:
+                stream.write(b"1")
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if probe.resolve() != probe or not os.path.samestat(identity, probe.lstat()):
+                raise ValueError("replaced recovery probe")
+            probe.rmdir()  # Never remove unexpected contents.
+            sync_dir(slots)
+    except OSError as exc:
+        raise Deferred("recovery_write", seconds=60) from exc
+
+
+def check_port(host, port):
+    with socket.socket() as sock:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif os.name == "posix":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+
+
 def _swap(a, b):
     if a.resolve() != a or b.resolve() != b or b.exists() or not a.is_dir():
         raise ValueError("unsafe placement")
     a.rename(b)
     for parent in {a.parent, b.parent}:
         sync_dir(parent)
+
+
+def _copy_plugins(source, dest):
+    for rel, info in _entries(source):
+        target = dest / rel
+        if info is None:
+            target.mkdir(mode=0o700)
+        else:
+            src = source / rel
+            current = regular(src, 16 * 1024 * 1024)
+            _clone_file(src, target, current)
 
 
 def _schema(root):
@@ -50,6 +94,28 @@ def _schema(root):
                 raise ValueError("database")
             result[path.stem] = db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
     return result
+
+
+def installation_stamp(root, instance):
+    # No private paths, key material or authentication secrets in this record.
+    return dict(instance=instance, config=digest(root / "installation.json"),
+                channel=digest(root / "channel/pair.json"), key=digest(root / "release.pub"))
+
+
+def _live_size(root: Path):
+    # SQLite can unlink its WAL and SHM as the last short-lived writer closes.
+    # Keep readers attached for the walk, without holding a transaction or
+    # waiting for the writer. A missing or replaced file remains an error.
+    with contextlib.ExitStack() as readers:
+        for name in DATABASES:
+            path = root / "db" / name
+            regular(path)
+            db = readers.enter_context(contextlib.closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)))
+            db.execute("PRAGMA query_only=1")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchall()
+        return size(root)
 
 
 def _check_portrait_storage(live: Path, candidate: Path) -> None:
@@ -92,8 +158,11 @@ def _check_portrait_storage(live: Path, candidate: Path) -> None:
 class ManagedRuntime:
     """Only a previously paired installation may own live/, versions/ and recovery/."""
 
-    def __init__(self, root, editions, releases, *, executable=sys.executable):
+    def __init__(self, root, editions, releases, *, executable=sys.executable,
+                 plugin_attest=None, order_attest=None):
         self.root = root
+        self.plugin_attest = plugin_attest
+        self.order_attest = order_attest
         self.slots = root / "recovery"
         self.versions = root / "versions"
         self.internal = Pair.load(root / "internal")
@@ -153,14 +222,19 @@ class ManagedRuntime:
         if (status.get("target") != target or status.get("version") != self.editions[target].version
                 or status.get("schema") != info["schema"]):
             raise ValueError("candidate")
+        if self.conf.get("portable") and status.get("address") != self.conf["host"]:
+            raise ValueError("different portable instance")
 
     def _check_port(self):
-        with socket.socket() as sock:
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            elif os.name == "posix":
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.conf["host"], self.conf["port"]))
+        check_port(self.conf["host"], self.conf["port"])
+
+    def _check_recovery_port(self):
+        try:
+            self._check_port()
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048:
+                raise PortInUse("application address in use") from exc
+            raise
 
     def _control(self, op):
         if not self.running:
@@ -206,28 +280,37 @@ class ManagedRuntime:
             marker.unlink()
             sync_dir(self.root)
 
-    def _launch(self, target, *, rehearsal=False):
+    def _launch(self, target, *, rehearsal=False, trial_job=""):
+        if trial_job and rehearsal:
+            raise ValueError("trial")
         tree = self._tree(target)
         data = self.root / "rehearsal" if rehearsal else self.live
         if not rehearsal:
             self._check_boot(target)
             self._check_port()
             self._verify_enrollment(target)
+        mode = "rehearse" if rehearsal else "live"
+        if self.conf.get("portable") and self.conf["host"] == "127.0.0.4":
+            mode = "portable-rehearse" if rehearsal else "portable-side"
         args = [str(self.executable), "-I", "-B", str(Path(__file__).with_name("child.py").resolve()),
-                str(self.root), str(tree), str(data), "rehearse" if rehearsal else "live"]
+                str(self.root), str(tree), str(data), mode]
         run = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tree,
+                   env=dict(os.environ, AVERA_UPGRADE_STANDBY=trial_job),
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if self.conf.get("container"):
+            run["start_new_session"] = True
         if rehearsal:
             proc = subprocess.run(args, stdout=subprocess.PIPE, timeout=180, **run)
             if proc.returncode:
                 raise RuntimeError("rehearsal")
             self._check_health(json.loads(proc.stdout.splitlines()[-1]), target)
             return
-        self.child = subprocess.Popen(args, stdout=subprocess.DEVNULL, **run)
+        proof = admission.standby(self.root, self.internal, trial_job, target) if trial_job else None
+        child = self.child = subprocess.Popen(args, stdout=subprocess.DEVNULL, **run)
         self.running = target
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + admission.STARTUP_SECONDS
         while time.monotonic() < deadline:
-            if self.child.poll() is not None:
+            if child.poll() is not None:
                 self.running = None
                 raise RuntimeError("start")
             try:
@@ -239,27 +322,52 @@ class ManagedRuntime:
             if status["live"] or not status["blocked"]:
                 raise RuntimeError("unexpected activation")
             return
+        if proof:
+            self._expire_startup(child, trial_job, target, proof)
         raise TimeoutError("startup")
 
-    def attach(self, targets):
+    def _expire_startup(self, child, job, target, proof):
+        # A hung native import may prevent even the child's own timer from running.
+        # Never signal a reattached process, a listener PID or the current edition.
+        slot = self._slot(job)
+        self._sealed(slot, slot / "original")
+        if (child is not self.child or self.running != target or target == self.current()
+                or admission.standby(self.root, self.internal, job, target) != proof):
+            raise RuntimeError("uncertain startup")
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+        if admission.standby(self.root, self.internal, job, target) != proof:
+            raise RuntimeError("changed startup proof")
+
+    def attach(self, targets, *, trial_job=""):
         """Rejoin an owned process after a supervisor restart. An unknown listener is never evicted."""
-        if not writer_active(self.root):
+        until = time.monotonic() + admission.STARTUP_SECONDS + 5
+        choices = tuple(dict.fromkeys(targets))
+        while writer_active(self.root):
+            for target in choices:
+                if target not in self.editions:
+                    continue
+                self.running = target
+                try:
+                    state = self._control("check")
+                except (OSError, RuntimeError):
+                    self.running = None
+                    continue
+                self._check_health(state, target)
+                return state
+            if not writer_active(self.root):
+                break
+            if not trial_job or time.monotonic() >= until or len(choices) != 2:
+                raise RuntimeError("writer still active")
+            # Only the original trial may stop itself. Wait for its own deadline
+            # or authenticated ready response, never kill an inherited process.
+            admission.standby(self.root, self.internal, trial_job, choices[1])
+            time.sleep(.25)
+        if trial_job:
+            self._check_recovery_port()
+        else:
             self._check_port()
-            return None
-        for target in dict.fromkeys(targets):
-            if target not in self.editions:
-                continue
-            self.running = target
-            try:
-                state = self._control("check")
-            except (OSError, RuntimeError):
-                self.running = None
-                continue
-            self._check_health(state, target)
-            return state
-        if writer_active(self.root):
-            raise RuntimeError("writer still active")
-        self._check_port()
         return None
 
     def activity(self):
@@ -307,27 +415,43 @@ class ManagedRuntime:
                 time.sleep(.1)
         if writer_active(self.root):
             raise RuntimeError("writer still active")
-        self._check_port()
         self.child = self.running = None
+        self._check_port()
         return True
 
     def fence(self, job):
+        self._deployment()
+        _probe_recovery(self.slots)
         return self._stop_idle()
 
+    def _deployment(self):
+        if self.conf.get("container"):
+            from .container import recheck
+            try:
+                recheck(self.root)
+            except (ValueError, OSError, KeyError):
+                raise Deferred("deployment", seconds=120) from None
+
     def _metadata(self):
-        # No private paths, key material or authentication secrets in this record.
-        return dict(instance=self.conf["instance"], config=digest(self.root / "installation.json"),
-                    channel=digest(self.root / "channel/pair.json"), key=digest(self.root / "release.pub"))
+        return installation_stamp(self.root, self.conf["instance"])
 
     def _space(self, target):
+        self._deployment()
         current = _schema(self.live)
         expected = json.loads(self.releases[target].manifest)["schema"]
         if any(current[k] > expected[k] for k in current):
             raise ValueError("downgrade would lose data")
-        if any((self.live / "plugins").iterdir()):
+        try:
+            verify_plugins(self.live, plugin_attest=self.plugin_attest, order_attest=self.order_attest)
+        except PluginUnverified:
             # Unattested plugins can own external work not reflected in the server databases.
-            raise Deferred("plugin", seconds=300)
-        footprint = size(self.live)
+            raise Deferred("plugin", seconds=300) from None
+        try:
+            footprint = _live_size(self.live)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise Deferred("handover", seconds=5) from None
+            raise
         if footprint > self.conf["slot_limit"]:
             raise Deferred("capacity", seconds=300)
         shortfall = footprint * 2 + self.conf["reserve"] - shutil.disk_usage(self.root).free
@@ -335,6 +459,7 @@ class ManagedRuntime:
             raise Deferred("space", seconds=300, shortfall=shortfall)
 
     def rehearse(self, job, target):
+        _probe_recovery(self.slots)
         latest = _data(self.root / "active.json").get("checkpoint")
         if latest:
             self.storage.collect(latest)
@@ -343,25 +468,57 @@ class ManagedRuntime:
         self._space(target)
         self._tree(self.current())
         _check_portrait_storage(self.live, self._tree(target))
+        try:
+            plugin_snap = verify_plugins(self.live, plugin_attest=self.plugin_attest,
+                                         order_attest=self.order_attest)
+        except PluginUnverified:
+            raise Deferred("plugin", seconds=300) from None
         tmp = self.storage.scratch()
         try:
             for k in ("db", "assets", "plugins"):
                 (tmp / k).mkdir(mode=0o700)
+            if plugin_snap.plugins:
+                _copy_plugins(self.live / "plugins", tmp / "plugins")
             # A live rehearsal must not reserve the writer or replace the final snapshot.
             for name in DATABASES:
                 with contextlib.closing(sqlite3.connect((self.live / "db" / name).as_uri() + "?mode=ro", uri=True)) as src:
                     with contextlib.closing(sqlite3.connect(tmp / "db" / name)) as out:
                         src.backup(out, pages=128)
-            self._launch(target, rehearsal=True)
+            before_basis = capture_basis(tmp, plugin_snapshot=plugin_snap)
+            try:
+                verify_plugin_copy(self.live, tmp, expected=plugin_snap, plugin_attest=self.plugin_attest,
+                                   order_attest=self.order_attest)
+                self._launch(target, rehearsal=True)
+                after_snap = verify_plugins(tmp, plugin_attest=self.plugin_attest,
+                                            order_attest=self.order_attest, registry_root=self.live)
+            except PluginUnverified:
+                raise Deferred("plugin", seconds=300) from None
+            after_basis = capture_basis(tmp, plugin_snapshot=after_snap)
+            verify_reconciliation(before_basis, after_basis, mode="upgrade")
         finally:
             self.storage.clear_scratch()
 
     def snapshot(self, job, previous):
-        if self.running or previous != self.current() or any(self.activity().values()):
+        try:
+            plugin_snap = verify_plugins(self.live, plugin_attest=self.plugin_attest,
+                                         order_attest=self.order_attest)
+        except PluginUnverified:
+            raise RuntimeError("handover") from None
+        act = self.activity()
+        if plugin_snap.orders_count > 0:
+            allowed_transfer = (act.get("transfer", 0) == plugin_snap.orders_count and
+                                all(value == 0 for key, value in act.items() if key != "transfer"))
+        else:
+            allowed_transfer = not any(act.values())
+        if self.running or previous != self.current() or not allowed_transfer:
             raise RuntimeError("handover")
         slot = self._slot(job)
         self.storage.allocate(slot)
         clone_live(self.live, slot / "next")
+        # Opening a WAL database, even in read-only mode, can create its empty
+        # WAL after the last writer closed. Finish these reads *before* sealing
+        # the original. Do not exempt any WAL from the recovery fingerprint.
+        capture_basis(self.live, plugin_snapshot=plugin_snap)
         baseline = self._metadata()
         checksum = seal(slot, self.live, previous, baseline)
         verify(slot, self.live, checksum)
@@ -377,12 +534,16 @@ class ManagedRuntime:
         slot = self._slot(job)
         self._sealed(slot, self.live)
         _check_portrait_storage(self.live, self._tree(target))
+        verify_plugin_copy(self.live, slot / "next", plugin_attest=self.plugin_attest,
+                           order_attest=self.order_attest)
         admission.arm(self.root, self.internal, job, target, _data(self.root / "active.json"))
         _swap(self.live, slot / "original")
         _swap(slot / "next", self.live)
-        self._launch(target)
+        self._launch(target, trial_job=job)
 
     def validate(self, job, version):
+        if version != self.current():
+            self._deployment()
         if not self.running:
             self._launch(version)
         if self.running != version:
@@ -394,7 +555,22 @@ class ManagedRuntime:
         if version != self.current():
             if not status["blocked"] or status["live"]:
                 raise RuntimeError("already live")
-            self._sealed(self._slot(job), self._slot(job) / "original")
+            slot = self._slot(job)
+            self._sealed(slot, slot / "original")
+            now = int(time.time())
+            try:
+                before_snap = verify_plugins(slot / "original", plugin_attest=self.plugin_attest,
+                                             order_attest=self.order_attest, now=now, registry_root=self.live)
+            except PluginUnverified:
+                raise RuntimeError("plugin") from None
+            before_basis = capture_basis(slot / "original", plugin_snapshot=before_snap)
+            try:
+                after_snap = verify_plugins(self.live, plugin_attest=self.plugin_attest,
+                                            order_attest=self.order_attest, now=now)
+            except PluginUnverified:
+                raise RuntimeError("plugin") from None
+            after_basis = capture_basis(self.live, plugin_snapshot=after_snap)
+            verify_reconciliation(before_basis, after_basis, mode="upgrade")
 
     def _pending(self, job):
         proof = admission.blocked(self.root, self.internal)
@@ -438,34 +614,73 @@ class ManagedRuntime:
         self._check_port()
         return True
 
+    def check_restore_port(self, job, previous, target):
+        # A listening service is not evidence of a successful launch. Never
+        # contact it. Prove the exact unadmitted trial is still ours first.
+        proof = admission.standby(self.root, self.internal, job, target)
+        original = self._slot(job) / "original"
+        if (self.running or writer_active(self.root) or proof["active"]["target"] != previous
+                or original.resolve() != original or not original.is_dir()):
+            raise RuntimeError("unverified recovery")
+        self._check_recovery_port()
+
+    def restore_space_ready(self, job):
+        slot = self._slot(job)
+        self.storage._owned(slot)
+        for name in ("original", "rejected"):
+            folder = slot / name
+            if not folder.is_dir() or folder.resolve() != folder:
+                raise ValueError("missing recovery data")
+        if os.path.lexists(self.live):
+            raise ValueError("live data reappeared")
+        return shutil.disk_usage(self.root).free >= self.conf["reserve"]
+
     def discard_candidate(self, job):
         slot = self._slot(job)
         original = slot / "original"
         if original.exists():
+            pending = self._pending(job)
             if self.child is not None and self.child.poll() is not None:
-                self._check_port()
                 self.child = self.running = None
             if self.running and self.running != self.current():
-                if self._control("check")["live"] or not self._stop_idle():
+                if self.running != pending["target"]:
+                    raise RuntimeError("unexpected trial")
+                status = self._control("check")
+                if status["live"] or not status["blocked"] or not self._stop_idle():
                     raise RuntimeError("uncertain writes")
-            if _data(self.root / "active.json").get("checkpoint") == job:
-                pending = self._pending(job)
-                if self.running or writer_active(self.root):
-                    raise RuntimeError("candidate has a writer")
-                # Return the launcher pointer before moving files. The restoring journal
-                # makes either ordering recoverable when the supervisor itself is interrupted.
-                atomic(self.root / "active.json", json.dumps(pending["active"]).encode())
-            self._sealed(slot, original)
-            if self.live.exists():
-                _swap(self.live, slot / "rejected")
-            _swap(original, self.live)
+            if self.running:
+                raise RuntimeError("candidate has a writer")
+            # A slow child can reach the writer lock after its launcher died.
+            # Keep it out until its startup proof has been invalidated.
+            with exclusive(self.root, writer=True):
+                if self._pending(job) != pending:
+                    raise RuntimeError("changed startup proof")
+                self._check_recovery_port()
+                if _data(self.root / "active.json").get("checkpoint") == job:
+                    atomic(self.root / "active.json", json.dumps(pending["active"]).encode())
+                self._sealed(slot, original)
+                if self.live.exists():
+                    _swap(self.live, slot / "rejected")
+                try:
+                    _swap(original, self.live)
+                except OSError as exc:
+                    # Only retry a known failed rename. An error after the move,
+                    # during fsync or after admission is never sufficient proof.
+                    if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+                        self.restore_space_ready(job)  # Require both copies even if the disk is still full.
+                        raise RestoreSpace("recovery storage full") from exc
+                    raise
+                admission.release(self.root, self.internal, pending["active"])
         if not self.live.is_dir():
             raise RuntimeError("missing previous data")
         pending = admission.blocked(self.root, self.internal)
         if pending:
-            if self._pending(job)["active"] != _data(self.root / "active.json"):
-                raise ValueError("activation mismatch")
-            admission.release(self.root, self.internal, pending["active"])
+            # Interruption before the first move or immediately after restoring.
+            with exclusive(self.root, writer=True):
+                if self._pending(job) != pending or pending["active"] != _data(self.root / "active.json"):
+                    raise ValueError("activation mismatch")
+                self._sealed(slot, self.live)
+                admission.release(self.root, self.internal, pending["active"])
 
     def serve(self, job, version):
         if not self.running:

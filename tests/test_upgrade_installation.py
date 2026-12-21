@@ -236,6 +236,142 @@ def test_corrupt_proof_cannot_claim_a_candidate_never_served(installation):
     assert path.exists() and app.runtime.current() == old
 
 
+@pytest.fixture
+def standby_trial(installation):
+    from deploy.upgrade import admission
+
+    app, old, new = installation
+    rt, job = app.runtime, "e" * 32
+    fill(rt.live)
+    slot = rt._slot(job)
+    rt.storage.allocate(slot)
+    clone_live(rt.live, slot / "next")
+    atomic(slot / "expected", seal(slot, rt.live, old, rt._metadata()).encode())
+    admission.arm(app.root, rt.internal, job, new, json.loads((app.root / "active.json").read_bytes()))
+    rt.live.rename(slot / "original")
+    (slot / "next").rename(rt.live)
+    (rt.live / "assets/user.txt").write_text("only in candidate")
+    return rt, slot, old, new
+
+
+@pytest.mark.parametrize("reason", [
+    "timeout", "admitted", "changed_pointer", "tampering", "unrelated", "reattached", "backup", "old",
+])
+def test_timeout_is_limited_to_the_owned_unadmitted_process(standby_trial, reason):
+    from deploy.upgrade import admission
+
+    class Trial:
+        killed = False
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout):
+            assert self.killed
+
+    rt, slot, old, new = standby_trial
+    proc = rt.child = Trial()
+    rt.running = new
+    proof = admission.standby(rt.root, rt.internal, slot.name, new)
+    if reason == "timeout":
+        rt._expire_startup(proc, slot.name, new, proof)
+        assert proc.killed
+        return
+    if reason == "admitted":
+        admission.release(rt.root, rt.internal, proof["active"])
+    elif reason == "changed_pointer":
+        atomic(rt.root / "active.json", json.dumps(dict(target=new, previous=old, checkpoint=slot.name)).encode())
+    elif reason == "tampering":
+        atomic(rt.root / "internal/before-admission.json", b"[]")
+    elif reason == "unrelated":
+        rt.child = Trial()
+    elif reason == "reattached":
+        rt.child = None
+    elif reason == "old":
+        rt.running = old
+    elif reason == "backup":
+        (slot / "original/assets/user.txt").write_text("changed")
+    with pytest.raises((ValueError, RuntimeError)):
+        rt._expire_startup(proc, slot.name, new, proof)
+    assert not proc.killed and (not rt.child or not rt.child.killed)
+    assert (rt.live / "assets/user.txt").read_text() == "only in candidate"
+
+
+@pytest.mark.parametrize("state", ["orphan", "ready", "withdrawn", "invalid", "changed"])
+def test_trial_can_expire_itself_only_before_first_handshake(standby_trial, state, monkeypatch):
+    from deploy.upgrade import admission
+
+    rt, slot, old, new = standby_trial
+    fired, callbacks = [], []
+
+    class Timer:
+        def __init__(self, duration, callback):
+            assert duration == 90
+            callbacks.append(callback)
+
+        def start(self):
+            assert self.daemon
+
+        def cancel(self):
+            self.cancelled = True
+
+    monkeypatch.setattr(admission.threading, "Timer", Timer)
+    monkeypatch.setattr(admission.os, "_exit", fired.append)
+    with admission.startup(rt.root, rt.internal, slot.name, new) as retire:
+        if state == "ready":
+            retire()
+        elif state == "withdrawn":
+            admission.release(rt.root, rt.internal, rt._pending(slot.name)["active"])
+        elif state == "invalid":
+            atomic(rt.root / "internal/before-admission.json", b"bad")
+        elif state == "changed":
+            atomic(rt.root / "active.json", json.dumps(dict(target=new, previous=old, checkpoint=slot.name)).encode())
+        callbacks[0]()
+    callbacks[0]()  # late callback after normal shutdown
+    assert fired == ([75] if state == "orphan" else [])
+
+
+def test_late_writer_cannot_start_against_restored_original(standby_trial, monkeypatch):
+    from deploy.upgrade import admission
+
+    rt, slot, old, new = standby_trial
+    release = admission.release
+    held = []
+
+    def checked(*args):
+        held.append(writer_active(rt.root))
+        release(*args)
+
+    monkeypatch.setattr(admission, "release", checked)
+    with exclusive(rt.root, writer=True), pytest.raises(OSError):
+        rt.discard_candidate(slot.name)
+    assert (slot / "original").is_dir()
+    rt.discard_candidate(slot.name)
+    assert held == [True] and rt.current() == old
+    assert (rt.live / "assets/user.txt").read_text() == "untouched"
+    with pytest.raises(ValueError, match="not a pending trial"):
+        with admission.startup(rt.root, rt.internal, slot.name, new):
+            pytest.fail("late launch")
+
+
+def test_lost_marker_or_listener_blocks_restore(standby_trial, monkeypatch):
+    from deploy.upgrade import admission
+    rt, slot, old, new = standby_trial
+    with monkeypatch.context() as ctx:
+        ctx.setattr(rt, "_check_port", lambda: (_ for _ in ()).throw(OSError("busy")))
+        with pytest.raises(OSError, match="busy"):
+            rt.discard_candidate(slot.name)
+    assert (slot / "original").is_dir() and rt.current() == old
+    admission.release(rt.root, rt.internal, rt._pending(slot.name)["active"])
+    with pytest.raises(ValueError, match="no proof"):
+        rt.discard_candidate(slot.name)
+    assert (slot / "original/assets/user.txt").read_text() == "untouched"
+    assert (rt.live / "assets/user.txt").read_text() == "only in candidate"
+
+
 @pytest.mark.parametrize("condition", ["plugin", "capacity", "space"])
 def test_preflight_explains_blocker_and_preserves_old_system(installation, monkeypatch, condition):
     from types import SimpleNamespace

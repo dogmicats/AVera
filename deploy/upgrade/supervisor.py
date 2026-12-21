@@ -60,6 +60,8 @@ class Runtime(Protocol):
     def snapshot(self, job: str, current: str) -> None: ...
     def trial(self, job: str, target: str) -> None: ...
     def validate(self, job: str, version: str) -> None: ...
+    def check_restore_port(self, job: str, previous: str, target: str) -> None: ...
+    def restore_space_ready(self, job: str) -> bool: ...
     def discard_candidate(self, job: str) -> None: ...
     def serve(self, job: str, version: str) -> None: ...
 
@@ -68,6 +70,24 @@ _KINDS = {"playback", "transfer", "receipt", "generation", "maintenance", "unkno
 _TERMINAL = {"cancelled", "failed", "restored", "complete"}
 _CANCELLABLE = {"scheduled", "waiting", "preparing"}
 _DIGEST = re.compile("[0-9a-f]{64}")
+
+
+class PortInUse(OSError):
+    """Only a bind collision on the paired application's listening address."""
+
+
+class RestoreSpace(OSError):
+    """Failed to move the verified original back. Both directories are still in place."""
+
+
+def recovery_wait(job):
+    if job and job["state"] == "restoring":
+        reason = json.loads(job["reason"])
+        if reason == {"port": 1}:
+            return "port"
+        if reason.get("recovery_space") == 1:
+            return "recovery_space"
+    return ""
 
 
 class Deferred(Exception):
@@ -227,15 +247,38 @@ class Supervisor:
 
     def _restore(self, job):
         # Called only before commit. Old data and receipt ledger have never been replaced.
-        self._mark(job, "restoring")
+        waiting = recovery_wait(job)
+        reason = json.loads(job["reason"]) if job["state"] == "restoring" else {}
+        cause = waiting or reason.get("resumed")
+        if cause not in ("port", "recovery_space"):
+            cause = "port" if reason.get("port_released") else ""
         try:
-            self.runtime.discard_candidate(job["id"])
+            if waiting:
+                if waiting == "recovery_space" and time.time() < reason.get("until", 0):
+                    return
+                try:
+                    self.runtime.check_restore_port(job["id"], job["previous"], job["target"])
+                except PortInUse:
+                    return  # Don't rewrite the journal or stage another copy on every poll.
+                if waiting == "recovery_space" and not self.runtime.restore_space_ready(job["id"]):
+                    return
+            self._mark(job, "restoring", {"resumed": cause} if cause else None)
+            try:
+                self.runtime.discard_candidate(job["id"])
+            except PortInUse:
+                self._mark(job, "restoring", {"port": 1})
+                return
+            except RestoreSpace:
+                self._mark(job, "restoring", {"recovery_space": 1, "until": int(time.time()) + 60})
+                return
             self.runtime.validate(job["id"], job["previous"])
             self.runtime.serve(job["id"], job["previous"])
+        except _StaleJob:
+            raise
         except Exception:
             self._mark(job, "rescue")
         else:
-            self._mark(job, "restored")
+            self._mark(job, "restored", {cause: 1} if cause else None)
 
     def tick(self):
         """An OS lock is released even if the supervisor loses power."""
@@ -319,7 +362,16 @@ class Supervisor:
                 return
             self._mark(job, "fencing")
             try:
-                if self.runtime.fence(uid) is False:
+                # A pre-fence rejection is strictly before closing admission.
+                # Once the runtime starts draining, failure must use recovery.
+                try:
+                    fenced = self.runtime.fence(uid)
+                except Deferred as deferred:
+                    if not (deferred.reason.get("deployment") or deferred.reason.get("recovery_write")):
+                        raise
+                    self._mark(job, "waiting", deferred.reason)
+                    return
+                if fenced is False:
                     self._mark(job, "waiting", {"handover": 1})
                     return
                 self._check(job)

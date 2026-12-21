@@ -188,6 +188,14 @@ def prepare_tree(root: Path, release: Release, edition: Edition) -> Path:
                 shutil.rmtree(tmp)
     else:
         expected = inspect_bundle(release.artifact, edition.version)
+    verify_tree(path, expected)
+    return path
+
+
+def verify_tree(path: Path, expected: dict[str, str]):
+    """Inspect an installed edition without unpacking a missing one."""
+    if path.resolve() != path or not path.is_dir():
+        raise ValueError("tree placement")
     actual = {}
     for p in path.rglob("*"):
         if p.resolve() != p:
@@ -196,4 +204,3 @@ def prepare_tree(root: Path, release: Release, edition: Edition) -> Path:
             actual[p.relative_to(path).as_posix()] = digest(p)
     if actual != expected:
         raise ValueError("tree mismatch")
-    return path

@@ -1,0 +1,366 @@
+"""Exercise handoff on the current app, with local-only subscriptions and receivers."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+from deploy.upgrade.activity import in_flight
+from deploy.upgrade.reconcile import ReconciliationError, capture_basis, verify_reconciliation
+from deploy.upgrade.snapshot import capture_pair, verify_pair
+from server.downloads import reconcile
+from server.ingest import source_changes
+from server.plugins.manager import PluginManager
+from test_download_receipt_inventory import KEY, _catalog, connected, drain, indexed_file, saved, uncertain
+from test_subscription_inventory import api
+from test_upgrade_activity import gate_for
+from test_work_source_sync import Source, check_no_sends, envelope, work
+
+
+def test_source_reader_before_any_new_work_delays_handoff(api, tmp_path):
+    client, ctx = api
+    source = Source(ctx)
+    gate = gate_for(api, tmp_path)
+    started, release = threading.Event(), threading.Event()
+
+    def reading(request):
+        started.set()
+        assert release.wait(10)
+        return source.read(request)
+
+    source.source = replace(source.source, reader=reading)
+    ctx.plugins._schedule_handlers[source.source.job]["work_source"] = source.source
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(source.run)
+        try:
+            assert started.wait(5), result.result(timeout=1)
+            assert gate.observe(freeze=True)["maintenance"] and not gate.blocked
+            with ctx.db.user_db() as c:
+                assert not c.execute("SELECT count(*) FROM work_sync_entries").fetchone()[0]
+        finally:
+            release.set()
+        assert result.result(timeout=5)["ok"]
+    assert not any(gate.observe(freeze=True).values()) and gate.blocked
+    check_no_sends(ctx)
+
+
+def test_inventory_between_read_and_commit_delays_handoff(api, tmp_path, monkeypatch):
+    client, ctx = api
+    gate = gate_for(api, tmp_path)
+    started, release = threading.Event(), threading.Event()
+    enroll = reconcile._enroll
+    calls = []
+
+    def busy(db, limit):
+        calls.append(1)
+        started.set()
+        assert release.wait(10)
+        return enroll(db, limit)
+
+    monkeypatch.setattr(reconcile, "_enroll", busy)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(ctx.downloads.reconciliation.tick)
+        try:
+            assert started.wait(5)
+            assert gate.observe(freeze=True)["receipt"] and not gate.blocked
+        finally:
+            release.set()
+        result.result(timeout=5)
+    assert not any(gate.observe(freeze=True).values()) and gate.blocked
+    ctx.downloads.reconciliation.tick()
+    assert calls == [1]
+
+
+def test_new_work_and_associations_survive_identical_counts(api, tmp_path):
+    client, ctx = api
+    source = Source(ctx)
+    assert source.run()["ok"]
+    before = capture_basis(tmp_path)
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    capture_pair(tmp_path / "db", candidate / "db")
+    verify_pair(candidate / "db")
+    verify_reconciliation(before, capture_basis(candidate), mode="rollback")
+    for query in (
+        "UPDATE work_sync_sources SET generation=generation+1",
+        "UPDATE work_sync_entries SET fingerprint='unrelated'",
+        "UPDATE work_sync_undo SET before_image=x'ffff'",
+        "UPDATE work_origins SET resources_json='[]' WHERE resources_json<>'[]'",
+        "UPDATE personal_works SET fields_json='{}'",
+        "UPDATE subscription_pool_items SET decision='wanted'",
+    ):
+        with closing(sqlite3.connect(candidate / "db/user.db")) as c:
+            c.execute("BEGIN IMMEDIATE")
+            assert c.execute(query).rowcount > 0
+            c.commit()
+        with pytest.raises(ReconciliationError):
+            verify_reconciliation(before, capture_basis(candidate))
+        before = capture_basis(candidate)
+    assert "SAMP" not in json.dumps(before) and "magnet:" not in json.dumps(before)
+    check_no_sends(ctx)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_completed_with_unconfirmed_receipt_protected_by_ownership(connected, tmp_path, remote):
+    client, ctx, receiver = connected
+    task = uncertain(client, ctx, remote)
+    original = list(receiver.calls)
+    iid = _catalog(ctx, KEY)
+    indexed_file(ctx, iid, KEY + "_LTX", size=8192)
+    drain(ctx)
+    assert saved(ctx, task["task_id"])["issue"] == "owned_unconfirmed"
+    before = capture_basis(tmp_path)
+    verify_reconciliation(before, capture_basis(tmp_path))
+    for query in (
+        "UPDATE download_receipts SET event='unexpected'",
+        "UPDATE download_matches SET root_digest='unexpected'",
+        "UPDATE download_inventory_reviews SET evidence='unexpected'",
+        "UPDATE download_inventory_cursor SET history_done=0, catalog_seq=catalog_seq+7",
+        "UPDATE download_tasks SET issue='', paused=1",
+        "UPDATE download_receiver_pins SET revision='unexpected'",
+    ):
+        with ctx.db.user_db() as c:
+            assert c.execute(query).rowcount > 0
+        with pytest.raises(ReconciliationError):
+            verify_reconciliation(before, capture_basis(tmp_path))
+        before = capture_basis(tmp_path)
+    with ctx.db.catalog_db() as cat:
+        assert cat.execute("UPDATE inventory_changes SET seq=seq+500").rowcount > 0
+    with pytest.raises(ReconciliationError):
+        verify_reconciliation(before, capture_basis(tmp_path))
+    assert list(receiver.calls) == original
+    assert KEY not in json.dumps(before) and task["request_id"] not in json.dumps(before)
+
+
+@pytest.mark.parametrize("file,trigger", [("user", "inventory_task_closed"),
+                                          ("catalog", "inventory_source_changed")])
+def test_recovery_rejects_losing_future_notifications(api, tmp_path, file, trigger):
+    capture_basis(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "db" / (file + ".db"))) as db:
+        db.execute("DROP TRIGGER " + trigger)
+    with pytest.raises(ReconciliationError):
+        capture_basis(tmp_path)
+
+
+@pytest.mark.parametrize("action", ["send", "check", "cancel"])
+def test_count_pending_thread_even_after_scheduler_returns(api, tmp_path, monkeypatch, action):
+    client, ctx = api
+    gate = gate_for(api, tmp_path)
+    dispatch = ctx.downloads.dispatch
+    started, close, ended = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    def wait(*_):
+        seen.append(action)
+        started.set()
+        try:
+            assert close.wait(15)
+            return {"state": "unknown"}
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(dispatch, "step", wait)
+    thread = None
+    try:
+        if action == "cancel":
+            from server.downloads.providers import Unavailable
+            task = dict(user_id=1, provider="fixture", task_id="one", request_id="only",
+                        account_ref="first", remote_id="unique", resource_id="resource", canonical_key="item")
+            with pytest.raises(Unavailable):
+                dispatch.calls.invoke({"handler": wait}, "cancel", task, .2)
+        elif action == "send":
+            thread = dispatch._schedule_send(1, "fixture", "one")
+        else:
+            thread = dispatch._schedule_check(1, "one")
+        assert started.wait(4)
+        kind = "transfer" if action == "send" else "receipt"
+        assert gate.observe(freeze=True)[kind] and not gate.blocked
+    finally:
+        close.set()
+        if thread:
+            thread.join(5)
+    assert ended.wait(3) and seen == [action]
+    if action == "cancel":
+        # Wait for the real provider thread to release its reservation.
+        for t in threading.enumerate():
+            if t.name == "avera-receipt-cancel":
+                t.join(3)
+    assert not any(gate.observe(freeze=True).values()) and gate.blocked
+
+
+def test_checkpoint_replays_only_remaining_source_records(api, tmp_path, monkeypatch):
+    client, ctx = api
+    src = Source(ctx)
+    src.data = envelope([work(i, "m") for i in range(120, 219)], at=src.now)
+    stop = threading.Event()
+    apply = source_changes.apply_batch
+    recorded = []
+
+    def interrupt(c, source, batch, *args):
+        apply(c, source, batch, *args)
+        recorded.extend(row["key"] for row in batch)
+        stop.set()
+
+    monkeypatch.setattr(source_changes, "apply_batch", interrupt)
+    assert src.run(stop)["status"] == "restoring"
+    assert len(recorded) == source_changes.BATCH
+    assert not in_flight(tmp_path)["maintenance"]
+    first = capture_basis(tmp_path)
+    assert first["user"]["work_sync_pending"]["count"] == 2
+    for i, query in enumerate((
+        "UPDATE work_sync_pending SET payload=x'00'",
+        "DELETE FROM work_sync_pending WHERE ordinal=1",
+        "UPDATE work_sync_sources SET progress='{}'",
+        "DROP TABLE work_sync_undo",
+        "UPDATE work_sync_pending SET ordinal=50 WHERE ordinal=2",
+    )):
+        copy = tmp_path / f"copy-{i}"
+        copy.mkdir()
+        capture_pair(tmp_path / "db", copy / "db")
+        verify_reconciliation(first, capture_basis(copy), mode="rollback")
+        with closing(sqlite3.connect(copy / "db/user.db")) as c:
+            c.execute(query)
+            c.commit()
+        with pytest.raises(ReconciliationError):
+            capture_basis(copy)
+    # A new registration has the same identity and revision, but a fresh caller.
+    src.host = PluginManager(ctx.db, tmp_path / "plugins", caretaker=ctx.caretaker)
+    src.register()
+    assert src.run()["ok"]
+    assert len(recorded) == len(set(recorded)) == 99
+    after = capture_basis(tmp_path)
+    assert after["user"]["work_sync_pending"]["count"] == 0
+    assert after["user"]["work_sync_entries"]["count"] == 99
+    assert after["user"]["work_sync_undo"]["count"] == 99
+    check_no_sends(ctx)
+
+
+def test_unclear_cancel_is_not_permission_to_upgrade(connected, tmp_path):
+    client, ctx, receiver = connected
+    task = uncertain(client, ctx, True)
+    iid = _catalog(ctx, KEY)
+    indexed_file(ctx, iid, KEY + "_LTX", size=8192)
+    drain(ctx)
+    calls = list(receiver.calls)
+    assert not in_flight(tmp_path)["receipt"]
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO download_cancel_requests VALUES(?,?,?,?,?)",
+                  (task["task_id"], "binding", "file", "unknown", 1))
+    before = capture_basis(tmp_path)
+    for status in ("unknown", "pending", "invalid", "downloaded", "confirmed"):
+        with ctx.db.user_db() as c:
+            c.execute("UPDATE download_cancel_requests SET status=?", (status,))
+        assert bool(in_flight(tmp_path)["receipt"]) == (status not in ("confirmed", "downloaded"))
+    with pytest.raises(ReconciliationError):
+        verify_reconciliation(before, capture_basis(tmp_path))
+    assert list(receiver.calls) == calls
+
+
+def test_reader_lease_cannot_age_into_an_idle_report(api, tmp_path):
+    _, ctx = api
+    src = Source(ctx)
+    assert src.run()["ok"]
+    with ctx.db.user_db() as c:
+        c.execute("UPDATE work_sync_sources SET last_job=?", ("a"*32 + ".1",))
+    assert in_flight(tmp_path)["maintenance"]
+    assert src.run()["ok"]
+    assert not in_flight(tmp_path)["maintenance"]
+    check_no_sends(ctx)
+
+
+def test_reconciliation_cannot_invalidate_the_just_sealed_wal_recovery_point(api, tmp_path):
+    from deploy.upgrade import recovery
+    from deploy.upgrade.runtime import ManagedRuntime
+    from types import SimpleNamespace
+
+    slot = tmp_path / "slot"
+    actual = tmp_path / "live"
+    actual.mkdir()
+    for part in ("db", "assets", "plugins"):
+        (tmp_path / part).mkdir(exist_ok=True)
+        (tmp_path / part).rename(actual / part)
+    prior = "a" * 64
+    for db in ("catalog.db", "user.db"):
+        with closing(sqlite3.connect(actual / "db" / db)) as c:
+            assert c.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    runtime = SimpleNamespace(live=actual, plugin_attest=None, order_attest=None,
+                              activity=lambda: in_flight(actual), running=None, current=lambda: prior,
+                              _slot=lambda job: slot, _metadata=lambda: {}, storage=SimpleNamespace(
+                                  allocate=lambda place: place.mkdir()))
+    ManagedRuntime.snapshot(runtime, "handover", prior)
+    sealed = json.loads((slot / "seal.json").read_text())["files"]
+    assert recovery.fingerprint(actual) == sealed
+    ManagedRuntime._sealed(runtime, slot, actual)
+    capture_basis(actual)
+    ManagedRuntime._sealed(runtime, slot, actual)
+    with closing(sqlite3.connect(actual / "db/user.db")) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO favorites VALUES(1,'LATE-01','at')")
+        writer.commit()
+        assert (actual / "db/user.db-wal").stat().st_size > 0
+        with pytest.raises(ValueError, match="recovery changed"):
+            ManagedRuntime._sealed(runtime, slot, actual)
+
+
+def test_live_space_estimate_does_not_block_writer_or_lose_wal(api, tmp_path, monkeypatch):
+    from deploy.upgrade import runtime
+    from deploy.upgrade.recovery import size
+
+    root = tmp_path / "live"
+    root.mkdir()
+    for name in ("db", "assets", "plugins"):
+        (tmp_path / name).mkdir(exist_ok=True)
+        (tmp_path / name).rename(root / name)
+    path = root / "db/user.db"
+    for name in ("user", "catalog"):
+        with closing(sqlite3.connect(root / f"db/{name}.db")) as c:
+            assert c.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+    def while_writing(live):
+        wal = live / "db/user.db-wal"
+        first = wal.stat()
+        with closing(sqlite3.connect(path, timeout=0)) as db, db:
+            db.execute("INSERT INTO favorites VALUES(1,'LATE-02','now')")
+        assert wal.stat().st_size > 0 and first.st_ino == wal.stat().st_ino
+        return size(live)
+
+    monkeypatch.setattr(runtime, "size", while_writing)
+    assert runtime._live_size(root) > 0
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM favorites WHERE canonical_key='LATE-02'").fetchone()[0] == 1
+
+
+def test_retry_only_a_confirmed_lock_during_live_estimate(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from deploy.upgrade import runtime
+    from deploy.upgrade.supervisor import Deferred
+
+    (tmp_path / "plugins").mkdir(exist_ok=True)
+    release = SimpleNamespace(manifest=json.dumps({"schema": runtime._schema(tmp_path)}))
+    class LocalInstallation(SimpleNamespace):
+        _deployment = runtime.ManagedRuntime._deployment
+
+    managed = LocalInstallation(live=tmp_path, releases={"sample": release}, conf={},
+                                plugin_attest=None, order_attest=None)
+
+    def block(root):
+        if not locked:
+            raise sqlite3.OperationalError("invalid database")
+        with closing(sqlite3.connect(root / "db/user.db", timeout=0)) as first:
+            first.execute("BEGIN IMMEDIATE")
+            with closing(sqlite3.connect(root / "db/user.db", timeout=0)) as second:
+                second.execute("BEGIN IMMEDIATE")
+
+    monkeypatch.setattr(runtime, "_live_size", block)
+    locked = True
+    with pytest.raises(Deferred) as exc:
+        runtime.ManagedRuntime._space(managed, "sample")
+    assert exc.value.reason["handover"] == 1
+    locked = False
+    with pytest.raises(sqlite3.OperationalError):
+        runtime.ManagedRuntime._space(managed, "sample")

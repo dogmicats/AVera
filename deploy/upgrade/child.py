@@ -14,18 +14,26 @@ from pathlib import Path
 def main():
     # All four locations are resolved by the installer, never provided by the API.
     install, tree, db_root, mode = sys.argv[1:]
-    if mode not in {"live", "rehearse"} or not sys.flags.isolated or not sys.dont_write_bytecode:
+    if (mode not in {"live", "rehearse", "portable-side", "portable-rehearse"}
+            or not sys.flags.isolated or not sys.dont_write_bytecode):
         return 2
     install, tree, db_root = map(Path, (install, tree, db_root))
     if any(p.resolve() != p or not p.is_dir() for p in (install, tree, db_root)):
         return 2
     conf = json.loads((install / "installation.json").read_bytes())
-    probe = mode == "rehearse"
+    probe = mode in ("rehearse", "portable-rehearse")
+    if mode.startswith("portable-") and (
+            not conf.get("portable") or conf.get("host") != "127.0.0.1" or conf.get("port") != 8780):
+        return 2
+    address = "127.0.0.4" if mode.startswith("portable-") else conf["host"]
     parent = Path(__file__).resolve().parents[2]
     sys.path.append(str(parent))
     from deploy.upgrade.locations import live_data, enrolled_environment
     if (tree.parent != install / "versions" or
             db_root != (install / "rehearsal" if probe else live_data(install, conf))):
+        return 2
+    trial = os.environ.pop("AVERA_UPGRADE_STANDBY", "")
+    if trial and probe:
         return 2
     for key in list(os.environ):
         if key.startswith("AVERA_"):
@@ -37,6 +45,11 @@ def main():
                       AVERA_DISCOVERY_ENABLED="0", AVERA_DISCOVERY_MDNS="0")
     # Do not expose the checkout's server modules in a candidate process.
     os.environ.update(enrolled_environment(conf))
+    if conf.get("portable"):
+        os.environ.update(AVERA_DEPLOYMENT="windows", AVERA_HOST=address)
+        conf["host"] = address
+    if conf.get("container"):
+        os.environ["AVERA_DEPLOYMENT"] = "docker"
     sys.path.insert(0, str(tree))
     vendor = parent / "runtime/vendor"
     if vendor.is_dir():
@@ -65,17 +78,60 @@ def main():
 
     sys.addaudithook(isolation)
     from deploy.upgrade.locks import exclusive
+    from deploy.upgrade import admission
     from contextlib import nullcontext
     from server.upgrade_wire import Pair
     channel = Pair.load(install / "channel")
-    with nullcontext() if probe else exclusive(install, writer=True):
+    monitoring = (admission.startup(install, Pair.load(install / "internal"), trial, tree.name)
+                  if trial else nullcontext())
+    with nullcontext() if probe else exclusive(install, writer=True), monitoring as ready:
         if not probe and "enrolled" in conf:
             from server.upgrade_enrollment import bind_writer
             bind_writer(db_root, install, tree.name)
-        return _serve(runner, install, tree, db_root, conf, probe, admitted, offline)
+        return _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready)
 
 
-def _serve(runner, install, tree, db_root, conf, probe, admitted, offline):
+async def _check_sign_in():
+    """Exercise the candidate's HTTP login on a disposable installation, never on live accounts."""
+    import secrets
+    import tempfile
+
+    import httpx
+    from server.app import create_app
+    from server.config import AveraSettings
+
+    with tempfile.TemporaryDirectory(prefix="avera-sign-in-") as tmp:
+        root = Path(tmp).resolve()
+        settings = AveraSettings(db_dir=root / "db", assets_dir=root / "assets", plugins_dir=root / "plugins",
+                                 signing_secret=secrets.token_hex(32), discovery_enabled=False, sandbox_mode=True)
+        sample = create_app(settings)
+        auth = sample.state.ctx.auth
+        if auth.db.user_path.resolve() != root / "db/user.db" or auth.has_any_user():
+            raise ValueError("sign-in isolation")
+        credentials = {"username": "check" + secrets.token_hex(6), "password": secrets.token_urlsafe(24)}
+        # No lifespan, listener, remote service, account lookup or authenticated request to the real app.
+        transport = httpx.ASGITransport(app=sample, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost", trust_env=False) as client:
+            created = await client.post("/api/v1/auth/setup", json=credentials)
+            if created.status_code != 200:
+                raise ValueError("sign-in setup")
+            client.cookies.clear()
+            result = await client.post("/api/v1/auth/login", json=credentials)
+            if result.status_code != 200:
+                raise ValueError("sign-in unavailable")
+            token = result.json().get("bearer_token")
+            if not isinstance(token, str) or not token:
+                raise ValueError("sign-in session")
+            for headers in ({}, {"Authorization": "Bearer " + token}):
+                if headers:
+                    client.cookies.clear()
+                me = await client.get("/api/v1/auth/me", headers=headers)
+                if (me.status_code != 200 or me.json().get("username") != credentials["username"]
+                        or me.json().get("role") != "admin"):
+                    raise ValueError("sign-in identity")
+
+
+def _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready):
     import httpx
     import uvicorn
     from server.app import create_app, REPO_ROOT
@@ -112,17 +168,21 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline):
                 if data.status_code != 200 or not data.content or data.content != f.read_bytes():
                     raise ValueError("asset")
             return {"schema": {k: ctx.schema_versions[k + "_version"] for k in ("catalog", "user")},
-                    "version": VERSION, "target": tree.name}
+                    "version": VERSION, "target": tree.name,
+                    **({"address": conf["host"]} if conf.get("portable") else {})}
 
     async def run():
         checked = await health()
+        if probe or ready is not None:
+            await _check_sign_in()
         if probe:
             print(json.dumps(checked), flush=True)
             return
         loop = asyncio.get_running_loop()
         pair = Pair.load(install / "internal")
         config = uvicorn.Config(gate, host=conf["host"], port=conf["port"], lifespan="off", access_log=False,
-                                log_level="warning", http="h11", server_header=False)
+                                log_level="warning", http="h11", server_header=False,
+                                timeout_graceful_shutdown=8 if conf.get("portable") else None)
         server = uvicorn.Server(config)
         lifecycle = app.router.lifespan_context(app)
         live = False
@@ -156,6 +216,8 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline):
             def handle(self, owner, ticket, request):
                 if owner != 1 or ticket != session_digest(tree.name) or not server.started:
                     raise PermissionError()
+                if ready is not None and request in ("check", "admit"):
+                    ready()
                 if request == "check":
                     return dict(checked, live=live, blocked=gate.blocked, process=os.getpid())
                 if request == "status":

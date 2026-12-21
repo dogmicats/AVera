@@ -34,7 +34,7 @@ _MESSAGES = {
     "restoring": "本次切换未通过核对，正在恢复原版本。",
     "rescue": "无法确认服务已恢复。请在安装设备上打开升级服务的恢复检查，保留现有数据。",
 }
-_BUSY = {"playback": "播放或投屏", "transfer": "传输或入库", "receipt": "等待核对的回执",
+_BUSY = {"playback": "播放或投屏", "transfer": "传输或入库", "receipt": "下载状态核对",
          "generation": "内容生成", "maintenance": "片库维护", "unknown": "尚未确认的活动"}
 
 
@@ -93,6 +93,26 @@ class Controls:
         reason = json.loads(job["reason"])
         busy = {k: n for k, n in reason.items() if k in _BUSY and type(n) is int and n > 0}
         message = _MESSAGES[state]
+        if state == "restoring" and reason.get("port"):
+            message = "原服务端口被占用。请确认其他程序已释放端口，更新助手会自动恢复原版。"
+        elif state == "restored" and reason.get("port"):
+            message = "切换时原服务端口被占用。端口已空闲，已恢复原版。"
+        elif state == "restoring" and reason.get("recovery_space"):
+            message = "恢复原版时安装盘空间不足。请保留安装和恢复资料，腾出空间后助手会重新核对。"
+        elif state == "restored" and reason.get("recovery_space"):
+            message = "恢复时曾因安装盘空间不足暂停。已重新核对并恢复原版。"
+        if state == "complete":
+            # The versions can have the same display label. Use only the
+            # exact verified pair from this job to explain a missing rollback.
+            releases = self.engine.releases
+            prior, current = releases.get(job["previous"]), releases.get(job["target"])
+            if prior and current:
+                old = json.loads(prior.manifest).get("schema", {})
+                new = json.loads(current.manifest).get("schema", {})
+                if any(k in old and k in new and old[k] < new[k] for k in ("user", "catalog")):
+                    area = ("订阅同步进度" if old.get("user", 0) < 39 <= new.get("user", 0)
+                            else "片库和个人资料")
+                    message += f"上一版无法完整读取新版的{area}。为保留新增记录，暂不提供直接回退。"
         if state == "waiting":
             if reason.get("window"):
                 message = "等待预约时段，错过后会顺延到下一晚。" if job["schedule"] else "等待指定时段，请检查预约时间。"
@@ -107,6 +127,10 @@ class Controls:
                     message = progress + "下载暂时中断。稍后会继续，当前版本照常使用。"
                 else:
                     message = "正在下载升级包。" + progress
+            elif reason.get("deployment"):
+                message = "存储或安装设置与启动时不同。请检查原资料卷和只读媒体目录，恢复后会自动重新核对。"
+            elif reason.get("recovery_write"):
+                message = "无法写入恢复目录，原版仍可用。请检查写入权限和剩余空间，助手会自动重新检查。"
             elif reason.get("plugin"):
                 message = "有外部插件还不能确认是否可以中断。请在插件管理中检查运行状态和兼容版本。"
             elif reason.get("portraits_incompatible"):
@@ -114,7 +138,13 @@ class Controls:
             elif reason.get("capacity"):
                 message = "现有备份或安装包需要核对。已保留原版本，请在安装设备上检查恢复点和备份容量上限。"
             elif busy:
-                message = "正在等待" + "、".join(f"{_BUSY[k]} {n} 项" for k, n in busy.items()) + "。安全后自动继续。"
+                if busy.get("unknown"):
+                    message = "暂时无法确认后台任务是否结束，原版本继续运行。稍后会自动核对。"
+                else:
+                    message = "正在等待" + "、".join(f"{_BUSY[k]} {n} 项" for k, n in busy.items()) + "。"
+                    if busy.get("receipt"):
+                        message += "长时间未确认的任务，可在下载中心查看。不会重复提交。"
+                    message += "安全后自动继续。可以关闭此页，请保持服务器运行。"
             else:
                 message = "交接时发现新的活动，将在空闲时继续。"
         return dict(id=job["id"], target=job["target"], version=self._title(job["target"]),
@@ -141,11 +171,14 @@ class Controls:
         notice = {"offline": "暂时连不上更新来源，稍后会再检查。原版本可继续使用。",
                   "untrusted": "无法核实新版本的来源或有效期。请检查安装时设置的更新来源及时间。"
                   }.get(getattr(self, "source_issue", ""), "")
+        message = ("切换前自动备份。仍有播放或后台任务时会等待。" if upcoming
+                   else notice or "暂时没有可安装的新版。")
+        if getattr(self.engine.runtime, "conf", {}).get("container"):
+            message += "这里只更新 AVera 应用。切换时会短暂重连，容器镜像和部署设置保持不变。"
         return dict(paired=True, instance=self.engine.instance, server_name=self.name,
                     current=self._title(current), reason="", zone=self.night.zone,
                     night=hm(self.night.start_minute) + " – " + hm(self.night.end_minute),
-                    message="切换前自动备份。仍有播放或后台任务时会等待。" if upcoming
-                    else notice or "暂时没有可安装的新版。", available=upcoming, rollback=previous, job=job)
+                    message=message, available=upcoming, rollback=previous, job=job)
 
     def _change(self, owner, change):
         if (type(change) is not dict or set(change) != {"action", "instance", "target", "revision", "job_id"}
