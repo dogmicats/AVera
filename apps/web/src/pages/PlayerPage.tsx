@@ -330,6 +330,7 @@ export const PlayerPage: React.FC = () => {
         key, reactKey: key || 'idx-' + i, fullLabel, isPart: entry.isPart, hasPartMeta: entry.hasPartMeta,
         baseTitle: entry.displayTitle, topLabel: entry.displayTitle,
         isAvailable: (s.is_online == null || Boolean(s.is_online)) && (!copy || Boolean(copy.available)),
+        unavailableReason: s.is_online != null && !s.is_online ? '已离线' : copy && !copy.available ? '当前不可用' : '',
       };
     });
     const sourceOptionById = new Map<number, typeof sourceOptions[number]>();
@@ -846,6 +847,8 @@ export const PlayerPage: React.FC = () => {
   };
 
   const handleSwitchSource = (nextKey: string) => {
+    const target = sourceOptions.find((opt) => opt.key === nextKey);
+    if (target && !target.isAvailable) return;
     switchToSource(nextKey);
   };
 
@@ -2447,8 +2450,8 @@ export const PlayerPage: React.FC = () => {
                   className="max-w-[min(100%,14rem)] md:max-w-none min-w-0 truncate px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
                 >
                   {sourceOptions.map((opt) => (
-                    <option key={opt.reactKey} value={opt.key} className="bg-[var(--bg-raised)] text-white">
-                      {opt.fullLabel}
+                    <option key={opt.reactKey} value={opt.key} disabled={!opt.isAvailable} className={opt.isAvailable ? 'bg-[var(--bg-raised)] text-white' : 'bg-[var(--bg-raised)] text-[var(--text-faint)]'}>
+                      {opt.isAvailable ? opt.fullLabel : `${opt.fullLabel}（${opt.unavailableReason || '已离线'}）`}
                     </option>
                   ))}
                 </select>

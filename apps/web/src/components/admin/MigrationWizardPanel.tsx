@@ -270,7 +270,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     try {
       const p = await fetchMigrationProgress();
       setProg(p);
-      if (p.result && !p.running) setResult(p.result);
+      setResult(!p.running && p.result ? p.result : null);
       return p;
     } catch {
       return null;
@@ -325,7 +325,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             : await runMigrationIncremental(payload);
       if (res.progress) setProg(res.progress);
       else await pollProgress();
-      if (!res.accepted) setResult(res);
+      setResult(res.accepted ? null : res);
       pushToast(
         kind === 'dry'
           ? '后台体检已启动（只读零写入，刷新页面不会中断）'
@@ -509,7 +509,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   };
 
   // 构建 4 卡人话汇总 + 全中文明细（杜绝出现任何裸英文表名）
-  const effectiveResult = result || (prog?.result ?? null);
+  const stageStatusLabels: Record<string, string> = { interrupted: '已暂停', pending: '等待中', running: '进行中', skipped: '已跳过', done: '已完成', error: '已出错' };
+  const effectiveResult = prog?.running ? null : (result || (prog?.result ?? null));
+  const rawMissingStages = effectiveResult?.missing_receipt_stages;
+  const missingStages = new Set(Array.isArray(rawMissingStages) ? rawMissingStages.filter((s): s is string => typeof s === 'string') : []);
+  const missingUserDb = missingStages.has('user_db');
+  const hasMissingReceipt = missingUserDb || missingStages.has('translations');
   const numericMap: Record<string, number> = {};
   const reconObj = (effectiveResult?.reconciliation || {}) as Record<string, { migrated?: number; legacy?: number }>;
   const rawTables = (effectiveResult?.tables || effectiveResult?.summary || {}) as Record<string, unknown>;
@@ -525,7 +530,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     }
   }
   const sumKeys = (keys: string[]) => keys.reduce((s, k) => s + (numericMap[k] || 0), 0);
-  const fourSummaryCards = [
+  const fourSummaryCards: Array<{ title: string; value: number; sub: string; display?: string }> = [
     {
       title: '影片与演员档案',
       value: Number(effectiveResult?.catalog_items || numericMap.catalog_items || 0),
@@ -539,19 +544,22 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
         'meta_override', 'amane_facet_favorites', 'amane_actor_favorites', 'actor_favorites',
       ]),
       sub: '收藏 / 进度 / 评分 / 片单 / 手改',
+      ...(missingUserDb ? { display: '已保留' } : {}),
     },
     {
       title: '字幕与 AI 成果',
       value: sumKeys(['subtitle_owned', 'subtitle_item', 'media_chapters', 'story_scripts', 'visual_channels', 'media_palettes']),
       sub: '外挂字幕 / 剧情章节 / 色卡 / 轻小说',
+      ...(missingUserDb ? { display: '已保留' } : {}),
     },
     {
       title: '翻译与加速缓存',
       value: sumKeys(['translations_backfill', 'img_dims', 'name_pinyin', 'name_variant', 'temp_cover', 'banner_ok', 'still_attrs']),
       sub: '中文译文 / 图片尺寸 / 拼音与别名',
+      ...(hasMissingReceipt ? { display: '明细不全' } : {}),
     },
   ];
-  const hasRecon = Object.keys(numericMap).length > 0 || Number(effectiveResult?.catalog_items || 0) > 0;
+  const hasRecon = Object.keys(numericMap).length > 0 || Number(effectiveResult?.catalog_items || 0) > 0 || hasMissingReceipt;
   const knownDetailEntries = Object.entries(numericMap)
     .filter(([k]) => Boolean(TABLE_LABELS[k]))
     .sort((a, b) => b[1] - a[1]);
@@ -732,6 +740,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                         setBusy(true);
                         try {
                           const r = await resumeMigrationJob();
+                          setResult(r.progress && !r.progress.running && r.progress.result ? r.progress.result : null);
                           if (r.progress) setProg(r.progress);
                           else await pollProgress();
                           pushToast('已从断点续传（已完成阶段直接跳过）', 'accent');
@@ -796,12 +805,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                   {prog.stages.map((st) => (
                     <div
                       key={st.key}
-                      className="px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2"
+                      className="min-w-0 px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex flex-col items-start gap-1"
                     >
-                      <span className="text-white/90 truncate">{st.label}</span>
+                      <span className="text-white/90 min-w-0 w-full leading-snug whitespace-normal break-words [overflow-wrap:anywhere]">{st.label}</span>
                       <span
                         className={[
-                          'text-[10px] shrink-0 font-semibold',
+                          'text-[10px] font-semibold min-w-0 w-full leading-snug whitespace-normal break-words [overflow-wrap:anywhere]',
                           st.status === 'done'
                             ? 'text-emerald-300'
                             : st.status === 'running'
@@ -811,7 +820,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                                 : 'text-[var(--text-faint)]',
                         ].join(' ')}
                       >
-                        {st.detail || st.status}
+                        {st.detail || stageStatusLabels[st.status] || '状态未知'}
                       </span>
                     </div>
                   ))}
@@ -839,11 +848,16 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                   </button>
                 ) : null}
               </div>
+              {hasMissingReceipt ? (
+                <div className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] leading-relaxed">
+                  旧任务未留下完整计数，可从片库和我的核对。
+                </div>
+              ) : null}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                 {fourSummaryCards.map((c) => (
                   <div key={c.title} className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
                     <div className="text-[11px] text-[var(--text-dim)]">{c.title}</div>
-                    <div className="text-xl font-bold text-white mt-0.5 tabular-nums">{c.value.toLocaleString()}</div>
+                    <div className={`font-bold text-white mt-0.5 ${c.display ? 'text-base sm:text-lg leading-7' : 'text-xl tabular-nums'}`}>{c.display ?? c.value.toLocaleString()}</div>
                     <div className="text-[10px] text-[var(--text-faint)] mt-0.5 truncate">{c.sub}</div>
                   </div>
                 ))}

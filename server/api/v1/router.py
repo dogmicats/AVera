@@ -2822,6 +2822,7 @@ def build_v1_router() -> APIRouter:
         incremental: bool,
         skip_stages: list[str] | None = None,
         skip_resource_shards: list[str] | None = None,
+        resume_job_id: str | None = None,
     ) -> dict[str, Any]:
         from server.db.migrate_v3 import apply_confirmed_path_mappings
 
@@ -2856,13 +2857,18 @@ def build_v1_router() -> APIRouter:
             return res
 
         if payload.async_mode:
-            return ctx.migration.start_async_job(
-                mode,
-                _exec,
-                request_params=_serialize_mig_params(payload),
-                initial_completed_stages=eff_skip_stages,
-                initial_completed_shards=eff_skip_shards,
-            )
+            try:
+                return ctx.migration.start_async_job(
+                    mode,
+                    _exec,
+                    request_params=_serialize_mig_params(payload),
+                    initial_completed_stages=eff_skip_stages,
+                    initial_completed_shards=eff_skip_shards,
+                    owner_id=admin.user_id,
+                    resume_job_id=resume_job_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(409, detail=str(exc)) from exc
         return _exec()
 
     @router.post("/migration/resume")
@@ -2876,6 +2882,12 @@ def build_v1_router() -> APIRouter:
         if cur.get("running"):
             return {"ok": True, "accepted": True, "already_running": True, "progress": cur}
         saved = cur.get("request_params") or {}
+        if (not saved or not cur.get("job_id") or not cur.get("can_resume")
+                or cur.get("status") not in ("interrupted", "cancelled", "failed")
+                or cur.get("mode") not in ("full", "incremental")):
+            raise HTTPException(409, detail="当前没有可继续的搬家任务，请刷新查看上次结果。")
+        if cur.get("owner_id") is not None and cur["owner_id"] != admin.user_id:
+            raise HTTPException(403, detail="请切回发起这次搬家的账号后再继续。")
         merged = dict(saved)
         if payload is not None:
             raw = payload.model_dump(exclude_unset=True)
@@ -2884,8 +2896,8 @@ def build_v1_router() -> APIRouter:
         eff = MigrationPayload(**merged)
         is_inc = cur.get("mode") == "incremental"
 
-        # Collect completed stages & shards ONLY when resuming the same legacy source directory
-        same_source = (saved.get("legacy_dir") or "").strip() == (eff.legacy_dir or "").strip()
+        # A shared catalog directory does not imply the same personal DB, attachments or mappings.
+        same_source = _serialize_mig_params(MigrationPayload(**saved)) == _serialize_mig_params(eff)
         done_stages: list[str] = []
         done_shards: list[str] = []
         if same_source and not is_inc:
@@ -2908,6 +2920,7 @@ def build_v1_router() -> APIRouter:
             incremental=is_inc,
             skip_stages=done_stages,
             skip_resource_shards=done_shards,
+            resume_job_id=cur["job_id"],
         )
 
     @router.post("/migration/verify-media-path")

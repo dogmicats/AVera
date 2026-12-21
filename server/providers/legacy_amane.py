@@ -464,6 +464,7 @@ class LegacyAmaneProvider:
             stem_to_rel, url_to_rel = _load_legacy_resource_maps(lconn, tables)
 
         legacy_lib_map: dict[int, dict[str, Any]] = {}
+        relocated_libraries: set[str] = set()
         created_libraries: list[dict[str, Any]] = []
         referenced_resource_rels: set[str] = set()
         referenced_still_rels: set[str] = set()
@@ -520,9 +521,21 @@ class LegacyAmaneProvider:
                 hint = f"{lname} {raw_root} {mapped_root}"
                 cfg.setdefault("is_cloud_mount", lib_provider == "strm" or looks_like_cloud_mount(hint)
                                or "归档" in hint or "fuse" in hint.lower())
-                existing = cconn.execute("SELECT config_json FROM libraries WHERE library_key=?", (target_key,)).fetchone()
+                existing = cconn.execute(
+                    "SELECT config_json,root_path,name,provider FROM libraries WHERE library_key=?", (target_key,),
+                ).fetchone()
                 if existing:
-                    cfg.update(json.loads(existing[0] or "{}"))
+                    previous = json.loads(existing["config_json"] or "{}")
+                    cfg.update(previous)
+                    # The user changed this imported library's folder in AVera.
+                    # A repeated import of the old path is not a new path mapping.
+                    if (previous.get("migrated_from_legacy_library_id") == lid
+                            and previous.get("legacy_root_path") == raw_root
+                            and mapped_root == canonical_source_path(raw_root)
+                            and existing["root_path"] and canonical_source_path(existing["root_path"]) != mapped_root):
+                        relocated_libraries.add(target_key)
+                        mapped_root = existing["root_path"]
+                        lname, lib_provider = existing["name"], existing["provider"]
                 if cfg["is_cloud_mount"]:
                     cfg.setdefault("auto_scan_interval_sec", 0)
                 cfg_payload = json.dumps(cfg, ensure_ascii=False)
@@ -716,7 +729,9 @@ class LegacyAmaneProvider:
                         external_id=src_external_id,
                         library_key=resolved_lib_key,
                         file_path=mapped_path,
-                        is_online=True,
+                        # References on the retired root are historical. Only a scan
+                        # of the current location can establish a playable copy.
+                        is_online=resolved_lib_key not in relocated_libraries,
                         is_strm=is_strm,
                         disc_part=ident.disc_part,
                         file_size=int(mf["size"] or 0) if "size" in mf_cols else (

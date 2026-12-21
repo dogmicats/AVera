@@ -923,15 +923,6 @@ export const DetailPage: React.FC = () => {
           part_count: f.part_count,
         }));
   const hasMultipleVersions = playableStreams.length > 1;
-  const resumeKeyMatched = Boolean(
-    resumeKey && (streamsLoading || playableStreams.length === 0 || playableStreams.some((st) => st.key === resumeKey)),
-  );
-  const resumeUnconfirmed =
-    (!resumeKey &&
-      (detailResume.resume_status === 'unassigned' ||
-        detailResume.resume_status === 'unmatched' ||
-        hasMultipleVersions)) ||
-    (Boolean(resumeKey) && !resumeKeyMatched);
   const resumeVersionMap = new Map<
     string,
     { file_key: string; position: number; duration: number; finished: boolean }
@@ -1021,7 +1012,16 @@ export const DetailPage: React.FC = () => {
     const online = meta.fact?.online ?? meta.file?.is_online ?? meta.source?.is_online;
     return online != null && !online;
   };
-  const onlineVersionCount = playableStreams.filter(st => !isOfflineVersion(st)).length;
+  const onlineResumeStreams = playableStreams.filter((st) => !isOfflineVersion(st));
+  const onlineVersionCount = onlineResumeStreams.length;
+  const allVersionsOffline = !streamsLoading && playableStreams.length > 0 && onlineVersionCount === 0;
+  const resumeKeyMatched = Boolean(
+    resumeKey && (streamsLoading || playableStreams.length === 0 || onlineResumeStreams.some((st) => st.key === resumeKey)),
+  );
+  const resumeUnconfirmed =
+    allVersionsOffline ||
+    (!resumeKey && (detailResume.resume_status === 'unassigned' || detailResume.resume_status === 'unmatched' || hasMultipleVersions)) ||
+    (Boolean(resumeKey) && !resumeKeyMatched);
 
   const resolveLinkedSourceLabel = (
     fileId?: number,
@@ -3807,9 +3807,9 @@ export const DetailPage: React.FC = () => {
               </button>
             </div>
 
-            {playableStreams.length > 0 ? (
+            {onlineResumeStreams.length > 0 ? (
               <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
-                {playableStreams.map((st) => {
+                {onlineResumeStreams.map((st) => {
                   const sourceId = resolveStrictSourceId(st.file_id, st.key);
                   const sourceMeta = getSourceDisplayMeta(sourceId, st.key);
                   const { label } = filmSourceDisplay(
@@ -3875,14 +3875,16 @@ export const DetailPage: React.FC = () => {
               </div>
             ) : (
               <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] text-[var(--text-dim)]">
-                当前暂无可选片源，可直接从头播放。
+                {allVersionsOffline ? '当前所有片源均已离线，请先检查片源。' : '当前暂无可选片源，可直接从头播放。'}
               </div>
             )}
 
             <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--stroke)]">
               <GlassCapsule
                 size="sm"
+                {...(allVersionsOffline ? { disabled: true, className: 'hidden' } : {})}
                 onClick={() => {
+                  if (allVersionsOffline) return;
                   setResumePickerOpen(false);
                   navigate(`/play/${detail.id}?t=0`);
                 }}

@@ -1028,8 +1028,12 @@ class LocalDirProvider:
                 # A promoted source records an explicit old-library relationship.
                 # Never re-key that work (and its other cuts) based on a short
                 # duration, a generic filename or a folder classification.
+                # Another verified copy of a migrated edition has its own source
+                # row. Later scans must not turn its filename into a new work.
                 migrated = (existing_source is not None and source_provider == "local" and not is_cloud_mount
-                            and existing_source["legacy_metadata_id"] is not None and "legacy_library_id" in prior_info)
+                            and existing_source["legacy_metadata_id"] is not None
+                            and ("legacy_library_id" in prior_info
+                                 or prior_info.get("matched_legacy_id") == existing_source["legacy_metadata_id"]))
                 if migrated:
                     old_hash = existing_source["oshash"]
                     old_size = existing_source["file_size"]
@@ -1037,11 +1041,12 @@ class LocalDirProvider:
                         # Re-identify a replacement without renaming the previous work.
                         # Keep the old evidence across rescans. A later incremental
                         # import knows the path, but that no longer proves identity.
-                        media_info["replaced_legacy_file"] = {
-                            "metadata_id": existing_source["legacy_metadata_id"],
-                            "library_id": prior_info["legacy_library_id"],
-                            "size": old_size, "oshash": old_hash,
-                        }
+                        if "legacy_library_id" in prior_info:
+                            media_info["replaced_legacy_file"] = {
+                                "metadata_id": existing_source["legacy_metadata_id"],
+                                "library_id": prior_info["legacy_library_id"],
+                                "size": old_size, "oshash": old_hash,
+                            }
                         migrated = False
                         existing_source = None
                     else:
@@ -1051,7 +1056,7 @@ class LocalDirProvider:
                 if not existing_source and oshash and not is_cloud_mount and not is_strm:
                     prev_srcs = conn.execute(
                         "SELECT cs.id,cs.item_id,cs.file_path,cs.file_size,cs.updated_at,cs.library_key,"
-                        "ci.canonical_key,ci.is_non_standard,sl.root_identity,sl.file_identity,"
+                        "ci.canonical_key,ci.is_non_standard,ci.legacy_metadata_id,sl.root_identity,sl.file_identity,"
                         "EXISTS(SELECT 1 FROM local_copy_proofs WHERE local_source_id=cs.id) AS verified_copy "
                         "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
                         "LEFT JOIN source_locations sl ON sl.source_id=cs.id "
@@ -1059,7 +1064,12 @@ class LocalDirProvider:
                         (oshash, source_provider, file_size),
                     ).fetchall()
             if prev_srcs:
+                one_work = len({row["item_id"] for row in prev_srcs}) == 1
                 for ps in prev_srcs:
+                    if ps["legacy_metadata_id"] is not None and (
+                        not one_work or ps["library_key"] != library_key
+                    ):
+                        continue
                     old_fp = str(ps["file_path"] or "")
                     ps_ck = str(ps["canonical_key"] or "")
                     ps_ns = int(ps["is_non_standard"] or 0)
@@ -1190,7 +1200,7 @@ class LocalDirProvider:
                         (now, previous["id"], previous["updated_at"], previous["item_id"], previous["stream_ref"]),
                     )
                 continue
-            if migrated and existing_source["canonical_key"] != eff_ck:
+            if migrated and (existing_source["canonical_key"] != eff_ck or "matched_legacy_id" in prior_info):
                 # Keep the imported edition and metadata. Do record the physical
                 # identity so future replacements at the same path are observable.
                 with self.db.catalog_db() as conn:
@@ -1322,8 +1332,13 @@ class LocalDirProvider:
                     nfo.get("plot") or merged_actors or resolved_studio or nfo.get("release_date") or bool(social_meta)
                     or structured.get("title") or structured.get("tags")
                 )
-                # A second spelling can add a source but must never rewrite the existing record.
-                item_id = int(padding_match["id"]) if padding_match else upsert_catalog_item(
+                # A spelling variant or another copy may add a source, not rename
+                # the imported work, change its type or inherit another cut's progress.
+                imported_copy = (existing_row is not None and healed_item_id == existing_row["id"]
+                                 and existing_row["legacy_metadata_id"] is not None)
+                if imported_copy:
+                    media_info["matched_legacy_id"] = existing_row["legacy_metadata_id"]
+                item_id = int(existing_row["id"]) if padding_match or imported_copy else upsert_catalog_item(
                     conn,
                     canonical_key=eff_ck,
                     number=eff_number,
@@ -1405,7 +1420,7 @@ class LocalDirProvider:
                             "has_nfo": has_nfo,
                             "is_non_standard": bool(cls.should_triage),
                             "content_type": cls.content_type,
-                            "needs_jav_scrape": bool(cls.should_scrape_jav and not padding_match),
+                            "needs_jav_scrape": bool(cls.should_scrape_jav and not padding_match and not imported_copy),
                             "is_strm": is_strm,
                             "source_count": src_cnt,
                         })

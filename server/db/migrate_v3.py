@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from itertools import groupby
 import json
+import logging
 import os
 import re
 import shutil
@@ -549,6 +550,7 @@ class LegacyMigrationEngine:
         self.assets_dir = Path(assets_dir)
         self.path_mapper = path_mapper or PathMapper()
         self._progress_lock = threading.Lock()
+        self._worker_context = threading.local()
         self._cancel_event = threading.Event()
         self._job_started_at: float = 0.0
         self._last_persist_at: float = 0.0
@@ -598,8 +600,8 @@ class LegacyMigrationEngine:
                     "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                     (MIGRATION_STATE_SETTING_KEY, json.dumps(snap, ensure_ascii=False), snap["updated_at"]),
                 )
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Could not save migration progress (%s)", type(exc).__name__)
 
     def _restore_persisted_state(self) -> None:
         """Load last persisted job state from SQLite so page refresh & server restarts never lose status."""
@@ -638,14 +640,18 @@ class LegacyMigrationEngine:
             else:
                 with self._progress_lock:
                     self._progress = merged
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, TypeError, ValueError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("Could not read migration progress (%s)", type(exc).__name__)
 
     def _check_cancelled(self) -> None:
-        if self._cancel_event.is_set():
+        if self._cancel_event.is_set() and getattr(self._worker_context, "active", False):
             raise MigrationCancelledError("任务已按你的要求安全暂停，已完成的数据和文件均已保留，随时可点击「继续完成迁移」断点续传。")
 
-    def _set_stage(self, key: str, status: str, detail: str = "") -> None:
+    def _set_stage(
+        self, key: str, status: str, detail: str = "", *, receipt: dict[str, Any] | None = None,
+    ) -> None:
+        if not getattr(self._worker_context, "active", False):
+            return  # A synchronous inspection must not overwrite the resumable job.
         with self._progress_lock:
             stages = self._progress.get("stages") or []
             for st in stages:
@@ -658,10 +664,14 @@ class LegacyMigrationEngine:
                 done_list = self._progress.setdefault("completed_stages", [])
                 if key not in done_list:
                     done_list.append(key)
+                # Commit the counts and the skip marker in the same progress snapshot.
+                # An empty receipt is a known zero, unlike an older checkpoint without one.
+                if receipt is not None and self._progress.get("running"):
+                    self._progress.setdefault("stage_receipts", {})[key] = dict(receipt)
             self._persist_state_locked(force=(status in ("done", "skipped", "error", "interrupted")))
 
     def _mark_shard_done(self, shard_name: str) -> None:
-        if not shard_name:
+        if not shard_name or not getattr(self._worker_context, "active", False):
             return
         with self._progress_lock:
             shards = self._progress.setdefault("completed_shards", [])
@@ -682,6 +692,8 @@ class LegacyMigrationEngine:
         speed_text: str | None = None,
         force_persist: bool = False,
     ) -> None:
+        if not getattr(self._worker_context, "active", False):
+            return
         with self._progress_lock:
             if phase is not None:
                 self._progress["phase"] = phase
@@ -729,16 +741,23 @@ class LegacyMigrationEngine:
         request_params: dict[str, Any] | None = None,
         initial_completed_stages: list[str] | None = None,
         initial_completed_shards: list[str] | None = None,
+        owner_id: int | None = None,
+        resume_job_id: str | None = None,
     ) -> dict[str, Any]:
         """Run dry_run / full / incremental migration in a persistent, refresh-proof background thread."""
         with self._progress_lock:
             if self._progress.get("running"):
                 return {"ok": True, "accepted": True, "already_running": True, "progress": dict(self._progress)}
+            if resume_job_id is not None and (
+                self._progress.get("job_id") != resume_job_id or not self._progress.get("can_resume")
+            ):
+                raise ValueError("上次搬家的进度已变化，请刷新后再核对。")
             self._cancel_event.clear()
             self._job_started_at = time.monotonic()
             now_iso = utc_now_iso()
             init_stages = _initial_stages(mode)
             done_stage_set = set(initial_completed_stages or [])
+            saved = self._progress.get("stage_receipts") if resume_job_id else None
             for st in init_stages:
                 if st["key"] in done_stage_set:
                     st["status"] = "done"
@@ -760,6 +779,11 @@ class LegacyMigrationEngine:
                 "detail": "任务在服务端后台独立运行，刷新或关闭页面均不会中断。",
                 "stages": init_stages,
                 "completed_stages": list(initial_completed_stages or []),
+                "owner_id": owner_id,
+                "stage_receipts": {
+                    key: saved[key] for key in done_stage_set
+                    if isinstance(saved, dict) and isinstance(saved.get(key), dict)
+                },
                 "completed_shards": list(initial_completed_shards or []),
                 "can_resume": False,
                 "request_params": dict(request_params or {}),
@@ -772,6 +796,7 @@ class LegacyMigrationEngine:
             self._persist_state_locked(force=True)
 
         def _worker() -> None:
+            self._worker_context.active = True
             try:
                 res = fn()
                 with self._progress_lock:
@@ -1304,6 +1329,9 @@ class LegacyMigrationEngine:
         skip_set = set(skip_stages or set()) if not incremental else set()
         skip_shards = set(skip_resource_shards or set())
         skipped_stages_applied: list[str] = []
+        missing_receipts: list[str] = []
+        receipts = (self.get_progress().get("stage_receipts", {})
+                    if skip_set and getattr(self._worker_context, "active", False) else {})
         referenced_resource_rels: set[str] = set()
         referenced_all_rels: set[str] = set()
         paths = _discover_legacy_paths(
@@ -1346,6 +1374,10 @@ class LegacyMigrationEngine:
                 "promoted_to_native": True,
                 "skipped_by_resume": True,
             }
+            # Counts for this import can differ from the size of the entire target library.
+            if "catalog" in receipts:
+                catalog_summary.update(receipts["catalog"])
+                item_cnt = catalog_summary["items_imported"]
             self._set_stage("catalog", "done", f"已完成（断点续传跳过 · {item_cnt:,} 部）")
             self._set_progress(phase="catalog", phase_label="已完成旧片库导入，断点续传直接跳过…", percent=42)
             # Only load actor/facet name maps if Stage 3 (user_db) still needs to run
@@ -1418,6 +1450,7 @@ class LegacyMigrationEngine:
                 "catalog",
                 "done",
                 f"已落库 {cat_res['items_imported']:,} 部影片 · {cat_res['libraries_created']} 个媒体库{warning}",
+                receipt={k: v for k, v in catalog_summary.items() if type(v) is int},
             )
             with open_legacy_ro(paths["amane_db"]) as lconn:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -1461,6 +1494,10 @@ class LegacyMigrationEngine:
         self._check_cancelled()
         if "translations" in skip_set:
             skipped_stages_applied.append("translations")
+            if "translations" in receipts:
+                reconciliation.update(receipts["translations"])
+            else:
+                missing_receipts.append("translations")
             self._set_stage("translations", "done", "已完成（断点续传跳过）")
             self._set_progress(phase="translations", phase_label="翻译缓存已完成，断点续传直接跳过…", percent=48)
         elif paths["translations_db"]:
@@ -1511,18 +1548,22 @@ class LegacyMigrationEngine:
                             (raw_hash, norm_target, field_type, pver, dst_txt, now),
                         )
                         mig += 1
-                if src_total > 0:
-                    rec("translations_backfill", src_total, mig)
-                    self._set_stage("translations", "done", f"已落库 {mig:,} 条翻译缓存")
-                else:
-                    self._set_stage("translations", "skipped", "无翻译缓存记录")
+            if src_total > 0:
+                rec("translations_backfill", src_total, mig)
+                self._set_stage("translations", "done", f"已落库 {mig:,} 条翻译缓存", receipt=reconciliation)
+            else:
+                self._set_stage("translations", "skipped", "无翻译缓存记录", receipt={})
         else:
-            self._set_stage("translations", "skipped", "未配置翻译缓存")
+            self._set_stage("translations", "skipped", "未配置翻译缓存", receipt={})
 
         # User DB tables (Categories 1, 2, 3, 4, 5, 7)
         self._check_cancelled()
         if "user_db" in skip_set:
             skipped_stages_applied.append("user_db")
+            if "user_db" in receipts:
+                reconciliation.update(receipts["user_db"])
+            else:
+                missing_receipts.append("user_db")
             self._set_stage("user_db", "done", "已完成（断点续传跳过）")
             self._set_progress(phase="user_db", phase_label="个人观影记忆已完成，断点续传直接跳过…", percent=60)
         elif paths["user_db"]:
@@ -2173,9 +2214,12 @@ class LegacyMigrationEngine:
                 except Exception:
                     pass
             user_mig_total = sum(v.get("migrated", 0) for k, v in reconciliation.items() if k != "translations_backfill")
-            self._set_stage("user_db", "done", f"已搬运 {user_mig_total:,} 条个人与 AI 记录")
+            self._set_stage(
+                "user_db", "done", f"已搬运 {user_mig_total:,} 条个人与 AI 记录",
+                receipt={k: v for k, v in reconciliation.items() if k != "translations_backfill"},
+            )
         else:
-            self._set_stage("user_db", "skipped", "未检测到旧版个人数据库")
+            self._set_stage("user_db", "skipped", "未检测到旧版个人数据库", receipt={})
 
         # If catalog stage was skipped on resume & smart mode requested, gather referenced resource paths from catalog.db
         if eff_res_mode in ("referenced_only", "smart_webp") and not referenced_all_rels:
@@ -2243,6 +2287,7 @@ class LegacyMigrationEngine:
             "include_resources": eff_res_mode != "skip",
             "resources_mode": eff_res_mode,
             "skipped_stages": skipped_stages_applied,
+            **({"missing_receipt_stages": missing_receipts} if missing_receipts else {}),
             "catalog": catalog_summary,
             "catalog_items": catalog_summary["items_imported"],
             "reconciliation": reconciliation,

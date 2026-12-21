@@ -323,6 +323,78 @@ def test_legacy_versions_survive_renamed_files_and_repeated_scans(tmp_path: Path
     assert all(p.read_bytes() == data for p, data in originals.items())
 
 
+def test_migrated_edition_copy_stays_with_original_after_remount(tmp_path: Path) -> None:
+    import json
+    import shutil
+    from contextlib import closing
+
+    from server.db.connection import DatabaseManager
+    from server.db.migrate_v3 import LegacyMigrationEngine
+    from server.providers.local_dir import LocalDirProvider
+
+    old, first, second = tmp_path / "legacy", tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    names = ["BAY-701 第一版.mp4", "BAY-701 另一版.mp4"]
+    for index, name in enumerate(names):
+        (first / name).write_bytes(bytes([70 + index]) * 2048)
+    source = _create_legacy_amane_db(old, lib_root_in_db=first.as_posix(), rel_files=names)
+    with closing(sqlite3.connect(source)) as conn:
+        conn.executescript("""
+            UPDATE libraries SET name='本地';
+            UPDATE media_files SET metadata_id=100;
+            DELETE FROM metadata WHERE id=101;
+            UPDATE metadata SET number='BAY-701',title='旧版片名';
+        """)
+    source_bytes = source.read_bytes()
+    db = DatabaseManager(tmp_path / "db", tmp_path / "backups")
+    db.init_and_migrate()
+    migrate = LegacyMigrationEngine(db, tmp_path / "assets")
+    scan = LocalDirProvider(db)
+    migrate.migrate(old)
+    with db.catalog_db() as c:
+        key, config = c.execute("SELECT library_key,config_json FROM libraries").fetchone()
+        config = {**json.loads(config), "default_content_type": "clip"}
+        c.execute("UPDATE libraries SET config_json=?", (json.dumps(config),))
+        work = tuple(c.execute("SELECT id,canonical_key,number,title,content_type,is_non_standard FROM catalog_items").fetchone())
+    assert scan.scan_library(key, first)["scanned"] == 2
+    shutil.copytree(first, second)
+    first.rename(tmp_path / "disconnected")
+    scan.scan_library(key, first)
+    with db.catalog_db() as c:
+        assert c.execute("SELECT COUNT(*) FROM catalog_sources WHERE is_online=0 AND oshash!=''").fetchone()[0] == 2
+        c.execute("UPDATE libraries SET root_path=?,name='换盘之后' WHERE library_key=?", (second.as_posix(), key))
+
+    def verify():
+        with db.catalog_db() as c:
+            works = [tuple(row) for row in c.execute(
+                "SELECT id,canonical_key,number,title,content_type,is_non_standard FROM catalog_items")]
+            assert works == [work]
+            assert tuple(c.execute("SELECT root_path,name FROM libraries WHERE library_key=?", (key,)).fetchone()) == (
+                second.as_posix(), "换盘之后")
+            return [tuple(r) for r in c.execute(
+                "SELECT id,item_id,is_online,oshash FROM catalog_sources ORDER BY id")]
+
+    scan.scan_library(key, second)
+    matched = verify()
+    assert len(matched) == 4 and [s[2] for s in matched] == [0, 0, 1, 1]
+    assert all(s[1] == work[0] for s in matched)
+    assert sorted(s[3] for s in matched[:2]) == sorted(s[3] for s in matched[2:])
+    for _ in range(2):
+        scan.scan_library(key, second)
+        assert verify() == matched
+        migrate.migrate(old, incremental=True)
+        assert verify() == matched
+    # Identical path and size, but the bytes have changed. Do not keep the old association.
+    (second / names[1]).write_bytes(b"X" * 2048)
+    for _ in range(2):
+        scan.scan_library(key, second)
+        with db.catalog_db() as c:
+            assert c.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id=? AND is_online=1",
+                             (work[0],)).fetchone()[0] == 1
+            assert tuple(c.execute("SELECT number,title FROM catalog_items WHERE id=?", (work[0],)).fetchone()) == work[2:4]
+    assert source.read_bytes() == source_bytes
+
+
 def test_async_migration_progress_polling(tmp_path: Path) -> None:
     """Async dry-run & full run expose live percentage & phase progress via GET /api/v1/migration/progress."""
     import time
@@ -372,6 +444,136 @@ def test_async_migration_progress_polling(tmp_path: Path) -> None:
         assert p2["status"] == "completed"
         assert p2["percent"] == 100
         assert p2["result"]["catalog_items"] == 1
+        # A stale resume click after a dry run must never start a real migration.
+        assert client2.post("/api/v1/migration/resume", json={}, headers=hdrs2).status_code == 409
+
+
+def test_resume_keeps_the_original_counts_after_two_restarts(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time
+    from contextlib import closing
+
+    old = tmp_path / "prior"
+    root = tmp_path / "media"
+    root.mkdir()
+    (root / "BAY-100.mp4").write_bytes(b"m" * 2048)
+    _create_legacy_amane_db(old, lib_root_in_db=root.as_posix(), rel_files=["BAY-100.mp4"])
+    with closing(sqlite3.connect(old / "user.db")) as db:
+        db.executescript("""
+            CREATE TABLE favorites(metadata_id INTEGER, created_at TEXT);
+            INSERT INTO favorites VALUES(100,'2026-01-01');
+        """)
+    with closing(sqlite3.connect(old / "translations.db")) as db:
+        db.executescript("""
+            CREATE TABLE backfill(src_hash TEXT, field TEXT, dst TEXT, status TEXT);
+            INSERT INTO backfill VALUES('one','title','测试','ok');
+        """)
+    original = {p: p.read_bytes() for p in old.iterdir() if p.is_file()}
+    url = "/api/v1/migration/"
+    request = {"legacy_dir": str(old), "translations_db_path": str(old / "translations.db"), "async_mode": True}
+
+    def wait_for_job() -> dict:
+        for _ in range(200):
+            state = client.get(url + "progress", headers=auth).json()["progress"]
+            if not state["running"]:
+                return state
+            time.sleep(0.05)
+        raise AssertionError("migration did not finish")
+
+    for turn in range(3):
+        app = create_app(_make_settings(tmp_path))
+        with TestClient(app) as client:
+            auth = _login_admin(client)
+            ctx = app.state.ctx
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_before_files(*args, **kwargs):
+                entered.set()
+                assert release.wait(8)
+                ctx.migration._check_cancelled()
+                raise AssertionError("pause was ignored")
+
+            if turn < 2:
+                monkeypatch.setattr(ctx.migration, "_migrate_disk_assets", pause_before_files)
+            endpoint, body = ("resume", {}) if turn else ("run", request)
+            try:
+                response = client.post(url + endpoint, json=body, headers=auth)
+                assert response.status_code == 200, response.text
+                if turn < 2:
+                    assert entered.wait(8)
+                    repeat = client.post(url + "resume", json={}, headers=auth).json()
+                    assert repeat["already_running"]
+                    assert client.post(url + "cancel", headers=auth).json()["cancelling"]
+            finally:
+                release.set()
+            state = wait_for_job()
+            if turn < 2:
+                assert state["status"] == "cancelled" and state["can_resume"]
+                assert state["stage_receipts"]["user_db"]["favorites"]["migrated"] == 1
+                if not turn:
+                    assert client.post(url + "dry-run", json={"legacy_dir": str(old)}, headers=auth).status_code == 200
+                    preserved = ctx.migration.get_progress()
+                    assert preserved["job_id"] == state["job_id"] and preserved["status"] == "cancelled"
+                    assert preserved["stage_receipts"] == state["stage_receipts"]
+                    assert preserved["completed_stages"] == state["completed_stages"]
+                    with ctx.db.catalog_db() as c:
+                        c.execute("INSERT INTO catalog_items(canonical_key, title, created_at, updated_at) "
+                                  "VALUES('UNRELATED-201','Other','t','t')")
+            else:
+                assert state["status"] == "completed", state.get("error")
+                result = state["result"]
+                assert result["catalog_items"] == 1
+                assert set(result["skipped_stages"]) == {"catalog", "translations", "user_db"}
+                assert "missing_receipt_stages" not in result
+                assert result["reconciliation"]["favorites"]["migrated"] == 1
+                assert result["reconciliation"]["translations_backfill"]["migrated"] == 1
+                assert client.post(url + "resume", json={}, headers=auth).status_code == 409
+            with ctx.db.user_db() as db:
+                assert db.execute("SELECT COUNT(*) FROM favorites").fetchone()[0] == 1
+            assert all(p.read_bytes() == data for p, data in original.items())
+
+
+def test_resume_cannot_cross_accounts_or_reuse_a_different_personal_database(tmp_path: Path):
+    import json
+    import time
+    from contextlib import closing
+    from server.db.migrate_v3 import MIGRATION_STATE_SETTING_KEY
+
+    old = tmp_path / "input"
+    _create_legacy_amane_db(old, lib_root_in_db=tmp_path.as_posix(), rel_files=["BOX-123.mp4"])
+    personal = tmp_path / "personal.db"
+    with closing(sqlite3.connect(personal)) as u:
+        u.executescript("CREATE TABLE favorites(metadata_id INTEGER,created_at TEXT);"
+                        "INSERT INTO favorites VALUES(100,'test')")
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        auth = _login_admin(client)
+        engine = app.state.ctx.migration
+        checkpoint = dict(
+            job_id="interrupted", mode="full", owner_id=2, status="running", running=True,
+            completed_stages=["user_db"], request_params={"legacy_dir": str(old)},
+            stage_receipts={"user_db": {"favorites": {"migrated": 900}}},
+        )
+        for owner in (2, 1):
+            checkpoint["owner_id"] = owner
+            with app.state.ctx.db.user_db() as u:
+                u.execute("INSERT OR REPLACE INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,0,'t')",
+                          (MIGRATION_STATE_SETTING_KEY, json.dumps(checkpoint)))
+            engine._restore_persisted_state()
+            response = client.post("/api/v1/migration/resume", headers=auth, json={"user_db_path": str(personal)})
+            if owner == 2:
+                assert response.status_code == 403
+                assert engine.get_progress()["job_id"] == "interrupted"
+                continue
+            assert response.status_code == 200
+            for _ in range(160):
+                state = engine.get_progress()
+                if not state["running"]:
+                    break
+                time.sleep(0.05)
+            assert state["status"] == "completed"
+            assert state["result"]["skipped_stages"] == []
+            assert state["result"]["reconciliation"]["favorites"]["migrated"] == 1
 
 
 def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) -> None:
@@ -482,6 +684,7 @@ def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) 
         assert final_p["status"] == "completed", final_p
         assert set(final_p["result"]["skipped_stages"]) == {"catalog", "translations", "user_db"}
         assert final_p["result"]["catalog"]["skipped_by_resume"] is True
+        assert set(final_p["result"]["missing_receipt_stages"]) == {"user_db", "translations"}
         res_files = final_p["result"]["files"]["resources"]
         assert res_files["skipped_shards"] == 1    # shard 00 skipped instantaneously without stat!
         assert res_files["migrated_files"] == 1    # shard 01 b.jpg repaired atomically!
