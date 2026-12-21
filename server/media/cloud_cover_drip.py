@@ -149,6 +149,7 @@ class CloudCoverDripWorker:
             rows = c.execute(
                 "SELECT ci.id item_id,ci.canonical_key,ci.content_type,ci.series,ci.poster_path,ci.fanart_path,"
                 "ci.locked_fields_json,cs.id source_id,cs.file_path,cs.library_key,cs.file_size,cs.updated_at,"
+                "(ci.title LIKE '%合集%' OR ci.title LIKE '%合辑%' OR ci.title LIKE '%合輯%') pack, "
                 "(SELECT min(actor_id) FROM item_actors WHERE item_id=ci.id) actor "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 "WHERE cs.is_online=1 AND cs.is_strm=0 AND cs.file_path<>'' AND "
@@ -182,6 +183,12 @@ class CloudCoverDripWorker:
                 continue
             waiting.append(dict(row, group=group, token=token))
         def priority(r):
+            # Share the existing budget. Uncredited work otherwise sits behind every actor.
+            if state.get("attempts", 0) % 8 == 7 and r["content_type"] == "cn_selfie" and r["pack"]:
+                return -2
+            if (state.get("attempts", 0) % 4 == 3 and r["content_type"] == "cn_selfie"
+                    and not r["actor"] and not r["series"]):
+                return -1
             n = covered[r["group"]]
             if r["series"] and not n:
                 return 0
@@ -265,6 +272,8 @@ class CloudCoverDripWorker:
                     if busy():
                         return yield_sample()
                     action = self._install(row, candidate, directory)
+                    if action == "changed":
+                        errors[row["token"]] = dict(reason="changed", retry=now + 86400)
                     state.update(last_status=action, count=state["count"] + int(action == "extracted"))
                     streaks.pop(lib, None)
                     self._save_state(state)

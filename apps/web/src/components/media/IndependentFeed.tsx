@@ -1,0 +1,122 @@
+import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bookmark, FolderOpen, RefreshCw, Shuffle, Users } from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import { useApp } from '@/state/appStore';
+
+const base = '/api/v1/creators/discover/';
+const tabs = [
+  ['people','创作者'], ['account','新面孔'], ['pack','热门合集'], ['clip','零散作品'],
+  ['saved','已收藏'], ['match','查重复'], ['cn_studio','国产厂牌'],
+];
+const pill = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs border border-[var(--stroke)] hover:border-[var(--accent)] transition-colors';
+type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; members:number[];
+  pinned:boolean; url?:string; role?:boolean };
+type Stream = { items:Entry[]; total:number; enabled:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
+
+export function Pin({id, saved}: {id:string; saved:boolean}) {
+  const qc = useQueryClient();
+  const {pushToast} = useApp();
+  const mutation = useMutation({
+    mutationFn: () => transport.request(base+'pin',{method:'POST', body:JSON.stringify({key:id,selected:!saved})}),
+    onSuccess: async () => {
+      await Promise.all(['cn-feed','v1-creator-discover'].map(key => qc.invalidateQueries({queryKey:[key]})));
+    },
+    onError: () => pushToast('收藏未变更，请刷新后重试','danger'),
+  });
+  return <button type="button" disabled={mutation.isPending} aria-pressed={saved} aria-label={saved?'取消收藏':'收藏'}
+    className={pill+' '+(saved?'text-[var(--accent)]':'text-[var(--text-dim)]')} onClick={()=>mutation.mutate()}>
+    <Bookmark size={14} fill={saved?'currentColor':'none'}/>{saved?'已收藏':'收藏'}
+  </button>;
+}
+
+export function IndependentFeed({admin, viewer, children}: {
+  admin:boolean; viewer:string; children:(category:string, name:string)=>React.ReactNode;
+}) {
+  const navigate=useNavigate();
+  const [tab,setTab]=useState('people');
+  const [name,setName]=useState('');
+  const [shuffle,setShuffle]=useState(0);
+  const [offset,setOffset]=useState(0);
+  const [role,setRole]=useState(false);
+  const [opened,setOpened]=useState('');
+  const [text,setText]=useState('');
+  const profiles=tab==='people'||tab==='cn_studio';
+  const params=new URLSearchParams({tab:role&&tab==='account'?'role':tab,shuffle:String(shuffle),offset:String(offset),q:text});
+  const {data,isLoading,isError,refetch,isFetching}=useQuery({
+    queryKey:['cn-feed',viewer,params.toString()],
+    queryFn:()=>transport.request<Stream>(base+'stream?'+params.toString()),
+    enabled:!profiles, staleTime:15000, retry:false,
+    refetchInterval: query=>tab==='account' && query.state.data?.updating ? 4000 : false,
+  });
+  const config=useMutation({
+    mutationFn:()=>transport.request(base+'directory',{method:'POST',body:JSON.stringify({enabled:!data?.enabled})}),
+    onSuccess:()=>refetch(),
+  });
+  function switchTab(next:string, query='') {
+    setTab(next); setName(query); setShuffle(0); setOffset(0); setOpened(''); setText(''); setRole(false);
+  }
+  return <section className="space-y-4">
+    <nav className="flex flex-wrap items-center gap-2" aria-label="发现范围">
+      {tabs.map(([key,title])=><button type="button" key={key} aria-pressed={tab===key}
+        className={pill+(tab===key?' bg-[var(--accent)] text-[var(--on-accent)]':' text-[var(--text-dim)]')+
+          (key==='cn_studio'?' sm:ml-auto':'')} onClick={()=>switchTab(key)}>{title}</button>)}
+    </nav>
+    {profiles ? children(tab,name) : <>
+      <div className="flex items-center flex-wrap gap-2">
+        <input maxLength={80} aria-label="搜索本栏" placeholder="搜索本栏" value={text}
+          className="glass-card px-4 py-2 text-sm w-full sm:w-60 min-w-0"
+          onChange={e=>{setText(e.target.value);setOffset(0)}}/>
+        {tab==='account'&&<button className={pill} aria-pressed={role} onClick={()=>{setRole(!role);setOffset(0)}}>
+          {role?'✓ ':''}简介提到男性创作</button>}
+        {tab==='clip'&&<button className={pill} onClick={()=>navigate('/library?ct=cn_selfie&unassigned=1')}>核对归属</button>}
+        <button className={pill+' ml-auto'} disabled={isFetching} onClick={()=>void refetch()}><RefreshCw size={14}/>刷新</button>
+        {tab!=='match'&&<button className={pill} disabled={!data?.total} onClick={()=>{setOffset(0);setShuffle(v=>v+1);setOpened('')}}>
+          <Shuffle size={14}/>换一批</button>}
+      </div>
+      {admin&&tab==='account'&&data&&<details className="text-xs text-[var(--text-dim)]">
+        <summary className="cursor-pointer">公开账号来源 · {data.enabled?'已开启':'未开启'}</summary>
+        <p className="my-2">通过 Bluesky 公开资料发现新账号。仅使用固定关键词，不上传片库或个人搜索记录。随榜单更新。</p>
+        <button disabled={config.isPending} className={pill} onClick={()=>config.mutate()}>{data.enabled?'关闭来源':'开启并检查'}</button>
+        {config.isError&&<span role="alert"> 保存失败，请稍后重试</span>}
+      </details>}
+      {tab==='account'&&data?.updating&&<p role="status">正在检查新账号和头像…</p>}
+      {tab==='account'&&!data?.updating&&data?.failed&&<p role="status">暂时无法更新，保留上次结果。</p>}
+      {isError?<button className={pill} onClick={()=>void refetch()}>加载失败，重试</button>:isLoading?<p>正在整理…</p>:
+        !data?.total?<p className="text-sm text-[var(--text-dim)] py-10 text-center">
+          {tab==='saved'?'收藏创作者或作品后，可在这里找回。':tab==='match'?'当前范围没有同名同大小的作品。':
+           tab==='account'&&!data?.enabled?'暂未开启公开账号来源。':'暂时没有匹配的内容。'}</p>:<>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
+          {data.items.map(item=><article key={item.key} className="glass-card overflow-hidden flex flex-col min-w-0">
+            {item.images.length>0&&<div className="flex aspect-[2/1] overflow-hidden">
+              {item.images.map(url=><img key={url} src={transport.resolveMediaUrl(url)} alt="" loading="lazy"
+                className="flex-1 min-w-0 object-cover" onError={e=>{e.currentTarget.hidden=true}}/>)}
+            </div>}
+            <div className="flex flex-col gap-2 p-4 flex-1">
+              <h3 className="font-semibold text-sm [overflow-wrap:anywhere] line-clamp-2" title={item.title}>{item.title}</h3>
+              <p className="text-xs text-[var(--text-dim)] break-all">{item.detail}</p>
+              <div className="mt-auto pt-2 flex items-center justify-between gap-2 flex-wrap">
+                {item.kind==='person'?<button className={pill} onClick={()=>switchTab('people',item.title)}><Users size={14}/>查看创作者</button>:
+                 item.url?<a className={pill} href={item.url} target="_blank" rel="noopener noreferrer">公开主页 ↗</a>:
+                 item.members.length?<button className={pill} onClick={()=>item.members.length===1?navigate('/item/'+item.members[0]):
+                   setOpened(opened===item.key?'':item.key)}><FolderOpen size={14}/>{item.members.length===1?'查看作品':
+                     opened===item.key?'收起':'查看 '+item.members.length+' 条'}</button>:
+                 admin?<button className={pill} onClick={()=>switchTab('people',item.title.slice(0,80))}>带入搜词</button>:null}
+                {item.kind!=='match'&&<Pin id={item.key} saved={item.pinned}/>}
+              </div>
+              {opened===item.key&&<div className="flex flex-wrap gap-1 max-h-40 overflow-auto">
+                {item.members.map((id,i)=><button className={pill} key={id} onClick={()=>navigate('/item/'+id)}>作品 {i+1}</button>)}
+              </div>}
+            </div>
+          </article>)}
+        </div>
+        <div className="flex gap-3 items-center justify-center text-xs">
+          <button className={pill} disabled={!offset} onClick={()=>setOffset(offset-24)}>上一批</button>
+          {offset+1}–{offset+data.items.length} / {data.total}
+          <button className={pill} disabled={offset+24>=data.total} onClick={()=>setOffset(offset+24)}>下一批</button>
+        </div>
+      </>}
+    </>}
+  </section>;
+}

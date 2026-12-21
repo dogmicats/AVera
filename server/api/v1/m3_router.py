@@ -1974,6 +1974,48 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="预览图不存在，请重新同步榜单")
         return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
 
+    @router.get("/creators/discover/stream")
+    def creator_stream(
+        tab: Literal["account", "role", "clip", "pack", "match", "saved"] = "account",
+        q: str = Query("", max_length=80), shuffle: int = Query(0, ge=0, le=2147483647),
+        limit: int = Query(24, ge=1, le=96), offset: int = Query(0, ge=0),
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ):
+        from server.domains import cn_discovery
+        entries, status = cn_discovery.read(ctx.db, principal.user_id, resolve_allowed_library_keys(ctx, principal),
+                                             ctx.creator_visuals, admin=principal.is_admin)
+        result = cn_discovery.page(entries, tab, offset, limit, shuffle, q)
+        def picture(ref):
+            if ref.startswith(ASSET_PREFIX + "c5") and len(ref) == len(ASSET_PREFIX) + 43:
+                path = ctx.creator_visuals.cached_path(ref)
+                return ctx.public_image_url(str(path)) if path else ""
+            return ref if is_asset_url(ref) else ctx.public_image_url(ref)
+        for item in result["items"]:
+            item["images"] = [url for ref in item["images"] if (url := picture(ref))]
+        return {**result, **status, "updating": ctx.creator_visuals.discovery_running()}
+
+    @router.post("/creators/discover/pin")
+    def creator_pin(key: str = Body(embed=True, max_length=96), selected: bool = Body(embed=True),
+                    principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains import cn_discovery
+        entries, _ = cn_discovery.read(ctx.db, principal.user_id, resolve_allowed_library_keys(ctx, principal),
+                                       ctx.creator_visuals)
+        item = next((entry for entry in entries if entry["key"] == key), None)
+        if not item:
+            raise HTTPException(404, "条目已变化，请刷新后重试")
+        try:
+            return cn_discovery.pin(ctx.db, principal.user_id, item, selected)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/creators/discover/directory")
+    def directory_settings(enabled: bool = Body(embed=True), admin: AuthPrincipal = Depends(require_admin),
+                           ctx: AppContext = Depends(get_ctx)):
+        from server.ingest import cn_directory
+        with ctx.db.user_db() as conn:
+            cn_directory.put(conn, cn_directory.ENABLED, enabled)
+        return {"enabled": enabled, "queued": enabled and ctx.creator_visuals.schedule_discovery()}
+
     @router.get("/creators/discover/sources")
     def creator_discovery_sources(
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
