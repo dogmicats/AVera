@@ -772,15 +772,16 @@ class CaretakerService:
                         source_plugin="builtin_live_trends",
                         visuals=visuals,
                     )
-                    live_ingested = int(ing.get("ingested") or len(live_items))
+                    live_ingested = int(ing.get("ingested", len(live_items)))
                     live_report = {
-                        "source": "全网实时热度",
+                        "source": "全网实时热度", "ok": bool(ing.get("ok")), "plugin_id": "builtin_live_trends",
                         "feeds_fetched": live.get("feeds_fetched", 0),
                         "releases_scanned": live.get("releases_scanned", 0),
                         "ingested": live_ingested,
                     }
             except Exception:
-                pass
+                live_report = {"source": "公开榜单", "plugin_id": "builtin_live_trends", "ok": False, "ingested": 0,
+                               "detail": "本次更新未完成，已保留上次结果，请稍后重试"}
             # 2. Also run any plugin-contributed creator trend providers
             result = self.plugin_manager.run_creator_trend_providers() if self.plugin_manager else {
                 "ok": True, "plugins_run": 0, "ingested": 0, "source_reports": [],
@@ -800,6 +801,8 @@ class CaretakerService:
                     "visuals_updated_at, trend_score DESC, canonical_key"
                 ))
             queued = visuals.schedule_warmup(keys, limit=visual_limit)
+        if visuals and visual_limit > 0 and hasattr(visuals, "schedule_discovery"):
+            result["discovery_queued"] = visuals.schedule_discovery()
         return {**result, "visuals_queued": queued}
 
     def _plugin_failed(self, job_id: str, started: str) -> dict[str, Any]:

@@ -54,8 +54,12 @@ def remember(db, rows):
     for row in rows:
         if valid_hash(row.get("hash")):
             key = row["hash"].lower()
+            try:
+                heat = int(row.get("seeders") or 0)
+            except (TypeError, ValueError, OverflowError):
+                heat = 0
             found[key] = dict(hash=key, title=row["title"][:512], at=now, size=row["size_text"][:40],
-                              published=row["pub_date"][:60])
+                              published=row["pub_date"][:60], heat=min(1000000, max(0, heat)))
     if not found:
         return
     with db.user_db() as conn:
