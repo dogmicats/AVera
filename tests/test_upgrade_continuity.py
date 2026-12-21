@@ -24,6 +24,49 @@ from test_upgrade_activity import gate_for
 from test_work_source_sync import Source, check_no_sends, envelope, work
 
 
+def test_gallery_worker_and_evidence_are_protected_during_update(api, tmp_path, monkeypatch):
+    _, ctx = api
+    service = ctx.gallery_maintenance
+    gate = gate_for(api, tmp_path)
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO gallery_runs(owner,mode,spent) VALUES(1,'on',16)")
+        c.execute("INSERT INTO gallery_links VALUES(1,3,'work','ref','stamp','native',"
+                  "'model','digest',x'11','{}',1)")
+    started, release = threading.Event(), threading.Event()
+
+    def pending(*args):
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(service, "_step", pending)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service.tick, 1)
+        try:
+            assert started.wait(3)
+            assert gate.observe(freeze=True)["maintenance"] and not gate.blocked
+        finally:
+            release.set()
+            future.result(5)
+    assert not any(gate.observe(freeze=True).values()) and gate.blocked
+    started.clear()
+    release.set()
+    service.tick(1)
+    assert not started.is_set()
+
+
+def test_gallery_overlay_and_budget_changes_block_handoff(api, tmp_path):
+    _, ctx = api
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO gallery_runs(owner,mode,spent) VALUES(1,'paused',16)")
+        c.execute("INSERT INTO gallery_links VALUES(1,3,'work','ref','stamp','native',"
+                  "'model','digest',x'11','{}',1)")
+    _changed_in_copy(tmp_path, [
+        "UPDATE gallery_runs SET spent=0,mode='on'",
+        "UPDATE gallery_links SET data=x'22'",
+        "DELETE FROM gallery_links",
+    ])
+
+
 def test_rotation_keeps_handoff_open_until_the_worker_returns(api, tmp_path, monkeypatch):
     _, ctx = api
     dispatch = ctx.downloads.dispatch

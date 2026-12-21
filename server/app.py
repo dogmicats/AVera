@@ -69,6 +69,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         check_legacy_start(settings.db_dir.absolute().parent)
     cfg = settings or AveraSettings.from_env()
     ctx = AppContext(cfg)
+    from server.ai.gallery.maintenance import Maintenance
+    ctx.gallery_maintenance = Maintenance(ctx)
     ctx.caretaker.watchdog_interval_sec = max(0.1, float(cfg.watchdog_interval_sec or 60.0))
 
     @asynccontextmanager
@@ -113,6 +115,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         ctx.subtitles.resume_auto_tasks()
         ctx.creator_enrichment.resume_sweeps()
         ctx.local_copies.start()
+        ctx.gallery_maintenance.start()
         ctx.pool.interrupt_deliveries()
         ctx.downloads.start()
         ctx.ingest_pipeline.start_worker()
@@ -128,6 +131,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             stop_evt.set()
             # Cancelling to_thread alone still leaves the executor running a full batch.
             finish_jobs.set()
+            await asyncio.to_thread(ctx.gallery_maintenance.close)
             await asyncio.to_thread(ctx.subtitles.review.close)
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)
             await asyncio.to_thread(ctx.drama_tracker.close)

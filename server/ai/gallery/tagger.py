@@ -28,14 +28,14 @@ try:
 except ImportError:  # base server without optional vision dependencies
     np = None
 
-from server.ai import still_index
+from server.ai import siglip_engine, still_index
 from server.ai.gallery import archive, library, similarity
 from server.ai.gallery.terms import ACTIVE_ONLY, CLASSICS, FIXED, GROUPS, TERMS
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.scene_art import still_refs
 
 TAGGER_VER = 3
-POLICY = 2
+POLICY = 3
 FAMILY_MARGIN = 0.004
 _DEBIAS_MIN_BATCH = 32
 _DEBIAS_Z_POS = 1.65
@@ -151,9 +151,9 @@ CONCEPTS: dict[str, Concept] = {
     # outfit --------------------------------------------------------------
     "white-shirt": Concept(
         "white-shirt",
-        ("a white button-up shirt worn on the body", "a crisp white collared dress shirt"),
-        ("a black shirt or dark jacket", "a person with a bare torso without a shirt"),
-        0.068, 0.012,
+        ('a woman wearing a white blouse with buttons', 'a white collared blouse', 'a white shirt with a visible collar and sleeves'),
+        ('a white sweater', 'a white sleeveless dress', 'a black shirt'),
+        0.068, 0.012
     ),
     "ol": Concept(
         "ol",
@@ -163,9 +163,9 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "uniform": Concept(
         "uniform",
-        ("a uniform with matching jacket and skirt or pants", "a person wearing a formal work uniform", "people in matching uniforms with identical jackets and collars"),
-        ("casual everyday t-shirt and jeans", "a bikini by the pool", "a science fiction armored combat costume"),
-        0.080, 0.014,
+        ('a group of people in matching uniforms', 'matching jackets, neckties and uniforms', 'a formal work uniform'),
+        ('casual shirts and jeans', 'everyday streetwear', 'science fiction battle armor'),
+        0.08, 0.014
     ),
     "maid": Concept(
         "maid",
@@ -241,33 +241,33 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "black-stockings": Concept(
         "black-stockings",
-        ("black stockings on legs", "a person wearing black pantyhose stockings"),
-        ("bare legs without any stockings", "blue jeans covering the legs"),
-        0.085, 0.010,
+        ('a photo of legs in black tights', 'a pair of black thigh high socks', 'a woman in sheer black pantyhose'),
+        ('a pair of naked feet and toes', 'white tights', 'a pair of black trousers'),
+        0.085, 0.01
     ),
     "white-stockings": Concept(
         "white-stockings",
-        ("white stockings on legs", "a person wearing white thigh high stockings", "white opaque tights worn on both legs"),
-        ("bare legs without stockings", "black stockings on legs", "uncovered bare legs"),
-        0.072, 0.012,
+        ('white thigh high socks with a visible band', 'white over the knee socks', 'white tights or white pantyhose on both legs'),
+        ('a pair of naked feet and toes', 'black tights', 'bare knees and uncovered shins'),
+        0.072, 0.012
     ),
     "fishnets": Concept(
         "fishnets",
-        ("fishnet stockings with mesh pattern on legs", "a person wearing fishnet tights"),
-        ("bare legs without stockings", "plain opaque trousers"),
-        0.070, 0.013,
+        ('a close up detail of fishnet stockings', 'a diamond mesh pattern on black tights', 'black fishnets'),
+        ('black opaque leggings', 'plain stockings', 'bare skin'),
+        0.07, 0.013
     ),
     "hosiery": Concept(
         "hosiery",
-        ("hosiery stockings or tights worn on legs", "a person wearing sheer pantyhose stockings"),
-        ("bare legs or bare feet", "wide leg trousers covering the legs"),
-        0.072, 0.012,
+        ('a photo of legs in tights', 'a pair of thigh high stockings with a visible band', 'a woman wearing pantyhose'),
+        ('a pair of naked feet and toes', 'a woman wearing trousers and jeans'),
+        0.072, 0.012
     ),
     "glasses": Concept(
         "glasses",
-        ("a person wearing eyeglasses on the face", "glasses frames worn over the eyes", "visible black framed eyeglasses on a face"),
-        ("a face without any glasses", "a person wearing only a hat", "dark eyeliner around eyes without eyeglass frames"),
-        0.070, 0.012,
+        ('a portrait of a woman with black rimmed spectacles', 'a pair of eyeglasses with clear lenses and visible rims', 'a woman wearing prescription glasses'),
+        ('a closeup of a face with bare eyes', 'a pair of dark sunglasses', 'a hat shading the eyes'),
+        0.07, 0.012
     ),
     "cosplay": Concept(
         "cosplay",
@@ -302,9 +302,9 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "pigtails": Concept(
         "pigtails",
-        ("hair tied in two pigtails twin tails", "a person with twin pigtails hairstyle", "two matching bunches of hair tied on either side of the head"),
-        ("loose long hair without ties", "short cropped hair", "a single ponytail"),
-        0.068, 0.014, "hair_style",
+        ('a portrait of a woman wearing her hair in two bunches', 'a twin tails hairstyle with two hair ties', 'two long ponytails on either side of her face'),
+        ('a single high ponytail', 'a woman with long flowing hair', 'a bob haircut'),
+        0.068, 0.014, 'hair_style'
     ),
     "updo": Concept(
         "updo",
@@ -388,9 +388,9 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "crowd": Concept(
         "crowd",
-        ("a group of many people together in the frame", "several people crowded together in one scene", "a photo of a group of several people standing together"),
-        ("a single person alone in the frame", "an empty room with no people", "a single face filling the image"),
-        0.050, 0.015, "headcount",
+        ('a group photo with a large number of faces', 'a crowd of people in the background', 'three or more people in a group photo'),
+        ('a closeup of one face', 'a portrait of a couple together', 'an empty room'),
+        0.05, 0.015, 'headcount'
     ),
     "kiss": Concept(
         "kiss",
@@ -406,15 +406,15 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "seated": Concept(
         "seated",
-        ("a person sitting down on a chair or sofa", "a seated pose with bent knees", "a person sitting on the edge of a seat"),
-        ("a person standing upright on their feet", "a person running in the street", "a person standing upright on two feet"),
-        0.040, 0.013, "pose",
+        ('a seated woman on the edge of a desk', 'a woman sitting on a bench or chair', 'a person sitting down with knees bent'),
+        ('a person upright on their feet', 'a woman lying flat on a bed', 'someone walking outdoors'),
+        0.04, 0.013, 'pose'
     ),
     "standing": Concept(
         "standing",
-        ("a person standing upright on their feet", "a standing full body pose", "a person standing upright on their feet"),
-        ("a person sitting down in a chair", "a person lying down in bed", "lying flat on the floor"),
-        0.040, 0.013, "pose",
+        ('a full length photo of a person on their feet', 'a woman standing next to furniture', 'a woman standing with straight legs'),
+        ('a seated person on furniture', 'a woman lying on the floor', 'a seated person at a desk'),
+        0.04, 0.013, 'pose'
     ),
     "lying": Concept(
         "lying",
@@ -431,9 +431,9 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "mirror-selfie": Concept(
         "mirror-selfie",
-        ("a mirror selfie taken in a mirror reflection", "a person photographing themselves in a mirror with a phone", "a camera or phone in the foreground photographing a mirror reflection"),
-        ("a photo taken directly by another person without a mirror", "a landscape view with no mirror", "a normal portrait facing the viewer with no devices"),
-        0.055, 0.015,
+        ('a photo with a visible smartphone camera screen showing the same person in the foreground', 'a mirror selfie taken while holding a smartphone'),
+        ('a traditional studio portrait with an empty background', 'a phone lying flat on a desk', 'a landscape'),
+        0.055, 0.015
     ),
     "close": Concept(
         "close",
@@ -585,83 +585,101 @@ def _robust_stats(values) -> tuple[float, float]:
     return med, max(mad, 0.008)
 
 
-def _score(engine: Any, active_space: str, vectors: list[Any]) -> list[list[str]] | None:
+def reference_vector(space, blob, attr):
+    """A visible, native distribution sample is never authority to label a picture."""
+    if space not in (siglip_engine.MODEL, siglip_engine.MODEL_256) or not still_index.usable(attr):
+        return
+    if "content_sha256" in attr or "semantic_proof" in attr:
+        record = archive.recorded("", "", space, blob, attr)
+        if not record or record.vector_sha256 != hashlib.sha256(blob).hexdigest():
+            return
+    # Before per-picture proofs existed, the versioned model ID still identified
+    # a distribution. Use only the aggregate median and MAD, never match by it.
+    return similarity._vector(space, blob)
+
+
+def baseline(engine, space, rows):
+    """Only trusted, visible reference rows. The items being scored never form a batch baseline."""
+    if np is None or len(rows) < _DEBIAS_MIN_BATCH:
+        return {}
+    table = _prompt_embeddings(engine, space)
+    if not table:
+        return {}
+    mat = np.asarray(rows, dtype=np.float32)
+    pos = mat @ np.asarray([table[p] for p in _POS_PROMPTS], dtype=np.float32).T
+    neg = mat @ np.asarray([table[p] for p in _NEG_PROMPTS], dtype=np.float32).T
+    stats = {}
+    for term, pi, ni, *_ in _CONCEPTS:
+        best = pos[:, pi].max(axis=1)
+        stats[term] = [float(x) for x in (*_robust_stats(best), *_robust_stats(best-neg[:, ni].max(axis=1)))]
+    return stats
+
+
+def _score(engine: Any, active_space: str, vectors: list[Any], reference=None) -> list[list[str]] | None:
+    if not len(vectors):
+        return []
     embedded = _prompt_embeddings(engine, active_space)
-    if not embedded:
+    if not embedded or any(len(v) != len(vectors[0]) for v in vectors):
         return None
-    dim = len(vectors[0])
-    if any(len(vec) != dim for vec in vectors):
+    if any(len(embedded[p]) != len(vectors[0]) for p in _ALL_PROMPTS):
         return None
-    if any(len(embedded[p]) != dim for p in _ALL_PROMPTS):
-        return None
-    results: list[list[str]] = []
     if np is not None:
         try:
-            mat = np.asarray(vectors, dtype=np.float32)
-            pos_mat = np.asarray([embedded[p] for p in _POS_PROMPTS], dtype=np.float32)
-            neg_mat = np.asarray([embedded[p] for p in _NEG_PROMPTS], dtype=np.float32)
-            if mat.ndim != 2 or mat.shape[0] != len(vectors) or mat.shape[1] != dim:
-                return None
-            positive = mat @ pos_mat.T
-            negative = mat @ neg_mat.T
-        except (TypeError, ValueError):
+            # Same reduction order even for a final one-picture slice.
+            sims = np.einsum("ij,kj->ik", np.asarray(vectors, dtype=np.float32),
+                             np.asarray([embedded[p] for p in _ALL_PROMPTS], dtype=np.float32))
+        except (ValueError, TypeError):
             return None
-        use_debias = len(vectors) >= _DEBIAS_MIN_BATCH
-        concept_stats: list[tuple[Any, Any, float, float, float, float]] = []
-        for term, pidx, nidx, min_pos, min_margin, family, group in _CONCEPTS:
-            ps = positive[:, list(pidx)].max(axis=1)
-            ns = negative[:, list(nidx)].max(axis=1)
-            m = ps - ns
-            if use_debias:
-                p_med, p_std = _robust_stats(ps)
-                m_med, m_std = _robust_stats(m)
-            else:
-                p_med = p_std = m_med = m_std = 0.0
-            concept_stats.append((ps, m, p_med, p_std, m_med, m_std))
-        for i in range(len(vectors)):
-            passing = []
-            for (term, _pidx, _nidx, min_pos, min_margin, family, group), (ps, m, p_med, p_std, m_med, m_std) in zip(_CONCEPTS, concept_stats):
-                pscore = float(ps[i])
-                margin = float(m[i])
-                if use_debias:
-                    z_pos = (pscore - p_med) / p_std
-                    centered_margin = margin - m_med
-                    z_margin = centered_margin / m_std
-                    # A relative outlier can still lose against the negative example.
-                    # Compare family members in the same raw units as FAMILY_MARGIN.
-                    # A frequent subject can have strong corroborating phrases
-                    # while narrowly missing one of the two outlier cutoffs.
-                    # Never bypass the absolute positive or negative tests.
-                    clear = z_pos >= _DEBIAS_Z_POS and z_margin >= _DEBIAS_Z_MARGIN
-                    if (not clear and family in ("headcount", "pose", "scene_place")
-                            and min(z_pos, z_margin) >= 1.35 and z_pos + z_margin >= 3.35
-                            and len(_pidx) >= 2):
-                        runner = sorted(float(positive[i, j]) for j in _pidx)[-2]
-                        clear = runner >= min_pos and runner - (pscore - margin) >= min_margin
-                    if (clear and pscore >= min_pos and margin >= min_margin
-                            and centered_margin >= _DEBIAS_MIN_CENTERED_MARGIN):
-                        passing.append((term, group, margin, family))
-                elif pscore >= min_pos and margin >= min_margin:
-                    passing.append((term, group, margin, family))
-            results.append(_select(passing))
-        return results
-
-    prompt_values = {}
-    for p in _ALL_PROMPTS:
-        vec = embedded[p]
-        seq = vec.tolist() if hasattr(vec, "tolist") else vec
-        prompt_values[p] = [float(x) for x in seq]
-    for vec in vectors:
-        raw = vec.tolist() if hasattr(vec, "tolist") else vec
-        values = [float(x) for x in raw]
-        sims = {p: math.fsum(a * b for a, b in zip(values, prompt_values[p])) for p in _ALL_PROMPTS}
+    else:
+        sims = ([math.fsum(float(a)*float(b) for a, b in zip(v, embedded[p]))
+                 for p in _ALL_PROMPTS] for v in vectors)
+    results = []
+    for row in sims:
+        scores = dict(zip(_ALL_PROMPTS, map(float, row)))
         passing = []
-        for term, pidx, nidx, min_pos, min_margin, family, group in _CONCEPTS:
-            pscore = max(sims[_POS_PROMPTS[j]] for j in pidx)
-            nscore = max(sims[_NEG_PROMPTS[j]] for j in nidx)
-            margin = pscore - nscore
-            if pscore >= min_pos and margin >= min_margin:
-                passing.append((term, group, margin, family))
+        for term, c in CONCEPTS.items():
+            positive = sorted((scores[p] for p in dict.fromkeys(c.pos)), reverse=True)
+            best, runner = positive[0], positive[1] if len(positive) > 1 else -math.inf
+            negative = max(scores[p] for p in c.neg)
+            margin = best - negative
+            if not (best >= c.min_pos and margin >= c.min_margin):
+                continue
+            double = runner >= c.min_pos and runner-negative >= c.min_margin
+            stats = (reference or {}).get(term)
+            # Common poses and headcounts are not rare outliers in a still library.
+            # Require an independent prompt and a clear lead over hard negatives.
+            strong = (c.family == "pose" and best >= .055 and runner >= .040
+                      and margin >= .020 and runner > negative)
+            strong |= (c.family == "headcount" and best >= .055 and runner >= .045
+                       and margin >= (.035 if term == "alone" else .020) and runner >= negative+.005)
+            strong |= term == "uniform" and runner >= .060 and margin >= .025
+            if term == "outdoors":
+                if best < .045 or runner < .030:
+                    continue
+                strong |= margin >= .025 and runner >= negative+.010
+            if term == "close" and best < .080:
+                continue
+            if stats and not strong:
+                a, b, d, e = stats
+                zp, zm = (best-a)/b, (margin-d)/e
+                clear = zp >= _DEBIAS_Z_POS and zm >= _DEBIAS_Z_MARGIN
+                if double and c.family in ("pose", "scene_place", "headcount"):
+                    clear |= min(zp, zm) >= 1.35 and zp+zm >= 3.35
+                if double and c.family != "framing":
+                    clear |= min(zp, zm) >= 1.50 and zp+zm >= 3.70
+                if not clear or margin-d < _DEBIAS_MIN_CENTERED_MARGIN:
+                    continue
+                if term == "standing" and zp < 2 and runner < .08:
+                    continue
+            elif not strong and (best < .09 or margin < .03 or (not double and (best < .25 or margin < .10))):
+                continue
+            if term in ("white-shirt", "mirror-selfie", "fishnets") and (not double or runner < .75*best):
+                continue
+            if term == "mirror-selfie" and runner < .07:
+                continue
+            if term == "white-shirt" and runner < .065:
+                continue
+            passing.append((term, TERMS[term].group, margin, c.family))
         results.append(_select(passing))
     return results
 
@@ -676,7 +694,7 @@ def _active_engine(vision: Any):
             if not settings().get("enabled", True):
                 return None, ""
         except Exception:
-            pass
+            return None, ""
     sync = getattr(engine, "_sync_model", None)
     if callable(sync):
         try:
@@ -808,7 +826,7 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                     if (not isinstance(previous, dict) or previous.get("method") != "verified_still"
                             or previous.get("ver") not in (2, TAGGER_VER)
                             or previous.get("model") != active_space
-                            or previous.get("policy", 0) not in (0, 1)):
+                            or previous.get("policy", 0) not in (0, 1, 2)):
                         skipped += 1
                         continue
                 original = still_index.resolve(ref, attr_data, current[key])
@@ -962,35 +980,30 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
 
 
 def review_scores(db, engine, space, vectors, visible):
-    # On a small last page do not suddenly lower the bar. Use a bounded
-    # reference population of matching, byte-bound vectors in the same grid.
-    population = list(vectors)
-    if len(population) < _DEBIAS_MIN_BATCH:
-        eligible = {(p.key, p.vector_ref) for p in visible.values() if p.indexed}
-        with db.user_db() as conn:
-            rows = conn.execute(
-                "SELECT e.canonical_key,e.still_ref,e.vector_blob,a.attrs_json FROM still_embeddings e JOIN still_attrs a "
-                "USING(canonical_key,still_ref) WHERE e.model=? ORDER BY e.canonical_key,e.still_ref LIMIT 256",
-                (space,))
-            for key, ref, blob, raw in rows:
-                if (key, ref) not in eligible:
+    eligible = {(p.key, p.vector_ref): p for p in visible.values() if p.indexed}
+    sample = []
+    with db.user_db() as conn:
+        rows = conn.execute(
+            "SELECT e.canonical_key,e.still_ref,e.vector_blob,a.attrs_json FROM still_embeddings e JOIN still_attrs a "
+            "USING(canonical_key,still_ref) WHERE e.model=? ORDER BY e.canonical_key,e.still_ref LIMIT 4096",
+            (space,))
+        for key, ref, blob, raw in rows:
+            photo = eligible.get((key, ref))
+            if photo is None or photo.stale_vector:
+                continue
+            try:
+                attr = json.loads(raw)
+                if photo.original != ref:
                     continue
-                try:
-                    attr = json.loads(raw)
-                    proof = attr.get("semantic_proof")
-                    if (not proof or proof.get("model") != space or not attr.get("content_sha256")
-                            or proof.get("image") != attr["content_sha256"] or not isinstance(blob, bytes)
-                            or proof.get("digest") != hashlib.sha256(blob).hexdigest()):
-                        continue
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                vec = similarity._vector(space, blob)
-                if vec is not None:
-                    population.append(vec)
-                if len(population) >= 96:
-                    break
-    results = _score(engine, space, population)
-    return results[:len(vectors)] if results and len(results) == len(population) else None
+                vec = reference_vector(space, blob, attr)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if vec is not None:
+                sample.append(vec)
+            if len(sample) >= 1536:
+                break
+    ref = baseline(engine, space, sample)
+    return _score(engine, space, vectors, ref) if ref else _score(engine, space, vectors)
 
 
 def review_existing(ctx, owner, limit):

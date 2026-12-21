@@ -139,6 +139,8 @@ class Admission:
                 self.track(service, name, "maintenance")
         self.track(ctx.downloads.dispatch, "tick", "transfer")
         self.track(ctx.downloads.dispatch, "reconcile_indexed", "transfer")
+        if gallery := getattr(ctx, "gallery_maintenance", None):
+            self.track(gallery, "tick", "maintenance")
         if inventory := getattr(ctx.downloads, "reconciliation", None):
             self.track(inventory, "tick", "receipt")
 

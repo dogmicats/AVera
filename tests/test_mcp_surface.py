@@ -247,6 +247,7 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
                   "GET /api/user/story/{item_id}/clip/{idx}", "HEAD /api/user/story/{item_id}/clip/{idx}"):
         assert table[route]["access"] == "blocked" and not table[route]["tools"]
     for route in ("POST /api/v1/gallery/first-pictures", "POST /api/v1/gallery/tag-existing",
+                  "POST /api/v1/gallery/maintenance",
                   "POST /api/v1/preview-limits",
                   "GET /api/v1/creators/unassigned-folders", "POST /api/v1/shorts/feedback/withdraw",
                   "POST /api/v1/downloads/tasks/{task_id}/remote-cancel", "POST /api/v1/downloads/retarget/confirm",

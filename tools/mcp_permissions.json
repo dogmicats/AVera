@@ -1162,6 +1162,7 @@
       "POST /api/user/warmup/portrait-storage",
       "POST /api/v1/gallery/browse",
       "POST /api/v1/gallery/first-pictures",
+      "POST /api/v1/gallery/maintenance",
       "POST /api/v1/gallery/manage",
       "POST /api/v1/gallery/tag-existing",
       "POST /api/v1/media/tempcover/{item_id}/capture",

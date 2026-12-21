@@ -85,6 +85,8 @@ _PERSONAL = {
     "local_copy_batches": (41, "id", "user_id created_at target_name selection_json"),
     "local_copy_interruptions": (41, "user_id job_id generation", "failure happened_at"),
     "subtitle_sidecars": (42, "subtitle_id canonical_key source_id filename", "library_key path_tag"),
+    "gallery_runs": (43, "owner", "mode allow_new generation reason due stats epoch spent work_seconds analyzed"),
+    "gallery_links": (43, "owner item work ref", "stamp source model digest data evidence checked"),
 }
 
 

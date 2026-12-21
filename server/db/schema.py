@@ -2506,6 +2506,24 @@ CREATE TABLE IF NOT EXISTS subtitle_sidecars (
 CREATE INDEX IF NOT EXISTS idx_subtitle_sidecars_item ON subtitle_sidecars(canonical_key,source_id);
 """
 
+USER_SCHEMA_V43 = """
+CREATE TABLE IF NOT EXISTS gallery_runs (
+    owner INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL, allow_new INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 1, reason TEXT NOT NULL DEFAULT '',
+    due INTEGER NOT NULL DEFAULT 0, stats TEXT NOT NULL DEFAULT '{}',
+    epoch INTEGER NOT NULL DEFAULT 0, spent INTEGER NOT NULL DEFAULT 0,
+    work_seconds REAL NOT NULL DEFAULT 0, analyzed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS gallery_links (
+    owner INTEGER NOT NULL REFERENCES gallery_runs(owner) ON DELETE CASCADE,
+    item INTEGER NOT NULL, work TEXT NOT NULL, ref TEXT NOT NULL, stamp TEXT NOT NULL,
+    source TEXT NOT NULL, model TEXT NOT NULL, digest TEXT NOT NULL,
+    data BLOB, evidence TEXT NOT NULL, checked INTEGER NOT NULL,
+    PRIMARY KEY(owner,item,work,ref)
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2549,4 +2567,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (40, "Bounded queue samples and owner-approved per-order fallback", USER_SCHEMA_V40),
     (41, "Owner scoped local save batches and interrupted attempts", USER_SCHEMA_V41),
     (42, "Bind cached sidecar tracks to their library and source", USER_SCHEMA_V42),
+    (43, "Reversible gallery evidence and owner maintenance", USER_SCHEMA_V43),
 ]

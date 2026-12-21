@@ -22,7 +22,8 @@ def _analyze(ctx, user):
         # Old keys, incompatible grids and unverified records still count as
         # existing work. Do not replace them with a second set of encodings.
         used = {k for k, in conn.execute(
-            "SELECT canonical_key FROM still_embeddings UNION SELECT canonical_key FROM still_attrs")}
+            "SELECT canonical_key FROM still_embeddings UNION SELECT canonical_key FROM still_attrs "
+            "UNION SELECT work FROM gallery_links WHERE owner=? AND data IS NOT NULL", (user.user_id,))}
     pending = {}
     for photo in photos.values():
         if photo.key not in used and not photo.indexed:

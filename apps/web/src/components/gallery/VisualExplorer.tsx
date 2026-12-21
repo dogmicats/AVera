@@ -25,6 +25,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { GalleryMaintenance } from './GalleryMaintenance';
 import { transport } from '@/adapters/transport';
 import {
   ConditionBar,
@@ -2231,6 +2232,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                   {response?.can_review && !incognito && (
                     <details className="basis-full order-last max-w-xl">
                       <summary className="cursor-pointer py-1">补充与校正主题</summary>
+                      <GalleryMaintenance key={session} refresh={() => {
+                        void runBrowse({nextView:view,nextQuery:query,nextFocus:focus,
+                          offset:0,limit:PAGE_SIZE,append:false,nextMode:mode});
+                      }} />
                       <p className="leading-relaxed">优先补未归类的剧照，再校正旧版自动标签。每次最多 192 张，只用本机已有索引，不重新编码。人工标记保留。</p>
                       <button type="button" disabled={reviewing || loading} onClick={() => void reviewExisting()}
                         className="my-1 rounded-full px-3 py-1.5 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50">

@@ -37,6 +37,13 @@ class Browse(BaseModel):
     incognito: StrictBool = False
 
 
+class MaintenanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["status", "start", "pause", "resume", "cancel", "undo"]
+    allow_new: StrictBool = False
+    incognito: StrictBool = False
+
+
 class FirstPicturesRequest(BaseModel):
     # A separate, explicit action. Its work and byte limits are server-owned.
     model_config = ConfigDict(extra="forbid")
@@ -89,6 +96,13 @@ def build_gallery_router():
         needs_pictures = body.photo or (body.query and body.query.refs)
         photos = library.visible(ctx, user) if needs_pictures else {}
         return personal.manage(ctx, user, body, photos)
+
+    @router.post("/maintenance")
+    def maintain(body: MaintenanceRequest, user: AuthPrincipal = Depends(_owner),
+                 ctx: AppContext = Depends(get_ctx)):
+        if body.incognito or (body.allow_new and body.op != "start"):
+            raise HTTPException(403, "请在普通浏览中确认补齐范围。")
+        return ctx.gallery_maintenance.action(user, body.op, body.allow_new)
 
     @router.post("/first-pictures")
     def first_pictures(body: FirstPicturesRequest, user: AuthPrincipal = Depends(_owner),

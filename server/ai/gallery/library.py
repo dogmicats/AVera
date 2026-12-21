@@ -35,7 +35,7 @@ from .terms import ALL_PICTURES
 ART_VERSION = 1
 WALL = re.compile(r"^/api/v1/gallery/images/([1-9]\d{0,15})/([0-9a-f]{32})\?v=1$")
 _MEMBERSHIP = ("catalog_items", "catalog_sources", "libraries", "personal_works")
-_ALBUM = _MEMBERSHIP + ("still_attrs", "still_embeddings", "still_likes")
+_ALBUM = _MEMBERSHIP + ("gallery_links", "users", "still_attrs", "still_embeddings", "still_likes")
 _LOCK = threading.RLock()
 _INODE_CHANGE_TIME = os.name == "posix"
 _EXT = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
@@ -118,6 +118,7 @@ class Photo:
     cover_digest: str = ""
     indexed: bool = False
     stale_vector: bool = False
+    supplement: tuple = ()
 
     def current(self):
         try:
@@ -321,6 +322,8 @@ def _rows(ctx, scope, iid=None):
                 data = json.loads(raw)
                 if not isinstance(data, dict):
                     continue
+                # Imported attributes are not a trusted owner-specific overlay.
+                data.pop("_overlay", None)
                 original = still_index.resolve(ref, data, refs(key))
                 if not original:
                     continue
@@ -333,9 +336,49 @@ def _rows(ctx, scope, iid=None):
                     pending[key][original] = (ref, data)
             except (TypeError, ValueError):
                 continue
+        # Reversible, owner-scoped overlay. Never resurrect an absent album member.
+        indexed = bool(pending)
+        legacy_owners = None
+        links = db.execute(
+            "SELECT l.item,l.work,l.ref,l.stamp,l.evidence,l.digest,l.model,l.source "
+            "FROM personal.gallery_links l JOIN personal.gallery_runs r ON r.owner=l.owner "
+            "JOIN personal.users u ON u.id=l.owner AND u.role='admin' AND u.is_disabled=0 AND u.can_use_ai=1 "
+            "WHERE l.owner=? AND l.data IS NOT NULL AND r.mode!='off'", (uid,))
+        for item, key, original, stamp, evidence, digest, model, source in links:
+            if (key not in albums or albums[key][0] != item or original not in refs(key)
+                    or (key, original) in ignored):
+                continue
+            try:
+                value = json.loads(evidence)
+                if source in ("history", "history_miss"):
+                    # The work may have been remapped since the previous slice.
+                    # A stable picture address does not establish ownership.
+                    if legacy_owners is None:
+                        legacy_owners = dict(db.execute(
+                            "SELECT legacy_metadata_id,min(id) FROM main.catalog_items "
+                            "WHERE legacy_metadata_id>0 GROUP BY legacy_metadata_id HAVING count(*)=1"))
+                    mid = value["semantic_proof"]["metadata"]
+                    if type(mid) is not int or legacy_owners.get(mid) != item:
+                        continue
+                prior = pending[key].get(original)
+                proof = value["gallery_v1"]
+                if (not archive.space(model) or proof["model"] != model
+                        or proof["policy"] != value["rule"] or proof["sha256"] != digest):
+                    continue
+                if prior:
+                    old = prior[1].get("gallery_v1")
+                    if old is not None and (not isinstance(old, dict) or old.get("method") != "verified_still"
+                            or old.get("sha256") != digest or old.get("ver") not in (2, 3)
+                            or old.get("policy", 0) >= value["rule"]):
+                        continue
+                    if prior[1].get("content_sha256", digest) != digest:
+                        continue
+                value["_overlay"] = (stamp, uid, model, source, prior)
+                pending[key][original] = (original, value)
+            except (KeyError, ValueError, TypeError):
+                continue
         # Existing favourites and libraries without an index remain explorable.
         # When an index exists, avoid opening every unindexed still in the collection.
-        indexed = bool(pending)
         for key, url in db.execute(
                 "SELECT canonical_key,url FROM personal.still_likes WHERE user_id=?", (uid,)):
             if key in albums and url in refs(key):
@@ -374,6 +417,15 @@ def _load(ctx, scope, iid=None):
         if not location or (mid, location) in seen:
             continue
         path, stamp = location
+        supplement = ()
+        if "_overlay" in attr:
+            saved, uid, model, source, prior = attr["_overlay"]
+            if saved != json.dumps(stamp):
+                if not prior:
+                    continue
+                ref, attr = prior
+            else:
+                supplement = (uid, model, source)
         try:
             # Never open every image to count a shelf. Use indexed geometry
             # when current and validate headers only when serving a real picture.
@@ -387,7 +439,7 @@ def _load(ctx, scope, iid=None):
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
                             observed, solo_actor, pending,
-                            attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr, stale)
+                            attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr or bool(supplement), stale, supplement)
         seen.add((mid, location))
         represented.add(mid)
     return photos
@@ -468,7 +520,19 @@ def hits(photos, marks, corrections):
 
 def vectors(ctx, photos):
     """Keep model grids separate and ignore embeddings of superseded image contents."""
-    by_ref = {(p.key, p.vector_ref): p for p in photos.values()}
+    by_ref = {(p.key, p.vector_ref): p for p in photos.values() if not p.supplement}
+    extra = {(p.iid, p.key, p.original): p for p in photos.values() if p.supplement}
+    if extra:
+        owner = next(iter(extra.values())).supplement[0]
+        with ctx.db.user_db() as c:
+            for item, key, ref, model, data, digest in c.execute(
+                    "SELECT item,work,ref,model,data,digest FROM gallery_links WHERE owner=? AND data IS NOT NULL",
+                    (owner,)):
+                p = extra.get((item, key, ref))
+                if (p and p.supplement[:2] == (owner, model) and p.current() and not p.stale_vector
+                        and digest == p.attributes and isinstance(data, bytes)
+                        and p.semantic_proof.get("digest") == hashlib.sha256(data).hexdigest()):
+                    yield p.id, model, data
     with ctx.db.user_db() as c:
         for key, ref, model, data, when in c.execute(
                 "SELECT canonical_key,still_ref,model,vector_blob,updated_at FROM still_embeddings"):
