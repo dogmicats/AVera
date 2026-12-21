@@ -15,6 +15,7 @@ from .packages import atomic, regular, sync_dir
 _KEY = re.compile("[0-9a-f]{64}")
 _ID = re.compile("[0-9a-f]{32}")
 STARTUP_SECONDS = 90
+STARTUP_EXPIRED = 75
 
 
 def _path(root):
@@ -69,32 +70,44 @@ def startup(root: Path, pair, job: str, target: str):
     """Bound an orphaned trial even when the launcher itself dies during startup.
 
     Runs inside the new, still offline child under its writer lock. Only an
-    authenticated check (or shutdown) retires this timer. A new launcher never
+    authenticated ready check (or shutdown) retires the guard. A new launcher never
     sends an OS signal to a PID that it did not create.
     """
     proof = standby(root, pair, job, target)
     mutex = threading.Lock()
     done = False
+    validating = False
 
-    def expire():
+    def expire(second=False):
         with mutex:
-            if done:
+            if done or second != validating:
                 return
             try:
                 current = standby(root, pair, job, target)
             except (OSError, ValueError, KeyError, TypeError):
                 return  # Missing or disputed proof is not permission to stop.
             if current == proof:
-                os._exit(75)
+                os._exit(STARTUP_EXPIRED)
 
     timer = threading.Timer(STARTUP_SECONDS, expire)
     timer.daemon = True
 
-    def ready():
-        nonlocal done
+    def ready(*, checking=False):
+        nonlocal done, validating, timer
         with mutex:
-            done = True
+            if not checking:
+                done = True
+                timer.cancel()
+                return
+            # A single transition, after loading the application under the same
+            # writer lease. A late first timer cannot terminate the second phase.
+            if done or validating or standby(root, pair, job, target) != proof:
+                raise ValueError("invalid validation phase")
+            validating = True
             timer.cancel()
+            timer = threading.Timer(STARTUP_SECONDS, lambda: expire(True))
+            timer.daemon = True
+            timer.start()
 
     timer.start()
     try:

@@ -170,6 +170,27 @@ def test_same_name_is_not_a_retry():
     assert _describe_offer(dict(job=None, available=None))["available"] is None
 
 
+@pytest.mark.parametrize("checking,message", [(False, "新版启动超时"), (True, "页面和登录检查")])
+def test_trial_timeout_reports_the_stage_without_retrying(api, update, tmp_path, monkeypatch, checking, message):
+    from deploy.upgrade.supervisor import TrialTimeout
+
+    def timeout(*_):
+        raise TrialTimeout(checking=checking)
+
+    client, _ = api
+    with installation(api, update, tmp_path, monkeypatch) as (engine, target, _):
+        monkeypatch.setattr(engine.runtime, "trial", timeout)
+        assert client.post(URL, json=command(target)).is_success
+        engine.tick()
+        first = client.get(URL).json()
+        job = first["job"]
+        assert job["state"] == "restored" and message in job["message"]
+        assert "已恢复原版" in job["message"] and first["available"]["kind"] == "retry"
+        events = list(engine.runtime.events)
+        engine.tick()
+        assert client.get(URL).json()["job"] == job and engine.runtime.events == events
+
+
 @pytest.mark.parametrize("step,expected", [("rehearse", "failed"), ("trial", "restored")])
 def test_failed_offer_is_read_only_until_an_explicit_fresh_retry(api, update, tmp_path, monkeypatch, step, expected):
     client, _ = api

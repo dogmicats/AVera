@@ -149,6 +149,10 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready
     gate.bind()
     ctx = app.state.ctx
 
+    identity = {"schema": {k: ctx.schema_versions[k + "_version"] for k in ("catalog", "user")},
+                "version": VERSION, "target": tree.name,
+                **({"address": conf["host"]} if conf.get("portable") else {})}
+
     async def health():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
                                      trust_env=False) as client:
@@ -167,16 +171,14 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready
                 f = tree / "apps/web/dist/assets" / name
                 if data.status_code != 200 or not data.content or data.content != f.read_bytes():
                     raise ValueError("asset")
-            return {"schema": {k: ctx.schema_versions[k + "_version"] for k in ("catalog", "user")},
-                    "version": VERSION, "target": tree.name,
-                    **({"address": conf["host"]} if conf.get("portable") else {})}
 
     async def run():
-        checked = await health()
-        if probe or ready is not None:
-            await _check_sign_in()
+        phased = not probe and (ready is not None or bool(conf.get("container")))
+        if not phased:
+            await health()
         if probe:
-            print(json.dumps(checked), flush=True)
+            await _check_sign_in()
+            print(json.dumps(identity), flush=True)
             return
         loop = asyncio.get_running_loop()
         pair = Pair.load(install / "internal")
@@ -214,12 +216,20 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready
             instance = pair.instance
 
             def handle(self, owner, ticket, request):
-                if owner != 1 or ticket != session_digest(tree.name) or not server.started:
+                if owner != 1 or ticket != session_digest(tree.name):
+                    raise PermissionError()
+                if request == "startup":
+                    if phased and not server.started:
+                        # Only the paired supervisor can observe progress. Do not
+                        # retire the timer or permit admission on this response.
+                        return dict(identity, checking=True, live=False, blocked=True, process=os.getpid())
+                    request = "check"
+                if not server.started:
                     raise PermissionError()
                 if ready is not None and request in ("check", "admit"):
                     ready()
                 if request == "check":
-                    return dict(checked, live=live, blocked=gate.blocked, process=os.getpid())
+                    return dict(identity, live=live, blocked=gate.blocked, process=os.getpid())
                 if request == "status":
                     return gate.observe()
                 if request == "admit":
@@ -233,8 +243,14 @@ def _serve(runner, install, tree, db_root, conf, probe, admitted, offline, ready
                     return {"closing": True}
                 raise ValueError("request")
 
+        if ready is not None:
+            ready(checking=True)
         with listen(pair, Local()):
             try:
+                if phased:
+                    await health()
+                if ready is not None:
+                    await _check_sign_in()
                 await server.serve()
             finally:
                 if live:

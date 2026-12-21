@@ -101,6 +101,10 @@ class Controls:
             message = "恢复原版时安装盘空间不足。请保留安装和恢复资料，腾出空间后助手会重新核对。"
         elif state == "restored" and reason.get("recovery_space"):
             message = "恢复时曾因安装盘空间不足暂停。已重新核对并恢复原版。"
+        elif state == "restored" and reason.get("startup_timeout"):
+            message = "新版启动超时，已恢复原版。可以继续使用，等服务器空闲后再重试。"
+        elif state == "restored" and reason.get("validation_timeout"):
+            message = "新版已启动，但页面和登录检查未能按时完成。已恢复原版，可以继续使用，稍后再重试。"
         if state == "complete":
             # The versions can have the same display label. Use only the
             # exact verified pair from this job to explain a missing rollback.

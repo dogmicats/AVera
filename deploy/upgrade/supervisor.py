@@ -76,6 +76,14 @@ class PortInUse(OSError):
     """Only a bind collision on the paired application's listening address."""
 
 
+class TrialTimeout(TimeoutError):
+    """Only the paired runtime can report a timed-out, still unadmitted trial."""
+
+    def __init__(self, *, checking):
+        self.stage = "validation_timeout" if checking else "startup_timeout"
+        super().__init__(self.stage)
+
+
 class RestoreSpace(OSError):
     """Failed to move the verified original back. Both directories are still in place."""
 
@@ -245,12 +253,12 @@ class Supervisor:
             pass
         return {"unknown": 1}
 
-    def _restore(self, job):
+    def _restore(self, job, *, cause=None):
         # Called only before commit. Old data and receipt ledger have never been replaced.
         waiting = recovery_wait(job)
         reason = json.loads(job["reason"]) if job["state"] == "restoring" else {}
-        cause = waiting or reason.get("resumed")
-        if cause not in ("port", "recovery_space"):
+        cause = waiting or reason.get("resumed") or cause
+        if cause not in ("port", "recovery_space", "validation_timeout", "startup_timeout"):
             cause = "port" if reason.get("port_released") else ""
         try:
             if waiting:
@@ -387,6 +395,9 @@ class Supervisor:
                 self._check(job)
                 if self._busy() or not window_open():
                     raise RuntimeError("changed")
+            except TrialTimeout as exc:
+                self._restore(job, cause=exc.stage)
+                return
             except Exception:
                 self._restore(job)
                 return

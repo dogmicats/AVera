@@ -27,7 +27,7 @@ from .recovery import _clone_file, _entries, assert_private_tree, clone_live, se
 from .locks import exclusive, writer_active
 from .locations import live_data, enrolled_environment
 from .slots import Slots
-from .supervisor import Deferred, PortInUse, RestoreSpace
+from .supervisor import Deferred, PortInUse, RestoreSpace, TrialTimeout
 from .snapshot import DATABASES
 
 
@@ -280,6 +280,25 @@ class ManagedRuntime:
             marker.unlink()
             sync_dir(self.root)
 
+    def _checking(self, state, target, job, child=None):
+        self._check_health(state, target)
+        if "checking" not in state:
+            return False
+        pid = state.get("process")
+        if (state["checking"] is not True or state.get("live") is not False
+                or state.get("blocked") is not True or type(pid) is not int or pid <= 0
+                or child is not None and child.pid != pid):
+            raise ValueError("unexpected validation response")
+        if job:
+            admission.standby(self.root, self.internal, job, target)
+        elif (not self.conf.get("container") or child is None or child is not self.child
+              or self.running != target or target != self.current()
+              or admission.blocked(self.root, self.internal) is not None):
+            # Only a newly spawned, paired container may report the current
+            # edition's cold-start checks. Never extend an unknown writer.
+            raise ValueError("unexpected startup progress")
+        return True
+
     def _launch(self, target, *, rehearsal=False, trial_job=""):
         if trial_job and rehearsal:
             raise ValueError("trial")
@@ -309,21 +328,33 @@ class ManagedRuntime:
         child = self.child = subprocess.Popen(args, stdout=subprocess.DEVNULL, **run)
         self.running = target
         deadline = time.monotonic() + admission.STARTUP_SECONDS
+        validating = False
+        query = "startup" if trial_job or self.conf.get("container") else "check"
         while time.monotonic() < deadline:
-            if child.poll() is not None:
+            code = child.poll()
+            if code is not None:
                 self.running = None
+                if (proof and code == admission.STARTUP_EXPIRED
+                        and admission.standby(self.root, self.internal, trial_job, target) == proof):
+                    raise TrialTimeout(checking=validating)
                 raise RuntimeError("start")
             try:
-                status = self._control("check")
+                status = self._control(query)
             except (OSError, RuntimeError):
                 time.sleep(.1)
                 continue
-            self._check_health(status, target)
+            if self._checking(status, target, trial_job, child):
+                if not validating:
+                    validating = True
+                    deadline = time.monotonic() + admission.STARTUP_SECONDS
+                time.sleep(.25)
+                continue
             if status["live"] or not status["blocked"]:
                 raise RuntimeError("unexpected activation")
             return
         if proof:
             self._expire_startup(child, trial_job, target, proof)
+            raise TrialTimeout(checking=validating)
         raise TimeoutError("startup")
 
     def _expire_startup(self, child, job, target, proof):
@@ -343,18 +374,25 @@ class ManagedRuntime:
     def attach(self, targets, *, trial_job=""):
         """Rejoin an owned process after a supervisor restart. An unknown listener is never evicted."""
         until = time.monotonic() + admission.STARTUP_SECONDS + 5
+        validating = False
         choices = tuple(dict.fromkeys(targets))
         while writer_active(self.root):
             for target in choices:
                 if target not in self.editions:
                     continue
                 self.running = target
+                candidate = trial_job if len(choices) == 2 and target == choices[1] else ""
                 try:
-                    state = self._control("check")
+                    state = self._control("startup" if candidate else "check")
                 except (OSError, RuntimeError):
                     self.running = None
                     continue
-                self._check_health(state, target)
+                if self._checking(state, target, candidate):
+                    self.running = None
+                    if not validating:
+                        validating = True
+                        until = time.monotonic() + admission.STARTUP_SECONDS + 5
+                    continue
                 return state
             if not writer_active(self.root):
                 break

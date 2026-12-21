@@ -401,6 +401,188 @@ def test_trial_can_expire_itself_only_before_first_handshake(standby_trial, stat
     assert fired == ([75] if state == "orphan" else [])
 
 
+def test_login_validation_has_one_guard_and_a_late_first_timer_is_harmless(standby_trial, monkeypatch):
+    from deploy.upgrade import admission
+
+    rt, slot, _, new = standby_trial
+    fired, timers = [], []
+
+    class Timer:
+        def __init__(self, seconds, callback):
+            assert seconds == admission.STARTUP_SECONDS
+            timers.append(callback)
+
+        def start(self):
+            assert self.daemon
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(admission.threading, "Timer", Timer)
+    monkeypatch.setattr(admission.os, "_exit", fired.append)
+    with admission.startup(rt.root, rt.internal, slot.name, new) as ready:
+        ready(checking=True)
+        assert len(timers) == 2
+        timers[0]()
+        assert not fired
+        with pytest.raises(ValueError):
+            ready(checking=True)
+        timers[1]()
+        assert fired == [75]
+        ready()
+        timers[1]()
+        with pytest.raises(ValueError):
+            ready(checking=True)
+    assert fired == [75] and len(timers) == 2
+
+
+def _validation_state(rt, target):
+    return dict(target=target, version=rt.editions[target].version,
+                schema=json.loads(rt.releases[target].manifest)["schema"],
+                process=43, checking=True, live=False, blocked=True)
+
+
+def test_trial_progress_requires_the_same_blocked_child_and_checkpoint(standby_trial):
+    from types import SimpleNamespace
+    from deploy.upgrade import admission
+
+    rt, slot, _, new = standby_trial
+    state = _validation_state(rt, new)
+    child = SimpleNamespace(pid=43)
+    assert rt._checking(state, new, slot.name, child)
+    for change in (dict(version="other"), dict(schema={}), dict(target="other"), dict(live=True),
+                   dict(blocked=False), dict(process=42), dict(process=True), dict(checking=1)):
+        with pytest.raises(ValueError):
+            rt._checking({**state, **change}, new, slot.name, child)
+    with pytest.raises(ValueError):
+        rt._checking(state, new, "", child)
+    admission.release(rt.root, rt.internal, rt._pending(slot.name)["active"])
+    with pytest.raises(ValueError):
+        rt._checking(state, new, slot.name, child)
+
+
+@pytest.mark.parametrize("case", ["slow_ok", "stuck", "never_loaded"])
+def test_trial_progress_does_not_admit_or_repeatedly_extend_startup(standby_trial, monkeypatch, case):
+    from types import SimpleNamespace
+    from deploy.upgrade import runtime
+
+    rt, slot, _, new = standby_trial
+    now, killed = [0], []
+    child = SimpleNamespace(pid=43, poll=lambda: None)
+    state = _validation_state(rt, new)
+
+    def request(command):
+        assert command == "startup" and now[0] <= 180
+        if now[0] < 80 or case == "never_loaded":
+            raise ConnectionError
+        if now[0] < 120 or case == "stuck":
+            return state
+        return {k: v for k, v in state.items() if k != "checking"}
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda _: now.__setitem__(0, now[0] + 10)))
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(rt, "_tree", lambda _: rt.root)
+    monkeypatch.setattr(rt, "_check_boot", lambda _: None)
+    monkeypatch.setattr(rt, "_check_port", lambda: None)
+    monkeypatch.setattr(rt, "_control", request)
+    monkeypatch.setattr(rt, "_expire_startup", lambda proc, *args: killed.append(proc))
+    if case == "slow_ok":
+        rt._launch(new, trial_job=slot.name)
+        assert now == [120] and not killed
+    else:
+        with pytest.raises(TimeoutError):
+            rt._launch(new, trial_job=slot.name)
+        assert now == [170 if case == "stuck" else 90] and killed == [child]
+
+
+def test_container_cold_progress_is_not_a_trial_or_an_inherited_process(installation):
+    from types import SimpleNamespace
+    from deploy.upgrade import admission
+
+    app, old, new = installation
+    rt = app.runtime
+    rt.child = child = SimpleNamespace(pid=43)
+    rt.running = old
+    state = _validation_state(rt, old)
+    with pytest.raises(ValueError):
+        rt._checking(state, old, "", child)
+    rt.conf["container"] = {"image": "fixture"}
+    assert rt._checking(state, old, "", child)
+    for other in (None, SimpleNamespace(pid=43), SimpleNamespace(pid=55)):
+        with pytest.raises(ValueError):
+            rt._checking(state, old, "", other)
+    rt.running = new
+    with pytest.raises(ValueError):
+        rt._checking(_validation_state(rt, new), new, "", child)
+    rt.running = old
+    admission.arm(rt.root, rt.internal, "f" * 32, new, dict(target=old, previous="", checkpoint=""))
+    with pytest.raises(ValueError):
+        rt._checking(state, old, "", child)
+
+
+@pytest.mark.parametrize("case", ["cold", "hung", "absent"])
+def test_container_cold_checks_have_one_deadline_and_never_kill_the_current_version(installation, monkeypatch, case):
+    from types import SimpleNamespace
+    from deploy.upgrade import runtime
+
+    app, old, _ = installation
+    rt = app.runtime
+    rt.conf["container"] = {"image": "fixture"}
+    child = SimpleNamespace(pid=43, poll=lambda: None)
+    now = [0]
+
+    def request(command):
+        assert command == "startup" and now[0] <= 180
+        if now[0] < 80 or case == "absent":
+            raise ConnectionError
+        state = _validation_state(rt, old)
+        if case == "cold" and now[0] >= 120:
+            state.pop("checking")
+        return state
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda _: now.__setitem__(0, now[0] + 10)))
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(rt, "_tree", lambda _: rt.root)
+    monkeypatch.setattr(rt, "_check_boot", lambda _: None)
+    monkeypatch.setattr(rt, "_check_port", lambda: None)
+    monkeypatch.setattr(rt, "_control", request)
+    monkeypatch.setattr(rt, "_expire_startup", lambda *args: pytest.fail("current version"))
+    if case == "cold":
+        rt._launch(old)
+        assert now == [120]
+    else:
+        with pytest.raises(TimeoutError, match="startup"):
+            rt._launch(old)
+        assert now == [170 if case == "hung" else 90]
+    assert rt.child is child and rt.running == old
+
+
+def test_restarted_launcher_waits_for_validation_but_never_owns_the_child(standby_trial, monkeypatch):
+    from types import SimpleNamespace
+    from deploy.upgrade import runtime
+
+    rt, slot, old, new = standby_trial
+    ticks = [0]
+    progress = _validation_state(rt, new)
+
+    def request(command):
+        if rt.running == old or ticks[0] < 70:
+            raise ConnectionError
+        assert command == "startup"
+        if ticks[0] < 120:
+            return progress
+        return {k: v for k, v in progress.items() if k != "checking"}
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(
+        monotonic=lambda: ticks[0], sleep=lambda _: ticks.__setitem__(0, ticks[0] + 10)))
+    monkeypatch.setattr(runtime, "writer_active", lambda _: True)
+    monkeypatch.setattr(rt, "_control", request)
+    result = rt.attach([old, new], trial_job=slot.name)
+    assert ticks == [120] and result["blocked"] and not result["live"] and rt.child is None
+
+
 def test_late_writer_cannot_start_against_restored_original(standby_trial, monkeypatch):
     from deploy.upgrade import admission
 
