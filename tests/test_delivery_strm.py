@@ -1,7 +1,10 @@
 """S01–S03, T01–T03 and T08. Only fake links: no traffic to a video provider."""
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -23,6 +26,148 @@ def add(client, path, key="local-refs", cloud=False, initial=False):
 def sources(ctx):
     with ctx.db.catalog_db() as conn:
         return conn.execute("SELECT * FROM catalog_sources ORDER BY id").fetchall()
+
+
+def _migrated_reference(ctx, tmp_path, initial):
+    from test_smart_migration_paths import _create_legacy_amane_db
+
+    root = tmp_path / "media"
+    root.mkdir()
+    file = root / "STUDY-782.strm"
+    file.write_text(initial, encoding="utf8")
+    old = tmp_path / "old"
+    source = _create_legacy_amane_db(old, lib_root_in_db=root.as_posix(), rel_files=[file.name])
+    ctx.migration.migrate(old)
+    original, = sources(ctx)
+    assert not original["stream_ref"]
+    return file, source, original
+
+
+def test_reimport_never_forgets_checked_link_or_reopens_offline_placeholder(api, tmp_path, monkeypatch):
+    client, ctx = api
+    a = "https://example.invalid/STUDY-782.mp4?revision=1"
+    b = a.replace("=1", "=2")
+    file, old, first = _migrated_reference(ctx, tmp_path, a)
+    original_bytes = old.read_bytes()
+    key = first["library_key"]
+    assert client.put(f"/api/v1/libraries/{key}", json={
+        "config": {"local_placeholders": True}, "is_cloud_mount": False,
+    }).is_success
+    assert client.post(f"/api/v1/libraries/{key}/scan").is_success
+    checked, = sources(ctx)
+    assert checked["stream_ref"] == a and checked["is_online"]
+    file.write_text(b, encoding="utf8")
+    assert refresh_link(ctx, checked) == b
+
+    def check_replay(online):
+        saved, = sources(ctx)
+        assert bool(saved["is_online"]) == online and saved["stream_ref"] == b
+        assert json.loads(saved["media_info_json"])["strm_zero_probe"]
+        with monkeypatch.context() as patch:
+            patch.setattr("server.providers.strm.read_reference", lambda _: pytest.fail("replayed link read"))
+            patch.setattr("server.providers.local_dir.read_reference", lambda _: pytest.fail("unexpected scan"))
+            for inc in (True, True, False):
+                receipt = ctx.migration.migrate(old.parent, incremental=inc)
+                assert receipt["catalog"]["sources_imported"] == 1
+                replay, = sources(ctx)
+                assert dict(replay) == dict(saved)
+        assert old.read_bytes() == original_bytes
+
+    check_replay(True)
+    file.write_bytes(b"")
+    assert not refresh_link(ctx, sources(ctx)[0])
+    check_replay(False)
+    assert client.get(f"/api/v1/media/play/{first['id']}", follow_redirects=False).status_code == 409
+    file.write_text(a, encoding="utf8")
+    assert refresh_link(ctx, sources(ctx)[0]) == a
+
+
+def test_reimport_does_not_assume_ownership_or_clear_an_identity_conflict(api, tmp_path):
+    client, ctx = api
+    file, old, first = _migrated_reference(ctx, tmp_path, "")
+    assert not refresh_link(ctx, first)
+    ctx.migration.migrate(old.parent, incremental=True)
+    after, = sources(ctx)
+    assert not after["stream_ref"] and not after["is_online"]
+    assert not ctx.pool._inventory_snapshot(1, {"STUDY-782"})
+    file.write_text("https://example.invalid/STUDY-782.mp4", encoding="utf8")
+    assert refresh_link(ctx, after)
+    original, = sources(ctx)
+    with closing(sqlite3.connect(old)) as db:
+        db.execute("UPDATE metadata SET number='STUDY-783'")
+        db.commit()
+    receipt = ctx.migration.migrate(old.parent, incremental=True)["catalog"]
+    assert receipt["replaced_sources"] == 1 and not receipt["sources_imported"]
+    assert dict(sources(ctx)[0]) == dict(original)
+    assert not ctx.pool._inventory_snapshot(1, {"STUDY-783"})
+
+
+def test_reimport_does_not_resurrect_checked_reference_on_retired_root(api, tmp_path):
+    client, ctx = api
+    url = "https://example.invalid/STUDY-782.mp4"
+    _, old, before = _migrated_reference(ctx, tmp_path, url)
+    assert refresh_link(ctx, before) == url
+    other = tmp_path / "current"
+    other.mkdir()
+    assert client.put(f"/api/v1/libraries/{before['library_key']}", json={"root_path": str(other)}).is_success
+    play = f"/api/v1/media/play/{before['id']}"
+    assert client.get(play, follow_redirects=False).status_code == 409
+    for _ in range(2):
+        ctx.migration.migrate(old.parent, incremental=True)
+        saved, = sources(ctx)
+        assert saved["id"] == before["id"] and not saved["is_online"]
+        assert saved["stream_ref"] == url
+        assert json.loads(saved["media_info_json"])["strm_zero_probe"]
+        assert client.get(play, follow_redirects=False).status_code == 409
+
+
+def test_link_finishing_after_root_change_cannot_publish_to_new_library(api, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client, ctx = api
+    url = "https://example.invalid/STUDY-782.mp4"
+    file, _, first = _migrated_reference(ctx, tmp_path, url)
+    assert refresh_link(ctx, first) == url
+    stale, = sources(ctx)
+    other = tmp_path / "other"
+    other.mkdir()
+    started, release = Event(), Event()
+
+    def slow(path):
+        assert path == file
+        started.set()
+        assert release.wait(6)
+        return url + "?revision=2"
+
+    monkeypatch.setattr("server.providers.strm.read_reference", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(refresh_link, ctx, stale)
+        try:
+            assert started.wait(5)
+            assert client.put(f"/api/v1/libraries/{first['library_key']}", json={"root_path": str(other)}).is_success
+        finally:
+            release.set()
+        assert future.result(timeout=6) == ""
+    assert sources(ctx)[0]["stream_ref"] == url
+
+
+def test_link_unchanged_during_identity_conflict_cannot_return_old_address(api, tmp_path, monkeypatch):
+    _, ctx = api
+    url = "https://example.invalid/STUDY-782.mp4"
+    _, _, first = _migrated_reference(ctx, tmp_path, url)
+    assert refresh_link(ctx, first) == url
+    stale, = sources(ctx)
+
+    def new_evidence(_):
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE catalog_sources SET is_online=0,"
+                       "media_info_json=json_set(media_info_json,'$.strm_identity_conflict',1)")
+        return url
+
+    monkeypatch.setattr("server.providers.strm.read_reference", new_evidence)
+    assert refresh_link(ctx, stale) == ""
+    assert not sources(ctx)[0]["is_online"]
 
 
 def test_local_unchanged_parent_atomic_replacement_and_delayed_play(api, tmp_path, monkeypatch):

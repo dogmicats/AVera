@@ -835,7 +835,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             <div className="space-y-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-[var(--ink)]">
-                  {effectiveResult?.dry_run ? '体检对账汇总（尚未写入）' : '搬家对账汇总'}
+                  {effectiveResult?.mode === 'dry_run' || (effectiveResult?.mode !== 'full' && effectiveResult?.mode !== 'incremental' && effectiveResult?.dry_run === true) ? '体检对账汇总（尚未写入）' : '搬家对账汇总'}
                 </span>
                 {knownDetailEntries.length > 0 ? (
                   <button

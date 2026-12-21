@@ -694,6 +694,23 @@ class LegacyAmaneProvider:
                     if promote_to_native:
                         src_provider = "strm" if is_strm else "local"
                         src_external_id = mapped_path or f"legacy-mf-{mf['id']}"
+                        if is_strm:
+                            # Legacy rows carry a path, not the link last read by AVera.
+                            # A replay must not erase that evidence or undo a failed read.
+                            current = cconn.execute(
+                                "SELECT id,item_id,is_online,stream_ref != '' AS linked FROM catalog_sources "
+                                "WHERE provider='strm' AND library_key=? AND file_path=? AND external_id=? "
+                                "AND is_strm=1", (resolved_lib_key, mapped_path, src_external_id),
+                            ).fetchone()
+                            if current and current["item_id"] != item_id:
+                                replaced_sources += 1
+                                continue
+                            if current and (current["linked"] or not current["is_online"]):
+                                if resolved_lib_key in relocated_libraries and current["is_online"]:
+                                    cconn.execute("UPDATE catalog_sources SET is_online=0,updated_at=? WHERE id=?",
+                                                  (now, current["id"]))
+                                sources_imported += 1
+                                continue
                         if mapped_path and not is_strm:
                             # A local scan proved the path was reused. Do not replay
                             # old ownership or edition tags onto the new file.
