@@ -101,7 +101,7 @@ class DatabaseManager:
             return tuple(self._versions.get(table, 0) for table in tables)
 
     @contextmanager
-    def _track_writes(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    def _track_writes(self, conn: sqlite3.Connection, *, catalog=False) -> Iterator[sqlite3.Connection]:
         # Observe table names at statement preparation only. Never inspect query
         # values or invalidate on reads, unrelated telemetry or rolled back writes.
         touched: set[str] = set()
@@ -114,7 +114,13 @@ class DatabaseManager:
         conn.set_authorizer(observe)
         try:
             yield conn
-            conn.commit()
+            if catalog and conn.total_changes and "actors" in touched:
+                from server.domains.actor_merge import AccountCheck, reconcile
+                with AccountCheck(self.user_path, assets=self.backups_dir.parent) as check:
+                    reconcile(conn, check)
+                    conn.commit()
+            else:
+                conn.commit()
             if conn.total_changes and touched:
                 with self._version_lock:
                     for table in touched:
@@ -129,7 +135,7 @@ class DatabaseManager:
     def catalog_db(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.catalog_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn)
-        with self._track_writes(conn):
+        with self._track_writes(conn, catalog=True):
             yield conn
 
     @contextmanager
@@ -240,6 +246,11 @@ class DatabaseManager:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_source_library_item ON catalog_sources(library_key,item_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_item_actor_reverse ON item_actors(actor_id,item_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_item_recent ON catalog_items(updated_at DESC,id DESC)")
+            if cat_ver >= 14:
+                from server.domains.actor_merge import AccountCheck, reconcile
+                with AccountCheck(self.user_path, assets=self.backups_dir.parent) as check:
+                    reconcile(conn, check)
+                    conn.commit()
         self.replay_key_migrations()
         self.ensure_fts_rowid_aligned()
         return {"catalog_version": cat_ver, "user_version": usr_ver}

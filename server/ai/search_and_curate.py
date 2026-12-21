@@ -2655,23 +2655,15 @@ class SearchAndCurateService:
         }
 
     def _persist_actor_aliases(self, nm: str, aliases: list[str]) -> None:
-        now = utc_now_iso()
+        from server.db.actor_identity import remember
+
         with self.db.catalog_db() as cconn:
-            arow = cconn.execute(
-                "SELECT id, aliases_json FROM actors WHERE lower(canonical_name) = lower(?)",
-                (nm,),
-            ).fetchone()
-            if arow:
-                cur = []
-                try:
-                    cur = json.loads(arow["aliases_json"] or "[]")
-                except Exception:
-                    cur = []
-                merged = list(dict.fromkeys([str(x) for x in cur if str(x).strip()] + aliases))
-                cconn.execute(
-                    "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(merged, ensure_ascii=False), now, int(arow["id"])),
-                )
+            rows = cconn.execute(
+                "SELECT id FROM actors WHERE lower(canonical_name) = lower(?)", (nm,),
+            ).fetchall()
+            if len(rows) == 1:
+                remember(cconn, rows[0]["id"], aliases, utc_now_iso())
+
 
     def refresh_subscription_aliases(self, subscription: dict[str, Any]) -> None:
         """Optional follow-up. Never turn an old lookup into a fresh subscription."""

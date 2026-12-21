@@ -299,6 +299,15 @@ def _parse_bio_text(raw: Any) -> str:
     return str(raw)
 
 
+def _with_bio(raw: Any, text: str) -> str:
+    """Keep linked identities and alternate images when editing a description."""
+    try:
+        obj = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        obj = {}
+    return json.dumps({**(obj if isinstance(obj, dict) else {}), "bio": text}, ensure_ascii=False)
+
+
 class CreatorMatchIndex:
     """One scan's actor snapshot, indexed by full normalized aliases and their lengths."""
 
@@ -1177,6 +1186,46 @@ class CreatorHubService:
         )
         return changed or (cur.rowcount > 0)
 
+    def _claim_matching_credits(self, cconn, actor_id, cname, ckind, clean_aliases, sh, now):
+        match_terms = [cname, *clean_aliases]
+        if sh:
+            match_terms.extend([sh, sh.lstrip("@")])
+        from server.db import actor_identity as identity
+
+        if ckind == "jav_actor" and identity.available(cconn):
+            identity.refresh(cconn)
+            # A shared alias is not proof that either person appears in a
+            # title. Only the guarded identity merge may move those credits.
+            match_terms = [term for term in match_terms
+                           if not any(r["id"] != actor_id for r in identity.candidates(cconn, term))]
+        if not match_terms:
+            return set()
+        claimed_ids: set[int] = set()
+        paths_by_item: dict[int, list[str]] = defaultdict(list)
+        for sr in cconn.execute("SELECT item_id, file_path FROM catalog_sources WHERE file_path != ''").fetchall():
+            paths_by_item[int(sr["item_id"])].append(str(sr["file_path"]))
+
+        for ir in cconn.execute(
+            "SELECT id, title, number, content_type FROM catalog_items"
+        ).fetchall():
+            iid = int(ir["id"])
+            ct = str(ir["content_type"] or "jav").lower()
+            if ckind != "jav_actor" and ct == "jav":
+                continue
+            cand_texts = [str(ir["title"] or ""), str(ir["number"] or "")]
+            for fp in paths_by_item.get(iid, []):
+                p = Path(fp)
+                cand_texts.append(p.stem)
+                if p.parent and p.parent.name:
+                    cand_texts.append(p.parent.name)
+                    if p.parent.parent and p.parent.parent.name:
+                        cand_texts.append(p.parent.parent.name)
+            hay = " / ".join(x for x in cand_texts if x)
+            if any(_alias_matches_text(term, hay) for term in match_terms):
+                if self._bind_creator_to_item(cconn, iid, actor_id, cname, now):
+                    claimed_ids.add(iid)
+        return claimed_ids
+
     def create_or_update_creator(
         self,
         *,
@@ -1215,6 +1264,18 @@ class CreatorHubService:
                 "FROM actors WHERE lower(canonical_name) = lower(?)",
                 (cname,),
             ).fetchone()
+            if existing is None and ckind == "jav_actor":
+                from server.db import actor_identity as identity
+
+                if identity.available(cconn):
+                    identity.refresh(cconn)
+                    row = identity.resolve(cconn, cname)
+                    if row and row["creator_kind"] == ckind and row["auto_match_enabled"]:
+                        existing = row
+                        clean_aliases.append(cname)
+                        cname = row["canonical_name"]
+                    elif identity.candidates(cconn, cname):
+                        raise ValueError("这个名字已有不同的档案，请先在演员页核对。")
             bio_val = json.dumps({"bio": bio.strip()}, ensure_ascii=False) if bio.strip() else "{}"
             if existing:
                 actor_id = int(existing["id"])
@@ -1224,7 +1285,9 @@ class CreatorHubService:
                     if ("aliases" in locks and profile_source != "manual")
                     else list(dict.fromkeys([*_parse_aliases_json(existing["aliases_json"]), *clean_aliases]))
                 )
-                final_bio = str(existing["bio_json"] or "{}") if ("bio" in locks and profile_source != "manual") else (bio_val if bio.strip() else str(existing["bio_json"] or "{}"))
+                final_bio = str(existing["bio_json"] or "{}")
+                if bio.strip() and (profile_source == "manual" or not locks & {"bio", "bio_json"}):
+                    final_bio = _with_bio(final_bio, bio.strip())
                 final_sh = str(existing["social_handle"] or "") if ("social_handle" in locks and profile_source != "manual") else (sh or str(existing["social_handle"] or ""))
                 final_pl = str(existing["platform"] or "") if ("platform" in locks and profile_source != "manual") else (platform.strip() or str(existing["platform"] or ""))
                 cconn.execute(
@@ -1266,34 +1329,9 @@ class CreatorHubService:
                 if self._bind_creator_to_item(cconn, int(iid), actor_id, cname, now):
                     claimed_ids.add(int(iid))
 
-            # Retroactively scan existing non-JAV catalog items & paths for alias matches
             if retroactive_claim and auto_match_enabled:
-                match_terms = [cname, *clean_aliases]
-                if sh:
-                    match_terms.extend([sh, sh.lstrip("@")])
-                paths_by_item: dict[int, list[str]] = defaultdict(list)
-                for sr in cconn.execute("SELECT item_id, file_path FROM catalog_sources WHERE file_path != ''").fetchall():
-                    paths_by_item[int(sr["item_id"])].append(str(sr["file_path"]))
-
-                for ir in cconn.execute(
-                    "SELECT id, title, number, content_type FROM catalog_items"
-                ).fetchall():
-                    iid = int(ir["id"])
-                    ct = str(ir["content_type"] or "jav").lower()
-                    if ckind != "jav_actor" and ct == "jav":
-                        continue
-                    cand_texts = [str(ir["title"] or ""), str(ir["number"] or "")]
-                    for fp in paths_by_item.get(iid, []):
-                        p = Path(fp)
-                        cand_texts.append(p.stem)
-                        if p.parent and p.parent.name:
-                            cand_texts.append(p.parent.name)
-                            if p.parent.parent and p.parent.parent.name:
-                                cand_texts.append(p.parent.parent.name)
-                    hay = " / ".join(x for x in cand_texts if x)
-                    if any(_alias_matches_text(term, hay) for term in match_terms):
-                        if self._bind_creator_to_item(cconn, iid, actor_id, cname, now):
-                            claimed_ids.add(iid)
+                claimed_ids.update(self._claim_matching_credits(
+                    cconn, actor_id, cname, ckind, clean_aliases, sh, now))
 
         return {
             "ok": True,
@@ -1325,6 +1363,7 @@ class CreatorHubService:
         """Inline user override: updates edited fields AND permanently locks them in `locked_fields_json`."""
         now = utc_now_iso()
         with self.db.catalog_db() as cconn:
+            cconn.execute("BEGIN IMMEDIATE")
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
             if not row:
                 raise FileNotFoundError(f"创作者不存在：#{creator_id}")
@@ -1366,7 +1405,7 @@ class CreatorHubService:
                 updates["platform"] = platform.strip()
                 locks.add("platform")
             if bio is not None:
-                updates["bio_json"] = json.dumps({"bio": bio.strip()}, ensure_ascii=False)
+                updates["bio_json"] = _with_bio(row["bio_json"], bio.strip())
                 locks.add("bio")
             if avatar_path is not None:
                 updates["avatar_path"] = avatar_path.strip()
@@ -1382,22 +1421,19 @@ class CreatorHubService:
                 updates["auto_match_enabled"] = 1 if auto_match_enabled else 0
 
             updates["locked_fields_json"] = json.dumps(sorted(locks), ensure_ascii=False)
-            set_sql = ", ".join(f"{k} = ?" for k in updates)
-            cconn.execute(f"UPDATE actors SET {set_sql} WHERE id = ?", (*updates.values(), creator_id))
+            # Retrying an identical save must not invalidate an otherwise
+            # reversible merge just by writing a newer timestamp.
+            if any(row[k] != value for k, value in updates.items() if k != "updated_at"):
+                set_sql = ", ".join(f"{k} = ?" for k in updates)
+                cconn.execute(f"UPDATE actors SET {set_sql} WHERE id = ?", (*updates.values(), creator_id))
 
-        claimed = 0
-        if retroactive_claim and (aliases is not None or name is not None or social_handle is not None):
-            det = self.get_creator_detail(creator_id)["creator"]
-            res = self.create_or_update_creator(
-                name=det["name"],
-                creator_kind=det["creator_kind"],
-                aliases=det["aliases"],
-                social_handle=det["social_handle"],
-                platform=det["platform"],
-                retroactive_claim=True,
-                profile_source="manual",
-            )
-            claimed = int(res.get("claimed_count") or 0)
+            claimed = 0
+            if retroactive_claim and (aliases is not None or name is not None or social_handle is not None):
+                det = cconn.execute("SELECT * FROM actors WHERE id=?", (creator_id,)).fetchone()
+                if det["auto_match_enabled"]:
+                    claimed = len(self._claim_matching_credits(
+                        cconn, creator_id, det["canonical_name"], det["creator_kind"],
+                        _parse_aliases_json(det["aliases_json"]), det["social_handle"], now))
 
         return {"ok": True, "creator_id": creator_id, "locked_fields": sorted(locks), "claimed_count": claimed}
 

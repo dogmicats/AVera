@@ -479,13 +479,17 @@ class CaretakerService:
     def repair_concatenated_and_alias_actors(self, *, dry_run: bool = False) -> dict[str, Any]:
         """Safely split space-concatenated CJK co-star rows (e.g. GIGA scrape bug) and merge alias-linked duplicates."""
         import re as _re
+        from server.db import actor_identity as identity
+        from server.domains import actor_merge
 
         cjk_tok = _re.compile(r"^[\u3040-\u30ff\u3400-\u9fff々ー]{2,10}$")
         split_actions: list[dict[str, Any]] = []
         now = utc_now_iso()
 
-        with self.db.catalog_db() as cconn:
-            all_rows = cconn.execute("SELECT id, canonical_name, aliases_json FROM actors ORDER BY id ASC").fetchall()
+        with actor_merge.AccountCheck(self.db.user_path, assets=self.db.backups_dir.parent) as check, self.db.catalog_db() as cconn:
+            cconn.execute("BEGIN IMMEDIATE")
+            identity.refresh(cconn)
+            all_rows = cconn.execute("SELECT * FROM actors ORDER BY id ASC").fetchall()
             existing_low = {str(r["canonical_name"]).casefold() for r in all_rows}
             alias_low: set[str] = set()
             for r in all_rows:
@@ -509,36 +513,24 @@ class CaretakerService:
                 # (prevents splitting legitimate 2-part CJK stage names like "蒼井 そら" into unknown fragments)
                 if not any(p.casefold() in known_low for p in parts):
                     continue
-                split_actions.append({"actor_id": int(r["id"]), "raw": raw_name, "parts": parts})
-                if dry_run:
+                if (r["creator_kind"] != "jav_actor" or not r["auto_match_enabled"] or
+                        any(r[col] for col in ("birthday", "social_handle", "avatar_path", "platform")) or
+                        any(r[col] != "[]" for col in ("aliases_json", "tags_json", "locked_fields_json")) or
+                        r["bio_json"] != "{}" or r["external_ids_json"] != "{}" or
+                        actor_merge._owned(check, r)):
                     continue
-
-                part_ids: list[tuple[int, str]] = []
-                for p in parts:
-                    prow = cconn.execute(
-                        "SELECT id, canonical_name FROM actors WHERE lower(canonical_name) = lower(?) LIMIT 1",
-                        (p,),
-                    ).fetchone()
-                    if prow is None:
-                        ahits = cconn.execute(
-                            "SELECT a.id, a.canonical_name, a.aliases_json, "
-                            "(SELECT COUNT(*) FROM item_actors ia WHERE ia.actor_id = a.id) AS work_cnt "
-                            "FROM actors a WHERE a.aliases_json LIKE ? ORDER BY work_cnt DESC, a.id ASC",
-                            (f'%"{p}"%',),
-                        ).fetchall()
-                        for cand in ahits:
-                            try:
-                                als = json.loads(cand["aliases_json"] or "[]")
-                            except Exception:
-                                als = []
-                            if any(str(a).strip().casefold() == p.casefold() for a in als):
-                                prow = cand
-                                break
-                    if prow is None:
-                        cconn.execute("INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?,?)", (p, now))
-                        prow = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name = ?", (p,)).fetchone()
-                    if prow:
-                        part_ids.append((int(prow["id"]), str(prow["canonical_name"])))
+                # Never guess the identity of a component from the popularity of
+                # a shared alias. An exact, existing credit may still be split.
+                resolved = [identity.resolve(cconn, part) for part in parts]
+                if (any(not row or row["id"] == r["id"] or row["creator_kind"] != "jav_actor" or
+                        not row["auto_match_enabled"] for row in resolved)
+                        or len({row["id"] for row in resolved}) != len(parts)):
+                    continue
+                if cconn.execute("SELECT 1 FROM item_actors ia JOIN catalog_items i ON i.id=ia.item_id "
+                                 "WHERE ia.actor_id=? AND i.locked_fields_json!='[]' LIMIT 1", (r["id"],)).fetchone():
+                    continue
+                split_actions.append({"actor_id": int(r["id"]), "raw": raw_name, "parts": parts})
+                part_ids = [(row["id"], row["canonical_name"]) for row in resolved]
 
                 linked_items = cconn.execute(
                     "SELECT item_id FROM item_actors WHERE actor_id = ?", (int(r["id"]),)
@@ -584,16 +576,32 @@ class CaretakerService:
                         )
                 cconn.execute("DELETE FROM actors WHERE id = ?", (int(r["id"]),))
 
-        candidates = self.scan_actor_dedupe_candidates()
-        merged_actions: list[dict[str, Any]] = []
-        for cand in candidates:
-            target = cand["target"]
-            for dup in cand["duplicates"]:
-                if dry_run:
-                    merged_actions.append({"source": dup, "target": target, "dry_run": True})
-                else:
-                    res = self.merge_actor_duplicates(dup, target)
-                    merged_actions.append({"source": dup, "target": target, "updated_films": res["updated_films"]})
+            # The suggestion list uses transitive clusters. It is not an
+            # authorization for unattended merges. Only consider mutual pairs.
+            identity.refresh(cconn)
+            rows = cconn.execute("SELECT a.id,a.canonical_name,a.aliases_json,COUNT(i.item_id) AS works "
+                                 "FROM actors a LEFT JOIN item_actors i ON a.id=i.actor_id GROUP BY a.id "
+                                 "ORDER BY works DESC,a.id").fetchall()
+            by_name = {row["canonical_name"]: row for row in rows}
+            merged_actions: list[dict[str, Any]] = []
+            visited = set()
+            for row in rows:
+                target = row["canonical_name"]
+                for dup in identity.words(row["aliases_json"]):
+                    other = by_name.get(dup)
+                    if (not other or dup == target or {dup, target} & visited
+                            or target not in identity.words(other["aliases_json"])):
+                        continue
+                    visited.update((dup, target))
+                    if actor_merge.merge(cconn, check, row["id"], other["id"], "confirmed_pair"):
+                        continue
+                    identity.refresh(cconn)
+                    cconn.execute("DELETE FROM actor_name_changes WHERE actor_id=?", (row["id"],))
+                    result = {"source": dup, "target": target}
+                    result.update({"dry_run": True} if dry_run else {"updated_films": other["works"]})
+                    merged_actions.append(result)
+            if dry_run:
+                cconn.rollback()
 
         return {
             "ok": True,

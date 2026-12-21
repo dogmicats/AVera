@@ -763,16 +763,8 @@ class ScraperEngine:
                     scores=merged.scores,
                     trailer_urls=merged.trailer_urls,
                 )
-                # Persist actor aliases discovered during canonicalization
-                for alias_raw, canon_name in merged.actor_aliases_used.items():
-                    row = conn.execute("SELECT id, aliases_json FROM actors WHERE canonical_name = ?", (canon_name,)).fetchone()
-                    if row:
-                        cur_aliases = set(json.loads(row["aliases_json"] or "[]"))
-                        cur_aliases.add(alias_raw)
-                        conn.execute(
-                            "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                            (json.dumps(sorted(cur_aliases), ensure_ascii=False), now, row["id"]),
-                        )
+                from server.scraper.actor_aliases import learn
+                learn(conn, item_id, merged, records, now)
 
                 conn.execute(
                     "INSERT INTO item_completeness(item_id, tier0_status, tier1_json, tier2_json, next_retry_at, updated_at) "
@@ -882,7 +874,7 @@ class ScraperEngine:
                     if ex_fanart and not ex_fanart.startswith(("http://", "https://")) and Path(ex_fanart).is_file():
                         fanart_to_save = ex_fanart
 
-                upsert_catalog_item(
+                item_id = upsert_catalog_item(
                     conn,
                     canonical_key=canonical_key,
                     number=merged.number,
@@ -903,6 +895,9 @@ class ScraperEngine:
                     scores=merged.scores,
                     trailer_urls=merged.trailer_urls,
                 )
+                from server.scraper.actor_aliases import learn
+                if len(rows) == len(records):
+                    learn(conn, item_id, merged, records, utc_now_iso())
         return {
             "ok": True,
             "zero_network": True,

@@ -19,6 +19,13 @@ from server.context import AppContext
 from server.rbac import resolve_allowed_library_keys
 
 
+def require_shared_profile_write(principal: AuthPrincipal = Depends(require_admin_or_curate)) -> AuthPrincipal:
+    """Aliases can join credits from every library, including through a scoped API client."""
+    if not principal.is_admin and (not principal.can_edit_meta or principal.allowed_library_ids is not None):
+        raise HTTPException(status_code=403, detail="演员资料会影响整个片库，请由有全库编辑权限的账号核对。")
+    return principal
+
+
 class CreatorUpsertPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     creator_kind: str = Field(default="cn_selfie")
@@ -174,7 +181,7 @@ def build_creators_router() -> APIRouter:
     @router.post("/creators")
     def upsert_creator(
         payload: CreatorUpsertPayload,
-        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
@@ -236,7 +243,7 @@ def build_creators_router() -> APIRouter:
     @router.post("/creators/claim-suggestion")
     def claim_creator_suggestion(
         payload: ClaimSuggestionPayload,
-        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
@@ -368,7 +375,7 @@ def build_creators_router() -> APIRouter:
     def patch_creator_with_lock(
         creator_id: int,
         payload: CreatorPatchPayload,
-        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         """Inline user override: updates creator fields AND permanently locks them against auto-overwrite."""
@@ -396,7 +403,7 @@ def build_creators_router() -> APIRouter:
     def merge_creators_api(
         creator_id: int,
         payload: CreatorMergePayload,
-        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
@@ -424,7 +431,7 @@ def build_creators_router() -> APIRouter:
     @router.post("/creators/{creator_id}/enrich")
     def enrich_single_creator_api(
         creator_id: int,
-        _principal: AuthPrincipal = Depends(require_admin_or_curate),
+        _principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:

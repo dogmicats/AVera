@@ -38,6 +38,7 @@ from server.domains.creators import (
     _PURE_DATE_OR_CODE_RE,
     _TOKEN_EXTRACT_RE,
     _parse_aliases_json,
+    _with_bio,
     load_folder_rules,
     match_folder_rule,
     normalize_rel_folder,
@@ -451,7 +452,10 @@ class CreatorPackManager:
         applied = 0
         claimed_total = 0
 
+        from server.db import actor_identity as identity
+
         with self.db.catalog_db() as cconn:
+            indexed = identity.available(cconn)
             for e in entries:
                 nm = e["name"]
                 # For `gfriends` avatar_only entries, ONLY enrich existing actors (never bloat actors table with 10k unowned names!)
@@ -460,12 +464,19 @@ class CreatorPackManager:
                     "FROM actors WHERE lower(canonical_name) = lower(?)",
                     (nm,),
                 ).fetchone()
+                if not existing and indexed and (e.get("avatar_only") or e.get("creator_kind") == "jav_actor"):
+                    identity.refresh(cconn)
+                    candidate = identity.resolve(cconn, nm)
+                    if candidate and candidate["creator_kind"] == "jav_actor" and candidate["auto_match_enabled"]:
+                        existing = candidate
+                    elif identity.candidates(cconn, nm):
+                        continue
                 if e.get("avatar_only") and not existing:
                     continue
                 if existing:
                     locks = set(_parse_json_list(existing["locked_fields_json"]))
                     cur_al = _parse_aliases_json(existing["aliases_json"])
-                    new_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(e.get("aliases") or [])]))
+                    new_al = cur_al if locks & {"aliases", "aliases_json"} else list(dict.fromkeys([*cur_al, *(e.get("aliases") or [])]))
                     new_av = str(existing["avatar_path"] or "")
                     if "avatar_path" not in locks and not new_av and e.get("avatar_url"):
                         new_av = e["avatar_url"]
@@ -785,28 +796,42 @@ class AutoCreatorBootstrapService:
         src = str(perf.get("source") or "stashdb")
         ext_id = str(perf.get("external_id") or "").strip()
 
-        # Look up by external_id first, then canonical_name (case-insensitive)
+        from server.db import actor_identity as names
+        from server.domains.actor_merge import profile_mismatch
+
+        # Never choose the first of multiple profiles carrying a disputed source ID.
         row = None
         if ext_id:
             for cand in cconn.execute("SELECT * FROM actors WHERE external_ids_json != '{}'").fetchall():
                 eids = _parse_json_dict(cand["external_ids_json"])
                 if str(eids.get(src) or "") == ext_id:
+                    if row is not None:
+                        return 0, ""
                     row = cand
-                    break
+        indexed = names.available(cconn)
+        if indexed:
+            names.refresh(cconn)
+        resolved = names.resolve(cconn, name, indexed=indexed)
+        if row is not None and resolved and row["id"] != resolved["id"]:
+            return 0, ""
         if row is None:
-            row = cconn.execute(
-                "SELECT * FROM actors WHERE lower(canonical_name) = lower(?)",
-                (name,),
-            ).fetchone()
+            row = resolved
+        if row is None and indexed and names.candidates(cconn, name):
+            return 0, ""
 
         if row is not None:
+            if (not row["auto_match_enabled"]
+                    or profile_mismatch(row, perf.get("birthday"), perf.get("gender"), {src: ext_id})):
+                return 0, ""
             aid = int(row["id"])
             locks = set(_parse_json_list(row["locked_fields_json"]))
             eids = _parse_json_dict(row["external_ids_json"])
-            if ext_id:
+            if ext_id and not locks & {"external_ids", "external_ids_json"}:
                 eids[src] = ext_id
             cur_al = _parse_aliases_json(row["aliases_json"])
-            merged_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(perf.get("aliases") or [])]))
+            incoming = [name, *(perf.get("aliases") or [])]
+            merged_al = cur_al if locks & {"aliases", "aliases_json"} else list(dict.fromkeys(
+                [*cur_al, *(s.strip() for s in incoming if names.valid_alias(s) and s.strip() != row["canonical_name"])]))
             new_av = str(row["avatar_path"] or "")
             if "avatar_path" not in locks and perf.get("avatar_url"):
                 new_av = str(perf["avatar_url"])
@@ -823,8 +848,8 @@ class AutoCreatorBootstrapService:
             if "platform" not in locks and perf.get("platform"):
                 new_pl = str(perf["platform"])
             new_bio = str(row["bio_json"] or "{}")
-            if "bio" not in locks and perf.get("bio"):
-                new_bio = json.dumps({"bio": perf["bio"]}, ensure_ascii=False)
+            if not locks & {"bio", "bio_json"} and perf.get("bio"):
+                new_bio = _with_bio(new_bio, perf["bio"])
             new_kind = str(row["creator_kind"] or "jav_actor")
             if "creator_kind" not in locks and new_kind in ("jav_actor", "cn_selfie") and perf.get("creator_kind"):
                 new_kind = str(perf["creator_kind"])
@@ -1382,6 +1407,10 @@ class AutoCreatorBootstrapService:
 
     def enrich_creator(self, creator_id: int) -> dict[str, Any]:
         """Query StashDB / FansDB / ThePornDB for one creator profile and enrich unlocked fields."""
+        from server.db.actor_identity import remember, valid_alias
+        from server.domains.actor_merge import profile_mismatch
+        from server.scraper.actor_aliases import bound_entity, wikidata_aliases
+
         clients = self._build_clients()
         now = utc_now_iso()
         with self.db.catalog_db() as cconn:
@@ -1392,39 +1421,55 @@ class AutoCreatorBootstrapService:
             sh = str(row["social_handle"] or "").strip().lstrip("@")
             search_terms = [t for t in dict.fromkeys([name, sh]) if t]
 
+        entity = bound_entity(row)
+        labels, label_status = wikidata_aliases(row, self.proxy_router, self._transport)
         matched_perf: dict[str, Any] | None = None
         for term in search_terms:
             for sc in clients["stash_clients"]:
                 hits = sc.find_performers(term, per_page=5)
                 if hits:
                     # Prefer exact name/alias match
-                    exact = next(
-                        (h for h in hits if h["name"].lower() == term.lower() or any(a.lower() == term.lower() for a in h.get("aliases") or [])),
-                        hits[0],
-                    )
-                    matched_perf = exact
-                    break
+                    hits = [h for h in hits if h["name"].casefold() == term.casefold()
+                            or any(a.casefold() == term.casefold() for a in h.get("aliases") or [])]
+                    if len(hits) == 1:
+                        matched_perf = hits[0]
+                        break
             if matched_perf:
                 break
             if clients["tpdb"] is not None:
                 hits = clients["tpdb"].search_performers(term, limit=5)
-                if hits:
+                hits = [h for h in hits if h["name"].casefold() == term.casefold()
+                        or any(a.casefold() == term.casefold() for a in h.get("aliases") or [])]
+                if len(hits) == 1:
                     matched_perf = hits[0]
                     break
 
-        if not matched_perf:
-            return {"ok": True, "creator_id": creator_id, "matched": False}
-
         with self.db.catalog_db() as cconn:
-            # Force update on this specific creator_id respecting its locked_fields_json
+            cconn.execute("BEGIN IMMEDIATE")
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            if not row or row["canonical_name"].strip() != name or bound_entity(row) != entity:
+                return {"ok": True, "creator_id": creator_id, "matched": False, "labels": "changed"}
+            added = remember(cconn, creator_id, labels, now) if labels else 0
+            if not matched_perf:
+                return {"ok": True, "creator_id": creator_id, "matched": bool(labels),
+                        "provider": "wikidata" if labels else "", "labels": label_status, "added": added}
+            row = cconn.execute("SELECT * FROM actors WHERE id=?", (creator_id,)).fetchone()
             locks = set(_parse_json_list(row["locked_fields_json"]))
             eids = _parse_json_dict(row["external_ids_json"])
             src = matched_perf["source"]
+            if profile_mismatch(row, matched_perf.get("birthday"), matched_perf.get("gender"),
+                                {src: matched_perf.get("external_id")}):
+                return {"ok": True, "creator_id": creator_id, "matched": bool(labels),
+                        "labels": label_status, "added": added, "provider_conflict": True}
             if matched_perf.get("external_id"):
-                eids[src] = matched_perf["external_id"]
+                if eids.get(src) and str(eids[src]) != str(matched_perf["external_id"]):
+                    return {"ok": True, "creator_id": creator_id, "matched": bool(labels),
+                            "labels": label_status, "added": added, "provider_conflict": True}
+                if not locks & {"external_ids", "external_ids_json"}:
+                    eids[src] = matched_perf["external_id"]
             cur_al = _parse_aliases_json(row["aliases_json"])
-            merged_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(matched_perf.get("aliases") or [])]))
+            incoming = [s.strip() for s in matched_perf.get("aliases") or [] if valid_alias(s) and s.strip() != name]
+            merged_al = cur_al if locks & {"aliases", "aliases_json"} else list(dict.fromkeys([*cur_al, *incoming]))
             new_av = str(row["avatar_path"] or "")
             if "avatar_path" not in locks and matched_perf.get("avatar_url"):
                 new_av = matched_perf["avatar_url"]
@@ -1435,8 +1480,8 @@ class AutoCreatorBootstrapService:
             if "platform" not in locks and matched_perf.get("platform"):
                 new_pl = matched_perf["platform"]
             new_bio = str(row["bio_json"] or "{}")
-            if "bio" not in locks and matched_perf.get("bio"):
-                new_bio = json.dumps({"bio": matched_perf["bio"]}, ensure_ascii=False)
+            if not locks & {"bio", "bio_json"} and matched_perf.get("bio"):
+                new_bio = _with_bio(new_bio, matched_perf["bio"])
             cconn.execute(
                 "UPDATE actors SET aliases_json=?, avatar_path=?, social_handle=?, platform=?, bio_json=?, "
                 "external_ids_json=?, profile_source=?, updated_at=? WHERE id=?",
@@ -1452,7 +1497,8 @@ class AutoCreatorBootstrapService:
                     creator_id,
                 ),
             )
-        return {"ok": True, "creator_id": creator_id, "matched": True, "provider": src, "external_id": matched_perf.get("external_id")}
+        return {"ok": True, "creator_id": creator_id, "matched": True, "provider": src, "external_id": matched_perf.get("external_id"),
+                "labels": label_status, "added": added}
 
     def auto_extract_creator_avatar(self, creator_id: int) -> dict[str, Any]:
         """Auto-extract a 1:1 YuNet face portrait avatar from a creator's local non-cloud videos (STRICT cloud guard!)."""

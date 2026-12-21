@@ -1388,6 +1388,62 @@ END;
 """
 
 
+# SQL only marks changed identities. Older tools can still write without
+# registering a Python function. Existing rows are indexed, never merged on upgrade.
+CATALOG_SCHEMA_V14 = """
+BEGIN IMMEDIATE;
+CREATE TABLE actor_name_keys (
+    actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    name_key TEXT NOT NULL,
+    PRIMARY KEY (actor_id,name_key)
+);
+CREATE INDEX idx_actor_name_lookup ON actor_name_keys(name_key,actor_id);
+CREATE TABLE actor_credit_evidence (
+    item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    owner_key TEXT NOT NULL,
+    alternate_key TEXT NOT NULL,
+    PRIMARY KEY(item_id,actor_id)
+);
+CREATE INDEX idx_actor_credit_alias ON actor_credit_evidence(alternate_key,actor_id);
+CREATE TRIGGER actor_credit_expired AFTER DELETE ON item_actors BEGIN
+    DELETE FROM actor_credit_evidence WHERE actor_id=OLD.actor_id AND item_id=OLD.item_id;
+END;
+CREATE TABLE actor_name_changes (
+    actor_id INTEGER PRIMARY KEY REFERENCES actors(id) ON DELETE CASCADE,
+    old_aliases TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1,
+    check_added INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO actor_name_changes(actor_id,old_aliases) SELECT id,aliases_json FROM actors;
+CREATE TRIGGER actor_name_created AFTER INSERT ON actors BEGIN
+    INSERT INTO actor_name_changes(actor_id,old_aliases,check_added)
+    VALUES(NEW.id,'[]',NEW.aliases_json!='[]');
+END;
+CREATE TRIGGER actor_name_changed AFTER UPDATE OF canonical_name,aliases_json ON actors
+WHEN OLD.canonical_name IS NOT NEW.canonical_name OR OLD.aliases_json IS NOT NEW.aliases_json
+BEGIN
+    INSERT INTO actor_name_changes(actor_id,old_aliases,check_added)
+    VALUES(NEW.id,OLD.aliases_json,OLD.aliases_json IS NOT NEW.aliases_json)
+    ON CONFLICT(actor_id) DO UPDATE SET dirty=1,check_added=max(check_added,excluded.check_added);
+END;
+CREATE TABLE actor_identity_review (
+    actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    candidate_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    PRIMARY KEY(actor_id,candidate_id)
+);
+CREATE TABLE actor_identity_merges (
+    old_id INTEGER PRIMARY KEY,
+    keep_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    old_profile TEXT NOT NULL,
+    prior_profile TEXT NOT NULL,
+    credits TEXT NOT NULL,
+    after_digest TEXT NOT NULL,
+    merged_at TEXT NOT NULL
+);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1403,6 +1459,7 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (11, "Local source identity for conservative missing-file review", CATALOG_SCHEMA_V11),
     (12, "Coalesced inventory changes for account-local checks", CATALOG_SCHEMA_V12),
     (13, "Invalidate measurements on repeated replacements at one path", CATALOG_SCHEMA_V13),
+    (14, "Indexed performer names and targeted alias reconciliation", CATALOG_SCHEMA_V14),
 ]
 
 USER_SCHEMA_V7 = """

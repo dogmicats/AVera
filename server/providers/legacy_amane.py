@@ -270,9 +270,15 @@ class LegacyAmaneProvider:
                     for ar in lconn.execute(f"SELECT actor_id, {al_col} AS al FROM actor_aliases"):
                         if ar["al"]:
                             aliases_by_aid.setdefault(int(ar["actor_id"]), []).append(str(ar["al"]).strip())
-            except Exception:
-                pass
+            except (sqlite3.Error, ValueError, TypeError):
+                # Import of the other profiles is still useful, but an incomplete
+                # alias list cannot be taken as proof of identity.
+                aliases_by_aid.clear()
 
+        from server.db import actor_identity as identity
+        from server.domains.actor_merge import profile_mismatch
+
+        indexed = identity.available(cconn)
         synced = 0
         for ar in lconn.execute("SELECT * FROM actors"):
             name = str(ar["name"] or "").strip()
@@ -310,23 +316,39 @@ class LegacyAmaneProvider:
                     bio["provider_ids"] = pids
 
             aliases = sorted(set(aliases_by_aid.get(aid, [])))
-            existing = cconn.execute(
-                "SELECT id, aliases_json, birthday, gender, avatar_path, bio_json FROM actors WHERE canonical_name = ?",
-                (name,),
-            ).fetchone()
+            if indexed:
+                identity.refresh(cconn)
+            existing = identity.resolve(cconn, name, indexed=indexed)
+            if existing and (existing["creator_kind"] != "jav_actor" or profile_mismatch(
+                    existing, birthday, gender if raw_gender else "", bio.get("provider_ids", {}))):
+                if name == existing["canonical_name"]:
+                    # This spelling has a unique constraint. Do not overwrite
+                    # the profile or inherit aliases from a different person.
+                    continue
+                existing = None
+            if existing and name != existing["canonical_name"]:
+                aliases.append(name)
             if existing:
+                locks = set(_json_list(existing["locked_fields_json"]))
                 old_aliases = set(_json_list(existing["aliases_json"]))
-                merged_aliases = sorted(old_aliases | set(aliases))
+                merged_aliases = [s for s in sorted(old_aliases | set(aliases)) if s != existing["canonical_name"]]
                 old_bio = _json_dict(existing["bio_json"])
                 merged_bio = {**bio, **old_bio}
+                if isinstance(old_bio.get("provider_ids"), dict) and "provider_ids" in bio:
+                    merged_bio["provider_ids"] = {**bio["provider_ids"], **old_bio["provider_ids"]}
+                avatar = existing["avatar_path"] or avatar_path
+                if avatar_path and avatar != avatar_path:
+                    existing_images = merged_bio.get("image_urls", [])
+                    if isinstance(existing_images, list) and avatar_path not in existing_images:
+                        merged_bio["image_urls"] = [*existing_images, avatar_path]
                 cconn.execute(
                     "UPDATE actors SET aliases_json = ?, birthday = ?, gender = ?, avatar_path = ?, bio_json = ?, updated_at = ? WHERE id = ?",
                     (
-                        json.dumps(merged_aliases, ensure_ascii=False),
-                        birthday or str(existing["birthday"] or ""),
-                        gender,
-                        avatar_path or str(existing["avatar_path"] or ""),
-                        json.dumps(merged_bio, ensure_ascii=False),
+                        existing["aliases_json"] if locks & {"aliases", "aliases_json"} else json.dumps(merged_aliases, ensure_ascii=False),
+                        existing["birthday"] if "birthday" in locks else existing["birthday"] or birthday,
+                        existing["gender"] if "gender" in locks or not raw_gender else gender,
+                        existing["avatar_path"] if "avatar_path" in locks else avatar,
+                        existing["bio_json"] if locks & {"bio", "bio_json"} else json.dumps(merged_bio, ensure_ascii=False),
                         now,
                         int(existing["id"]),
                     ),
@@ -448,6 +470,12 @@ class LegacyAmaneProvider:
         actors_synced = 0
 
         with self.db.catalog_db() as cconn:
+            # Profiles contain negative evidence (birthday and source IDs).
+            # Resolve them before assigning even the first batch of works.
+            with open_legacy_ro(amane_db_path) as lconn_a:
+                actors_synced = self._sync_legacy_actors(
+                    lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_resource_rels, now
+                )
             # 1:1 preserve legacy multi-library grouping as native local/strm libraries
             existing_by_root: dict[str, str] = {}
             for erow in cconn.execute("SELECT library_key, root_path, provider FROM libraries"):
@@ -609,7 +637,10 @@ class LegacyAmaneProvider:
                 )
                 items_imported += 1
                 if items_imported % 500 == 0:
-                    cconn.commit()
+                    from server.domains.actor_merge import AccountCheck, reconcile
+                    with AccountCheck(self.db.user_path) as check:
+                        reconcile(cconn, check)
+                        cconn.commit()
                 if callable(progress_cb) and (items_imported == 1 or items_imported % 150 == 0 or items_imported == total_meta):
                     progress_cb(items_imported, total_meta)
 
@@ -723,12 +754,6 @@ class LegacyAmaneProvider:
                         ),
                     )
                     comments_imported += 1
-
-            # Sync full actor profiles (gender male/female/unknown, birthday, avatar, aliases, BWH/bio)
-            with open_legacy_ro(amane_db_path) as lconn_a:
-                actors_synced = self._sync_legacy_actors(
-                    lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_resource_rels, now
-                )
 
         from server.domains.personal_tags import import_labels
         labels_imported = import_labels(self.db, user_id, id_to_ck, user_tags_by_mid, now)
