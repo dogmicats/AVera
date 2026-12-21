@@ -886,6 +886,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                   key={cardKey}
                   className={[
                     'group rounded-3xl overflow-hidden flex flex-col transition-all shadow-lg bg-[var(--card)] border min-w-0',
+                    hasVisual ? 'md:row-span-3' : '',
                     isOwned
                       ? 'border-emerald-400/35 hover:border-emerald-400/70'
                       : 'border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)]',
