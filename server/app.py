@@ -81,9 +81,9 @@ class _CachedStaticFiles(StaticFiles):
         response = await super().get_response(path, scope)
         if response.status_code in (200, 304) and "cache-control" not in response.headers:
             qs = bytes(scope.get("query_string") or b"").decode("latin1", errors="ignore")
-            is_hashed = ("v=" in qs) or path.startswith("chunk-") or ("-" in path and path.endswith((".js", ".css", ".woff2")))
+            is_hashed = ("v=" in qs) or path.startswith("chunk-")
             response.headers["Cache-Control"] = (
-                "public, max-age=31536000, immutable" if is_hashed else "public, max-age=3600"
+                "public, max-age=31536000, immutable" if is_hashed else "no-cache"
             )
         return response
 
@@ -363,7 +363,10 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     if (web_dist_dir / "index.html").is_file():
         @app.get("/", include_in_schema=False)
         def serve_index() -> HTMLResponse:
-            return HTMLResponse(_web_entry(web_dist_dir), headers={"Cache-Control": "no-cache"})
+            return HTMLResponse(
+                _web_entry(web_dist_dir),
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
         if (web_dist_dir / "app-icon.png").is_file():
             @app.get("/app-icon.png", include_in_schema=False)

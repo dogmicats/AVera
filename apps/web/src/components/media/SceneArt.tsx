@@ -110,12 +110,11 @@ export const SceneArt: React.FC<SceneArtProps> = ({
   useEffect(() => {
     if (!currentSrc) return;
     const el = imgRef.current;
-    if (el && el.complete) {
-      if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-        validateAndMarkReady(el, currentSrc, activeIdx);
-      } else {
-        advance(activeIdx);
-      }
+    // NOTE: For <img loading="lazy"> below the fold, Chromium reports complete === true with
+    // naturalWidth === 0 BEFORE the image enters the viewport and starts fetching.
+    // Never advance/discard candidates on (complete && naturalWidth === 0) — let onError handle real failures.
+    if (el && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
+      validateAndMarkReady(el, currentSrc, activeIdx);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentSrc, activeIdx, sourcesKey, rejectPortrait]);

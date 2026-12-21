@@ -32,14 +32,19 @@ def test_public_web_entry_uses_versioned_relative_urls(tmp_path, monkeypatch):
 
     def urls():
         page = client.get("/")
-        assert page.status_code == 200 and page.headers["cache-control"] == "no-cache"
+        assert page.status_code == 200
+        assert set(page.headers["cache-control"].split(", ")) == {"no-cache", "no-store", "must-revalidate"}
         assert 'href="./app-icon.png"' in page.text
         result = re.findall(r'"(\./assets/avera-app\.(?:js|css)\?v=[a-f0-9]{20})"', page.text)
         assert len(result) == 2
         for url, path in zip(result, (js, css)):
             assert urljoin("https://example.org/avera/", url).startswith("https://example.org/avera/assets/")
             assert url.endswith(hashlib.sha256(path.read_bytes()).hexdigest()[:20])
-            assert client.get(url).content == client.get("/assets/" + path.name).content == path.read_bytes()
+            versioned = client.get(url)
+            unversioned = client.get("/assets/" + path.name)
+            assert versioned.content == unversioned.content == path.read_bytes()
+            assert "immutable" in versioned.headers["cache-control"]
+            assert unversioned.headers["cache-control"] == "no-cache"
         return result
 
     try:

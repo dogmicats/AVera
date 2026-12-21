@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 19:06:30 香港 · 网页更新与图片加载
+
+> 影响前序版本：网站入口总是重新获取，缺少新页面资源时尝试刷新。异常页可选择重试或返回首页。
+
+固定入口与版本化文件分开缓存。保留图片等进入视口后再判断的行为。未收全局 DOM 改写或开发日志。
+
 ## 开发中 · 2026-12-21 18:53:03 香港 · 片源核对按选择移出与恢复
 
 > 影响前序版本：待核对将忽略提示换为移出片库。旧忽略决定和缺失提醒仍可找回，全库规则清理收入更多操作。
