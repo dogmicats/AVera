@@ -1,16 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
   BookOpen,
+  Check,
   ChevronDown,
   Feather,
   RefreshCw,
   Search,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchClientConfig } from '@/api/client';
+import { fetchClientConfig, startStoryWriting } from '@/api/client';
 import { fetchAnalyzedFilmsV1 } from '@/api/averaV1';
 import { getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { channelLabel, ContentChannels } from '@/components/media/ContentChannels';
@@ -32,6 +33,7 @@ export interface ShelfBookRecord {
   number: string;
   originalTitle: string;
   bookTitle: string;
+  actors: string[];
   epigraph: string;
   hookQuote: string;
   summary: string;
@@ -79,12 +81,16 @@ export function normalizeShelfBook(it: Record<string, unknown>, fallbackHasStory
   const rawStoryTitle = String(it.story_title || '').trim();
   const cleanedOrig = cleanOriginalTitle(rawTitle, number);
   const bookTitle = rawStoryTitle || cleanedOrig || rawTitle || number || '未命名故事';
+  const actors = Array.isArray(it.actors)
+    ? it.actors.map((a) => String(a || '').trim()).filter(Boolean)
+    : [];
   return {
     id,
     canonicalKey: String(it.canonical_key || id),
     number,
     originalTitle: cleanedOrig || rawTitle,
     bookTitle,
+    actors,
     epigraph: String(it.story_epigraph || '').trim(),
     hookQuote: String(it.hook_quote || '').trim(),
     summary: String(it.summary || '').trim(),
@@ -251,10 +257,54 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
   defaultStoryOnly = true,
 }) => {
   const navigate = useNavigate();
-  const { authUser } = useApp();
+  const qc = useQueryClient();
+  const { authUser, pushToast } = useApp();
   const account = getArtworkAccountScope(authUser);
 
   const [tab, setTab] = useState<'written' | 'unwritten'>(defaultStoryOnly ? 'written' : 'unwritten');
+  const [writingState, setWritingState] = useState<
+    Record<number, { status: 'starting' | 'writing' | 'ready'; jobId?: string }>
+  >({});
+
+  const triggerWriteInPlace = async (draft: ShelfBookRecord, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!draft.id) return;
+    const cur = writingState[draft.id];
+    if (cur?.status === 'starting' || cur?.status === 'writing') return;
+    if (cur?.status === 'ready') {
+      navigate(`/story/${draft.id}`);
+      return;
+    }
+    setWritingState((prev) => ({ ...prev, [draft.id]: { status: 'starting' } }));
+    try {
+      const res = await startStoryWriting(draft.id);
+      if (res.alreadyReady) {
+        setWritingState((prev) => ({ ...prev, [draft.id]: { status: 'ready' } }));
+        pushToast(`${draft.number} 已经写好，点击即可翻开阅读`, 'accent');
+        void qc.invalidateQueries({ queryKey: ['v1-story-bookshelf'] });
+        return;
+      }
+      if (res.ok) {
+        setWritingState((prev) => ({ ...prev, [draft.id]: { status: 'writing', jobId: res.jobId } }));
+        pushToast(`${draft.number} 已开始后台执笔，写好会自动摆上书架，可继续挑下一部`, 'accent');
+        void qc.invalidateQueries({ queryKey: ['writing-recent'] });
+        return;
+      }
+      setWritingState((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      pushToast(res.error || '暂时无法开始执笔，请稍后重试', 'danger');
+    } catch {
+      setWritingState((prev) => {
+        const next = { ...prev };
+        delete next[draft.id];
+        return next;
+      });
+      pushToast('启动后台写作失败，请检查网络连接或 AI 模型配置', 'danger');
+    }
+  };
   const [sort, setSort] = useState<BookshelfSort>('recent_read');
   const [sortOpen, setSortOpen] = useState(false);
   const [shuffleSeed, setShuffleSeed] = useState<number>(() => Math.floor(Date.now() / 1000) % 99991 + 1);
@@ -500,7 +550,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
     ) : null;
 
   return (
-    <div className="space-y-8" data-testid="story-bookshelf-panel">
+    <div className="space-y-7 sm:space-y-8 pb-24 sm:pb-8" data-testid="story-bookshelf-panel">
       {/* 顶部书房导航：克制下划线分段 + 排序 + 搜书 */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-3.5">
         <div className="flex items-center gap-7">
@@ -608,7 +658,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
           )}
 
           {/* 搜索框 */}
-          <div className="relative">
+          <div className="relative flex-1 sm:flex-none min-w-[140px]">
             <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               value={q}
@@ -617,7 +667,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                 setPage(0);
               }}
               placeholder={tab === 'written' ? '搜书名、番号…' : '搜未成书番号、片名…'}
-              className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.04] border border-white/[0.1] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-48 sm:w-56"
+              className="w-full sm:w-56 pl-8 pr-3 py-1.5 rounded-full bg-white/[0.04] border border-white/[0.1] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
             />
           </div>
         </div>
@@ -732,7 +782,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
             />
           ) : (
             <div
-              className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-7 sm:gap-x-9 lg:gap-x-11 gap-y-10 sm:gap-y-12 transition-opacity duration-200 ${
+              className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-4 sm:gap-x-9 lg:gap-x-11 gap-y-8 sm:gap-y-12 transition-opacity duration-200 ${
                 isPlaceholderData ? 'opacity-65' : 'opacity-100'
               }`}
             >
@@ -775,55 +825,104 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                 </div>
 
                 {spotlightDraft ? (
-                  <div className="flex flex-col sm:flex-row items-start gap-5">
-                    {/* 暗哑「未成书」手稿封套 */}
-                    <div
-                      onClick={() => navigate(`/story/${spotlightDraft.id}`)}
-                      className="relative w-24 sm:w-28 aspect-[2/3] shrink-0 rounded-r-lg rounded-l-[2px] overflow-hidden border border-white/12 bg-[#16131F] cursor-pointer group shadow-xl"
-                    >
-                      {(spotlightDraft.poster || spotlightDraft.fanart) &&
-                      !failedCovers.has(spotlightDraft.poster || spotlightDraft.fanart) ? (
-                        <img
-                          src={transport.resolveMediaUrl(spotlightDraft.poster || spotlightDraft.fanart)}
-                          onError={() => markCoverFailed(spotlightDraft.poster || spotlightDraft.fanart)}
-                          alt=""
-                          className="w-full h-full object-cover object-[50%_20%] opacity-55 group-hover:opacity-75 transition-opacity"
-                        />
-                      ) : null}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/25 flex items-center justify-center">
-                        <span className="book-serif px-2.5 py-1 rounded border border-[#E3A65B]/45 bg-black/55 text-[11px] tracking-[0.18em] text-[#E6BC7B]">
-                          未成书
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="min-w-0 flex-1 space-y-3">
-                      <blockquote className="book-serif text-base sm:text-lg font-semibold text-[#FAF6EE] leading-relaxed line-clamp-2">
-                        「{spotlightDraft.hookQuote || spotlightDraft.summary || spotlightDraft.originalTitle}」
-                      </blockquote>
-                      <p className="text-xs text-white/48 line-clamp-2 leading-relaxed">
-                        原片 <span className="font-mono text-white/65">{spotlightDraft.number}</span>
-                        {spotlightDraft.originalTitle ? ` · ${spotlightDraft.originalTitle}` : ''}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-4 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/story/${spotlightDraft.id}`)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--accent)] hover:brightness-110 text-[var(--on-accent)] text-xs font-semibold cursor-pointer shadow-md transition-all"
-                        >
-                          <Feather className="w-3.5 h-3.5" />
-                          立即执笔成书
-                        </button>
-                        <button
-                          type="button"
+                  (() => {
+                    const st = writingState[spotlightDraft.id];
+                    const showQuote =
+                      Boolean(spotlightDraft.hookQuote) &&
+                      spotlightDraft.hookQuote !== spotlightDraft.summary;
+                    return (
+                      <div className="flex flex-row items-start gap-4 sm:gap-5">
+                        {/* 暗哑「未成书」手稿封套（手机端紧凑左置，一屏完整呈现） */}
+                        <div
                           onClick={() => navigate(`/item/${spotlightDraft.id}`)}
-                          className="text-xs text-white/60 hover:text-white cursor-pointer transition-colors"
+                          className="relative w-20 sm:w-28 aspect-[2/3] shrink-0 rounded-r-lg rounded-l-[2px] overflow-hidden border border-white/12 bg-[#16131F] cursor-pointer group shadow-xl"
                         >
-                          先看 {spotlightDraft.chapterCount || ''} 幕分镜 →
-                        </button>
+                          {(spotlightDraft.poster || spotlightDraft.fanart) &&
+                          !failedCovers.has(spotlightDraft.poster || spotlightDraft.fanart) ? (
+                            <img
+                              src={transport.resolveMediaUrl(spotlightDraft.poster || spotlightDraft.fanart)}
+                              onError={() => markCoverFailed(spotlightDraft.poster || spotlightDraft.fanart)}
+                              alt=""
+                              className="w-full h-full object-cover object-[50%_20%] opacity-60 group-hover:opacity-80 transition-opacity"
+                            />
+                          ) : null}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/25 flex items-center justify-center">
+                            <span className="book-serif px-2.5 py-1 rounded border border-[#E3A65B]/45 bg-black/55 text-[11px] tracking-[0.18em] text-[#E6BC7B]">
+                              未成书
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-2.5">
+                          {/* 番号 · 演员 · 章数 */}
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+                            <span className="font-mono text-[#D289A4]">{spotlightDraft.number}</span>
+                            {spotlightDraft.actors.length > 0 ? (
+                              <span className="text-white/85 font-medium truncate">
+                                {spotlightDraft.actors.slice(0, 3).join(' · ')}
+                              </span>
+                            ) : null}
+                            {spotlightDraft.chapterCount > 0 ? (
+                              <span className="text-[#E3A65B]/85 tabular-nums">
+                                · {spotlightDraft.chapterCount} 章剧情
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {/* 拆解剧情简介（核心判断信息） */}
+                          <p className="text-[13.5px] sm:text-sm text-[#FAF6EE] leading-relaxed line-clamp-2">
+                            {spotlightDraft.summary || spotlightDraft.originalTitle}
+                          </p>
+
+                          {/* 原声台词钩子 */}
+                          {showQuote ? (
+                            <blockquote className="border-l-2 border-[#D4913B]/55 pl-2.5 book-serif italic text-xs text-white/65 line-clamp-1">
+                              「{spotlightDraft.hookQuote}」
+                            </blockquote>
+                          ) : null}
+
+                          <div className="flex flex-wrap items-center gap-4 pt-1">
+                            <button
+                              type="button"
+                              disabled={st?.status === 'starting' || st?.status === 'writing'}
+                              onClick={(e) => void triggerWriteInPlace(spotlightDraft, e)}
+                              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold cursor-pointer shadow-md transition-all ${
+                                st?.status === 'writing'
+                                  ? 'bg-[#D4913B]/20 text-[#F1D3A2] border border-[#D4913B]/45 cursor-default'
+                                  : st?.status === 'ready'
+                                    ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+                                    : 'bg-[var(--accent)] hover:brightness-110 text-[var(--on-accent)]'
+                              }`}
+                            >
+                              {st?.status === 'starting' || st?.status === 'writing' ? (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  {st.status === 'starting' ? '正在提交…' : '已开始执笔'}
+                                </>
+                              ) : st?.status === 'ready' ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5" />
+                                  翻开阅读
+                                </>
+                              ) : (
+                                <>
+                                  <Feather className="w-3.5 h-3.5" />
+                                  立即执笔成书
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/item/${spotlightDraft.id}`)}
+                              className="text-xs text-white/60 hover:text-white cursor-pointer transition-colors"
+                            >
+                              先看 {spotlightDraft.chapterCount || ''} 幕分镜 →
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
+                    );
+                  })()
                 ) : (
                   <div className="text-xs text-white/45 py-6">片库已拆解作品都会自动出现在选稿台里。</div>
                 )}
@@ -973,65 +1072,119 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                 const art =
                   (draft.poster && !failedCovers.has(draft.poster) ? draft.poster : '') ||
                   (draft.fanart && !failedCovers.has(draft.fanart) ? draft.fanart : '');
+                const st = writingState[draft.id];
+                const hasSummary = Boolean(draft.summary);
+                const showQuote =
+                  Boolean(draft.hookQuote) &&
+                  draft.hookQuote !== draft.summary &&
+                  draft.hookQuote !== draft.originalTitle;
+
                 return (
                   <article
                     key={draft.canonicalKey}
-                    onClick={() => navigate(`/story/${draft.id}`)}
-                    className="group rounded-2xl border border-white/[0.08] hover:border-[#D4913B]/45 bg-white/[0.02] hover:bg-white/[0.04] p-4 flex items-stretch gap-4 cursor-pointer transition-all"
+                    className={`group rounded-2xl border p-4 sm:p-5 flex items-stretch gap-4 transition-all ${
+                      st?.status === 'writing'
+                        ? 'border-[#D4913B]/40 bg-[#1B1522]/75'
+                        : 'border-white/[0.08] hover:border-[#D4913B]/40 bg-white/[0.02] hover:bg-white/[0.035]'
+                    }`}
                   >
-                    {/* 左侧未成书手稿封面 */}
-                    <div className="relative w-20 sm:w-24 aspect-[2/3] shrink-0 rounded-r-lg rounded-l-[2px] overflow-hidden bg-[#181421] border border-white/10">
+                    {/* 左侧未成书手稿封面（点击看原片详情） */}
+                    <div
+                      onClick={() => navigate(`/item/${draft.id}`)}
+                      title="查看原片详情与分镜"
+                      className="relative w-22 sm:w-24 aspect-[2/3] shrink-0 rounded-r-lg rounded-l-[2px] overflow-hidden bg-[#181421] border border-white/10 cursor-pointer"
+                    >
                       {art ? (
                         <img
                           src={transport.resolveMediaUrl(art)}
                           onError={() => markCoverFailed(art)}
                           alt=""
                           loading="lazy"
-                          className="w-full h-full object-cover object-[50%_20%] opacity-80 group-hover:scale-105 transition-transform duration-500"
+                          className="w-full h-full object-cover object-[50%_20%] opacity-85 group-hover:scale-105 transition-transform duration-500"
                         />
                       ) : (
                         <div className="w-full h-full bg-gradient-to-br from-[#2B1F36] to-[#13101A]" />
                       )}
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
-                      <span className="absolute bottom-1.5 left-1.5 text-[9.5px] font-mono text-[#E6BC7B]/90">
-                        {draft.chapterCount} 幕
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+                      <span className="absolute bottom-1.5 left-2 text-[10px] font-mono text-[#E6BC7B] tabular-nums">
+                        {draft.chapterCount} 章
                       </span>
                     </div>
 
-                    {/* 右侧手稿台词与执笔按钮 */}
+                    {/* 右侧清晰四层审稿信息：演员+番号+章数 / 拆解剧情简介 / 原声钩子 / 原地执笔 */}
                     <div className="min-w-0 flex-1 flex flex-col justify-between gap-2.5">
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="font-mono text-[#D289A4]/85 truncate">{draft.number}</span>
-                          {draft.isFavorite ? (
-                            <span className="text-[10px] text-[#E3A65B] shrink-0">已收藏</span>
-                          ) : null}
+                      <div className="space-y-2">
+                        {/* 1. 番号 · 女优/演员 · 章数与收藏标记 */}
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0 flex items-center gap-2 truncate">
+                            <span className="font-mono text-[#D289A4] shrink-0">{draft.number}</span>
+                            {draft.actors.length > 0 ? (
+                              <span className="text-white/90 font-medium truncate">
+                                {draft.actors.slice(0, 3).join(' · ')}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="shrink-0 flex items-center gap-2 text-[11px] tabular-nums">
+                            {draft.isFavorite ? (
+                              <span className="text-[#E3A65B]">已收藏</span>
+                            ) : null}
+                            <span className="text-white/45">{draft.chapterCount} 幕</span>
+                          </div>
                         </div>
-                        <div className="book-serif text-[14.5px] font-semibold text-[#FAF6EE] leading-snug line-clamp-2">
-                          {draft.hookQuote
-                            ? `「${draft.hookQuote}」`
-                            : draft.summary || draft.originalTitle}
-                        </div>
-                        <div className="text-[11px] text-white/42 line-clamp-1">
-                          原片 · {draft.originalTitle}
-                        </div>
+
+                        {/* 2. 拆解总结的剧情简介（主判断依据） */}
+                        <p className="text-[13.5px] text-[#FAF6EE] leading-[1.6] line-clamp-2">
+                          {hasSummary ? draft.summary : draft.originalTitle}
+                        </p>
+
+                        {/* 3. 一句原声台词钩子（极淡暗金竖线，不喧宾夺主） */}
+                        {showQuote ? (
+                          <div className="border-l-2 border-[#D4913B]/45 pl-2.5 book-serif italic text-[12px] text-white/58 line-clamp-1">
+                            「{draft.hookQuote}」
+                          </div>
+                        ) : null}
                       </div>
 
-                      <div className="flex items-center justify-between gap-3 pt-1">
+                      {/* 4. 底部操作栏：原片入口 + 原地触发后台执笔（绝不强行跳走） */}
+                      <div className="flex items-center justify-between gap-3 pt-1.5 border-t border-white/[0.05]">
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigate(`/item/${draft.id}`);
-                          }}
-                          className="text-[11px] text-white/45 hover:text-white cursor-pointer transition-colors"
+                          onClick={() => navigate(`/item/${draft.id}`)}
+                          className="min-w-0 text-left text-[11px] text-white/42 hover:text-white/85 truncate cursor-pointer transition-colors"
+                          title={draft.originalTitle}
                         >
-                          查看原片
+                          查看原片{hasSummary && draft.originalTitle ? ` · ${draft.originalTitle}` : ''}
                         </button>
-                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ink)] group-hover:text-white transition-colors">
-                          <Feather className="w-3.5 h-3.5" />
-                          执笔成书 →
-                        </span>
+
+                        <button
+                          type="button"
+                          disabled={st?.status === 'starting' || st?.status === 'writing'}
+                          onClick={(e) => void triggerWriteInPlace(draft, e)}
+                          className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer transition-all ${
+                            st?.status === 'writing'
+                              ? 'bg-[#D4913B]/18 text-[#F1D3A2] border border-[#D4913B]/40 cursor-default'
+                              : st?.status === 'ready'
+                                ? 'bg-emerald-500/18 text-emerald-200 border border-emerald-400/40'
+                                : 'bg-[rgba(var(--accent-rgb),0.16)] hover:bg-[var(--accent)] text-[var(--ink)] hover:text-[var(--on-accent)] border border-[rgba(var(--ink-rgb),0.3)]'
+                          }`}
+                        >
+                          {st?.status === 'starting' || st?.status === 'writing' ? (
+                            <>
+                              <RefreshCw className="w-3 h-3 animate-spin" />
+                              {st.status === 'starting' ? '提交中…' : '正在执笔中'}
+                            </>
+                          ) : st?.status === 'ready' ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              翻开阅读
+                            </>
+                          ) : (
+                            <>
+                              <Feather className="w-3 h-3" />
+                              执笔成书
+                            </>
+                          )}
+                        </button>
                       </div>
                     </div>
                   </article>

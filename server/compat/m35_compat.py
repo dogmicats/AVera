@@ -843,9 +843,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             if res.get("reason") == "busy":
                 return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "3"})
             raise HTTPException(404, "本章动图暂不可用，请使用静态插图。")
+        clip_path = Path(res["path"])
+        media_type = str(res.get("media_type") or ("video/mp4" if clip_path.suffix.lower() == ".mp4" else "image/webp"))
         return FileResponse(
-            Path(res["path"]),
-            media_type="image/webp",
+            clip_path,
+            media_type=media_type,
             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
 

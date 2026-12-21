@@ -9,7 +9,8 @@ export type ReaderFontId = 'serif' | 'sans';
 export type ReaderFontSize = 15 | 17 | 19 | 21;
 export type ReaderLineHeight = 'compact' | 'normal' | 'relaxed';
 export type ReaderWidth = 'focused' | 'wide';
-export type ReaderLayout = 'interleaved' | 'gallery';
+export type ReaderLayout = 'magazine' | 'gallery';
+export type ReaderClipMode = 'off' | 'curated' | 'chapter';
 
 export interface ReaderPrefs {
   theme: ReaderThemeId;
@@ -18,6 +19,7 @@ export interface ReaderPrefs {
   lineHeight: ReaderLineHeight;
   width: ReaderWidth;
   layout: ReaderLayout;
+  clipMode: ReaderClipMode;
   indent: boolean;
 }
 
@@ -27,7 +29,8 @@ export const DEFAULT_READER_PREFS: ReaderPrefs = {
   fontSize: 17,
   lineHeight: 'normal',
   width: 'focused',
-  layout: 'interleaved',
+  layout: 'magazine',
+  clipMode: 'curated',
   indent: true,
 };
 
@@ -160,9 +163,11 @@ export function loadReaderPrefs(): ReaderPrefs {
     const lineHeight: ReaderLineHeight =
       obj.lineHeight === 'compact' || obj.lineHeight === 'relaxed' ? obj.lineHeight : 'normal';
     const width: ReaderWidth = obj.width === 'wide' ? 'wide' : 'focused';
-    const layout: ReaderLayout = obj.layout === 'gallery' ? 'gallery' : 'interleaved';
+    const layout: ReaderLayout = obj.layout === 'gallery' ? 'gallery' : 'magazine';
+    const clipMode: ReaderClipMode =
+      obj.clipMode === 'off' || obj.clipMode === 'chapter' ? obj.clipMode : 'curated';
     const indent = typeof obj.indent === 'boolean' ? obj.indent : DEFAULT_READER_PREFS.indent;
-    return { theme, font, fontSize, lineHeight, width, layout, indent };
+    return { theme, font, fontSize, lineHeight, width, layout, clipMode, indent };
   } catch {
     return DEFAULT_READER_PREFS;
   }

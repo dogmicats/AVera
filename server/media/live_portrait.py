@@ -39,9 +39,9 @@ LIVE_COVER_MAX_BYTES = 220 * 1024 * 1024
 LIVE_HIGHLIGHT_VERSION = 1
 LIVE_HIGHLIGHT_MAX_FILES = 300
 LIVE_HIGHLIGHT_MAX_BYTES = 150 * 1024 * 1024
-STORY_CLIP_VERSION = 3
-STORY_CLIP_MAX_FILES = 500
-STORY_CLIP_MAX_BYTES = 256 * 1024 * 1024
+STORY_CLIP_VERSION = 4
+STORY_CLIP_MAX_FILES = 2500
+STORY_CLIP_MAX_BYTES = 1024 * 1024 * 1024
 STORY_CLIP_DURATION_SEC = 2.6
 _cache_lock = portrait_storage.LOCK
 _inflight_lock = threading.Lock()
@@ -70,16 +70,17 @@ def cleanup_interrupted_encodes(assets_dir: Path, *, age: float = 3600.) -> int:
         try:
             if root.is_symlink() or not root.is_dir() or root.resolve().parent != assets_dir.resolve():
                 continue
-            for p in root.glob(".encode-*.webp"):
-                if not re.fullmatch(r"\.encode-[a-z0-9_]{8}\.webp", p.name):
-                    continue
-                try:
-                    if p.is_symlink() or not p.is_file() or p.stat().st_mtime >= cutoff:
+            for pat in (".encode-*.webp", ".encode-*.mp4"):
+                for p in root.glob(pat):
+                    if not re.fullmatch(r"\.encode-[a-z0-9_]{8}\.(?:webp|mp4)", p.name):
                         continue
-                    p.unlink()
-                    removed += 1
-                except OSError:
-                    continue
+                    try:
+                        if p.is_symlink() or not p.is_file() or p.stat().st_mtime >= cutoff:
+                            continue
+                        p.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
         except OSError:
             continue
     return removed
@@ -1015,17 +1016,21 @@ def delete_live_highlight_clip(assets_dir: Path, fid: int, ms: int) -> bool:
             return False
 
 
-def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int, pattern: str = "*.webp") -> int:
+def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int, pattern: str | tuple[str, ...] = "*.webp") -> int:
+    patterns = (pattern,) if isinstance(pattern, str) else tuple(pattern)
     with _cache_lock:
         files = []
-        for path in target_dir.glob(pattern):
-            if path.name.startswith("."):
-                continue
-            try:
-                stat = path.stat()
-                files.append((stat.st_mtime_ns, path, stat.st_size))
-            except OSError:
-                continue
+        seen_paths: set[Path] = set()
+        for pat in patterns:
+            for path in target_dir.glob(pat):
+                if path.name.startswith(".") or path in seen_paths:
+                    continue
+                seen_paths.add(path)
+                try:
+                    stat = path.stat()
+                    files.append((stat.st_mtime_ns, path, stat.st_size))
+                except OSError:
+                    continue
         total = sum(size for _, _, size in files)
         removed = 0
         for _, path, size in sorted(files):
@@ -1211,6 +1216,80 @@ def _encode_webp_atomic(
         return False, 0, "服务器未安装 FFmpeg"
     except (OSError, subprocess.SubprocessError):
         return False, 0, "FFmpeg 动图编码失败"
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _encode_mp4_atomic(
+    video_path: Path,
+    dest: Path,
+    *,
+    start_sec: float,
+    duration_sec: float,
+    vf: str,
+    max_files: int,
+    max_bytes: int,
+    crf: int = 25,
+    timeout_sec: int = 18,
+    wait_timeout: float = 1.0,
+) -> tuple[bool, int, str]:
+    """Encode a compact silent H.264 MP4 clip with faststart for smooth hardware-decoded playback."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".mp4", delete=False) as f:
+            tmp = Path(f.name)
+        run_ffmpeg_guarded(
+            [
+                *_ffmpeg,
+                "-ss",
+                f"{max(0.0, float(start_sec)):.2f}",
+                "-t",
+                f"{max(1.2, min(4.5, float(duration_sec))):.2f}",
+                "-i",
+                str(video_path),
+                "-vf",
+                vf,
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                str(int(crf)),
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                "-y",
+                str(tmp),
+            ],
+            mode="heavy",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_sec,
+            wait_timeout=wait_timeout,
+            check=True,
+        )
+        size = tmp.stat().st_size
+        if not 4096 < size <= max_bytes:
+            return False, 0, "生成的 MP4 片段过小或超限"
+        with _cache_lock:
+            if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
+                stamp = int(dest.stat().st_mtime) + 1
+                os.utime(tmp, (stamp, stamp))
+            tmp.replace(dest)
+            _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes, pattern=("*.mp4", "*.webp"))
+        return True, size, ""
+    except FFmpegBusyError:
+        return False, 0, "busy"
+    except FileNotFoundError:
+        return False, 0, "服务器未安装 FFmpeg"
+    except (OSError, subprocess.SubprocessError):
+        return False, 0, "FFmpeg MP4 编码失败"
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -1502,18 +1581,19 @@ def generate_live_highlight_clip(
     return {"ok": True, "path": str(dest), "size_bytes": size}
 
 
-def _story_clip_dest(assets_dir: Path, item_id: int, ms: int, revision: str = "") -> Path:
+def _story_clip_dest(assets_dir: Path, item_id: int, ms: int, revision: str = "", *, ext: str = "mp4") -> Path:
     suffix = f"_{revision}" if revision else ""
-    return story_clip_dir(assets_dir) / f"sc_{int(item_id)}_{max(0, int(ms))}{suffix}_v{STORY_CLIP_VERSION}.webp"
+    return story_clip_dir(assets_dir) / f"sc_{int(item_id)}_{max(0, int(ms))}{suffix}_v{STORY_CLIP_VERSION}.{ext}"
 
 
 def get_story_clip_path(assets_dir: Path, item_id: int, ms: int, revision: str = "") -> Path | None:
-    path = _story_clip_dest(assets_dir, item_id, ms, revision)
-    try:
-        if not path.is_symlink() and path.is_file() and path.stat().st_size > 4096:
-            return path
-    except OSError:
-        pass
+    for ext in ("mp4", "webp"):
+        path = _story_clip_dest(assets_dir, item_id, ms, revision, ext=ext)
+        try:
+            if not path.is_symlink() and path.is_file() and path.stat().st_size > 4096:
+                return path
+        except OSError:
+            pass
     return None
 
 
@@ -1677,24 +1757,45 @@ def generate_story_clip(
         clip_len = max(1.5, min(3.2, float(duration_sec)))
         if duration > 5:
             start_sec = min(start_sec, max(0.0, float(duration) - clip_len - 0.5))
-        dest = _story_clip_dest(assets_dir, item_id, safe_ms, revision)
-        ok, size, err = _encode_webp_atomic(
+        dest = _story_clip_dest(assets_dir, item_id, safe_ms, revision, ext="mp4")
+        ok, size, err = _encode_mp4_atomic(
             video_path,
             dest,
             start_sec=start_sec,
             duration_sec=clip_len,
-            vf="scale=512:-2:flags=lanczos,fps=10",
+            vf="scale='min(720,iw)':-2:flags=lanczos,fps=16",
             max_files=STORY_CLIP_MAX_FILES,
             max_bytes=STORY_CLIP_MAX_BYTES,
-            quality=62,
+            crf=25,
             timeout_sec=18,
             wait_timeout=1.0,
         )
+        if not ok and err != "busy":
+            # Graceful fallback to compact animated WebP if libx264 is unavailable on host
+            dest = _story_clip_dest(assets_dir, item_id, safe_ms, revision, ext="webp")
+            ok, size, err = _encode_webp_atomic(
+                video_path,
+                dest,
+                start_sec=start_sec,
+                duration_sec=clip_len,
+                vf="scale=512:-2:flags=lanczos,fps=10",
+                max_files=STORY_CLIP_MAX_FILES,
+                max_bytes=STORY_CLIP_MAX_BYTES,
+                quality=62,
+                timeout_sec=18,
+                wait_timeout=1.0,
+            )
         if not ok:
             return {"ok": False, "reason": "busy" if err == "busy" else "encode_error", "error": err}
         if local_revision(sid, video_path) != revision:
             return changed
-        return {"ok": True, "path": str(dest), "size_bytes": size, "cached": False}
+        return {
+            "ok": True,
+            "path": str(dest),
+            "size_bytes": size,
+            "cached": False,
+            "media_type": "video/mp4" if dest.suffix.lower() == ".mp4" else "image/webp",
+        }
     except OSError:
         return changed
     finally:

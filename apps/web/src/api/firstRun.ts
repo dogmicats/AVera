@@ -148,7 +148,7 @@ let lastTrackedAuthScope = '';
 
 export function useExperienceCapabilities(
   itemId?: number,
-  options?: { enabled?: boolean },
+  options?: { enabled?: boolean; refetchOnMount?: boolean | 'always' },
 ) {
   const qc = useQueryClient();
   const { authUser, connected } = useApp();
@@ -179,7 +179,7 @@ export function useExperienceCapabilities(
     enabled,
     staleTime: 30_000,
     gcTime: 5 * 60_000,
-    refetchOnMount: true,
+    refetchOnMount: options?.refetchOnMount ?? true,
     refetchOnWindowFocus: false,
     refetchOnReconnect: true,
     retry: false,

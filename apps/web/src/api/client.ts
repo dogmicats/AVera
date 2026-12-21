@@ -801,6 +801,53 @@ export async function fetchStoryScript(
   return ticket ? { ...response, job_id: ticket } : response;
 }
 
+/**
+ * Trigger background story writing for an unwritten film without navigating away.
+ * Calls the deferred story endpoint once so the server starts writing in the background
+ * and registers it in "写作记录".
+ */
+export async function startStoryWriting(
+  id: number,
+  preferredStyle?: string,
+): Promise<{ ok: boolean; pending: boolean; jobId: string; alreadyReady: boolean; error?: string }> {
+  if (demo()) return { ok: true, pending: true, jobId: `demo-${id}`, alreadyReady: false };
+  let style = preferredStyle || '';
+  if (!style) {
+    try {
+      style = window.localStorage.getItem('avera.story.preferred_style') || 'ultimate';
+    } catch {
+      style = 'ultimate';
+    }
+  }
+  const qs = new URLSearchParams({
+    style,
+    regen: '0',
+    auto: '0',
+    voices: '1',
+    previous: '0',
+    read_only: '0',
+    revision: '',
+    deferred: '1',
+  });
+  const res = await transport.request<StoryScriptResp>(`/api/user/story/${id}?${qs}`, {
+    timeoutMs: 30000,
+    cache: 'no-store',
+  });
+  if (res.pending) {
+    return { ok: true, pending: true, jobId: String(res.job_id || ''), alreadyReady: false };
+  }
+  if (res.ok && Array.isArray(res.pages) && res.pages.length > 0 && res.novelized !== false) {
+    return { ok: true, pending: false, jobId: '', alreadyReady: true };
+  }
+  return {
+    ok: false,
+    pending: false,
+    jobId: '',
+    alreadyReady: false,
+    error: res.error || res.warning || '未能启动后台写作，请检查 AI 模型配置后重试。',
+  };
+}
+
 type VoiceStatus = { ok: boolean; job_id?: string; pending?: boolean; detail?: string };
 
 export async function switchChapterVoice(
