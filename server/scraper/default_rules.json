@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "pack_name": "avera-official-default",
-  "version": "2026.12.13.1",
+  "version": "2026.12.20.1",
   "sources": {
     "javdb": {
       "enabled": true,
@@ -62,7 +62,13 @@
       "enabled": true,
       "tier": 2,
       "domains": ["https://www.giga-web.jp"],
-      "route_prefixes": ["GIGA", "THP", "GIGP", "SPSG", "GRET", "GHKR", "GHKO", "GHKP", "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR", "TBSS", "ZEAA", "TBB"],
+      "route_prefixes": [
+        "GIGA", "THP", "THPA", "THZ", "THZA", "GIGP",
+        "SPSA", "SPSB", "SPSC", "SPSD", "SPSE", "SPSF", "SPSG",
+        "GRET", "GHKR", "GHKO", "GHKP", "GHKQ", "GHPM", "GHTK", "GHNU", "GHOV", "GHLS", "GHMT", "GHOR",
+        "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GTRL", "GVRD", "GGTB", "GEXP", "GPTM",
+        "ZMAR", "TBSS", "TBB", "TBW", "ZEAA", "MSZ", "JMSZ", "DHRY", "RYOJ", "MNFC", "HTB", "TNI", "TRE", "TGGP", "TDLN"
+      ],
       "channel": "scraper_proxy",
       "label": "GIGA 官网（Tier 2 厂牌精准路由）"
     },

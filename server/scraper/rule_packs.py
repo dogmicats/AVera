@@ -65,7 +65,15 @@ class RulePackManager:
 
                     # Preserve user settings, including custom domains and priority order.
                     for source_id, config in builtin["sources"].items():
-                        sources.setdefault(source_id, config)
+                        existing_src = sources.setdefault(source_id, config)
+                        # Additively merge newly added built-in brand route_prefixes (e.g. expanded GIGA series)
+                        builtin_pfxs = config.get("route_prefixes")
+                        if isinstance(builtin_pfxs, list) and isinstance(existing_src.get("route_prefixes"), list):
+                            cur_upper = {str(p).upper() for p in existing_src["route_prefixes"]}
+                            for pfx in builtin_pfxs:
+                                if str(pfx).upper() not in cur_upper:
+                                    existing_src["route_prefixes"].append(pfx)
+                                    cur_upper.add(str(pfx).upper())
                     for field, chain in loaded["field_priority"].items():
                         if field != "community_score" and "r18dev" in chain and "avbase" not in chain:
                             chain.insert(chain.index("r18dev"), "avbase")

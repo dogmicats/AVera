@@ -302,20 +302,27 @@ class MetadataTranslator:
         lim = max(1, min(200, int(limit or 30)))
         return self._estimate_cache.get_or_create(
             (lim,), lambda: self._estimate_translate(lim),
-            version=self.db.version("catalog_items", "translation_cache", "app_settings"),
+            version=self.db.version("catalog_items", "catalog_sources", "watch_later", "translation_cache", "app_settings"),
         )
 
     def _estimate_translate(self, lim: int) -> dict[str, Any]:
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
+        eligible_keys = auto_queue_eligible_keys(self.db)
         candidates: list[dict[str, Any]] = []
         eligible_total = 0
         pending_total = 0
         pending_title = 0
         pending_plot = 0
+        excluded_unowned = 0
         with self.db.catalog_db() as conn:
             rows = conn.execute(
                 "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
             )
             for r in rows:
+                if str(r["canonical_key"]) not in eligible_keys:
+                    excluded_unowned += 1
+                    continue
                 t_txt = str(r["title"] or "").strip()
                 p_txt = str(r["plot"] or "").strip()
                 if not t_txt and not p_txt:
@@ -351,6 +358,7 @@ class MetadataTranslator:
             "pending_total": pending_total,
             "pending_title": pending_title,
             "pending_plot": pending_plot,
+            "excluded_unowned": excluded_unowned,
             "cache_entries": cache_entries,
             "batch_count": batch_count,
             "est_tokens": batch_count * 450,
@@ -359,13 +367,18 @@ class MetadataTranslator:
         }
 
     def scan_candidates(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Plan mode: find untranslated items without spending a single LLM token."""
+        """Plan mode: find untranslated owned/wanted items without spending a single LLM token."""
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
+        eligible_keys = auto_queue_eligible_keys(self.db)
         out: list[dict[str, Any]] = []
         with self.db.catalog_db() as conn:
             rows = conn.execute(
                 "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
             ).fetchall()
         for r in rows:
+            if str(r["canonical_key"]) not in eligible_keys:
+                continue
             locked = set(json.loads(r["locked_fields_json"] or "[]"))
             need_fields = []
             if "title" not in locked and needs_translation(r["title"], "title"):

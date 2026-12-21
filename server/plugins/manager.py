@@ -113,6 +113,9 @@ class PluginManager:
         caretaker: Any | None = None,
         proxy_router: Any | None = None,
         sniffer: Any | None = None,
+        scraper: Any | None = None,
+        subtitles: Any | None = None,
+        search_curate: Any | None = None,
     ) -> None:
         self.db = db
         self.plugins_dir = Path(plugins_dir)
@@ -123,6 +126,9 @@ class PluginManager:
         self.caretaker = caretaker
         self.proxy_router = proxy_router
         self.sniffer = sniffer
+        self.scraper = scraper
+        self.subtitles = subtitles
+        self.search_curate = search_curate
         self._loaded_modules: dict[str, Any] = {}
         self._review_pages: dict[str, dict[str, Any]] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
@@ -143,6 +149,10 @@ class PluginManager:
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
         self._wash_filters: list[tuple[str, Any]] = []
+        self._plugin_scraper_sources: dict[str, set[str]] = {}
+        self._plugin_subtitle_providers: dict[str, set[str]] = {}
+        self._plugin_radar_sources: dict[str, set[str]] = {}
+        self._plugin_sniffer_sources: dict[str, set[str]] = {}
 
     def _make_http_client(
         self,
@@ -294,7 +304,16 @@ class PluginManager:
                                                 registration=declared_upgrades.get(key))
 
         def register_download_provider(provider_id: str, handler: Any, *, authorization: str = "qr",
-                                       drivers=(), instructions="", protocols=("magnet", "ed2k")) -> None:
+                                       drivers=(), instructions="", protocols=("magnet", "ed2k"),
+                                       supports_cancel: bool = False, cancel_scope: str = "",
+                                       queue_scope: str = "", queue_stage: str = "") -> None:
+            # Boolean-only legacy hooks do not identify which remote layer would be stopped.
+            if (type(supports_cancel) is not bool or cancel_scope not in ("", "intermediate", "cloud")
+                    or (cancel_scope and not supports_cancel) or not isinstance(queue_scope, str)
+                    or (queue_scope and not _SLUG_RE.fullmatch(queue_scope))
+                    or queue_stage not in ("", "intermediate", "cloud")
+                    or bool(queue_scope) != bool(queue_stage)):
+                raise ValueError("请注明可核对的执行队列及可取消的具体任务层级。")
             if (not isinstance(protocols, (list, tuple)) or not protocols
                     or not all(p in ("magnet", "ed2k") for p in protocols)):
                 raise ValueError("请声明支持的链接类型。")
@@ -315,6 +334,8 @@ class PluginManager:
                 "revision": stamp(plugin_id, provider_id, version, config, code_digest, authorization),
                 "plugin_id": plugin_id, "name": plugin_name or provider_id, "handler": handler,
                 "authorization": authorization, "protocols": tuple(dict.fromkeys(protocols)),
+                "supports_cancel": bool(supports_cancel),
+                "cancel_scope": cancel_scope, "queue_scope": queue_scope, "queue_stage": queue_stage,
                 **({"drivers": list(drivers), "instructions": str(instructions)[:300]} if authorization == "account" else {}),
             }
 
@@ -363,6 +384,20 @@ class PluginManager:
                 user_id=user_id,
             )
 
+        authorized_sources: dict[str, Any] = {}
+
+        def sync_work_source(job_id: str) -> dict[str, Any]:
+            """A plugin's original 'check now' button shares the normal lock and owner."""
+            source = authorized_sources.get(job_id)
+            if (not source or action_user(None) != source.owner or self.caretaker is None
+                    or self._schedule_handlers.get(job_id, {}).get("work_source") is not source):
+                raise PermissionError("请从本人已订阅的来源同步。")
+            from server.ingest.source_health import may_manage
+            if not may_manage(self.db, self, source.owner, job_id):
+                raise PermissionError("来源已改变，请核对订阅设置。")
+            result = self.caretaker.run_job(job_id)
+            return {k: result[k] for k in ("ok", "summary", "affected") if k in result}
+
         def register_schedule(
             job_id: str,
             fn: Any,
@@ -372,6 +407,7 @@ class PluginManager:
             name: str = "",
             description: str = "",
             fix_hint: str = "",
+            work_source: dict | None = None,
         ) -> dict[str, Any]:
             jid = (job_id or "").strip().lower()
             if not _JOB_ID_RE.match(jid):
@@ -392,6 +428,13 @@ class PluginManager:
                 "description": (description or f"由插件 {plugin_id} 注册的定时任务")[:240],
                 "fix_hint": (fix_hint or f"检查插件 {plugin_id} 配置或在管家面板重试。")[:200],
             }
+            existing = self._schedule_handlers.get(jid)
+            if existing and (work_source is not None or existing.get("work_source")):
+                raise ValueError("该任务已绑定其他来源。")
+            if work_source is not None:
+                from server.ingest.source_snapshot import declaration
+                entry["work_source"] = declaration(plugin_id, jid, version, code_digest, config, work_source)
+                authorized_sources[jid] = entry["work_source"]
             self._schedule_handlers[jid] = entry
             if self.caretaker is not None:
                 self.caretaker.register_plugin_job(
@@ -459,6 +502,7 @@ class PluginManager:
             channel: str = "direct",
         ) -> list[dict[str, Any]]:
             """Generic RSS 2.0 / Atom XML feed reader for external subscription-source plugins."""
+            import html as html_lib
             import xml.etree.ElementTree as ET
             from server.db.canonical import normalize_number
 
@@ -473,7 +517,7 @@ class PluginManager:
             root = ET.fromstring(raw_xml.encode("utf-8", errors="ignore"))
             num_re = re.compile(number_regex, re.I) if (number_regex or "").strip() else None
             mag_re = re.compile(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s\"'<>]*", re.I)
-            ed2k_re = re.compile(r"ed2k://\|file\|[^\s\"'<>]+", re.I)
+            ed2k_re = re.compile(r"ed2k://\|file\|[^|\"'<>\r\n]+\|\d+\|[A-Fa-f0-9]{32}\|/?", re.I)
 
             def _txt(el: Any, *tags: str) -> str:
                 for tg in tags:
@@ -492,16 +536,19 @@ class PluginManager:
             items_out: list[dict[str, Any]] = []
             for el in nodes:
                 title = _txt(el, "title")
-                desc = _txt(el, "description", "summary", "content")
+                desc = _txt(el, "description", "summary", "content", "encoded")
+                encoded = _txt(el, "encoded")
                 link = _txt(el, "link")
-                if not link:
-                    for sub in el:
-                        if (sub.tag == "link" or sub.tag.endswith("}link")) and sub.attrib.get("href"):
-                            link = str(sub.attrib.get("href") or "").strip()
-                            break
+                enclosures: list[str] = []
+                for sub in el:
+                    tag_local = sub.tag.split("}")[-1]
+                    if not link and tag_local == "link" and sub.attrib.get("href"):
+                        link = str(sub.attrib.get("href") or "").strip()
+                    elif tag_local == "enclosure" and sub.attrib.get("url"):
+                        enclosures.append(str(sub.attrib.get("url") or "").strip())
                 guid = _txt(el, "guid", "id") or link or title
                 pub = _txt(el, "pubDate", "published", "updated")
-                hay = f"{title} {desc} {link}"
+                hay = html_lib.unescape(f"{title} {desc} {encoded} {link} {' '.join(enclosures)}")
                 matched_num = ""
                 if num_re is not None:
                     m = num_re.search(hay)
@@ -591,6 +638,152 @@ class PluginManager:
                         ent["is_uncensored"] |= bool(marks & {"无码", "流出"})
             return out
 
+        def register_scraper_source(
+            source_id: str,
+            fetch_fn: Any,
+            *,
+            label: str = "",
+            tier: int = 1,
+            applies_to: Any = None,
+        ) -> None:
+            sid = str(source_id or "").strip()
+            if not _SLUG_RE.fullmatch(sid) or not callable(fetch_fn):
+                raise ValueError("刮削来源需要有效的 source_id（小写字母/数字/连字符）与 fetch_fn")
+            if self.scraper is None:
+                return
+            existing = self.scraper._adapters.get(sid)
+            if existing is not None and not getattr(existing, "is_plugin", False):
+                raise ValueError(f"不能覆盖内置刮削来源：{sid}")
+            from server.scraper.adapters import BaseScraperAdapter, ScrapedRawRecord
+
+            class _PluginScraperAdapter(BaseScraperAdapter):
+                is_plugin = True
+
+                def __init__(self_ad) -> None:
+                    super().__init__(self.scraper.rules, self.scraper.proxy_router)
+                    self_ad.source_id = sid
+                    self_ad.tier = max(0, min(2, int(tier)))
+                    self_ad.label = str(label or plugin_name or sid).strip()
+                    self_ad.plugin_id = plugin_id
+
+                def source_config(self_ad) -> dict[str, Any]:
+                    return {"enabled": True, "tier": self_ad.tier, "channel": "plugin", "label": self_ad.label}
+
+                def is_enabled(self_ad) -> bool:
+                    return True
+
+                def applies_to(self_ad, canonical_key: str) -> bool:
+                    if callable(applies_to):
+                        return bool(applies_to(canonical_key))
+                    return True
+
+                def fetch(self_ad, canonical_key: str) -> ScrapedRawRecord | None:
+                    res = fetch_fn(canonical_key)
+                    if res is None:
+                        return None
+                    if isinstance(res, ScrapedRawRecord):
+                        if not res.source_id:
+                            res.source_id = sid
+                        if not res.canonical_key:
+                            res.canonical_key = canonical_key
+                        return res
+                    if isinstance(res, dict):
+                        if not any(res.values()):
+                            return None
+                        payload = dict(res)
+                        payload["source_id"] = sid
+                        payload.setdefault("canonical_key", canonical_key)
+                        payload.setdefault("number", canonical_key)
+                        return ScrapedRawRecord.from_dict(payload)
+                    return None
+
+            self.scraper.register_adapter(_PluginScraperAdapter())
+            self._plugin_scraper_sources.setdefault(plugin_id, set()).add(sid)
+
+        def register_subtitle_provider(
+            provider_id: str,
+            search_fn: Any,
+            download_fn: Any,
+            *,
+            name: str = "",
+            note: str = "",
+            daily_quota: bool = False,
+        ) -> None:
+            pid_sub = str(provider_id or "").strip()
+            if not _SLUG_RE.fullmatch(pid_sub) or not callable(search_fn) or not callable(download_fn):
+                raise ValueError("字幕来源需要有效的 provider_id、search_fn 与 download_fn")
+            if self.subtitles is None:
+                return
+            existing = self.subtitles.providers.get(pid_sub)
+            if existing is not None and not getattr(existing, "is_plugin", False):
+                raise ValueError(f"不能覆盖内置字幕来源：{pid_sub}")
+            from server.ai.subtitle_providers import SubtitleCandidate, SubtitleProvider
+
+            class _PluginSubtitleProvider(SubtitleProvider):
+                is_plugin = True
+
+                def __init__(self_sub) -> None:
+                    super().__init__(proxy_router=self.proxy_router)
+                    self_sub.provider_id = pid_sub
+                    self_sub.display_name = str(name or plugin_name or pid_sub).strip()
+                    self_sub.note = str(note or "由已启用插件提供").strip()
+                    self_sub.daily_quota = bool(daily_quota)
+                    self_sub.plugin_id = plugin_id
+
+                def search(self_sub, query: str) -> list[SubtitleCandidate]:
+                    raw = search_fn(query) or []
+                    out_cands: list[SubtitleCandidate] = []
+                    for entry in raw:
+                        if isinstance(entry, SubtitleCandidate):
+                            out_cands.append(entry)
+                        elif isinstance(entry, dict):
+                            ref_obj = entry.get("ref_payload")
+                            if not isinstance(ref_obj, dict):
+                                ref_obj = {"ref": entry.get("ref") or entry.get("url") or entry.get("id") or ""}
+                            out_cands.append(
+                                SubtitleCandidate(
+                                    provider=pid_sub,
+                                    name=str(entry.get("name") or query).strip(),
+                                    lang=str(entry.get("lang") or "中文").strip(),
+                                    ext=str(entry.get("ext") or "srt").strip().lstrip("."),
+                                    note=str(entry.get("note") or "").strip(),
+                                    site_duration=float(entry.get("site_duration") or 0.0),
+                                    ref_payload=ref_obj,
+                                )
+                            )
+                    return out_cands
+
+                def download(self_sub, ref_payload: dict[str, Any]) -> bytes:
+                    data = download_fn(dict(ref_payload or {}))
+                    if isinstance(data, str):
+                        return data.encode("utf-8")
+                    if isinstance(data, (bytes, bytearray)):
+                        return bytes(data)
+                    raise ValueError("插件字幕下载必须返回 bytes 或文本")
+
+            self.subtitles.providers.register(_PluginSubtitleProvider())
+            self._plugin_subtitle_providers.setdefault(plugin_id, set()).add(pid_sub)
+
+        def register_radar_source(source_id: str, fetch_actor_fn: Any, *, name: str = "") -> None:
+            sid = str(source_id or "").strip()
+            if not _SLUG_RE.fullmatch(sid) or not callable(fetch_actor_fn):
+                raise ValueError("追更来源需要有效的 source_id 与 fetch_actor_fn")
+            if self.search_curate is None:
+                return
+            self.search_curate.register_plugin_radar_source(sid, fetch_actor_fn, name=name or plugin_name or sid)
+            self._plugin_radar_sources.setdefault(plugin_id, set()).add(sid)
+
+        def register_sniffer_source(source_id: str, sniff_fn: Any, *, name: str = "") -> None:
+            sid = str(source_id or "").strip()
+            if not _SLUG_RE.fullmatch(sid) or not callable(sniff_fn):
+                raise ValueError("资源嗅探来源需要有效的 source_id 与 sniff_fn")
+            if sid in ("javdb", "javbus", "sukebei"):
+                raise ValueError(f"不能覆盖内置嗅探来源：{sid}")
+            if self.sniffer is None:
+                return
+            self.sniffer.register_plugin_sniffer(sid, sniff_fn, name=name or plugin_name or sid)
+            self._plugin_sniffer_sources.setdefault(plugin_id, set()).add(sid)
+
         return SimpleNamespace(
             plugin_id=plugin_id,
             config=dict(config),
@@ -618,10 +811,15 @@ class PluginManager:
             on_event=on_event,
             ingest_pool=ingest_pool,
             register_schedule=register_schedule,
+            sync_work_source=sync_work_source,
             get_http_client=get_http_client,
             get_resources=get_resources,
             register_content_type=register_content_type,
             register_wash_filter=register_wash_filter,
+            register_scraper_source=register_scraper_source,
+            register_subtitle_provider=register_subtitle_provider,
+            register_radar_source=register_radar_source,
+            register_sniffer_source=register_sniffer_source,
         )
 
     @staticmethod
@@ -700,6 +898,7 @@ class PluginManager:
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
+        self._clear_plugin_sources()
         clear_all_custom_content_types()
 
         now = utc_now_iso()
@@ -912,7 +1111,7 @@ class PluginManager:
 
     def list_schedules(self) -> list[dict[str, Any]]:
         return [
-            {k: v for k, v in entry.items() if k != "fn"}
+            {k: v for k, v in entry.items() if k not in ("fn", "work_source")}
             for entry in self._schedule_handlers.values()
         ]
 
@@ -924,10 +1123,13 @@ class PluginManager:
     def has_schedule(self, job_id: str) -> bool:
         return job_id in self._schedule_handlers
 
-    def run_schedule(self, job_id: str) -> dict[str, Any]:
+    def run_schedule(self, job_id: str, *, stop_event=None) -> dict[str, Any]:
         entry = self._schedule_handlers.get(job_id)
         if not entry:
             raise FileNotFoundError(f"插件定时任务 {job_id} 未注册或未加载")
+        if entry.get("work_source"):
+            from server.ingest.source_sync import run_schedule
+            return run_schedule(self, entry, stop=stop_event)
         res = entry["fn"]()
         if isinstance(res, dict):
             return res
@@ -980,10 +1182,14 @@ class PluginManager:
             name: str = "",
             description: str = "",
             fix_hint: str = "",
+            work_source: dict | None = None,
         ) -> dict[str, Any]:
             j = (jid or "").strip().lower()
             if not _JOB_ID_RE.match(j) or j in _BUILTIN_JOB_IDS:
                 raise ValueError(f"非法或冲突的定时任务 ID：{jid!r}")
+            if work_source is not None:
+                from server.ingest.source_snapshot import declaration
+                declaration(pid, j, manifest["version"], "", {}, work_source)
             sandbox_schedules[j] = {
                 "job_id": j,
                 "fn": fn,
@@ -1047,6 +1253,7 @@ class PluginManager:
             on_event=_sb_on_event,
             ingest_pool=_sb_ingest_pool,
             register_schedule=_sb_register_schedule,
+            sync_work_source=lambda *_a, **_kw: {"ok": False, "summary": "预览不会更新真实订阅。"},
             get_http_client=lambda channel="scraper_proxy", **kw: self._make_http_client(channel=channel, **kw),
             get_resources=_sb_get_resources,
             register_content_type=lambda spec: {"ok": True, "sandbox": True, "spec": spec},
@@ -1139,6 +1346,28 @@ class PluginManager:
         self._wash_filters = [p for p in self._wash_filters if p[0] != pid]
         self._event_hooks = {name: [p for p in entries if p[0] != pid]
                              for name, entries in self._event_hooks.items()}
+        self._clear_plugin_sources(pid)
+
+    def _clear_plugin_sources(self, pid: str | None = None) -> None:
+        pids = [pid] if pid is not None else list(
+            set(self._plugin_scraper_sources)
+            | set(self._plugin_subtitle_providers)
+            | set(self._plugin_radar_sources)
+            | set(self._plugin_sniffer_sources)
+        )
+        for p in pids:
+            for sid in self._plugin_scraper_sources.pop(p, ()):
+                if self.scraper is not None:
+                    self.scraper.unregister_adapter(sid)
+            for sid in self._plugin_subtitle_providers.pop(p, ()):
+                if self.subtitles is not None:
+                    self.subtitles.providers.unregister(sid)
+            for sid in self._plugin_radar_sources.pop(p, ()):
+                if self.search_curate is not None:
+                    self.search_curate.unregister_plugin_radar_source(sid)
+            for sid in self._plugin_sniffer_sources.pop(p, ()):
+                if self.sniffer is not None:
+                    self.sniffer.unregister_plugin_sniffer(sid)
 
     def removed_plugins(self):
         with self.db.user_db() as conn:

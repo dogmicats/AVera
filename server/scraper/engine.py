@@ -79,6 +79,7 @@ class ScraperEngine:
         self.breaker = SourceCircuitBreaker(db)
         self.affix = AffixLearner(db)
         self.normalizer = CanonicalNormalizer(rules)
+        self.mirrors: Any = None
         if adapters is not None:
             self._adapters = {a.source_id: a for a in adapters}
         else:
@@ -87,6 +88,9 @@ class ScraperEngine:
 
     def register_adapter(self, adapter: BaseScraperAdapter) -> None:
         self._adapters[adapter.source_id] = adapter
+
+    def unregister_adapter(self, source_id: str) -> None:
+        self._adapters.pop(source_id, None)
 
     def _get_cached_raw(self, source_id: str, canonical_key: str) -> ScrapedRawRecord | None:
         now = utc_now_iso()
@@ -134,6 +138,88 @@ class ScraperEngine:
         )
         return records, errors
 
+    def _load_learned_giga_prefixes(self) -> set[str]:
+        """Load dynamically learned GIGA prefixes from user.db:app_settings (zero hardcoded maintenance)."""
+        cached = getattr(self, "_learned_giga_prefixes_cache", None)
+        if cached is not None:
+            return cached
+        learned: set[str] = set()
+        try:
+            with self.db.user_db() as uconn:
+                row = uconn.execute(
+                    "SELECT value_json FROM app_settings WHERE key='learned_giga_prefixes_v1'"
+                ).fetchone()
+            if row and row[0]:
+                arr = json.loads(row[0])
+                if isinstance(arr, list):
+                    learned = {str(p).strip().upper() for p in arr if re.fullmatch(r"[A-Za-z]{2,6}", str(p).strip())}
+        except Exception:
+            learned = set()
+        self._learned_giga_prefixes_cache = learned
+        return learned
+
+    def _learn_giga_prefix(self, canonical_key: str) -> str:
+        """Persist a newly discovered GIGA prefix so future works in that series hit GIGA Official on Pass 1."""
+        m = re.match(r"^([A-Za-z]{2,6})-\d+", (canonical_key or "").strip())
+        if not m:
+            return ""
+        pfx = m.group(1).upper()
+        learned = set(self._load_learned_giga_prefixes())
+        if pfx in learned:
+            return pfx
+        learned.add(pfx)
+        self._learned_giga_prefixes_cache = learned
+        try:
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                    ("learned_giga_prefixes_v1", json.dumps(sorted(learned), ensure_ascii=False), utc_now_iso()),
+                )
+        except Exception:
+            pass
+        return pfx
+
+    def _is_giga_studio(self, studio: str) -> bool:
+        s = (studio or "").strip()
+        return bool(s and re.search(r"(?<![a-z])giga(?![a-z])|ギガ", s, re.I))
+
+    def _detect_hint_sources(self, library_key: str = "", file_path: str = "") -> set[str]:
+        """Infer brand-routed source hints from library name/path so future studio prefixes work automatically."""
+        hints: set[str] = set()
+        fp = (file_path or "").replace("\\", "/")
+        if fp and re.search(r"(?:^|/)giga(?:/|$)", fp, re.I):
+            hints.add("giga")
+        if library_key and "giga" not in hints:
+            try:
+                with self.db.catalog_db() as conn:
+                    row = conn.execute(
+                        "SELECT name, root_path FROM libraries WHERE library_key = ?",
+                        (library_key,),
+                    ).fetchone()
+                if row:
+                    hay = f"{row['name'] or ''} {row['root_path'] or ''}"
+                    if re.search(r"(?<![a-z])giga(?![a-z])", hay, re.I):
+                        hints.add("giga")
+            except Exception:
+                pass
+        return hints
+
+    def _is_niche_brand_code(self, canonical_key: str, hint_sources: set[str] | None = None) -> bool:
+        """True for niche/brand-routed codes (GIGA, FC2, uncensored, amateur) that general JAV indexes often omit."""
+        if hint_sources and "giga" in hint_sources:
+            return True
+        ck = (canonical_key or "").upper()
+        if re.match(r"^(?:FC2-|\d{6}[-_]\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|TOKYOHOT|HEYZO)", ck):
+            return True
+        giga_ad = self._adapters.get("giga")
+        if giga_ad is not None and giga_ad.applies_to(ck):
+            return True
+        mg_ad = self._adapters.get("mgstage")
+        if mg_ad is not None and mg_ad.applies_to(ck):
+            return True
+        return False
+
     def fetch_sources_with_telemetry(
         self,
         canonical_key: str,
@@ -142,12 +228,17 @@ class ScraperEngine:
         use_cache: bool = True,
         cache_results: bool = True,
         only_sources: list[str] | None = None,
+        hint_sources: set[str] | None = None,
     ) -> tuple[dict[str, ScrapedRawRecord], dict[str, str], list[dict[str, Any]]]:
         """Query enabled, healthy adapters respecting circuit breaker & brand routing with live telemetry."""
         records: dict[str, ScrapedRawRecord] = {}
         errors: dict[str, str] = {}
         telemetry: list[dict[str, Any]] = []
         to_fetch: list[tuple[str, BaseScraperAdapter]] = []
+        hinted = set(hint_sources or ())
+        pfx_m = re.match(r"^([A-Za-z]{2,6})-\d+", (canonical_key or "").strip())
+        if pfx_m and pfx_m.group(1).upper() in self._load_learned_giga_prefixes():
+            hinted.add("giga")
 
         for src_id, adapter in self._adapters.items():
             if only_sources and src_id not in only_sources:
@@ -157,7 +248,8 @@ class ScraperEngine:
             # Installing the optional index explicitly enables offline lookup,
             # independently of the network adapter and its circuit breaker.
             local = src_id == "r18dev" and self.r18.ready
-            if (not local and not adapter.is_enabled()) or not adapter.applies_to(canonical_key):
+            is_hinted = src_id in hinted
+            if (not local and not adapter.is_enabled()) or (not is_hinted and not adapter.applies_to(canonical_key)):
                 continue
             if local:
                 started = time.perf_counter()
@@ -205,7 +297,10 @@ class ScraperEngine:
         def _run_one(src_id: str, adapter: BaseScraperAdapter) -> tuple[str, BaseScraperAdapter, Any, int, Exception | None]:
             t0 = time.perf_counter()
             try:
-                rec = adapter.fetch(canonical_key)
+                if src_id in hinted and src_id == "giga":
+                    rec = adapter.fetch(canonical_key, force_apply=True)  # type: ignore[call-arg]
+                else:
+                    rec = adapter.fetch(canonical_key)
                 return src_id, adapter, rec, int(round((time.perf_counter() - t0) * 1000)), None
             except Exception as exc:
                 return src_id, adapter, None, int(round((time.perf_counter() - t0) * 1000)), exc
@@ -221,6 +316,7 @@ class ScraperEngine:
                 for fut in as_completed(futs):
                     results.append(fut.result())
 
+        silent_miss_sources: list[str] = []
         for src_id, adapter, rec, latency_ms, exc in results:
             channel = str(adapter.source_config().get("channel") or "scraper_proxy")
             if exc is None:
@@ -239,6 +335,8 @@ class ScraperEngine:
                     })
                 else:
                     errors[src_id] = "未命中该番号"
+                    if src_id != "metatube":
+                        silent_miss_sources.append(src_id)
                     telemetry.append({
                         "source_id": src_id,
                         "tier": adapter.tier,
@@ -251,6 +349,8 @@ class ScraperEngine:
                 failure = self.breaker.record_failure(
                     src_id, str(exc), immediate_trip=bool(getattr(exc, "is_cloudflare", False))
                 )
+                if self._transport is None and self.mirrors is not None and failure.get("state") == "tripped":
+                    self.mirrors.trigger_auto_failover_async(src_id, rules=self.rules, breaker=self.breaker)
                 errors[src_id] = str(exc)
                 telemetry.append({
                     "source_id": src_id,
@@ -262,7 +362,9 @@ class ScraperEngine:
                     "error": str(exc),
                 })
             else:
-                self.breaker.record_failure(src_id, str(exc), immediate_trip=False)
+                failure = self.breaker.record_failure(src_id, str(exc), immediate_trip=False)
+                if self._transport is None and self.mirrors is not None and failure.get("state") == "tripped":
+                    self.mirrors.trigger_auto_failover_async(src_id, rules=self.rules, breaker=self.breaker)
                 errors[src_id] = str(exc)
                 telemetry.append({
                     "source_id": src_id,
@@ -274,18 +376,114 @@ class ScraperEngine:
                     "error": str(exc),
                 })
 
+        # Studio-triggered 2nd-pass for newly rolled-over GIGA prefixes outside GIGA folders:
+        # if Pass 1 hit a general source whose studio is GIGA/ギガ and GIGA Official didn't run yet,
+        # query GIGA Official once and learn the new prefix on hit (zero hardcoded list maintenance).
+        giga_ad = self._adapters.get("giga")
+        if (
+            records
+            and "giga" not in records
+            and "giga" not in errors
+            and giga_ad is not None
+            and (not only_sources or "giga" in only_sources)
+            and giga_ad.tier in tiers
+            and giga_ad.is_enabled()
+            and self.breaker.is_available("giga")
+            and any(self._is_giga_studio(r.studio) for r in records.values())
+        ):
+            hinted.add("giga")
+            t_g0 = time.perf_counter()
+            try:
+                g_rec = giga_ad.fetch(canonical_key, force_apply=True)  # type: ignore[call-arg]
+                g_ms = int(round((time.perf_counter() - t_g0) * 1000))
+                if g_rec is not None:
+                    self.breaker.record_success("giga")
+                    if cache_results:
+                        self._save_cached_raw(g_rec)
+                    records["giga"] = g_rec
+                    self._learn_giga_prefix(canonical_key)
+                    telemetry.append({
+                        "source_id": "giga",
+                        "tier": giga_ad.tier,
+                        "channel": str(giga_ad.source_config().get("channel") or "scraper_proxy"),
+                        "status": "hit",
+                        "from_cache": False,
+                        "latency_ms": g_ms,
+                    })
+                else:
+                    errors["giga"] = "未命中该番号"
+            except Exception as exc:
+                errors["giga"] = str(exc)
+
+        # Peer-confirmed silent-miss detection: if other sources found this work, a source that
+        # repeatedly returns empty HTTP 200 likely changed its domain or HTML layout.
+        # IMPORTANT: Do NOT penalize general JAV sources for missing niche/brand-routed codes
+        # (GIGA / FC2 / uncensored / amateur) that only specialist or archival sites carry.
+        if records and silent_miss_sources and not self._is_niche_brand_code(canonical_key, hinted):
+            for src_id in silent_miss_sources:
+                miss_info = self.breaker.record_silent_miss(src_id)
+                if miss_info.get("suspect_changed"):
+                    errors[src_id] = str(miss_info.get("last_error") or "可能换了网址或页面改版")
+                    for entry in telemetry:
+                        if entry.get("source_id") == src_id and entry.get("status") == "miss":
+                            entry["status"] = "suspect_changed"
+                            entry["error"] = errors[src_id]
+                            break
+
         return records, errors, telemetry
+
+    def _collect_cover_candidates(
+        self,
+        merged: Any,
+        records: dict[str, ScrapedRawRecord],
+    ) -> list[str]:
+        """Build an ordered, deduplicated cross-source cover relay list so 403/timeout on one host silently falls back."""
+        prio = self.rules.active.get("field_priority") or {}
+        placeholders = self.rules.active.get("placeholder_image_patterns") or []
+        from server.scraper.cropper import select_best_image_url
+
+        ordered: list[str] = []
+        # Relay all HD landscape fanart URLs across hit sources BEFORE falling back to poster URLs,
+        # so a 403 on the primary image host still yields a full-res landscape fanart + face-cropped poster.
+        if getattr(merged, "fanart_url", "").startswith(("http://", "https://")):
+            ordered.append(merged.fanart_url)
+        fanart_chain = list(dict.fromkeys([*(prio.get("fanart_url") or []), *records.keys()]))
+        for sid in fanart_chain:
+            rec = records.get(sid)
+            u = getattr(rec, "fanart_url", "") if rec else ""
+            if u and u.startswith(("http://", "https://")) and u not in ordered:
+                if select_best_image_url([u], placeholders):
+                    ordered.append(u)
+        if getattr(merged, "poster_url", "").startswith(("http://", "https://")) and merged.poster_url not in ordered:
+            ordered.append(merged.poster_url)
+        poster_chain = list(dict.fromkeys([*(prio.get("poster_url") or []), *records.keys()]))
+        for sid in poster_chain:
+            rec = records.get(sid)
+            u = getattr(rec, "poster_url", "") if rec else ""
+            if u and u.startswith(("http://", "https://")) and u not in ordered:
+                if select_best_image_url([u], placeholders):
+                    ordered.append(u)
+        return ordered
 
     def _download_and_crop_cover(
         self,
         canonical_key: str,
         fanart_url: str,
         poster_url: str,
+        *,
+        backup_urls: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Download high-res cover via ProxyRouter + Referer and run face-aware smart_crop_poster."""
         if not self.assets_dir or self._transport is not None:
             return None
-        urls = [u for u in (fanart_url, poster_url) if u and u.startswith(("http://", "https://"))]
+        raw_list = list(backup_urls) if backup_urls else [fanart_url, poster_url]
+        for u in (fanart_url, poster_url):
+            if u and u not in raw_list:
+                raw_list.append(u)
+        urls = list(dict.fromkeys(
+            u for u in raw_list
+            if u and u.startswith(("http://", "https://"))
+        ))
         if not urls:
             return None
 
@@ -462,14 +660,19 @@ class ScraperEngine:
             )
 
         t_start = time.perf_counter()
+        hint_sources = self._detect_hint_sources(library_key=library_key, file_path=file_path)
         records, errors, telemetry = self.fetch_sources_with_telemetry(
-            ck, use_cache=use_cache, only_sources=only_sources
+            ck, use_cache=use_cache, only_sources=only_sources, hint_sources=hint_sources,
         )
         if not records:
-            healthy_miss_sources = [sid for sid, err in errors.items() if err == "未命中该番号"]
+            healthy_miss_sources = [
+                sid for sid, err in errors.items()
+                if err == "未命中该番号" and not self.breaker.is_suspect_changed(sid)
+            ]
             blocked_sources = [
                 sid for sid, err in errors.items()
-                if any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out"))
+                if self.breaker.is_suspect_changed(sid)
+                or any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out", "改版"))
             ]
             # Only classify as SOURCES_BLOCKED when NO healthy source completed a normal lookup
             if blocked_sources and not healthy_miss_sources:
@@ -527,7 +730,10 @@ class ScraperEngine:
         poster_to_save = merged.poster_url
         fanart_to_save = merged.fanart_url
         if persist:
-            poster_crop = self._download_and_crop_cover(ck, merged.fanart_url, merged.poster_url)
+            cover_candidates = self._collect_cover_candidates(merged, records)
+            poster_crop = self._download_and_crop_cover(
+                ck, merged.fanart_url, merged.poster_url, backup_urls=cover_candidates,
+            )
             if poster_crop and poster_crop.get("output_path"):
                 poster_to_save = str(poster_crop["output_path"])
                 fanart_to_save = str(poster_crop.get("raw_fanart_path") or merged.fanart_url)

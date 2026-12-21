@@ -205,6 +205,11 @@ class RecycleBatchPayload(BaseModel):
     reason: str = "quality_upgrade"
 
 
+class RemoveItemSourcePayload(BaseModel):
+    mode: Literal["record_only", "recycle_file"] = "record_only"
+    confirmed: bool = False
+
+
 def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, Any]:
     try:
         return ctx.llm.update_config(payload.model_dump(exclude_none=True)).masked_dict()
@@ -321,9 +326,30 @@ def build_m2_router() -> APIRouter:
                 "consecutive_failures": int((health_by_source.get(sid) or {}).get("consecutive_failures") or 0),
                 "cooldown_remaining_sec": int((health_by_source.get(sid) or {}).get("cooldown_remaining_sec") or 0),
                 "last_error": str((health_by_source.get(sid) or {}).get("last_error") or ""),
+                "suspect_changed": bool((health_by_source.get(sid) or {}).get("suspect_changed", False)),
+                "is_plugin": False,
             }
             for sid, cfg in src_map.items()
         ]
+        for sid, adapter in ctx.scraper._adapters.items():
+            if sid in src_map or not getattr(adapter, "is_plugin", False):
+                continue
+            h = health_by_source.get(sid) or {}
+            source_meta.append({
+                "source_id": sid,
+                "label": str(getattr(adapter, "label", "") or sid),
+                "tier": int(getattr(adapter, "tier", 1)),
+                "channel": "plugin",
+                "enabled": True,
+                "domains": [],
+                "route_prefixes": [],
+                "state": str(h.get("state") or "healthy"),
+                "consecutive_failures": int(h.get("consecutive_failures") or 0),
+                "cooldown_remaining_sec": int(h.get("cooldown_remaining_sec") or 0),
+                "last_error": str(h.get("last_error") or ""),
+                "suspect_changed": bool(h.get("suspect_changed", False)),
+                "is_plugin": True,
+            })
         return {
             "rule_pack_version": ctx.rule_packs.active.get("version", ""),
             "configured_sources": list(src_map.keys()),
@@ -364,6 +390,8 @@ def build_m2_router() -> APIRouter:
             res = ctx.rule_packs.hot_reload(pack)
         except RulePackValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.domains is not None or payload.enabled:
+            ctx.scraper.breaker.reset(source_id)
         return {"ok": True, "source_id": source_id, "source": entry, "rule_pack": res}
 
     @router.put("/scraper/field-priority")
@@ -783,6 +811,27 @@ def build_m2_router() -> APIRouter:
             media_type="text/plain; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="avera-redundant-cleanup.txt"'},
         )
+
+    @router.post("/items/{item_id}/sources/{source_id}/remove")
+    def remove_item_source(
+        item_id: int,
+        source_id: int,
+        payload: RemoveItemSourcePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.quality.remove_item_source(
+                item_id, source_id, mode=payload.mode, confirmed=payload.confirmed
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if res.get("removed"):
+            _refresh_catalog(ctx, [str(res.get("canonical_key") or "")])
+            ctx._home_snapshot_cache.clear()
+        return res
 
     @router.post("/quality/recycle")
     def quality_recycle(

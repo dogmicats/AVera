@@ -117,13 +117,17 @@ class CanonicalNormalizer:
         field_sources: dict[str, str] = {}
         fallback_sub: dict[str, dict[str, str]] = {}
 
+        def source_chain(field_name: str) -> list[str]:
+            # Always append dynamically registered/plugin sources not listed in default_rules.json.
+            return list(dict.fromkeys([*(prio.get(field_name) or []), *records_by_source.keys()]))
+
         def pick_scalar(
             field_name: str,
             default: Any = "",
             *,
             transform: Callable[[Any], Any] | None = None,
         ) -> Any:
-            chain = prio.get(field_name) or list(records_by_source.keys())
+            chain = source_chain(field_name)
             preferred_head = chain[0] if chain else ""
             for src_id in chain:
                 rec = records_by_source.get(src_id)
@@ -187,12 +191,12 @@ class CanonicalNormalizer:
         # Stage 3: High-res image selection excluding placeholder/now_printing images
         poster_candidates = [
             records_by_source[s].poster_url
-            for s in (prio.get("poster_url") or list(records_by_source.keys()))
+            for s in source_chain("poster_url")
             if s in records_by_source and records_by_source[s].poster_url
         ]
         fanart_candidates = [
             records_by_source[s].fanart_url
-            for s in (prio.get("fanart_url") or list(records_by_source.keys()))
+            for s in source_chain("fanart_url")
             if s in records_by_source and records_by_source[s].fanart_url
         ]
         poster_url = select_best_image_url(poster_candidates, placeholders)
@@ -202,7 +206,7 @@ class CanonicalNormalizer:
         # (ZERO count cap, ZERO 3x multi-site bloat!).
         stills_all: list[str] = []
         best_still_lists: list[list[str]] = []
-        for s in (prio.get("extrafanart") or list(records_by_source.keys())):
+        for s in source_chain("extrafanart"):
             rec = records_by_source.get(s)
             if not rec or not rec.extrafanart:
                 continue
@@ -227,7 +231,7 @@ class CanonicalNormalizer:
 
         # Stage 5: Combine and denoise tags + Tier 2 brand-specific giga_tags
         raw_tags: list[str] = []
-        for s in (prio.get("tags") or list(records_by_source.keys())):
+        for s in source_chain("tags"):
             rec = records_by_source.get(s)
             if rec:
                 raw_tags.extend(rec.tags)
@@ -241,7 +245,7 @@ class CanonicalNormalizer:
 
         # Trailers: non-geo-blocked sources prioritized over DMM
         trailers: list[str] = []
-        for s in (prio.get("trailer_urls") or list(records_by_source.keys())):
+        for s in source_chain("trailer_urls"):
             rec = records_by_source.get(s)
             if not rec:
                 continue

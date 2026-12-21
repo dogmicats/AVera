@@ -45,7 +45,13 @@ class FieldRegistry:
             FieldSpec(
                 "giga_tags",
                 2,
-                route_prefixes=("GIGA", "THP", "GIGP", "SPSG", "GRET", "GHKR", "GHKO", "GHKP", "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR", "TBSS", "ZEAA", "TBB"),
+                route_prefixes=(
+                    "GIGA", "THP", "THPA", "THZ", "THZA", "GIGP",
+                    "SPSA", "SPSB", "SPSC", "SPSD", "SPSE", "SPSF", "SPSG",
+                    "GRET", "GHKR", "GHKO", "GHKP", "GHKQ", "GHPM", "GHTK", "GHNU", "GHOV", "GHLS", "GHMT", "GHOR",
+                    "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GTRL", "GVRD", "GGTB", "GEXP", "GPTM",
+                    "ZMAR", "TBSS", "TBB", "TBW", "ZEAA", "MSZ", "JMSZ", "DHRY", "RYOJ", "MNFC", "HTB", "TNI", "TRE", "TGGP", "TDLN",
+                ),
                 description="GIGA 官网细粒度标签（仅按厂牌前缀触发）",
             ),
             FieldSpec("trailer_urls", 2, description="多源预告片流地址（默认隐藏开关控制）"),

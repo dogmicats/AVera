@@ -527,11 +527,13 @@ class TriageInboxService:
             purged_inbox = 0
             with self.db.catalog_db() as conn:
                 rows = conn.execute(
-                    "SELECT id, file_path FROM scrape_triage_inbox WHERE status IN ('red', 'yellow')"
+                    "SELECT t.id,t.file_path,l.root_path FROM scrape_triage_inbox t "
+                    "LEFT JOIN libraries l ON l.library_key=t.library_key AND l.provider IN ('local','strm') "
+                    "WHERE t.status IN ('red', 'yellow')"
                 ).fetchall()
                 for r in rows:
                     fp = str(r["file_path"] or "")
-                    if fp and is_sidecar_video_file(Path(fp)):
+                    if fp and is_sidecar_video_file(Path(fp), r["root_path"]):
                         conn.execute(
                             "UPDATE scrape_triage_inbox SET status='ignored', updated_at=? WHERE id=?",
                             (now, int(r["id"])),

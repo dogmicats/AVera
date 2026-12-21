@@ -628,6 +628,90 @@ class QualityVersionManager:
             "recoverable": True,
         }
 
+    def remove_item_source(
+        self,
+        item_id: int,
+        source_id: int,
+        *,
+        mode: str = "record_only",
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Manually remove a single version/source of a work (record-only or recycle file)."""
+        if not confirmed:
+            raise ValueError("移除版本必须显式二次确认（confirmed=true）。")
+        if mode not in ("record_only", "recycle_file"):
+            raise ValueError("不支持的删除模式。")
+
+        with self.db.catalog_db() as conn:
+            src = conn.execute(
+                "SELECT cs.*, ci.canonical_key FROM catalog_sources cs "
+                "JOIN catalog_items ci ON ci.id = cs.item_id "
+                "WHERE cs.id = ? AND cs.item_id = ?",
+                (source_id, item_id),
+            ).fetchone()
+        if not src:
+            raise FileNotFoundError(f"片源 #{source_id} 不存在或不属于该作品")
+
+        ck = str(src["canonical_key"])
+        file_path = str(src["file_path"] or "")
+
+        res: dict[str, Any] = {}
+        if mode == "recycle_file":
+            res = self.move_to_recycle_bin(source_id, confirmed=True, reason="manual_version_delete")
+            if not res.get("ok"):
+                return {
+                    **res,
+                    "mode": "recycle_file",
+                    "removed": False,
+                    "source_id": source_id,
+                    "item_id": item_id,
+                }
+
+        now = utc_now_iso()
+        with self.db.catalog_db() as conn:
+            conn.execute(
+                "DELETE FROM catalog_sources WHERE id = ? AND item_id = ?",
+                (source_id, item_id),
+            )
+            conn.execute(
+                "UPDATE catalog_items SET updated_at = ? WHERE id = ?",
+                (now, item_id),
+            )
+            remaining = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM catalog_sources WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()[0]
+            )
+
+        with self.db.user_db() as conn:
+            conn.execute(
+                "DELETE FROM stream_choice WHERE canonical_key = ? AND file_key = ?",
+                (ck, f"f{source_id}"),
+            )
+
+        if mode == "recycle_file":
+            return {
+                **res,
+                "ok": True,
+                "mode": "recycle_file",
+                "removed": True,
+                "source_id": source_id,
+                "item_id": item_id,
+                "remaining_sources": remaining,
+            }
+        return {
+            "ok": True,
+            "mode": "record_only",
+            "removed": True,
+            "source_id": source_id,
+            "item_id": item_id,
+            "canonical_key": ck,
+            "original_path": file_path,
+            "remaining_sources": remaining,
+            "file_untouched": True,
+        }
+
     def list_recycle_bin(self) -> list[dict[str, Any]]:
         with self.db.catalog_db() as conn:
             rows = conn.execute(
@@ -673,11 +757,55 @@ class QualityVersionManager:
 
             now = utc_now_iso()
             conn.execute("UPDATE recycle_bin_records SET restored_at = ? WHERE id = ?", (now, recycle_id))
-            conn.execute(
+            cur_upd = conn.execute(
                 "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE file_path = ?",
                 (now, rec["original_path"]),
             )
+            if cur_upd.rowcount == 0:
+                item_row = conn.execute(
+                    "SELECT id FROM catalog_items WHERE canonical_key = ?",
+                    (rec["canonical_key"],),
+                ).fetchone()
+                if item_row:
+                    lib_key = self._match_library_key(conn, str(rec["original_path"] or ""))
+                    existing_src = conn.execute(
+                        "SELECT id FROM catalog_sources WHERE item_id = ? AND file_path = ?",
+                        (int(item_row["id"]), rec["original_path"]),
+                    ).fetchone()
+                    if not existing_src:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO catalog_sources("
+                            "item_id, provider, library_key, file_path, file_size, "
+                            "version_tags_json, is_online, created_at, updated_at"
+                            ") VALUES(?,?,?,?,?,?,?,?,?)",
+                            (
+                                int(item_row["id"]),
+                                "local",
+                                lib_key,
+                                rec["original_path"],
+                                int(rec["file_size"] or 0),
+                                rec["version_tags_json"] or "[]",
+                                1,
+                                now,
+                                now,
+                            ),
+                        )
         return {"ok": True, "recycle_id": recycle_id, "restored_to": rec["original_path"]}
+
+    @staticmethod
+    def _match_library_key(conn: Any, original_path: str) -> str:
+        target = str(original_path or "").replace("\\", "/").rstrip("/")
+        best_key = ""
+        best_len = -1
+        for lib in conn.execute("SELECT library_key, root_path FROM libraries").fetchall():
+            root = str(lib["root_path"] or "").replace("\\", "/").rstrip("/")
+            if not root:
+                continue
+            if target == root or target.startswith(root + "/"):
+                if len(root) > best_len:
+                    best_len = len(root)
+                    best_key = str(lib["library_key"] or "")
+        return best_key
 
     def purge_recycle_bin(self, recycle_id: int | None = None) -> dict[str, Any]:
         """Permanently delete file(s) already moved into `.avera_recycle` to genuinely free disk space."""

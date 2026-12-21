@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -49,6 +50,71 @@ class MirrorPoolManager:
         self.db = db
         self.proxy_router = proxy_router
         self._transport = transport
+        self._auto_lock = threading.Lock()
+        self._last_auto_probe: dict[str, float] = {}
+        self._in_flight: set[str] = set()
+
+    def auto_switch_if_needed(
+        self,
+        source_id: str,
+        *,
+        min_interval_sec: float = 600.0,
+        rules: Any = None,
+        breaker: Any = None,
+    ) -> dict[str, Any]:
+        """Silently benchmark mirrors for a failing source and promote the fastest reachable domain."""
+        sid = str(source_id or "").strip().lower()
+        st = self.get_pools()
+        candidates = st["pools"].get(sid) or []
+        if len(candidates) < 2:
+            return {"ok": False, "skipped": "no_alternates"}
+        now = time.monotonic()
+        with self._auto_lock:
+            last = self._last_auto_probe.get(sid, 0.0)
+            if sid in self._in_flight or (last > 0 and now - last < min_interval_sec):
+                return {"ok": False, "skipped": "throttled"}
+            self._in_flight.add(sid)
+            self._last_auto_probe[sid] = now
+        try:
+            res = self.speed_test_and_select(source=sid, auto_switch=True, timeout_sec=4.0)
+            switched_url = (res.get("switched") or {}).get(sid) or ""
+            if switched_url and rules is not None:
+                import copy
+                pack = copy.deepcopy(rules.active)
+                src_cfg = (pack.get("sources") or {}).get(sid)
+                if isinstance(src_cfg, dict):
+                    old_domains = list(src_cfg.get("domains") or [])
+                    clean = switched_url.rstrip("/")
+                    src_cfg["domains"] = [clean, *[d for d in old_domains if d.rstrip("/") != clean]]
+                    pack["sources"][sid] = src_cfg
+                    try:
+                        rules.hot_reload(pack)
+                    except Exception:
+                        pass
+            if switched_url and breaker is not None:
+                breaker.reset(sid)
+            return {"ok": True, "source_id": sid, "switched_to": switched_url}
+        finally:
+            with self._auto_lock:
+                self._in_flight.discard(sid)
+
+    def trigger_auto_failover_async(
+        self,
+        source_id: str,
+        *,
+        rules: Any = None,
+        breaker: Any = None,
+    ) -> None:
+        sid = str(source_id or "").strip().lower()
+        if sid not in DEFAULT_MIRROR_POOLS:
+            return
+        threading.Thread(
+            target=self.auto_switch_if_needed,
+            args=(sid,),
+            kwargs={"rules": rules, "breaker": breaker},
+            name=f"mirror-failover-{sid}",
+            daemon=True,
+        ).start()
 
     def get_pools(self) -> dict[str, Any]:
         with self.db.user_db() as uconn:

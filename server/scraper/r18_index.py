@@ -166,6 +166,7 @@ def build(dump: Path, output: Path, version: str, progress, *, minimum: int) -> 
             PRAGMA cache_size=-16384;
             CREATE TABLE meta (version TEXT, total INTEGER, format INTEGER);
             CREATE TABLE movies (code TEXT, body BLOB);
+            CREATE TABLE actress_movies (actress_id INTEGER, code TEXT);
             CREATE TABLE names (kind TEXT,id INTEGER,value TEXT,PRIMARY KEY(kind,id)) WITHOUT ROWID;
         """)
         tmp = Path(folder)
@@ -173,13 +174,27 @@ def build(dump: Path, output: Path, version: str, progress, *, minimum: int) -> 
         site = conn.execute("SELECT id FROM names WHERE kind='site' AND upper(value)='FANZA'").fetchone()
         if not site:
             raise InvalidDump("未找到匹配的发行资料。")
+        actress_col = len(_VIDEO)
         for i in range(_BUCKETS):
             progress("indexing", i * 100 // _BUCKETS)
             part = tmp / str(i)
-            conn.executemany("INSERT INTO movies VALUES (?,?)", _join(part, str(site[0]).encode()))
+            movie_batch = []
+            actress_batch = []
+            for code, body in _join(part, str(site[0]).encode()):
+                movie_batch.append((code, body))
+                fields = body.split(b"\t")
+                if code and len(fields) > actress_col and fields[actress_col]:
+                    for raw_aid in fields[actress_col].split(b","):
+                        if raw_aid.isdigit():
+                            actress_batch.append((int(raw_aid), code))
+            if movie_batch:
+                conn.executemany("INSERT INTO movies VALUES (?,?)", movie_batch)
+            if actress_batch:
+                conn.executemany("INSERT INTO actress_movies VALUES (?,?)", actress_batch)
             part.unlink()
         progress("checking", 0)
         conn.execute("CREATE INDEX by_code ON movies(code)")
+        conn.execute("CREATE INDEX by_actress ON actress_movies(actress_id)")
         count = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
         if count < minimum or not conn.execute("SELECT 1 FROM names WHERE kind='actress' LIMIT 1").fetchone():
             raise InvalidDump("离线资料数量异常，未替换上次可用版本。")
@@ -230,40 +245,108 @@ def _same_title(a: dict, b: dict) -> bool:
                 and a["actress"] and set(a["actress"]) == set(b["actress"]))
 
 
+def _hydrate(conn: sqlite3.Connection, key: str, matches: list[dict]) -> dict | None:
+    if not matches or len(matches) > 12:
+        return None
+    best = max(matches, key=lambda m: (bool(m["title_ja"]), bool(m["actress"]),
+                                      m["service_code"] == "digital", m["service_code"] == "mono",
+                                      bool(m["comment_ja"]), m["content_id"]))
+    if any(m is not best and not _same_title(best, m) for m in matches):
+        return None
+
+    def names(kind: str, ids: list[int]) -> list[str]:
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        found = dict(conn.execute(f"SELECT id,value FROM names WHERE kind=? AND id IN ({marks})",
+                                  (kind, *ids)))
+        return [found[i] for i in ids if found.get(i)]
+
+    for kind in ("maker", "label", "series"):
+        num = best.get(kind + "_id", "")
+        best[kind + "_name_ja"] = next(iter(names(kind, [int(num)])), "") if num.isdigit() and len(num) < 16 else ""
+    for kind, keyname in (("actress", "actresses"), ("category", "categories"), ("director", "directors")):
+        best[keyname] = [{_DIMS[kind]: n} for n in names(kind, best.pop(kind, []))]
+    for field in ("jacket_full_url", "jacket_thumb_url"):
+        best[field] = _image(best[field])
+    if not best["runtime_mins"].isdigit():
+        best["runtime_mins"] = 0
+    best["dvd_id"] = key
+    # Only known images are offered. Don't invent an intermediate sequence.
+    stills = dict.fromkeys(_image(best.pop(f"gallery_full_{edge}")) for edge in ("first", "last"))
+    best["gallery"] = [{"image_full": ref} for ref in stills if ref]
+    return best
+
+
 def lookup(path: Path, code: str) -> dict | None:
     key = str(code or "").strip().upper()
     if not key.isascii() or not _code(key.encode()):
         return None
+    candidates = [key]
+    m = re.match(r"^([A-Z]{2,6})-(\d{1,3})$", key)
+    if m:
+        pfx, num_s = m.group(1), m.group(2)
+        num_i = int(num_s)
+        if 1 <= num_i <= 99:
+            for alt in (f"{pfx}-{num_i:02d}", f"{pfx}-{num_i:03d}"):
+                if alt not in candidates:
+                    candidates.append(alt)
     with closing(open_index(path)) as conn:
-        rows = conn.execute("SELECT body FROM movies WHERE code=? LIMIT 13", (key,)).fetchall()
-        if not rows or len(rows) > 12:
-            return None
-        matches = [_unpack(r[0]) for r in rows]
-        best = max(matches, key=lambda m: (bool(m["title_ja"]), bool(m["actress"]),
-                                          m["service_code"] == "digital", m["service_code"] == "mono",
-                                          bool(m["comment_ja"]), m["content_id"]))
-        if any(m is not best and not _same_title(best, m) for m in matches):
-            return None
+        for cand in candidates:
+            rows = conn.execute("SELECT body FROM movies WHERE code=? LIMIT 13", (cand,)).fetchall()
+            if rows and len(rows) <= 12:
+                return _hydrate(conn, cand, [_unpack(r[0]) for r in rows])
+        return None
 
-        def names(kind: str, ids: list[int]) -> list[str]:
-            if not ids:
-                return []
-            marks = ",".join("?" * len(ids))
-            found = dict(conn.execute(f"SELECT id,value FROM names WHERE kind=? AND id IN ({marks})",
-                                      (kind, *ids)))
-            return [found[i] for i in ids if found.get(i)]
 
-        for kind in ("maker", "label", "series"):
-            num = best.get(kind + "_id", "")
-            best[kind + "_name_ja"] = next(iter(names(kind, [int(num)])), "") if num.isdigit() and len(num) < 16 else ""
-        for kind, keyname in (("actress", "actresses"), ("category", "categories"), ("director", "directors")):
-            best[keyname] = [{_DIMS[kind]: n} for n in names(kind, best.pop(kind, []))]
-        for field in ("jacket_full_url", "jacket_thumb_url"):
-            best[field] = _image(best[field])
-        if not best["runtime_mins"].isdigit():
-            best["runtime_mins"] = 0
-        best["dvd_id"] = key
-        # Only known images are offered. Don't invent an intermediate sequence.
-        stills = dict.fromkeys(_image(best.pop(f"gallery_full_{edge}")) for edge in ("first", "last"))
-        best["gallery"] = [{"image_full": ref} for ref in stills if ref]
-        return best
+def works_by_actress(path: Path, actress_names: list[str], *, limit: int = 1200) -> list[dict]:
+    """Return all FANZA works in the local offline index matching any exact actress name/alias."""
+    targets = {re.sub(r"\s+", "", str(n or "")).casefold() for n in actress_names if str(n or "").strip()}
+    if not targets:
+        return []
+    with closing(open_index(path)) as conn:
+        actress_ids: set[int] = set()
+        for aid, val in conn.execute("SELECT id, value FROM names WHERE kind='actress'"):
+            if val and re.sub(r"\s+", "", val).casefold() in targets:
+                actress_ids.add(int(aid))
+        if not actress_ids:
+            return []
+
+        has_idx = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='actress_movies'"
+        ).fetchone() is not None
+
+        codes: list[str] = []
+        if has_idx:
+            marks = ",".join("?" * len(actress_ids))
+            codes = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT DISTINCT code FROM actress_movies WHERE actress_id IN ({marks})",
+                    tuple(sorted(actress_ids)),
+                ).fetchall()
+                if r[0]
+            ]
+        else:
+            wanted_bytes = {str(aid).encode("ascii") for aid in actress_ids}
+            actress_col = len(_VIDEO)
+            seen_codes: set[str] = set()
+            for code, body in conn.execute("SELECT code, body FROM movies"):
+                if not code or code in seen_codes:
+                    continue
+                fields = body.split(b"\t")
+                if len(fields) > actress_col and fields[actress_col]:
+                    if any(tok in wanted_bytes for tok in fields[actress_col].split(b",")):
+                        seen_codes.add(code)
+                        codes.append(code)
+
+        results: list[dict] = []
+        for code in codes:
+            rows = conn.execute("SELECT body FROM movies WHERE code=? LIMIT 13", (code,)).fetchall()
+            if not rows or len(rows) > 12:
+                continue
+            item = _hydrate(conn, code, [_unpack(r[0]) for r in rows])
+            if item:
+                results.append(item)
+        results.sort(key=lambda x: (str(x.get("release_date") or ""), str(x.get("dvd_id") or "")), reverse=True)
+        return results[: max(1, int(limit))]
