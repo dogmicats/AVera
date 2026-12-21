@@ -208,3 +208,24 @@ def test_wrong_ready_id_never_supplies_art(api, tmp_path):
     with ctx.db.user_db() as c:
         c.execute("INSERT INTO temp_cover(user_id,canonical_key,file_id,ms,ready,updated_at) VALUES(1,?,9999,0,1,'')", (key,))
     assert not client.get(BASE+"stream?tab=clip").json()["items"][0]["images"]
+
+
+def test_pack_cover_queue_shares_identity_and_retries_sibling(api, tmp_path):
+    import time
+    _, ctx = api
+    local(ctx, tmp_path, "cloud", "one.mp4", "春日合辑")
+    local(ctx, tmp_path, "cloud", "two.mp4", "春日合辑")
+    local(ctx, tmp_path, "cloud", "three.mp4", "夏日合集", b"different")
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE libraries SET config_json=? WHERE library_key='cloud'", ('{"is_cloud_mount":true}',))
+    worker = ctx.cloud_cover_drip
+    rows, _, _ = worker._queue({"attempts": 0})
+    first = rows[0]
+    retry = {first["token"]: {"reason": "unsupported", "retry": time.time()+86400}}
+    again, _, _ = worker._queue({"attempts": 2, "errors": retry})
+    assert again[0]["pack"] == first["pack"] and again[0]["item_id"] != first["item_id"]
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_items SET poster_path='user' WHERE id=?", (first["item_id"],))
+    waiting, _, _ = worker._queue({"attempts": 4})
+    assert waiting[0]["pack"] != first["pack"]
+    assert any(r["pack"] == first["pack"] for r in waiting)

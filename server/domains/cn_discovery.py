@@ -42,6 +42,14 @@ def basename(r):
     return PurePosixPath((r["file_path"] or "").replace("\\", "/"))
 
 
+def pack_key(r):
+    title = r["title"].strip()
+    if not _PACK.search(title) or not directory.eligible(title):
+        return None
+    parent = str(basename(r).parent)
+    return r["library_key"], parent if parent != "." else r["canonical_key"], title
+
+
 def group_candidates(rows):
     groups = defaultdict(dict)
     for r in rows:
@@ -81,11 +89,9 @@ def local_cards(rows, verified=None, hints=None, pins=None):
             continue
         if r["id"] not in works or (r["poster_path"] and not works[r["id"]]["poster_path"]):
             works[r["id"]] = r
-        if _PACK.search(r["title"]):
-            parent = str(basename(r).parent)
-            # Same display title alone never binds two directories or two libraries.
-            identity = parent if parent != "." else r["canonical_key"]
-            bucket = packs[r["library_key"], identity, r["title"].strip()]
+        group = pack_key(r)
+        if group:
+            bucket = packs[group]
             if r["id"] not in bucket or r["poster_path"]:
                 bucket[r["id"]] = r
 
@@ -97,7 +103,7 @@ def local_cards(rows, verified=None, hints=None, pins=None):
         return item
 
     for group, records in packs.items():
-        yield build("pack", group[2], f"本地 · {len(records)} 条记录", list(records.values()), *group)
+        yield build("pack", group[2], f"本地 · {len(records)} 部作品", list(records.values()), *group)
     groups = group_candidates([r for r in rows if r["id"] in works])
     # Collapse only verified, single-source, untouched records in the reader's view.
     # Retain all links and keep pinned items separate so a bookmark cannot disappear.
