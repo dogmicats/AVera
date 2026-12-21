@@ -1201,9 +1201,9 @@ export const DiscoverPage: React.FC = () => {
               className="rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#191322]/90 via-[#13101B]/95 to-[#100D16] p-5 space-y-4"
             >
               <div className="flex items-center justify-between gap-3">
-                <div className="flex items-baseline gap-2.5">
-                  <h2 className="text-base font-bold text-white tracking-tight">视觉画廊</h2>
-                  <span className="text-xs text-[var(--text-faint)]">
+                <div className="flex items-baseline gap-2.5 min-w-0">
+                  <h2 className="text-base font-bold text-white tracking-tight shrink-0 whitespace-nowrap">视觉画廊</h2>
+                  <span className="hidden sm:inline text-xs text-[var(--text-faint)] truncate">
                     按光影、氛围与构图逛片库
                     {visualChannels.length > 0 ? ` · ${visualChannels.length} 个主题` : ''}
                   </span>
@@ -1211,7 +1211,7 @@ export const DiscoverPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => switchView('gallery')}
-                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   进入画廊 <ChevronRight className="w-3.5 h-3.5" />
                 </button>
